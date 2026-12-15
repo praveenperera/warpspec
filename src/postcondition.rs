@@ -563,7 +563,7 @@ pub fn replay_witnesses(
 /// cfg's `_POSSIBLE` predicates are counted over, when it names any; a `_POSSIBLE` predicate
 /// that fails on an initial state is TLC's error before whatever the check found after them
 pub fn apply_finalizers(
-    post: &mut warpspec_abi::effect_gate::PostconditionRun,
+    post: &mut Option<warpspec_abi::effect_gate::PostconditionRun>,
     diagnostics: &crate::runner::Diagnostics,
     check: &AfterCheck,
     possible_log: Option<&std::path::Path>,
@@ -642,13 +642,8 @@ pub fn apply_finalizers(
             })
         })
         .collect();
-    let prior: Vec<_> = draft
-        .pending_writes
-        .entries()
-        .map(|(path, data, append)| warpspec_gen::PriorWrite { path, data, append })
-        .collect();
     let wrote_trace = draft.finalizer_writes.paths().next().is_some();
-    let phase = warpspec_gen::Finalizer::Post(post, &mut draft.finalizer_writes, &prior);
+    let phase = warpspec_gen::Finalizer::Post(post, &mut draft.finalizer_writes);
     let report = match evaluate(check, &req, After::Finalizer(phase)) {
         Ok((r, written)) => {
             // the evaluation wrote each dump it reached, among the POSTCONDITIONs, and TLC

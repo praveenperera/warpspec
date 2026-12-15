@@ -827,3 +827,49 @@ Post == TLCGet("distinct") = 3{post}
         assert_eq!(std::fs::read(d.join("last.json")).unwrap(), b"[2]");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_postcondition_process_cannot_overtake_a_write() {
+    for backend in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        for pending in [false, true] {
+            let dir = tempdir().unwrap();
+            let first = if pending {
+                r#"CSVWrite("%s", <<1>>, "prior.csv")"#
+            } else {
+                "TRUE"
+            };
+            let tla = format!(
+                r#"---- MODULE Main ----
+EXTENDS Naturals, IOUtils, TLC, CSV
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ {first} /\ IOExec(<<"/bin/sh", "-c", "echo ran >> marker">>).exitValue = 0
+====
+"#
+            );
+            write_spec(
+                dir.path(),
+                "Main",
+                &tla,
+                "INIT Init NEXT Next POSTCONDITION Post",
+            );
+            let (code, v) = check_in(dir.path(), "Main", backend, &[]);
+            let marker = dir.path().join("marker");
+            assert!(!dir.path().join("prior.csv").exists());
+            assert!(v["trace"].is_null(), "{v}");
+            if pending {
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert!(v["stats"].is_null());
+                assert!(!marker.exists());
+            } else {
+                assert_eq!(code, Some(0), "{backend}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1));
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true");
+                assert_eq!(std::fs::read(marker).unwrap(), b"ran\n");
+            }
+        }
+    }
+}

@@ -717,6 +717,7 @@ pub(crate) struct Machine<'p> {
     pub prog: &'p Program,
     /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
     pub prints: RefCell<Vec<Vec<String>>>,
+    pub(crate) private_output: RefCell<Option<warpspec_abi::SpeculativeLedger>>,
     /// TLC's registers, which TLCSet writes and TLCGet reads
     pub regs: RefCell<HashMap<Register, Value>>,
     /// The registers once Init's states were all checked: TLC computes them on its main
@@ -983,6 +984,7 @@ impl<'p> Machine<'p> {
             actions: Default::default(),
             prog,
             prints: RefCell::new(Vec::new()),
+            private_output: Default::default(),
             regs: RefCell::new(HashMap::new()),
             init_regs: RefCell::new(None),
             reg_writes: Cell::new(0),

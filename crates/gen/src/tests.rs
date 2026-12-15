@@ -2055,7 +2055,7 @@ fn a_replayed_run_reads_what_the_first_run_read() {
         ];
         argv.extend(extra.iter().map(|s| s.to_string()));
         let args = Args::parse_from(argv);
-        crate::const_eval::begin_generation();
+        crate::const_eval::begin_generation(false);
         compile(
             &args,
             &BTreeMap::new(),

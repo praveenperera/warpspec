@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use warpspec_abi::effect_gate::{
     AfterSearch, EffectEvent, EffectGate, ExternalEffect, Finalizers, FirstOwner, Handoff,
-    LiveAuthority, LiveExecutionPhase, LiveGrant, RunEnding, SpeculativeLedger,
-    SpeculativeReuseProof, SpeculativeRun, StartupDirective, StartupOutcome, StartupPhase,
-    StartupStatus, can_reuse_speculative,
+    LiveExecutionPhase, LiveGrant, Observation, ProcessPermit, RunEnding, RunHandle,
+    SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupDirective, StartupHandle,
+    StartupOutcome, StartupPhase, StartupStatus, WorldEffect, WorldWritePermit,
+    can_reuse_speculative,
 };
 
 use warpspec_interp::StartupWrite;
@@ -20,11 +21,15 @@ pub(crate) fn refused(e: impl std::fmt::Display) -> Stop {
     )
 }
 
+fn replay_conflict(e: warpspec_abi::EffectGateError) -> String {
+    format!("which an ALIAS, VIEW or POSTCONDITION would read differently ({e})")
+}
+
 #[derive(Debug)]
 pub(crate) struct Execution {
     pub(crate) gate: EffectGate,
     pub(crate) files: warpspec_gen::StartupFiles,
-    live: Option<LiveAuthority>,
+    live: Option<RunHandle>,
     probe: Option<SpeculativeLedger>,
     // a count alone cannot tell whether a recheck reached the same writes
     writes: std::collections::VecDeque<std::path::PathBuf>,
@@ -51,11 +56,65 @@ impl CheckEffects {
 }
 
 impl warpspec_interp::EffectObserver for CheckEffects {
-    fn before_write(&self, path: &std::path::Path) {
+    fn write(
+        &self,
+        path: &std::path::Path,
+        apply: &mut dyn FnMut(WorldWritePermit<'_>),
+    ) -> Result<(), String> {
         let mut state = self.lock();
-        if state.gate.after_search() != AfterSearch::Nothing {
-            state.files.before_write(path);
+        let (gate, start, files) = state.world(WorldEffect::FileWrite)?;
+        let save = gate.after_search() != AfterSearch::Nothing;
+        let permit = gate.authorize_write(start).map_err(replay_conflict)?;
+        if save {
+            files.before_write(path);
         }
+        apply(permit);
+        Ok(())
+    }
+
+    fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
+        let mut state = self.lock();
+        let (gate, start, _) = state.world(WorldEffect::ProcessRun)?;
+        start
+            .observe(gate, Observation::Nondeterministic)
+            .map_err(|_| "a startup process whose result the interpreter cannot replay")?;
+        launch(gate.authorize_process(start).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    fn print(
+        &self,
+        startup: bool,
+        output: &mut Vec<Vec<String>>,
+        line: Vec<String>,
+    ) -> Result<(), String> {
+        let mut state = self.lock();
+        if let Some(probe) = &mut state.probe {
+            if !startup {
+                probe.begin_search();
+            }
+            probe.buffer_print(output, line);
+            return Ok(());
+        }
+        if !startup {
+            state
+                .accept_interpreter(StartupOutcome::Evaluated)
+                .map_err(|e| e.message)?;
+        }
+        let Execution { gate, live, .. } = &mut *state;
+        let permit = match live {
+            Some(RunHandle::Startup(StartupHandle::Perform(start))) if startup => {
+                gate.authorize_print(start)
+            }
+            Some(RunHandle::Startup(StartupHandle::AlreadyCommitted(replay))) if startup => {
+                Ok(replay.authorize_print())
+            }
+            Some(RunHandle::Search(search)) if !startup => gate.authorize_print(search),
+            _ => return Err("no interpreter owns this print".into()),
+        }
+        .map_err(|e| e.to_string())?;
+        permit.buffer(output, line);
+        Ok(())
     }
 
     fn startup_write(&self, path: &std::path::Path) -> StartupWrite {
@@ -80,59 +139,60 @@ impl warpspec_interp::EffectObserver for CheckEffects {
             if !startup {
                 ledger.begin_search();
             }
-            match event {
-                EffectEvent::External(ExternalEffect::Print) => {
-                    ledger.capture_print();
-                }
-                EffectEvent::External(ExternalEffect::World(effect)) => {
-                    if matches!(gate.startup(), StartupPhase::Committed(_)) {
-                        ledger.withhold_committed(effect);
-                    } else {
-                        ledger.record(event);
-                    }
-                    // the interpreter has no record of a process result or a write error
-                    return Err(
-                        "an effect this speculative interpreter check does not perform".into(),
-                    );
-                }
-                _ => {
-                    ledger.record(event);
-                    if startup && ledger.cannot_replay_reads() {
-                        return Err("a speculative check cannot replay its startup reads".into());
-                    }
-                }
+            ledger.record(event);
+            if startup && ledger.cannot_replay_reads() {
+                return Err("a speculative check cannot replay its startup reads".into());
             }
             return Ok(());
         }
-        let auth = live.as_ref().ok_or("no interpreter owns this check")?;
-        if startup {
-            if event == EffectEvent::External(ExternalEffect::PROCESS_RUN) {
-                // the interpreter has no replay record for the process result
-                gate.record_startup(
-                    auth,
-                    EffectEvent::Observe(warpspec_abi::effect_gate::Observation::Nondeterministic),
-                )
-                .map_err(|_| "a startup process whose result the interpreter cannot replay")?;
-            }
-            gate.record_startup(auth, event).map_err(|e| {
-                format!("which an ALIAS, VIEW or POSTCONDITION would read differently ({e})")
-            })?;
-        } else if let EffectEvent::External(effect) = event {
-            if !matches!(gate.startup(), StartupPhase::Committed(_)) {
-                gate.commit_startup(auth, StartupOutcome::Evaluated)
-                    .map_err(|e| e.to_string())?;
-            }
-            let _ = gate.emit(auth, effect).map_err(|e| e.to_string())?;
+        if !startup {
+            return Ok(());
         }
-        Ok(())
+        let Some(RunHandle::Startup(StartupHandle::Perform(start))) = live else {
+            return Err("no interpreter owns this startup".into());
+        };
+        match event {
+            EffectEvent::Observe(o) => start.observe(gate, o),
+            EffectEvent::RegisterWrite => start.register_write(gate),
+            EffectEvent::External(_) => {
+                return Err("an external operation requires a permit".into());
+            }
+        }
+        .map_err(replay_conflict)
     }
 }
 
 impl Execution {
-    fn install(&mut self, grant: LiveGrant) -> StartupDirective {
-        self.live = Some(grant.authority);
+    fn world(
+        &mut self,
+        effect: WorldEffect,
+    ) -> Result<
+        (
+            &mut EffectGate,
+            &warpspec_abi::effect_gate::LiveStartup,
+            &mut warpspec_gen::StartupFiles,
+        ),
+        String,
+    > {
+        if let Some(ledger) = &mut self.probe {
+            if matches!(self.gate.startup(), StartupPhase::Committed(_)) {
+                ledger.withhold_committed(effect);
+            } else {
+                ledger.record(EffectEvent::External(ExternalEffect::World(effect)));
+            }
+            return Err("an effect this speculative interpreter check does not perform".into());
+        }
+        let Some(RunHandle::Startup(StartupHandle::Perform(start))) = &self.live else {
+            return Err("no live interpreter owns startup".into());
+        };
+        Ok((&mut self.gate, start, &mut self.files))
+    }
+
+    fn install(&mut self, grant: LiveGrant) -> Result<StartupDirective, Stop> {
+        let directive = grant.startup;
+        self.live = Some(RunHandle::begin(&mut self.gate, grant).map_err(refused)?);
         self.probe = None;
-        grant.startup
+        Ok(directive)
     }
 
     pub(crate) fn speculate(&mut self, run: SpeculativeRun) {
@@ -144,7 +204,7 @@ impl Execution {
 
     pub(crate) fn first(&mut self, owner: FirstOwner) -> Result<(), Stop> {
         let grant = self.gate.grant_live(owner).map_err(refused)?;
-        self.install(grant);
+        self.install(grant)?;
         Ok(())
     }
 
@@ -152,8 +212,8 @@ impl Execution {
         let ledger = self.probe.take().expect("a completed probe");
         let proof = can_reuse_speculative(ledger.complete(outcome)).map_err(refused)?;
         let grant = if let Some(auth) = self.live.take() {
-            self.gate.adopt_fallback(auth, proof).map_err(|r| {
-                self.live = Some(r.kept.0);
+            auth.adopt_fallback(&mut self.gate, proof).map_err(|r| {
+                self.live = Some(r.kept);
                 refused(r.error)
             })?
         } else {
@@ -161,7 +221,7 @@ impl Execution {
                 .adopt_speculative(proof)
                 .map_err(|r| refused(r.error))?
         };
-        self.install(grant);
+        self.live = Some(RunHandle::adopted(&mut self.gate, grant).map_err(refused)?);
         Ok(())
     }
 
@@ -186,27 +246,28 @@ impl Execution {
     pub(crate) fn accept_interpreter(&mut self, outcome: StartupOutcome) -> Result<(), Stop> {
         if self.probe.is_some() {
             self.adopt(outcome)?;
-        } else if !matches!(self.gate.startup(), StartupPhase::Committed(_)) {
-            self.gate
-                .commit_startup(self.live.as_ref().expect("live interpreter"), outcome)
-                .map_err(refused)?;
+        } else {
+            let live = self
+                .live
+                .take()
+                .ok_or_else(|| refused("no live interpreter"))?;
+            self.live = Some(live.evaluated(&mut self.gate, outcome).map_err(refused)?);
         }
         Ok(())
     }
 
     fn handoff(&mut self, to: Handoff) -> Result<StartupDirective, Stop> {
         let auth = self.live.take().ok_or_else(|| refused("no live run"))?;
-        let grant = self.gate.hand_off(auth, to).map_err(|r| {
+        let grant = auth.hand_off(&mut self.gate, to).map_err(|r| {
             self.live = Some(r.kept);
             refused(r.error)
         })?;
-        Ok(self.install(grant))
+        self.install(grant)
     }
 
     pub(crate) fn can_retry(&self) -> Result<(), String> {
         let auth = self.live.as_ref().ok_or("no live run")?;
-        self.gate
-            .can_hand_off(auth, Handoff::Retry)
+        auth.can_hand_off(&self.gate, Handoff::Retry)
             .map_err(|e| e.to_string())
     }
 
@@ -224,7 +285,7 @@ impl Execution {
                 .grant_live(FirstOwner::Compiled)
                 .map_err(refused)?,
         };
-        Ok(self.install(grant))
+        self.install(grant)
     }
 
     pub(crate) fn adopt_generation(&mut self, proof: SpeculativeReuseProof) -> Result<(), Stop> {
@@ -232,7 +293,7 @@ impl Execution {
             .gate
             .adopt_speculative(proof)
             .map_err(|r| refused(r.error))?;
-        self.install(grant);
+        self.live = Some(RunHandle::adopted(&mut self.gate, grant).map_err(refused)?);
         Ok(())
     }
 
@@ -241,46 +302,44 @@ impl Execution {
         effects: &Effects,
         status: StartupStatus,
     ) -> Result<(), Stop> {
-        if !matches!(self.gate.startup(), StartupPhase::Committed(_)) {
-            let Some(events) = effects.events() else {
-                // no complete record means no assurance that a retry is safe
-                self.gate
-                    .finish(
-                        self.live.take().expect("compiled owner"),
-                        RunEnding::Unresolved,
-                    )
-                    .map_err(|r| refused(r.error))?;
-                return Err(refused("the generator did not report its startup effects"));
-            };
-            if status == StartupStatus::Evaluated
-                && let Effects::Reported(list) = effects
-            {
-                self.writes
-                    .extend(list.iter().filter_map(|event| match event {
-                        Effect::Writes(path) => Some(std::path::PathBuf::from(path)),
-                        _ => None,
-                    }));
-            }
-            self.gate
-                .report_startup(
-                    self.live.as_ref().expect("compiled owner"),
-                    &events.collect::<Vec<_>>(),
-                    status,
-                )
-                .map_err(refused)?;
+        let Some(events) = effects.events() else {
+            self.end(RunEnding::Unresolved)?;
+            return Err(refused("the generator did not report its startup effects"));
+        };
+        if matches!(
+            self.live,
+            Some(RunHandle::Startup(StartupHandle::Perform(_)))
+        ) && status == StartupStatus::Evaluated
+            && let Effects::Reported(list) = effects
+        {
+            self.writes
+                .extend(list.iter().filter_map(|event| match event {
+                    Effect::Writes(path) => Some(std::path::PathBuf::from(path)),
+                    _ => None,
+                }));
         }
+        let live = self
+            .live
+            .take()
+            .ok_or_else(|| refused("no compiled owner"))?;
+        self.live = Some(
+            live.reported(&mut self.gate, &events.collect::<Vec<_>>(), status)
+                .map_err(refused)?,
+        );
         Ok(())
     }
 
-    pub(crate) fn search_prints(&mut self, lines: &[String]) -> Result<(), Stop> {
-        for _ in lines {
-            let _ = self
-                .gate
-                .emit(
-                    self.live.as_ref().expect("compiled owner"),
-                    ExternalEffect::Print,
-                )
-                .map_err(refused)?;
+    pub(crate) fn search_prints(
+        &mut self,
+        output: &mut Vec<String>,
+        lines: Vec<String>,
+    ) -> Result<(), Stop> {
+        for line in lines {
+            let Some(RunHandle::Search(search)) = &self.live else {
+                return Err(refused("no live search"));
+            };
+            let permit = self.gate.authorize_print(search).map_err(refused)?;
+            permit.buffer(output, line);
         }
         Ok(())
     }
@@ -314,9 +373,7 @@ impl Execution {
 
     fn end(&mut self, ending: RunEnding) -> Result<(), Stop> {
         if let Some(auth) = self.live.take() {
-            self.gate
-                .finish(auth, ending)
-                .map_err(|r| refused(r.error))?;
+            auth.end(&mut self.gate, ending).map_err(refused)?;
         } else if ending != RunEnding::Unresolved {
             return Err(refused("no run reached a verdict"));
         }
@@ -328,7 +385,6 @@ impl Execution {
         verdict: &Verdict,
         draft: &mut crate::report::Draft,
     ) -> Result<(), Stop> {
-        let writes = std::mem::take(&mut draft.pending_writes);
         let finalizers = std::mem::take(&mut draft.finalizer_writes);
         if unresolved(verdict) {
             if matches!(
@@ -337,17 +393,12 @@ impl Execution {
             ) {
                 self.gate.revoke_verdict().map_err(refused)?;
             }
+        } else if finalizers.paths().next().is_none() {
+            let _ = self.gate.publish_output().map_err(refused)?;
         } else {
-            let permit = self.gate.publish_output().map_err(refused)?;
-            for path in writes
-                .entries()
-                .map(|(path, ..)| path)
-                .chain(finalizers.paths())
-            {
-                self.files.before_write(path);
-            }
-            writes.commit(&permit).map_err(refused)?;
-            finalizers.commit(&permit).map_err(refused)?;
+            let _ = finalizers
+                .publish(&mut self.gate, &mut self.files)
+                .map_err(refused)?;
         }
         Ok(())
     }
@@ -370,16 +421,14 @@ impl Execution {
         if unresolved(verdict) {
             return Ok(());
         }
-        for _ in draft.pending_writes.entries() {
-            let _ = self
-                .gate
-                .emit(
-                    self.live
-                        .as_ref()
-                        .ok_or_else(|| refused("no live search"))?,
-                    ExternalEffect::FILE_WRITE,
-                )
-                .map_err(refused)?;
+        for (path, data, append) in std::mem::take(&mut draft.pending_writes).into_entries() {
+            let Some(RunHandle::Search(search)) = &self.live else {
+                return Err(refused("no live search"));
+            };
+            let ticket = search.reserve_write(&mut self.gate).map_err(refused)?;
+            draft
+                .finalizer_writes
+                .stage_search(ticket, path, data, append);
         }
         use warpspec_interp::InitDiagnostic;
         if let Some(
@@ -387,9 +436,8 @@ impl Execution {
         ) = &mut draft.init_diagnostic
         {
             let lines = crate::interp::print_lines(&std::mem::take(prints));
-            self.search_prints(&lines)?;
             draft.diagnostic_lines = lines.len();
-            draft.prints.extend(lines);
+            self.search_prints(&mut draft.prints, lines)?;
         }
         Ok(())
     }
@@ -399,6 +447,34 @@ impl Execution {
 mod tests {
     use super::*;
     use warpspec_interp::{Cancel, Limits, Options, check};
+
+    #[test]
+    fn operator_effects_use_the_permit_boundary() {
+        for path in [
+            "crates/gen/src/const_eval.rs",
+            "crates/interp/src/java.rs",
+            "crates/interp/src/builtins.rs",
+        ] {
+            let source = std::fs::read_to_string(path).unwrap();
+            let code: String = source.split_whitespace().collect();
+            assert!(code.contains("fn"));
+            for direct in [
+                "fs::write(",
+                "OpenOptions",
+                "Command::new(",
+                "process::Command",
+                "fs::create_dir",
+                "SystemTime::now(",
+                "println!(",
+                "print!(",
+            ] {
+                assert!(
+                    !code.contains(direct),
+                    "{path} bypasses the permit boundary with {direct}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn discarded_and_cancelled_searches_leave_no_files() {

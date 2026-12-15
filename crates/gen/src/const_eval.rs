@@ -24,6 +24,12 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use warpspec_abi::effect_gate::{
+    AfterSearch, EffectGate, FirstOwner, LiveStartup, PendingWrite, PostconditionRun,
+    ProcessPermit, PublishOutput, SpeculativeLedger, SpeculativeRun, StartupHandle,
+    WorldWritePermit,
+};
+warpspec_abi::effect_io!();
 use warpspec_modules::fp64::Fp64;
 use warpspec_sema::jvm::JvmPropertyError;
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
@@ -630,6 +636,10 @@ pub struct Io {
 }
 
 impl Io {
+    pub(crate) fn record_line(&mut self, line: String) {
+        GENERATION.with_borrow_mut(|run| run.print(&mut self.printed, line));
+    }
+
     /// Only a process can have flushed queued writes before generation stopped
     pub fn applied_effects(&self) -> Vec<Effect> {
         let mut applied = FLUSHED.with(|f| f.borrow().0);
@@ -655,18 +665,14 @@ impl Io {
         prior: usize,
     ) -> Result<(), warpspec_abi::effect_gate::EffectGateError> {
         use warpspec_abi::effect_gate::ExternalEffect;
-        let effects = self.effects.iter().filter_map(|effect| match effect {
-            Effect::Prints => Some(ExternalEffect::Print),
-            Effect::Writes(_) => Some(ExternalEffect::FILE_WRITE),
-            Effect::Runs(_) => Some(ExternalEffect::PROCESS_RUN),
-            Effect::Reads(_) => None,
-        });
-        post.emit_all(effects)
-            .inspect_err(|_| crate::meta::withheld())?;
-        let done = FLUSHED.with(|f| f.borrow().0);
-        pending
-            .0
-            .extend(self.writes.drain(..).skip(prior.max(done)));
+        // processes have already consumed their permits at launch
+        let result = (|| {
+            for write in self.writes.drain(prior..) {
+                pending.push(post.authorize_write()?, write);
+            }
+            post.emit_all(self.printed.iter().map(|_| ExternalEffect::Print))
+        })();
+        result.inspect_err(|_| crate::meta::withheld())?;
         Ok(())
     }
 
@@ -700,36 +706,77 @@ impl Io {
 
 /// Performs `writes`, adding to `before` what each file held before the first of them
 fn apply_writes(writes: &[Write], before: &mut Snapshot) -> R<()> {
-    use std::io::Write as _;
     for w in writes {
-        if !before.contains_key(&w.path) {
-            // a file this run could not have read either, such as one not in UTF-8, is
-            // kept as the error a read gives
-            before.insert(w.path.clone(), on_disk_now(&w.path));
-        }
-    }
-    for w in writes {
-        if let Some(dir) = w.path.parent()
-            && w.mkdir
-            && !dir.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let r = if w.append {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&w.path)
-                .and_then(|mut f| f.write_all(&w.data))
-        } else {
-            std::fs::write(&w.path, &w.data)
-        };
-        r.map_err(|e| format!("{}: {e}", w.path.display()))?;
+        before
+            .entry(w.path.clone())
+            .or_insert_with(|| on_disk_now(&w.path));
+        GENERATION.with_borrow_mut(|run| {
+            let (gate, start) = run.live()?;
+            let permit = gate.authorize_write(start).map_err(|e| e.to_string())?;
+            w.apply(permit)
+        })?;
     }
     Ok(())
 }
 
+impl Write {
+    fn apply(&self, permit: WorldWritePermit<'_>) -> R<()> {
+        let mode = if self.append {
+            effect_io::WriteMode::Append
+        } else {
+            effect_io::WriteMode::Replace
+        };
+        effect_io::write_with_options(permit, &self.path, &self.data, mode, self.mkdir)
+            .map_err(|e| format!("{}: {e}", self.path.display()).into())
+    }
+}
+
+// generator rounds share one startup owner and the same replay records
+enum Generation {
+    Live(EffectGate, LiveStartup),
+    Private(SpeculativeLedger),
+}
+
+impl Generation {
+    fn new(private: bool) -> Self {
+        let mut gate = EffectGate::new(AfterSearch::Nothing).expect("generator gate");
+        if private {
+            return Self::Private(gate.speculative_ledger(SpeculativeRun::Generation));
+        }
+        let grant = gate
+            .grant_live(FirstOwner::Compiled)
+            .expect("fresh generator");
+        let StartupHandle::Perform(start) =
+            gate.begin_startup(grant.authority).expect("first startup")
+        else {
+            unreachable!()
+        };
+        Self::Live(gate, start)
+    }
+
+    fn live(&mut self) -> R<(&mut EffectGate, &LiveStartup)> {
+        match self {
+            Self::Live(gate, start) => Ok((gate, start)),
+            Self::Private(_) => {
+                crate::meta::withheld();
+                Err("a speculative generation cannot change the world".into())
+            }
+        }
+    }
+
+    fn print(&mut self, lines: &mut Vec<String>, line: String) {
+        match self {
+            Self::Live(gate, start) => gate
+                .authorize_print(start)
+                .expect("generator owns startup")
+                .buffer(lines, line),
+            Self::Private(ledger) => ledger.buffer_print(lines, line),
+        }
+    }
+}
+
 thread_local! {
+    static GENERATION: RefCell<Generation> = RefCell::new(Generation::new(false));
     /// What the failed round printed and wrote: TLC has done both by then, so they stand
     /// although the generation fails
     static FAILED_IO: RefCell<Option<Io>> = const { RefCell::new(None) };
@@ -751,7 +798,8 @@ thread_local! {
 
 /// Forgets what an earlier generation in this process ran, flushed and read, which the
 /// rounds of one generation share
-pub fn begin_generation() {
+pub fn begin_generation(private: bool) {
+    GENERATION.set(Generation::new(private));
     FAILED_IO.with(|f| f.borrow_mut().take());
     forget_disk();
 }
@@ -820,11 +868,27 @@ impl<'b> PureBuiltins<'b> {
 #[derive(Clone, Default)]
 pub struct EffectBuiltins(Rc<RefCell<Builtins>>);
 
-impl EffectBuiltins {
-    /// A process cannot observe a staged file without publishing the search early
-    pub fn withhold_processes(&self) {
-        self.0.borrow_mut().effects = Effects::Withhold;
+/// Return the postcondition to its gate on every evaluator exit
+pub(crate) struct PostScope<'a> {
+    builtins: EffectBuiltins,
+    slot: &'a mut Option<PostconditionRun>,
+}
+
+impl Drop for PostScope<'_> {
+    fn drop(&mut self) {
+        *self.slot = self.builtins.0.borrow_mut().post.take();
     }
+}
+
+impl EffectBuiltins {
+    pub(crate) fn enter_post<'a>(&self, slot: &'a mut Option<PostconditionRun>) -> PostScope<'a> {
+        self.0.borrow_mut().post = Some(slot.take().expect("postcondition owner"));
+        PostScope {
+            builtins: self.clone(),
+            slot,
+        }
+    }
+
     pub fn new(config: Config, order: TlcOrder) -> Self {
         Self(Rc::new(RefCell::new(Builtins::new(config, order))))
     }
@@ -1077,6 +1141,7 @@ impl DrawStream {
 /// making them statically unreachable through [`PureBuiltins`].
 #[derive(Default)]
 pub struct Builtins {
+    post: Option<PostconditionRun>,
     config: Config,
     /// Replay record overriding `config.replay` during startup replay
     replay: Option<Record>,
@@ -1652,7 +1717,7 @@ impl Builtins {
     /// Records a line printed before Init stopped with an error, so [`failed_io`] keeps it
     pub fn record_print(&mut self, line: String) {
         self.effect(Effect::Prints);
-        self.io.printed.push(line);
+        self.io.record_line(line);
     }
 
     /// Notes that a startup replay met `what`, which the record does not hold, and gives
@@ -1693,7 +1758,21 @@ impl Builtins {
                 return Err(self.miss(format!("JavaTime in {frame}")).into());
             }
             None => {
-                let secs = std::time::SystemTime::now()
+                let now = if let Some(post) = &mut self.post {
+                    effect_io::now(post.authorize_clock())
+                } else {
+                    GENERATION.with_borrow_mut(|run| match run {
+                        Generation::Live(gate, start) => effect_io::now(
+                            start
+                                .authorize_recorded_clock(gate)
+                                .expect("generator owns startup"),
+                        ),
+                        Generation::Private(ledger) => {
+                            effect_io::now(ledger.authorize_recorded_clock())
+                        }
+                    })
+                };
+                let secs = now
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
@@ -1976,7 +2055,7 @@ impl Builtins {
     fn print(&mut self, line: String, op: &str) {
         self.uncached += 1;
         match self.frames.last_mut() {
-            Some(f) => f.prints.push(line),
+            Some(f) => GENERATION.with_borrow_mut(|run| run.print(&mut f.prints, line)),
             None => self.note(format!(
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
             )),
@@ -2983,12 +3062,9 @@ impl Builtins {
                 | "IOUtils!IOExecTemplate"
                 | "IOUtils!IOEnvExecTemplate",
                 _,
-            ) if !self.in_assume() => {
+            ) if !self.process_frame() => {
                 let short = op.split_once('!').map_or(op, |(_, s)| s);
-                Err(per_state(
-                    short,
-                    "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
-                ).into())
+                Err(Self::process_refusal(short))
             }
             (
                 "IOUtils!IOEnv"
@@ -3431,9 +3507,7 @@ impl Builtins {
     /// Whether this user may not open file `p` to write, which Java fails on
     fn write_denied(&mut self, p: &Path) -> bool {
         let live = || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(p)
+            effect_io::probe_write(p)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
         };
         match self.probe("denied", p, || Probe::Denied(live())) {
@@ -3815,16 +3889,24 @@ impl Builtins {
         }))
     }
 
+    fn process_frame(&self) -> bool {
+        self.in_assume() || (self.in_post() && self.post.is_some())
+    }
+
+    fn process_refusal(op: &str) -> crate::cv::Fault {
+        per_state(
+            op,
+            "a process TLC runs each time it evaluates the call, which requires an ASSUME or a live POSTCONDITION",
+        ).into()
+    }
+
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted
     /// with `params` as Java's `String.format` does for the template operators, in the I/O
     /// directory with the environment plus `env`, and gives its exit value and output. TLC
-    /// runs it each time it evaluates the call, which the generator does only in an ASSUME
+    /// runs it each time it evaluates the call
     fn exec(&mut self, op: &'static str, env: Option<&CV>, cmd: &CV, params: Option<&CV>) -> R<CV> {
-        if !self.in_assume() {
-            return Err(per_state(
-                op,
-                "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
-            ).into());
+        if !self.process_frame() {
+            return Err(Self::process_refusal(op));
         }
         let strings = |v: &CV, what: &str| -> R<Vec<String>> {
             let CV::Tup(xs) = v else {
@@ -3901,8 +3983,24 @@ impl Builtins {
                 .into());
             }
             None => {
-                self.flush_writes()?;
-                let r = self.run_process(op, &argv, &vars)?;
+                let r = if let Some(post) = &mut self.post {
+                    if self.io.writes.len() > self.startup_writes {
+                        crate::meta::withheld();
+                        return Err("a process cannot observe unpublished writes".into());
+                    }
+                    let permit = post.authorize_process().map_err(|e| {
+                        crate::meta::withheld();
+                        e.to_string()
+                    })?;
+                    Self::run_process(&self.config, permit, op, &argv, &vars)?
+                } else {
+                    self.flush_writes()?;
+                    GENERATION.with_borrow_mut(|run| {
+                        let (gate, start) = run.live()?;
+                        let permit = gate.authorize_process(start).map_err(|e| e.to_string())?;
+                        Self::run_process(&self.config, permit, op, &argv, &vars)
+                    })?
+                };
                 if !self.mode.after_startup() {
                     RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
                 }
@@ -3960,21 +4058,31 @@ impl Builtins {
         })
     }
 
-    fn run_process(&self, op: &str, argv: &[String], vars: &[(String, String)]) -> R<Ran> {
-        let mut c = std::process::Command::new(&argv[0]);
-        c.args(&argv[1..])
-            .current_dir(&self.config.io_dir)
-            .stdin(std::process::Stdio::null());
-        // the caller's environment, as TLC's process sees it, then the call's own variables
-        for (k, v) in &self.config.env {
-            match v {
-                Some(v) => c.env(k, v),
-                None => c.env_remove(k),
-            };
-        }
-        c.envs(vars.iter().map(|(k, v)| (k, v)));
-        let out = crate::run_external_command(&mut c)
-            .map_err(|e| eval_error(format!("{op}: Cannot run program \"{}\": {e}", argv[0])))?;
+    fn run_process(
+        config: &Config,
+        permit: ProcessPermit<'_>,
+        op: &str,
+        argv: &[String],
+        vars: &[(String, String)],
+    ) -> R<Ran> {
+        let args: Vec<_> = argv[1..].iter().map(Into::into).collect();
+        let env: Vec<_> = config
+            .env
+            .iter()
+            .map(|(k, v)| (k.into(), v.as_ref().map(Into::into)))
+            .chain(vars.iter().map(|(k, v)| (k.into(), Some(v.into()))))
+            .collect();
+        let out = effect_io::process_with(
+            permit,
+            effect_io::Process {
+                program: argv[0].as_ref(),
+                args: &args,
+                cwd: Some(&config.io_dir),
+                env: &env,
+            },
+            crate::run_external_command,
+        )
+        .map_err(|e| eval_error(format!("{op}: Cannot run program \"{}\": {e}", argv[0])))?;
         Ok((
             exit_value(&out.status),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -6227,10 +6335,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refused_postcondition_keeps_its_writes_out_of_publication() {
+    fn a_missing_ticket_blocks_the_entire_batch_and_its_output() {
         use warpspec_abi::effect_gate::{
-            AfterSearch, EffectGate, EffectGateError, Finalizers, FirstOwner, RunEnding,
-            StartupOutcome,
+            EffectGateError, Finalizers, LiveExecutionPhase, LiveOwner, RunEnding, StartupOutcome,
         };
 
         let mut gate = EffectGate::new(AfterSearch::Reevaluates).unwrap();
@@ -6240,28 +6347,39 @@ mod tests {
         gate.finish(owner, RunEnding::Verdict(Finalizers::Follow))
             .unwrap();
         let mut post = gate.run_postcondition().unwrap();
-        let _ticket = post.authorize_write().unwrap();
         let mut pending = FinalizerWrites::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/result");
         let mut io = Io {
-            effects: vec![Effect::Prints, Effect::Writes("result".into())],
+            printed: vec!["done".into()],
             writes: vec![Write {
-                path: "result".into(),
+                path,
                 data: vec![1],
                 append: false,
-                mkdir: false,
+                mkdir: true,
             }],
             ..Io::default()
         };
-        crate::meta::enter_in_process();
-        let result = io.stage_post(&mut post, &mut pending, 0);
-        let (meta, _) = crate::meta::leave_in_process(None);
-        assert_eq!(result, Err(EffectGateError::DeferredWritePending));
-        assert!(meta.withheld);
-        assert!(pending.0.is_empty());
-        assert_eq!(io.writes.len(), 1);
+        io.stage_post(&mut post, &mut pending, 0).unwrap();
+        let _missing = post.authorize_write().unwrap();
+        assert_eq!(
+            post.authorize_process().unwrap_err(),
+            EffectGateError::DeferredWritePending
+        );
         gate.finish_postcondition(post).unwrap();
-        assert_eq!(gate.search().prints().get(), 0);
-        assert_eq!(gate.search().world_effects().get(), 1);
+        assert_eq!(gate.search().prints().get(), 1);
+        assert_eq!(gate.search().world_effects().get(), 2);
+        let mut files = StartupFiles::default();
+        assert!(pending.publish(&mut gate, &mut files).is_err());
+        assert!(files.record().is_none());
+        assert!(!dir.path().join("new").exists());
+        assert_eq!(
+            gate.live(),
+            LiveExecutionPhase::Stopped {
+                owner: LiveOwner::Compiled
+            }
+        );
+        assert_eq!(gate.publish_output(), Err(EffectGateError::RunStopped));
     }
 
     /// A relative path resolves against the I/O directory's absolute form, so `..` from the
@@ -7064,18 +7182,66 @@ mod tests {
     }
 }
 
-/// Writes produced while evaluating a finished search
+#[derive(Debug)]
+struct ReservedWrite {
+    ticket: PendingWrite,
+    write: Write,
+}
+
+impl AsRef<PendingWrite> for ReservedWrite {
+    fn as_ref(&self) -> &PendingWrite {
+        &self.ticket
+    }
+}
+
+/// Ordered search, trace and postcondition writes for one verdict
 #[derive(Debug, Default)]
-pub struct FinalizerWrites(pub(crate) Vec<Write>);
+pub struct FinalizerWrites(Vec<ReservedWrite>);
 
 impl FinalizerWrites {
     /// Files that publication will change, in evaluation order
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.0.iter().map(|w| w.path.as_path())
+        self.0.iter().map(|w| w.write.path.as_path())
     }
 
-    /// Publishes only the finalizers of the accepted verdict
-    pub fn commit(self, _permit: &warpspec_abi::effect_gate::PublishOutput) -> Result<(), String> {
-        apply_writes(&self.0, &mut Snapshot::new()).map_err(|e| e.to_string())
+    /// Transfer an ordered interpreter write with its search reservation
+    pub fn stage_search(
+        &mut self,
+        ticket: PendingWrite,
+        path: PathBuf,
+        data: Vec<u8>,
+        append: bool,
+    ) {
+        self.push(
+            ticket,
+            Write {
+                path,
+                data,
+                append,
+                mkdir: !append,
+            },
+        );
+    }
+
+    pub(crate) fn push(&mut self, ticket: PendingWrite, write: Write) {
+        self.0.push(ReservedWrite { ticket, write });
+    }
+
+    pub(crate) fn overlay(&self, io: &mut Io) {
+        io.writes.extend(self.0.iter().map(|w| w.write.clone()));
+    }
+
+    /// Verify all tickets before reading snapshots, creating directories or writing bytes
+    pub fn publish(
+        self,
+        gate: &mut EffectGate,
+        files: &mut StartupFiles,
+    ) -> Result<PublishOutput, String> {
+        gate.verify_writes(&self.0)
+            .map_err(|e| e.to_string())?
+            .commit(|permit, entry| {
+                files.before_write(&entry.write.path);
+                entry.write.apply(permit).map_err(|e| e.to_string())
+            })
     }
 }
