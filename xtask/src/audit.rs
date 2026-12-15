@@ -100,6 +100,7 @@ const VALUES: &[&str] = &[
     "quantifier_bounds",
     "sorted_domains",
     "hostile_text",
+    "lazy_filter_errors",
 ];
 
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
@@ -145,9 +146,10 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/gen/src/cbor", &["cbor"]),
     ("crates/gen/src/cfg", &["config_props", "property_setup"]),
+    ("crates/gen/src/compile", &["let_effects"]),
     (
         "crates/gen/src/const_eval",
-        &["fresh_constants", "argument_order"],
+        &["fresh_constants", "argument_order", "lazy_filter_errors"],
     ),
     (
         "crates/gen/src/direct_lir",
@@ -193,6 +195,7 @@ const RULES: &[(&str, &[&str])] = &[
             "quantifier_bounds",
             "sorted_domains",
             "hostile_text",
+            "lazy_filter_errors",
         ],
     ),
     (
@@ -304,7 +307,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
     (
         "crates/interp/src/action",
-        &["assigned", "composition", "multiplicity"],
+        &["assigned", "composition", "multiplicity", "let_effects"],
     ),
     (
         "crates/interp/src/builtins",
@@ -315,7 +318,21 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/interp/src/diag",
         &["assert_error_text", "tlc_module_errors"],
     ),
-    ("crates/interp/src/eval", VALUES),
+    (
+        "crates/interp/src/eval",
+        &[
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+            "stored_sets",
+            "trace_validation",
+            "quantifier_bounds",
+            "sorted_domains",
+            "hostile_text",
+            "lazy_filter_errors",
+            "let_effects",
+        ],
+    ),
     ("crates/interp/src/formats", VALUES),
     (
         "crates/interp/src/fp64",
@@ -465,6 +482,7 @@ const RULES: &[(&str, &[&str])] = &[
             "effect_order",
             "speculative",
             "print_order",
+            "let_effects",
         ],
     ),
     ("src/generator", &["generator_record", "startup_errors"]),
@@ -729,6 +747,11 @@ mod tests {
             ("crates/value/src/cbor.rs", "cbor"),
             ("crates/value/src/cbor/runtime.rs", "cbor"),
             ("crates/tableau/src/product.rs", "liveness_atoms"),
+            ("crates/gen/src/compile.rs", "let_effects"),
+            ("crates/gen/src/const_eval.rs", "lazy_filter_errors"),
+            ("crates/interp/src/action.rs", "let_effects"),
+            ("crates/interp/src/eval.rs", "let_effects"),
+            ("src/effects.rs", "let_effects"),
             ("src/effects.rs", "runtime_effects"),
             ("src/outcome.rs", "stop_totals"),
             ("src/zero_rustc/jit.rs", "trace_rebuild"),
@@ -759,6 +782,7 @@ mod tests {
     fn every_declared_module_has_a_rule_and_an_exact_file_match() {
         let inventory = inventory();
         let mut reached = BTreeSet::new();
+        let mut reached_from_source = BTreeSet::new();
         for &(prefix, names) in RULES {
             let (dir, stem) = prefix.rsplit_once('/').unwrap_or(("", prefix));
             let example = fs::read_dir(root().join(dir))
@@ -768,15 +792,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("no file for {prefix}"));
             let relative = format!("{prefix}{}", &example[stem.len()..]);
             let selected = inventory.select([Change::Deleted(&relative)]).unwrap();
+            let is_source = prefix.starts_with("src/")
+                || prefix.starts_with("crates/")
+                || prefix == "Cargo."
+                || prefix == "build.rs";
             for &name in names {
                 assert!(selected.contains(name), "{prefix} did not select {name}");
                 reached.insert(name);
+                if is_source {
+                    reached_from_source.insert(name);
+                }
             }
         }
-        assert_eq!(
-            reached,
-            inventory.modules.values().map(String::as_str).collect()
-        );
+        let all_declared: BTreeSet<&str> = inventory.modules.values().map(String::as_str).collect();
+        assert_eq!(reached, all_declared);
+        let mut expected_from_source = all_declared;
+        expected_from_source.remove("unfiltered_guard");
+        assert_eq!(reached_from_source, expected_from_source);
+        // keep stage and eval in sync with shared value modules
+        for path in ["crates/gen/src/stage.rs", "crates/interp/src/eval.rs"] {
+            let selected = inventory.select([Change::Present(path)]).unwrap();
+            for &name in VALUES {
+                assert!(selected.contains(name), "{path} missing {name}");
+            }
+        }
         for (file, name) in &inventory.modules {
             assert_eq!(
                 inventory.select([Change::Present(file)]).unwrap(),
@@ -837,7 +876,7 @@ mod tests {
                 .map(Change::Present),
             )
             .unwrap();
-        assert!(selected.len() <= 16, "{selected:?}");
+        assert!(selected.len() <= 20, "{selected:?}");
         for name in [
             "membership",
             "membership_eval",
@@ -847,6 +886,8 @@ mod tests {
             "quantifier_bounds",
             "sorted_domains",
             "hostile_text",
+            "lazy_filter_errors",
+            "let_effects",
         ] {
             assert!(selected.contains(name), "{name}");
         }
