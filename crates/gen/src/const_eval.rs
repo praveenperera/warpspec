@@ -3221,7 +3221,6 @@ impl Builtins {
             ("Json!ndJsonSerialize", [Value::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
             ("Json!JsonDeserialize", [Value::Str(p)]) => self.json_deserialize(p),
             ("Json!ndJsonDeserialize", [Value::Str(p)]) => self.nd_json_deserialize(p),
-            // the CSV writers deep-normalize their argument, so how it is held does not matter
             ("CSV!CSVWrite", [Value::Str(t), v, Value::Str(p)]) => self.csv_write(t, v, p),
             ("CSV!CSVWriteRecord", [r, Value::Str(d), Value::Bool(h), Value::Str(p)]) => {
                 self.csv_write_record(r, d, *h, p)
@@ -3293,8 +3292,9 @@ impl Builtins {
 
     fn community_method(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
         let method = JavaOverride::qualified(op)?;
-        warpspec_value::stdlib::community_method(method, args, self.order.budget())
-            .map(|result| result.and_then(crate::univ::Record::for_layout))
+        warpspec_value::stdlib::community_method(method, args, self.order.budget()).map(|result| {
+            result.and_then(|value| crate::univ::Record::for_layout(&value, &self.order))
+        })
     }
 
     fn set_to_seq(&self, s: &Value) -> R<Value> {
@@ -3908,43 +3908,61 @@ impl Builtins {
         Ok(v)
     }
 
-    // CSV normalizes nested values before printing. Computed strings in tuple slots
-    // and function images need no rank unless a surrounding collection compares them
-    fn require_csv_order(&self, v: &Value) -> R<()> {
+    // staged sets already have an index, even if TLC fails to sort them for printing
+    fn require_print_order(&self, v: &Value, held: &HeldFields) -> R<()> {
+        let visit = |x: &Value| self.require_print_order(x, held);
         match v {
-            Value::Seq(xs, _) => xs.iter().try_for_each(|x| self.require_csv_order(x)),
+            Value::Seq(xs, _) => xs.iter().try_for_each(visit),
             Value::Rec(fs, _) => {
                 self.order
                     .fields(&fs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())
-                    .ok_or("CSV record has unknown TLC field order")?;
-                fs.iter().try_for_each(|(_, x)| self.require_csv_order(x))
+                    .ok_or("record has unknown TLC field order")?;
+                if fs.len() > 1 && matches!(held, HeldFields::Unknown) {
+                    let fields = self.printed(|p| record_in_order(v, fs, Some(p), held))?;
+                    if fields
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .ne(fs.iter().map(|(n, _)| n.as_str()))
+                    {
+                        return Err(
+                            "a record whose original field order differs from its staged order"
+                                .into(),
+                        );
+                    }
+                }
+                fs.iter().try_for_each(|(_, x)| visit(x))
             }
             Value::Fun(kv, _) => {
                 self.order
                     .members(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>())
-                    .ok_or("CSV function has unknown TLC domain order")?;
+                    .ok_or("function has unknown TLC domain order")?;
                 for (k, x) in kv.iter() {
-                    self.require_csv_order(k)?;
-                    self.require_csv_order(x)?;
+                    // FcnRcdValue.deepNormalize visits only the images
+                    self.require_print_order(k, HeldFields::UNKNOWN)?;
+                    visit(x)?;
                 }
                 Ok(())
             }
             Value::Set(xs) => {
+                if crate::stage::sort_stops(xs, &self.order) {
+                    return Err(warpspec_value::Fault::eval(format!(
+                        "Cannot compare the members of {v} while printing"
+                    )));
+                }
                 self.order.require_order(xs)?;
-                xs.iter().try_for_each(|x| self.require_csv_order(x))
+                xs.iter().try_for_each(visit)
             }
             Value::Lazy(_) if !names_known(v, &self.order) => {
-                Err("CSV set has unknown TLC member order".into())
+                Err("set has unknown TLC member order".into())
             }
             _ => Ok(()),
         }
     }
 
     /// CSVWrite: `template` formatted with the values of `v`, each as TLC prints it, appended
-    /// as a line. TLC deep-normalizes `v` first (`CSV.write`), so every record in it, also
-    /// one built right there, lists its fields in TLC's order of names
+    /// as a line after TLC deep-normalizes the sequence
     fn csv_write(&mut self, template: &str, v: &Value, path: &str) -> R<Value> {
-        self.require_csv_order(v)?;
+        self.require_print_order(v, HeldFields::NORMALIZED)?;
         let line = formats::csv_write(template, v, self.order.budget())?;
         self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
         Ok(Value::Bool(true))
@@ -3955,7 +3973,7 @@ impl Builtins {
     /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
     /// TLC's order of names, which `record_fields` keeps
     fn csv_write_record(&mut self, r: &Value, delim: &str, headers: bool, path: &str) -> R<Value> {
-        self.require_csv_order(r)?;
+        self.require_print_order(r, HeldFields::NORMALIZED)?;
         let text = formats::csv_write_record(r, delim, headers, self.order.budget())?;
         self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
         Ok(Value::Bool(true))
@@ -4092,7 +4110,10 @@ impl Builtins {
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| match v {
                     Value::Str(s) => Ok((k, s.to_string())),
-                    v => Ok((k, self.held_string(&v, HeldFields::UNKNOWN)?)),
+                    v => {
+                        self.require_print_order(&v, HeldFields::UNKNOWN)?;
+                        Ok((k, self.tlc_string_strict(&v, HeldFields::UNKNOWN)?))
+                    }
                 })
                 .collect::<R<_>>()?,
         };

@@ -64,6 +64,31 @@ fn zero_based_sequences_and_init_domains_pack_as_maps() {
 }
 
 #[test]
+fn empty_bags_have_a_listed_domain_even_from_empty_intervals() {
+    let dir = inline_model(
+        "EmptyBags",
+        r"EXTENDS Integers, Bags
+VARIABLE net
+Init == net = [i \in 0..1 |-> IF i = 0 THEN EmptyBag ELSE SetToBag(2..1)]
+Next == net' = net
+Inv == DOMAIN net[0] = {} /\ DOMAIN net[1] = {}
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let result = run_model(
+        &dir,
+        r#"mod model;
+use model::*;
+fn main() {
+    assert_eq!(INIT.len(), 1);
+    println!("{}", invariants_hold(&INIT[0], &Params));
+}
+"#,
+    );
+    assert_eq!(result.trim(), "0");
+}
+
+#[test]
 fn bags_widen_their_keys_from_next() {
     let src = generate_and_build("MapBag.tla", "MapBag.cfg");
     // Init gives keys "a" and "b"; Send stores "c"

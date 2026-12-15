@@ -419,14 +419,10 @@ fn unbuilt_string_functions_keep_their_domain() {
 #[test]
 fn subset_and_sequence_listings_preserve_order_and_remove_duplicates() {
     let xs = tuple(vec![Int(1), Int(1)]);
-    assert_eq!(
-        stdlib::all_sub_seqs(&xs, B).unwrap(),
-        set(vec![Value::empty_seq(), tuple(vec![Int(1)]), xs.clone()])
-    );
-    assert_eq!(
-        stdlib::suffixes(&xs, B).unwrap(),
-        stdlib::all_sub_seqs(&xs, B).unwrap()
-    );
+    let expected = [Value::empty_seq(), tuple(vec![Int(1)]), xs.clone()];
+    for result in [stdlib::all_sub_seqs(&xs, B), stdlib::suffixes(&xs, B)] {
+        assert_eq!(&result.unwrap().members(B).unwrap()[..], &expected);
+    }
     assert!(stdlib::contains_in_seq(&xs, &Int(1), B).unwrap());
     let short = stdlib::remove_first(&xs, &Int(1), B).unwrap();
     assert!(stdlib::is_prefix(&short, &xs, B).unwrap());
@@ -582,10 +578,10 @@ fn symbolic_membership_and_fingerprint_listing() {
     let small = lazy(Lazy::Perms(lazy(Lazy::Interval(1, 2))));
     assert_eq!(
         small.normalized(B).unwrap(),
-        set(vec![
+        Value::set_sorted(Items::small(vec![
             tuple(vec![Int(1), Int(2)]),
             tuple(vec![Int(2), Int(1)])
-        ])
+        ]))
     );
     assert!(
         warpspec_value::subseteq(
@@ -955,10 +951,11 @@ fn permutations_compare_domains_first_and_union_grows_a_bounded_listing() {
     ] {
         assert!(matches!(stdlib::union(outer, b), Err(Fault::Eval(_))));
     }
-    assert_eq!(
-        stdlib::union(set(vec![p.clone()]), b).unwrap(),
-        p.force(b).unwrap()
-    );
+    let union = stdlib::union(set(vec![p.clone()]), b).unwrap();
+    let expected = [tuple(vec![Int(1), Int(2)]), tuple(vec![Int(2), Int(1)])];
+    for result in [union, p.force(b).unwrap()] {
+        assert_eq!(&result.members(b).unwrap()[..], &expected);
+    }
     let xs = Items::small((1..=11).map(Int).collect());
     let diff = Value::unreduced_walk(
         xs,
@@ -2127,6 +2124,21 @@ fn sorted_search_forces_the_incoming_function_before_a_model_value() {
             "Attempted to compute the number of elements in the overridden value Nat."
         );
     }
+}
+
+#[test]
+fn membership_uses_the_stored_function_as_receiver_until_listing() {
+    let i = Interner::default();
+    let record = |n| Value::rec(vec![(i.atom("a"), Int(n))], B).unwrap();
+    let pair = |n| tuple(vec![Int(n), Int(n + 1)]);
+    let union = |a, b| stdlib::cup(set(vec![a]), set(vec![b]), B).unwrap();
+    let records = union(record(1), record(2));
+    let tuples = union(pair(1), pair(2));
+    assert!(member(&pair(1), &records, B).unwrap_err().is_tlc_error());
+    assert!(!member(&record(1), &tuples, B).unwrap());
+    assert!(!member(&record(1), &tuples, B).unwrap());
+    let nested = union(records.clone(), union(record(1), record(3)));
+    assert!(member(&tuples, &nested, B).unwrap_err().is_tlc_error());
 }
 
 #[test]

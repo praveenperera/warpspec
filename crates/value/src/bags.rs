@@ -36,7 +36,8 @@ fn operands(
     ))
 }
 
-fn integer(v: &Value) -> R<i32> {
+/// A bag count must fit TLC's signed Java integer before arithmetic
+pub fn integer(v: &Value) -> R<i32> {
     i32::try_from(v.as_int()?)
         .map_err(|_| Fault::unsupported("bag multiplicity outside TLC's integers"))
 }

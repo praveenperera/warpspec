@@ -2,6 +2,7 @@
 
 use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_value::LazySet;
+use warpspec_value::bags;
 use warpspec_value::draw::DrawCall;
 use warpspec_value::integer::{Division, power};
 use warpspec_value::stdlib::ModelUpdate;
@@ -367,11 +368,11 @@ impl<'p> Machine<'p> {
         }
         let mut result = Vec::new();
         for (key, count) in a {
-            let mut n = count.as_int()? as i32;
+            let mut n = bags::integer(&count)?;
             for (other, value) in &b {
                 budget.tick()?;
                 if value::eq(&key, other, budget)? {
-                    n = n.wrapping_sub(value.as_int()? as i32);
+                    n = n.wrapping_sub(bags::integer(value)?);
                     break;
                 }
             }

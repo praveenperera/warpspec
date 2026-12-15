@@ -757,7 +757,12 @@ impl LazySet {
 
     // normalization changes the representation of the same TLC object
     fn normalized(&self, set: Lazy) -> Self {
-        Self::with_source(set, self.source(), self.0.listing.clone())
+        Self(Rc::new(LazyObject {
+            order: self.0.order.clone(),
+            set,
+            source: Cell::new(self.source()),
+            listing: self.0.listing.clone(),
+        }))
     }
 
     /// Whether two handles refer to the same TLC object
@@ -1167,11 +1172,6 @@ impl Value {
         for x in &mut xs {
             budget.tick()?;
             normalize_in_place(x, storage)?;
-        }
-        // even a singleton function literal uses equals before listing, which
-        // checks interval keys differently from binary search via compareTo
-        if matches!(xs.as_slice(), [x] if x.is_fcn()) {
-            return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
         }
         if sort_concrete(&mut xs, budget)? {
             Ok(Self::Set(budget.items(xs)?))
@@ -3718,10 +3718,8 @@ pub(crate) fn concrete(v: &Value) -> bool {
         Value::Model(m) => model_type(m).is_some(),
         Value::Lazy(_) | Value::LazyFun(_) => false,
         Value::Set(xs) => xs.iter().all(concrete),
-        _ if v.normalization() != crate::Normalization::Normalized => false,
-        Value::Seq(xs, _) => xs.iter().all(concrete),
-        Value::Rec(fs, _) => fs.iter().all(|(_, v)| concrete(v)),
-        Value::Fun(kv, _) => kv.iter().all(|(k, v)| concrete(k) && concrete(v)),
+        // a literal asks member.equals(probe), a listed set asks probe.compareTo(member)
+        Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => false,
     }
 }
 

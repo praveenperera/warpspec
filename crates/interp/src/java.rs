@@ -411,9 +411,6 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
     -1
 }
 
-/// The line break Java's `System.lineSeparator` gives, which the CSV operators end lines with
-const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
-
 impl PendingWrite {
     fn pending(&self) -> file::Write<'_> {
         file::Write {
@@ -522,12 +519,16 @@ impl<'p> Machine<'p> {
                 | Java::ToJsonArray
                 | Java::ToJsonObject
                 | Java::JsonSerialize
-                | Java::NdJsonSerialize
-                | Java::CsvWrite,
+                | Java::NdJsonSerialize,
                 vs,
             ) => vs
                 .iter()
                 .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
+            (Java::CsvWrite, [_, v, _]) | (Java::CsvWriteRecord, [v, ..])
+                if v.has_opaque_lazy() || crate::value::holds_record_key(v) =>
+            {
+                self.record_order_holds(&op.name(), v)?;
+            }
             (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars, _), ..]) => {
                 vars.iter()
                     .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?
@@ -1437,14 +1438,7 @@ impl<'p> Machine<'p> {
     /// CSVWrite: the sequence's members, each as TLC prints it, formatted into the template
     /// and appended as a line
     fn csv_write(&self, template: &str, v: &Value, path: &Atom) -> R<Value> {
-        let Some(xs) = self.to_tuple(v)? else {
-            return Err(Fault::eval(format!(
-                "CSVWrite of {v}, which is not a sequence"
-            )));
-        };
-        let params: Vec<String> = xs.iter().map(Value::to_string).collect();
-        let mut line = formats::java_format(template, &params)?;
-        line.push_str(NL);
+        let line = formats::csv_write(template, v, self.budget())?;
         self.write_file(Java::CsvWrite, path, line.into_bytes())?;
         Ok(Value::TRUE)
     }
@@ -1452,24 +1446,7 @@ impl<'p> Machine<'p> {
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
     /// each as TLC prints it, joined by `delim`, appended as lines in TLC's order of the names
     fn csv_write_record(&self, r: &Value, delim: &str, headers: bool, path: &Atom) -> R<Value> {
-        let fields: Vec<(Atom, Value)> = match concrete_function(r, self.budget())?.as_ref() {
-            Value::Rec(fs, _) => fs.to_vec(),
-            Value::Seq(xs, _) if xs.is_empty() => Vec::new(),
-            _ => {
-                return Err(Fault::eval(format!(
-                    "CSVWriteRecord of {r}, which is not a record"
-                )));
-            }
-        };
-        let mut text = String::new();
-        if headers {
-            let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
-            text.push_str(&names.join(delim));
-            text.push_str(NL);
-        }
-        let vals: Vec<String> = fields.iter().map(|(_, v)| v.to_string()).collect();
-        text.push_str(&vals.join(delim));
-        text.push_str(NL);
+        let text = formats::csv_write_record(r, delim, headers, self.budget())?;
         self.write_file(Java::CsvWriteRecord, path, text.into_bytes())?;
         Ok(Value::TRUE)
     }
@@ -1684,11 +1661,11 @@ impl<'p> Machine<'p> {
                 .map(|(k, v)| {
                     let v = match v {
                         Value::Str(s) => s.as_str().to_string(),
-                        v => v.to_string(),
+                        v => v.to_tla_string(self.budget())?,
                     };
-                    (k.as_str().to_string(), v)
+                    Ok((k.as_str().to_string(), v))
                 })
-                .collect(),
+                .collect::<R<_>>()?,
             Some(Value::Seq(xs, _)) if xs.is_empty() => Vec::new(),
             Some(e) => {
                 return Err(Fault::eval(format!(

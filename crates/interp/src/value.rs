@@ -22,6 +22,17 @@ pub(crate) fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&LazySet)) {
     });
 }
 
+/// Function keys keep their original field order when TLC deep-normalizes the images
+pub(crate) fn holds_record_key(v: &Value) -> bool {
+    let mut found = false;
+    visit_values(v, &mut |v| {
+        if let Value::Fun(graph, _) = v {
+            found |= graph.iter().any(|(key, _)| holds_multi_field_record(key));
+        }
+    });
+    found
+}
+
 /// Check the original fields before TLC's unquoted record syntax loses their boundaries
 pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
     let mut result = Ok(());

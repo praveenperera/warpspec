@@ -2779,6 +2779,25 @@ fn subset_filter_reads_only_members() {
     );
 }
 
+#[test]
+fn subsequences_are_staged_at_startup_and_in_invariants() {
+    let main = r#"EXTENDS SequencesExt, FiniteSets
+VARIABLE x
+ASSUME <<>> \in AllSubSeqs(<<>>)
+ASSUME Cardinality(AllSubSeqs(<<>>)) = 1
+Init == x = 1 /\ <<1>> \in AllSubSeqs(<<1, 2>>)
+Next == x' = x
+Inv == <<>> \in AllSubSeqs(<<>>)"#;
+    let (model, _) = compile_model(
+        "subsequence_members",
+        &[("Main", main)],
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    assert_eq!((model.init.len(), model.init_generated), (1, 1));
+    assert!(model.init_error.is_none());
+}
+
 /// TLC's constant Tail and SubSeq: an empty SubSeq range is <<>> whatever its bounds,
 /// while Tail(<<>>) and a nonempty range outside 1..Len(s) fail an ASSUME that reaches
 /// them and leave one whose IF never takes them checked

@@ -64,6 +64,85 @@ fn read(d: &Path, f: &str) -> String {
 const TIER0: &str = "tests/specs/tier0";
 
 #[test]
+fn formatting_must_succeed_before_writing_or_starting_a_process() {
+    // TLC raises an evaluation error from Init and an assumption error at startup
+    let cases = [
+        (
+            "CSV",
+            r#"Init == x = CSVWrite("%1$s", <<{1,"a"}>>, "out.csv")"#,
+            75,
+        ),
+        (
+            "CSV",
+            r#"Init == x = CSVWriteRecord([k |-> {1,"a"}], ",", TRUE, "out.csv")"#,
+            75,
+        ),
+        (
+            "CSV, TLC",
+            r#"Init == x = 1
+ASSUME CSVWrite("%1$s", <<({1,"a"} :> 0)>>, "out.csv")"#,
+            10,
+        ),
+        (
+            "IOUtils",
+            r#"Init == x = 1
+ASSUME IOEnvExec([K |-> {1,"a"}], <<"touch", "ran">>).exitValue = 0"#,
+            10,
+        ),
+        // a function key retains its original field order through deep normalization
+        (
+            "CSV, TLC",
+            r#"Init == x = 1
+ASSUME [aa_first |-> 0] = [aa_first |-> 0]
+ASSUME CSVWrite("%1$s", <<([zz_second |-> 1, aa_first |-> 2] :> 0)>>, "out.csv")"#,
+            1,
+        ),
+        (
+            "CSV, TLC",
+            r#"Init == x = 1
+ASSUME [aa_first |-> 0] = [aa_first |-> 0]
+ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FALSE, "out.csv")"#,
+            1,
+        ),
+    ];
+    for (modules, body, expected) in cases {
+        for backend in ["interp", "auto", "jit"] {
+            let d = tempfile::tempdir().unwrap();
+            let spec = format!(
+                "---- MODULE Main ----\nEXTENDS {modules}\nVARIABLE x\n{body}\nNext == x' = x\n====\n"
+            );
+            std::fs::write(d.path().join("Main.tla"), spec).unwrap();
+            std::fs::write(d.path().join("Main.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+            let out = check(d.path(), "Main", &[], &["--cpu-backend", backend, "--json"]);
+            let report = json(&out);
+            // compiled search refuses file writes and arguments it cannot stage
+            let code = if backend == "jit" && modules.contains("CSV") {
+                1
+            } else {
+                expected
+            };
+            assert_eq!(out.status.code(), Some(code), "{backend} {body}: {report}");
+            if code == 1 {
+                assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+            } else {
+                assert_eq!(
+                    report["error"]["kind"],
+                    if code == 75 {
+                        "init_evaluation"
+                    } else {
+                        "assumption"
+                    },
+                    "{report}"
+                );
+            }
+            for path in ["out.csv", "ran"] {
+                assert!(!d.path().join(path).exists(), "{backend} {body}: {path}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cold_check_declines_writes_and_the_compiled_check_makes_each_once() {
     let d = workdir(TIER0, "IoWrites", |_| {});
     let out = check(d.path(), "IoWrites", &[], &["--json"]);

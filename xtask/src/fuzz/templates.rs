@@ -387,7 +387,24 @@ fn continued_deadlock(rng: &mut Rng) -> TextSpec {
 
 fn community_io(rng: &mut Rng) -> TextSpec {
     let n = rng.range(1, 999);
-    let (module, effect, feature) = match rng.below(12) {
+    let (module, effect, feature) = match rng.below(15) {
+        14 => (
+            "CSV",
+            format!(r#"CSVWrite("%1$s", <<{{{n}, "a"}}>>, "effects.csv")"#),
+            "csv_comparison",
+        ),
+        13 => (
+            "CSV",
+            format!(
+                r#"[a |-> 0] = [a |-> 0] /\ CSVWriteRecord([k |-> ([z |-> {n}, a |-> 2] :> 0)], ",", FALSE, "effects.csv")"#
+            ),
+            "csv_record_key",
+        ),
+        12 => (
+            "IOUtils",
+            format!(r#"IOEnvExec([K |-> {{{n}, "a"}}], <<"touch", "ran">>).exitValue = 0"#),
+            "environment_comparison",
+        ),
         11 => {
             return small_case(
                 ", IOUtils, Json",
@@ -1889,7 +1906,14 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["subseq"]);
     if rng.chance(1, 6) {
         features.insert("subsequence_argument");
-        let argument = rng.pick(&["[a |-> 1]", "FALSE", "{}", "<<1, 1>>"]);
+        let argument = rng.pick(&[
+            "[a |-> 1]",
+            "FALSE",
+            "{}",
+            "<<1, 1>>",
+            "<<>>",
+            r#"<<1, "a">>"#,
+        ]);
         return TextSpec {
             module: format!(
                 "---- MODULE {MODULE} ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == AllSubSeqs({argument}) /= {{}}\n====\n"
@@ -2354,6 +2378,22 @@ ASSUME Stop"#,
 /// instead tests a filter whose predicate can only read a field after a tag guard
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
+    if rng.chance(1, 10) {
+        features.insert("function_membership");
+        let test = rng.pick(&[
+            r"<<1, 2>> \in ({[a |-> 1]} \cup {[a |-> 2]})",
+            r"[a |-> 1] \in ({<<1, 2>>} \cup {<<2, 3>>})",
+            r"<<1, 2>> \in {[a |-> i] : i \in {1, 2}}",
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!("VARIABLE x\nInit == x = ({test})\nNext == UNCHANGED x\n"),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     let steps = rng.range(2, 4);
     let (init, init_feature) = match rng.below(4) {
         0 => ("{}", "init_empty"),
@@ -3169,6 +3209,9 @@ mod tests {
                 &[
                     "csv",
                     "csv_record",
+                    "csv_comparison",
+                    "csv_record_key",
+                    "environment_comparison",
                     "json",
                     "cbor",
                     "cbor_mixed_set",
@@ -3388,6 +3431,7 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "function_membership",
                     "variant_domain",
                     "guarded_filter",
                     "init_empty",

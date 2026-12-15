@@ -35,21 +35,73 @@ pub(crate) enum RecordMode<'a> {
 }
 
 impl Record {
-    /// Keep non-identifier string domains as functions throughout staging and decoding
-    pub(crate) fn for_layout(value: Value) -> R<Value> {
-        if let Value::Rec(fields, RecordForm::Function) = &value
-            && fields.iter().any(|(name, _)| !Self::accepts(name))
-        {
-            let graph = fields
-                .iter()
-                .map(|(key, image)| (Value::Str(key.clone()), image.clone()))
-                .collect();
-            return Ok(Value::Fun(
-                fields.updated(graph, Budget::OUTSIDE_EVAL)?,
-                Dom::Listed,
-            ));
-        }
-        Ok(value)
+    /// Convert shared operator results to staged sets and keep non-name domains as functions
+    pub(crate) fn for_layout(value: &Value, order: &TlcOrder) -> R<Value> {
+        let b = order.budget();
+        let convert = |v: &Value| Self::for_layout(v, order);
+        Ok(match value {
+            Value::Rec(fields, RecordForm::Function)
+                if fields.iter().any(|(name, _)| !Self::accepts(name)) =>
+            {
+                let graph = b.try_collect(
+                    fields
+                        .iter()
+                        .map(|(key, image)| Ok((Value::Str(key.clone()), convert(image)?))),
+                )?;
+                Value::Fun(fields.updated(graph, b)?, Dom::Listed)
+            }
+            Value::Rec(fs, form) => {
+                let entries =
+                    b.try_collect(fs.iter().map(|(k, v)| Ok((k.clone(), convert(v)?))))?;
+                Value::Rec(fs.updated(entries, b)?, *form)
+            }
+            Value::Fun(graph, dom) => {
+                let entries =
+                    b.try_collect(graph.iter().map(|(k, v)| Ok((convert(k)?, convert(v)?))))?;
+                Value::Fun(graph.updated(entries, b)?, *dom)
+            }
+            Value::Seq(xs, dom) => {
+                Value::Seq(xs.updated(b.try_collect(xs.iter().map(convert))?, b)?, *dom)
+            }
+            Value::Set(xs) => Value::Set(xs.updated(b.try_collect(xs.iter().map(convert))?, b)?),
+            Value::Lazy(set) => order.tracker.describe(match &**set {
+                // staging stores a canonical index even when TLC searches the literal
+                // linearly. Consumers check for comparison faults when TLC lists it
+                Lazy::Unreduced(xs, _, Origin::Enum) => {
+                    let members = b.try_collect(xs.iter().map(convert))?;
+                    order.require_order(&members)?;
+                    return Ok(order.tracker.stage_set(members));
+                }
+                Lazy::Cap(..)
+                | Lazy::Unreduced(..)
+                | Lazy::Held(..)
+                | Lazy::Filter(..)
+                | Lazy::FailedFilter(..) => {
+                    return Err(Fault::unsupported("an interpreter set in a compiled value"));
+                }
+                // a symbolic set can itself contain a function with non-name keys
+                Lazy::Perms(v) => Lazy::Perms(convert(v)?),
+                Lazy::Subset(v) => Lazy::Subset(convert(v)?),
+                Lazy::Seq(v) => Lazy::Seq(convert(v)?),
+                Lazy::Union(v) => Lazy::Union(convert(v)?),
+                Lazy::FunSet(a, b) => Lazy::FunSet(convert(a)?, convert(b)?),
+                Lazy::Cup(a, b, listed) => Lazy::Cup(convert(a)?, convert(b)?, listed.clone()),
+                Lazy::Diff(a, b) => Lazy::Diff(convert(a)?, convert(b)?),
+                Lazy::RecSet(fs) => Lazy::RecSet(
+                    b.try_collect(fs.iter().map(|(k, v)| Ok((k.clone(), convert(v)?))))?,
+                ),
+                Lazy::Product(xs) => Lazy::Product(b.try_collect(xs.iter().map(convert))?),
+                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Interval(..) => {
+                    (**set).clone()
+                }
+            }),
+            Value::LazyFun(_) => {
+                return Err(Fault::unsupported(
+                    "an interpreter function in a compiled value",
+                ));
+            }
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => value.clone(),
+        })
     }
 
     /// Whether a function on this key can share the compiled record representation
@@ -91,7 +143,7 @@ impl Record {
         Ok(Value::record_entries(fs))
     }
 }
-use warpspec_value::{Atom, Budget, Dom, Items, RecordForm};
+use warpspec_value::{Atom, Budget, Dom, Items, Origin, RecordForm};
 pub use warpspec_value::{Lazy, Value, flat_comparable};
 fn entries<T>(xs: Vec<T>) -> Items<T> {
     Budget::OUTSIDE_EVAL
@@ -2741,6 +2793,26 @@ mod tests {
         assert!(!union.finite().unwrap());
         assert!(union.tlc_size().unwrap_err().is_tlc_error());
         assert_eq!(union.brief(), "UNION {Nat}");
+    }
+
+    #[test]
+    fn a_nested_string_function_keeps_non_identifier_keys() {
+        let ord = TlcOrder::new(vec!["0".into()]);
+        let key = ord.string("0".into());
+        let f = Value::fun(
+            vec![(key.clone(), Value::Int(7))],
+            super::Dom::Listed,
+            ord.budget(),
+        )
+        .unwrap();
+        let value = Value::tuple_entries(vec![f]);
+        let Value::Seq(xs, _) = super::Record::for_layout(&value, &ord).unwrap() else {
+            panic!("expected a tuple")
+        };
+        let Value::Fun(graph, super::Dom::Listed) = &xs[0] else {
+            panic!("expected a listed function")
+        };
+        assert_eq!(&graph[..], &[(key, Value::Int(7))]);
     }
 
     #[test]

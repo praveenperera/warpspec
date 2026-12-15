@@ -21980,7 +21980,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                     }
                 }
-                self.ev(cx, &scope, body)
+                let mut result = self.ev(cx, &scope, body)?;
+                // SetToBag converts the set to a SetEnumValue before building
+                // the function, so even an empty domain is known to be listed
+                if check == BagCheck::Set
+                    && let V::Map { repr, .. } = &mut result
+                {
+                    *repr = Repr::Listed;
+                }
+                Ok(result)
             }
             Intrinsic::CheckFold => {
                 let [
@@ -33676,7 +33684,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         self.order.require_order(&keys)?;
                         let combined =
                             warpspec_value::stdlib::override_function(f, g, self.order.budget())?;
-                        Some(crate::univ::Record::for_layout(combined)?)
+                        Some(crate::univ::Record::for_layout(&combined, &self.order)?)
                     } else {
                         None
                     };
