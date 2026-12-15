@@ -121,8 +121,13 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
     if !crate::is_reducible(&c) {
         return Ok(Value::Lazy(Lazy::cup(a, c).into()));
     }
-    let mut xs = b.vec_of(&a.members_for_enum(b)?)?;
-    b.check_set_size(xs.len() as u64)?;
+    // SetEnumValue.cup copies the left vector as written and only calls elements on the right
+    let left = match crate::set_enum_items(&a) {
+        Some(xs) => xs.clone(),
+        None => a.members_for_enum(b)?,
+    };
+    b.check_set_size(left.len() as u64)?;
+    let mut xs = b.vec_of(&left)?;
     for x in c.members_for_enum(b)?.iter() {
         b.tick()?;
         if !member(x, &a, b).map_err(Fault::demote_module)? {

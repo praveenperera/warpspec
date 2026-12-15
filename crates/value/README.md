@@ -76,3 +76,8 @@ PointOnLine checks argument types before reading coordinates. A missing
 coordinate is a module error. A coordinate of the wrong type is an
 evaluation error. ChiSquare accepts Java hexadecimal significances down
 to the smallest positive double and rejects repeated signs.
+
+Binary union copies the left enumeration in written order and enumerates
+the right operand. A symbolic permutation set has TLC's enumeration
+class before its items are stored. Use `Value::members` to obtain those
+items when `set_enum_items` returns `None`.

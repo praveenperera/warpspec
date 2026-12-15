@@ -1383,7 +1383,10 @@ impl<'p> Machine<'p> {
             if !matches!(m, Value::Set(_)) {
                 has_lazy = true;
             }
-            let inner = value::set_enum_items(m).expect("checked is_set_enum");
+            let inner = match value::set_enum_items(m) {
+                Some(xs) => xs.clone(),
+                None => m.members(budget)?,
+            };
             for x in inner.iter() {
                 budget.tick()?;
                 if matches!(x, Value::Lazy(_)) || x.needs_fingerprint_norm() {
@@ -1717,4 +1720,45 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
 /// enumeration, etc.), so `{} \in SUBSET 1` and `(SUBSET 1) = (SUBSET 1)` both succeed
 pub(crate) fn subset_of(s: Value) -> R<Value> {
     Ok(Value::Lazy(LazySet::new(Lazy::Subset(s))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::stack_for;
+    use crate::load::{LoadMode, Options, load};
+    use std::path::Path;
+
+    #[test]
+    fn big_union_lists_symbolic_permutations_under_the_machine_limit() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let options = Options {
+            max_set_size: 5,
+            ..Options::default()
+        };
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &options,
+            LoadMode::Simulate,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let union = |n| {
+            let base = Value::Lazy(Lazy::Interval(1, n).into());
+            let p = Value::Lazy(Lazy::Perms(base).into());
+            assert!(value::is_set_enum(&p));
+            assert!(value::set_enum_items(&p).is_none());
+            m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
+        };
+        assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");
+        assert!(
+            matches!(union(4), Err(Fault::Eval(msg)) if msg == "Attempted to construct a set with too many elements (>5).")
+        );
+    }
 }

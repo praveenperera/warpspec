@@ -2608,7 +2608,10 @@ pub fn is_set_enum(v: &Value) -> bool {
     set_enum_items(v).is_some()
 }
 
-/// The elements of `v` when TLC holds it as a `SetEnumValue` (sorted or unsorted)
+/// Stored elements of a TLC `SetEnumValue`, in sorted or written order
+///
+/// A symbolic [`Lazy::Perms`] satisfies [`is_set_enum`] before it has stored items.
+/// Use [`Value::members`] to list it when this returns `None`
 pub fn set_enum_items(v: &Value) -> Option<&Items<Value>> {
     match v {
         Value::Set(xs) => Some(xs),

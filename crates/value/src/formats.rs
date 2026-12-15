@@ -269,9 +269,16 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
             ))));
         }
         let m = u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16).ok()?;
+        // after the syntax check, only overflow can fail and the sign decides the limit
         let e = exp
             .parse::<i32>()
-            .ok()?
+            .unwrap_or_else(|_| {
+                if exp.starts_with('-') {
+                    i32::MIN
+                } else {
+                    i32::MAX
+                }
+            })
             .saturating_sub(i32::try_from(frac.len()).ok()?.saturating_mul(4));
         // the 52-bit mantissa cannot reach half the least subnormal below exponent -1126
         // keep both factors normal until the last multiply rounds to a subnormal
@@ -1557,6 +1564,11 @@ mod tests {
         assert_eq!(p(" 0.05 "), Some(0.05));
         assert_eq!(p("-1e2d"), Some(-100.0));
         assert_eq!(p("0x1.8p1"), Some(3.0));
+        assert_eq!(p("0x1p2147483648"), Some(f64::INFINITY));
+        assert_eq!(p("0x1p-2147483649"), Some(0.0));
+        assert_eq!(p("-0x1p+999999999999"), Some(f64::NEG_INFINITY));
+        assert_eq!(p("0x0p999999999999"), Some(0.0));
+        assert_eq!(p("0x1p999999999999x"), None);
         assert_eq!(p("-Infinity"), Some(f64::NEG_INFINITY));
         assert!(p("NaN").unwrap().is_nan());
         assert_eq!(p("inf"), None);

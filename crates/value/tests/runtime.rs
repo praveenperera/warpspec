@@ -1759,3 +1759,45 @@ fn clock_host_keys_fit_tlc_integers() {
         matches!(order(max+1), Err(Fault::Module(msg)) if msg == "TLC can't handle a number this big.\n2147483648")
     );
 }
+
+#[test]
+fn binary_union_copies_the_left_enumeration_before_listing_the_right() {
+    let mixed = set(vec![Int(1), Value::TRUE]);
+    let one = set(vec![Int(1)]);
+    for right in [
+        Value::empty_set(),
+        one.clone(),
+        lazy(Lazy::Interval(1, 1)),
+        lazy(Lazy::Interval(1, 0)),
+    ] {
+        let result = stdlib::cup(mixed.clone(), right, B).unwrap();
+        assert!(member(&Int(1), &result, B).unwrap());
+        assert_eq!(
+            warpspec_value::unsorted_enum(&result).unwrap().as_ref(),
+            &[Int(1), Value::TRUE]
+        );
+    }
+    assert!(matches!(
+        stdlib::cup(one, mixed.clone(), B),
+        Err(Fault::Sourced(_))
+    ));
+    assert!(matches!(
+        stdlib::cup(mixed, set(vec![Int(2)]), B),
+        Err(Fault::Sourced(_))
+    ));
+    let text = Value::Str(Interner::default().atom("a"));
+    let mixed = set(vec![Int(1), text.clone()]);
+    let result = stdlib::cup(Value::empty_set(), mixed.clone(), B).unwrap();
+    assert!(member(&Int(1), &result, B).unwrap());
+    assert!(matches!(
+        stdlib::cup(mixed, set(vec![text]), B),
+        Err(Fault::Sourced(_))
+    ));
+    let mut b = B;
+    b.max_set_size = 5;
+    let mut xs = vec![Int(1), Value::TRUE];
+    xs.extend((2..=10).map(Int));
+    assert!(
+        matches!(stdlib::cup(set(xs),Value::empty_set(),b),Err(Fault::Eval(msg)) if msg == "Attempted to construct a set with too many elements (>5).")
+    );
+}
