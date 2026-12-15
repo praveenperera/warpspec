@@ -25,6 +25,7 @@
 
 pub mod bags;
 pub mod cbor;
+mod diagnostic;
 pub mod draw;
 pub mod error;
 pub mod formats;

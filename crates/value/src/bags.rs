@@ -3,6 +3,8 @@ use crate::{
     Budget, Dom, Fault, Normalization, R, Value, eq, fun_sorted, module_argument, tlc_enumerable,
 };
 
+use crate::diagnostic::{Method, Position, argument};
+
 type Graph = Vec<(Value, Value)>;
 
 fn graph(op: &str, v: &Value, b: Budget<'_>) -> R<Graph> {
@@ -11,19 +13,32 @@ fn graph(op: &str, v: &Value, b: Budget<'_>) -> R<Graph> {
 }
 
 // both conversions precede the first argument check in the Java methods
-fn operands(op: &str, left: &Value, right: &Value, b: Budget<'_>) -> R<(Graph, Graph)> {
+fn operands(op: Method, left: &Value, right: &Value, b: Budget<'_>) -> R<(Graph, Graph)> {
     let lhs = left.fcn_entries(b)?;
     let rhs = right.fcn_entries(b)?;
-    let invalid = |v: &Value| module_argument(op, "a function with a finite domain", v, b);
+    let invalid = |pos, v: &Value| {
+        if matches!(op, Method::BagDiff) {
+            argument(pos, "(-)", "bag", v, b)
+        } else {
+            module_argument("\\sqsubseteq", "a function with a finite domain", v, b)
+        }
+    };
     Ok((
-        lhs.ok_or_else(|| invalid(left))?,
-        rhs.ok_or_else(|| invalid(right))?,
+        lhs.ok_or_else(|| invalid(Position::First, left))?,
+        rhs.ok_or_else(|| invalid(Position::Second, right))?,
     ))
 }
 
 fn integer(v: &Value) -> R<i32> {
     i32::try_from(v.as_int()?)
         .map_err(|_| Fault::unsupported("bag multiplicity outside TLC's integers"))
+}
+
+fn cast_count(method: Method, v: &Value) -> R<i32> {
+    match v {
+        Value::Int(_) => integer(v),
+        _ => Err(method.cast(v)),
+    }
 }
 
 fn add(x: i32, y: i32) -> R<Value> {
@@ -63,16 +78,16 @@ pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     Ok(Value::Int(total.into()))
 }
 
-fn lookup(op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
+fn lookup(method: Method, op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
     // the Java override dereferences null before it can format an invalid operand
     let entries = v
         .fcn_entries(b)?
-        .ok_or_else(|| Fault::module(format!("{op} requires a function")))?;
+        .ok_or_else(|| method.null(r#"Cannot read field "values" because "fcn" is null"#))?;
     for (k, count) in entries {
         b.tick()?;
         if eq(key, &k, b)? {
             if !matches!(count, Value::Int(_)) {
-                return Err(module_argument(op, "a bag", v, b));
+                return Err(argument(Position::Second, op, "bag", v, b));
             }
             return integer(&count);
         }
@@ -82,20 +97,20 @@ fn lookup(op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
 
 /// CopiesIn reads only the first matching count, even if it is negative
 pub fn copies_in(key: &Value, v: &Value, b: Budget<'_>) -> R<Value> {
-    lookup("CopiesIn", key, v, b).map(|n| Value::Int(n.into()))
+    lookup(Method::CopiesIn, "CopiesIn", key, v, b).map(|n| Value::Int(n.into()))
 }
 
 /// BagIn tests for a strictly positive count
 pub fn bag_in(key: &Value, v: &Value, b: Budget<'_>) -> R<bool> {
-    Ok(lookup("BagIn", key, v, b)? > 0)
+    Ok(lookup(Method::BagIn, "BagIn", key, v, b)? > 0)
 }
 
 /// Insert a mapped key, adding counts only when two keys coincide
-fn accumulate(out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()> {
+fn accumulate(method: Method, out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()> {
     for (k, n) in out.iter_mut() {
         b.tick()?;
         if eq(&key, k, b)? {
-            *n = add(integer(n)?, integer(&count)?)?;
+            *n = add(cast_count(method, n)?, cast_count(method, &count)?)?;
             return Ok(());
         }
     }
@@ -107,15 +122,18 @@ fn accumulate(out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()>
 pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     let a = left.fcn_entries(b)?;
     let c = right.fcn_entries(b)?;
-    let checked = |entries: Option<Graph>, v: &Value| {
-        let entries = entries.ok_or_else(|| Fault::module("BagCup requires functions"))?;
+    let checked = |entries: Option<Graph>, v: &Value, pos| {
+        let entries = entries.ok_or_else(|| {
+            Method::BagCup
+                .null(r#"Cannot invoke "tlc2.value.impl.Value.toFcnRcd()" because "b" is null"#)
+        })?;
         if !valid(&entries) {
-            return Err(module_argument("(+)", "a bag", v, b));
+            return Err(Method::BagCup.wrap(argument(pos, "(+)", "bag", v, b)));
         }
         Ok(entries)
     };
-    let mut out = checked(a, left)?;
-    let rhs = checked(c, right)?;
+    let mut out = checked(a, left, Position::First)?;
+    let rhs = checked(c, right, Position::Second)?;
     let len = out.len();
     'right: for (k, v) in rhs {
         for (key, count) in &mut out[..len] {
@@ -130,12 +148,12 @@ pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     Value::insertion_function(out, b)
 }
 
-fn difference(key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i32> {
-    let n = integer(count)?;
+fn difference(method: Method, key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i32> {
+    let n = cast_count(method, count)?;
     for (k, v) in rhs {
         b.tick()?;
         if eq(key, k, b)? {
-            return Ok(n.wrapping_sub(integer(v)?));
+            return Ok(n.wrapping_sub(cast_count(method, v)?));
         }
     }
     Ok(n)
@@ -143,11 +161,11 @@ fn difference(key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i32> 
 
 /// BagDiff retains positive differences in the left operand's order
 pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
-    let (lhs, rhs) = operands("(-)", left, right, b)?;
+    let (lhs, rhs) = operands(Method::BagDiff, left, right, b)?;
     let mut out = b.vec(lhs.len())?;
     for (k, v) in lhs {
         b.tick()?;
-        let n = difference(&k, &v, &rhs, b)?;
+        let n = difference(Method::BagDiff, &k, &v, &rhs, b)?;
         if n > 0 {
             out.push((k, Value::Int(n.into())))
         }
@@ -161,10 +179,10 @@ pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
 
 /// SqSubseteq stops at the first positive Java int difference, including absent keys
 pub fn sq_subseteq(left: &Value, right: &Value, b: Budget<'_>) -> R<bool> {
-    let (lhs, rhs) = operands("SqSubseteq", left, right, b)?;
+    let (lhs, rhs) = operands(Method::SqSubseteq, left, right, b)?;
     for (k, v) in lhs {
         b.tick()?;
-        if difference(&k, &v, &rhs, b)? > 0 {
+        if difference(Method::SqSubseteq, &k, &v, &rhs, b)? > 0 {
             return Ok(false);
         }
     }
@@ -196,7 +214,7 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
     for bag in rest {
         b.tick()?;
         for (k, v) in snapshot(bag)? {
-            accumulate(&mut out, k, v, b)?
+            accumulate(Method::BagUnion, &mut out, k, v, b)?
         }
     }
     Value::insertion_function(out, b)
@@ -207,7 +225,7 @@ pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Va
     let mut out = Vec::new();
     for (k, v) in graph("BagOfAll", bag, b)? {
         b.tick()?;
-        accumulate(&mut out, op(&k)?, v, b)?;
+        accumulate(Method::BagOfAll, &mut out, op(&k)?, v, b)?;
     }
     Value::insertion_function(out, b)
 }

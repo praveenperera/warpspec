@@ -103,6 +103,10 @@ pub trait LazyEval {
     fn filter_is_empty(&self, id: LazyFilterId) -> R<bool>;
     /// `DOMAIN f` for a lazy function (TLC's `FcnLambdaValue.getDomain`)
     fn fun_domain(&self, id: LazyFunId) -> R<Value>;
+    /// TLC source rendering for an opaque function that cannot be listed
+    fn fun_source(&self, _id: LazyFunId) -> Option<String> {
+        None
+    }
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>>;
     /// Materializes a lazy function to a concrete function value (TLC's `FcnLambdaValue.toFcnRcd`),
@@ -129,6 +133,7 @@ pub struct Budget<'a> {
 enum Comparison {
     Tlc,
     Storage,
+    Total,
 }
 
 #[derive(Clone, Copy)]
@@ -182,7 +187,9 @@ impl<'a> Budget<'a> {
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
             Comparison::Tlc => v.normalize_order(),
-            Comparison::Storage => v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault())),
+            Comparison::Storage | Comparison::Total => {
+                v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault()))
+            }
         }
     }
 
@@ -1854,7 +1861,11 @@ impl PartialOrd for Value {
 /// A total order that is TLC's where TLC can compare, and by kind where it cannot
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp(self, other, Budget::OUTSIDE_EVAL.for_storage()).unwrap_or_else(|_| {
+        let budget = Budget {
+            comparison: Comparison::Total,
+            ..Budget::OUTSIDE_EVAL
+        };
+        cmp(self, other, budget).unwrap_or_else(|_| {
             if self == other {
                 return Ordering::Equal;
             }
@@ -1942,6 +1953,16 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     if a.is_fcn() && b.is_fcn() {
+        // storage equality identifies every empty function, including nested empty records
+        if matches!(budget.comparison, Comparison::Total) {
+            let empty = |v: &Value| {
+                matches!(v, Value::Rec(fs, _) if fs.is_empty())
+                    || matches!(v, Value::Seq(xs, _) if xs.is_empty())
+            };
+            if empty(a) || empty(b) {
+                return Ok(empty(b).cmp(&empty(a)));
+            }
+        }
         budget.compare_function(a)?;
         budget.compare_function(b)?
     }
@@ -1959,18 +1980,6 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             }
         }
         (Value::Lazy(l), Value::Model(_)) if matches!(**l, Lazy::Any) => Ok(Ordering::Greater),
-        (Value::Lazy(l), Value::Lazy(r))
-            if matches!(**l, Lazy::Any)
-                && matches!(
-                    **r,
-                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
-                ) =>
-        {
-            Err(Fault::module(format!(
-                "Attempted to compare ANY with the value\n{}",
-                crate::formats::ppr(&b.to_tla_string(budget)?)
-            )))
-        }
         // TLC's `FcnLambdaValue.compareTo` materializes `this` before inspecting `obj`, so
         // comparing `[n \in Nat |-> n]` against an untyped model value raises, whereas the
         // reverse dispatches `ModelValue.compareTo` and returns `Less`
@@ -2019,8 +2028,8 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             if matches!(
                 (&**x, &**y),
                 (
-                    Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_),
-                    Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_),
+                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
                 )
             ) =>
         {
@@ -2032,7 +2041,8 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 (Lazy::Int, Lazy::Nat) => Ok(Ordering::Greater),
                 (Lazy::Seq(s), Lazy::Seq(t)) => cmp(s, t, budget),
                 _ => Err(Fault::module(format!(
-                    "Attempted to compare {a} with the value:\n{b}"
+                    "Attempted to compare {a} with the value\n{}",
+                    crate::formats::ppr(&b.to_tla_string(budget)?)
                 ))),
             }
         }
@@ -4279,9 +4289,10 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         for m in ms.iter() {
             budget.tick()?;
             if !walkable(m) {
-                return Err(Fault::Sourced(format!(
-                    "Attempted to enumerate UNION {s}, but member {m} is non-enumerable"
-                )));
+                return Err(Fault::Sourced(
+                    "Attempted to enumerate UNION(s), but some element of s is nonenumerable."
+                        .into(),
+                ));
             }
             let mm = m.members_for_enum(budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);

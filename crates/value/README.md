@@ -41,3 +41,13 @@ An insertion-ordered function keeps its order. `Value::snapshot` reads the
 current order without normalizing a record. Worker state equality treats
 empty records and sequences as equal while preserving their classes for
 operations that require exact identity.
+
+CSVWrite reads arguments in tuple index order and normalizes only their
+contents. Range normalizes the function domain and applies the set size
+limit before removing duplicate images. Function snapshots with duplicate
+keys are refused. Rust ordering places empty records and empty sequences
+at the same position. Use the fallible `cmp` for TLA+ comparisons.
+
+`LazyEval::fun_source` can supply the original function expression for
+IsFiniteSet diagnostics when the domain cannot be enumerated. Without that
+source, the diagnostic uses the opaque function label.

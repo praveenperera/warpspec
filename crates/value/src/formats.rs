@@ -1,6 +1,7 @@
 //! Pure CSV, JSON, statistics, SVG and TLC pretty-print operations
 use std::fmt::Write as _;
 
+use crate::diagnostic::Method;
 use crate::error::{Fault, R};
 use crate::{Atom, Budget, Interner, Items, RecordForm, Value, module_argument};
 
@@ -599,10 +600,12 @@ fn gson_int(n: &serde_json::Number) -> R<i64> {
 pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<'_>) -> R<Value> {
     let bad = |m: String| Fault::eval(format!("ChiSquare: {m}"));
     // the Java pairs the counts by position, each function's in TLC's order of its domain
-    let counts = |f: &Value| -> R<Vec<i64>> {
-        let f = f
-            .to_fcn_rcd(budget)?
-            .ok_or_else(|| Fault::module("ChiSquare requires functions"))?;
+    let counts = |f: &Value, slot| -> R<Vec<i64>> {
+        let f = f.to_fcn_rcd(budget)?.ok_or_else(|| {
+            Method::ChiSquare.null(&format!(
+                r#"Cannot invoke "tlc2.value.impl.Value.toString()" because "<local{slot}>" is null"#,
+            ))
+        })?;
         f.normalize_order()?;
         let values: Vec<Value> = match &f {
             Value::Rec(fs, _) => fs.iter().map(|(_, v)| v.clone()).collect(),
@@ -621,7 +624,7 @@ pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<
             })
             .collect()
     };
-    let (e, o) = (counts(expected)?, counts(actual)?);
+    let (e, o) = (counts(expected, 0)?, counts(actual, 1)?);
     let alpha = java_parse_double(alpha)
         .ok_or_else(|| bad(format!("the significance \"{alpha}\" is not a number")))??;
     // a NaN passes the Java's range check, and its test then never rejects
@@ -1229,7 +1232,10 @@ pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
     let Some(xs) = v.tuple_items(b)? else {
         return Err(module_argument("CSVWrite", "a sequence", &v, b));
     };
-    Value::tuple(xs.clone()).deep_normalize(b)?;
+    // toTuple creates a separate array in index order but shares the nested values
+    for item in xs.iter() {
+        item.deep_normalize(b)?;
+    }
     let params = b.try_collect(xs.iter().map(|v| v.to_tla_string(b)))?;
     let mut line = java_format(template, &params)?;
     line.push_str(LINE_END);
@@ -1275,7 +1281,7 @@ pub fn csv_read(
     };
     let names = b.try_collect(cols.iter().map(|c| match c {
         Value::Str(n) => Ok(n.clone()),
-        _ => Err(module_argument("CSVRead", "a string column name", c, b)),
+        _ => Err(Method::CsvRead.cast(c)),
     }))?;
     let mut out = Vec::new();
     for line in java_lines(text) {

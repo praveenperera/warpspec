@@ -405,7 +405,7 @@ fn unbuilt_string_functions_keep_their_domain() {
     assert_eq!(f.domain_form(), Some(Dom::Unbuilt));
     let empty = Value::Seq(Items::empty(), Dom::Unbuilt);
     assert_eq!(bags::bag_to_set(&empty, B).unwrap(), Value::empty_set());
-    assert!(matches!(stdlib::is_finite_set(&f, B), Err(Fault::Eval(_))));
+    assert!(stdlib::is_finite_set(&f, B).unwrap());
 }
 
 #[test]
@@ -494,15 +494,11 @@ fn printing_sorts_integer_snapshots_and_equality_normalizes_aliases() {
     )
     .unwrap();
     assert!(!flat_comparable(&rec, &rec));
-    let duplicate =
-        Value::insertion_function(vec![(a.clone(), Int(1)), (a.clone(), Int(2))], B).unwrap();
-    assert_eq!(duplicate.apply(&a, B).unwrap(), Some(Int(1)));
-    assert_eq!(duplicate.to_tla_string(B).unwrap(), "[a |-> 1, a |-> 2]");
-    assert_eq!(duplicate.snapshot(B).unwrap().unwrap().len(), 2);
-    assert!(matches!(duplicate.normalize_order(), Err(Fault::Eval(_))));
-    let duplicate = graph(&[(1, 1), (1, 2)]);
-    assert_eq!(duplicate.apply(&Int(1), B).unwrap(), Some(Int(1)));
-    assert!(matches!(duplicate.to_tla_string(B), Err(Fault::Eval(_))));
+    for key in [a, Int(1)] {
+        let fault =
+            Value::insertion_function(vec![(key.clone(), Int(1)), (key, Int(2))], B).unwrap_err();
+        assert!(fault.is_refusal());
+    }
 }
 
 #[test]
@@ -709,6 +705,12 @@ fn svg_requires_record_elements_but_file_operators_convert_functions() {
                 .cloned()
                 .ok_or_else(|| Fault::eval("infinite domain"))
         }
+        fn fun_source(&self, id: LazyFunId) -> Option<String> {
+            (id.0 == 4).then(|| {
+                r"[n \in Nat |-> <expression line 5, col 52 to line 5, col 52 of module Probe>]"
+                    .to_owned()
+            })
+        }
         fn fun_domain(&self, id: LazyFunId) -> R<Value> {
             if id.0 == 4 {
                 return Ok(lazy(Lazy::Nat));
@@ -767,6 +769,16 @@ fn svg_requires_record_elements_but_file_operators_convert_functions() {
     let b = B.with_eval(&functions);
     let handle = |id| Value::LazyFun(LazyFunId(id));
     assert_eq!(formats::to_json_object(&handle(3), b).unwrap(), "[1,2]");
+    for id in [0, 3] {
+        assert!(stdlib::is_finite_set(&handle(id), b).unwrap());
+    }
+    assert!(
+        matches!(stdlib::is_finite_set(&handle(4), b), Err(Fault::Eval(m)) if m.contains("FiniteSets.IsFiniteSet") && m.contains("Attempted to check if the function:\n[n \\in Nat") && m.ends_with("is a finite set."))
+    );
+    assert!(matches!(
+        stdlib::is_prefix(&Int(1), &handle(4), b),
+        Err(Fault::Eval(m)) if m.contains("SequencesExt.isPrefix") && m.ends_with("the set S must be enumerable.")
+    ));
     assert!(matches!(
         stdlib::override_function(&Int(1), &handle(4), b),
         Err(Fault::Eval(_))
@@ -1111,4 +1123,174 @@ fn symbolic_comparisons_stop_at_the_first_deciding_entry() {
     let e = Value::Seq(Items::empty(), Dom::Interval);
     assert_eq!(r.cmp(&e), std::cmp::Ordering::Equal);
     assert_eq!(e.cmp(&r), std::cmp::Ordering::Equal);
+}
+
+#[test]
+fn storage_order_places_all_empty_functions_before_nonempty_tuples() {
+    use std::collections::BTreeSet;
+    let r = Value::insertion_record(vec![], B).unwrap();
+    let t = Value::empty_seq();
+    let one = tuple(vec![Int(1)]);
+    assert_eq!(r, t);
+    assert_eq!(r.hash64(), t.hash64());
+    assert!(r <= t && t < one && r < one);
+    assert!(cmp(&r, &one, B).is_err());
+    let mut values = [one.clone(), t.clone(), r.clone()];
+    values.sort();
+    assert_eq!(values, [r.clone(), t, one.clone()]);
+    assert_eq!(
+        BTreeSet::from(values).into_iter().collect::<Vec<_>>(),
+        [r, one]
+    );
+}
+
+#[test]
+fn csv_uses_tuple_order_without_normalizing_the_function_but_range_does() {
+    let f = graph(&[(2, 2), (1, 1)]);
+    for v in [&f, &tuple(vec![Int(1), Int(2)])] {
+        assert_eq!(
+            formats::csv_write("%s,%s", v, B).unwrap(),
+            format!("1,2{NEWLINE}")
+        );
+    }
+    assert_eq!(keys(&f), [Int(2), Int(1)]);
+    assert_eq!(stdlib::range(&f, B).unwrap(), set(vec![Int(1), Int(2)]));
+    assert_eq!(keys(&f), [Int(1), Int(2)]);
+    let mut b = B;
+    b.max_set_size = 5;
+    for xs in [vec![Int(1); 11], (1..=11).map(Int).collect()] {
+        assert!(matches!(stdlib::range(&tuple(xs),b), Err(Fault::Eval(m)) if m.contains("(>5)")));
+    }
+}
+
+#[test]
+fn java_argument_errors_name_the_operand_and_print_the_entire_argument() {
+    let i = Interner::default();
+    let one = tuple(vec![Int(1)]);
+    let bad = tuple(vec![Value::Str(i.atom("a"))]);
+    for (fault, expected) in [
+        (
+            bags::bag_cup(&tuple(vec![Int(1), Int(0)]), &one, B).unwrap_err(),
+            "The first argument of (+) should be a bag, but instead it is:\n<<1, 0>>",
+        ),
+        (
+            bags::bag_cup(&one, &bad, B).unwrap_err(),
+            "The second argument of (+) should be a bag, but instead it is:\n<<\"a\">>",
+        ),
+        (
+            bags::bag_diff(&one, &Int(3), B).unwrap_err(),
+            "The second argument of (-) should be a bag, but instead it is:\n3",
+        ),
+        (
+            bags::copies_in(&Int(1), &bad, B).unwrap_err(),
+            "The second argument of CopiesIn should be a bag, but instead it is:\n<<\"a\">>",
+        ),
+        (
+            bags::bag_in(&Int(1), &bad, B).unwrap_err(),
+            "The second argument of BagIn should be a bag, but instead it is:\n<<\"a\">>",
+        ),
+        (
+            bags::bag_cardinality(&bad, B).unwrap_err(),
+            "Applying BagCardinality to the following value,\nwhich is not a bag:\n<<\"a\">>",
+        ),
+        (
+            stdlib::override_function(&Int(3), &one, B).unwrap_err(),
+            "The first argument of @@ should be a function, but instead it is:\n3",
+        ),
+        (
+            stdlib::override_function(&one, &Int(3), B).unwrap_err(),
+            "The second argument of @@ should be a function, but instead it is:\n3",
+        ),
+        (
+            stdlib::cardinality(&Int(3), B).unwrap_err(),
+            "Attempted to compute cardinality of the value\n3",
+        ),
+        (
+            stdlib::cardinality(&lazy(Lazy::Nat), B).unwrap_err(),
+            "Attempted to compute cardinality of the value\nNat",
+        ),
+        (
+            stdlib::longest_common_prefix(&set(vec![Int(1)]), &i, B).unwrap_err(),
+            "The argument of LongestCommonPrefix should be a sequence, but instead it is:\n{1}",
+        ),
+    ] {
+        assert!(matches!(fault, Fault::Module(_)));
+        assert_eq!(fault.message(), expected);
+    }
+    let other = tuple(vec![Value::Str(i.atom("b"))]);
+    for (fault, op) in [
+        (bags::bag_diff(&bad, &one, B).unwrap_err(), "BagDiff"),
+        (
+            bags::bag_union(&set(vec![bad, other]), B).unwrap_err(),
+            "BagUnion",
+        ),
+    ] {
+        assert!(matches!(fault, Fault::Eval(_)));
+        assert!(fault.message().contains(&format!("tlc2.module.Bags.{op}(")));
+        assert!(
+            fault
+                .message()
+                .contains("StringValue cannot be cast to class tlc2.value.impl.IntValue")
+        );
+    }
+}
+
+#[test]
+fn java_override_failures_distinguish_casts_from_null_dereferences() {
+    let i = Interner::default();
+    let one = tuple(vec![Int(1)]);
+    let union = stdlib::union(set(vec![lazy(Lazy::Nat)]), B).unwrap();
+    for (f, method, detail) in [
+        (
+            bags::bag_cup(&one, &Int(3), B).unwrap_err(),
+            "Bags.BagCup",
+            "because \"b\" is null",
+        ),
+        (
+            bags::copies_in(&Int(1), &Int(3), B).unwrap_err(),
+            "Bags.CopiesIn",
+            "because \"fcn\" is null",
+        ),
+        (
+            stdlib::is_prefix(&one, &Int(3), B).unwrap_err(),
+            "SequencesExt.isPrefix",
+            "because \"<local3>\" is null",
+        ),
+        (
+            stdlib::is_prefix(&union, &one, B).unwrap_err(),
+            "SequencesExt.isPrefix",
+            "because \"<local2>\" is null",
+        ),
+        (
+            stdlib::set_to_seq(&lazy(Lazy::Seq(union.clone())), B).unwrap_err(),
+            "SequencesExt.SetToSeq",
+            "Value.toSetEnum()\" is null",
+        ),
+    ] {
+        assert!(matches!(f, Fault::Module(_)));
+        assert!(f.message().starts_with(
+            "Attempted to apply the operator overridden by the Java method\npublic static "
+        ));
+        assert!(f.message().contains(method) && f.message().ends_with(detail));
+    }
+    let values = set(vec![tuple(vec![Int(1), union]), graph(&[(1, 1), (3, 2)])]);
+    assert!(matches!(
+        stdlib::longest_common_prefix(&values, &i, B),
+        Err(Fault::Eval(m) | Fault::Sourced(m)) if m.contains("SequencesExt.longestCommonPrefix") && m.ends_with("Attempted to enumerate UNION(s), but some element of s is nonenumerable.")
+    ));
+    for (v, class) in [(Int(1), "IntValue"), (lazy(Lazy::Nat), "UserValue")] {
+        assert!(
+            matches!(stdlib::fold_set(&v,Int(0),B,|_,a| Ok(a)),Err(Fault::Eval(m)) if m.ends_with(&format!("{class} to tlc2.value.impl.Enumerable")))
+        );
+    }
+    assert!(
+        matches!(formats::csv_read(&one,",",Some("1\n"),&i,B),Err(Fault::Eval(m)) if m.contains("IntValue cannot be cast to class tlc2.value.impl.StringValue"))
+    );
+    assert_eq!(
+        formats::csv_read(&one, ",", None, &i, B).unwrap(),
+        Value::empty_seq()
+    );
+    assert!(
+        matches!(cmp(&lazy(Lazy::Nat),&lazy(Lazy::Any),B), Err(Fault::Module(m)) if m == "Attempted to compare Nat with the value\nANY")
+    );
 }

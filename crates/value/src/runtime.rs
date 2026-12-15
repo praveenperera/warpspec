@@ -125,6 +125,9 @@ impl Value {
 
     /// Construct a RecordValue in file order, with canonical fields for lookup and hashing
     pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
+        if fields.len() <= 1 {
+            return Ok(Self::Rec(b.items(fields)?, RecordForm::Record));
+        }
         let mut indices = b.collect(0..fields.len())?;
         try_sort_by(&mut indices, b, |&i, &j| Ok(fields[i].0.cmp(&fields[j].0)))?;
         if indices
@@ -147,14 +150,22 @@ impl Value {
         match self {
             Self::Seq(xs, _) => Ok(Some(xs.clone())),
             Self::Rec(fs, RecordForm::Record) if fs.is_empty() => Ok(Some(crate::Items::empty())),
-            Self::LazyFun(id) => b.lazy_eval()?.fun_materialize(*id)?.tuple_items(b),
+            Self::LazyFun(id) => {
+                let eval = b.lazy_eval()?;
+                if !crate::tlc_enumerable(&eval.fun_domain(*id)?) {
+                    return Err(Fault::eval(
+                        r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
+                    ));
+                }
+                eval.fun_materialize(*id)?.tuple_items(b)
+            }
             _ => Ok(None),
         }
     }
 
     /// Build a FcnRcdValue while retaining its original key order for Java snapshots
     pub fn insertion_function(entries: Vec<(Self, Self)>, b: Budget<'_>) -> R<Self> {
-        if entries.is_empty() {
+        if entries.len() <= 1 {
             return fun_sorted(entries, Dom::Listed, b);
         }
         // storage order must not publish the effects of TLC comparisons
@@ -167,7 +178,7 @@ impl Value {
                 return Err(Fault::unsupported("inconsistent function key order"));
             }
             if i != j && order.is_eq() {
-                return Err(Fault::eval("duplicate function key"));
+                return Err(Fault::unsupported("duplicate keys in a function snapshot"));
             }
             Ok(order)
         }) {

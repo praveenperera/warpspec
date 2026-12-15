@@ -1,4 +1,5 @@
 //! Pure standard operators with caller-supplied TLA+ operator arguments
+use crate::diagnostic::{Method, Position, argument};
 use crate::{Budget, Dom, Fault, Lazy, R, Value, eq, fun_sorted, member};
 
 /// All permutations of a finite set as sequences
@@ -128,8 +129,8 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
 pub fn override_function(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     let lhs = left.fcn_entries(b)?;
     let rhs = right.fcn_entries(b)?;
-    let mut out = lhs.ok_or_else(|| crate::module_argument("@@", "a function", left, b))?;
-    let rhs = rhs.ok_or_else(|| crate::module_argument("@@", "a function", right, b))?;
+    let mut out = lhs.ok_or_else(|| argument(Position::First, "@@", "function", left, b))?;
+    let rhs = rhs.ok_or_else(|| argument(Position::Second, "@@", "function", right, b))?;
     let len = out.len();
     b.check_set_size(len as u64)?;
     'rhs: for (k, v) in rhs {
@@ -148,12 +149,13 @@ pub fn override_function(left: &Value, right: &Value, b: Budget<'_>) -> R<Value>
 /// FiniteSets checks Enumerable before it calls size
 pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     if !crate::tlc_enumerable(v) {
-        return Err(crate::module_argument(
-            "Cardinality",
-            "an enumerable set",
-            v,
-            b,
-        ));
+        let value = crate::formats::ppr(
+            &v.to_tla_string(b)
+                .map_err(|f| Method::Cardinality.wrap(f))?,
+        );
+        return Err(Fault::module(format!(
+            "Attempted to compute cardinality of the value\n{value}"
+        )));
     }
     let n = i32::try_from(crate::tlc_size(v, b)?)
         .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
@@ -162,12 +164,30 @@ pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
 
 /// IsFiniteSet calls isFinite even on tuples, records and functions
 pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
-    if v.runtime_class() == crate::RuntimeClass::FcnLambda {
-        return Err(Fault::eval("IsFiniteSet of a function lambda"));
-    }
     match v {
         Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => Ok(true),
-        _ => crate::finite_val(v, b),
+        Value::LazyFun(id) => {
+            let eval = b.lazy_eval()?;
+            let domain = eval.fun_domain(*id)?;
+            // TLC reduces functions on listed sets and intervals before calling isFinite
+            if crate::is_reducible(&domain) {
+                return Ok(true);
+            }
+            let text = match eval.fun_source(*id) {
+                Some(source) => source,
+                None if crate::tlc_enumerable(&domain) => v.to_tla_string(b)?,
+                None => v.to_string(),
+            };
+            Err(Method::IsFiniteSet.core(&format!(
+                "Attempted to check if the function:\n{}\nis a finite set.",
+                crate::formats::ppr(&text)
+            )))
+        }
+        _ if v.is_set() => crate::finite_val(v, b),
+        _ => Err(Method::IsFiniteSet.core(&format!(
+            "Attempted to check if the {} {v} is a finite set.",
+            v.describe()
+        ))),
     }
 }
 
@@ -186,7 +206,9 @@ pub fn fold_set(
     b: Budget<'_>,
     op: impl FnMut(&Value, Value) -> R<Value>,
 ) -> R<Value> {
-    enumerable("FoldSet", set, b)?;
+    if !crate::tlc_enumerable(set) {
+        return Err(Method::FoldSet.cast(set));
+    }
     fold_elements(set, acc, b, op)
 }
 
@@ -249,7 +271,9 @@ pub fn fold_function(
 
 /// SetToSeq lists a set in TLC order
 pub fn set_to_seq(set: &Value, b: Budget<'_>) -> R<Value> {
-    enumerable("SetToSeq", set, b)?;
+    if !crate::tlc_enumerable(set) {
+        return Err(Method::SetToSeq.null(r#"Cannot invoke "tlc2.value.impl.Value.normalize()" because the return value of "tlc2.value.impl.Value.toSetEnum()" is null"#));
+    }
     set.members(b).map(Value::tuple)
 }
 
@@ -365,11 +389,20 @@ pub fn remove_first_match(
 /// Refuses a string prefix if Java indexes past the end of a shorter operand
 /// or the result would contain half of a UTF-16 surrogate pair
 pub fn longest_common_prefix(s: &Value, interner: &crate::Interner, b: Budget<'_>) -> R<Value> {
-    enumerable("LongestCommonPrefix", s, b)?;
+    let invalid = |kind| {
+        Method::LongestCommonPrefix.wrap(argument(
+            Position::Only,
+            "LongestCommonPrefix",
+            kind,
+            s,
+            b,
+        ))
+    };
+    if !crate::tlc_enumerable(s) {
+        return Err(invalid("non-empty set"));
+    }
     let xs = s.members(b)?;
-    let (first, rest) = xs
-        .split_first()
-        .ok_or_else(|| crate::module_argument("LongestCommonPrefix", "a nonempty set", s, b))?;
+    let (first, rest) = xs.split_first().ok_or_else(|| invalid("non-empty set"))?;
     if let Value::Str(text) = first {
         // Java compares UTF-16 code units against the first interned string
         let mut prefix = b.collect(text.as_str().encode_utf16())?;
@@ -396,10 +429,11 @@ pub fn longest_common_prefix(s: &Value, interner: &crate::Interner, b: Budget<'_
             .map_err(|_| Fault::unsupported("prefix ends within a surrogate pair"))?;
         return Ok(Value::Str(interner.atom(&text)));
     }
-    let first = tuple(first, b)?;
+    let sequence = |v: &Value| v.tuple_items(b)?.ok_or_else(|| invalid("sequence"));
+    let first = sequence(first)?;
     let mut n = first.len();
     for v in rest {
-        let ys = tuple(v, b)?;
+        let ys = sequence(v)?;
         n = n.min(ys.len());
         for i in 0..n {
             b.tick()?;
@@ -602,8 +636,16 @@ pub fn is_prefix(prefix: &Value, seq: &Value, b: Budget<'_>) -> R<bool> {
     if let (Value::Str(p), Value::Str(s)) = (prefix, seq) {
         return Ok(s.as_str().starts_with(p.as_str()));
     }
-    let p = tuple(prefix, b)?;
-    let xs = tuple(seq, b)?;
+    let convert = |v: &Value| v.tuple_items(b).map_err(|f| Method::IsPrefix.wrap(f));
+    let p = convert(prefix)?;
+    let xs = convert(seq)?;
+    let null = |slot| {
+        Method::IsPrefix.null(&format!(
+            r#"Cannot invoke "tlc2.value.impl.TupleValue.size()" because "<local{slot}>" is null"#
+        ))
+    };
+    let p = p.ok_or_else(|| null(2))?;
+    let xs = xs.ok_or_else(|| null(3))?;
     if p.len() > xs.len() {
         return Ok(false);
     }
@@ -654,9 +696,15 @@ pub use warpspec_sema::overrides::replace_string;
 
 /// Range lists distinct images of a function
 pub fn range(f: &Value, b: Budget<'_>) -> R<Value> {
+    if let Value::LazyFun(id) = f {
+        return range(&b.lazy_eval()?.fun_materialize(*id)?, b);
+    }
+    f.normalize_order()?;
     let entries = f
         .graph(b)?
         .ok_or_else(|| Fault::eval("DOMAIN requires a function"))?;
+    // the set comprehension grows its ValueVec before it removes duplicates
+    b.check_set_size(entries.len() as u64)?;
     Value::enumeration(b.collect(entries.into_iter().map(|(_, v)| v))?, b)
 }
 
