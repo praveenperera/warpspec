@@ -603,7 +603,7 @@ impl DumpFormat {
     fn unwritten(self, shown: &str, why: const_eval::Unwritable) -> Outcome {
         match self {
             Self::Json => Outcome::Error(format!(
-                "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.JsonValue) throws java.io.IOException,\nbut it produced the following error:\n{shown} ({})",
+                "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException,\nbut it produced the following error:\n{shown} ({})",
                 why.reason()
             )),
             Self::Tla => Outcome::False,
