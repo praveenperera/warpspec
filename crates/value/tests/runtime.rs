@@ -2102,3 +2102,63 @@ fn scalar_sort_respects_atom_order_and_model_types() {
         }
     }
 }
+
+#[test]
+fn sorted_search_forces_the_incoming_function_before_a_model_value() {
+    let i = Interner::with_order(["m1", "m2"].map(String::from));
+    let m1 = Value::Model(i.atom("m1"));
+    let x = set(vec![m1.clone(), Value::Model(i.atom("m2"))]);
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let f = Value::LazyFun(LazyFunId(4));
+    for fault in [
+        member(&f, &x, b).unwrap_err(),
+        stdlib::cup(x.clone(), set(vec![f]), b)
+            .and_then(|union| member(&m1, &union, b))
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(fault, Fault::Eval(_) | Fault::Sourced(_)),
+            "{fault:?}"
+        );
+        assert_eq!(
+            fault.message(),
+            "Attempted to compute the number of elements in the overridden value Nat."
+        );
+    }
+}
+
+#[test]
+fn concrete_set_sort_keeps_the_first_domain_and_orders_compound_members() {
+    let i = Interner::with_order(["a".to_owned()]);
+    let elem = |n| {
+        let record = Value::rec(vec![(i.atom("a"), Int(n))], B).unwrap();
+        let f = Value::fun(vec![(Int(3), record)], Dom::Listed, B).unwrap();
+        tuple(vec![set(vec![f]).force(B).unwrap()])
+    };
+    let mut xs = (0..20000).rev().map(elem).collect::<Vec<_>>();
+    warpspec_value::sort_dedup_with(&mut xs, B).unwrap();
+    assert!(xs.into_iter().eq((0..20000).map(elem)));
+    let first = Value::Seq(Items::small(vec![Int(2)]), Dom::Listed);
+    let s = set(vec![first, tuple(vec![Int(1)]), tuple(vec![Int(2)])]);
+    let members = s.members(B).unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].domain_form(), Some(Dom::Tuple));
+    assert_eq!(members[1].domain_form(), Some(Dom::Listed));
+}
+
+#[test]
+fn nested_model_types_and_unlisted_functions_keep_tlc_comparisons() {
+    let i = Interner::with_order(["m", "X_1", "Y_1"].map(String::from));
+    let model = |name| tuple(vec![Value::Model(i.atom(name))]);
+    let s = set(vec![model("m"), model("X_1"), model("Y_1")]);
+    assert!(stdlib::cardinality(&s, B).is_err());
+    let later = graph(&[(2, 20), (1, 10)]);
+    let s = set(vec![
+        tuple(vec![tuple(vec![Int(10), Int(20)])]),
+        tuple(vec![later.clone()]),
+    ]);
+    assert_eq!(later.normalization(), Normalization::Insertion);
+    assert_eq!(stdlib::cardinality(&s, B).unwrap(), Int(1));
+    assert_eq!(later.normalization(), Normalization::Normalized);
+}

@@ -1436,6 +1436,8 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
                 r"m2 \in {UNION {Nat}, m1, m2} /\ x' = 1",
                 r"m2 \in {SUBSET Nat, m1, m2} /\ x' = 1",
                 r"m1 \in UNION {{F, m1, m2}} /\ x' = 1",
+                r"\E S \in {{m1, m2}} : Cardinality(S) = 2 /\ F \in S /\ x' = 1",
+                r"\E S \in {{m1, m2}} : Cardinality(S) = 2 /\ m1 \in (S \cup {F}) /\ x' = 1",
                 r"\E S \in {{F, m1, m2}} : x' = Cardinality(S) /\ m2 \in S",
                 "x' = {F, m1, m2}",
             ])

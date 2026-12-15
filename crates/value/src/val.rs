@@ -1088,6 +1088,9 @@ impl Value {
         if xs.len() < 2 {
             return Ok(Self::Set(budget.items(xs)?));
         }
+        if sort_concrete(&mut xs, budget)? {
+            return Ok(Self::Set(budget.items(xs)?));
+        }
         if xs
             .iter()
             .any(|x| x.normalization() == crate::Normalization::Insertion)
@@ -3523,6 +3526,9 @@ pub fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
 
 /// Sort and deduplicate in TLC order, preserving comparison order where observable
 pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
+    if sort_concrete(xs, budget)? {
+        return Ok(());
+    }
     sort_dedup_by(xs, budget, |a, b| cmp(a, b, budget))
 }
 
@@ -3531,12 +3537,6 @@ fn sort_dedup_by(
     budget: Budget<'_>,
     compare: impl Fn(&Value, &Value) -> R<Ordering>,
 ) -> R<()> {
-    if homogeneous_scalars(xs, budget)? {
-        // structural order agrees with TLC here and equal scalars carry no shared state
-        try_sort_by(xs, budget, |a, b| Ok(a.cmp(b)))?;
-        xs.dedup();
-        return Ok(());
-    }
     // compareTo may force only its receiver. Both the midpoint and the first
     // equal comparison are observable, so a general sort followed by equals is unsafe
     let mut placed = 0;
@@ -3560,21 +3560,63 @@ fn sort_dedup_by(
     Ok(())
 }
 
-// different model types can clash, and ANY is a lazy value, not a model atom
-fn homogeneous_scalars(xs: &[Value], budget: Budget<'_>) -> R<bool> {
-    let Some((first, rest)) = xs.split_first() else {
-        return Ok(true);
-    };
+// a common shape proves every pair compares in structural order without forcing
+// either operand. Pairwise comparability with one untyped model value would not
+// suffice: two typed values could still clash with each other
+fn same_concrete_shape(a: &Value, b: &Value) -> bool {
+    use crate::Normalization::Normalized;
+    match (a, b) {
+        (Value::Int(_), Value::Int(_))
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Str(_), Value::Str(_)) => true,
+        (Value::Model(x), Value::Model(y)) => model_type(x) == model_type(y),
+        (Value::Seq(x, _), Value::Seq(y, _)) | (Value::Set(x), Value::Set(y)) => {
+            x.len() == y.len()
+                && a.normalization() == Normalized
+                && b.normalization() == Normalized
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(p, q)| same_concrete_shape(p, q))
+        }
+        (Value::Rec(x, _), Value::Rec(y, _)) => {
+            x.len() == y.len()
+                && a.normalization() == Normalized
+                && b.normalization() == Normalized
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|((k, p), (l, q))| k == l && same_concrete_shape(p, q))
+        }
+        (Value::Fun(x, _), Value::Fun(y, _)) => {
+            x.len() == y.len()
+                && a.normalization() == Normalized
+                && b.normalization() == Normalized
+                && x.iter().zip(y.iter()).all(|((k, p), (l, q))| {
+                    same_concrete_shape(k, l) && k == l && same_concrete_shape(p, q)
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn concrete_with(first: &Value, rest: &[Value], budget: Budget<'_>) -> R<bool> {
     for x in rest {
         budget.tick()?;
-        match (first, x) {
-            (Value::Int(_), Value::Int(_))
-            | (Value::Bool(_), Value::Bool(_))
-            | (Value::Str(_), Value::Str(_)) => {}
-            (Value::Model(a), Value::Model(b)) if model_type(a) == model_type(b) => {}
-            _ => return Ok(false),
+        if !same_concrete_shape(first, x) {
+            return Ok(false);
         }
     }
+    Ok(true)
+}
+
+fn sort_concrete(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<bool> {
+    if let Some((first, rest)) = xs.split_first()
+        && !concrete_with(first, rest, budget)?
+    {
+        return Ok(false);
+    }
+    // stable sorting retains the first representative, including its domain form
+    try_sort_by(xs, budget, |a, b| Ok(a.cmp(b)))?;
+    xs.dedup();
     Ok(true)
 }
 
@@ -4755,9 +4797,9 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             while lo < hi {
                 let mid = (lo + hi) / 2;
                 // SetEnumValue.member wraps faults from forcing a lazy comparison
-                match cmp(&xs[mid], x, budget).map_err(Fault::wrapped)? {
-                    Ordering::Less => lo = mid + 1,
-                    Ordering::Greater => hi = mid,
+                match cmp(x, &xs[mid], budget).map_err(Fault::wrapped)? {
+                    Ordering::Less => hi = mid,
+                    Ordering::Greater => lo = mid + 1,
                     Ordering::Equal => return Ok(true),
                 }
             }

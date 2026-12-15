@@ -82,8 +82,11 @@ the right operand. A symbolic permutation set has TLC's enumeration
 class before its items are stored. Use `Value::members` to obtain those
 items when `set_enum_items` returns `None`.
 
-Sets of integers, booleans, strings or model values of one type use
-the standard sort because comparison order cannot affect the result.
+Sets of compatible scalars and normalized compound values use a stable
+sort after a linear check for a common shape. This check includes nested
+values, function domains and model types. The first equal member keeps
+its original domain form. Binary search compares the incoming value
+with the stored member, which can force a lazy function.
 Other sets follow TLC's binary insertion order. Each incoming
 member compares itself with the midpoint of the sorted prefix. The first
 equal comparison discards the duplicate. This order matters when only

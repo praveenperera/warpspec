@@ -72,6 +72,38 @@ Next == {next}
     }
 }
 
+#[test]
+fn sorted_membership_compares_the_incoming_lambda_with_the_stored_model() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+    for predicate in [r"F \in x", r"m1 \in (x \cup {F})"] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = {{m1, m2}}
+Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], backend) {
+                let case = format!("{at}, {predicate}: {v}");
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "generation", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
 /// A model value can compare with a lambda without listing its domain. The incoming
 /// lambda is the receiver here, so TLC must count Nat even after sorting a long prefix
 #[test]

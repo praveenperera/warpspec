@@ -127,8 +127,26 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
         None => a.members_for_enum(b)?,
     };
     b.check_set_size(left.len() as u64)?;
+    let right = c.members_for_enum(b)?;
+    // a listed prefix and a compatible singleton need only one allocation
+    if matches!(a, Value::Set(_))
+        && let [x] = &right[..]
+        && crate::val::concrete_with(x, &left, b)?
+    {
+        let Err(at) = left.binary_search(x) else {
+            return Ok(a);
+        };
+        b.check_set_size(left.len() as u64 + 1)?;
+        let entries = left[..at]
+            .iter()
+            .chain(std::iter::once(x))
+            .chain(&left[at..]);
+        return Ok(Value::set_sorted(
+            b.items_from(left.len() + 1, entries.cloned())?,
+        ));
+    }
     let mut xs = b.vec_of(&left)?;
-    for x in c.members_for_enum(b)?.iter() {
+    for x in right.iter() {
         b.tick()?;
         if !member(x, &a, b).map_err(Fault::demote_module)? {
             b.check_set_size(xs.len() as u64 + 1)?;
