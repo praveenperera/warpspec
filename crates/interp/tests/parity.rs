@@ -2421,9 +2421,8 @@ Next == x' = x
         ]
     );
 
-    // tuples have a fixed comparison order, while arbitrary functions can compare
-    // a different pair first
-    // TLC compares TRUE with 1 here before it meets the duplicate 1s (exit 10)
+    // TLC rejects the string argument and compares the function's images in
+    // creation order, reaching TRUE and 1 before the duplicate 1s (exit 10)
     for (name, arg) in [
         ("IsInjStr", "\"ab\""),
         ("IsInjMixed", "<<1, \"a\">>"),
@@ -2438,14 +2437,10 @@ Next == x' = x
             &Options::default(),
             Limits::default(),
         );
-        if name == "IsInjMixed" {
-            assert!(
-                matches!(r, Ok(ref report) if matches!(report.verdict, Verdict::Assumption { .. })),
-                "{name}: {r:?}"
-            );
-        } else {
-            assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
-        }
+        assert!(
+            matches!(r, Ok(ref report) if matches!(report.verdict, Verdict::Assumption { .. })),
+            "{name}: {r:?}"
+        );
     }
 }
 
