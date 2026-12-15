@@ -6,11 +6,43 @@
 //! (`Fault::Unsupported`, reported as `Stop::Memory`) before an allocation fails and aborts.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 
 use crate::error::{Fault, R};
+
+/// Inserts `(key, val)` into `map`, admitting worst-case hashbrown bucket-table resize growth
+/// through `memory` before calling fallible `try_reserve(1)`, and recording actual growth
+pub fn admit_hashmap_insert<K, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    val: V,
+    memory: &Gate,
+    what: impl FnOnce() -> String,
+) -> R<()>
+where
+    K: Eq + std::hash::Hash,
+{
+    let old_cap = map.capacity();
+    let entry_bytes = std::mem::size_of::<(K, V)>() + 8;
+    if map.len() >= old_cap {
+        // hashbrown capacities follow `2^k - 1` (0, 3, 7, 15, ...), so growing past `old_cap`
+        // adds `old_cap + 1` slots (at least 4 from empty)
+        let worst_delta = old_cap.saturating_add(1).max(4);
+        let delta = worst_delta.saturating_mul(entry_bytes) as u64;
+        memory.admit(delta, what)?;
+    }
+    map.try_reserve(1)
+        .map_err(|_| Fault::unsupported("hash table allocation failed"))?;
+    let new_cap = map.capacity();
+    if new_cap > old_cap {
+        let actual_delta = (new_cap - old_cap).saturating_mul(entry_bytes) as u64;
+        memory.record_growth(actual_delta);
+    }
+    map.insert(key, val);
+    Ok(())
+}
 
 /// Growth below which value-construction admissions trust the eighth of each limit kept free
 /// rather than re-reading `/proc/self/status`.

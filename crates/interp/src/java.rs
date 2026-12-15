@@ -32,6 +32,7 @@ use crate::{cbor, formats};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_value::file::{self, FileWas, Update};
+use warpspec_value::memory::admit_hashmap_insert;
 warpspec_abi::effect_io!();
 
 /// Whether a file operation still needs permission to change the world
@@ -1381,48 +1382,11 @@ impl<'p> Machine<'p> {
     /// Checks the destinations while the search memory budget still applies
     pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
         let writes = self.pending_writes.take();
-        // check the whole sequence before changing the first file. JSON and CBOR
-        // can create directories that a later CSV append needs
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Destination {
-            File,
-            Directory,
-        }
-        let mut planned = HashMap::new();
-        for w in writes.iter() {
-            let name = w.op.name();
-            let path = w.path.as_path();
-            let invalid =
-                |p: &Path| Fault::unsupported(format!("{name}: cannot write to {}", p.display()));
-            for p in path.ancestors() {
-                let kind = if p == path {
-                    Destination::File
-                } else {
-                    Destination::Directory
-                };
-                if let Some(previous) = planned.get(p) {
-                    if *previous != kind {
-                        return Err(invalid(p));
-                    }
-                    break;
-                }
-                match p.symlink_metadata() {
-                    Ok(m) if m.is_dir() && kind == Destination::Directory => break,
-                    Ok(m) if m.is_file() && kind == Destination::File => {
-                        effect_io::probe_write(p).map_err(|_| invalid(p))?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if kind == Destination::Directory && w.appends() {
-                            return Err(invalid(p));
-                        }
-                    }
-                    _ => return Err(invalid(p)),
-                }
-                admit_hashmap_insert(&mut planned, p.to_owned(), kind, &self.memory, || {
-                    "runtime file destinations".into()
-                })?;
-            }
-        }
+        file::check_destinations(
+            writes.iter().map(PendingWrite::pending),
+            &self.memory,
+            effect_io::probe_write,
+        )?;
         Ok(PendingWrites(writes))
     }
 
@@ -3001,38 +2965,6 @@ impl<'p> Machine<'p> {
         }
         self.java(op, args, env, cx, taken)
     }
-}
-
-/// Inserts `(key, val)` into `map`, admitting worst-case hashbrown bucket-table resize growth
-/// through `memory` before calling fallible `try_reserve(1)`, and recording actual growth.
-fn admit_hashmap_insert<K, V>(
-    map: &mut HashMap<K, V>,
-    key: K,
-    val: V,
-    memory: &crate::memory::Gate,
-    what: impl FnOnce() -> String,
-) -> R<()>
-where
-    K: Eq + std::hash::Hash,
-{
-    let old_cap = map.capacity();
-    let entry_bytes = std::mem::size_of::<(K, V)>() + 8;
-    if map.len() >= old_cap {
-        // hashbrown capacities follow `2^k - 1` (0, 3, 7, 15, ...), so growing past `old_cap`
-        // adds `old_cap + 1` slots (at least 4 from empty).
-        let worst_delta = old_cap.saturating_add(1).max(4);
-        let delta = worst_delta.saturating_mul(entry_bytes) as u64;
-        memory.admit(delta, what)?;
-    }
-    map.try_reserve(1)
-        .map_err(|_| Fault::unsupported("TLCCache allocation failed"))?;
-    let new_cap = map.capacity();
-    if new_cap > old_cap {
-        let actual_delta = (new_cap - old_cap).saturating_mul(entry_bytes) as u64;
-        memory.record_growth(actual_delta);
-    }
-    map.insert(key, val);
-    Ok(())
 }
 
 /// Whether `e` transitively references any global or local LET operator whose body resolved
