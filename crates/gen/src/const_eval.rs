@@ -4133,7 +4133,7 @@ impl Builtins {
             }
             None => {
                 let r = if let Some(post) = &mut self.post {
-                    if self.io.writes.len() > self.startup_writes {
+                    if self.dump.is_some() || self.io.writes.len() > self.startup_writes {
                         self.meta.withheld();
                         return Err("a process cannot observe unpublished writes".into());
                     }
@@ -6970,12 +6970,17 @@ impl FinalizerWrites {
         gate: &mut EffectGate,
         files: &mut StartupFiles,
     ) -> Result<PublishOutput, String> {
-        gate.verify_writes(&self.0)
-            .map_err(|e| e.to_string())?
-            .commit(|permit, entry| {
-                files.before_write(&entry.write.path);
-                entry.write.apply(permit).map_err(|e| e.to_string())
-            })
+        let batch = gate.verify_writes(&self.0).map_err(|e| e.to_string())?;
+        file::check_destinations(
+            self.0.iter().map(|entry| entry.write.pending()),
+            &warpspec_value::Gate::new(warpspec_value::MemoryLimit::process()),
+            effect_io::probe_write,
+        )
+        .map_err(|e| e.to_string())?;
+        batch.commit(|permit, entry| {
+            files.before_write(&entry.write.path);
+            entry.write.apply(permit).map_err(|e| e.to_string())
+        })
     }
 }
 

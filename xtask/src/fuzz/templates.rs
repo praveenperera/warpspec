@@ -387,7 +387,21 @@ fn continued_deadlock(rng: &mut Rng) -> TextSpec {
 
 fn community_io(rng: &mut Rng) -> TextSpec {
     let n = rng.range(1, 999);
-    let (module, effect, feature) = match rng.below(11) {
+    let (module, effect, feature) = match rng.below(12) {
+        11 => {
+            return small_case(
+                ", IOUtils, Json",
+                format!(
+                    r#"ASSUME IOExec(<<"sh", "-c", "ln -s target.json link.json">>).exitValue = 0
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("target.json", <<{n}>>) /\ JsonDeserialize("link.json") = <<{n}>>"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "dangling_link",
+            );
+        }
         10 => {
             return small_case(
                 ", IOUtils, Json",
@@ -3162,6 +3176,7 @@ mod tests {
                     "write_only",
                     "pending_directory",
                     "hard_link",
+                    "dangling_link",
                     "io_exec",
                     "io_utils",
                 ][..],

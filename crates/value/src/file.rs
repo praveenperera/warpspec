@@ -1,7 +1,21 @@
 //! File observations shared by the interpreter and generator replay
 
-use crate::{Fault, R};
-use std::path::Path;
+use crate::{Fault, Gate, R};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{can_create, case_sensitive, file_id};
+
+#[cfg(unix)]
+fn file_id(_: &Path, metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
 
 /// What an operator could read at a resolved path
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,14 +56,14 @@ pub struct Write<'a> {
 /// Disk identity at the time of a lookup, retained across generator replay
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Identity {
-    /// Device and inode of a file or directory
+    /// Volume and file identifier of an existing file or directory
     Existing(u64, u64),
     /// Uncreated suffix relative to the closest existing directory
     Missing {
-        /// Parent device and inode
+        /// Parent volume and directory identifier
         parent: (u64, u64),
         /// Components that do not exist yet
-        suffix: std::path::PathBuf,
+        suffix: PathBuf,
         /// Whether the volume distinguishes ASCII case
         case_sensitive: Option<bool>,
     },
@@ -60,26 +74,57 @@ pub enum Identity {
 impl Identity {
     /// Resolve an absolute path without creating a file or directory
     pub fn lookup(path: &Path) -> Self {
-        #[cfg(unix)]
+        Self::resolve(path, 40)
+    }
+
+    fn resolve(path: &Path, remaining: usize) -> Self {
+        #[cfg(any(unix, windows))]
         {
-            use std::os::unix::fs::MetadataExt;
             for base in path.ancestors() {
                 match base.metadata() {
-                    Ok(m) if base == path => return Self::Existing(m.dev(), m.ino()),
                     Ok(m) => {
+                        let Some((volume, id)) = file_id(base, &m) else {
+                            return Self::Unknown;
+                        };
+                        if base == path {
+                            return Self::Existing(volume, id);
+                        }
                         return Self::Missing {
-                            parent: (m.dev(), m.ino()),
+                            parent: (volume, id),
                             suffix: path.strip_prefix(base).unwrap().to_owned(),
                             case_sensitive: case_sensitive(base),
                         };
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        // metadata follows the link and misses it until a pending write
+                        // creates its target, which can also be a directory
+                        match base.symlink_metadata() {
+                            Ok(m) if m.is_symlink() && remaining > 0 => {
+                                let Ok(mut target) = link_target(base) else {
+                                    return Self::Unknown;
+                                };
+                                target.extend(path.strip_prefix(base).unwrap().components());
+                                return Self::resolve(&target, remaining - 1);
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                continue;
+                            }
+                            _ => return Self::Unknown,
+                        }
+                    }
                     Err(_) => break,
                 }
             }
         }
-        #[cfg(not(unix))]
-        let _ = path;
+        #[cfg(not(any(unix, windows)))]
+        let _ = (path, remaining);
         Self::Unknown
     }
 
@@ -100,7 +145,7 @@ impl Identity {
                 Self::Missing {
                     parent: other_parent,
                     suffix: other_suffix,
-                    ..
+                    case_sensitive: other_case_sensitive,
                 },
             ) => {
                 if parent != other_parent || suffix == other_suffix {
@@ -108,14 +153,19 @@ impl Identity {
                 }
                 let left = suffix.as_os_str();
                 let right = other_suffix.as_os_str();
-                // Unicode normalization can also alias names on Apple volumes
-                if cfg!(target_os = "macos") && (!left.is_ascii() || !right.is_ascii()) {
+                // non-ASCII names may alias under volume-specific case and normalization rules
+                if cfg!(any(target_os = "macos", windows))
+                    && (!left.is_ascii() || !right.is_ascii())
+                {
                     return Err(ambiguous());
                 }
                 if !left.eq_ignore_ascii_case(right) {
                     return Ok(false);
                 }
-                case_sensitive.map(|s| !s).ok_or_else(ambiguous)
+                case_sensitive
+                    .or(*other_case_sensitive)
+                    .map(|s| !s)
+                    .ok_or_else(ambiguous)
             }
         }
     }
@@ -155,15 +205,119 @@ impl Write<'_> {
         if self.update != Update::ReplaceWithParents {
             return Ok(false);
         }
-        let depth = dir.components().count();
-        let Some(distance) = self.path.components().count().checked_sub(depth) else {
-            return Ok(false);
-        };
-        if distance == 0 {
-            return Ok(false);
+        for parent in self.path.ancestors().skip(1) {
+            if same_path(dir, parent, lookup)? {
+                return Ok(true);
+            }
         }
-        same_path(dir, self.path.ancestors().nth(distance).unwrap(), lookup)
+        Ok(false)
     }
+}
+
+fn link_target(link: &Path) -> io::Result<PathBuf> {
+    let target = link.read_link()?;
+    Ok(link.parent().unwrap_or(Path::new("")).join(target))
+}
+
+fn invalid(path: &Path) -> Fault {
+    Fault::unsupported(format!("cannot write to {}", path.display()))
+}
+
+fn destination(path: &Path) -> R<Cow<'_, Path>> {
+    let mut dest = Cow::Borrowed(path);
+    for _ in 0..40 {
+        match dest.symlink_metadata() {
+            Ok(m) if m.is_symlink() => {
+                dest = Cow::Owned(link_target(&dest).map_err(|_| invalid(path))?);
+            }
+            _ => return Ok(dest),
+        }
+    }
+    Err(invalid(path))
+}
+
+#[cfg(unix)]
+fn can_create(dir: &Path, _: bool) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: the terminated path remains live throughout the permission check
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn can_create(dir: &Path, _: bool) -> bool {
+    dir.is_dir()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    File,
+    Directory,
+}
+
+/// Check the full ordered set without creating directories or truncating files
+pub fn check_destinations<'a>(
+    writes: impl Iterator<Item = Write<'a>>,
+    memory: &Gate,
+    probe_write: impl Fn(&Path) -> io::Result<()>,
+) -> R<()> {
+    let mut planned = HashMap::new();
+    for write in writes {
+        let path = destination(write.path)?;
+        // create_dir_all runs on the original parent, never on a link's target parent
+        let mkdir = write.update == Update::ReplaceWithParents && matches!(path, Cow::Borrowed(_));
+        for (depth, p) in path.ancestors().enumerate() {
+            let kind = if p == path {
+                Destination::File
+            } else {
+                Destination::Directory
+            };
+            match p.symlink_metadata() {
+                Ok(m) if m.is_file() && kind == Destination::File => {
+                    probe_write(p).map_err(|_| invalid(p))?;
+                    break;
+                }
+                Ok(_)
+                    if kind == Destination::Directory && p.is_dir() && can_create(p, depth > 1) =>
+                {
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                _ => return Err(invalid(p)),
+            }
+            // only missing names can change kind as earlier writes create their parents
+            let Identity::Missing {
+                parent,
+                mut suffix,
+                case_sensitive,
+            } = Identity::lookup(p)
+            else {
+                return Err(invalid(p));
+            };
+            if case_sensitive != Some(true) {
+                if !suffix.as_os_str().is_ascii() {
+                    return Err(invalid(p));
+                }
+                suffix.as_mut_os_str().make_ascii_lowercase();
+            }
+            let key = (parent, suffix);
+            if let Some(previous) = planned.get(&key) {
+                if *previous != kind {
+                    return Err(invalid(p));
+                }
+                break;
+            }
+            if kind == Destination::Directory && !mkdir {
+                return Err(invalid(p));
+            }
+            crate::memory::admit_hashmap_insert(&mut planned, key, kind, memory, || {
+                "runtime file destinations".into()
+            })?;
+        }
+    }
+    Ok(())
 }
 
 impl FileWas {
@@ -197,10 +351,52 @@ impl FileWas {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_targets_follow_link_chains_and_refuse_cycles() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        symlink("nested/target", root.join("link")).unwrap();
+        symlink("link", root.join("indirect")).unwrap();
+        let target = root.join("nested/target/out");
+        let write = Write {
+            path: &target,
+            data: b"row",
+            update: Update::ReplaceWithParents,
+        };
+        let view = |name: &str| {
+            FileWas::Missing.overlay(&root.join(name), [write].into_iter(), Identity::lookup)
+        };
+        assert_eq!(view("indirect").unwrap(), FileWas::Dir);
+        assert_eq!(
+            view("indirect/out").unwrap(),
+            FileWas::Bytes(b"row".to_vec())
+        );
+        symlink("loop", root.join("loop")).unwrap();
+        assert!(matches!(view("loop"), Err(Fault::Unsupported(_))));
+        fs::write(root.join("file"), b"").unwrap();
+        assert_eq!(view("file/child").unwrap(), FileWas::Missing);
+    }
+
+    #[test]
+    fn either_lookup_can_supply_the_case_rule() {
+        let name = |suffix: &str, case_sensitive| Identity::Missing {
+            parent: (1, 2),
+            suffix: suffix.into(),
+            case_sensitive,
+        };
+        let lower = name("out", None);
+        let upper = name("OUT", Some(false));
+        assert!(lower.aliases(&upper).unwrap());
+        assert!(upper.aliases(&lower).unwrap());
+        assert!(lower.aliases(&Identity::Unknown).is_err());
+    }
 
     #[test]
     fn hard_links_share_replacements_and_appends_in_order() {
@@ -237,7 +433,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn pending_names_follow_the_volumes_case_rules() {
         let dir = tempfile::tempdir().unwrap();

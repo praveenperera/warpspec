@@ -1075,3 +1075,225 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("Out.json", <<1>>) /\ JsonDeseri
         assert_eq!(fs::read_to_string(d.join("out.json")).unwrap(), "[1]");
     }
 }
+
+#[cfg(unix)]
+mod pending_files {
+    use super::*;
+    use crate::harness::AUTO_COLD;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn run(d: &Path, body: &str, cfg: &str, backend: &str, extra: &[&str]) -> (Option<i32>, Value) {
+        let spec = format!(
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC, Json, CSV, IOUtils, Sequences\nVARIABLE x\n{body}\n====\n"
+        );
+        write_spec(d, "Main", &spec, &format!("INIT Init NEXT Next {cfg}"));
+        check_in(d, "Main", backend, extra)
+    }
+
+    fn stopped(code: Option<i32>, v: &Value) {
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert!(v["trace"].is_null() && v["stats"].is_null() && v["violation"].is_null());
+    }
+
+    #[test]
+    fn dangling_links_read_writes_from_startup_and_search() {
+        let write = r#"CSVWrite("%s", <<1>>, "state.csv")"#;
+        let read = r#"CSVRecords("link.csv") = 0"#;
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            for (body, cfg) in [
+                (format!("ASSUME {write} /\\ {read}\nInit == x = 1"), ""),
+                (
+                    format!("Init == x = 1 /\\ {write}\nInv == x = 1 /\\ {read}"),
+                    "INVARIANT Inv",
+                ),
+                (
+                    format!(
+                        "Init == x = 1 /\\ {write}\nPost == TLCGet(\"distinct\") = 1 /\\ {read}"
+                    ),
+                    "POSTCONDITION Post",
+                ),
+            ] {
+                let dir = tempdir().unwrap();
+                let d = dir.path();
+                symlink("state.csv", d.join("link.csv")).unwrap();
+                let (code, v) = run(d, &format!("{body}\nNext == x' = x"), cfg, backend, &[]);
+                match cfg {
+                    "" => {
+                        assert_eq!(code, Some(10), "{v}");
+                        assert_eq!(v["error"]["kind"], "assumption");
+                        assert_eq!(rows(d, "link.csv"), 1);
+                    }
+                    "POSTCONDITION Post" if backend != "jit" => {
+                        assert_eq!(code, Some(10), "{v}");
+                        assert_eq!(counts(&v), (1, 2, 1));
+                        assert_eq!(v["postcondition"]["checked"][0]["outcome"], "false");
+                        assert_eq!(rows(d, "link.csv"), 1);
+                    }
+                    _ => {
+                        stopped(code, &v);
+                        assert!(!d.join("state.csv").exists());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn postconditions_follow_dangling_file_and_directory_links() {
+        for (effect, exit, outcome) in [
+            (
+                r#"CSVWrite("%s", <<1>>, "state") /\ CSVRecords("link") = 0"#,
+                10,
+                "false",
+            ),
+            (
+                r#"JsonSerialize("state/a.json", <<1>>) /\ CSVRecords("link") = 0"#,
+                10,
+                "failed",
+            ),
+            (
+                r#"JsonSerialize("link", <<1>>) /\ JsonDeserialize("state") = <<1>>"#,
+                0,
+                "true",
+            ),
+            (
+                r#"JsonSerialize("state", <<1>>) /\ JsonDeserialize("link") = <<1>>"#,
+                0,
+                "true",
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            symlink("state", d.join("link")).unwrap();
+            let body = format!(
+                "Init == x = 1\nNext == x' = x\nPost == TLCGet(\"distinct\") = 1 /\\ {effect}"
+            );
+            let (code, v) = run(d, &body, "POSTCONDITION Post", "interp", &[]);
+            assert_eq!(code, Some(exit), "{v}");
+            assert_eq!(counts(&v), (1, 2, 1));
+            assert_eq!(v["postcondition"]["checked"][0]["outcome"], outcome);
+            assert!(v["trace"].is_null());
+            assert!(d.join("link").is_symlink());
+            if exit == 0 {
+                assert_eq!(fs::read(d.join("state")).unwrap(), b"[1]");
+            }
+        }
+    }
+
+    #[test]
+    fn alias_reads_the_pending_frame_and_publishes_only_a_valid_batch() {
+        let body = r#"Init == x = 0
+Next == x' = x + 1
+Inv == x < 1
+Show == [x |-> x, ok |-> Serialize(ToString(x), "frame" \o ToString(x), [format |-> "TXT", charset |-> "UTF-8", openOptions |-> <<"CREATE", "TRUNCATE_EXISTING", "WRITE">>]).exitValue = 0 /\ CSVRecords("link0") = 1]
+Post == TLCGet("level") >= 0 /\ JsonSerialize("frame0/sub", <<2>>)"#;
+        for conflict in [false, true] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            symlink("frame0", d.join("link0")).unwrap();
+            let post = if conflict { "POSTCONDITION Post" } else { "" };
+            let (code, v) = run(
+                d,
+                body,
+                &format!("INVARIANT Inv ALIAS Show {post}"),
+                "interp",
+                &[],
+            );
+            if conflict {
+                stopped(code, &v);
+                assert_eq!(v["error"]["kind"], "runner");
+                assert!(!d.join("frame0").exists() && !d.join("frame1").exists());
+            } else {
+                assert_eq!(code, Some(12), "{v}");
+                assert_eq!(v["violation"]["property"], "Inv");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 2);
+                for x in 0..2 {
+                    assert_eq!(v["trace"][x]["vars"], serde_json::json!({"x":x,"ok":true}));
+                    assert_eq!(
+                        fs::read_to_string(d.join(format!("frame{x}"))).unwrap(),
+                        x.to_string()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_cannot_run_before_the_state_dump_is_visible() {
+        for (flag, name) in [
+            ("--dump-dot", "graph.dot"),
+            ("--dump-states", "states.dump"),
+        ] {
+            for test in ["! -e", "-s"] {
+                let dir = tempdir().unwrap();
+                let d = dir.path();
+                let body = format!(
+                    r#"Init == x = 1
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ IOExec(<<"/bin/sh", "-c", "echo ran > marker; test {test} {name}">>).exitValue = 0"#
+                );
+                let (code, v) = run(d, &body, "POSTCONDITION Post", AUTO_COLD, &[flag, name]);
+                stopped(code, &v);
+                assert!(!d.join("marker").exists() && !d.join(name).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn writing_over_a_pending_directory_is_a_postcondition_failure() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let body = r#"Init == x = 1 /\ JsonSerialize("foo/child", <<x>>)
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
+        let (code, v) = run(d, body, "POSTCONDITION Post", "interp", &[]);
+        assert_eq!(code, Some(10), "{v}");
+        assert_eq!(counts(&v), (1, 2, 1));
+        assert_eq!(v["postcondition"]["checked"][0]["outcome"], "failed");
+        assert_eq!(fs::read(d.join("foo/child")).unwrap(), b"[1]");
+    }
+
+    #[test]
+    fn an_invalid_destination_leaves_no_partial_files_or_directories() {
+        for (init, post) in [
+            (
+                "",
+                r#"JsonSerialize("foo", <<1>>) /\ JsonSerialize("foo/bar.json", <<2>>)"#,
+            ),
+            (
+                "",
+                r#"JsonSerialize("new/ok.json", <<1>>) /\ JsonSerialize("ro.json", <<2>>)"#,
+            ),
+            (
+                r#" /\ JsonSerialize("ok.json", <<x>>)"#,
+                r#"JsonSerialize("ro.json", <<2>>)"#,
+            ),
+            (
+                r#" /\ JsonSerialize("foo", <<x>>)"#,
+                r#"JsonSerialize("foo/child", <<2>>)"#,
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            let ro = d.join("ro.json");
+            fs::write(&ro, "[9]").unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o400)).unwrap();
+            if post.contains("ro.json") && fs::File::options().write(true).open(&ro).is_ok() {
+                continue;
+            }
+            let body = format!(
+                r#"Init == x = 1{init}
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ {post}"#
+            );
+            let (code, v) = run(d, &body, "POSTCONDITION Post", "interp", &[]);
+            stopped(code, &v);
+            assert_eq!(fs::read(ro).unwrap(), b"[9]");
+            for file in ["foo", "new", "ok.json"] {
+                assert!(!d.join(file).exists(), "{file} leaked on stop");
+            }
+        }
+    }
+}
