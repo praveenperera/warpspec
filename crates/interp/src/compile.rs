@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use warpspec_sema::overrides::{
-    ConfigBinding, JavaOverride as Id, OverrideResolution, resolve_declaration,
+    ConfigBinding, JavaOverride as Id, OverrideResolution, StartupLiteral, resolve_declaration,
 };
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
@@ -575,6 +575,15 @@ impl<'a> Compiler<'a> {
                 }
                 match self.global_op(n) {
                     Ok(Some(id)) => {
+                        // TLC looks up a substituted operator as a call, even when its
+                        // target has a literal body that would resolve to a value
+                        if self.g.replace.contains_key(n)
+                            && self.g.op_params[id as usize].iter().all(|&a| a == 0)
+                        {
+                            let ps: Vec<_> = (0..arity).map(|i| format!("$p{i}")).collect();
+                            let args = ps.iter().cloned().map(Ast::Ident).collect();
+                            return self.lambda(&ps, &Ast::Apply(n.clone(), args));
+                        }
                         return match self.op_here(id, n) {
                             Ok(h) => Expr::OpRef(h),
                             Err(refused) => refused,
@@ -605,11 +614,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
+        let literal_body = StartupLiteral::of(body).is_some();
         let body = self.with_frame(ps.iter().map(|p| (p.clone(), Entry::Val)).collect(), |c| {
             c.expr(body)
         });
         Expr::Lambda(Rc::new(Lambda {
             params: ps.len() as u32,
+            literal_body,
             body,
         }))
     }
@@ -738,10 +749,7 @@ impl<'a> Compiler<'a> {
                                     "the operator constant {n}, which the cfg gives a value"
                                 ));
                             }
-                            return match self.op_here(id, n) {
-                                Ok(h) => Expr::OpRef(h),
-                                Err(refused) => refused,
-                            };
+                            return self.arg(a, self.g.op_params[id as usize].len() as u32);
                         }
                         Ok(_) => {}
                         Err(refused) => return refused,
@@ -815,6 +823,14 @@ impl<'a> Compiler<'a> {
             Ast::Str(s) => Expr::Lit(Value::Str(self.g.interner.atom(s))),
             Ast::Bool(b) => Expr::Lit(Value::Bool(*b)),
             Ast::Ident(n) => self.ident(n),
+            Ast::Apply(n, args) if n == warpspec_sema::overrides::BAG_METHOD => {
+                let [Ast::Str(name), rest @ ..] = args.as_slice() else {
+                    unreachable!()
+                };
+                let check =
+                    warpspec_sema::overrides::BagCheck::of(name).expect("lowered Bags method");
+                Expr::Builtin(Bi::BagMethod(check), self.all(rest))
+            }
             Ast::Apply(n, args) if n == warpspec_sema::overrides::STRING_CALLBACK => {
                 let [Ast::Str(name), rest @ ..] = args.as_slice() else {
                     unreachable!()
@@ -1059,6 +1075,7 @@ impl<'a> Compiler<'a> {
                 self.hit_replace.set(prev || def_replaced);
                 LetDef {
                     name: d.name.clone(),
+                    literal_body: StartupLiteral::of(&d.body).is_some(),
                     params,
                     body,
                     memo: false,

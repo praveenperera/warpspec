@@ -660,9 +660,10 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Model(m.clone()))
             }
-            (Java::TlcModelValue, [v]) => {
-                Err(Fault::eval(format!("TLCModelValue of a non-string {v}")))
-            }
+            (Java::TlcModelValue, [v]) => Err(Fault::module_argument(
+                v,
+                format!("TLCModelValue of a non-string {v}"),
+            )),
             // a key that names no register, a negative index included, gives the default
             (Java::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
                 .and_then(|r| self.regs.borrow().get(&r).cloned())
@@ -697,7 +698,14 @@ impl<'p> Machine<'p> {
                 let mut count = 0;
                 for (key, value) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
                     if eq(element, &key, budget)? {
-                        count = crate::builtins::mod_int(&value)?;
+                        let Value::Int(n) = value else {
+                            // the diagnostic prints the entire bag, including other counts
+                            return Err(Fault::module_argument(
+                                bag,
+                                "Expected an integer bag count",
+                            ));
+                        };
+                        count = n;
                         break;
                     }
                 }
@@ -709,8 +717,22 @@ impl<'p> Machine<'p> {
             }
             (Java::BagCardinality, [bag]) => {
                 let mut total = 0;
-                for (_, count) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
-                    total = add_counts(total, crate::builtins::mod_int(&count)?)?;
+                let invalid = || Fault::module_argument(bag, "Expected a bag");
+                let entries = bag.graph(budget)?.ok_or_else(invalid)?;
+                // two additions can overflow before the diagnostic for a later count
+                if entries.len() > 2
+                    && !crate::builtins::ordered_domain(bag)
+                    && crate::value::check_diagnostic(bag).is_err()
+                {
+                    return Err(Fault::unsupported(
+                        "BagCardinality with unknown order of overflow and formatting",
+                    ));
+                }
+                for (_, count) in entries {
+                    let Value::Int(n @ 1..) = count else {
+                        return Err(invalid());
+                    };
+                    total = add_counts(total, n)?;
                 }
                 Ok(Value::Int(total))
             }
@@ -2518,9 +2540,10 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Fault::eval(format!(
-            "ToTrace: {ce} is not a TLC CounterExample"
-        )))
+        Err(Fault::module_argument(
+            &ce,
+            format!("ToTrace: {ce} is not a TLC CounterExample"),
+        ))
     }
 
     /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
@@ -2534,16 +2557,30 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Randomization requires a finite EnumerableValue before it attempts a draw
+    fn random_domain(&self, s: &Value) -> R<()> {
+        if !warpspec_value::tlc_enumerable(s) || !crate::value::finite_val(s, self.budget())? {
+            return Err(Fault::module_argument(
+                s,
+                format!("Expected a finite enumerable set, got {s}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// `Randomization!RandomSubset(k, S)`: draws `k` elements of finite set `S` without
     /// replacement (or all of `S` if `k >= Cardinality(S)`), sampling lazily over intervals,
     /// Cartesian products, function sets, record sets, and power sets without enumerating them.
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
-            return Err(Fault::eval(format!(
-                "RandomSubset of {k}, which is no integer"
-            )));
+            return Err(Fault::module_argument(
+                k,
+                format!("RandomSubset of {k}, which is no integer"),
+            ));
         };
+        self.random_domain(s)?;
+        // RandomSubset passes negative integers to the sampler, which throws at runtime
         if *k < 0 {
             return Err(Fault::eval(format!(
                 "Attempted to apply the operator overridden by the Java method\n\
@@ -2583,6 +2620,22 @@ impl<'p> Machine<'p> {
                 | crate::value::Lazy::Subset(_)
         ) {
             return Ok(None);
+        }
+        // even a zero draw constructs the enumerator. Product samplers
+        // can use a big integer for the product, but list its factors
+        if crate::value::tlc_is_empty(s, budget)? {
+            return Ok(Some(Value::empty_set()));
+        }
+        let size = |v: &Value| crate::value::tlc_size(v, budget).map(|_| ());
+        match &**l {
+            crate::value::Lazy::Subset(_) | crate::value::Lazy::Interval(..) => size(s)?,
+            crate::value::Lazy::FunSet(d, r) => {
+                size(d)?;
+                size(r)?;
+            }
+            crate::value::Lazy::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
+            crate::value::Lazy::Product(sets) => sets.iter().try_for_each(size)?,
+            _ => return Ok(None),
         }
         let Some(card) = lazy_card_u128(s, budget)? else {
             return Ok(None);
@@ -2725,37 +2778,37 @@ impl<'p> Machine<'p> {
     /// every element independently with probability `n / Cardinality(S)`.
     fn random_set_of_subsets(&self, op: &str, k: &Value, n: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed(&format!("Randomization!{op}"))?;
-        let (Value::Int(k), Value::Int(n)) = (k, n) else {
-            return Err(Fault::eval(format!(
-                "{op} of {k} and {n}, which are not integers"
-            )));
+        // TLC checks both type and sign before moving to the next argument
+        let natural = |arg: &Value| match arg {
+            Value::Int(n @ 0..) => Ok(*n),
+            _ => Err(Fault::module_argument(
+                arg,
+                format!("{op} expects a natural number, got {arg}"),
+            )),
         };
-        if *k < 0 || *n < 0 {
-            return Err(Fault::eval(format!(
-                "{op} of {k} and {n}, which are not natural"
-            )));
-        }
+        let (k, n) = (natural(k)?, natural(n)?);
+        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
-        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
-            return Err(Fault::eval(format!(
+        if xs.len() < 63 && (k as u128) > (1u128 << xs.len()) {
+            return Err(Fault::module(format!(
                 "{op} of {k} picks from the {} subsets of {s}",
                 1u128 << xs.len()
             )));
         }
-        if (*n as usize) > xs.len() {
-            return Err(Fault::eval(format!(
+        if (n as usize) > xs.len() {
+            return Err(Fault::module(format!(
                 "{op} of {n} out of {} elements",
                 xs.len()
             )));
         }
-        let mut out = Vec::with_capacity((*k as usize).min(1024));
+        let mut out = Vec::with_capacity((k as usize).min(1024));
         let len = xs.len() as u64;
-        for _ in 0..*k {
+        for _ in 0..k {
             budget.tick()?;
             let mut sub = Vec::new();
             for x in xs.iter() {
-                if len > 0 && self.draw_below(len) < (*n as u64) {
+                if len > 0 && self.draw_below(len) < (n as u64) {
                     sub.push(x.clone());
                 }
             }
@@ -2771,31 +2824,39 @@ impl<'p> Machine<'p> {
         self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
-            return Err(Fault::eval(format!(
-                "RandomSubsetSet of {k}, which is no integer"
-            )));
+            return Err(Fault::module_argument(
+                k,
+                format!("RandomSubsetSet of {k}, which is no integer"),
+            ));
         };
         if *k < 0 {
-            return Err(Fault::eval(format!("RandomSubsetSet of {k} subsets")));
+            return Err(Fault::module(format!("RandomSubsetSet of {k} subsets")));
         }
         let Value::Str(ps) = p else {
-            return Err(Fault::eval(format!(
-                "RandomSubsetSet probability {p} is not a string"
-            )));
+            return Err(Fault::module_argument(
+                p,
+                format!("RandomSubsetSet probability {p} is not a string"),
+            ));
         };
         let prob: f64 = ps.as_str().trim().parse().map_err(|_| {
-            Fault::eval(format!(
+            Fault::module(format!(
                 "RandomSubsetSet probability \"{}\" is not a number",
                 ps.as_str()
             ))
         })?;
         if !(0.0..=1.0).contains(&prob) {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "RandomSubsetSet probability {prob} is outside [0, 1]"
             )));
         }
+        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
+        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
+            return Err(Fault::module(format!(
+                "RandomSubsetSet of {k} picks from SUBSET {s}"
+            )));
+        }
         let mut out = Vec::with_capacity((*k as usize).min(1024));
         for _ in 0..*k {
             budget.tick()?;
@@ -3078,8 +3139,17 @@ fn expr_mentions_op_with_env<'p>(
 
 /// The positive entries of a bag sum, before TLC normalizes its domain
 fn merge_bags(left: &Value, right: &Value, budget: Budget<'_>) -> R<Vec<(Value, Value)>> {
-    if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
-        return Err(not_a_bag());
+    for bag in [left, right] {
+        // a failed function conversion raises before the argument is printed
+        if !bag.is_fcn() {
+            return Err(not_a_bag());
+        }
+        if !is_a_bag(bag, budget)? {
+            return Err(Fault::module_argument(
+                bag,
+                "expected a bag of positive counts",
+            ));
+        }
     }
     // graph keys are distinct and already in TLC order
     let mut left = left
@@ -3126,9 +3196,7 @@ fn add_counts(total: i64, count: i64) -> R<i64> {
     if count > i64::from(i32::MAX) - total {
         // Java's Bags.addCounts uses Math.addExact in both integer modes.
         // its EvalException is a module error even without --tlc-ints
-        return Err(Fault::module(format!(
-            "Overflow when computing {total}+{count}"
-        )));
+        return Err(Fault::integer_overflow(&format!("{total}+{count}")));
     }
     Ok(total + count)
 }

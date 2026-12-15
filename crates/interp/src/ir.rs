@@ -19,6 +19,8 @@ pub struct Slot {
 /// The built-in operators of the standard modules, evaluated natively
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bi {
+    /// Check the arguments converted by a Java Bags method before its source body
+    BagMethod(warpspec_sema::overrides::BagCheck),
     // Naturals, Integers
     Plus,
     Minus,
@@ -116,6 +118,8 @@ pub struct LetGroup {
 #[derive(Debug)]
 pub struct LetDef {
     pub name: String,
+    /// TLC resolves this definition to a literal when passed as an operator
+    pub literal_body: bool,
     /// The arity of each parameter: 0 for a value, n for an operator of n arguments
     pub params: Vec<u32>,
     pub body: Expr,
@@ -134,6 +138,8 @@ pub struct LetDef {
 #[derive(Debug)]
 pub struct Lambda {
     pub params: u32,
+    /// TLC resolves this lambda to a literal when passed as an operator
+    pub literal_body: bool,
     pub body: Expr,
 }
 
@@ -148,6 +154,8 @@ pub enum PathEl {
 #[derive(Debug)]
 pub struct OpDef {
     pub name: String,
+    /// TLC resolves this definition to a literal when passed as an operator
+    pub literal_body: bool,
     /// The arity of each parameter, 0 for a value
     pub params: Vec<u32>,
     pub body: Expr,

@@ -2795,6 +2795,7 @@ pub enum Bind<'a> {
 enum BoundRep {
     Set(SetRep),
     EvaluatedBag,
+    SubstitutedOperator,
 }
 
 pub struct Frame<'a> {
@@ -4678,8 +4679,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// variable `path`, whose domain differs from the type's: a tuple of another length or a
     /// record with other fields, which Init's values did not show
     pub fn want_shape(&self, path: &str, t: &Ty, lay: &Lay, v: &V) {
-        // a runtime domain can lose an interior key even when Init gives only tuples
-        if matches!(t, Ty::Fun(_) | Ty::Seq { .. }) && matches!(v, V::Map { .. }) {
+        // a runtime map can change both the domain and the values at its keys
+        // listing the records seen so far misses new combinations of those values
+        if matches!(v, V::Map { .. })
+            && (matches!(t, Ty::Fun(_) | Ty::Seq { .. } | Ty::Rec(_))
+                || matches!(t, Ty::Enum(u) if u.list.iter().all(|x| matches!(x, CV::Rec(_)))))
+        {
             want_map(path);
             return;
         }
@@ -6481,7 +6486,9 @@ fn set_empty(c: &CV, ord: &TlcOrder) -> R<bool> {
                 return Err(eval_error("Shouldn't call isEmpty() on value ANY".into()));
             }
             // TLC lists these to find
-            Sym::Cup(_) | Sym::Diff(..) | Sym::Perms(_) | Sym::Unlisted(_) => c.elems()?.is_empty(),
+            Sym::Cup(_) | Sym::Union(_) | Sym::Diff(..) | Sym::Perms(_) | Sym::Unlisted(_) => {
+                c.elems()?.is_empty()
+            }
         },
         _ => return Err(format!("{c} is not a set").into()),
     })
@@ -10485,20 +10492,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // `1..1000001`, `Permutations(S)`, `SUBSET`, products, record sets. TLC asks the
             // size of each part first, which fails on `[0..2147483647 -> {0}]` although it
             // has one member, and on a set it cannot list
-            V::C(c @ CV::Sym(_)) => Ok(V::C(CV::Int(c.tlc_size_in(Some(&self.order))? as i64))),
-            V::C(CV::Set(xs)) => {
-                if sort_stops(xs, &self.order) {
-                    return Err(eval_error(
-                        "Cardinality of a set with incomparable elements".into(),
-                    ));
+            V::C(c @ (CV::Sym(_) | CV::Set(_))) => match c.tlc_size_in(Some(&self.order)) {
+                Ok(n) => Ok(V::C(CV::Int(n as i64))),
+                Err(f) if f.is_tlc_error() && self.raising() => {
+                    self.check(cx, false.into(), Self::eval_error_check_kind(&f));
+                    Ok(V::C(CV::Int(0)))
                 }
-                let n = i32::try_from(xs.len()).ok().ok_or_else(|| {
-                    eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
-                })?;
-                Ok(V::C(CV::Int(n as i64)))
-            }
+                Err(f) => Err(f),
+            },
             V::C(c) => Ok(V::C(CV::Int(c.elems()?.len() as i64))),
             V::Set(_, ws) => {
+                self.check_set_sort(cx, s)?;
                 let parts: Vec<Root> = ws
                     .iter()
                     .filter(|(_, m)| *m != 0)
@@ -10513,13 +10517,43 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ok(self.ti(cx, Root::combine(&parts, BinOp::Add), Some((0, most))))
             }
-            V::Sparse(..) => Ok(self.sp_card(cx, s)),
+            V::Sparse(..) => {
+                self.check_set_sort(cx, s)?;
+                Ok(self.sp_card(cx, s))
+            }
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.card(cx, set),
+            V::X(sx)
+                if let SetX::Guarded(ms) = &**sx
+                    && ms.iter().any(|(v, _)| !is_const(v)) =>
+            {
+                // a runtime member may have no listing. Count its first occurrence
+                // only and compare it with earlier members present in the same arm
+                self.check_set_sort(cx, s)?;
+                let mut first = Vec::with_capacity(ms.len());
+                for (i, (value, guard)) in ms.iter().enumerate() {
+                    if self.over_temps() {
+                        return Err(self.over_temps_err().into());
+                    }
+                    let mut fresh = guard.clone();
+                    for (other, present) in &ms[..i] {
+                        let both = self.and(cx, fresh.clone(), present.clone())?;
+                        let equal = self.test_reached(cx, &both, |cx| self.eq(cx, value, other))?;
+                        let duplicate = self.and(cx, both, equal)?;
+                        let unique = self.not(cx, duplicate)?;
+                        fresh = self.and(cx, fresh, unique)?;
+                    }
+                    first.push(fresh);
+                }
+                self.count(cx, first)
+            }
             // a singleton never compares or materializes its only member
             V::Elems(xs) if xs.len() == 1 => Ok(V::C(CV::Int(1))),
             V::Elems(_) | V::X(_) => {
                 if let Some(c) = self.const_cv(s) {
-                    // a picked lambda's DOMAIN can still be an unsorted set literal
                     return self.card(cx, &V::C(c));
+                }
+                if matches!(s, V::Elems(_)) {
+                    self.check_set_sort(cx, s)?;
                 }
                 let m = self.materialize(cx, s)?;
                 self.card(cx, &m)
@@ -12913,7 +12947,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if !surely_set(x) {
                     return Ok(self.non_set(cx));
                 }
-                self.check_subset_left_sort(cx, x)?;
+                self.check_set_sort(cx, x)?;
                 self.mem(cx, x, set)
             }
             TaggedSet::EmptyOrSubset => {
@@ -12926,7 +12960,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(C(CV::Bool(false)));
                 }
                 self.test_reached(cx, &non_empty, |cx| {
-                    self.check_subset_left_sort(cx, x)?;
+                    self.check_set_sort(cx, x)?;
                     Ok(C(CV::Bool(true)))
                 })?;
                 self.mem(cx, x, set)
@@ -12978,9 +13012,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// Checks TLC's normalization of `x` when tested against a `SubsetValue`
-    fn check_subset_left_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
+    /// Checks the comparisons TLC makes when it normalizes an enumerated set
+    fn check_set_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
         match x {
+            V::Sparse(..) => self.sp_check_sort(cx, x)?,
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.check_set_sort(cx, set)?,
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => self.guarded_norm(cx, ms, true)?,
+            V::X(_) => {
+                // the guards on a materialized set decide which pairs TLC compares
+                let set = self.materialize(cx, x)?;
+                self.check_set_sort(cx, &set)?;
+            }
             V::C(CV::Set(xs)) if sort_stops(xs, &self.order) => {
                 self.check(cx, false.into(), Kind::Error(Raise::Core));
             }
@@ -13441,11 +13483,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             return Err(SetBuild::unknown("UNION", &what).into());
         }
-        let mut acc = CV::Set(vec![]);
-        for m in members {
-            acc = CV::cup_described(acc, m)?;
-        }
-        Ok(acc)
+        Ok(CV::Sym(Box::new(Sym::Union(members))))
     }
 
     /// Error raised when a lazy `SetX::Union(s)` is inspected (finiteness, membership, sizing
@@ -13463,12 +13501,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn union_of(&self, cx: &mut Cx, v: V, build: SetBuild) -> R<V> {
         match v {
             V::H(h) => Ok(V::H(self.h_call(cx, ArenaFn::BigUnion, &h))),
-            // a member that is infinite keeps the union described; reuse set_op so
-            // cross-kind comparisons, Sym::Interval and max_set_size are enforced where TLC
-            // lists the union, on the members it holds so far, as it adds each one it lacks
+            // UnionValue.union lists a set of SetEnumValues eagerly. Folding an unlisted
+            // member into {} with binary cup would discard the UnionValue wrapper
             V::C(c) => {
                 let members = c.elems()?;
-                if sort_stops(&members, &self.order) {
+                if sort_stops(&members, &self.order)
+                    && union_outer_stops(&members, &self.order) != Stops::Never
+                {
                     if build == SetBuild::Lazy {
                         return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(members))))));
                     }
@@ -13478,10 +13517,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         );
                     }
                 }
-                if build != SetBuild::Listed
-                    && let Ok(lists) = members.iter().map(CV::elems).collect::<R<Vec<_>>>()
-                {
-                    return self.union_unlisted(members, lists, build).map(V::C);
+                if build != SetBuild::Listed {
+                    if let Ok(lists) = members.iter().map(CV::elems).collect::<R<Vec<_>>>() {
+                        return self.union_unlisted(members, lists, build).map(V::C);
+                    }
+                    if members.iter().all(|m| matches!(m, CV::Sym(_) | CV::Set(_))) {
+                        return Ok(V::C(CV::Sym(Box::new(Sym::Union(members)))));
+                    }
                 }
                 let mut acc = V::C(CV::Set(vec![]));
                 for s in members {
@@ -13497,16 +13539,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         _ => None,
                     })
                     .collect::<Option<Vec<CV>>>()
-                    && sort_stops(&cs, &self.order)
                 {
-                    if build == SetBuild::Lazy {
-                        return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(cs))))));
-                    }
-                    if build == SetBuild::Unknown {
-                        return Err(
-                            SetBuild::unknown("UNION", "over members of mixed kinds").into()
-                        );
-                    }
+                    return self.union_of(cx, V::C(CV::set(cs)), build);
                 }
                 let mut acc = V::C(CV::Set(vec![]));
                 for x in xs {
@@ -13698,7 +13732,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             },
             // TLC tests the sets in order up to the first that holds x, wrapping inner
             // exceptions in FingerprintException (exit 75)
-            Sym::Cup(ss) => self.demote_module(cx, |cx| {
+            Sym::Cup(ss) | Sym::Union(ss) => self.demote_module(cx, |cx| {
                 let mut acc = C(CV::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;
@@ -14481,7 +14515,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }))
             }
             CV::Sym(s) => match &**s {
-                Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(Self::unnormalizable),
+                Sym::Product(xs) | Sym::Cup(xs) | Sym::Union(xs) => {
+                    xs.iter().any(Self::unnormalizable)
+                }
                 Sym::FuncSet(a, b) | Sym::Diff(a, b) => {
                     Self::unnormalizable(a) || Self::unnormalizable(b)
                 }
@@ -19262,13 +19298,38 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut env = callee.clone();
         for (i, (p, a)) in params.iter().zip(args).enumerate() {
             let b = if arity.map(|ar| ar[i] > 0).unwrap_or(false) {
-                self.op_arg(caller, a)?
+                let op = self.op_arg(caller, a)?;
+                if self.substituted_operator(caller, a) {
+                    env = bind_with_meta(
+                        &env,
+                        p,
+                        Carried::pure(op),
+                        OriginTree::default(),
+                        Some(BoundRep::SubstitutedOperator),
+                        None,
+                        InstanceRole::Plain,
+                    );
+                    continue;
+                }
+                op
             } else {
                 Bind::Lazy(a, caller.clone(), from.clone())
             };
             env = bind(&env, p, b);
         }
         Ok(env)
+    }
+
+    /// TLC resolves a substituted operator argument as a call even when its
+    /// target is a literal. Forwarding the argument preserves that lookup
+    fn substituted_operator(&self, env: &Env<'a>, arg: &Ast) -> bool {
+        let (Ast::Ident(n) | Ast::Apply(n, _)) = arg else {
+            return false;
+        };
+        match lookup_frame(env, n) {
+            Some(f) => matches!(f.rep, Some(BoundRep::SubstitutedOperator)),
+            None => matches!(self.replaced(n), Replaced::By(_)),
+        }
     }
 
     /// Whether `e` is at most a state predicate as SANY levels it with the arguments `env`
@@ -20882,6 +20943,410 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(V::C(CV::Bool(true)))
     }
 
+    /// Java evaluates arguments before checking the first one's class. Reuse
+    /// the same values and origins if the method runs part of the TLA+ body
+    fn bag_arguments(&self, cx: &mut Cx, env: &Env<'a>, params: &'a [Ast]) -> R<(Env<'a>, Vec<V>)> {
+        let mut scope = env.clone();
+        let mut values = Vec::new();
+        for param in params {
+            let Ast::Ident(p) = param else { unreachable!() };
+            let value = self.lower_argument(cx, env, param)?;
+            values.push(value.value().clone());
+            scope = bind_with_meta(
+                &scope,
+                p,
+                value.map(Bind::Val),
+                std::mem::take(&mut cx.fn_origins),
+                None,
+                None,
+                InstanceRole::Plain,
+            );
+        }
+        Ok((scope, values))
+    }
+
+    /// Bags.SqSubseteq and BagDiff inspect the same signed Java differences.
+    /// A missing right key contributes zero, even for nonpositive left counts
+    fn bag_difference(&self, cx: &mut Cx, left: &V, right: &V, subset: bool) -> R<V> {
+        let keys = self.map_keys(left, right).ok_or("unknown bag domains")?;
+        if sort_stops(&keys.list, &self.order) {
+            return Err("bag comparison with incomparable keys in unknown insertion order".into());
+        }
+        let (ld, lv) = self.as_map(cx, left, &keys)?.ok_or("unknown left bag")?;
+        let (rd, rv) = self.as_map(cx, right, &keys)?.ok_or("unknown right bag")?;
+        let mut bits = Vec::with_capacity(keys.len());
+        let mut vals = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            let present = self.dom_bit(cx, &ld, i);
+            let other = self.dom_bit(cx, &rd, i);
+            let zero = V::C(CV::Int(0));
+            let mut diff = zero.clone();
+            if !matches!(present, V::C(CV::Bool(false))) {
+                let count = |cx: &mut Cx, v: &V, reached: &V| -> R<V> {
+                    if matches!(reached, V::C(CV::Bool(false))) {
+                        return Ok(zero.clone());
+                    }
+                    match top(v) {
+                        Some(Top::Int) => Ok(v.clone()),
+                        Some(_) if !subset || keys.len() == 1 => {
+                            let ok = self.not(cx, reached.clone())?;
+                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                            Ok(zero.clone())
+                        }
+                        _ => Err("bag comparison with unknown count cast order".into()),
+                    }
+                };
+                let a = count(cx, &lv[i], &present)?;
+                let both = self.and(cx, present.clone(), other.clone())?;
+                let b = count(cx, &rv[i], &both)?;
+                let b = self.select(cx, &other, b, zero.clone())?;
+                diff = match (&a, &b) {
+                    (V::C(CV::Int(a)), V::C(CV::Int(b))) => {
+                        V::C(CV::Int(i64::from((*a as i32).wrapping_sub(*b as i32))))
+                    }
+                    _ => {
+                        let d = int_arg(&a, IntArg::Cast)?.wrapping_sub(int_arg(&b, IntArg::Cast)?);
+                        self.ti(
+                            cx,
+                            d.cast(Int::I32).cast(Int::I64),
+                            Some((i32::MIN.into(), i32::MAX.into())),
+                        )
+                    }
+                };
+            }
+            let positive = self.arith(cx, ">", diff.clone(), zero)?;
+            bits.push(self.and(cx, present, positive)?);
+            vals.push(diff);
+        }
+        if subset {
+            let any = self.any(cx, bits)?;
+            return self.not(cx, any);
+        }
+        let V::Set(_, dom) = self.bits_to_set(cx, keys.clone(), bits)? else {
+            unreachable!()
+        };
+        Ok(V::Map {
+            keys,
+            dom,
+            vals,
+            repr: Repr::Listed,
+        })
+    }
+
+    /// Whether TLC's tuple conversion is known to fail. A variable domain
+    /// still needs the operator's runtime check
+    fn rejects_tuple(&self, cx: &mut Cx, v: &V) -> R<bool> {
+        let invalid = match v {
+            V::C(CV::Tup(_)) => false,
+            V::C(c) => !FcnDomain::of_cv(c).is_some_and(|dom| dom.tuple),
+            V::Fun(_) | V::Rec(_) => seq_graph(v).is_none(),
+            _ => top(v).is_some_and(|t| t != Top::Fcn),
+        };
+        if invalid {
+            self.check_argument(cx, V::C(CV::Bool(false)), v)?;
+        }
+        Ok(invalid)
+    }
+
+    /// A rejected argument is formatted before Java throws the module exception.
+    /// Only the selected value can cause a core error during formatting
+    fn check_argument(&self, cx: &mut Cx, valid: V, arg: &V) -> R<()> {
+        if matches!(valid, V::C(CV::Bool(true))) {
+            return Ok(());
+        }
+        let forced = self.formatting_raises_core(cx, arg)?;
+        let safe = self.not(cx, forced.clone())?;
+        let formatted = self.or(cx, valid.clone(), safe)?;
+        let module = self.or(cx, valid, forced)?;
+        self.check(cx, bv(&formatted)?, Kind::Error(Raise::Core));
+        self.check(cx, bv(&module)?, Kind::Error(Raise::Module));
+        Ok(())
+    }
+
+    /// Whether printing this argument fails before the module exception.
+    /// The checks belong to the diagnostic, so capture them without raising
+    /// them on paths where the module accepts the argument
+    fn formatting_raises_core(&self, cx: &mut Cx, v: &V) -> R<V> {
+        let boolean = |b| V::C(CV::Bool(b));
+        let mut parts = Vec::new();
+        if matches!(v, V::Set(..) | V::Elems(_) | V::Sparse(..))
+            || matches!(v, V::X(s) if matches!(&**s, SetX::Guarded(_)))
+        {
+            let (_, fails) = self.errors_apart(cx, |cx| self.check_set_sort(cx, v))?;
+            parts.push(fails);
+        }
+        match v {
+            V::C(c) => return Ok(boolean(c.formatting_raises_core()?)),
+            V::I(_) | V::B(_) => return Ok(boolean(false)),
+            V::E(u, index) => {
+                for (i, c) in u.list.iter().enumerate() {
+                    if c.formatting_raises_core()? {
+                        parts.push(V::B(Root::from(index).binary(BinOp::Eq, Root::from(&i))));
+                    }
+                }
+            }
+            V::Set(u, words) => {
+                for (i, c) in u.list.iter().enumerate() {
+                    if c.formatting_raises_core()? {
+                        parts.push(self.dom_bit(cx, words, i));
+                    }
+                }
+            }
+            V::Tup(xs) | V::Elems(xs) => {
+                for x in xs {
+                    parts.push(self.formatting_raises_core(cx, x)?);
+                }
+            }
+            V::Rec(fields) => {
+                for (_, x) in fields {
+                    parts.push(self.formatting_raises_core(cx, x)?);
+                }
+            }
+            V::Fun(entries) => {
+                for (k, x) in entries {
+                    if k.formatting_raises_core()? {
+                        return Ok(boolean(true));
+                    }
+                    parts.push(self.formatting_raises_core(cx, x)?);
+                }
+            }
+            V::Map {
+                keys, dom, vals, ..
+            } => {
+                for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
+                    let held = if k.formatting_raises_core()? {
+                        boolean(true)
+                    } else {
+                        self.formatting_raises_core(cx, x)?
+                    };
+                    let present = self.dom_bit(cx, dom, i);
+                    parts.push(self.and(cx, present, held)?);
+                }
+            }
+            V::Var(u, index, fields) => {
+                let shape = V::E(u.clone(), index.clone());
+                for (name, x) in fields {
+                    let held = self.formatting_raises_core(cx, x)?;
+                    if !matches!(held, V::C(CV::Bool(false))) {
+                        let present = self.has_field(cx, &shape, name)?;
+                        parts.push(self.and(cx, present, held)?);
+                    }
+                }
+            }
+            V::RtFun(_, entries) => {
+                for (key, present, value) in entries {
+                    let k = self.formatting_raises_core(cx, key)?;
+                    let x = self.formatting_raises_core(cx, value)?;
+                    let held = self.or(cx, k, x)?;
+                    parts.push(self.and(cx, present.clone(), held)?);
+                }
+            }
+            V::X(sx) => match &**sx {
+                SetX::Union(outer) => {
+                    // UnionValue.toString lists only the active members. A
+                    // potential conflict in the universe need not occur
+                    if let V::C(CV::Set(members)) = outer {
+                        return match union_outer_stops(members, &self.order) {
+                            Stops::Always => Ok(boolean(true)),
+                            _ => Err("formatting a union of uncertain comparison order".into()),
+                        };
+                    }
+                    let (listed, fails) = self.errors_apart(cx, |cx| {
+                        self.check_set_sort(cx, outer)?;
+                        self.union_of(cx, outer.clone(), SetBuild::Listed)
+                    })?;
+                    let nested = self.formatting_raises_core(cx, &listed)?;
+                    return self.or(cx, fails, nested);
+                }
+                SetX::Tagged { set, .. } => return self.formatting_raises_core(cx, set),
+                SetX::Guarded(entries) => {
+                    for (x, present) in entries {
+                        let held = self.formatting_raises_core(cx, x)?;
+                        parts.push(self.and(cx, present.clone(), held)?);
+                    }
+                }
+                // SetCupValue and its siblings can print their operands if
+                // expansion fails. Flattening them would compare members
+                // that the diagnostic never needs to compare
+                SetX::Cup(a, b) | SetX::Cap(a, b) | SetX::Diff(a, b) => {
+                    parts.push(self.formatting_raises_core(cx, a)?);
+                    parts.push(self.formatting_raises_core(cx, b)?);
+                }
+                SetX::FuncSet(domain, range, _) => {
+                    parts.push(self.formatting_raises_core(cx, domain)?);
+                    parts.push(self.formatting_raises_core(cx, range)?);
+                }
+                SetX::Subset(s) => return self.formatting_raises_core(cx, s),
+                SetX::Product(sets) => {
+                    for s in sets {
+                        parts.push(self.formatting_raises_core(cx, s)?);
+                    }
+                }
+                SetX::RecSet(fields) => {
+                    for (_, s) in fields {
+                        parts.push(self.formatting_raises_core(cx, s)?);
+                    }
+                }
+                SetX::Filter(base, filtered) => {
+                    parts.push(self.formatting_raises_core(cx, base)?);
+                    parts.push(self.formatting_raises_core(cx, filtered)?);
+                }
+            },
+            V::Sparse(..) => {
+                for (x, present) in self.sp_members(cx, v)? {
+                    let held = self.formatting_raises_core(cx, &x)?;
+                    parts.push(self.and(cx, present, held)?);
+                }
+            }
+            V::Seq(t, code, _) => {
+                let Ty::Seq { cap, .. } = &**t else {
+                    unreachable!()
+                };
+                let len = self.seq_len(cx, t, code);
+                for k in 1..=cap.ok_or("formatting an unbounded sequence")? {
+                    let i = V::C(CV::Int(k as i64));
+                    let x = self.seq_at(cx, t, code, &i)?;
+                    let held = self.formatting_raises_core(cx, &x)?;
+                    let present = self.arith(cx, "<=", i, len.clone())?;
+                    parts.push(self.and(cx, present, held)?);
+                }
+            }
+            V::H(_) => {
+                return Err("formatting an argument with unknown symbolic members".into());
+            }
+        }
+        self.any(cx, parts)
+    }
+
+    /// Bags.BagCardinality checks each count immediately before adding it.
+    /// Overflow can precede a later invalid count whose diagnostic also fails
+    fn bag_total(&self, cx: &mut Cx, bag: &V, ordered: bool) -> R<Option<V>> {
+        if let V::E(u, code) = bag
+            && ordered
+            && !u.list.is_empty()
+        {
+            // the universe can contain tuples of different lengths. Each arm
+            // must finish its own additions before it tests the next count
+            return self
+                .per_member(cx, u, code, Raise::Module, |g, cx, c| {
+                    g.bag_total(cx, &V::C(c), true)?
+                        .ok_or_else(|| "unknown bag domain in an interval".into())
+                })
+                .map(Some);
+        }
+        let ordered_entries = if ordered { graph(bag) } else { None };
+        let Some(entries) = ordered_entries else {
+            // checking every count up front is sound only if a sum cannot
+            // overflow before a later diagnostic raises a different error
+            let may_overflow_first = match bag {
+                V::E(u, _) => u
+                    .list
+                    .iter()
+                    .any(|c| c.graph().is_some_and(|g| g.len() > 2)),
+                V::Map { vals, .. } => vals.len() > 2,
+                V::RtFun(_, entries) => entries.len() > 2,
+                V::Seq(t, ..) => Self::seq_parts(t).2 > 2,
+                V::Var(_, _, fields) => fields.len() > 2,
+                V::H(_) => true,
+                V::C(c) => c.graph().is_some_and(|g| g.len() > 2),
+                V::Tup(xs) => xs.len() > 2,
+                V::Fun(kv) => kv.len() > 2,
+                V::Rec(fields) => fields.len() > 2,
+                V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => false,
+            };
+            if may_overflow_first
+                && !matches!(self.formatting_raises_core(cx, bag)?, V::C(CV::Bool(false)))
+            {
+                return Err("BagCardinality with unknown order of overflow and formatting".into());
+            }
+            return Ok(None);
+        };
+        let zero = V::C(CV::Int(0));
+        let mut total = zero.clone();
+        for (_, count) in entries {
+            match top(&count) {
+                Some(Top::Int) => {
+                    let valid = self.arith(cx, ">", count.clone(), zero.clone())?;
+                    if !matches!(valid, V::C(CV::Bool(true))) {
+                        self.check_argument(cx, valid.clone(), bag)?;
+                        if matches!(valid, V::C(CV::Bool(false))) {
+                            return Ok(Some(zero));
+                        }
+                    }
+                    total = self.arith(cx, "+", total, count)?;
+                }
+                Some(_) => {
+                    self.check_argument(cx, V::C(CV::Bool(false)), bag)?;
+                    return Ok(Some(zero));
+                }
+                None => return Err("BagCardinality with an unknown count type".into()),
+            }
+        }
+        Ok(Some(total))
+    }
+
+    /// BagUnion and BagOfAll cast counts to IntValue only when two keys coincide
+    fn combine_bags(&self, cx: &mut Cx, bags: &[V], image: Option<&Bind<'a>>) -> R<V> {
+        let mut entries: Vec<(CV, V)> = Vec::new();
+        for bag in bags {
+            let Some(g) = graph(bag) else {
+                if top(bag).is_some_and(|t| t != Top::Fcn) {
+                    self.check_argument(cx, V::C(CV::Bool(false)), bag)?;
+                    return Ok(V::C(CV::Tup(vec![])));
+                }
+                return Err("combining bags with unknown domains".into());
+            };
+            if image.is_none()
+                && g.len() > 1
+                && !entries.is_empty()
+                && g.iter()
+                    .chain(&entries)
+                    .any(|(_, v)| top(v) != Some(Top::Int))
+            {
+                return Err("BagUnion with unknown order of count casts and additions".into());
+            }
+            'entry: for (key, count) in self.tlc_sorted(g)? {
+                let key = match image {
+                    Some(op) => {
+                        let mapped = self.call_vals(cx, op, vec![V::C(key)])?;
+                        self.const_cv(&mapped)
+                            .ok_or("BagOfAll with a runtime image key")?
+                    }
+                    None => key,
+                };
+                for (old, total) in &mut entries {
+                    if cv_tlc_eq(&key, old, &self.order)? {
+                        for value in [&*total, &count] {
+                            match top(value) {
+                                Some(Top::Int) => {}
+                                Some(_) => {
+                                    self.check(cx, false.into(), Kind::Error(Raise::Core));
+                                    return Ok(V::C(CV::Tup(vec![])));
+                                }
+                                None => return Err("adding bag counts of unknown type".into()),
+                            }
+                        }
+                        *total = self.arith(cx, "+", total.clone(), count)?;
+                        continue 'entry;
+                    }
+                }
+                entries.push((key, count));
+            }
+        }
+        // TLC can copy a symbolic count and fail only when fingerprinting the
+        // successor. Materializing it here would lose that generated state
+        for (_, count) in &entries {
+            if !matches!(
+                self.formatting_raises_core(cx, count)?,
+                V::C(CV::Bool(false))
+            ) {
+                return Err("copying a bag count that fails during fingerprinting".into());
+            }
+        }
+        let result = V::Fun(self.tlc_sorted(entries)?);
+        Ok(self.const_cv(&result).map_or(result, V::C))
+    }
+
     /// `n` applied to `args` as the evaluator computes it itself: TLC's operators, the
     /// standard modules' and the natively computed ones of the bundled modules
     fn apply_standard(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
@@ -20914,6 +21379,128 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         match n {
+            crate::bundled::BAG_COUNT => {
+                let [params @ .., body] = args else {
+                    unreachable!()
+                };
+                let (scope, values) = self.bag_arguments(cx, env, params)?;
+                // BagIn and CopiesIn reject a non-function without formatting
+                // it. Only the selected count, if present, is cast to an integer
+                match top(&values[1]) {
+                    Some(Top::Fcn) => {}
+                    Some(_) => {
+                        self.check(cx, false.into(), Kind::Error(Raise::Module));
+                        return Ok(V::C(CV::Int(0)));
+                    }
+                    None => return Err("bag lookup of an unknown value class".into()),
+                }
+                let count = self.ev(cx, &scope, body)?;
+                let (count, failed) = self.errors_apart(cx, |cx| self.int_of(cx, count))?;
+                let valid = self.not(cx, failed)?;
+                self.check_argument(cx, valid, &values[1])?;
+                return match count {
+                    n @ (V::C(CV::Int(_)) | V::I(_)) => Ok(n),
+                    _ => {
+                        self.check_argument(cx, V::C(CV::Bool(false)), &values[1])?;
+                        Ok(V::C(CV::Int(0)))
+                    }
+                };
+            }
+            warpspec_sema::overrides::BAG_METHOD => {
+                use warpspec_sema::overrides::BagCheck;
+                let [Ast::Str(name), params @ .., body] = args else {
+                    unreachable!()
+                };
+                let check = BagCheck::of(name).expect("lowered Bags method");
+                let (scope, values) = self.bag_arguments(cx, env, check.values(params))?;
+                match check {
+                    BagCheck::Image => {
+                        let op = self.op_arg(env, &params[0])?;
+                        if let Bind::Op(_, _, body, _) = &op
+                            && !self.substituted_operator(env, &params[0])
+                            && warpspec_sema::overrides::StartupLiteral::of(body).is_some()
+                        {
+                            self.check(cx, false.into(), Kind::Error(Raise::Module));
+                            return Ok(V::C(CV::Tup(vec![])));
+                        }
+                        // canonical graphs lose the order in which @@ and other
+                        // constructors inserted keys. TLC calls the operator in that order
+                        if graph(&values[0]).is_some_and(|g| g.len() > 1)
+                            && !matches!(self.set_form(env, &params[1]), Some(Ast::Tuple(_)))
+                        {
+                            return Err("BagOfAll with unknown domain insertion order".into());
+                        }
+                        return self.combine_bags(cx, &values, Some(&op));
+                    }
+                    BagCheck::Function | BagCheck::Difference | BagCheck::Subset => {
+                        for value in &values {
+                            match top(value) {
+                                Some(Top::Fcn) => {}
+                                Some(_) => {
+                                    self.check_argument(cx, V::C(CV::Bool(false)), value)?;
+                                    return Ok(V::C(CV::Bool(false)));
+                                }
+                                None => {
+                                    return Err(format!("{name} of an unknown value class").into());
+                                }
+                            }
+                        }
+                        if check != BagCheck::Function {
+                            return self.bag_difference(
+                                cx,
+                                &values[0],
+                                &values[1],
+                                check == BagCheck::Subset,
+                            );
+                        }
+                    }
+                    BagCheck::Set | BagCheck::Union => {
+                        let set = &values[0];
+                        if let V::C(c) = set {
+                            c.check_union_enumeration()?;
+                        }
+                        match tlc_enumerable_class(set) {
+                            TlcEnumerableClass::NonEnumerable => {
+                                self.check_argument(cx, V::C(CV::Bool(false)), set)?;
+                                return Ok(V::C(CV::Tup(vec![])));
+                            }
+                            TlcEnumerableClass::Unknown if let V::H(h) = set => {
+                                self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
+                            }
+                            TlcEnumerableClass::Unknown => {
+                                return Err(format!("{name} of an unknown value class").into());
+                            }
+                            TlcEnumerableClass::Enumerable => {}
+                        }
+                        self.check_set_sort(cx, set)?;
+                        if cx.always_raises().is_some() {
+                            return Ok(V::C(CV::Tup(vec![])));
+                        }
+                        if check == BagCheck::Union {
+                            if let V::Elems(xs) = set
+                                && let [only] = xs.as_slice()
+                            {
+                                return Ok(only.clone());
+                            }
+                            let Some(CV::Set(members)) = self.const_cv(set) else {
+                                return Err(
+                                    "BagUnion with an unknown normalized set of bags".into()
+                                );
+                            };
+                            if let [only] = members.as_slice() {
+                                return Ok(V::C(only.clone()));
+                            }
+                            let ordered = self
+                                .order
+                                .sort(&members)
+                                .ok_or("BagUnion with an unknown TLC enumeration order")?;
+                            let bags = ordered.into_iter().map(V::C).collect::<Vec<_>>();
+                            return self.combine_bags(cx, &bags, None);
+                        }
+                    }
+                }
+                return self.ev(cx, &scope, body);
+            }
             crate::bundled::CHECK_FOLD => {
                 let [
                     a @ Ast::Ident(first),
@@ -20947,8 +21534,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let Ast::Ident(name) = bag else {
                         return Err("expected a bag parameter".into());
                     };
+                    if bags.len() == 1
+                        && let Some(total) = self.bag_total(
+                            cx,
+                            value.value(),
+                            self.fn_dom_rep_at(Some(cx), env, bag, MEMBER_REP_DEPTH)
+                                == Some(SetRep::Interval),
+                        )?
+                    {
+                        return Ok(total);
+                    }
                     let valid = self.is_a_bag(cx, value.value())?;
-                    self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
+                    // BagCup converts to a function first. A null conversion
+                    // fails before it can format a diagnostic for a bad count
+                    if bags.len() == 1 || top(value.value()) == Some(Top::Fcn) {
+                        self.check_argument(cx, valid.clone(), value.value())?;
+                    } else if top(value.value()).is_none() {
+                        return Err("bag sum with unknown function conversion".into());
+                    } else {
+                        self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
+                    }
                     if matches!(valid, V::C(CV::Bool(false))) {
                         return Ok(V::C(if bags.len() == 1 {
                             CV::Int(0)
@@ -21320,19 +21925,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.record_fn_norm(cx, &s_orig.flatten_conditional())?;
                 }
                 let op = self.op_arg(env, &args[1])?;
+                if self.rejects_tuple(cx, &s)? {
+                    return Ok(V::C(CV::Tup(vec![])));
+                }
                 let Some(c) = self.const_cv(&s) else {
                     return self.sort_seq(cx, &s, &op);
                 };
-                // TLC's Java takes a tuple, which a record or any other function is not
-                let xs: Vec<CV> = match &c {
-                    CV::Tup(xs) => xs.clone(),
-                    CV::Fun(kv) if kv.is_empty() => Vec::new(),
-                    _ => {
-                        let msg = crate::cv::module_error(format!(
-                            "SortSeq of {c}, which is not a sequence"
-                        ));
-                        return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
-                    }
+                let Some(xs) = c.tuple_graph() else {
+                    self.check_argument(cx, V::C(CV::Bool(false)), &s)?;
+                    return Ok(V::C(CV::Tup(vec![])));
                 };
                 let sorted = crate::const_eval::sort_seq(xs, |a, b| {
                     match self.call_vals(cx, &op, vec![V::C(a.clone()), V::C(b.clone())])? {
@@ -21375,7 +21976,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             "SelectSeq" if args.len() == 2 => {
                 let s = self.ev(cx, env, &args[0])?;
                 let op = self.op_arg(env, &args[1])?;
+                if self.rejects_tuple(cx, &s)? {
+                    return Ok(V::C(CV::Tup(vec![])));
+                }
                 return self.select_seq(cx, &s, &op);
+            }
+            "SelectInSubSeq" | "SelectLastInSubSeq"
+                if args.len() == 4 && self.natives.contains(n) =>
+            {
+                let seq = self.ev(cx, env, &args[0])?;
+                let from = self.ev(cx, env, &args[1])?;
+                let to = self.ev(cx, env, &args[2])?;
+                let op = self.op_arg(env, &args[3])?;
+                return self.select_in_subseq(cx, &seq, &from, &to, &op, n == "SelectLastInSubSeq");
             }
             // TLC's Java folds each copy of each key onto the accumulator, in its order of
             // the bag's keys, where the definition folds each key's images once
@@ -21437,7 +22050,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             for orig in &arg_origs {
                 self.record_fn_norm(cx, &orig.flatten())?;
             }
-        } else if n == "Cardinality"
+        } else if matches!(n, "Cardinality" | "Permutations")
             && let [s] = a.as_slice()
             && let Some(orig) = arg_origs.first()
         {
@@ -21455,6 +22068,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 && seq_graph(s).is_none()
             {
                 return Err("effects in a function TLC prints in a sequence error".into());
+            }
+            let string = matches!(n, "Len" | "Tail" | "SubSeq") && top(s) == Some(Top::Str);
+            if !string && self.rejects_tuple(cx, s)? {
+                return Ok(V::C(if matches!(n, "Len" | "Head") {
+                    CV::Int(0)
+                } else {
+                    CV::Tup(vec![])
+                }));
+            }
+        }
+        if let ("SubSeq", [s, m, k]) = (n, a.as_slice())
+            && (matches!(s, V::Seq(..) | V::C(CV::Str(_))) || seq_graph(s).is_some())
+        {
+            for bound in [m, k] {
+                match top(bound) {
+                    Some(Top::Int) => {}
+                    Some(_) => {
+                        self.check_argument(cx, V::C(CV::Bool(false)), bound)?;
+                        return Ok(V::C(CV::Tup(vec![])));
+                    }
+                    None => break,
+                }
             }
         }
         // a sequence held as one of a set of constant tuples, such as a variable typed by
@@ -21549,11 +22184,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 _ => {
                     let g = graph(s).ok_or("Len of a non-sequence")?;
-                    // Len of a function whose domain is not 1..n, such as a record, is TLC's
-                    // error where it is reached, as Tail's is
-                    if seq_graph(s).is_none() {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                    }
                     Ok(V::C(CV::Int(g.len() as i64)))
                 }
             },
@@ -21561,9 +22191,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 V::Seq(t, c, _) => self.seq_get(cx, t, c, &V::C(CV::Int(1)), Raise::Module),
                 _ => {
                     let g = graph(s).ok_or("Head of a non-sequence")?;
-                    if seq_graph(s).is_none() {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                    }
                     // Head(<<>>) has no value to go on with, so it is an evaluation error,
                     // which stops the run only where it is reached
                     g.into_iter().next().map(|(_, v)| v).ok_or_else(|| {
@@ -21589,9 +22216,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             "Attempted to apply Tail to the empty sequence".into(),
                         ));
                     }
-                    // Tail(<<>>), or Tail of a function whose domain is not 1..n, is TLC's
-                    // error where it is reached, so an unreached branch holding one still checks
-                    if g.is_empty() || seq_graph(s).is_none() {
+                    if g.is_empty() {
                         self.check(cx, false.into(), Kind::Error(Raise::Module));
                     }
                     Ok(norm(V::Tup(
@@ -21603,9 +22228,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 V::Seq(t, c, _) => self.seq_append(cx, t, c, x),
                 _ => {
                     let g = graph(s).ok_or("Append to a non-sequence")?;
-                    if seq_graph(s).is_none() {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                    }
                     let mut xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
                     xs.push(x.clone());
                     Ok(norm(V::Tup(xs)))
@@ -21615,19 +22237,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(V::C(CV::Sym(Box::new(Sym::Seq(c)))))
             }
             ("SubSeq", [V::Seq(t, c, _), m, k]) => self.seq_subseq(cx, t, c, m, k),
-            ("SubSeq", [s, V::C(CV::Int(m)), V::C(CV::Int(k))]) if graph(s).is_some() => {
-                let g = graph(s).ok_or("SubSeq of a non-sequence")?;
-                let is_seq = seq_graph(s).is_some();
-                let xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
+            ("SubSeq", [arg, V::C(CV::Int(m)), V::C(CV::Int(k))])
+                if let Some(xs) = seq_graph(arg) =>
+            {
                 let (m, k, len) = (*m, *k, xs.len() as i64);
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
-                if !is_seq || (m <= k && (m < 1 || k > len)) {
-                    self.check(cx, false.into(), Kind::Error(Raise::Module));
+                if m <= k && (m < 1 || k > len) {
+                    self.check_argument(cx, V::C(CV::Bool(false)), arg)?;
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
                 Ok(norm(V::Tup(if lo <= hi {
-                    xs[(lo - 1) as usize..hi as usize].to_vec()
+                    xs[(lo - 1) as usize..hi as usize]
+                        .iter()
+                        .map(|(_, x)| x.clone())
+                        .collect()
                 } else {
                     Vec::new()
                 })))
@@ -21651,41 +22275,52 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let (t, c) = self.as_packed(cx, s, &elem.unwrap_or(Ty::Bool))?;
                 self.seq_subseq(cx, &t, &c, m, k)
             }
-            // FiniteSets' Cardinality of a non-set is the module's error
-            ("Cardinality", [V::H(h)]) => {
-                let n = self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
-                Ok(self.ti(cx, n, Some((0, i32::MAX as i64))))
+            // FiniteSets checks the outer Enumerable interface before calling size().
+            // errors inside size(), including comparison failures, keep their own class
+            ("Cardinality", [s]) => {
+                match tlc_enumerable_class(s) {
+                    TlcEnumerableClass::NonEnumerable => {
+                        self.check_argument(cx, V::C(CV::Bool(false)), s)?;
+                        return Ok(V::C(CV::Int(0)));
+                    }
+                    TlcEnumerableClass::Enumerable => {}
+                    // the arena checks the stored value's tag at runtime
+                    TlcEnumerableClass::Unknown if matches!(s, V::H(_)) => {}
+                    TlcEnumerableClass::Unknown => {
+                        return Err("Cardinality of an unknown value class".into());
+                    }
+                }
+                self.card(cx, s)
             }
-            ("Cardinality", [s]) => self.card(cx, s),
             ("AreConnectedIn", [m, k, g]) => self.are_connected(cx, m, k, g),
             ("ConnectedComponents", [g]) if self.natives.contains("ConnectedComponents") => {
                 self.connected_components(cx, g)
             }
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
-            (crate::bundled::BAG_COUNT, [count]) => {
-                let count = self.int_of(cx, count.clone())?;
-                match count {
-                    V::C(CV::Int(_)) | V::I(_) => Ok(count),
-                    _ => {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                        Ok(V::C(CV::Int(0)))
-                    }
-                }
-            }
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
-            // an interned value is finite, and IsFiniteSet raises FiniteSets' module error on a
-            // non-set
+            // IsFiniteSet calls Value.isFinite directly, with no Enumerable check
             ("IsFiniteSet", [V::H(h)]) => {
-                self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
+                self.h_call_raising(cx, ArenaFn::Card, h, Raise::Core);
                 Ok(V::C(CV::Bool(true)))
             }
             ("IsFiniteSet", [x]) => Ok(V::C(CV::Bool(self.is_finite_v(x)?))),
             // TLC's Permutations(S): every bijection on a constant set, as functions;
             // Permutations({}) holds one listed-domain FcnRcdValue, not TupleValue <<>>
-            ("Permutations", [s]) if let Some(c) = self.const_cv(s) => {
-                let p = crate::const_eval::permutations(&c)?;
+            ("Permutations", [s])
+                if tlc_enumerable_class(s) == TlcEnumerableClass::NonEnumerable =>
+            {
+                self.check_argument(cx, V::C(CV::Bool(false)), s)?;
+                return Ok(V::C(CV::Set(vec![])));
+            }
+            ("Permutations", [s]) => {
+                self.check_set_sort(cx, s)?;
+                if cx.always_raises().is_some() {
+                    return Ok(V::C(CV::Set(vec![])));
+                }
+                let c = self.const_cv(s).ok_or("Permutations of a runtime set")?;
+                let p = crate::const_eval::permutations(&c, &self.order)?;
                 if matches!(
                     &p,
                     CV::Set(xs) if xs.len() == 1 && matches!(&xs[0], CV::Tup(t) if t.is_empty())
@@ -24701,7 +25336,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if outs.is_empty() && !has_empty {
             // every (i, lo, hi) combination is out of range: raise TLC's Sequences error if
             // reached, and return <<>> so unreached branches stay well-typed
-            self.check(cx, false.into(), Kind::Error(Raise::Module));
+            self.check_argument(cx, V::C(CV::Bool(false)), &V::E(u.clone(), c.clone()))?;
             return Ok(Some(V::C(CV::Tup(Vec::new()))));
         }
         // TLC's SubSeq is <<>> whenever m > k, and otherwise needs 1 <= m and k <= Len(s),
@@ -24737,7 +25372,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let bad = self.not(cx, inside)?;
         let bad = self.and(cx, nonempty, bad)?;
         let ok = self.not(cx, bad)?;
-        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
+        self.check_argument(cx, ok, &V::E(u.clone(), c.clone()))?;
         if outs.is_empty() {
             return Ok(Some(V::C(CV::Tup(Vec::new()))));
         }
@@ -24846,8 +25481,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let bad = self.not(cx, inside)?;
         let bad = self.and(cx, nonempty.clone(), bad)?;
         let ok = self.not(cx, bad)?;
-        // TLC's Sequences module raises a SubSeq outside the sequence as its own error
-        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
+        self.check_argument(cx, ok, &V::Seq(t.clone(), c.clone(), Repr::Interval))?;
         let (mi, ni) = (iv(m)?, iv(n)?);
         let k = self.t(
             cx,
@@ -29579,7 +30213,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let standard =
                     n.starts_with(STANDARD) || matches!(self.user_call(env, n, args), Ok(None));
                 standard
-                    && crate::const_eval::permutations(&CV::Set(Vec::new()))
+                    && crate::const_eval::permutations(&CV::Set(Vec::new()), &self.order)
                         .is_ok_and(|none| !matches!(y, V::C(c) if *c == none))
             }
             _ => false,
@@ -30092,7 +30726,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if matches!(fr.b.value(), Bind::Val(_)) {
                     return match fr.rep {
                         Some(BoundRep::Set(rep)) => Some(rep),
-                        Some(BoundRep::EvaluatedBag) | None => None,
+                        Some(BoundRep::EvaluatedBag | BoundRep::SubstitutedOperator) | None => None,
                     };
                 }
             } else {
@@ -32265,6 +32899,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // their stored values
                 self.record_fn_norm(cx, &x_orig.direct)?;
                 self.record_fn_norm(cx, &y_orig.direct)?;
+                // CombineFcn prints the first argument that did not convert
+                for arg in [&x, &y] {
+                    match top(arg) {
+                        Some(Top::Fcn) => {}
+                        Some(_) => {
+                            self.check_argument(cx, V::C(CV::Bool(false)), arg)?;
+                            return Ok(V::C(CV::Tup(Vec::new())));
+                        }
+                        None => break,
+                    }
+                }
                 let (Some(g), Some(h)) = (graph(&x), graph(&y)) else {
                     let out = self
                         .map_merge(cx, &x, &y)?
@@ -32429,6 +33074,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         if matches!(x, V::Map { .. }) || matches!(y, V::Map { .. }) {
             return Err("\\o of a function whose domain varies".into());
+        }
+        if matches!(x, V::C(CV::Str(_))) {
+            if top(&y).is_some_and(|t| t != Top::Str) {
+                self.check_argument(cx, V::C(CV::Bool(false)), &y)?;
+                return Ok(V::C(CV::Tup(vec![])));
+            }
+        } else if self.rejects_tuple(cx, &x)? || self.rejects_tuple(cx, &y)? {
+            return Ok(V::C(CV::Tup(vec![])));
         }
         if matches!(x, V::Seq(..)) || matches!(y, V::Seq(..)) {
             return self.seq_concat(cx, &x, &y);

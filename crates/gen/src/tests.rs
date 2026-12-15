@@ -5427,3 +5427,44 @@ Next == A(PrintT("arg") /\ TLCGet("revision") = "unknown")"#;
         },
     );
 }
+
+#[test]
+fn search_writers_invalidate_startup_registers() {
+    for (case, expr) in [
+        ("get-and-set", "TLCGetAndSet(1, +, 1, 0)"),
+        ("eval-definition", r#"TLCEvalDefinition("Write")"#),
+    ] {
+        let body = format!(
+            "EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Write == TLCSet(1, 1)
+Init == x = 0
+Next == x' = {expr}"
+        );
+        in_spec_dir(
+            case,
+            &[("Main", &body)],
+            "INIT Init\nNEXT Next\n",
+            &[],
+            |args| {
+                let mut front = crate::front(args).unwrap();
+                let g = crate::new_gen(
+                    &front.modules,
+                    &mut front.uses,
+                    &front.cfg,
+                    crate::CfgValues {
+                        scoped: &front.scoped_values,
+                        tables: &front.tables,
+                        java_methods: front.java_methods,
+                        skipped_defs: front.skipped_defs,
+                    },
+                    front.cdot,
+                    front.order,
+                    crate::const_eval::EffectBuiltins::default(),
+                    args.limits,
+                );
+                assert!(crate::startup::search_writes_registers(&g, &front.cfg));
+            },
+        );
+    }
+}

@@ -466,10 +466,7 @@ fn a_false_check_ends_the_replay_unless_continuing() {
 /// not during recovery, even when the two actions have the same name
 #[test]
 fn an_error_computing_a_later_successor_raises_in_the_replay() {
-    let core = Case {
-        runs: ("TTRRRR", "TTRR"),
-        ..case("NextCore", "x' = 1 \\/ x' = <<1>>[2]", &[MODULE], (75, 75))
-    };
+    let core = case("NextCore", "x' = 1 \\/ x' = <<1>>[2]", &[MODULE], (75, 75));
     let later = Case {
         defs: "One == x' = 1\nByZero == x' = x \\div 0",
         ..case("NextLater", "One \\/ ByZero", &[CORE], (255, 255))

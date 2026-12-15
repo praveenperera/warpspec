@@ -314,6 +314,117 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Bags.SqSubseteq stops on the first positive difference. BagDiff keeps
+    /// all such entries. Both subtract as Java ints and cast only visited counts
+    fn bag_difference(&self, left: &Value, right: &Value, subset: bool) -> R<Value> {
+        let budget = self.budget();
+        let graph = |v: &Value| {
+            v.graph(budget)?.ok_or_else(|| {
+                Fault::module_argument(v, "Expected a function with a finite domain")
+            })
+        };
+        let a = graph(left)?;
+        let b = graph(right)?;
+        let unordered_left = subset && a.len() > 1 && !ordered_domain(left);
+        if unordered_left && a.iter().chain(&b).any(|(_, v)| !matches!(v, Value::Int(_))) {
+            return Err(Fault::unsupported(
+                "subbag comparison with unknown count cast order",
+            ));
+        }
+        if unordered_left || (b.len() > 1 && !ordered_domain(right)) {
+            // an earlier match or positive difference can skip a later key clash
+            for (key, _) in &a {
+                for (other, _) in &b {
+                    budget.tick()?;
+                    if let Err(e) = value::eq(key, other, budget) {
+                        return Err(if e.is_tlc_error() {
+                            Fault::unsupported("bag comparison with unknown key comparison order")
+                        } else {
+                            e
+                        });
+                    }
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for (key, count) in a {
+            let mut n = count.as_int()? as i32;
+            for (other, value) in &b {
+                budget.tick()?;
+                if value::eq(&key, other, budget)? {
+                    n = n.wrapping_sub(value.as_int()? as i32);
+                    break;
+                }
+            }
+            if n > 0 {
+                if subset {
+                    return Ok(Value::FALSE);
+                }
+                budget.push(&mut result, (key, Value::Int(i64::from(n))))?;
+            }
+        }
+        if subset {
+            Ok(Value::TRUE)
+        } else {
+            Value::fun(result, Dom::Listed, budget)
+        }
+    }
+
+    /// BagUnion and BagOfAll copy the first count at each key without casting it
+    fn combine_bags(&self, bags: &[Value], image: Option<&Closure<'p>>, cx: &Ctx) -> R<Value> {
+        let budget = self.budget();
+        let mut entries: Vec<(Value, Value)> = Vec::new();
+        for bag in bags {
+            let graph = bag.graph(budget)?.ok_or_else(|| {
+                Fault::module_argument(bag, "Expected a function with a finite domain")
+            })?;
+            if image.is_some() && graph.len() > 1 && !ordered_domain(bag) {
+                return Err(Fault::unsupported(
+                    "BagOfAll with unknown domain insertion order",
+                ));
+            }
+            if image.is_none()
+                && graph.len() > 1
+                && !entries.is_empty()
+                && !ordered_domain(bag)
+                && graph
+                    .iter()
+                    .chain(&entries)
+                    .any(|(_, v)| !matches!(v, Value::Int(_)))
+            {
+                return Err(Fault::unsupported(
+                    "BagUnion with unknown order of count casts and additions",
+                ));
+            }
+            'entry: for (key, count) in graph {
+                let key = match image {
+                    Some(op) => self.apply_closure(op, vec![key], cx)?,
+                    None => key,
+                };
+                for (old, total) in &mut entries {
+                    budget.tick()?;
+                    if value::eq(&key, old, budget)? {
+                        let (a, b) = (total.as_int()?, count.as_int()?);
+                        *total = int(a + b, || format!("{a}+{b}"))?;
+                        continue 'entry;
+                    }
+                }
+                budget.push(&mut entries, (key, count))?;
+            }
+        }
+        // forcing the count here would report a fingerprint error before
+        // TLC has counted the successor
+        if entries
+            .iter()
+            .any(|(_, count)| value::check_diagnostic(count).is_err())
+        {
+            return Err(Fault::unsupported(
+                "copying a bag count that fails during fingerprinting",
+            ));
+        }
+        Value::fun(entries, Dom::Listed, budget)
+    }
+
     pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if let Bi::Java(op) = bi {
             return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
@@ -332,7 +443,7 @@ impl<'p> Machine<'p> {
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
             self.to_tuple(v)?.ok_or_else(|| {
-                Fault::module(format!(
+                Fault::module_argument(v, format!(
                     "Attempted to apply {op} to {} {v}, which is not a sequence",
                     v.describe()
                 ))
@@ -353,6 +464,61 @@ impl<'p> Machine<'p> {
             Ok((i64::from(cast_int(&a, m)?), i64::from(cast_int(&b, m)?)))
         };
         match bi {
+            Bi::BagMethod(check) => {
+                use warpspec_sema::overrides::BagCheck;
+                let (body, params) = args.split_last().expect("Bags source body");
+                let values = check
+                    .values(params)
+                    .iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<Vec<_>>>()?;
+                match check {
+                    BagCheck::Image => {
+                        let op = self.closure_of(&params[0], env)?;
+                        let literal = match &op {
+                            Closure::Global(id) => self.prog.ops[*id as usize].literal_body,
+                            Closure::Let(d, _) => d.literal_body,
+                            Closure::Lambda(l, _) => l.literal_body,
+                        };
+                        if literal {
+                            return Err(Fault::module("BagOfAll expects an operator"));
+                        }
+                        return self.combine_bags(&values, Some(&op), cx);
+                    }
+                    BagCheck::Difference | BagCheck::Subset => {
+                        return self.bag_difference(
+                            &values[0],
+                            &values[1],
+                            check == BagCheck::Subset,
+                        );
+                    }
+                    BagCheck::Function => {
+                        if !values[0].is_fcn() {
+                            return Err(Fault::module_argument(
+                                &values[0],
+                                "Expected a function with a finite domain",
+                            ));
+                        }
+                    }
+                    BagCheck::Set | BagCheck::Union => {
+                        let set = &values[0];
+                        if !tlc_enumerable(set) {
+                            return Err(Fault::module_argument(
+                                set,
+                                "Expected a finite enumerable set",
+                            ));
+                        }
+                        let members = set.normalized_members(self.budget())?;
+                        if check == BagCheck::Union {
+                            if members.len() == 1 {
+                                return Ok(members[0].clone());
+                            }
+                            return self.combine_bags(&members, None, cx);
+                        }
+                    }
+                }
+                self.eval(body, env, cx)
+            }
             Bi::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
                 int(a + b, || format!("{a}+{b}"))
@@ -500,6 +666,7 @@ impl<'p> Machine<'p> {
                     budget.admit(s.len() as u64)?;
                     Ok(Value::Str(self.prog.interner.atom(&s)))
                 }
+                (Value::Str(_), b) => Err(arg_error("second", "\\o", "a string", &b)),
                 (a, b) => {
                     let (xs, ys) = (seq_of(&a, "\\o")?, seq_of(&b, "\\o")?);
                     let n = xs.len().saturating_add(ys.len());
@@ -542,19 +709,27 @@ impl<'p> Machine<'p> {
             }
             Bi::SubSeq => {
                 let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
-                let (m, n) = (mod_int(&m)?, mod_int(&n)?);
                 let whole = match &v {
                     Value::Str(a) => Chars::Str(self.budget().collect(a.as_str().encode_utf16())?),
                     v => Chars::Seq(seq_of(v, "SubSeq")?),
                 };
+                // Java converts the sequence before validating either bound
+                let bound = |which, value: &Value| match value {
+                    Value::Int(i) => Ok(*i),
+                    _ => Err(arg_error(which, "SubSeq", "an integer", value)),
+                };
+                let (m, n) = (bound("second", &m)?, bound("third", &n)?);
                 let len = match &whole {
                     Chars::Str(u) => u.len(),
                     Chars::Seq(xs) => xs.len(),
                 };
                 let out_of = |which: &str, k: i64| {
-                    Fault::module(format!(
-                        "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
-                    ))
+                    Fault::module_argument(
+                        &v,
+                        format!(
+                            "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
+                        ),
+                    )
                 };
                 let range = if m > n {
                     0..0
@@ -597,12 +772,10 @@ impl<'p> Machine<'p> {
                     v.describe()
                 ))),
             },
-            // TLC's Cardinality is its size(), which asks the size of each part of a set
-            // of functions, records or tuples, failing on one TLC cannot count even where
-            // the cardinality would not need it
+            // FiniteSets checks only the outer Enumerable interface. A failure inside
+            // size(), such as counting SUBSET Nat, keeps its own class
             Bi::Cardinality => match ev(0)? {
-                Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                v @ Value::Lazy(_) => {
+                v if tlc_enumerable(&v) => {
                     // MethodValue.eval rethrows EvalException but turns a FingerprintException
                     // from size() into a core error. Evaluating the argument is outside that call
                     let size = value::tlc_size(&v, self.budget()).map_err(|f| match f {
@@ -611,10 +784,10 @@ impl<'p> Machine<'p> {
                     })?;
                     count(size, "Cardinality")
                 }
-                v => Err(Fault::module(format!(
-                    "Attempted to compute the cardinality of {} {v}, which is not a set",
-                    v.describe()
-                ))),
+                v => Err(Fault::module_argument(
+                    &v,
+                    format!("Attempted to compute the cardinality of the value {v}"),
+                )),
             },
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
@@ -801,7 +974,12 @@ impl<'p> Machine<'p> {
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)
                     }
-                    v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
+                    v => Err(arg_error(
+                        "first",
+                        "TLCSet",
+                        "nonnegative integer or string",
+                        &v,
+                    )),
                 }
             }
             // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
@@ -812,11 +990,10 @@ impl<'p> Machine<'p> {
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
                 let budget = self.budget();
-                let (Some(mut kv), Some(gv)) = (f.graph(budget)?, g.graph(budget)?) else {
-                    return Err(Fault::module(format!(
-                        "Attempted to apply @@ to {f} and {g}, which are not both functions"
-                    )));
-                };
+                // CombineFcn converts both arguments before reporting the first bad one
+                let (left, right) = (f.graph(budget)?, g.graph(budget)?);
+                let mut kv = left.ok_or_else(|| arg_error("first", "@@", "function", &f))?;
+                let gv = right.ok_or_else(|| arg_error("second", "@@", "function", &g))?;
                 // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
                 // which compares sets as built rather than by their listings
                 let n = kv.len();
@@ -836,10 +1013,14 @@ impl<'p> Machine<'p> {
                 Value::fun(kv, Dom::Listed, budget)
             }
             Bi::Permutations => {
-                let s = ev(0)?.members(self.budget()).map_err(|f| match f {
-                    Fault::Eval(m) => Fault::Module(m),
-                    other => other,
-                })?;
+                let set = ev(0)?;
+                if !tlc_enumerable(&set) {
+                    return Err(Fault::module_argument(
+                        &set,
+                        "Permutations expects a finite set",
+                    ));
+                }
+                let s = set.normalized_members(self.budget())?;
                 let n = s.len();
                 if n > 9 {
                     return Err(Fault::unsupported(format!(
@@ -1207,9 +1388,12 @@ impl<'p> Machine<'p> {
                 let len = xs.len() as i64;
                 for (which, k) in [("second", f), ("third", t)] {
                     if k < 1 || k > len {
-                        return Err(Fault::module(format!(
-                            "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
-                        )));
+                        return Err(Fault::module_argument(
+                            seq,
+                            format!(
+                                "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
+                            ),
+                        ));
                     }
                 }
                 let mut at = budget.collect(f as usize - 1..t as usize)?;
@@ -1246,16 +1430,16 @@ impl<'p> Machine<'p> {
                 // effects on earlier keys run before a later invalid multiplicity is rejected.
                 let mut acc = base.clone();
                 for (k, mult) in entries {
-                    let Value::Int(count) = mult else {
-                        return Err(Fault::module(format!(
-                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                        )));
+                    let Value::Int(count @ 1..) = mult else {
+                        // FoldBag prints the count, then the key and count together
+                        value::check_diagnostic(&mult)?;
+                        return Err(Fault::module_argument(
+                            &k,
+                            format!(
+                                "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
+                            ),
+                        ));
                     };
-                    if count <= 0 {
-                        return Err(Fault::module(format!(
-                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                        )));
-                    }
                     for _ in 0..count {
                         budget.tick()?;
                         acc = self.apply_closure(op, vec![acc, k.clone()], cx)?;
@@ -1563,12 +1747,21 @@ fn is_order_independent_fold(
     }
 }
 
+/// Listed graphs are canonical here, but TLC can still hold the insertion order
+pub(crate) fn ordered_domain(bag: &Value) -> bool {
+    matches!(
+        bag,
+        Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
+    )
+}
+
 /// TLC's `EvalException` for an override's argument of the wrong kind
 /// (`EC.TLC_MODULE_ARGUMENT_ERROR`)
 fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
-    Fault::module(format!(
-        "The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"
-    ))
+    Fault::module_argument(
+        v,
+        format!("The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"),
+    )
 }
 
 /// TLC's error for a `TLCGet` argument that is no string or nonnegative integer, which its

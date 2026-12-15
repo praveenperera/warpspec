@@ -311,7 +311,7 @@ pub fn apply(
             classify_continued(run, name, raised)?;
         }
         if let Some(why) = raised.unsettled(name) {
-            return Err(Stop::new(StopKind::Runner, why));
+            return Err(Stop::new(StopKind::Unsettled, why));
         }
         return Ok(());
     }

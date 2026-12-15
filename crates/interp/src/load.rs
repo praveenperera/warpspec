@@ -3072,6 +3072,7 @@ impl<'a> Loader<'a> {
                 OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
+                    literal_body: warpspec_sema::overrides::StartupLiteral::of(&d.body).is_some(),
                     read_once,
                     body,
                     constant: false,
@@ -4760,11 +4761,11 @@ impl<'a> Loader<'a> {
     /// its lookup of a definition whose body is `a` returns: a numeral's or a string's. A
     /// numeral past TLC's integers stops TLC at startup, as the loader does anywhere
     fn startup_literal(&self, a: &Ast) -> Option<Value> {
-        match a {
-            Ast::Num(n) if i32::try_from(*n).is_ok() => Some(Value::Int(*n)),
-            Ast::Str(s) => Some(Value::Str(self.interner.atom(s))),
-            _ => None,
-        }
+        use warpspec_sema::overrides::StartupLiteral;
+        Some(match StartupLiteral::of(a)? {
+            StartupLiteral::Number(n) => Value::Int(i64::from(n)),
+            StartupLiteral::Text(s) => Value::Str(self.interner.atom(s)),
+        })
     }
 
     /// SANY's level of `a` read in `scope`, a parameter at its argument's, which

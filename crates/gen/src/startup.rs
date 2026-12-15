@@ -1342,7 +1342,19 @@ fn reaches_act(
 /// Whether a substitution must run its body instead of reading the original folded value
 pub(crate) fn accesses_register(n: &str, g: &stage::GenCore) -> bool {
     reaches_act(n, g, &mut HashMap::new(), |a| {
-        standard_override(a).is_some_and(|id| id.operator().effect == OverrideEffect::Registers)
+        standard_override(a).is_some_and(|id| {
+            id.operator().effect == OverrideEffect::Registers || id.may_write_registers()
+        })
+    })
+}
+
+/// Whether search or trace evaluation can change the registers the ASSUMEs left
+pub(crate) fn search_writes_registers(g: &Gen, cfg: &cfg::Base) -> bool {
+    let mut seen = HashMap::new();
+    cfg.search_roots().chain(cfg.alias.as_deref()).any(|n| {
+        reaches_act(n, g, &mut seen, |op| {
+            standard_override(op).is_some_and(Id::may_write_registers)
+        })
     })
 }
 

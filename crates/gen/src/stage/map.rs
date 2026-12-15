@@ -2303,7 +2303,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 acc
             }
             // TLC tests the parts in order up to the first that holds the map
-            Sym::Cup(ss) => self.demote_module(cx, |cx| {
+            Sym::Cup(ss) | Sym::Union(ss) => self.demote_module(cx, |cx| {
                 let mut acc = V::C(CV::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;
@@ -2776,7 +2776,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // TLC may sort the set first, which the run cannot follow when that may stop it
         self.guarded_norm(cx, ms, false)?;
         self.search_unordered(cx, false, ms.clone(), |cx, m, g| {
-            self.test_reached(cx, g, |cx| self.eq(cx, x, m))
+            self.test_reached(cx, g, |cx| self.tlc_eq(cx, x, m))
         })
     }
 
@@ -2815,6 +2815,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 match (top(a), top(b)) {
                     (Some(x), Some(y)) if stops(x, y) => {
                         let ok = self.not(cx, both)?;
+                        let kind = if sorted {
+                            Kind::Error(crate::stage::Raise::Core)
+                        } else {
+                            overflow(Why::Form, "comparison", "values it orders")
+                        };
+                        self.check(cx, bv(&ok)?, kind);
+                    }
+                    (Some(Top::Set), Some(Top::Set)) => {
+                        // comparing even unequal sizes normalizes both sets. A lone
+                        // member, or a member of the other arm, is never compared
+                        let (stop, inner) = self.errors_apart(cx, |cx| {
+                            self.test_reached(cx, &both, |cx| {
+                                self.check_set_sort(cx, a)?;
+                                self.check_set_sort(cx, b)?;
+                                self.sort_stop(cx, &V::Elems(vec![a.clone(), b.clone()]))
+                            })
+                        })?;
+                        // membership can stop before reaching the bad inner set
+                        let compared = self.and(cx, both, stop)?;
+                        let fails = self.or(cx, inner, compared)?;
+                        let ok = self.not(cx, fails)?;
                         let kind = if sorted {
                             Kind::Error(crate::stage::Raise::Core)
                         } else {

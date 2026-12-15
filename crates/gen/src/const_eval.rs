@@ -350,7 +350,7 @@ pub struct Finished {
     /// Why the named registers the search wrote are not known, when the spec may write one
     /// outside its ASSUMEs, which `TLCGet("all:named")` would read
     pub named_unknown: Option<String>,
-    /// Final numeric TLC registers (`TLCSet`/`TLCGet`) kept by an exhaustive interpreter run;
+    /// Final numeric TLC registers from the search or unchanged since the ASSUMEs;
     /// each entry holds the parsed value or why it could not be parsed
     pub regs: Option<BTreeMap<i64, crate::cv::R<CV>>>,
 }
@@ -1387,6 +1387,7 @@ impl Builtins {
                 | Sym::FuncSet(..)
                 | Sym::RecSet(_)
                 | Sym::Cup(_)
+                | Sym::Union(_)
                 | Sym::Diff(..)
                 | Sym::Unlisted(_)
                 | Sym::Perms(_) => match v.count() {
@@ -2232,7 +2233,7 @@ impl Builtins {
             ("TLCEval", [v]) => self
                 .within_listing_bound(v, "TLCEval", false)
                 .map(|()| v.clone()),
-            ("Permutations", [s]) => permutations(s),
+            ("Permutations", [s]) => permutations(s, &self.order),
             ("TLCGet", [CV::Str(s)]) if s == "config" && self.get_phase() != GetPhase::Parse => {
                 self.config()
             }
@@ -2270,7 +2271,7 @@ impl Builtins {
             ("TLCEval", [v]) => self
                 .within_listing_bound(v, "TLCEval", false)
                 .map(|()| v.clone()),
-            ("Permutations", [s]) => permutations(s),
+            ("Permutations", [s]) => permutations(s, &self.order),
             ("RandomElement", [s]) => self.random_element(s),
             ("TLCGet", [k]) => self.tlc_get(k),
             ("TLCSet", [k, v]) => self.tlc_set(k, v),
@@ -2829,7 +2830,7 @@ impl Builtins {
         let valid = matches!(k, CV::Int(i) if *i >= 0)
             || matches!(k, CV::Str(s) if s.starts_with("s:") || s == "exit" || s == "pause");
         if !valid {
-            return Err(eval_error(format!("TLCSet of {k}")));
+            return Err(k.argument_error(format!("TLCSet of {k}")));
         }
         if matches!(k, CV::Int(_)) {
             self.fails_at_startup();
@@ -3243,7 +3244,7 @@ impl Builtins {
                 Ok(CV::Model(m.clone()))
             }
             ("TLCExt!TLCModelValue", [v]) => {
-                Err(eval_error(format!("TLCModelValue of a non-string {v}")))
+                Err(v.argument_error(format!("TLCModelValue of a non-string {v}")))
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
@@ -4426,12 +4427,14 @@ impl Builtins {
             return Ok(v);
         }
         let CV::Int(k) = k else {
-            return Err(eval_error(format!(
-                "RandomSubset of {k}, which is no integer"
-            )));
+            return Err(k.argument_error(format!("RandomSubset of {k}, which is no integer")));
         };
+        self.random_domain(s, "RandomSubset")?;
+        // only the sampler rejects a negative size, after the module checks the set
         if *k < 0 {
-            return Err(eval_error(format!("RandomSubset of {k} elements")));
+            return Err(crate::cv::eval_error(format!(
+                "RandomSubset of {k} elements"
+            )));
         }
         if let Some(sampled) = self.lazy_random_subset(*k as usize, s)? {
             return Ok(sampled);
@@ -4478,12 +4481,26 @@ impl Builtins {
         ) {
             return Ok(None);
         }
-        if s.is_empty_set() {
+        if s.tlc_is_empty_in(Some(&self.order))? {
             self.drawing("RandomSubset")?;
             return Ok(Some(CV::set(Vec::new())));
         }
         if s.is_finite_shape() != Some(true) {
             return Ok(None);
+        }
+        // TLC constructs the enumerator even for a zero draw. A power
+        // set needs its full size, while product samplers can use a big
+        // integer for the product but must list each factor separately
+        let size = |v: &CV| v.tlc_size_in(Some(&self.order)).map(|_| ());
+        match &**sym {
+            Sym::Subset(_) | Sym::Interval(..) => size(s)?,
+            Sym::FuncSet(d, r) => {
+                size(d)?;
+                size(r)?;
+            }
+            Sym::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
+            Sym::Product(sets) => sets.iter().try_for_each(size)?,
+            _ => return Ok(None),
         }
         self.drawing("RandomSubset")?;
         if k == 0 {
@@ -4547,25 +4564,21 @@ impl Builtins {
         if let Some(v) = self.replay_draw(call)? {
             return Ok(v);
         }
-        let (CV::Int(k), CV::Int(n)) = (k, n) else {
-            return Err(eval_error(format!(
-                "{op} of {k} and {n}, which are not integers"
-            )));
+        let natural = |arg: &CV| match arg {
+            CV::Int(n @ 0..) => Ok(*n),
+            _ => Err(arg.argument_error(format!("{op} expects a natural number, got {arg}"))),
         };
-        if *k < 0 || *n < 0 {
-            return Err(eval_error(format!(
-                "{op} of {k} and {n}, which are not natural"
-            )));
-        }
+        let (k, n) = (natural(k)?, natural(n)?);
+        self.random_domain(s, op)?;
         let xs = self.normalized_members(s, op)?;
         // TLC refuses more picks than SUBSET S has members
-        if xs.len() < 63 && *k as u128 > 1u128 << xs.len() {
+        if xs.len() < 63 && k as u128 > 1u128 << xs.len() {
             return Err(eval_error(format!(
                 "{op} of {k} picks from the {} subsets of {s}",
                 1u128 << xs.len()
             )));
         }
-        if *n as usize > xs.len() {
+        if n as usize > xs.len() {
             return Err(eval_error(format!(
                 "{op} of {n} out of {} elements",
                 xs.len()
@@ -4573,11 +4586,11 @@ impl Builtins {
         }
         self.drawing(op)?;
         let mut out = Vec::new();
-        for _ in 0..*k {
+        for _ in 0..k {
             let mut t = Vec::new();
             for x in &xs {
                 // keep x with probability n / |S|
-                if self.below(xs.len() as u64) < *n as u64 {
+                if self.below(xs.len() as u64) < n as u64 {
                     t.push(x.clone());
                 }
             }
@@ -4586,12 +4599,25 @@ impl Builtins {
         Ok(CV::set(out))
     }
 
+    /// Randomization requires a finite EnumerableValue before it attempts a draw
+    fn random_domain(&self, s: &CV, op: &str) -> R<()> {
+        if s.tlc_enumerable_class() != crate::cv::TlcEnumerableClass::Enumerable
+            || !s.finite_in(Some(&self.order))?
+        {
+            return Err(
+                s.argument_error(format!("{op} of {s}, which is not a finite enumerable set"))
+            );
+        }
+        Ok(())
+    }
+
     /// The members of finite set `s`, which the Java normalizes before it draws, so a set
     /// whose members TLC cannot compare fails even when nothing is drawn
     fn normalized_members(&self, s: &CV, op: &str) -> R<Vec<CV>> {
-        let xs = finite_members(s, op)?;
+        s.check_union_enumeration()?;
+        let xs = s.elems()?;
         if crate::stage::sort_stops(&xs, &self.order) {
-            return Err(eval_error(format!(
+            return Err(crate::cv::eval_error(format!(
                 "{op} of {s}, whose members TLC cannot compare"
             )));
         }
@@ -5239,15 +5265,6 @@ fn java_parse_double(s: &str) -> Option<R<f64>> {
     body.parse::<f64>().ok().map(|x| Ok(sign(x)))
 }
 
-fn finite_members(s: &CV, op: &str) -> R<Vec<CV>> {
-    if s.is_finite_shape() != Some(true) {
-        return Err(eval_error(format!(
-            "{op} of {s}, which is not a finite set"
-        )));
-    }
-    s.elems()
-}
-
 /// The lines of `text` as Java's `Files.readAllLines` reads them: split at `\n`, `\r` or
 /// `\r\n`, with no empty line after a final line break
 fn java_lines(text: &str) -> Vec<&str> {
@@ -5318,7 +5335,7 @@ fn to_trace(ce: &CV) -> R<CV> {
         _ => None,
     }
     .ok_or_else(|| {
-        eval_error(format!(
+        ce.argument_error(format!(
             "ToTrace of {ce}, which is no counterexample record"
         ))
     })?;
@@ -5557,8 +5574,17 @@ pub fn connected_components(g: &CV) -> R<CV> {
 /// `Permutations(s)`: every bijection on a constant finite set, listed for at most
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
-pub fn permutations(s: &CV) -> R<CV> {
+pub fn permutations(s: &CV, order: &TlcOrder) -> R<CV> {
+    s.check_union_enumeration()?;
+    if s.tlc_enumerable_class() == crate::cv::TlcEnumerableClass::NonEnumerable {
+        return Err(s.argument_error("Permutations expects a finite set".into()));
+    }
     let xs = s.elems()?;
+    if crate::stage::sort_stops(&xs, order) {
+        return Err(crate::cv::eval_error(format!(
+            "Permutations of {s}, whose members TLC cannot compare"
+        )));
+    }
     if xs.len() > LISTED_PERMUTATIONS {
         return Ok(CV::Sym(Box::new(Sym::Perms(CV::Set(xs)))));
     }
@@ -5673,7 +5699,7 @@ fn check_strict_string(v: &CV) -> R<()> {
         Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
         Sym::Seq(e) => check_strict_string(e),
         // TLC lists a union or difference to write it, which fails on an infinite side
-        Sym::Cup(xs) => {
+        Sym::Cup(xs) | Sym::Union(xs) => {
             for x in xs {
                 if x.is_finite_shape() != Some(true) {
                     return Err(eval_error(format!(
@@ -6027,6 +6053,11 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>, held: &HeldFields) 
         }
         Sym::Product(xs) => join(o, xs, " \\X "),
         Sym::Cup(xs) => join(o, xs, " \\cup "),
+        Sym::Union(xs) => {
+            o.push_str("UNION {");
+            join(o, xs, ", ");
+            o.push('}');
+        }
         Sym::Unlisted(x) => write_tlc(o, x, ord, held),
         Sym::Diff(a, b) => {
             write_tlc(o, a, ord, held);
@@ -6883,7 +6914,8 @@ mod tests {
     #[test]
     fn permutations_past_eight_elements_stay_described() {
         let nine = CV::set((1..=9).map(CV::Int).collect());
-        let p = permutations(&nine).unwrap();
+        let order = TlcOrder::default();
+        let p = permutations(&nine, &order).unwrap();
         assert!(matches!(&p, CV::Sym(s) if matches!(**s, Sym::Perms(_))));
         let id = CV::Tup((1..=9).map(CV::Int).collect());
         let mut swapped: Vec<CV> = (1..=9).map(CV::Int).collect();
@@ -6902,7 +6934,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]))
+            permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]), &order)
                 .unwrap()
                 .elems()
                 .unwrap()

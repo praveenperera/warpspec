@@ -45,7 +45,7 @@ pub use memory::{
 pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, Unmet};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,
-    Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp,
+    Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
     definitely_non_enumerable, eq, failed_filter_error, fingerprinted, finite, finite_val,
     fun_sorted, holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
     is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same,

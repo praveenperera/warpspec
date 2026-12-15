@@ -614,16 +614,12 @@ impl InvariantReplay {
                 }
                 let state = v.get("state").filter(|s| s.is_object());
                 match (kind, v["name"].as_str(), state) {
-                    // a compiled model raises the same fault for a standard module's error
-                    // computing a successor as for another, which TLC exits apart (255 and 75)
-                    (Some(RaisedKind::Core), _, _) if check == ReplayCheck::Next => Self::Unclassed {
-                        check,
-                        why: "TLC's replay raised an error computing a successor, which the compiled model does not tell from a standard module's"
-                            .to_string(),
-                    },
                     (Some(kind), _, _) => Self::Raised { check, kind },
                     (None, Some(name), Some(state))
-                        if matches!(check, ReplayCheck::Invariant | ReplayCheck::PrunedInvariant) =>
+                        if matches!(
+                            check,
+                            ReplayCheck::Invariant | ReplayCheck::PrunedInvariant
+                        ) =>
                     {
                         Self::Unclassified {
                             check,
@@ -4670,9 +4666,15 @@ mod tests {
             runner(serde_json::json!({"outcome": "raised", "check": "next", "kind": "error"}));
         assert_eq!(dfid(next.clone()), 255);
         assert_eq!(next.unsettled(CheckMode::Dfid), None);
-        // the breadth-first replay reads the class, which the compiled model does not tell
-        assert_eq!(bfs(next.clone()), 1);
-        assert!(next.unsettled(CheckMode::Bfs).is_some());
+        // the model distinguishes evaluator faults from standard module faults
+        assert_eq!(bfs(next.clone()), 75);
+        assert_eq!(next.unsettled(CheckMode::Bfs), None);
+        assert_eq!(
+            bfs(runner(
+                serde_json::json!({"outcome": "raised", "check": "next", "kind": "module"})
+            )),
+            255
+        );
         let unnamed =
             runner(serde_json::json!({"outcome": "raised", "check": "invariant", "name": "Inv"}));
         assert_eq!(dfid(unnamed.clone()), 76);
@@ -4727,14 +4729,6 @@ mod tests {
                 StopKind::Runner
             );
         }
-        // a compiled model's evaluation error computing a successor may be a module's
-        assert!(matches!(
-            runner(serde_json::json!({"outcome": "raised", "check": "next", "kind": "error"})),
-            InvariantReplay::Unclassed {
-                check: ReplayCheck::Next,
-                ..
-            }
-        ));
         assert!(matches!(
             runner(serde_json::json!({"outcome": "unknown", "why": "w"})),
             InvariantReplay::Unknown(w) if w == "w"

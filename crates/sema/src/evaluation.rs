@@ -74,6 +74,15 @@ impl JavaOverride {
         self.operator().effect.requires_permission() && !matches!(self, Self::Print | Self::PrintT)
     }
 
+    /// Whether evaluation can change a numbered TLC register. A definition
+    /// selected by name can call a writer outside the static call graph
+    pub fn may_write_registers(self) -> bool {
+        matches!(
+            self,
+            Self::TlcSet | Self::TlcGetAndSet | Self::TlcEvalDefinition
+        )
+    }
+
     /// Whether evaluating a constant needs its position in TLC's startup order
     pub fn startup_eager(self) -> bool {
         !self.pure() && !self.per_use()

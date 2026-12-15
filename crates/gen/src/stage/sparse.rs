@@ -472,6 +472,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.t(cx, BindTy::U64, Root::combine(&parts, BinOp::BitOr))
     }
 
+    /// A sparse key need not follow TLC order, but its members must be comparable
+    pub(super) fn sp_check_sort(&self, cx: &mut Cx, s: &V) -> R<()> {
+        let V::Sparse(t, n, ks) = s else {
+            unreachable!()
+        };
+        if ks.len() > 1 && lit(n).is_none_or(|c| c > 1) && self.tlc_key_segments(t).is_none() {
+            // a mixed enum may still have a sortable constant subset
+            self.sp_members_tlc(cx, s)?;
+        }
+        Ok(())
+    }
+
     /// Each slot of a sparse set as (member, whether the slot holds one), in TLC's value order
     /// (`TlcOrder`). Reorders runtime slots through a reversible TLC-order key when packed
     /// order can disagree with TLC's interning order, and refuses shapes whose TLC order is

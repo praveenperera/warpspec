@@ -14,7 +14,9 @@ A check prints only the output of the run that supplied its verdict. If the stat
 
 Arithmetic overflow and division by zero in a successor have TLC’s module exit code (255). An untaken branch cannot raise an arithmetic error. If warpspec cannot determine when TLC evaluates a function body that can fail, it stops without a verdict.
 
-For a temporal property, warpspec checks specification assumptions before it checks the property. See [Liveness](docs/architecture.md#liveness) for when each type of property runs.
+For a temporal property, warpspec checks specification assumptions before it checks the property. A postcondition can read a numbered register set by an assumption if the search leaves it unchanged. See [Liveness](docs/architecture.md#liveness) for when each type of property runs.
+
+With [depth-first search](docs/architecture.md#depth-first-iterative-deepening), TLC can select a different initial state on each run. If two paths fail for different reasons, the exit code depends on which path fails first. warpspec visits initial states in the order that `Init` generates them.
 
 Beta. The CLI and supported TLA+ subset are still changing.
 

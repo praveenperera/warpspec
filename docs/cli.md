@@ -46,11 +46,27 @@ On all CPU backends, `check --json` includes `trace_rebuild` if TLC encounters a
 
 When a compiled `check --json` report includes `runner`, `runner.trace_recovery` identifies why recovery could not be verified. If only the display failed, `runner.trace_unprintable` is true. For example, if a constraint fails on a successor with an unreadable lazy value, the report keeps the evaluation error and counts but omits the trace. If no action can reproduce a failing successor of the initial state, TLC prints only the initial state. The JSON trace records the path the search found. If the worker reconstructs that path when it runs `Init` again, `runner.trace_rebuild_detail` is `recovered_null` and `POSTCONDITION` and `-dumpTrace` still use the full path. Otherwise the detail is `null_successor` and neither runs.
 
-When warpspec can establish where the search stopped, `check --continue --json` includes `invariants_before_stop` and the counts at the stop (`compiled_bfs`, or `stopped_bfs` on the interpreter), and `error_before_stop` where an error came before the deadlock it stopped at. The list names only invariants that failed before that point, in the order TLC found them. Their traces go through the cfg's `ALIAS`, and `--no-trace` leaves them out. When the search reaches a runtime operation it cannot perform, a trace is kept only if the replay confirms TLC prints the same one. `tlc -continue` prints an initial state's violation before it reports the initial states, as TLC does, and the others after. The counts are partial. The queue size at an unsupported operation can differ from TLC's because TLC performs the operation.
+When warpspec can establish where the search stopped, `check --continue --json` includes `invariants_before_stop` and the counts at the stop (`compiled_bfs`, or `stopped_bfs` on the interpreter), and `error_before_stop` where an error came before the deadlock it stopped at. The list names only invariants that failed before that point, in the order TLC found them. Their traces go through the cfg's `ALIAS`, and `--no-trace` leaves them out. When the search reaches a runtime operation it cannot perform, a trace is kept only if the replay confirms TLC prints the same one. `tlc -continue` prints an initial state's violation before it reports the initial states, as TLC does, and the others after.
+
+When a runtime operation stops a compiled search without a verdict, the report keeps the partial counts and earlier invariant names only if replay established the order. The queue size at an unsupported operation can differ from TLC's because TLC performs the operation.
 
 The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to stop its checker. With `Stop == TLCSet("exit", TRUE)` and `ASSUME Stop`, TLC can use a value it computed before the checker existed. In that case the search continues. If warpspec cannot tell when TLC evaluated the definition, it stops with exit 1 and gives no verdict.
 
 A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
+
+`BagUnion` and `BagOfAll` copy the first count for each output key. When a key occurs again, both counts must be integers. A failed conversion exits 75 during successor evaluation. A sum outside the signed 32-bit range exits 255. TLC calls the mapping operator in the order the bag stores its keys. If warpspec cannot recover that order for a bag with multiple keys, it stops with exit 1 before calling the operator.
+
+`BagCardinality` checks each count before adding it. For example, `BagCardinality(<<2147483647, 1, UNION {Nat}>>)` overflows before it checks the third count. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.
+
+When TLC reports a bad count, it prints the whole bag. If it must enumerate an infinite union or sort incomparable members such as `{1, TRUE}`, successor evaluation exits 75. A failed conversion to a function in `BagIn`, `CopiesIn` or `(+)` exits 255 before TLC prints the bag.
+
+TLC can copy a count in `BagOfAll` and discover the error only after it counts the successor. If warpspec cannot delay that error, it stops with exit 1 and omits the state counts.
+
+For membership in a set of sets, TLC can find a match before it compares an invalid member. If the compiled search cannot establish the comparison order, it stops with exit 1 and gives no verdict.
+
+The bag operators `\sqsubseteq` and `\ominus` subtract counts as signed 32-bit integers with wraparound. A missing key on the right contributes zero. The subset test is true if no difference is positive.
+
+`Cardinality` and `SetToBag` exit 75 if TLC cannot compare two members of the selected set, including members of nested sets. An error that displays an invalid argument can also exit 75 if TLC must enumerate an infinite union to display it.
 
 Without `--cpu` or `--gpu`, a cold check first runs on the CPU on the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which answers a small model itself. A check the interpreter promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, skipping the interpreter.
 
@@ -307,6 +323,24 @@ After an error in an initial state, TLC runs `Init` again to locate the error. A
 For `f == [y \in {1, "a"} |-> 0]`, TLC can evaluate `<<f, 1>>[2]` and `[f EXCEPT ![1] = 2][1]` without sorting the domain. The target of an application passes this behavior to its operands. For example, `[a |-> f, b |-> 1]["b"]` returns `1`, but `[a |-> f, b |-> 1].b` raises an error. `DOMAIN f`, `Len(<<f, 1>>)`, and an unapplied `[f EXCEPT ![1] = 2]` require the function value. Sorting its domain raises an evaluation error.
 
 Sequence operators convert a function on `1..n` to a tuple when they need its elements. For example, `Append([i \in 1..2 |-> i], 3)[3]` returns `3`. The conversion evaluates both entries. An error in either entry stops the check even if you read only the appended value.
+
+In a breadth-first search, `Cardinality(Nat)` exits 255 because the FiniteSets module rejects a value that it cannot enumerate. `Cardinality(SUBSET Nat)` exits 75 because the power set passes that check and fails when TLC computes its size. The same rule applies when TLC replays a step after an invariant error. The trace still ends at the state that failed the invariant.
+
+`Cardinality(UNION {Nat})` and `Cardinality(Nat \cup Nat)` exit 75. TLC accepts the union and fails when it tries to list its members. An empty set in `{} \cup Nat` returns `Nat` itself, so `Cardinality` exits 255. `RandomSubset(1, UNION {Nat})` exits 75 because TLC must list the union to print the rejected argument.
+
+Compiled backends can stop with exit 1 when they cannot determine the order of these operations. Examples include `Cardinality(UNION {Nat, {}})` and `Cardinality({1} \cup Nat)`.
+
+`Permutations` sorts its input before it builds the permutations. In a successor, `Permutations({1, TRUE})` exits 75 because TLC cannot compare the two members. The same error in an assumption exits 10.
+
+`Cardinality` sorts a set when it needs the size of that set. For example, `Cardinality(SUBSET {1, TRUE})` exits 75 during successor evaluation. But `Cardinality([{1, TRUE} -> {1}])` returns 1 because a function with a single possible output does not require a count of its inputs.
+
+Sequence operators print an invalid argument when they report an error. For example, `SubSeq(<<UNION {Nat}>>, 2, 2)` exits 75 during successor evaluation because the range error makes TLC print the sequence. An empty slice with the bounds 2 and 1 succeeds.
+
+Printing a rejected argument can require TLC to sort a set inside it. For example, `Len({1, TRUE})` exits 75 because the comparison fails. With `Len({1, 2})`, printing succeeds and TLC reports the sequence error with exit 255. Only members of the selected set affect the result.
+
+TLC can print a binary union by printing each operand. For example, `Len((SUBSET {1}) \cup {TRUE})` exits 255. But `Len(UNION ((SUBSET {1}) \cup {{TRUE}}))` exits 75 because `UNION` must list the result and compare `1` with `TRUE`. If printing a function or filter requires an evaluation the backend cannot perform, the check stops with exit 1 and gives no verdict.
+
+`SelectInSubSeq` and `SelectLastInSubSeq` check the bounds before testing any element. A reversed range returns 0. `RandomSubset` checks the source set even for a sample of size zero. For example, `ASSUME RandomSubset(0, SUBSET {1, TRUE}) = {}` exits 10 when TLC tries to size the power set.
 
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 

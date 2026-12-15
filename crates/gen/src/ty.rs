@@ -457,7 +457,7 @@ impl Ty {
                 // hold a SUBSET infinite in its integers, which Init's values typed before
                 // such a SUBSET had a type
                 Sym::Unlisted(x) => return Ty::of_set(x),
-                Sym::Cup(ss) => {
+                Sym::Cup(ss) | Sym::Union(ss) => {
                     let joined = ss.iter().try_fold(None::<Ty>, |acc, x| {
                         let t = Ty::of_set(x).ok()?;
                         Some(Some(match acc {
@@ -816,6 +816,7 @@ impl Ty {
             && vals.iter().any(|v| match v {
                 CV::Tup(xs) => !xs.is_empty(),
                 CV::Fun(kv) => !kv.is_empty(),
+                CV::Rec(fs) => !fs.is_empty(),
                 _ => false,
             });
         let Some(first) = vals.first() else {
@@ -868,7 +869,7 @@ impl Ty {
             // records of one shape; a record of other fields Next stores, filed under the
             // record's path, makes it an enum of the records stored, as one Init gives does
             CV::Rec(fs)
-                if vals.iter().chain(&more(path)).all(|v| matches!(v, CV::Rec(g) if g.iter().map(|x| &x.0).eq(fs.iter().map(|x| &x.0)))) =>
+                if !needs_map && vals.iter().chain(&more(path)).all(|v| matches!(v, CV::Rec(g) if g.iter().map(|x| &x.0).eq(fs.iter().map(|x| &x.0)))) =>
             {
                 let mut out = Vec::new();
                 for (i, (n, _)) in fs.iter().enumerate() {
@@ -914,13 +915,13 @@ impl Ty {
                 };
                 Ty::Seq { elem: Box::new(elem), cap: None, cap_c: false }
             }
-            CV::Fun(_) | CV::Tup(_) => {
+            CV::Fun(_) | CV::Tup(_) | CV::Rec(_) if needs_map || !matches!(first, CV::Rec(_)) => {
                 // a function (or 1..n tuple) with the same domain in every initial state; all
                 // its values share one inferred type, so a value any key gets widens them all
                 let graphs: Vec<Vec<(CV, CV)>> = vals.iter().map(|v| v.graph().ok_or_else(|| format!("{path}: mixed initial values").into())).collect::<R<_>>()?;
                 let dom: Vec<CV> = graphs[0].iter().map(|(k, _)| k.clone()).collect();
                 let varying = graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter()));
-                if needs_map && (!varying || vals.iter().all(|v| matches!(v, CV::Tup(_)))) {
+                if needs_map && (!varying || vals.iter().all(|v| matches!(v, CV::Tup(_) | CV::Rec(_)))) {
                     promote.made.insert(Widening::Map(path.into()));
                 }
                 if needs_map || varying {

@@ -4895,6 +4895,7 @@ mod tests {
         LetGroup {
             defs: vec![LetDef {
                 name: "f".into(),
+                literal_body: true,
                 params: Vec::new(),
                 body: Expr::Lit(Value::Int(0)),
                 memo: true,

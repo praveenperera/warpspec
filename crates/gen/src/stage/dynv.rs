@@ -1039,7 +1039,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             .collect::<R<_>>()?,
                     )
                 }
-                Sym::Cup(xs) => {
+                Sym::Cup(xs) | Sym::Union(xs) => {
                     let mut it = xs.iter().rev();
                     let mut acc = self.lazy_set(it.next().ok_or("an empty union")?)?;
                     for x in it {
@@ -1252,6 +1252,7 @@ fn lazy_mem_raise(c: &CV) -> Raise {
             | Sym::RecSet(_)
             | Sym::Product(_)
             | Sym::Cup(_)
+            | Sym::Union(_)
             | Sym::Diff(..)
             | Sym::Interval(..)
             | Sym::Perms(_)

@@ -411,6 +411,7 @@ impl Draft {
         self.rebuild = None;
         self.trace_dumps.clear();
         self.stopped_dfid = None;
+        // replay can place the stop even when a runtime effect leaves the verdict unsettled
         if self
             .stopped_bfs
             .as_ref()
@@ -596,10 +597,13 @@ impl Report {
                 }
                 (Value::Null, error)
             }
-            Verdict::Stopped(s) => (
-                Value::Null,
-                json!({ "kind": s.kind, "message": s.message, "hint": s.hint }),
-            ),
+            Verdict::Stopped(s) => {
+                let mut error = json!({ "kind": s.kind, "message": s.message, "hint": s.hint });
+                if s.kind == crate::outcome::StopKind::Unsettled {
+                    error["reason"] = warpspec_abi::StopReason::Unsettled.as_wire().into();
+                }
+                (Value::Null, error)
+            }
             Verdict::Violations { .. } => unreachable!("replaced by its primary failure"),
         }
     }
@@ -1652,7 +1656,8 @@ mod tests {
             draft.trace_bare_end = true;
             draft.set_startup_prints(vec!["startup".into()]);
             draft.prints.push("search".into());
-            draft.close_stop(&mut Verdict::Stopped(Stop::new(kind, "stopped")));
+            let mut verdict = Verdict::Stopped(Stop::new(kind, "stopped"));
+            draft.close_stop(&mut verdict);
             assert_eq!(draft.runner, None);
             assert!(draft.alias.is_none() && !draft.trace_bare_end);
             if kind == StopKind::Capacity {
@@ -1660,6 +1665,11 @@ mod tests {
             } else {
                 assert_eq!(draft.prints, ["startup"]);
             }
+            let report = Report { draft, verdict }.to_json();
+            assert_eq!(
+                report["error"]["reason"].as_str(),
+                (kind == StopKind::Unsettled).then_some("unsettled")
+            );
         }
     }
 

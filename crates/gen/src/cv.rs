@@ -248,9 +248,10 @@ pub enum Sym {
     Subset(CV),
     RecSet(Vec<(String, CV)>),
     Product(Vec<CV>),
-    /// a union with an infinite operand, such as `Int \cup {NULL}`: two or more sets, none of
-    /// them itself a union, which is only ever tested for membership
+    /// A chain of lazy binary unions in TLC's membership order
     Cup(Vec<CV>),
+    /// The outer members of a lazy `UNION S`, even when S has just one member
+    Union(Vec<CV>),
     /// `a \ b` with `a` infinite and `b` listed, such as `Nat \ {0}`, which is only ever
     /// tested for membership, as TLC tests it: in `a` and not in `b`
     Diff(CV, CV),
@@ -306,7 +307,7 @@ fn interval_within(lo: i64, hi: i64, s: &CV) -> Option<bool> {
         Sym::Interval(a, b) => Some(*a <= lo && hi <= *b),
         Sym::Nat => Some(lo >= 0),
         Sym::Int | Sym::Any => Some(true),
-        Sym::Cup(parts) => parts
+        Sym::Cup(parts) | Sym::Union(parts) => parts
             .first()
             .and_then(|p| interval_within(lo, hi, p).filter(|w| *w)),
         _ => None,
@@ -418,6 +419,7 @@ impl CV {
                 | Sym::Any
                 | Sym::Seq(_)
                 | Sym::Cup(_)
+                | Sym::Union(_)
                 | Sym::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
                 // TLC's SubsetValue overflows past 30 elements, as 2^31 is past its integers
                 Sym::Subset(b) => match b.state_size(tlc_ints, ord)? {
@@ -780,7 +782,7 @@ impl CV {
         match &**s {
             Sym::Nat | Sym::Int => true,
             Sym::RecSet(fs) => fs.iter().all(|(_, x)| x.infinite_in_ints()),
-            Sym::Product(xs) | Sym::Cup(xs) => xs.iter().all(CV::infinite_in_ints),
+            Sym::Product(xs) | Sym::Cup(xs) | Sym::Union(xs) => xs.iter().all(CV::infinite_in_ints),
             Sym::FuncSet(d, c) => d.is_finite_shape() == Some(true) && c.infinite_in_ints(),
             Sym::Unlisted(x) => x.infinite_in_ints(),
             _ => self.is_finite_shape() == Some(true),
@@ -797,7 +799,7 @@ impl CV {
                 Sym::Product(ss) => ss.iter().all(CV::is_nonempty),
                 Sym::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
                 Sym::FuncSet(d, c) => d.is_empty_set() || c.is_nonempty(),
-                Sym::Cup(ss) => ss.iter().any(CV::is_nonempty),
+                Sym::Cup(ss) | Sym::Union(ss) => ss.iter().any(CV::is_nonempty),
                 Sym::Unlisted(x) => x.is_nonempty(),
                 Sym::Perms(_) => true,
                 Sym::Diff(..) => false,
@@ -866,7 +868,14 @@ impl CV {
             ))
         };
         let sym = match self {
-            CV::Set(xs) => return Ok(xs.len() as u64),
+            CV::Set(xs) => {
+                if crate::stage::sort_stops(xs, ord.unwrap_or(&TlcOrder::default())) {
+                    return Err(eval_error(
+                        "Cardinality of a set with incomparable elements".into(),
+                    ));
+                }
+                return Ok(i32::try_from(xs.len()).map_err(|_| over())? as u64);
+            }
             CV::Sym(sym) => sym,
             _ => {
                 return Err(eval_error(format!(
@@ -896,7 +905,8 @@ impl CV {
             .into()),
             // the generator keeps a union described when a side is infinite, which TLC
             // cannot list, or too large for it to list
-            Sym::Cup(xs) => {
+            Sym::Cup(xs) | Sym::Union(xs) => {
+                self.check_union_enumeration()?;
                 for x in xs {
                     if !x.finite_in(ord)? {
                         return Err(eval_error(format!(
@@ -995,7 +1005,9 @@ impl CV {
                     a.holds_unsized_interval() || b.holds_unsized_interval()
                 }
                 Sym::RecSet(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
-                Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(CV::holds_unsized_interval),
+                Sym::Product(xs) | Sym::Cup(xs) | Sym::Union(xs) => {
+                    xs.iter().any(CV::holds_unsized_interval)
+                }
                 Sym::Unlisted(x) => x.holds_unsized_interval(),
             },
         }
@@ -1073,7 +1085,7 @@ impl CV {
                 }
                 Ok(false)
             }
-            Sym::Cup(_) | Sym::Diff(..) | Sym::Unlisted(_) => Err(format!(
+            Sym::Cup(_) | Sym::Union(_) | Sym::Diff(..) | Sym::Unlisted(_) => Err(format!(
                 "whether {self} is empty, which TLC answers by listing it as it built it"
             )
             .into()),
@@ -1154,8 +1166,8 @@ impl CV {
     }
 
     /// `a \cup b` kept described, as TLC keeps a `SetCupValue` it builds lazily, which only
-    /// membership tests: its operands, a Reducible one first as TLC puts it, unions taken
-    /// apart and empty listed operands left out
+    /// membership tests. An empty reducible operand returns the other value unchanged.
+    /// Equal operands still produce a SetCupValue
     pub fn cup_described(a: CV, b: CV) -> R<CV> {
         let reducible = |v: &CV| {
             matches!(v, CV::Set(_)) || matches!(v, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
@@ -1165,43 +1177,46 @@ impl CV {
         } else {
             [a, b]
         };
+        for s in &ordered {
+            if !matches!(s, CV::Set(_) | CV::Sym(_)) {
+                return Err(format!("union of a non-set {s}").into());
+            }
+        }
+        let [first, second] = ordered;
+        if reducible(&first) && first.is_empty_set() {
+            return Ok(second);
+        }
+        // flatten binary chains without pulling apart a UnionValue. Keep the first
+        // two operands even if equal so a repeated set retains its SetCupValue
         let mut parts = Vec::new();
-        for s in ordered {
+        for s in [first, second] {
+            let mut push = |part| {
+                if parts.len() < 2 || !parts.contains(&part) {
+                    parts.push(part);
+                }
+            };
             match s {
                 CV::Sym(sym) => match *sym {
-                    Sym::Cup(xs) => {
-                        for x in xs {
-                            if !parts.contains(&x) {
-                                parts.push(x);
-                            }
-                        }
-                    }
-                    sym => {
-                        let v = CV::Sym(Box::new(sym));
-                        if !parts.contains(&v) {
-                            parts.push(v);
-                        }
-                    }
+                    Sym::Cup(xs) => xs.into_iter().for_each(push),
+                    other => push(CV::Sym(Box::new(other))),
                 },
-                CV::Set(ref xs) if xs.is_empty() => {}
-                CV::Set(_) => {
-                    if !parts.contains(&s) {
-                        parts.push(s);
-                    }
-                }
-                _ => return Err(format!("union of a non-set {s}").into()),
+                other => push(other),
             }
         }
-        let mut deduped = Vec::with_capacity(parts.len());
-        for p in parts {
-            if !deduped.contains(&p) {
-                deduped.push(p);
+        Ok(CV::Sym(Box::new(Sym::Cup(parts))))
+    }
+
+    /// Both union classes implement Enumerable. Their enumerators can fail on an
+    /// operand even when the union is finite, as with the sequences over an empty set
+    pub(crate) fn check_union_enumeration(&self) -> R<()> {
+        if matches!(self, CV::Sym(s) if matches!(**s, Sym::Cup(_) | Sym::Union(_))) {
+            let budget = warpspec_value::Budget::OUTSIDE_EVAL;
+            let value = self.to_value(&warpspec_value::Interner::default(), budget)?;
+            if warpspec_value::definitely_non_enumerable(&value, budget)? {
+                return Err(eval_error(format!("Attempted to enumerate {self}")));
             }
         }
-        if deduped.len() == 1 {
-            return Ok(deduped.pop().unwrap());
-        }
-        Ok(CV::Sym(Box::new(Sym::Cup(deduped))))
+        Ok(())
     }
 
     /// A record read from input, before the compiler can normalize or intern it
@@ -1396,9 +1411,13 @@ impl CV {
                     b.elems()?.len()
                 )
                 .into()),
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Cup(_) | Sym::Diff(..) => {
-                    Err(format!("cannot enumerate the infinite set {self}").into())
-                }
+                Sym::Nat
+                | Sym::Int
+                | Sym::Str
+                | Sym::Seq(_)
+                | Sym::Cup(_)
+                | Sym::Union(_)
+                | Sym::Diff(..) => Err(format!("cannot enumerate the infinite set {self}").into()),
                 Sym::Unlisted(_) => Err(format!(
                     "listing {self}, which TLC keeps lazy and fails to list past -maxSetSize"
                 )
@@ -1472,6 +1491,7 @@ impl CV {
                 | Sym::Subset(_)
                 | Sym::Perms(_)
                 | Sym::Cup(_)
+                | Sym::Union(_)
                 | Sym::Diff(..)
                 // `IntervalValue`, and the lazy `SetCapValue`, `SetDiffValue` and `UnionValue`
                 // an unlisted set stands for, are each an `EnumerableValue`
@@ -1666,6 +1686,7 @@ impl CV {
                 ),
                 Sym::Product(xs) => all(xs, " \\X "),
                 Sym::Cup(xs) => all(xs, " \\cup "),
+                Sym::Union(xs) => format!("UNION {{{}}}", all(xs, ", ")),
                 Sym::Unlisted(x) => x.brief(),
                 Sym::Diff(a, b) => format!("{} \\ {}", a.brief(), b.brief()),
                 Sym::Perms(b) => format!("Permutations({})", b.brief()),
@@ -1684,7 +1705,7 @@ impl CV {
                 Sym::Product(ss) => ss.iter().any(CV::is_empty_set),
                 Sym::RecSet(fs) => fs.iter().any(|(_, x)| x.is_empty_set()),
                 Sym::FuncSet(d, c) => d.is_nonempty() && c.is_empty_set(),
-                Sym::Cup(ss) => ss.iter().all(CV::is_empty_set),
+                Sym::Cup(ss) | Sym::Union(ss) => ss.iter().all(CV::is_empty_set),
                 Sym::Unlisted(x) => x.is_empty_set(),
                 Sym::Nat
                 | Sym::Int
@@ -1773,7 +1794,7 @@ impl CV {
                         None
                     }
                 }
-                Sym::Cup(xs) => {
+                Sym::Cup(xs) | Sym::Union(xs) => {
                     let mut all_finite = true;
                     for x in xs {
                         match x.is_finite_shape() {
@@ -1890,7 +1911,7 @@ impl CV {
                     }
                     all
                 }
-                Sym::Cup(xs) => {
+                Sym::Cup(xs) | Sym::Union(xs) => {
                     for x in xs {
                         if !x.finite_in(ord)? {
                             return Ok(false);
@@ -2165,7 +2186,7 @@ impl CV {
                     }
                     _ => self.wrong_kind(s),
                 },
-                Sym::Cup(ss) => {
+                Sym::Cup(ss) | Sym::Union(ss) => {
                     for s in ss {
                         if self.member(s, ord).map_err(demote_module_err)? {
                             return Ok(true);
@@ -2719,7 +2740,7 @@ impl fmt::Display for CV {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            CV::Sym(s) => write!(f, "{s:?}"),
+            CV::Sym(_) => f.write_str(&self.brief()),
         }
     }
 }
@@ -2895,6 +2916,32 @@ fn tlc_product_size<'a>(
 }
 
 impl CV {
+    /// Whether printing this argument raises a core error
+    pub(crate) fn formatting_raises_core(&self) -> R<bool> {
+        match warpspec_value::check_diagnostic(&self.diagnostic_value()?) {
+            Ok(()) => Ok(false),
+            Err(f) if f.class().eval_error_kind() == Some(warpspec_value::EvalErrorKind::Core) => {
+                Ok(true)
+            }
+            Err(f) => Err(f),
+        }
+    }
+
+    fn diagnostic_value(&self) -> R<warpspec_value::Value> {
+        self.to_value(
+            &warpspec_sema::Interner::default(),
+            warpspec_value::Budget::OUTSIDE_EVAL,
+        )
+    }
+
+    /// Classify a module error whose diagnostic formats this argument
+    pub(crate) fn argument_error(&self, message: String) -> Fault {
+        match self.diagnostic_value() {
+            Ok(value) => Fault::module_argument(&value, message),
+            Err(e) => e,
+        }
+    }
+
     /// Converts this constant value to the canonical [`warpspec_value::Value`] representation,
     /// using `interner` for TLC `UniqueString` intern order.
     pub fn to_value(
@@ -2935,7 +2982,7 @@ impl CV {
                 for x in xs {
                     out.push(x.to_value(interner, budget)?);
                 }
-                Value::set(out, budget, false)
+                Value::enumeration(out, budget)
             }
             CV::Sym(sym) => match &**sym {
                 Sym::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
@@ -2966,6 +3013,14 @@ impl CV {
                         out.push(p.to_value(interner, budget)?);
                     }
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(out))))
+                }
+                Sym::Union(parts) => {
+                    let members = parts
+                        .iter()
+                        .map(|p| p.to_value(interner, budget))
+                        .collect::<R<_>>()?;
+                    let outer = Value::set(members, budget, false)?;
+                    Ok(Value::Lazy(LazySet::new(Lazy::Union(outer))))
                 }
                 Sym::Cup(parts) => {
                     let mut it = parts.iter();

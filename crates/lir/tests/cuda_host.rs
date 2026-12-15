@@ -204,6 +204,29 @@ fn line(distinct: u64, generated: u64, depth: u64, stop: &str, code: u64) -> Str
 }
 
 #[test]
+fn cardinality_fault_stops_before_the_first_successor() {
+    for d in [Dialect::Cuda, Dialect::Msl] {
+        let (tu, _) = sim_tu("cardinality_fault", d, 1, 2, 1);
+        let flags: &[&str] = match d {
+            Dialect::Cuda => &[],
+            Dialect::Msl => &["-fsigned-char"],
+        };
+        let out = build_run(&format!("cardinality_fault.{d:?}.sim"), &tu, flags).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["err"], 4, "{d:?}: {v}");
+        assert_eq!(v["generated"], 1, "{d:?}: {v}");
+        assert_eq!(v["failing_steps"], 0, "{d:?}: {v}");
+    }
+}
+
+#[test]
+fn swapped_record_values_search_to_tlc_counts() {
+    for search in [cuda_search, msl_search] {
+        assert_eq!(search("swap_keys").unwrap(), line(7, 33, 5, "none", 0));
+    }
+}
+
+#[test]
 fn cuda_searches_to_tlc_counts_on_the_host() {
     // TLC's distinct/generated/depth: results/tlc/ewd998-n3-w8.log, ewd998big-n2-w8.log, the
     // tlaplus/Examples manifest's MCLamportMutex.cfg and PaxosCommit.cfg, and xtask's

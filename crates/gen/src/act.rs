@@ -9,6 +9,7 @@
 //! enabled mask), guards that read primed variables, and the primed assignments
 
 use crate::cv::{CV, R};
+use crate::level::{Level, Levels};
 use crate::stage::BindTy;
 use crate::stage::Raise;
 use crate::stage::Root;
@@ -193,11 +194,11 @@ fn int_code(v: &V) -> Root {
 /// lookup of a definition whose body is `a` returns: a numeral's or a string's. A numeral past
 /// TLC's integers stops TLC at startup wherever it is
 fn startup_literal(a: &Ast) -> Option<CV> {
-    match a {
-        Ast::Num(n) if i32::try_from(*n).is_ok() => Some(CV::Int(*n)),
-        Ast::Str(s) => Some(CV::Str(s.clone())),
-        _ => None,
-    }
+    use warpspec_sema::overrides::StartupLiteral;
+    Some(match StartupLiteral::of(a)? {
+        StartupLiteral::Number(n) => CV::Int(i64::from(n)),
+        StartupLiteral::Text(s) => CV::Str(s.into()),
+    })
 }
 
 /// Snapshot of action-enumeration side state, restored when a speculative family loop
@@ -2641,6 +2642,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         r
     }
 
+    /// Whether TLC replaced a constant definition with a value before it walked the action
+    /// A failed startup attempt leaves the body to walk, including all its forks
+    fn folded_action(&self, d: &'a Def) -> bool {
+        if let Some(done) = self.startup_done.borrow().get(&d.name) {
+            return matches!(done, crate::alias::StartupDef::Cached(_));
+        }
+        // only pure, deferred constants need a probe
+        self.memo.borrow().contains_key(&d.name)
+            || self.pure_probe(|p| {
+                let mut cx = Cx::default();
+                p.ev(&mut cx, &None, &d.body).is_ok_and(|v| {
+                    cx.checks.is_empty() && cx.effects.run().is_empty() && p.const_cv(&v).is_some()
+                })
+            }) == (true, false)
+    }
+
     /// A name as an action: a LET or parameter's action, a definition's body, else a guard
     fn enumerate_ident(
         &self,
@@ -2673,7 +2690,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let n2 = self.subst.get(n).map(|s| s.as_str()).unwrap_or(n);
             if let Some(d) = self.defs.get(n2)
                 && d.params.is_empty()
-                && !self.startup.iter().any(|s| s == n2)
+                && (self.subst.contains_key(n)
+                    || Levels(self).name_bound(n) != Level::Constant
+                    || !self.folded_action(d))
             {
                 let mut b = br;
                 b.label.push(n.to_string());

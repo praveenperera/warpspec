@@ -15,7 +15,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::adapter::{
-    WarpspecBin, generator_crashed, init_outside_encoding, one_line, sound_runner_refusal,
+    ReportError, WarpspecBin, generator_crashed, init_outside_encoding, one_line,
+    sound_runner_refusal,
 };
 use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
@@ -437,15 +438,15 @@ static STATS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^(\d+) states generated, (\d+) distinct states found").expect("regex")
 });
 static VIOLATED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Error: Invariant (\S+) is violated").expect("regex"));
+    LazyLock::new(|| Regex::new(r"^Error: Invariant (.+?) is violated").expect("regex"));
 static PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^Error: (Temporal property|Action property|Property) (\S+) (?:was|is) violated")
+    Regex::new(r"^Error: (Temporal property|Action property|Property) (.+?) (?:was|is) violated")
         .expect("regex")
 });
 static PROPS_VIOLATED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Error: Temporal properties .*were violated").expect("regex"));
 static ACTION_PROP_EVAL_ERR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^Error: Evaluating action property (\S+) failed").expect("regex")
+    Regex::new(r"^Error: Evaluating action property (.+?) failed").expect("regex")
 });
 static STATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^State (\d+):").expect("regex"));
 static JVM_STACK_DIAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -571,7 +572,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         } else if line.starts_with("Error: Deadlock reached") {
             errors.push(("deadlock".into(), 0, true));
         } else if let Some(c) = STATE.captures(line)
-            && stop.is_none()
+            && stop.is_none_or(|at| starts.last().is_some_and(|&start| start > at))
             && let Some(last) = errors.last_mut()
         {
             last.1 = last.1.max(c[1].parse().unwrap_or(0));
@@ -579,7 +580,6 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
             if errors.len() > before {
                 starts.push(offset);
-                stop = None;
             } else if line.starts_with("Error: ")
                 && !line.starts_with("Error: The behavior up to this point is:")
                 && !line.starts_with("Error: The following behavior constitutes a counter-example:")
@@ -689,29 +689,34 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
         // a tied finite property needs its own TLC prefix, not the first failure's
         let fatal = matches!(run.outcome, Outcome::EvalError(_)) && !errors.is_empty();
-        starts.push(if fatal {
-            stop.unwrap_or(out.len())
-        } else {
-            out.len()
-        });
+        starts.push(out.len());
         for ((name, _, _), range) in errors.iter().zip(starts.windows(2)) {
             run.continued_traces
                 .entry(name.clone())
                 .or_insert_with(|| Evidence::tlc(&out[range[0]..range[1]], code));
         }
+        // the native report lists each invariant once in first encounter order
+        let before_stop = |limit: usize| {
+            let mut names = Vec::new();
+            for ((name, _, _), &start) in errors.iter().zip(&starts) {
+                if start >= limit || name == "deadlock" {
+                    break;
+                }
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+            names
+        };
         if fatal {
-            run.before_stop = Some(errors.iter().map(|(name, _, _)| name.clone()).collect());
-            run.evidence = Evidence::tlc(&out[stop.unwrap_or(out.len())..], code);
+            // replay can report another violation after the fatal trace
+            let stop = stop.unwrap_or(out.len());
+            run.before_stop = Some(before_stop(stop));
+            run.evidence = Evidence::tlc(&out[stop..], code);
             run.trace = Some(run.evidence.trace_len() as u64).filter(|&n| n > 0);
             run.finite_trace = run.trace.is_some();
         } else if run.outcome == Outcome::Deadlock {
-            run.before_stop = Some(
-                errors
-                    .iter()
-                    .take_while(|(name, _, _)| name != "deadlock")
-                    .map(|(name, _, _)| name.clone())
-                    .collect(),
-            );
+            run.before_stop = Some(before_stop(out.len()));
             run.trace = errors
                 .iter()
                 .find(|(name, _, _)| name == "deadlock")
@@ -932,13 +937,6 @@ struct ReportViolation {
     property: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct ReportError {
-    #[serde(default)]
-    kind: String,
-    message: Option<String>,
-}
-
 #[derive(Deserialize)]
 struct Found {
     kind: String,
@@ -1021,7 +1019,9 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             }
             "generation" if unsupported(&message) => Outcome::Unanswered(Unanswered::Backend),
             "generation" | "capacity" => Outcome::Unanswered(Unanswered::Refused),
-            "runner" if sound_runner_refusal(&message) => Outcome::Unanswered(Unanswered::Refused),
+            "runner" if report.exit_code == 1 && error.runner_refusal() => {
+                Outcome::Unanswered(Unanswered::Refused)
+            }
             _ => Outcome::Fault,
         },
         _ => Outcome::Fault,
@@ -1154,6 +1154,15 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         }
         run.violations = Some(map);
     }
+    if run.outcome != Outcome::Fault
+        && run.outcome.answered()
+        && let Some(name) = &run.evidence.unverified_post
+    {
+        return Run::new(
+            Outcome::Unanswered(Unanswered::Refused),
+            format!("postcondition {name} was not evaluated"),
+        );
+    }
     run
 }
 
@@ -1177,6 +1186,26 @@ mod tests {
             cache_dir: cache,
             timeout: Duration::from_secs(10),
         }
+    }
+
+    #[test]
+    fn unresolved_checks_give_no_answer_and_malformed_reports_still_fail() {
+        let mut report = serde_json::json!({
+            "result": "violation", "exit_code": 13, "cpu_backend": "rustc",
+            "violation": {"kind":"action", "property":"P"},
+            "trace": [{"tla":{"x":"0"}}, {"tla":{"x":"1"}}],
+            "postcondition": {"checked": [{"kind":"postcondition", "name":"After","outcome":"refused"}]}
+        });
+        let read = |v: &Value, code| parse_report_value(v, Some(code), CpuBackend::Rustc).outcome;
+        assert_eq!(read(&report, 13), Outcome::Unanswered(Unanswered::Refused));
+        report["postcondition"]["checked"][0]["outcome"] = "invalid".into();
+        assert_eq!(read(&report, 13), Outcome::Fault);
+        let mut stop = serde_json::json!({
+            "result": "stopped", "exit_code": 1, "error": {"kind":"runner", "reason":"unsettled", "message":"unknown"}
+        });
+        assert_eq!(read(&stop, 1), Outcome::Unanswered(Unanswered::Refused));
+        stop["error"]["reason"] = "runner_error".into();
+        assert_eq!(read(&stop, 1), Outcome::Fault);
     }
 
     #[test]
@@ -1364,6 +1393,14 @@ mod tests {
         let run = parse_tlc(action_viol, Some(13), TlcMode::Bfs);
         assert_eq!(run.outcome, Outcome::Temporal("P".into()));
         assert!(run.finite_trace);
+        assert_eq!(run.trace, Some(2));
+        let location = "line 8, col 9 to line 8, col 23 of module Fuzz";
+        let run = parse_tlc(
+            &action_viol.replace("property P", &format!("property {location}")),
+            Some(13),
+            TlcMode::Bfs,
+        );
+        assert_eq!(run.outcome, Outcome::Temporal(location.into()));
         assert_eq!(run.trace, Some(2));
         let init_viol = "Error: Property P is violated by the initial state:\nx = 0\n";
         let run = parse_tlc(init_viol, Some(13), TlcMode::Bfs);

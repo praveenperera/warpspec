@@ -839,6 +839,92 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
             "INSTANCE Bags\nPickBag(b) == LET v == b IN CHOOSE m \\in {v} : TRUE",
             "BagCardinality(PickBag(SetToBag({1})) (+) SetToBag({2})) = 2",
         )),
+        10 => Some((
+            "bag_union_copy",
+            "INSTANCE Bags",
+            "BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>>",
+        )),
+        11 => Some((
+            "bag_image_copy",
+            "INSTANCE Bags\nIdentity(k) == k",
+            "BagOfAll(Identity, (1 :> FALSE)) = <<FALSE>>",
+        )),
+        op @ 12..=15 if class == KeyClass::Int => {
+            let (feature, expr) = match op {
+                12 if keys.len() == 3 && v == 1 => (
+                    "singleton_membership",
+                    r"IF {0} \in (IF n = 0 THEN {{n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
+                ),
+                13 if keys.len() == 3 && v == 1 => (
+                    "selected_bag_overflow",
+                    "BagCardinality(IF n = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
+                ),
+                14 if keys.len() == 3 && v == 1 => {
+                    ("permutation_sort", "IsFiniteSet(Permutations({n, TRUE}))")
+                }
+                15 if keys.len() == 3 && v == 1 => {
+                    ("subseq_diagnostic", "SubSeq(<<UNION {Nat}>>, 2, 2)")
+                }
+                12 if keys.len() == 3 && v == 2 => (
+                    "guarded_membership",
+                    r"IF {1} \in (IF n = 0 THEN {{1}, {n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
+                ),
+                13 if keys.len() == 3 && v == 2 => {
+                    ("bad_bag_count", "CopiesIn(1, <<FALSE, UNION {Nat}>>)")
+                }
+                14 if keys.len() == 3 && v == 2 => match rng.below(8) {
+                    0 => ("unsorted_argument", "Len({n, TRUE})"),
+                    1 => ("copied_set_count", "BagOfAll(MapKey, <<{n, TRUE}>>)"),
+                    2 => (
+                        "filtered_union_argument",
+                        r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ n = 1})",
+                    ),
+                    3 => (
+                        "permutation_subset",
+                        "IsFiniteSet(Permutations(SUBSET {1, TRUE}))",
+                    ),
+                    4 => ("cup_diagnostic", r"Len((SUBSET {1}) \cup {TRUE})"),
+                    5 => ("union_sort", r"Len(UNION ((SUBSET {1}) \cup {{TRUE}}))"),
+                    6 => ("function_diagnostic", r"Len([k \in UNION {Nat} |-> k])"),
+                    _ => ("filter_diagnostic", r"Len({k \in UNION {Nat} : k = n})"),
+                },
+                15 if keys.len() == 3 && v == 2 => (
+                    "selected_bag_diagnostic",
+                    "BagCardinality(IF n = 0 THEN UNION {Nat} ELSE (1 :> 1))",
+                ),
+                12 if v == 1 => (
+                    "bag_subset_missing",
+                    r"IF (1 :> 0) \sqsubseteq EmptyBag THEN 1 ELSE 0",
+                ),
+                12 => ("bag_union_cast", "BagUnion({(1 :> FALSE), (1 :> TRUE)})"),
+                13 if v == 1 => (
+                    "bag_image_order",
+                    "BagOfAll(MapKey, BagOfAll(Neg, <<2147483647, 1, FALSE>>))",
+                ),
+                13 => ("bag_image_cast", "BagOfAll(MapKey, <<FALSE, 1>>)"),
+                14 if v == 1 => (
+                    "nested_cardinality",
+                    "Cardinality(IF n = 0 THEN {{n}, {TRUE}} ELSE {{1}})",
+                ),
+                14 => (
+                    "selected_cardinality",
+                    "Cardinality(IF n = 0 THEN {0, TRUE} ELSE SUBSET {1})",
+                ),
+                15 if v == 1 => ("bag_diagnostic", "BagCardinality(UNION {Nat})"),
+                _ => (
+                    "selected_bag",
+                    "IF IsABag(SetToBag(IF n = 0 THEN {n, TRUE} ELSE 1..n)) THEN 1 ELSE 0",
+                ),
+            };
+            let body = format!(
+                "INSTANCE Bags\nVARIABLE n\nMapKey(k) == k % 1\nNeg(k) == -k\nInit == n = 0\nNext == n' = {expr}\n"
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features: BTreeSet::from([feature]),
+            };
+        }
         _ => None,
     };
     if let Some((feature, module, predicate)) = extra_check {
@@ -2822,7 +2908,9 @@ mod tests {
     #[test]
     fn each_template_reaches_its_bug_class() {
         let features = |t: Template| -> BTreeSet<&'static str> {
-            (0..200)
+            // the override cases also split on the key class, domain size and value range
+            let seeds = if t == Template::Override { 8192 } else { 200 };
+            (0..seeds)
                 .flat_map(|s| t.generate(s).unwrap().features)
                 .collect()
         };
@@ -2857,6 +2945,31 @@ mod tests {
             "evaluated_assert",
             "recursive_assert",
             "rebound_bag",
+            "bag_union_copy",
+            "bag_image_copy",
+            "bag_union_cast",
+            "bag_image_cast",
+            "bag_subset_missing",
+            "bag_image_order",
+            "nested_cardinality",
+            "bag_diagnostic",
+            "guarded_membership",
+            "bad_bag_count",
+            "selected_bag_diagnostic",
+            "singleton_membership",
+            "selected_bag_overflow",
+            "permutation_sort",
+            "subseq_diagnostic",
+            "unsorted_argument",
+            "copied_set_count",
+            "filtered_union_argument",
+            "permutation_subset",
+            "cup_diagnostic",
+            "union_sort",
+            "function_diagnostic",
+            "filter_diagnostic",
+            "selected_cardinality",
+            "selected_bag",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }

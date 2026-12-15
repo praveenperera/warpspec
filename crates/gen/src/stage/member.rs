@@ -561,7 +561,7 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
                 "Attempted to check if the non-enumerable value {x} is an element of {s}"
             ))),
         },
-        Sym::Cup(ss) => {
+        Sym::Cup(ss) | Sym::Union(ss) => {
             for s in ss {
                 match cv_tlc_mem(x, s, ord).map_err(demote_module_err)? {
                     Some(false) => {}

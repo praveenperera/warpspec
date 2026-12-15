@@ -739,18 +739,22 @@ Late == x # 4
     };
 
     let continued = "INIT Init\nNEXT Next\nINVARIANT Early Quit Late\n";
-    let ordered = stopped(continued, &["--continue"]);
-    assert_eq!(
-        ordered["invariants_before_stop"],
-        serde_json::json!(["Early"])
-    );
-    assert_eq!(ordered["compiled_bfs"]["generated"], 3);
-    assert_eq!(ordered["compiled_bfs"]["distinct"], 3);
-    assert_eq!(ordered["compiled_bfs"]["depth"], 3);
-    assert!(ordered["stats"].is_null() && ordered["violations"].is_null());
+    for flags in [&["--continue"][..], &["--continue", "--no-trace"]] {
+        let ordered = stopped(continued, flags);
+        assert_eq!(ordered["error"]["reason"], "unsettled", "{ordered}");
+        assert_eq!(
+            ordered["invariants_before_stop"],
+            serde_json::json!(["Early"]),
+            "{ordered}"
+        );
+        for field in ["generated", "distinct", "depth"] {
+            assert_eq!(ordered["compiled_bfs"][field], 3, "{field}: {ordered}");
+        }
+    }
 
     // without enough replay to order the failures, even an empty list would claim too much
     let unknown = stopped(continued, &["--continue", "--trace-limit", "1"]);
+    assert_eq!(unknown["error"]["reason"], "unsettled", "{unknown}");
     assert!(unknown.get("invariants_before_stop").is_none(), "{unknown}");
     assert!(unknown["compiled_bfs"].is_null(), "{unknown}");
 

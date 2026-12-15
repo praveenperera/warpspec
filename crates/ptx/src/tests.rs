@@ -1990,6 +1990,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         ("QuantSparse", 1, 65),
         ("QuantShapes", 1, 2),
         ("QuantMaps", 1, 2),
+        ("swap_keys", 7, 33),
     ] {
         let m = warpspec_gen::fixtures::module(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {
