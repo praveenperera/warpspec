@@ -653,7 +653,7 @@ impl Io {
         post: &mut warpspec_abi::effect_gate::PostconditionRun,
         pending: &mut FinalizerWrites,
         prior: usize,
-    ) {
+    ) -> Result<(), warpspec_abi::effect_gate::EffectGateError> {
         use warpspec_abi::effect_gate::ExternalEffect;
         for effect in &self.effects {
             let external = match effect {
@@ -662,12 +662,14 @@ impl Io {
                 Effect::Runs(_) => ExternalEffect::PROCESS_RUN,
                 Effect::Reads(_) => continue,
             };
-            let _ = post.emit(external);
+            post.emit(external)
+                .inspect_err(|_| crate::meta::withheld())?;
         }
         let done = FLUSHED.with(|f| f.borrow().0);
         pending
             .0
             .extend(self.writes.drain(..).skip(prior.max(done)));
+        Ok(())
     }
 
     /// What the evaluation read, for a run that performs none of its writes
@@ -6225,6 +6227,41 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_postcondition_keeps_its_writes_out_of_publication() {
+        use warpspec_abi::effect_gate::{
+            AfterSearch, EffectGate, EffectGateError, Finalizers, FirstOwner, RunEnding,
+            StartupOutcome,
+        };
+
+        let mut gate = EffectGate::new(AfterSearch::Reevaluates).unwrap();
+        let owner = gate.grant_live(FirstOwner::Compiled).unwrap().authority;
+        gate.commit_startup(&owner, StartupOutcome::Evaluated)
+            .unwrap();
+        gate.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap();
+        let mut post = gate.run_postcondition().unwrap();
+        let _ticket = post.authorize_write().unwrap();
+        let mut pending = FinalizerWrites::default();
+        let mut io = Io {
+            effects: vec![Effect::Writes("result".into())],
+            writes: vec![Write {
+                path: "result".into(),
+                data: vec![1],
+                append: false,
+                mkdir: false,
+            }],
+            ..Io::default()
+        };
+        crate::meta::enter_in_process();
+        let result = io.stage_post(&mut post, &mut pending, 0);
+        let (meta, _) = crate::meta::leave_in_process(None);
+        assert_eq!(result, Err(EffectGateError::DeferredWritePending));
+        assert!(meta.withheld);
+        assert!(pending.0.is_empty());
+        assert_eq!(io.writes.len(), 1);
+    }
 
     /// A relative path resolves against the I/O directory's absolute form, so `..` from the
     /// default `.` names a file beside the working directory

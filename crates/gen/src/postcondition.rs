@@ -490,7 +490,7 @@ pub fn evaluate(
         dumped.clear();
     } else if !args.no_effects {
         match post {
-            Some((post, writes, _)) => io.stage_post(post, writes, prior),
+            Some((post, writes, _)) => io.stage_post(post, writes, prior)?,
             None => {
                 io.apply().map_err(|m| eyre!(m))?;
             }
