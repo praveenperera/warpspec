@@ -1,7 +1,7 @@
 ---- MODULE CardinalityFault ----
-EXTENDS Integers, FiniteSets, Bags, TLC
+EXTENDS Integers, FiniteSets, Bags, TLC, Sequences
 VARIABLE x
-Init == x \in 0..10
+Init == x \in 0..14
 Next == (x = 0 /\ x' = Cardinality(Nat))
      \/ (x = 1 /\ x' = Cardinality(SUBSET Nat))
      \/ (x = 2 /\ x' = Cardinality(UNION {Nat}))
@@ -13,4 +13,8 @@ Next == (x = 0 /\ x' = Cardinality(Nat))
      \/ (x = 8 /\ x' = IF (1 :> (x - 8)) \sqsubseteq EmptyBag THEN Cardinality(Nat) ELSE 0)
      \/ (x = 9 /\ x' = BagCardinality(IF x = 9 THEN UNION {Nat} ELSE (1 :> 1)))
      \/ (x = 10 /\ x' = CopiesIn(1, <<FALSE, UNION {Nat}>>))
+     \/ (x = 11 /\ x' = BagCardinality(IF x = 11 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>))
+     \/ (x = 12 /\ {0} \in (IF x = 12 THEN {{x, TRUE}} ELSE {{1}}) /\ x' = 0)
+     \/ (x = 13 /\ x' = IF IsFiniteSet(Permutations({1, TRUE})) THEN 1 ELSE 0)
+     \/ (x = 14 /\ x' = SubSeq(<<UNION {Nat}>>, 2, 2))
 ====

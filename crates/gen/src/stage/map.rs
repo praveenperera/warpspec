@@ -2774,7 +2774,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // TLC may sort the set first, which the run cannot follow when that may stop it
         self.guarded_norm(cx, ms, false)?;
         self.search_unordered(cx, false, ms.clone(), |cx, m, g| {
-            self.test_reached(cx, g, |cx| self.eq(cx, x, m))
+            self.test_reached(cx, g, |cx| self.tlc_eq(cx, x, m))
         })
     }
 

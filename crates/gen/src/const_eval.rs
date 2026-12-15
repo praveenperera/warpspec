@@ -2117,7 +2117,7 @@ impl Builtins {
             ("TLCEval", [v]) => self
                 .within_listing_bound(v, "TLCEval", false)
                 .map(|()| v.clone()),
-            ("Permutations", [s]) => permutations(s),
+            ("Permutations", [s]) => permutations(s, &self.order),
             ("TLCGet", [CV::Str(s)]) if s == "config" && self.get_phase() != GetPhase::Parse => {
                 self.config()
             }
@@ -2155,7 +2155,7 @@ impl Builtins {
             ("TLCEval", [v]) => self
                 .within_listing_bound(v, "TLCEval", false)
                 .map(|()| v.clone()),
-            ("Permutations", [s]) => permutations(s),
+            ("Permutations", [s]) => permutations(s, &self.order),
             ("RandomElement", [s]) => self.random_element(s),
             ("TLCGet", [k]) => self.tlc_get(k),
             ("TLCSet", [k, v]) => self.tlc_set(k, v),
@@ -5331,12 +5331,17 @@ pub fn connected_components(g: &CV) -> R<CV> {
 /// `Permutations(s)`: every bijection on a constant finite set, listed for at most
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
-pub fn permutations(s: &CV) -> R<CV> {
+pub fn permutations(s: &CV, order: &TlcOrder) -> R<CV> {
     s.check_union_enumeration()?;
     if s.tlc_enumerable_class() == crate::cv::TlcEnumerableClass::NonEnumerable {
         return Err(s.argument_error("Permutations expects a finite set".into()));
     }
     let xs = s.elems()?;
+    if crate::stage::sort_stops(&xs, order) {
+        return Err(eval_error(format!(
+            "Permutations of {s}, whose members TLC cannot compare"
+        )));
+    }
     if xs.len() > LISTED_PERMUTATIONS {
         return Ok(CV::Sym(Box::new(Sym::Perms(CV::Set(xs)))));
     }
@@ -6580,7 +6585,8 @@ mod tests {
     #[test]
     fn permutations_past_eight_elements_stay_described() {
         let nine = CV::set((1..=9).map(CV::Int).collect());
-        let p = permutations(&nine).unwrap();
+        let order = TlcOrder::default();
+        let p = permutations(&nine, &order).unwrap();
         assert!(matches!(&p, CV::Sym(s) if matches!(**s, Sym::Perms(_))));
         let id = CV::Tup((1..=9).map(CV::Int).collect());
         let mut swapped: Vec<CV> = (1..=9).map(CV::Int).collect();
@@ -6599,7 +6605,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]))
+            permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]), &order)
                 .unwrap()
                 .elems()
                 .unwrap()

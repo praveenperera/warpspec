@@ -219,16 +219,24 @@ CHECK_DEADLOCK FALSE
 }
 
 #[test]
-fn membership_can_finish_before_a_nested_set_is_sorted() {
+fn membership_normalizes_only_the_nested_sets_it_compares() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for (initial, needle, exit) in [(0, 1, 0), (1, 0, 12), (0, 0, 75)] {
+    let pair = "{{1}, {x, TRUE}}";
+    let singleton = "{{x, TRUE}}";
+    for (initial, needle, members, exit) in [
+        (0, "{1}", pair, 0),
+        (1, "{0}", pair, 12),
+        (0, "{0}", pair, 75),
+        (0, "{0}", singleton, 75),
+        (0, "{1, 2}", singleton, 75),
+    ] {
         let tla = format!(
             r"---- MODULE M ----
 EXTENDS Integers
 VARIABLE x
 Init == x = {initial}
 Next == x' = 1 - x
-Inv == {{{needle}}} \in (IF x = 0 THEN {{{{1}}, {{x, TRUE}}}} ELSE {{{{1}}}})
+Inv == {needle} \in (IF x = 0 THEN {members} ELSE {{{{1}}}})
 ====
 "
         );
@@ -243,7 +251,7 @@ Inv == {{{needle}}} \in (IF x = 0 THEN {{{{1}}, {{x, TRUE}}}} ELSE {{{{1}}}})
             {
                 flags.push("--no-auto-widen".into());
                 let (code, v) = check(&p, &f, backend, &flags);
-                if compiled && initial == 0 {
+                if compiled && initial == 0 && members == pair {
                     // the compiled membership test does not know which pair TLC compared
                     assert_eq!(code, Some(1), "{backend} {flags:?}: {v}");
                     assert_eq!(v["result"], "stopped");
@@ -342,7 +350,7 @@ fn normalized_members((expr, exit): (&str, i32)) {
 fn bag_case(expr: &str, replacement: &str, exit: i32, error_kind: &str) {
     let tla = format!(
         r"---- MODULE M ----
-EXTENDS TLC, Integers, FiniteSets, Bags
+EXTENDS TLC, Integers, FiniteSets, Bags, Sequences
 VARIABLE x
 Id(a) == a
 Zero(a) == a % 1
@@ -403,13 +411,95 @@ fn bag_tuple_overflow_precedes_the_invalid_count() {
     for expr in [
         "BagOfAll(Zero, <<2147483647, 1, FALSE>>)",
         "BagCardinality(<<2147483647, 1, UNION {Nat}>>)",
+        "BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
+        "BagCardinality(IF x = 0 THEN <<2147483647, x + 1, UNION {Nat}>> ELSE <<1>>)",
     ] {
         bag_case(expr, "", 255, "int_overflow");
     }
 }
 
+#[test]
+fn a_selected_function_needs_a_known_count_order() {
+    let tla = r"---- MODULE M ----
+EXTENDS Integers, Bags, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = BagCardinality(IF x = 0 THEN
+    [i \in 1..3 |-> IF i = 1 THEN 2147483647 ELSE IF i = 2 THEN x + 1 ELSE UNION {Nat}]
+    ELSE (1 :> 1))
+====
+";
+    let dir = tempfile::tempdir().unwrap();
+    let (p, f) = write_spec(
+        dir.path(),
+        "M",
+        tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let compiled = matches!(backend, "jit" | "rustc");
+        for flags in modes(dir.path(), backend)
+            .into_iter()
+            .take(if compiled { 3 } else { 1 })
+        {
+            let (code, v) = check(&p, &f, backend, &flags);
+            if compiled {
+                assert_eq!(code, Some(1), "{v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["kind"], "generation");
+                assert!(v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null());
+            } else {
+                assert_eq!(code, Some(255), "{v}");
+                assert_eq!(v["error"]["kind"], "next_evaluation");
+                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(trace(&v), json!([{"x":"0"}]));
+            }
+        }
+    }
+}
+
+#[test]
+fn permutations_normalize_the_domain_during_startup() {
+    let tla = "---- MODULE M ----
+EXTENDS Integers, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+ASSUME IsFiniteSet(Permutations({1, TRUE}))
+====
+";
+    breadth_first(tla, "INIT Init\nNEXT Next\n", &[], |v, code| {
+        assert_eq!(code, Some(10), "{v}");
+        assert_eq!(v["result"], "error");
+        assert_eq!(v["error"]["kind"], "assumption");
+        assert!(v["stats"].is_null() && v["trace"].is_null());
+    });
+}
+
+crate::support::case_tests! {
+    sequence_arguments, normalized_members;
+    length => ("Len(0 :> UNION {Nat})", 75),
+    head => ("Head(0 :> UNION {Nat})", 75),
+    tail => ("Tail(0 :> UNION {Nat})", 75),
+    append => ("Append(0 :> UNION {Nat}, 1)", 75),
+    slice => ("SubSeq(0 :> UNION {Nat}, 1, 1)", 75),
+    slice_range => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75),
+    start => ("SubSeq(<<1>>, UNION {Nat}, 1)", 75),
+    end => ("SubSeq(<<1>>, 1, UNION {Nat})", 75),
+    sequence_first => ("SubSeq(UNION {Nat}, TRUE, 1)", 75),
+    unlisted => ("Len(UNION {Nat})", 75),
+    sort => ("SortSeq(UNION {Nat}, <)", 75),
+    select => ("SelectSeq(0 :> UNION {Nat}, LAMBDA a: TRUE)", 75),
+    concat_left => (r"(0 :> UNION {Nat}) \o <<1>>", 75),
+    concat_right => (r"<<1>> \o (0 :> UNION {Nat})", 75),
+    only_bad_argument => (r"Len(<<UNION {Nat}>> \o FALSE)", 255),
+    valid_element => ("Len(Append(<<>>, UNION {Nat}))", 0),
+}
+
 crate::support::case_tests! {
     bag_order, normalized_members;
+    selected_unordered => ("BagCardinality(IF x = 0 THEN ((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> UNION {Nat})) ELSE (1 :> 1))", 1),
+    selected_invalid_first => ("BagCardinality(IF x = 0 THEN <<UNION {Nat}, 1, 2147483647>> ELSE <<1>>)", 75),
     // TLC calls F(2) first (255). Sorting would call F(1) first (75)
     combined => ("BagOfAll(F, (2 :> 1) @@ (1 :> 1))", 1),
     sum => ("BagOfAll(F, (2 :> 1) (+) (1 :> 1))", 1),
@@ -436,6 +526,9 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     normalized_sets, normalized_members;
+    permutations => ("IsFiniteSet(Permutations({1, TRUE}))", 75),
+    permutations_nested => ("IsFiniteSet(Permutations({{1, TRUE}, {2}}))", 75),
+    permutations_runtime => ("IsFiniteSet(Permutations({x, TRUE}))", 75),
     nested_same_size => ("Cardinality(IF x = 0 THEN {{x}, {TRUE}} ELSE {{1}})", 75),
     nested_bad_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}} ELSE {{1}})", 75),
     nested_three => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}, {1}} ELSE {{1}})", 75),
@@ -508,6 +601,8 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     replay_module_errors, later_successor;
+    selected_overflow => ("BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)", 255),
+    subseq_argument => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75),
     cardinality_nat => ("Cardinality(Nat)", 255),
     cardinality_sequence_set => ("Cardinality(Seq({}))", 255),
     cardinality_nested => ("Cardinality(SUBSET Nat)", 75),

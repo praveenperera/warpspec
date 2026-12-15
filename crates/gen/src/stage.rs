@@ -20908,6 +20908,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
+    /// Whether TLC's tuple conversion is known to fail. A variable domain
+    /// still needs the operator's runtime check
+    fn rejects_tuple(&self, cx: &mut Cx, v: &V) -> R<bool> {
+        let invalid = match v {
+            V::C(CV::Tup(_)) => false,
+            V::C(c) => !FcnDomain::of_cv(c).is_some_and(|dom| dom.tuple),
+            V::Fun(_) | V::Rec(_) => seq_graph(v).is_none(),
+            _ => top(v).is_some_and(|t| t != Top::Fcn),
+        };
+        if invalid {
+            self.check_argument(cx, V::C(CV::Bool(false)), v)?;
+        }
+        Ok(invalid)
+    }
+
     /// A rejected argument is formatted before Java throws the module exception.
     /// Only the selected value can cause a core error during formatting
     fn check_argument(&self, cx: &mut Cx, valid: V, arg: &V) -> R<()> {
@@ -21038,15 +21053,45 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Bags.BagCardinality checks each count immediately before adding it.
     /// Overflow can precede a later invalid count whose diagnostic also fails
     fn bag_total(&self, cx: &mut Cx, bag: &V, ordered: bool) -> R<Option<V>> {
-        let Some(entries) = graph(bag) else {
-            return Ok(None);
-        };
-        if !ordered {
-            if entries.len() > 2 && !matches!(self.formats_union(cx, bag)?, V::C(CV::Bool(false))) {
+        if let V::E(u, code) = bag
+            && ordered
+            && !u.list.is_empty()
+        {
+            // the universe can contain tuples of different lengths. Each arm
+            // must finish its own additions before it tests the next count
+            return self
+                .per_member(cx, u, code, Raise::Module, |g, cx, c| {
+                    g.bag_total(cx, &V::C(c), true)?
+                        .ok_or_else(|| "unknown bag domain in an interval".into())
+                })
+                .map(Some);
+        }
+        let ordered_entries = if ordered { graph(bag) } else { None };
+        let Some(entries) = ordered_entries else {
+            // checking every count up front is sound only if a sum cannot
+            // overflow before a later diagnostic raises a different error
+            let may_overflow_first = match bag {
+                V::E(u, _) => u
+                    .list
+                    .iter()
+                    .any(|c| c.graph().is_some_and(|g| g.len() > 2)),
+                V::Map { vals, .. } => vals.len() > 2,
+                V::RtFun(_, entries) => entries.len() > 2,
+                V::Seq(t, ..) => Self::seq_parts(t).2 > 2,
+                V::Var(_, _, fields) => fields.len() > 2,
+                V::H(_) => true,
+                V::C(c) => c.graph().is_some_and(|g| g.len() > 2),
+                V::Tup(xs) => xs.len() > 2,
+                V::Fun(kv) => kv.len() > 2,
+                V::Rec(fields) => fields.len() > 2,
+                V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => false,
+            };
+            if may_overflow_first && !matches!(self.formats_union(cx, bag)?, V::C(CV::Bool(false)))
+            {
                 return Err("BagCardinality with unknown order of overflow and formatting".into());
             }
             return Ok(None);
-        }
+        };
         let zero = V::C(CV::Int(0));
         let mut total = zero.clone();
         for (_, count) in entries {
@@ -21321,7 +21366,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         && let Some(total) = self.bag_total(
                             cx,
                             value.value(),
-                            matches!(self.set_form(env, bag), Some(Ast::Tuple(_))),
+                            self.fn_dom_rep_at(Some(cx), env, bag, MEMBER_REP_DEPTH)
+                                == Some(SetRep::Interval),
                         )?
                     {
                         return Ok(total);
@@ -21688,19 +21734,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.record_fn_norm(cx, &s_orig.flatten_conditional())?;
                 }
                 let op = self.op_arg(env, &args[1])?;
+                if self.rejects_tuple(cx, &s)? {
+                    return Ok(V::C(CV::Tup(vec![])));
+                }
                 let Some(c) = self.const_cv(&s) else {
                     return self.sort_seq(cx, &s, &op);
                 };
-                // TLC's Java takes a tuple, which a record or any other function is not
-                let xs: Vec<CV> = match &c {
-                    CV::Tup(xs) => xs.clone(),
-                    CV::Fun(kv) if kv.is_empty() => Vec::new(),
-                    _ => {
-                        let msg = crate::cv::module_error(format!(
-                            "SortSeq of {c}, which is not a sequence"
-                        ));
-                        return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
-                    }
+                let Some(xs) = c.tuple_graph() else {
+                    self.check_argument(cx, V::C(CV::Bool(false)), &s)?;
+                    return Ok(V::C(CV::Tup(vec![])));
                 };
                 let sorted = crate::const_eval::sort_seq(xs, |a, b| {
                     match self.call_vals(cx, &op, vec![V::C(a.clone()), V::C(b.clone())])? {
@@ -21743,6 +21785,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             "SelectSeq" if args.len() == 2 => {
                 let s = self.ev(cx, env, &args[0])?;
                 let op = self.op_arg(env, &args[1])?;
+                if self.rejects_tuple(cx, &s)? {
+                    return Ok(V::C(CV::Tup(vec![])));
+                }
                 return self.select_seq(cx, &s, &op);
             }
             // TLC's Java folds each copy of each key onto the accumulator, in its order of
@@ -21805,7 +21850,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             for orig in &arg_origs {
                 self.record_fn_norm(cx, &orig.flatten())?;
             }
-        } else if n == "Cardinality"
+        } else if matches!(n, "Cardinality" | "Permutations")
             && let [s] = a.as_slice()
             && let Some(orig) = arg_origs.first()
         {
@@ -21816,6 +21861,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && let Some(s) = a.first_mut()
         {
             sequence_operand(s);
+            let string = matches!(n, "Len" | "Tail" | "SubSeq") && top(s) == Some(Top::Str);
+            if !string && self.rejects_tuple(cx, s)? {
+                return Ok(V::C(if matches!(n, "Len" | "Head") {
+                    CV::Int(0)
+                } else {
+                    CV::Tup(vec![])
+                }));
+            }
+        }
+        if let ("SubSeq", [s, m, k]) = (n, a.as_slice())
+            && (matches!(s, V::Seq(..) | V::C(CV::Str(_))) || seq_graph(s).is_some())
+        {
+            for bound in [m, k] {
+                match top(bound) {
+                    Some(Top::Int) => {}
+                    Some(_) => {
+                        self.check_argument(cx, V::C(CV::Bool(false)), bound)?;
+                        return Ok(V::C(CV::Tup(vec![])));
+                    }
+                    None => break,
+                }
+            }
         }
         // a sequence held as one of a set of constant tuples, such as a variable typed by
         // {<<>>, <<1>>, <<1, 2>>}: the result for each, chosen by the value's index
@@ -21909,11 +21976,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 _ => {
                     let g = graph(s).ok_or("Len of a non-sequence")?;
-                    // Len of a function whose domain is not 1..n, such as a record, is TLC's
-                    // error where it is reached, as Tail's is
-                    if seq_graph(s).is_none() {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                    }
                     Ok(V::C(CV::Int(g.len() as i64)))
                 }
             },
@@ -21921,9 +21983,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 V::Seq(t, c, _) => self.seq_get(cx, t, c, &V::C(CV::Int(1)), Raise::Module),
                 _ => {
                     let g = graph(s).ok_or("Head of a non-sequence")?;
-                    if seq_graph(s).is_none() {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                    }
                     // Head(<<>>) has no value to go on with, so it is an evaluation error,
                     // which stops the run only where it is reached
                     g.into_iter().next().map(|(_, v)| v).ok_or_else(|| {
@@ -21949,9 +22008,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             "Attempted to apply Tail to the empty sequence".into(),
                         ));
                     }
-                    // Tail(<<>>), or Tail of a function whose domain is not 1..n, is TLC's
-                    // error where it is reached, so an unreached branch holding one still checks
-                    if g.is_empty() || seq_graph(s).is_none() {
+                    if g.is_empty() {
                         self.check(cx, false.into(), Kind::Error(Raise::Module));
                     }
                     Ok(norm(V::Tup(
@@ -21963,9 +22020,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 V::Seq(t, c, _) => self.seq_append(cx, t, c, x),
                 _ => {
                     let g = graph(s).ok_or("Append to a non-sequence")?;
-                    if seq_graph(s).is_none() {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                    }
                     let mut xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
                     xs.push(x.clone());
                     Ok(norm(V::Tup(xs)))
@@ -21975,18 +22029,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(V::C(CV::Sym(Box::new(Sym::Seq(c)))))
             }
             ("SubSeq", [V::Seq(t, c, _), m, k]) => self.seq_subseq(cx, t, c, m, k),
-            ("SubSeq", [V::C(s), V::C(CV::Int(m)), V::C(CV::Int(k))]) => {
-                let g = s.graph().ok_or("SubSeq of a non-sequence")?;
-                let is_seq = g
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (d, _))| *d == CV::Int(i as i64 + 1));
-                let xs: Vec<CV> = g.into_iter().map(|(_, v)| v).collect();
+            ("SubSeq", [arg @ V::C(s), V::C(CV::Int(m)), V::C(CV::Int(k))]) => {
+                let xs = s.tuple_graph().ok_or("SubSeq of a non-sequence")?;
                 let (m, k, len) = (*m, *k, xs.len() as i64);
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
-                if !is_seq || (m <= k && (m < 1 || k > len)) {
-                    self.check(cx, false.into(), Kind::Error(Raise::Module));
+                if m <= k && (m < 1 || k > len) {
+                    self.check_argument(cx, V::C(CV::Bool(false)), arg)?;
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
                 Ok(V::C(CV::Tup(if lo <= hi {
@@ -22053,8 +22102,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.check_argument(cx, V::C(CV::Bool(false)), s)?;
                 return Ok(V::C(CV::Set(vec![])));
             }
-            ("Permutations", [s]) if let Some(c) = self.const_cv(s) => {
-                let p = crate::const_eval::permutations(&c)?;
+            ("Permutations", [s]) => {
+                self.check_set_sort(cx, s)?;
+                if cx.always_raises().is_some() {
+                    return Ok(V::C(CV::Set(vec![])));
+                }
+                let c = self.const_cv(s).ok_or("Permutations of a runtime set")?;
+                let p = crate::const_eval::permutations(&c, &self.order)?;
                 if matches!(
                     &p,
                     CV::Set(xs) if xs.len() == 1 && matches!(&xs[0], CV::Tup(t) if t.is_empty())
@@ -25066,7 +25120,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if outs.is_empty() && !has_empty {
             // every (i, lo, hi) combination is out of range: raise TLC's Sequences error if
             // reached, and return <<>> so unreached branches stay well-typed
-            self.check(cx, false.into(), Kind::Error(Raise::Module));
+            self.check_argument(cx, V::C(CV::Bool(false)), &V::E(u.clone(), c.clone()))?;
             return Ok(Some(V::C(CV::Tup(Vec::new()))));
         }
         // TLC's SubSeq is <<>> whenever m > k, and otherwise needs 1 <= m and k <= Len(s),
@@ -25102,7 +25156,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let bad = self.not(cx, inside)?;
         let bad = self.and(cx, nonempty, bad)?;
         let ok = self.not(cx, bad)?;
-        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
+        self.check_argument(cx, ok, &V::E(u.clone(), c.clone()))?;
         if outs.is_empty() {
             return Ok(Some(V::C(CV::Tup(Vec::new()))));
         }
@@ -25211,8 +25265,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let bad = self.not(cx, inside)?;
         let bad = self.and(cx, nonempty.clone(), bad)?;
         let ok = self.not(cx, bad)?;
-        // TLC's Sequences module raises a SubSeq outside the sequence as its own error
-        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
+        self.check_argument(cx, ok, &V::Seq(t.clone(), c.clone(), Repr::Interval))?;
         let (mi, ni) = (iv(m)?, iv(n)?);
         let k = self.t(
             cx,
@@ -29886,7 +29939,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let standard =
                     n.starts_with(STANDARD) || matches!(self.user_call(env, n, args), Ok(None));
                 standard
-                    && crate::const_eval::permutations(&CV::Set(Vec::new()))
+                    && crate::const_eval::permutations(&CV::Set(Vec::new()), &self.order)
                         .is_ok_and(|none| !matches!(y, V::C(c) if *c == none))
             }
             _ => false,
@@ -32736,6 +32789,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         if matches!(x, V::Map { .. }) || matches!(y, V::Map { .. }) {
             return Err("\\o of a function whose domain varies".into());
+        }
+        if matches!(x, V::C(CV::Str(_))) {
+            if top(&y).is_some_and(|t| t != Top::Str) {
+                self.check_argument(cx, V::C(CV::Bool(false)), &y)?;
+                return Ok(V::C(CV::Tup(vec![])));
+            }
+        } else if self.rejects_tuple(cx, &x)? || self.rejects_tuple(cx, &y)? {
+            return Ok(V::C(CV::Tup(vec![])));
         }
         if matches!(x, V::Seq(..)) || matches!(y, V::Seq(..)) {
             return self.seq_concat(cx, &x, &y);

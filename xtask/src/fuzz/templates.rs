@@ -810,6 +810,20 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         )),
         op @ 12..=15 if class == KeyClass::Int => {
             let (feature, expr) = match op {
+                12 if keys.len() == 3 && v == 1 => (
+                    "singleton_membership",
+                    r"IF {0} \in (IF n = 0 THEN {{n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
+                ),
+                13 if keys.len() == 3 && v == 1 => (
+                    "selected_bag_overflow",
+                    "BagCardinality(IF n = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
+                ),
+                14 if keys.len() == 3 && v == 1 => {
+                    ("permutation_sort", "IsFiniteSet(Permutations({n, TRUE}))")
+                }
+                15 if keys.len() == 3 && v == 1 => {
+                    ("subseq_diagnostic", "SubSeq(<<UNION {Nat}>>, 2, 2)")
+                }
                 12 if keys.len() == 3 && v == 2 => (
                     "guarded_membership",
                     r"IF {1} \in (IF n = 0 THEN {{1}, {n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
@@ -2873,6 +2887,10 @@ mod tests {
             "guarded_membership",
             "bad_bag_count",
             "selected_bag_diagnostic",
+            "singleton_membership",
+            "selected_bag_overflow",
+            "permutation_sort",
+            "subseq_diagnostic",
             "selected_cardinality",
             "selected_bag",
         ] {

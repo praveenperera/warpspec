@@ -496,6 +496,11 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         (8, FaultKind::ModuleError),
         (9, FaultKind::EvalError),
         (10, FaultKind::EvalError),
+        (11, FaultKind::ModuleError),
+        // the conditional receiver leaves the exception source unknown in Next
+        (12, FaultKind::UnknownError),
+        (13, FaultKind::EvalError),
+        (14, FaultKind::EvalError),
     ] {
         let s = [x];
         let got = ptx_traced(&p, m.meta.words, 1, &s).unwrap();

@@ -54,7 +54,7 @@ A bare `INSTANCE` keeps the Java overrides of the top-level module that defines 
 
 `BagUnion` and `BagOfAll` copy the first count for each output key. When a key occurs again, both counts must be integers. A failed conversion exits 75 during successor evaluation. A sum outside the signed 32-bit range exits 255. TLC calls the mapping operator in the order the bag stores its keys. If warpspec cannot recover that order for a bag with multiple keys, it stops with exit 1 before calling the operator.
 
-`BagCardinality` checks each count before adding it. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.
+`BagCardinality` checks each count before adding it. For example, `BagCardinality(<<2147483647, 1, UNION {Nat}>>)` overflows before it checks the third count. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.
 
 When TLC reports a bad count, it prints the whole bag. If that operation must enumerate an infinite union, successor evaluation exits 75. A failed conversion to a function in `BagIn`, `CopiesIn` or `(+)` exits 255 before TLC prints the bag.
 
@@ -315,6 +315,12 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 In a breadth-first search, `Cardinality(Nat)` exits 255 because the FiniteSets module rejects a value that it cannot enumerate. `Cardinality(SUBSET Nat)` exits 75 because the power set passes that check and fails when TLC computes its size. The same rule applies when TLC replays a step after an invariant error. The trace still ends at the state that failed the invariant.
 
 `Cardinality(UNION {Nat})` and `Cardinality(Nat \cup Nat)` exit 75. TLC accepts the union and fails when it tries to list its members. An empty set in `{} \cup Nat` returns `Nat` itself, so `Cardinality` exits 255. `RandomSubset(1, UNION {Nat})` exits 75 because TLC must list the union to print the rejected argument.
+
+Compiled backends can stop with exit 1 when they cannot determine the order of these operations. Examples include `Cardinality(UNION {Nat, {}})` and `Cardinality({1} \cup Nat)`.
+
+`Permutations` sorts its input before it builds the permutations. In a successor, `Permutations({1, TRUE})` exits 75 because TLC cannot compare the two members. The same error in an assumption exits 10.
+
+Sequence operators print an invalid argument when they report an error. For example, `SubSeq(<<UNION {Nat}>>, 2, 2)` exits 75 during successor evaluation because the range error makes TLC print the sequence. An empty slice with the bounds 2 and 1 succeeds.
 
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 

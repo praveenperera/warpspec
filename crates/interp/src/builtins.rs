@@ -297,10 +297,13 @@ impl Machine<'_> {
 fn seq_of(v: &Value, op: &str) -> R<Items<Value>> {
     match v {
         Value::Seq(xs, _) => Ok(xs.clone()),
-        v => Err(Fault::module(format!(
-            "Attempted to apply {op} to {} {v}, which is not a sequence",
-            v.describe()
-        ))),
+        v => Err(Fault::module_argument(
+            v,
+            format!(
+                "Attempted to apply {op} to {} {v}, which is not a sequence",
+                v.describe()
+            ),
+        )),
     }
 }
 
@@ -668,6 +671,7 @@ impl<'p> Machine<'p> {
                     budget.admit(s.len() as u64)?;
                     Ok(Value::Str(self.prog.interner.atom(&s)))
                 }
+                (Value::Str(_), b) => Err(arg_error("second", "\\o", "a string", &b)),
                 (a, b) => {
                     let (xs, ys) = (seq_of(&a, "\\o")?, seq_of(&b, "\\o")?);
                     let n = xs.len().saturating_add(ys.len());
@@ -710,19 +714,27 @@ impl<'p> Machine<'p> {
             }
             Bi::SubSeq => {
                 let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
-                let (m, n) = (mod_int(&m)?, mod_int(&n)?);
                 let whole = match &v {
                     Value::Str(a) => Chars::Str(self.budget().collect(a.as_str().encode_utf16())?),
                     v => Chars::Seq(seq_of(v, "SubSeq")?),
                 };
+                // Java converts the sequence before validating either bound
+                let bound = |which, value: &Value| match value {
+                    Value::Int(i) => Ok(*i),
+                    _ => Err(arg_error(which, "SubSeq", "an integer", value)),
+                };
+                let (m, n) = (bound("second", &m)?, bound("third", &n)?);
                 let len = match &whole {
                     Chars::Str(u) => u.len(),
                     Chars::Seq(xs) => xs.len(),
                 };
                 let out_of = |which: &str, k: i64| {
-                    Fault::module(format!(
-                        "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
-                    ))
+                    Fault::module_argument(
+                        &v,
+                        format!(
+                            "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
+                        ),
+                    )
                 };
                 let range = if m > n {
                     0..0
