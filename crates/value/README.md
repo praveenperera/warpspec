@@ -87,3 +87,9 @@ member compares itself with the midpoint of the sorted prefix. The first
 equal comparison discards the duplicate. This order matters when only
 one side of a comparison forces a lazy function. Cardinality forces any
 comparison that a set literal deferred.
+
+A literal stays in written order when a comparison can fail in one
+direction. Membership scans that order until a successful listing
+shares the sorted members with all references to the same literal.
+Fingerprinting also forces the members themselves. BagToSet checks
+deferred key errors without changing the bag's iteration order.

@@ -1867,3 +1867,98 @@ fn binary_union_bounds_the_number_of_copied_elements() {
         );
     }
 }
+
+#[test]
+fn literal_membership_keeps_written_order_until_an_alias_forces_it() {
+    let i = Interner::with_order(["m1", "m2"].map(String::from));
+    let m1 = Value::Model(i.atom("m1"));
+    let m2 = Value::Model(i.atom("m2"));
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    for first in [
+        Value::LazyFun(LazyFunId(4)),
+        lazy(Lazy::Union(set(vec![lazy(Lazy::Nat)]))),
+        lazy(Lazy::Subset(lazy(Lazy::Nat))),
+    ] {
+        let literal = |xs| Value::enumeration(xs, b).unwrap();
+        let s = literal(vec![first.clone(), m1.clone(), m2.clone()]);
+        let alias = s.clone();
+        assert_eq!(s.normalization(), Normalization::Insertion);
+        assert!(s.needs_fingerprint_norm());
+        assert!(matches!(member(&m2, &s, b), Err(Fault::Sourced(_))));
+        let failure = stdlib::union(literal(vec![s.clone()]), b).unwrap_err();
+        assert!(
+            matches!(failure, Fault::Eval(_) | Fault::Sourced(_)),
+            "{failure:?}"
+        );
+        assert_eq!(stdlib::cardinality(&s, b).unwrap(), Int(3));
+        assert_eq!(alias.normalization(), Normalization::Normalized);
+        assert_eq!(warpspec_value::set_enum_items(&alias).unwrap()[0], m1);
+        assert!(member(&m2, &alias, b).unwrap());
+        assert!(member(&m1, &alias, b).unwrap());
+        assert!(matches!(
+            alias.normalized_for_fingerprint(b),
+            Err(Fault::Eval(_) | Fault::Sourced(_))
+        ));
+        let reverse = literal(vec![m1.clone(), m2.clone(), first]);
+        assert!(matches!(
+            stdlib::cardinality(&reverse, b),
+            Err(Fault::Sourced(_))
+        ));
+    }
+}
+
+#[test]
+fn probing_a_set_does_not_publish_function_normalization() {
+    let f = graph(&[(2, 2), (1, 1)]);
+    let g = graph(&[(1, 1), (2, 2)]);
+    let s = set(vec![f.clone(), g.clone()]);
+    assert_eq!(f.normalization(), Normalization::Insertion);
+    assert_eq!(g.normalization(), Normalization::Insertion);
+    assert_eq!(stdlib::cardinality(&s, B).unwrap(), Int(1));
+}
+
+#[test]
+fn bag_to_set_checks_deferred_domain_faults_without_sorting_the_bag() {
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let i = Interner::with_order(["m1", "alpha", "zeta"].map(String::from));
+    let combine = |x, y| {
+        let single = |key| Value::insertion_function(vec![(key, Int(1))], b).unwrap();
+        stdlib::override_function(&single(x), &single(y), b).unwrap()
+    };
+    let bad = combine(Value::LazyFun(LazyFunId(4)), Value::Model(i.atom("m1")));
+    assert!(
+        matches!(bags::bag_to_set(&bad,b),Err(Fault::Eval(msg)) if msg == "Attempted to compute the number of elements in the overridden value Nat.")
+    );
+    let alpha = Value::Str(i.atom("alpha"));
+    let zeta = Value::Str(i.atom("zeta"));
+    for (x, y) in [(alpha.clone(), zeta.clone()), (zeta.clone(), alpha.clone())] {
+        let bag = combine(x.clone(), y.clone());
+        assert_eq!(
+            bags::bag_to_set(&bag, b).unwrap(),
+            set(vec![alpha.clone(), zeta.clone()])
+        );
+        assert_eq!(bag.normalization(), Normalization::Insertion);
+        assert_eq!(keys(&bag), [x, y]);
+    }
+}
+
+#[test]
+fn file_operators_check_tuple_domains_before_materialization() {
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let f = Value::LazyFun(LazyFunId(4));
+    for fault in [
+        formats::csv_write("%s", &f, b).unwrap_err(),
+        formats::csv_read(&f, ",", None, &Interner::default(), b).unwrap_err(),
+        formats::json_file_text(&f, b).unwrap_err(),
+        formats::nd_json_file_text(&f, b).unwrap_err(),
+    ] {
+        assert!(matches!(fault, Fault::Eval(_)));
+        assert_eq!(
+            fault.message(),
+            r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable."
+        );
+    }
+}

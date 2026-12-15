@@ -13,6 +13,65 @@ use crate::support::{
     steps_follow_tlc, write_spec,
 };
 
+#[test]
+fn asymmetric_literals_preserve_membership_order_until_forced() {
+    use crate::harness::AUTO_COLD;
+    use crate::support::check_modes;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+    let module = |init: &str, next: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == {init}
+Next == {next}
+====
+"
+        )
+    };
+    for (predicate, compiled_disagreement) in [
+        (r"m2 \in {F, m1, m2}", false),
+        (r"m2 \in {UNION {Nat}, m1, m2}", true),
+        (r"m2 \in {SUBSET Nat, m1, m2}", true),
+        (r"m1 \in UNION {{F, m1, m2}}", false),
+        (r"\E S \in {{F, m1, m2}} : m2 \in S", false),
+    ] {
+        let tla = module("x = 0", &format!(r"x = 0 /\ ({predicate}) /\ x' = 1"));
+        for backend in ["interp", AUTO_COLD] {
+            for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                let case = format!("{at} {predicate}: {v}");
+                if compiled_disagreement && backend == AUTO_COLD && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "runner", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+    let alias = module(
+        "x = <<0, FALSE>>",
+        r"x[1] = 0 /\ \E S \in {{F, m1, m2}} : x' = <<Cardinality(S), m2 \in S>>",
+    );
+    let stored = module("x = 0", r"x = 0 /\ x' = {F, m1, m2}");
+    for backend in ["interp", AUTO_COLD] {
+        for (at, (code, v)) in check_modes(&alias, cfg, &[], backend) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
+        }
+        for (at, (code, v)) in check_modes(&stored, cfg, &[], backend) {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}: {v}");
+        }
+    }
+}
+
 /// A model value can compare with a lambda without listing its domain. The incoming
 /// lambda is the receiver here, so TLC must count Nat even after sorting a long prefix
 #[test]

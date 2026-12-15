@@ -214,10 +214,8 @@ pub(crate) fn temporal_formula_error(t: Temporal) -> String {
 
 /// A set enumeration a membership test reads as TLC holds it
 enum Written<'p, 'e> {
-    /// The value a global definition keeps, which TLC sorted when it pre-evaluated it
+    /// A definition or argument shares the set's current normalization state
     Kept(Value),
-    /// The value a LET definition keeps, which TLC keeps as it enumerated it
-    Scanned(Value),
     /// The members to evaluate, where, and what keeps the set once it is built
     Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e, 'p>>),
 }
@@ -2100,7 +2098,6 @@ impl<'p> Machine<'p> {
         };
         let (xs, xenv, xcx, keeps) = match written {
             Written::Kept(v) => return value::member(x, &v, budget),
-            Written::Scanned(v) => return Self::scan(x, v.members(budget)?.iter(), budget),
             Written::Members(xs, xenv, xcx, keeps) => (xs, xenv, xcx, keeps),
         };
         // an effect that ran evaluating a set TLC keeps, but which is kept here only once it
@@ -2118,7 +2115,11 @@ impl<'p> Machine<'p> {
             .map(|e| self.eval(e, &xenv, &xcx))
             .collect::<R<Vec<_>>>()?;
         if let Some(keep) = keeps {
-            match Value::set_unsized(members.clone(), budget, false) {
+            let built = match keep {
+                Keep::Global(_) => Value::set_unsized(members.clone(), budget, false),
+                Keep::Let(_) => Value::enumeration(members.clone(), budget),
+            };
+            match built {
                 Ok(v) => {
                     let sorted = matches!(keep, Keep::Global(_));
                     match keep {
@@ -2193,7 +2194,7 @@ impl<'p> Machine<'p> {
                 // an argument TLC passes as a `LazyValue`, which keeps the set as enumerated
                 (Binding::Arg(Expr::SetEnum(xs), aenv, memo), _) => {
                     if let Some(v) = memo.get(cx, budget) {
-                        return Some(Written::Scanned(v));
+                        return Some(Written::Kept(v));
                     }
                     Some(Written::Members(
                         xs,
@@ -2233,7 +2234,7 @@ impl<'p> Machine<'p> {
         }
         let keep = d.memo || from == LetFrom::Expression;
         if keep && let Some(v) = memo.get(cx, budget) {
-            return Some(Written::Scanned(v));
+            return Some(Written::Kept(v));
         }
         Some(Written::Members(
             xs,

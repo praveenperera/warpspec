@@ -1419,7 +1419,8 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["lazy_function"]);
     if rng.chance(1, 8) {
         features.insert("lambda_sort");
-        let n = *rng.pick(&[1, 2, 22]);
+        let first = rng.chance(1, 2);
+        let n = if first { 2 } else { *rng.pick(&[1, 2, 22]) };
         let mut models: Vec<_> = (1..=n).map(|i| format!("m{i}")).collect();
         let constants = models
             .iter()
@@ -1428,8 +1429,22 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         let names = models.join(", ");
         models.reverse();
         let prefix = models.join(", ");
+        let action = if first {
+            features.insert("asymmetric_literal");
+            rng.pick(&[
+                r"m2 \in {F, m1, m2} /\ x' = 1",
+                r"m2 \in {UNION {Nat}, m1, m2} /\ x' = 1",
+                r"m2 \in {SUBSET Nat, m1, m2} /\ x' = 1",
+                r"m1 \in UNION {{F, m1, m2}} /\ x' = 1",
+                r"\E S \in {{F, m1, m2}} : x' = Cardinality(S) /\ m2 \in S",
+                "x' = {F, m1, m2}",
+            ])
+            .to_string()
+        } else {
+            format!("x' = Cardinality({{{prefix}, F}})")
+        };
         let body = format!(
-            "CONSTANTS {names}\nVARIABLE x\nF == [n \\in Nat |-> n]\nInit == x = 0\nNext == x = 0 /\\ x' = Cardinality({{{prefix}, F}})\n"
+            "CONSTANTS {names}\nVARIABLE x\nF == [n \\in Nat |-> n]\nInit == x = 0\nNext == x = 0 /\\ {action}\n"
         );
         return TextSpec {
             module: wrap("", &body),
@@ -2927,6 +2942,7 @@ mod tests {
                     "op_arg",
                     "lazy_apply",
                     "lambda_sort",
+                    "asymmetric_literal",
                     "forced_late",
                     "guarded_div",
                     "domain",

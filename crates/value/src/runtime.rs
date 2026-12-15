@@ -112,6 +112,9 @@ impl Value {
                 Lazy::Unreduced(_, _, Origin::Filter(_, listed)) if listed.known() => {
                     Normalization::Normalized
                 }
+                Lazy::Unreduced(_, _, Origin::Enum) if l.sorted_literal().is_some() => {
+                    Normalization::Normalized
+                }
                 Lazy::Unreduced(_, _, Origin::Enum) => Normalization::Insertion,
                 _ => Normalization::Lazy,
             },
@@ -144,20 +147,25 @@ impl Value {
 
     /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
     pub fn tuple_items(&self, b: Budget<'_>) -> R<Option<crate::Items<Self>>> {
-        match self {
-            Self::Seq(xs, _) => Ok(Some(xs.clone())),
+        match self.tuple_candidate(b)? {
+            Self::Seq(xs, _) => Ok(Some(xs)),
             Self::Rec(fs, RecordForm::Record) if fs.is_empty() => Ok(Some(crate::Items::empty())),
-            Self::LazyFun(id) => {
-                let eval = b.lazy_eval()?;
-                if !crate::tlc_enumerable(&eval.fun_domain(*id)?) {
-                    return Err(Fault::eval(
-                        r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
-                    ));
-                }
-                eval.fun_materialize(*id)?.tuple_items(b)
-            }
             _ => Ok(None),
         }
+    }
+
+    // JSON needs the original graph if the tuple check falls through to record conversion
+    pub(crate) fn tuple_candidate(&self, b: Budget<'_>) -> R<Self> {
+        let Self::LazyFun(id) = self else {
+            return Ok(self.clone());
+        };
+        let eval = b.lazy_eval()?;
+        if !crate::tlc_enumerable(&eval.fun_domain(*id)?) {
+            return Err(Fault::eval(
+                r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
+            ));
+        }
+        eval.fun_materialize(*id)
     }
 
     /// Build a FcnRcdValue while retaining its original key order for Java snapshots

@@ -368,8 +368,8 @@ pub fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
 
 /// The text JsonSerialize writes for `v`, which must be a sequence or record
 pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
-    let v = materialized(v, budget)?;
     // JsonSerialize checks conversions but writes the original value
+    let v = v.tuple_candidate(budget)?;
     if v.tuple_items(budget)?.is_none() && record_fields(&v)?.is_none() {
         return Err(argument(
             Position::Second,
@@ -384,13 +384,12 @@ pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
 
 /// The text ndJsonSerialize writes for sequence `v`: each element's JSON on a line of its own
 pub fn nd_json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
-    let v = materialized(v, budget)?;
     let Some(xs) = v.tuple_items(budget)? else {
         return Err(argument(
             Position::Second,
             "ndJsonSerialize",
             "sequence",
-            &v,
+            v,
             budget,
         ));
     };
@@ -1259,9 +1258,8 @@ mod pprint {
 
 /// CSVWrite produces one formatted line, including the terminating newline
 pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
-    let v = materialized(v, b)?;
     let Some(xs) = v.tuple_items(b)? else {
-        return Err(argument(Position::Only, "CSVWrite", "sequence", &v, b));
+        return Err(argument(Position::Only, "CSVWrite", "sequence", v, b));
     };
     // toTuple creates a separate array in index order but shares the nested values
     for item in xs.iter() {
@@ -1303,9 +1301,8 @@ pub fn csv_read(
     i: &Interner,
     b: Budget<'_>,
 ) -> R<Value> {
-    let columns = materialized(columns, b)?;
     let Some(cols) = columns.tuple_items(b)? else {
-        return Err(argument(Position::Only, "CSVRead", "sequence", &columns, b));
+        return Err(argument(Position::Only, "CSVRead", "sequence", columns, b));
     };
     let Some(text) = text else {
         return Ok(Value::empty_seq());
