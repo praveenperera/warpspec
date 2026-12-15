@@ -217,3 +217,72 @@ CHECK_DEADLOCK FALSE
         }
     }
 }
+
+fn later_successor((expr, exit): (&str, i32)) {
+    let tla = format!(
+        r"---- MODULE M ----
+EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
+VARIABLE x
+Identity(t) == t
+Init == x = 0
+Next == x' = 1 \/ x' = {expr}
+Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let verify = |v: &Value, code| {
+        assert_eq!(code, Some(exit), "{expr}: {v}");
+        assert_eq!(v["result"], "error");
+        assert_eq!(v["error"]["kind"], "evaluation");
+        assert_eq!(v["error"]["invariant"], "Inv");
+        assert_eq!(interrupted(v), [2, 2, 2, 0]);
+        assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
+    };
+    breadth_first(&tla, cfg, &[], verify);
+    if expr == "Cardinality(Nat)" {
+        // without the invariant error the second action fails during the original search
+        breadth_first(
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            |v, code| {
+                assert_eq!(code, Some(255), "{v}");
+                assert_eq!(v["result"], "error");
+                assert_eq!(v["error"]["kind"], "next_evaluation");
+                assert_eq!(interrupted(v), [2, 2, 2, 1]);
+                assert_eq!(trace(v), json!([{"x":"0"}]));
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
+        for backend in ["jit", "rustc"] {
+            for flags in modes(dir.path(), backend).into_iter().skip(1) {
+                let (code, v) = check(&p, &f, backend, &flags);
+                verify(&v, code);
+            }
+        }
+    }
+}
+
+crate::support::case_tests! {
+    replay_module_errors, later_successor;
+    cardinality_nat => ("Cardinality(Nat)", 255),
+    cardinality_sequence_set => ("Cardinality(Seq({}))", 255),
+    cardinality_nested => ("Cardinality(SUBSET Nat)", 75),
+    cardinality_sort => ("Cardinality({x, TRUE})", 75),
+    permutations => ("Permutations(Nat)", 255),
+    bag_union => ("BagUnion({1, 2})", 255),
+    bag_to_set => ("BagToSet(1)", 255),
+    set_to_bag => ("SetToBag(Nat)", 255),
+    bag_difference => (r"EmptyBag \ominus 1", 255),
+    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255),
+    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75),
+    bag_of_all => ("BagOfAll(Identity, 1)", 255),
+    model_value => ("TLCModelValue(1)", 255),
+    to_trace => ("ToTrace(1)", 255),
+    register_key => ("TLCSet(TRUE, 0)", 255),
+    sample_set => ("RandomSubset(1, Nat)", 255),
+    sample_size => ("RandomSubset(-1, {})", 75),
+    sample_subsets => ("RandomSetOfSubsets(1, 0, 0)", 255),
+}

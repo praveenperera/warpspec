@@ -815,6 +815,14 @@ impl<'a> Compiler<'a> {
             Ast::Str(s) => Expr::Lit(Value::Str(self.g.interner.atom(s))),
             Ast::Bool(b) => Expr::Lit(Value::Bool(*b)),
             Ast::Ident(n) => self.ident(n),
+            Ast::Apply(n, args) if n == warpspec_sema::overrides::BAG_METHOD => {
+                let [Ast::Str(name), rest @ ..] = args.as_slice() else {
+                    unreachable!()
+                };
+                let check =
+                    warpspec_sema::overrides::BagCheck::of(name).expect("lowered Bags method");
+                Expr::Builtin(Bi::BagMethod(check), self.all(rest))
+            }
             Ast::Apply(n, args) if n == warpspec_sema::overrides::STRING_CALLBACK => {
                 let [Ast::Str(name), rest @ ..] = args.as_slice() else {
                     unreachable!()

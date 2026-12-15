@@ -182,6 +182,7 @@ pub(crate) fn pure(bi: Bi) -> bool {
         | Bi::Assert
         | Bi::ColonGt
         | Bi::AtAt
+        | Bi::BagMethod(_)
         | Bi::Permutations
         | Bi::SortSeq
         | Bi::TlcEval

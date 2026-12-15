@@ -1343,7 +1343,7 @@ pub(crate) fn search_writes_registers(g: &Gen, cfg: &cfg::Base) -> bool {
     let mut seen = HashMap::new();
     cfg.search_roots().chain(cfg.alias.as_deref()).any(|n| {
         reaches_act(n, g, &mut seen, |op| {
-            standard_override(op) == Some(Id::TlcSet)
+            matches!(standard_override(op), Some(Id::TlcSet | Id::TlcGetAndSet))
         })
     })
 }

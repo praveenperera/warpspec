@@ -5391,3 +5391,36 @@ Next == A(PrintT("arg") /\ TLCGet("revision") = "unknown")"#;
         },
     );
 }
+
+#[test]
+fn next_get_and_set_invalidates_startup_registers() {
+    let body = r"EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = TLCGetAndSet(1, +, 1, 0)";
+    in_spec_dir(
+        "get-and-set",
+        &[("Main", body)],
+        "INIT Init\nNEXT Next\n",
+        &[],
+        |args| {
+            let mut front = crate::front(args).unwrap();
+            let g = crate::new_gen(
+                &front.modules,
+                &mut front.uses,
+                &front.cfg,
+                crate::CfgValues {
+                    scoped: &front.scoped_values,
+                    tables: &front.tables,
+                    java_methods: front.java_methods,
+                    skipped_defs: front.skipped_defs,
+                },
+                front.cdot,
+                front.order,
+                crate::const_eval::EffectBuiltins::default(),
+                args.limits,
+            );
+            assert!(crate::startup::search_writes_registers(&g, &front.cfg));
+        },
+    );
+}

@@ -547,32 +547,74 @@ pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<Str
 /// Internal application of a string callback with the original body as its last argument
 pub const STRING_CALLBACK: &str = "!java-string-callback";
 
-/// Preserves the source body for the cases where Java returns null
+/// Java conversions performed before evaluating the corresponding Bags definition
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BagCheck {
+    /// Convert the bag to a function without inspecting its counts
+    Function,
+    /// Convert both operands before inspecting the counts at matching keys
+    Pair,
+    /// Convert the input to a set enumeration
+    Set,
+    /// Normalize the enumeration and return a sole member unchanged
+    Union,
+}
+
+impl BagCheck {
+    /// The Java contract for a Bags operation whose result uses the TLA+ body
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match JavaOverride::lookup("Bags", name)? {
+            JavaOverride::BagToSet | JavaOverride::BagOfAll => Self::Function,
+            JavaOverride::BagDiff | JavaOverride::SubBagEq => Self::Pair,
+            JavaOverride::SetToBag => Self::Set,
+            JavaOverride::BagUnion => Self::Union,
+            _ => return None,
+        })
+    }
+}
+
+/// Internal call with the operation name, value parameters and source body
+pub const BAG_METHOD: &str = "!java-bag-method";
+
+/// Preserves source bodies that compute part or all of a Java override's result
 pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
     use std::rc::Rc;
     use warpspec_syntax::lower::Ast;
     for def in &mut module.defs {
-        if let OverrideResolution::Native(id) = resolve_declaration(
+        let OverrideResolution::Native(id) = resolve_declaration(
             &module.name,
             &def.name,
             def.params.len(),
             ConfigBinding::None,
-        ) && id.has_fallback()
-        {
-            let d = &**def;
-            let mut args = vec![Ast::Str(d.name.clone())];
-            args.extend(d.params.iter().cloned().map(Ast::Ident));
-            args.push(d.body.clone());
-            *def = Rc::new(warpspec_syntax::lower::Def {
-                name: d.name.clone(),
-                params: d.params.clone(),
-                op_arity: d.op_arity.clone(),
-                body: Ast::Apply(STRING_CALLBACK.into(), args),
-                in_recursive: d.in_recursive,
-                instance: d.instance,
-                origin: d.origin.clone(),
-            });
-        }
+        ) else {
+            continue;
+        };
+        let marker = if id.has_fallback() {
+            STRING_CALLBACK
+        } else if module.name == "Bags" && BagCheck::of(&def.name).is_some() {
+            BAG_METHOD
+        } else {
+            continue;
+        };
+        let d = &**def;
+        let mut args = vec![Ast::Str(d.name.clone())];
+        args.extend(
+            d.params
+                .iter()
+                .zip(&d.op_arity)
+                .filter(|(_, a)| **a == 0)
+                .map(|(p, _)| Ast::Ident(p.clone())),
+        );
+        args.push(d.body.clone());
+        *def = Rc::new(warpspec_syntax::lower::Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            body: Ast::Apply(marker.into(), args),
+            in_recursive: d.in_recursive,
+            instance: d.instance,
+            origin: d.origin.clone(),
+        });
     }
 }
 

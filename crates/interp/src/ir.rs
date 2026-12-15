@@ -19,6 +19,8 @@ pub struct Slot {
 /// The built-in operators of the standard modules, evaluated natively
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bi {
+    /// Check the arguments converted by a Java Bags method before its source body
+    BagMethod(warpspec_sema::overrides::BagCheck),
     // Naturals, Integers
     Plus,
     Minus,

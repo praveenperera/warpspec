@@ -478,6 +478,28 @@ fn trace_kernels_cover_pruning_faults() {
     );
 }
 
+#[test]
+fn cardinality_faults_distinguish_argument_and_size_errors() {
+    use warpspec_abi::FaultKind;
+    let m = model("cardinality_fault");
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    for (x, kind) in [(0, FaultKind::ModuleError), (1, FaultKind::EvalError)] {
+        let s = [x];
+        let got = ptx_traced(&p, m.meta.words, 1, &s).unwrap();
+        assert_eq!(got, interp_traced(&m, &it, &s).unwrap());
+        assert_eq!(got.generated, 1);
+        assert!(got.kept.is_empty());
+        let mut args = [
+            state(&s),
+            state(&s),
+            Value::Int(Int::U32, i128::from(got.over)),
+        ];
+        let code = scalar(&it.call("fault", &mut args, None).unwrap()) as u32;
+        assert_eq!(FaultKind::from_code(code), Some(kind), "x = {x}");
+    }
+}
+
 /// abi_faults covers every `warpspec_abi::FaultKind` class (`AssertFalse`, `EvalError`,
 /// `ModuleError`, `ConstraintError`, `ActionConstraintError`, `EncodingLimit`) across both
 /// the PTX trace kernels and the LIR interpreter.

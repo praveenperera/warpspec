@@ -12892,7 +12892,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if !surely_set(x) {
                     return Ok(self.non_set(cx));
                 }
-                self.check_subset_left_sort(cx, x)?;
+                self.check_set_sort(cx, x)?;
                 self.mem(cx, x, set)
             }
             TaggedSet::EmptyOrSubset => {
@@ -12905,7 +12905,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(C(CV::Bool(false)));
                 }
                 self.test_reached(cx, &non_empty, |cx| {
-                    self.check_subset_left_sort(cx, x)?;
+                    self.check_set_sort(cx, x)?;
                     Ok(C(CV::Bool(true)))
                 })?;
                 self.mem(cx, x, set)
@@ -12957,8 +12957,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// Checks TLC's normalization of `x` when tested against a `SubsetValue`
-    fn check_subset_left_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
+    /// Checks the comparisons TLC makes when it normalizes an enumerated set
+    fn check_set_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
         match x {
             V::C(CV::Set(xs)) if sort_stops(xs, &self.order) => {
                 self.check(cx, false.into(), Kind::Error(Raise::Core));
@@ -20788,6 +20788,108 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         match n {
+            warpspec_sema::overrides::BAG_METHOD => {
+                use warpspec_sema::overrides::BagCheck;
+                let [Ast::Str(name), params @ .., body] = args else {
+                    unreachable!()
+                };
+                let check = BagCheck::of(name).expect("lowered Bags method");
+                let mut scope = env.clone();
+                let mut values = Vec::new();
+                for param in params {
+                    let Ast::Ident(p) = param else { unreachable!() };
+                    let value = self.lower_argument(cx, env, param)?;
+                    values.push(value.value().clone());
+                    scope = bind_with_meta(
+                        &scope,
+                        p,
+                        value.map(Bind::Val),
+                        std::mem::take(&mut cx.fn_origins),
+                        None,
+                        None,
+                        InstanceRole::Plain,
+                    );
+                }
+                match check {
+                    BagCheck::Function | BagCheck::Pair => {
+                        for value in &values {
+                            match top(value) {
+                                Some(Top::Fcn) => {}
+                                Some(_) => {
+                                    return Err(crate::cv::module_error(format!(
+                                        "{name} expects a function with a finite domain"
+                                    )));
+                                }
+                                None => {
+                                    return Err(format!("{name} of an unknown value class").into());
+                                }
+                            }
+                        }
+                        if check == BagCheck::Pair {
+                            for (i, value) in values.iter().enumerate() {
+                                if let V::Map { vals, .. } = value
+                                    && vals.iter().all(|v| top(v) == Some(Top::Int))
+                                {
+                                    continue;
+                                }
+                                let Some(g) = graph(value) else {
+                                    return Err("bag arithmetic with unknown count types".into());
+                                };
+                                if i == 0
+                                    && !g.is_empty()
+                                    && g.iter().all(|(_, v)| top(v).is_some_and(|t| t != Top::Int))
+                                {
+                                    return Err(eval_error(
+                                        "Cannot cast the first bag count to an integer".into(),
+                                    ));
+                                }
+                                if g.iter().any(|(_, v)| top(v) != Some(Top::Int)) {
+                                    return Err("bag arithmetic with non-integer counts".into());
+                                }
+                            }
+                        }
+                    }
+                    BagCheck::Set | BagCheck::Union => {
+                        let set = &values[0];
+                        match tlc_enumerable_class(set) {
+                            TlcEnumerableClass::NonEnumerable => {
+                                return Err(crate::cv::module_error(format!(
+                                    "{name} expects a finite enumerable set"
+                                )));
+                            }
+                            TlcEnumerableClass::Unknown if let V::H(h) = set => {
+                                self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
+                            }
+                            TlcEnumerableClass::Unknown => {
+                                return Err(format!("{name} of an unknown value class").into());
+                            }
+                            TlcEnumerableClass::Enumerable => {}
+                        }
+                        self.check_set_sort(cx, set)?;
+                        if check == BagCheck::Union {
+                            if let V::Elems(xs) = set
+                                && let [only] = xs.as_slice()
+                            {
+                                return Ok(only.clone());
+                            }
+                            let Some(CV::Set(members)) = self.const_cv(set) else {
+                                return Err(
+                                    "BagUnion with an unknown normalized set of bags".into()
+                                );
+                            };
+                            if let [only] = members.as_slice() {
+                                return Ok(V::C(only.clone()));
+                            }
+                            if members.iter().any(|v| top_cv(v) != Top::Fcn) {
+                                return Err(crate::cv::module_error(
+                                    "Expected a set of bags".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                return self.ev(cx, &scope, body);
+            }
             crate::bundled::CHECK_FOLD => {
                 let [
                     a @ Ast::Ident(first),
@@ -21501,12 +21603,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let (t, c) = self.as_packed(cx, s, &elem.unwrap_or(Ty::Bool))?;
                 self.seq_subseq(cx, &t, &c, m, k)
             }
-            // FiniteSets' Cardinality of a non-set is the module's error
-            ("Cardinality", [V::H(h)]) => {
-                let n = self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
-                Ok(self.ti(cx, n, Some((0, i32::MAX as i64))))
+            // FiniteSets checks the outer Enumerable interface before calling size().
+            // errors inside size(), including comparison failures, keep their own class
+            ("Cardinality", [s]) => {
+                match tlc_enumerable_class(s) {
+                    TlcEnumerableClass::NonEnumerable => {
+                        return Err(crate::cv::module_error(
+                            "Attempted to compute the cardinality of a non-enumerable value".into(),
+                        ));
+                    }
+                    TlcEnumerableClass::Enumerable => {
+                        if matches!(s, V::Elems(_) | V::Set(..)) {
+                            self.check_set_sort(cx, s)?;
+                        }
+                    }
+                    // the arena checks the stored value's tag at runtime
+                    TlcEnumerableClass::Unknown if matches!(s, V::H(_)) => {}
+                    TlcEnumerableClass::Unknown => {
+                        return Err("Cardinality of an unknown value class".into());
+                    }
+                }
+                self.card(cx, s)
             }
-            ("Cardinality", [s]) => self.card(cx, s),
             ("AreConnectedIn", [m, k, g]) => self.are_connected(cx, m, k, g),
             ("ConnectedComponents", [g]) if self.natives.contains("ConnectedComponents") => {
                 self.connected_components(cx, g)
@@ -21525,10 +21643,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
-            // an interned value is finite, and IsFiniteSet raises FiniteSets' module error on a
-            // non-set
+            // IsFiniteSet calls Value.isFinite directly, with no Enumerable check
             ("IsFiniteSet", [V::H(h)]) => {
-                self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
+                self.h_call_raising(cx, ArenaFn::Card, h, Raise::Core);
                 Ok(V::C(CV::Bool(true)))
             }
             ("IsFiniteSet", [x]) => Ok(V::C(CV::Bool(self.is_finite_v(x)?))),

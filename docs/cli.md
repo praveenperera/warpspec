@@ -298,6 +298,8 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure, a value outside warpspec's state encoding that no widening holds (`encoding_overflow`, a limit of warpspec's own that TLC does not share) |
 
+In a breadth-first search, `Cardinality(Nat)` exits 255 because the FiniteSets module rejects a value that it cannot enumerate. `Cardinality(SUBSET Nat)` exits 75 because the power set passes that check and fails when TLC computes its size. The same rule applies when TLC replays a step after an invariant error. The trace still ends at the state that failed the invariant.
+
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 
 Set operators give their result a source even when they return an operand. For example, if `C == Nat \X {1}`, testing `<<TRUE,1>> \in C` in the action gives exit 255. Testing the same tuple in `C \cup {}` or `{} \cup C` gives exit 75. Reading `C` through a parameter, tuple or record preserves its original source.

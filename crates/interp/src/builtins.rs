@@ -355,6 +355,59 @@ impl<'p> Machine<'p> {
             Ok((i64::from(cast_int(&a, m)?), i64::from(cast_int(&b, m)?)))
         };
         match bi {
+            Bi::BagMethod(check) => {
+                use warpspec_sema::overrides::BagCheck;
+                let (body, params) = args.split_last().expect("Bags source body");
+                let values = params
+                    .iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<Vec<_>>>()?;
+                match check {
+                    BagCheck::Function | BagCheck::Pair => {
+                        if values.iter().any(|v| !v.is_fcn()) {
+                            return Err(Fault::module("Expected a function with a finite domain"));
+                        }
+                        if check == BagCheck::Pair {
+                            // Java casts only the counts it visits. The source comparison
+                            // could report a module error for a failed Java cast
+                            for (i, value) in values.iter().enumerate() {
+                                let graph = value.graph(self.budget())?.ok_or_else(|| {
+                                    Fault::module("Expected a function with a finite domain")
+                                })?;
+                                if i == 0
+                                    && !graph.is_empty()
+                                    && graph.iter().all(|(_, v)| !matches!(v, Value::Int(_)))
+                                {
+                                    return Err(Fault::eval(
+                                        "Cannot cast the first bag count to an integer",
+                                    ));
+                                }
+                                if graph.iter().any(|(_, v)| !matches!(v, Value::Int(_))) {
+                                    return Err(Fault::unsupported(
+                                        "bag arithmetic with non-integer counts",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    BagCheck::Set | BagCheck::Union => {
+                        let set = &values[0];
+                        if !tlc_enumerable(set) {
+                            return Err(Fault::module("Expected a finite enumerable set"));
+                        }
+                        let members = set.normalized_members(self.budget())?;
+                        if check == BagCheck::Union {
+                            if members.len() == 1 {
+                                return Ok(members[0].clone());
+                            }
+                            if members.iter().any(|v| !v.is_fcn()) {
+                                return Err(Fault::module("Expected a set of bags"));
+                            }
+                        }
+                    }
+                }
+                self.eval(body, env, cx)
+            }
             Bi::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
                 int(a + b, || format!("{a}+{b}"))
@@ -599,15 +652,19 @@ impl<'p> Machine<'p> {
                     v.describe()
                 ))),
             },
-            // TLC's Cardinality is its size(), which asks the size of each part of a set
-            // of functions, records or tuples, failing on one TLC cannot count even where
-            // the cardinality would not need it
+            // FiniteSets checks only the outer Enumerable interface. A failure inside
+            // size(), such as counting SUBSET Nat, keeps its own class
             Bi::Cardinality => match ev(0)? {
-                Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                v @ Value::Lazy(_) => count(value::tlc_size(&v, self.budget())?, "Cardinality"),
+                v if tlc_enumerable(&v) => {
+                    if value::unsorted_enum(&v).is_some()
+                        && let Some(fault) = value::unsorted_error(&v, self.budget())
+                    {
+                        return Err(fault);
+                    }
+                    count(value::tlc_size(&v, self.budget())?, "Cardinality")
+                }
                 v => Err(Fault::module(format!(
-                    "Attempted to compute the cardinality of {} {v}, which is not a set",
-                    v.describe()
+                    "Attempted to compute the cardinality of the value {v}"
                 ))),
             },
             Bi::Print => {
@@ -799,7 +856,12 @@ impl<'p> Machine<'p> {
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)
                     }
-                    v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
+                    v => Err(arg_error(
+                        "first",
+                        "TLCSet",
+                        "nonnegative integer or string",
+                        &v,
+                    )),
                 }
             }
             // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
@@ -834,10 +896,11 @@ impl<'p> Machine<'p> {
                 Value::fun(kv, Dom::Listed, budget)
             }
             Bi::Permutations => {
-                let s = ev(0)?.members(self.budget()).map_err(|f| match f {
-                    Fault::Eval(m) => Fault::Module(m),
-                    other => other,
-                })?;
+                let set = ev(0)?;
+                if !tlc_enumerable(&set) {
+                    return Err(Fault::module("Permutations expects a finite set"));
+                }
+                let s = set.normalized_members(self.budget())?;
                 let n = s.len();
                 if n > 9 {
                     return Err(Fault::unsupported(format!(

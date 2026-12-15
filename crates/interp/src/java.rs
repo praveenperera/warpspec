@@ -659,7 +659,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::Model(m.clone()))
             }
             (Java::TlcModelValue, [v]) => {
-                Err(Fault::eval(format!("TLCModelValue of a non-string {v}")))
+                Err(Fault::module(format!("TLCModelValue of a non-string {v}")))
             }
             // a key that names no register, a negative index included, gives the default
             (Java::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
@@ -2637,7 +2637,7 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Fault::eval(format!(
+        Err(Fault::module(format!(
             "ToTrace: {ce} is not a TLC CounterExample"
         )))
     }
@@ -2653,16 +2653,28 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Randomization requires a finite EnumerableValue before it attempts a draw
+    fn random_domain(&self, s: &Value) -> R<()> {
+        if !warpspec_value::tlc_enumerable(s) || !crate::value::finite_val(s, self.budget())? {
+            return Err(Fault::module(format!(
+                "Expected a finite enumerable set, got {s}"
+            )));
+        }
+        Ok(())
+    }
+
     /// `Randomization!RandomSubset(k, S)`: draws `k` elements of finite set `S` without
     /// replacement (or all of `S` if `k >= Cardinality(S)`), sampling lazily over intervals,
     /// Cartesian products, function sets, record sets, and power sets without enumerating them.
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "RandomSubset of {k}, which is no integer"
             )));
         };
+        self.random_domain(s)?;
+        // RandomSubset passes negative integers to the sampler, which throws at runtime
         if *k < 0 {
             return Err(Fault::eval(format!(
                 "Attempted to apply the operator overridden by the Java method\n\
@@ -2845,25 +2857,26 @@ impl<'p> Machine<'p> {
     fn random_set_of_subsets(&self, op: &str, k: &Value, n: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed(&format!("Randomization!{op}"))?;
         let (Value::Int(k), Value::Int(n)) = (k, n) else {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "{op} of {k} and {n}, which are not integers"
             )));
         };
         if *k < 0 || *n < 0 {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "{op} of {k} and {n}, which are not natural"
             )));
         }
+        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
         if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "{op} of {k} picks from the {} subsets of {s}",
                 1u128 << xs.len()
             )));
         }
         if (*n as usize) > xs.len() {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "{op} of {n} out of {} elements",
                 xs.len()
             )));
@@ -2890,31 +2903,37 @@ impl<'p> Machine<'p> {
         self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "RandomSubsetSet of {k}, which is no integer"
             )));
         };
         if *k < 0 {
-            return Err(Fault::eval(format!("RandomSubsetSet of {k} subsets")));
+            return Err(Fault::module(format!("RandomSubsetSet of {k} subsets")));
         }
         let Value::Str(ps) = p else {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "RandomSubsetSet probability {p} is not a string"
             )));
         };
         let prob: f64 = ps.as_str().trim().parse().map_err(|_| {
-            Fault::eval(format!(
+            Fault::module(format!(
                 "RandomSubsetSet probability \"{}\" is not a number",
                 ps.as_str()
             ))
         })?;
         if !(0.0..=1.0).contains(&prob) {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "RandomSubsetSet probability {prob} is outside [0, 1]"
             )));
         }
+        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
+        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
+            return Err(Fault::module(format!(
+                "RandomSubsetSet of {k} picks from SUBSET {s}"
+            )));
+        }
         let mut out = Vec::with_capacity((*k as usize).min(1024));
         for _ in 0..*k {
             budget.tick()?;

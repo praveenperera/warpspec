@@ -4207,8 +4207,12 @@ impl Builtins {
                 "RandomSubset of {k}, which is no integer"
             )));
         };
+        self.random_domain(s, "RandomSubset")?;
+        // only the sampler rejects a negative size, after the module checks the set
         if *k < 0 {
-            return Err(eval_error(format!("RandomSubset of {k} elements")));
+            return Err(crate::cv::eval_error(format!(
+                "RandomSubset of {k} elements"
+            )));
         }
         if let Some(sampled) = self.lazy_random_subset(*k as usize, s)? {
             return Ok(sampled);
@@ -4334,6 +4338,7 @@ impl Builtins {
                 "{op} of {k} and {n}, which are not natural"
             )));
         }
+        self.random_domain(s, op)?;
         let xs = self.normalized_members(s, op)?;
         // TLC refuses more picks than SUBSET S has members
         if xs.len() < 63 && *k as u128 > 1u128 << xs.len() {
@@ -4363,12 +4368,24 @@ impl Builtins {
         Ok(CV::set(out))
     }
 
+    /// Randomization requires a finite EnumerableValue before it attempts a draw
+    fn random_domain(&self, s: &CV, op: &str) -> R<()> {
+        if s.tlc_enumerable_class() != crate::cv::TlcEnumerableClass::Enumerable
+            || !s.finite_in(Some(&self.order))?
+        {
+            return Err(eval_error(format!(
+                "{op} of {s}, which is not a finite enumerable set"
+            )));
+        }
+        Ok(())
+    }
+
     /// The members of finite set `s`, which the Java normalizes before it draws, so a set
     /// whose members TLC cannot compare fails even when nothing is drawn
     fn normalized_members(&self, s: &CV, op: &str) -> R<Vec<CV>> {
-        let xs = finite_members(s, op)?;
+        let xs = s.elems()?;
         if crate::stage::sort_stops(&xs, &self.order) {
-            return Err(eval_error(format!(
+            return Err(crate::cv::eval_error(format!(
                 "{op} of {s}, whose members TLC cannot compare"
             )));
         }
@@ -5009,15 +5026,6 @@ fn java_parse_double(s: &str) -> Option<R<f64>> {
     body.parse::<f64>().ok().map(|x| Ok(sign(x)))
 }
 
-fn finite_members(s: &CV, op: &str) -> R<Vec<CV>> {
-    if s.is_finite_shape() != Some(true) {
-        return Err(eval_error(format!(
-            "{op} of {s}, which is not a finite set"
-        )));
-    }
-    s.elems()
-}
-
 /// The lines of `text` as Java's `Files.readAllLines` reads them: split at `\n`, `\r` or
 /// `\r\n`, with no empty line after a final line break
 fn java_lines(text: &str) -> Vec<&str> {
@@ -5329,6 +5337,9 @@ pub fn connected_components(g: &CV) -> R<CV> {
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
 pub fn permutations(s: &CV) -> R<CV> {
+    if s.tlc_enumerable_class() == crate::cv::TlcEnumerableClass::NonEnumerable {
+        return Err(eval_error("Permutations expects a finite set".into()));
+    }
     let xs = s.elems()?;
     if xs.len() > LISTED_PERMUTATIONS {
         return Ok(CV::Sym(Box::new(Sym::Perms(CV::Set(xs)))));
