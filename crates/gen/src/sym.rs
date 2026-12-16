@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use warpspec_abi::FaultCause;
-use warpspec_value::{Budget, DomainOrder, Items};
+use warpspec_tlc_value::{Budget, DomainOrder, Items};
 
 /// A permutation of model values; points it fixes are left out
 pub type Perm = BTreeMap<String, String>;
@@ -115,7 +115,7 @@ pub fn group(gens: &[Perm]) -> R<Vec<Perm>> {
 fn apply(c: &Value, p: &Perm) -> R<Value> {
     let b = Budget::OUTSIDE_EVAL;
     Ok(match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Model(m) => p
             .get(m.as_str())
             .cloned()
@@ -154,10 +154,10 @@ fn apply(c: &Value, p: &Perm) -> R<Value> {
 /// `SUBSET {a}` and `[{a} -> BOOLEAN]` move with `a` the way their elements would
 fn apply_sym(s: &Lazy, p: &Perm) -> R<Lazy> {
     Ok(match s {
-        warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Filter(_)
-        | warpspec_value::Lazy::FailedFilter(..)
-        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any | Lazy::Interval(..) => s.clone(),
         Lazy::Seq(x) => Lazy::Seq(apply(x, p)?),
         Lazy::FunSet(d, r) => Lazy::FunSet(apply(d, p)?, apply(r, p)?),

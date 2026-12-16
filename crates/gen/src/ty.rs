@@ -377,10 +377,10 @@ impl Ty {
     pub fn of_set(order: &crate::stage::TlcOrder, s: &Value) -> R<Ty> {
         if let Value::Lazy(sym) = s {
             return Ok(match &**sym {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Nat => Ty::Int {
@@ -549,7 +549,7 @@ impl Ty {
         }
         // records with one field set: a record type whose fields range over the values seen
         if let Value::Rec(f0, _) = &xs[0] {
-            let names: Vec<&warpspec_value::Atom> = f0.iter().map(|(n, _)| n).collect();
+            let names: Vec<&warpspec_tlc_value::Atom> = f0.iter().map(|(n, _)| n).collect();
             let same = xs.iter().all(|x| matches!(x, Value::Rec(f, _) if f.iter().map(|(n, _)| n).collect::<Vec<_>>() == names));
             if same {
                 let mut out = Vec::new();
@@ -1039,7 +1039,7 @@ impl Ty {
             return Ok(None);
         }
         let mut shapes = Vec::new();
-        let mut names: Vec<&warpspec_value::Atom> = Vec::new();
+        let mut names: Vec<&warpspec_tlc_value::Atom> = Vec::new();
         for x in all {
             match x {
                 Value::Rec(fs, _) => {

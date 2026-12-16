@@ -82,8 +82,8 @@ pub enum Repr {
 
 impl Repr {
     /// The empty function only when its receiver is fixed
-    pub(crate) fn empty_value(&self) -> Option<warpspec_value::Value> {
-        use warpspec_value::{Dom, Items, Value};
+    pub(crate) fn empty_value(&self) -> Option<warpspec_tlc_value::Value> {
+        use warpspec_tlc_value::{Dom, Items, Value};
         let dom = match self {
             Self::Tuple => Dom::Tuple,
             Self::Listed => Dom::Listed,
@@ -94,8 +94,8 @@ impl Repr {
     }
 
     /// The form a constant member of a function set can keep
-    pub(super) fn member_domain(&self) -> R<warpspec_value::Dom> {
-        use warpspec_value::Dom;
+    pub(super) fn member_domain(&self) -> R<warpspec_tlc_value::Dom> {
+        use warpspec_tlc_value::Dom;
         match self.interval() {
             Intv::No => Ok(Dom::Listed),
             Intv::Yes => Ok(Dom::Interval),
@@ -325,11 +325,11 @@ mod tests {
         ));
         assert_eq!(
             Repr::Interval.member_domain().unwrap(),
-            warpspec_value::Dom::Interval
+            warpspec_tlc_value::Dom::Interval
         );
         assert_eq!(
             Repr::Listed.member_domain().unwrap(),
-            warpspec_value::Dom::Listed
+            warpspec_tlc_value::Dom::Listed
         );
         assert_eq!(mixed.listed(), Intv::No);
         let cond = Repr::of(Intv::Cond(crate::stage::temp::Temp(7).into()), Intv::No);

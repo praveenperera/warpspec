@@ -1203,7 +1203,7 @@ impl Parser<'_> {
                 self.at += 1;
             }
         }
-        let b = warpspec_value::Budget::OUTSIDE_EVAL;
+        let b = warpspec_tlc_value::Budget::OUTSIDE_EVAL;
         // search-only names have no rank in the replay interner. Normalizing
         // their storage slots would replace the observed order with text order
         let names: Vec<_> = fs.iter().map(|(name, _)| name.as_str()).collect();
@@ -1359,7 +1359,7 @@ impl Parser<'_> {
 /// Whether a packed trace lost the distinction between a listed set and a SUBSET
 /// expression TLC displays by its base, including inside a tuple, record or function
 pub fn ambiguous_powerset(step: &JsonValue) -> bool {
-    use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
+    use warpspec_tlc_value::val::TLC_LISTED_SUBSET_BASE;
 
     // avoid parsing ordinary traces. A listed powerset has a power of two members,
     // each of which is a set, including the empty set
@@ -1377,7 +1377,7 @@ pub fn ambiguous_powerset(step: &JsonValue) -> bool {
     }
     fn ambiguous(v: &Value) -> bool {
         match v {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Set(xs) => {
                 (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE && v.powerset_base().is_some())
                     || xs.iter().any(ambiguous)

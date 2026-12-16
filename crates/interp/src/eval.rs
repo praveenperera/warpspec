@@ -9,10 +9,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use warpspec_sema::evaluation::DefinitionSlot;
-use warpspec_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
+use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 
 use crate::check::MemoryLimit;
-use crate::error::{DeferredFault, Fault, R};
+use crate::error::{Fault, R, TlcError};
 use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpDef, OpId, PathEl, Slot, Temporal};
 use crate::load::Program;
 use crate::memory::{BudgetedVec, Gate};
@@ -1927,7 +1927,7 @@ impl<'p> Machine<'p> {
         self.effects.set(was);
         match walked {
             Ok(_) => {}
-            Err(f) if !reducible => match DeferredFault::of(&f) {
+            Err(f) if !reducible => match TlcError::of(&f) {
                 Some(err) => {
                     return Ok(Value::Lazy(LazySet::new(Lazy::FailedFilter(
                         set,
@@ -2511,7 +2511,7 @@ impl<'p> Machine<'p> {
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
             let v = match v {
-                Err(f) if eager && matches!(build, FunctionBuild::Construct(_)) && DeferredFault::of(&f).is_some() => {
+                Err(f) if eager && matches!(build, FunctionBuild::Construct(_)) && TlcError::of(&f).is_some() => {
                     let recursive = match body {
                         Expr::Call(id, _) => self.prog.ops[*id as usize].rec_dom_owner.is_some(),
                         Expr::CallLocal(s, _) => matches!(lookup(env, *s).0, Binding::Let(d, ..)
@@ -2570,7 +2570,7 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
-        if single && warpspec_value::set_enum_items(&sets[0]).is_some() {
+        if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
             Value::fun(kv, dom, self.budget())
@@ -3478,7 +3478,7 @@ impl<'p> Machine<'p> {
             budget.tick()?;
             let x = members.get(i, budget)?;
             // TLC binds a tuple bound to the member as it evaluates P on it; for non-reducible
-            // sets `filter` captures any DeferredFault into `Lazy::FailedFilter`
+            // sets `filter` captures any TlcError into `Lazy::FailedFilter`
             let env2 = push(env, bind_slots(b, &x)?);
             if self.bool(body, &env2, cx)? {
                 budget.push(out, x)?;
@@ -4711,7 +4711,7 @@ impl Members {
                     let v = s.get(si, budget)?.normalized(budget)?;
                     rec.push((a.clone(), v));
                 }
-                Value::Rec(budget.items(rec)?, warpspec_value::RecordForm::Record)
+                Value::Rec(budget.items(rec)?, warpspec_tlc_value::RecordForm::Record)
             }
             Self::Product { sets, .. } => {
                 let plen = sets.len();
@@ -4934,7 +4934,7 @@ mod tests {
     #[test]
     fn normalized_union_walk_keeps_the_predicate_exception() {
         let budget = value::Budget::OUTSIDE_EVAL;
-        let fault = DeferredFault::Assert("predicate".into());
+        let fault = TlcError::Assert("predicate".into());
         let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
             Value::Lazy(LazySet::new(Lazy::Interval(1, 2))),
             Items::small(vec![Value::Int(1)]),

@@ -11,7 +11,7 @@ use crate::check::{Trace, show_state};
 use crate::error::{Fault, R};
 use crate::load::Program;
 use crate::value::{Budget, Value};
-use warpspec_value::tlc_ext::ValueFp64;
+use warpspec_tlc_value::tlc_ext::ValueFp64;
 
 /// How `--dump-dot` / `--dump-states` writes explored states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -266,8 +266,8 @@ fn a_run_without_effects_says_when_it_needed_one() {
 #[test]
 fn startup_draws_require_the_same_calls_in_order() {
     use serde_json::{Value, json};
-    use warpspec_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
-    use warpspec_value::{Budget, Lazy, Value as Tla};
+    use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
+    use warpspec_tlc_value::{Budget, Lazy, Value as Tla};
 
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

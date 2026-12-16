@@ -174,6 +174,8 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          # the value core and the arena on it, as runners build them: without the object model
+          cargo clippy --locked -p warpspec-value -p warpspec-intern --no-default-features --lib -- -D warnings
           cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/fetch-corpus/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/modal/Cargo.toml --all-targets -- -D warnings

@@ -930,7 +930,7 @@ impl<
         // TLC sorts the set as it ranges over it, before any member's state exists
         self.record_fn_norm(&mut b0, &held.sorted)?;
         self.record_fn_norm(&mut b0, &held.maybe)?;
-        let mut out = warpspec_value::BudgetedVec::new();
+        let mut out = warpspec_tlc_value::BudgetedVec::new();
         let staging = || format!("staging assignments to {v}");
         let n = dom.len();
         for (i, ((x, g), origins)) in dom.into_iter().zip(held.per).enumerate() {

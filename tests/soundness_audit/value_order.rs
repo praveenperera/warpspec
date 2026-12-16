@@ -1,7 +1,7 @@
 //! TLC orders sets by size and members, and functions by their current domain order
 
 use crate::support::{
-    Expect, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check_every_run,
+    Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check_every_run,
 };
 use serde_json::json;
 
@@ -433,5 +433,163 @@ Inv == {inv}
         (r#"LET s == {{x, "a"}} IN s # {}"#, Verdict::Ok(2, 4)),
     ] {
         assert_verdict_past(inv, &module(inv), cfg, &[], Verdict::Refused, tier0);
+    }
+}
+
+/// Arena operations TLC answers but the compiled models cannot: TLC holds `1 :> 1` as the
+/// tuple `<<1>>` it equals and orders it against `0 :> 1` by converting either receiver, and
+/// finds `(0 :> 1 @@ 1 :> 2)` unequal to `<<1, 2>>` the same way, while the value core keeps
+/// tuples and other functions in sorts it does not prove comparable; and TLC compares a
+/// `SUBSET` of 21 members without listing it, which the arena will not build. The compiled
+/// code sees only that the operation failed and raises it, so a compiled run must give no
+/// verdict rather than TLC's evaluation error, and the default backend hands the check to the
+/// interpreter. Each case holds TLC 2026.11.28's answer (`-workers 1`)
+#[test]
+fn an_arena_operation_with_no_proven_answer_gives_no_verdict() {
+    let spec = |steps: u32, next: &str, inv: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, TLC
+VARIABLE s, n
+Init == s = {{}} /\ n = 0
+Next == /\ n < {steps}
+        /\ n' = n + 1
+        /\ s' = s \cup {{{next}}}
+Inv == {inv}
+===="
+        )
+    };
+    let cases = [
+        // a union the value core declines
+        (spec(3, "(n :> 1)", "Cardinality(s) >= 0"), (4, 4, 4)),
+        // an equality the value core declines
+        (
+            spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>"),
+            (2, 2, 2),
+        ),
+        // a resource stop: the arena lists no SUBSET past 20 members
+        (
+            spec(
+                21,
+                "((n + 10) :> 1)",
+                r"LET p == SUBSET s IN \E q \in {p} : q # {}",
+            ),
+            (22, 22, 22),
+        ),
+    ];
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (tla, counts) in &cases {
+        for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+            let at = format!("{run:?} {tla}");
+            let want = match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => Tlc::Passed(*counts),
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => Tlc::Stopped("runner"),
+            };
+            let report = assert_report(&at, code, v, &want);
+            if matches!(want, Tlc::Stopped(_)) {
+                assert_eq!(report["error"]["reason"], "unsettled", "{at}");
+                assert!(
+                    report["stats"].is_null()
+                        && report["trace"].is_null()
+                        && report["violation"].is_null(),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// The generated code may meet an arena comparison TLC never makes: on a key whose domain bit
+/// it then masks, or on the placeholder a failed operation leaves before that failure is
+/// raised. Such a comparison must leave TLC's verdict alone, and a comparison of kinds TLC
+/// never compares, such as a function against a string, is TLC's error on every backend.
+/// Each case holds TLC 2026.11.28's answer (`-workers 1`)
+#[test]
+fn a_comparison_tlc_never_makes_keeps_its_verdict() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let passed = Tlc::Passed((6, 6, 3));
+    let trace = [json!({"n": 0, "s": []}), json!({"n": 1, "s": [{"2": 1}]})];
+    let cases = [
+        // `n` is never 1, so TLC never compares `s` with the domain key's `0`
+        (
+            r"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE n, s, m
+Init == n \in {0, 2} /\ m = 0 /\ s = {}
+Next == m < 2 /\ m' = m + 1 /\ n' = (IF n = 0 THEN 2 ELSE 0) /\ s' = {s}
+Inv == [(<<1, 0>> :> 5) EXCEPT ![<<n, s>>] = 6] = (<<1, 0>> :> 5)
+====",
+            passed,
+        ),
+        // where `b` holds, `0` is no key of `f`, so TLC never compares `"a"` with it
+        (
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE b, f, s, m
+Init == b \in {TRUE, FALSE} /\ f = (IF b THEN ("a" :> 1) ELSE (0 :> 1)) /\ m = 0 /\ s = {}
+Next == m < 2 /\ m' = m + 1 /\ b' = b /\ f' = f /\ s' = s \cup {("a" :> s)}
+Inv == b => \A g \in s : \A k \in DOMAIN g : [f EXCEPT ![k] = 3]["a"] = 3
+===="#,
+            passed,
+        ),
+        // a function against a string fails whichever is the receiver
+        (
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE s, n
+Init == s = {} /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ s' = s \cup {((n + 2) :> 1)}
+Inv == \A f \in s : f # "a"
+===="#,
+            Tlc::InvEvaluation(&trace),
+        ),
+    ];
+    for (tla, want) in &cases {
+        for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+            assert_report(&format!("{run:?} {tla}"), code, v, want);
+        }
+    }
+}
+
+/// `SetOfFcnsValue.member` asks the required domain whether it equals the domain of a function
+/// it lists, so a record there stops on a tuple key while a tuple there is only unequal to a
+/// record key. Each case holds TLC 2026.11.28's answer (`-workers 1`); a domain whose members
+/// are known only at run time may meet keys of either form, which the compiled models refuse
+#[test]
+fn a_function_set_asks_its_domain_about_the_function_keys() {
+    let defs = "Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = x
+R == [a |-> x + 1]
+T == <<x, 2>>";
+    let violated = [json!({"x": 0})];
+    let pass = Tlc::Passed((1, 2, 1));
+    for (inv, tlc, compiled) in [
+        (
+            r"(T :> 1) \in [{[a |-> 1]} -> {1}]",
+            Tlc::Evaluation,
+            Tlc::Evaluation,
+        ),
+        (
+            r"(R :> 1) \in [{<<0, 2>>} -> {1}]",
+            Tlc::Violated("Inv", &violated),
+            Tlc::Violated("Inv", &violated),
+        ),
+        (r"(T :> 1) \in [{<<0, 2>>} -> {1}]", pass, pass),
+        (r"(R :> 1) \in [{[a |-> 1]} -> {1}]", pass, pass),
+        (r"(T :> 1) \in [{R} -> {1}]", Tlc::Evaluation, Tlc::Refused),
+        (
+            r"(R :> 1) \in [{T} -> {1}]",
+            Tlc::Violated("Inv", &violated),
+            Tlc::Refused,
+        ),
+    ] {
+        verify(
+            &format!("{defs}\nInv == {inv}"),
+            "INVARIANT Inv",
+            tlc,
+            compiled,
+        );
     }
 }

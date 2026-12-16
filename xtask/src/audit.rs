@@ -342,15 +342,17 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/intern/", &["intern_order"]),
     ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
-    ("crates/intern/src/bmp.rs", RECORDS),
-    ("crates/intern/src/fmt", VALUES),
+    // the arena's side of the value crate's canonical operators and printing
     (
-        "crates/intern/src/ops",
-        &["intern_unlift", "maps", "bag_dispatch"],
-    ),
-    (
-        "crates/intern/src/order",
-        &["record_order", "sorted_domains"],
+        "crates/intern/src/canon",
+        &[
+            "intern_unlift",
+            "maps",
+            "bag_dispatch",
+            "record_order",
+            "sorted_domains",
+            "trace_validation",
+        ],
     ),
     ("crates/intern/src/value", VALUES),
     ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
@@ -365,7 +367,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/cbor", &["cbor"]),
     ("crates/interp/src/check", &["lazy_filter_errors"]),
     (
-        "crates/value/src/diagnostic",
+        "crates/tlc-value/src/diagnostic",
         &["assert_error_text", "tlc_module_errors"],
     ),
     (
@@ -386,13 +388,13 @@ const RULES: &[(&str, &[&str])] = &[
             "let_effects",
         ],
     ),
-    ("crates/value/src/formats", VALUES),
+    ("crates/tlc-value/src/formats", VALUES),
     (
-        "crates/value/src/file",
+        "crates/tlc-value/src/file",
         &["startup_effects", "runtime_effects", "speculative"],
     ),
     (
-        "crates/value/src/tlc_ext",
+        "crates/tlc-value/src/tlc_ext",
         &["fingerprint", "lazy_fingerprint"],
     ),
     ("crates/interp/src/java.rs", RECORDS),
@@ -483,7 +485,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/trace/", &["trace_validation", "trace_rebuild"]),
     (
-        "crates/value/",
+        "crates/tlc-value/",
         &[
             "value_fingerprints",
             "membership",
@@ -491,8 +493,41 @@ const RULES: &[(&str, &[&str])] = &[
             "membership_kinds",
         ],
     ),
-    ("crates/value/src/cbor", &["cbor"]),
-    ("crates/value/src/draw", &["shared_draws", "tlc_seed"]),
+    // the object model's admission into the canonical core
+    (
+        "crates/tlc-value/src/canon",
+        &["value_order", "intern_order", "intern_unlift"],
+    ),
+    (
+        "crates/tlc-value/src/lib",
+        &["hostile_text", "trace_validation"],
+    ),
+    (
+        "crates/value/",
+        &[
+            "value_order",
+            "intern_order",
+            "membership",
+            "membership_kinds",
+        ],
+    ),
+    ("crates/value/src/bmp.rs", RECORDS),
+    (
+        "crates/value/src/canon",
+        &[
+            "intern_order",
+            "intern_unlift",
+            "value_order",
+            "record_order",
+            "sorted_domains",
+            "maps",
+            "bag_dispatch",
+        ],
+    ),
+    ("crates/value/src/canon/fmt", RECORDS),
+    ("crates/value/src/text", RECORDS),
+    ("crates/tlc-value/src/cbor", &["cbor"]),
+    ("crates/tlc-value/src/draw", &["shared_draws", "tlc_seed"]),
     ("crates/value/src/error", &["lazy_filter_errors"]),
     (
         "crates/value/src/kind",
@@ -503,20 +538,20 @@ const RULES: &[(&str, &[&str])] = &[
         &["hostile_text", "trace_validation"],
     ),
     (
-        "crates/value/src/list",
+        "crates/tlc-value/src/list",
         &["record_order", "interval_sizes", "observed_sizes"],
     ),
-    ("crates/value/src/memory", &["allocation"]),
+    ("crates/tlc-value/src/memory", &["allocation"]),
     (
-        "crates/value/src/obligation",
+        "crates/tlc-value/src/obligation",
         &["lazy_filter_errors", "lazy_fingerprint", "lazy_union"],
     ),
     (
-        "crates/value/src/bags",
+        "crates/tlc-value/src/bags",
         &["bag_dispatch", "evaluation_order"],
     ),
     (
-        "crates/value/src/stdlib",
+        "crates/tlc-value/src/stdlib",
         &[
             "evaluation_order",
             "lazy_apply",
@@ -524,8 +559,8 @@ const RULES: &[(&str, &[&str])] = &[
             "sorted_domains",
         ],
     ),
-    ("crates/value/src/runtime", VALUES),
-    ("crates/value/src/val", VALUES),
+    ("crates/tlc-value/src/runtime", VALUES),
+    ("crates/tlc-value/src/val", VALUES),
     ("specs/", &["first_failure"]),
     (
         "specs/regress/",
@@ -829,8 +864,8 @@ mod tests {
             ("crates/sema/src/let_instance.rs", "let_instance_params"),
             ("crates/sema/src/liveness.rs", "temporal_shape"),
             ("crates/gen/src/cbor.rs", "cbor"),
-            ("crates/value/src/cbor.rs", "cbor"),
-            ("crates/value/src/cbor/runtime.rs", "cbor"),
+            ("crates/tlc-value/src/cbor.rs", "cbor"),
+            ("crates/tlc-value/src/cbor/runtime.rs", "cbor"),
             ("crates/tableau/src/product.rs", "liveness_atoms"),
             ("crates/gen/src/compile.rs", "let_effects"),
             ("crates/gen/src/const_eval.rs", "lazy_filter_errors"),
@@ -942,8 +977,13 @@ mod tests {
                 "tests/soundness_audit/fixtures/non_name_fields.vos",
                 "hostile_text",
             ),
-            ("crates/intern/src/fmt.rs", "trace_validation"),
-            ("crates/intern/src/bmp.rs", "hostile_text"),
+            ("crates/value/src/bmp.rs", "hostile_text"),
+            ("crates/value/src/text.rs", "trace_validation"),
+            ("crates/value/src/canon/fmt.rs", "trace_validation"),
+            ("crates/value/src/canon/order.rs", "intern_order"),
+            ("crates/value/src/canon/ops.rs", "intern_unlift"),
+            ("crates/value/src/canon/ops.rs", "bag_dispatch"),
+            ("crates/intern/src/canon.rs", "trace_validation"),
             ("crates/interp/src/tlc_bin.rs", "trace_validation"),
             ("crates/interp/src/java.rs", "hostile_text"),
             ("crates/gen/src/alias.rs", "hostile_text"),
@@ -953,9 +993,9 @@ mod tests {
             ("crates/interp/src/eval.rs", "lazy_apply"),
             ("crates/gen/src/stage.rs", "connected_components"),
             ("crates/sema/src/order.rs", "startup_scope"),
-            ("crates/value/src/val.rs", "membership_eval"),
+            ("crates/tlc-value/src/val.rs", "membership_eval"),
             ("crates/interp/src/eval.rs", "stored_sets"),
-            ("crates/value/src/formats.rs", "hostile_text"),
+            ("crates/tlc-value/src/formats.rs", "hostile_text"),
             ("crates/gen/src/univ.rs", "record_order"),
             ("crates/gen/src/stage.rs", "quantifier_bounds"),
             ("crates/host/src/trace.rs", "trace_validation"),
@@ -1000,10 +1040,10 @@ mod tests {
         let selected = inventory
             .select(
                 [
-                    "crates/value/src/val.rs",
-                    "crates/intern/src/fmt.rs",
+                    "crates/tlc-value/src/val.rs",
+                    "crates/intern/src/value.rs",
                     "crates/interp/src/eval.rs",
-                    "crates/value/src/formats.rs",
+                    "crates/tlc-value/src/formats.rs",
                     "crates/gen/src/stage.rs",
                 ]
                 .map(Change::Present),

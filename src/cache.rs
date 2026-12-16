@@ -2185,9 +2185,9 @@ fn is_scratch_tree(name: &str, dir: &Path, stamped: bool) -> bool {
 }
 
 /// Whether `dir` is a partial or complete embedded tree staged under `tmp/runtime-*` or
-/// `tmp/runtime-stale-*`: only `.complete`, `abi/`, `host/`, `intern/`, `store/`, `tableau/`, `gen/modules/`
-/// and the `model/` of releases before warpspec-store, with warpspec's known file shapes and no
-/// symlinks or foreign files
+/// `tmp/runtime-stale-*`: only `.complete`, `abi/`, `host/`, `intern/`, `value/`, `store/`,
+/// `tableau/`, `gen/modules/` and the `model/` of releases before warpspec-store, with
+/// warpspec's known file shapes and no symlinks or foreign files
 fn is_staged_embedded_tree(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::File, ".complete") => true,
@@ -2206,7 +2206,7 @@ fn is_staged_embedded_tree(dir: &Path) -> bool {
             (FileKind::Dir, "benches" | "src") => only_rs_files(path),
             _ => false,
         }),
-        (FileKind::Dir, "store" | "tableau") => {
+        (FileKind::Dir, "store" | "tableau" | "value") => {
             each_child(path, |kind, name, path| match (kind, name) {
                 (FileKind::File, "Cargo.toml" | "build.rs") => true,
                 (FileKind::Dir, "src") => only_rs_files(path),
@@ -3176,24 +3176,14 @@ mod tests {
     }
 
     #[test]
-    fn staged_embedded_tree_recognizes_abi_crate() {
+    fn staged_embedded_tree_recognizes_every_runtime_package() {
         let dir = tempfile::tempdir().unwrap();
         let staged = dir.path().join("runtime-123");
-        for rel in [
-            "abi/Cargo.toml",
-            "abi/build.rs",
-            "abi/src/lib.rs",
-            "host/Cargo.toml",
-            "host/Cargo.lock",
-            "host/build.rs",
-            "host/src/lib.rs",
-            "intern/Cargo.toml",
-            "store/Cargo.toml",
-        ] {
-            let p = staged.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, "// test\n").unwrap();
-        }
+        // every package the runtime tree embeds, as `install` stages it: without the kernels,
+        // which only a repository build embeds
+        crate::runtime::write_into(&staged).unwrap();
+        let _ = std::fs::remove_dir_all(staged.join("kernels"));
+        assert!(staged.join("value/src/canon.rs").is_file());
         assert!(super::is_staged_embedded_tree(&staged));
         std::fs::write(staged.join("abi/foreign.txt"), "nope").unwrap();
         assert!(!super::is_staged_embedded_tree(&staged));

@@ -249,6 +249,33 @@ edition.workspace = true
     }
   });
 
+  it("moves a standalone crate's dev-dependency pins with its version", () => {
+    const ws = makeWorkspace({
+      rootCargoToml: (s) =>
+        s.replace('warpspec-intern = { path = "intern", version = "0.2.1" }', 'warpspec-intern = { path = "intern", version = "=0.2.1" }'),
+      internCargoToml: `[package]
+name = "warpspec-intern"
+version = "0.2.1"
+edition.workspace = true
+
+[dev-dependencies]
+warpspec-lir = { path = "../lir", version = "=0.2.1" }
+`,
+    });
+    try {
+      const check = ws.run(["check-versions", "v0.2.1"]);
+      assert.equal(check.status, 0, check.stderr);
+
+      const bump = ws.run(["version", "0.2.2"]);
+      assert.equal(bump.status, 0, bump.stderr);
+      const intern = ws.read("intern/Cargo.toml");
+      assert.match(intern, /^version = "0\.2\.2"$/m);
+      assert.match(intern, /warpspec-lir = \{ path = "\.\.\/lir", version = "=0\.2\.2" \}/);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
   it("preserves exact pins on unrelated registry dependencies", () => {
     const ws = makeWorkspace({
       rootCargoToml: (s) => `${s}itoa = { version = "=1.0.18" }\n`,

@@ -1,5 +1,6 @@
 # The stable-Rust workspace: the root `warpspec` CLI, the `warpspec-gen` generator, the
 # `warpspec-syntax` front end, the `warpspec-modules` built-in TLA+ modules, the
+# `warpspec-value` canonical value core, the `warpspec-tlc-value` TLC object model, the
 # `warpspec-intern` value arena, the `warpspec-store` visited-set storage the CPU and GPU
 # searches share, the `warpspec-lir` IR the Metal and CUDA backends lower models
 # through, the `warpspec-metal` and `warpspec-cuda` backends, the `warpspec-trace`
@@ -29,6 +30,7 @@ members = [
     "crates/store",
     "crates/syntax",
     "crates/tableau",
+    "crates/tlc-value",
     "crates/trace",
     "crates/value",
 ]
@@ -51,6 +53,7 @@ default-members = [
     "crates/store",
     "crates/syntax",
     "crates/tableau",
+    "crates/tlc-value",
     "crates/trace",
     "crates/value",
 ]
@@ -85,6 +88,7 @@ warpspec-sema = { path = "crates/sema", version = "=0.5.0" }
 warpspec-store = { path = "crates/store", version = "=0.5.0" }
 warpspec-syntax = { path = "crates/syntax", version = "=0.5.0" }
 warpspec-tableau = { path = "crates/tableau", version = "=0.5.0" }
+warpspec-tlc-value = { path = "crates/tlc-value", version = "=0.5.0" }
 warpspec-trace = { path = "crates/trace", version = "=0.5.0" }
 warpspec-value = { path = "crates/value", version = "=0.5.0" }
 
@@ -161,6 +165,9 @@ warpspec-intern = { workspace = true }
 # build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
 warpspec-store = { workspace = true }
 warpspec-tableau = { workspace = true }
+# the canonical value core warpspec-intern builds on, which build.rs embeds from this direct
+# dependency's sources (DEP_WARPSPEC_VALUE_ROOT)
+warpspec-value = { workspace = true }
 # `warpspec pcal`: the PlusCal translator
 warpspec-pcal = { workspace = true }
 

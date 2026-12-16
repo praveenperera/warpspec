@@ -1451,6 +1451,7 @@ dependencies = [
  "warpspec-syntax",
  "warpspec-tableau",
  "warpspec-trace",
+ "warpspec-value",
  "windows-sys",
 ]
 
@@ -1523,6 +1524,7 @@ dependencies = [
  "warpspec-sema",
  "warpspec-syntax",
  "warpspec-tableau",
+ "warpspec-tlc-value",
  "warpspec-trace",
  "warpspec-value",
 ]
@@ -1560,6 +1562,9 @@ dependencies = [
 [[package]]
 name = "warpspec-intern"
 version = "0.5.0"
+dependencies = [
+ "warpspec-value",
+]
 
 [[package]]
 name = "warpspec-interp"
@@ -1572,6 +1577,7 @@ dependencies = [
  "warpspec-sema",
  "warpspec-syntax",
  "warpspec-tableau",
+ "warpspec-tlc-value",
  "warpspec-value",
 ]
 
@@ -1658,6 +1664,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpspec-tlc-value"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "warpspec-intern",
+ "warpspec-modules",
+ "warpspec-sema",
+ "warpspec-value",
+]
+
+[[package]]
 name = "warpspec-trace"
 version = "0.5.0"
 dependencies = [
@@ -1669,15 +1689,6 @@ dependencies = [
 [[package]]
 name = "warpspec-value"
 version = "0.5.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "warpspec-intern",
- "warpspec-modules",
- "warpspec-sema",
-]
 
 [[package]]
 name = "wasip2"

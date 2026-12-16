@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 19, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 20, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -33,9 +33,10 @@
  * overflow_fault and action_fault flag WS_FAULT_MODULE beside an evaluation error a standard
  * module's operator raised. Version 16 lets live_atom_fault and overflow_fault flag
  * WS_FAULT_UNDEFINED and appends live_safety_sinks, each safety-temporal check's accepting sink.
- * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. A runner
- * reads all nineteen versions. Version 18 adds tlc_action_ids for trace recovery.
- * Version 19 separates the runtime operations of Init and Next from those of checks.
+ * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. Version 18
+ * adds tlc_action_ids for trace recovery. Version 19 separates the runtime operations of Init
+ * and Next from those of checks. Version 20 appends unanswered to ws_model_intern. A runner
+ * reads all twenty versions, but refuses an intern table from a version before 20.
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -44,7 +45,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 19u
+#define WS_ABI_VERSION 20u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -233,6 +234,10 @@ typedef struct {
     /* required: restores a snapshot export_arena wrote, before the model first uses its arena;
        nonzero when it cannot, as once the model has used it */
     uint32_t (*install_arena)(void *ctx, const uint8_t *bytes, size_t len);
+    /* version 20, required: when an operation the model asked of its arena got neither a value
+       nor TLC's error, writes why and returns 1; returns 0 when every operation was answered.
+       The runner reads it once the search ends and gives no verdict when it returns 1 */
+    uint32_t (*unanswered)(void *ctx, ws_write_bytes write, void *user);
 } ws_model_intern;
 
 /* version 9: one state's successors, as successors_batch hands them over */

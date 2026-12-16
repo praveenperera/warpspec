@@ -776,6 +776,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(Some(self.pairs_clash(cx, same, &xs)?))
     }
 
+    /// [`Self::clash_with`] looked into only where `reached` holds, as TLC compares the pair
+    /// only there: an arena comparison made elsewhere would ask about values TLC never
+    /// compares, and a decline there leaves the run with no answer
+    fn clash_where(&self, cx: &mut Cx, reached: &V, a: &V, b: &Value) -> R<(V, V)> {
+        let no = || V::C(Value::Bool(false));
+        let (s, u) = match reached {
+            V::C(Value::Bool(false)) => return Ok((no(), no())),
+            V::C(Value::Bool(true)) => self.clash_with(cx, a, b)?,
+            r => Self::under(cx, &bv(r)?, true, |cx| self.clash_with(cx, a, b))?,
+        };
+        Ok((
+            self.and(cx, reached.clone(), s)?,
+            self.and(cx, reached.clone(), u)?,
+        ))
+    }
+
     /// Where TLC stops comparing `a` with the constant `b`, as (sure, unsure). Two tuples of
     /// one length compare element by element up to the first that differs, and two records
     /// of one field set field by field in TLC's order of their names, so a clash within one
@@ -912,9 +928,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if matches!(reached, V::C(Value::Bool(false))) {
                 break;
             }
-            let (s, u) = self.clash_with(cx, x, y)?;
-            let s = self.and(cx, reached.clone(), s)?;
-            let u = self.and(cx, reached.clone(), u)?;
+            let (s, u) = self.clash_where(cx, &reached, x, y)?;
             sure = self.or(cx, sure, s)?;
             unsure = self.or(cx, unsure, u)?;
             let same = self.test_reached(cx, &reached, |cx| self.eq(cx, x, &V::C(y.clone())))?;
@@ -1250,7 +1264,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         // a fixed operand can still carry the deferred sort failure of an override.
         // for a runtime domain only the keys present in this state participate
-        let sort_stops = |spec: warpspec_value::FcnSpec, keys: Vec<&Value>| {
+        let sort_stops = |spec: warpspec_tlc_value::FcnSpec, keys: Vec<&Value>| {
             self.order.stops(|b| spec.sort_stops(&keys, b))
         };
         let fixed_stops = |c: &Value| {
@@ -1764,12 +1778,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if !may(&dom, i) {
                 continue;
             }
+            let bit = self.dom_bit(cx, &dom, i);
             let hit = match key {
                 // a key read from the arena that TLC cannot compare with this one stopped it
-                // above where this one is in the domain, and is no hit elsewhere
+                // above where this one is in the domain, and is no hit elsewhere; the arena
+                // compares them only there, as TLC does
                 V::H(h) if listed => {
                     let c = self.h_const(&keys.list[i])?;
-                    let t = self.h_try(cx, ArenaFn::Eq, [h.clone(), c.clone()]);
+                    let eq = |cx: &mut Cx| self.h_try(cx, ArenaFn::Eq, [h.clone(), c.clone()]);
+                    let t = match &bit {
+                        V::C(Value::Bool(false)) => continue,
+                        V::C(Value::Bool(true)) => eq(cx),
+                        b => Self::under(cx, &bv(b)?, true, eq),
+                    };
                     V::B(self.t(cx, BindTy::Bool, Root::from(&t).field(0)))
                 }
                 _ => self.eq(cx, key, &V::C(keys.list[i].clone()))?,
@@ -1777,7 +1798,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if matches!(hit, V::C(Value::Bool(false))) {
                 continue;
             }
-            let bit = self.dom_bit(cx, &dom, i);
             let hit = self.and(cx, hit, bit)?;
             let old = vals[i].clone();
             // TLC evaluates the replacement only where the key is in the domain
@@ -1839,16 +1859,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if !may(dom, i) {
                 continue;
             }
-            let (s, u) = self.clash_with(cx, key, k)?;
-            if matches!(
-                (&s, &u),
-                (V::C(Value::Bool(false)), V::C(Value::Bool(false)))
-            ) {
-                continue;
-            }
             let bit = self.dom_bit(cx, dom, i);
-            let s = self.and(cx, bit.clone(), s)?;
-            let u = self.and(cx, bit, u)?;
+            let (s, u) = self.clash_where(cx, &bit, key, k)?;
             sure = self.or(cx, sure, s)?;
             unsure = self.or(cx, unsure, u)?;
         }
@@ -2196,10 +2208,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         d: &V,
         vals_in: impl Fn(&Value) -> Option<V>,
     ) -> R<V> {
-        // TLC compares the domains first, stopping on keys it cannot compare
+        // TLC compares the domains first, stopping on keys it cannot compare, which
+        // `domain_clash` raises with `d` as the receiver, so the comparison itself is quiet
         let clash = self.domain_clash(cx, keys, dom, d)?;
         self.raise_sure(cx, clash)?;
-        let same = self.eq(cx, &map_dom(keys, dom), d)?;
+        let same = self.same(cx, &map_dom(keys, dom), d)?;
         let mut acc = same;
         // TLC tests the values in its order of the keys once it normalizes the function
         let all: Vec<&Value> = keys.list.iter().collect();
@@ -2256,7 +2269,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.test_reached(cx, &reached, |cx| self.mem(cx, x, s))
     }
 
-    /// TLC's error comparing a map's domain with the set `d`, as `keys_clash` decides it
+    /// TLC's error comparing a map's domain with the set `d`, as `keys_clash` decides it.
+    /// `SetOfFcnsValue.member` asks `d` whether it equals the domain of a function it lists,
+    /// so `d` is the receiver: `{[a |-> 1]}` stops on the domain `{<<1, 2>>}`, while
+    /// `{<<1, 2>>}` is only unequal to `{[a |-> 1]}`. A function on an interval asks its
+    /// interval instead, but its integer keys stop on the same members either way
     fn domain_clash(&self, cx: &mut Cx, keys: &Rc<Univ>, dom: &[(Root, u64)], d: &V) -> R<(V, V)> {
         match d {
             V::C(c) => {
@@ -2265,18 +2282,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let da = self.as_map_dom(keys, dom, &all)?;
                 let ix = ds.iter().map(|x| all.code(x)).collect::<R<Vec<usize>>>()?;
                 let db = const_words(&all, ix);
-                self.keys_clash(cx, &all, &da, &db)
+                self.keys_clash(cx, &all, &db, &da)
             }
             V::Set(u, ws) => {
                 let all = union(keys.list.clone(), u.list.clone());
                 let da = self.as_map_dom(keys, dom, &all)?;
                 let db = self.as_map_dom(u, ws, &all)?;
-                self.keys_clash(cx, &all, &da, &db)
+                self.keys_clash(cx, &all, &db, &da)
             }
-            // elements of one class no key clashes with
-            _ if self
-                .elem_class(d)
-                .is_some_and(|c| key_classes(keys).keys().all(|&k| !stops(k, c))) =>
+            // elements of one class no key clashes with. Two functions or two sets share a
+            // class yet may still stop TLC, as a record asked about a tuple does, and which
+            // ones meet is known only at run time
+            _ if self.elem_class(d).is_some_and(|c| {
+                key_classes(keys)
+                    .keys()
+                    .all(|&k| !stops(k, c) && !(k == c && matches!(c, Top::Fcn | Top::Set)))
+            }) =>
             {
                 Ok((V::C(Value::Bool(false)), V::C(Value::Bool(false))))
             }
@@ -2345,10 +2366,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let intv = &repr.interval();
         let set = |c: &Value| V::C(c.clone());
         Ok(match sym {
-            warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Filter(_)
-            | warpspec_value::Lazy::FailedFilter(..)
-            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
             Lazy::FunSet(d, c) => self.demote_module(cx, |cx| {
                 self.map_in_fns(cx, keys, dom, vals, &V::C(d.clone()), |_| Some(set(c)))
             })?,

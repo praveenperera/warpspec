@@ -1,20 +1,21 @@
 //! CBOR adapter for budgeted interpreter values
 use crate::error::R;
 use crate::value::{Budget, Value};
-pub(crate) use warpspec_value::cbor::decode_value as decode;
+pub(crate) use warpspec_tlc_value::cbor::decode_value as decode;
 /// The CBOR encoding of `v`, as `ToCBOR` gives it; `op` names the operator in error
 /// messages, such as `ToCBOR` or `CBORSerialize`
 pub(crate) fn encode(v: &Value, op: &str, budget: Budget<'_>) -> R<Vec<u8>> {
-    warpspec_value::cbor::encode(v, op, &budget)
+    warpspec_tlc_value::cbor::encode(v, op, &budget)
 }
 
 #[cfg(test)]
 mod tests {
-    use warpspec_value::LazySet;
+    use warpspec_tlc_value::LazySet;
 
     use super::*;
     use crate::value::Items;
-    use warpspec_value::{Atom, Dom, Fault, Interner, Lazy, cbor::MAX_DEPTH};
+    use warpspec_tlc_value::{Atom, Dom, Interner, Lazy, cbor::MAX_DEPTH};
+    use warpspec_value::Fault;
 
     fn lazy(l: Lazy) -> Value {
         Value::Lazy(LazySet::new(l))
@@ -283,7 +284,7 @@ mod tests {
     fn empty_record_and_function_encode_as_empty_tuple() {
         assert_eq!(
             encode(
-                &Value::Rec(Items::empty(), warpspec_value::RecordForm::Record),
+                &Value::Rec(Items::empty(), warpspec_tlc_value::RecordForm::Record),
                 "ToCBOR",
                 Budget::OUTSIDE_EVAL
             ),

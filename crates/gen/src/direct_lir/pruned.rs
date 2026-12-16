@@ -27,7 +27,7 @@ fn initial(f: InitFail) -> R<u32> {
 
 pub(super) fn visit(c: &Value, out: &mut Vec<Op>) {
     match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Int(x) => out.push(Op::Int(*x)),
         Value::Bool(x) => out.push(Op::Bool(*x)),
         Value::Model(x) => out.push(Op::ModelValue(x.to_string())),
@@ -45,7 +45,7 @@ pub(super) fn visit(c: &Value, out: &mut Vec<Op>) {
         }
         Value::Fun(_, _) | Value::Rec(_, _) => {
             let kv = c.stage_graph().expect("function graph");
-            let shape = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
+            let shape = if matches!(c, Value::Rec(_, warpspec_tlc_value::RecordForm::Record)) {
                 Shape::Rec
             } else {
                 Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>())

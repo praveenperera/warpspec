@@ -571,7 +571,7 @@ function standaloneVersions(pins, want) {
     if (own?.kind === "string") {
       edits.push({ start: own.start, end: own.end, replacement: `${own.quote}${want}${own.quote}` });
     }
-    for (const section of ["dependencies", "build-dependencies"]) {
+    for (const section of ["dependencies", "build-dependencies", "dev-dependencies"]) {
       const deps = tomlGet(parsed, section);
       if (!deps || deps.kind !== "table") continue;
       for (const [name, spec] of deps.entries) {

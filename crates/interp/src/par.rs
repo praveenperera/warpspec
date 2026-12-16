@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use warpspec_value::{ArithmeticFault, RecordForm};
+use warpspec_tlc_value::RecordForm;
+use warpspec_value::ArithmeticFault;
 
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
@@ -29,7 +30,7 @@ use crate::check::{
     Limits, NextCause, Pruner, Raised, check_view_symmetry_order, min_orbit, permutations_of,
 };
 use crate::early::{self, Decided, Known};
-use crate::error::{DeferredFault, Fault, R};
+use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::ir::{Bi, Expr};
 use crate::list::List;
@@ -346,7 +347,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
-        Value::Fun(kv, _) if v.normalization() == warpspec_value::Normalization::Insertion => {
+        Value::Fun(kv, _) if v.normalization() == warpspec_tlc_value::Normalization::Insertion => {
             buf.push(TAG_ORDERED_FUNCTION);
             write_u32(buf, u32::try_from(kv.len()).expect("bounded function"));
             for (k, x) in kv.snapshot_iter() {
@@ -492,12 +493,12 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                             encode_value(buf, x, base_ranked, fresh);
                         }
                         let (tag, msg) = match err {
-                            DeferredFault::Eval(m) => (DEFERRED_EVAL, m.as_str()),
-                            DeferredFault::Method(m) => (DEFERRED_METHOD, m.as_str()),
-                            DeferredFault::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
-                            DeferredFault::Undefined(m) => (DEFERRED_UNDEFINED, m.as_str()),
-                            DeferredFault::Module(m) => (DEFERRED_MODULE, m.as_str()),
-                            DeferredFault::Arithmetic(op, m) => (
+                            TlcError::Eval(m) => (DEFERRED_EVAL, m.as_str()),
+                            TlcError::Method(m) => (DEFERRED_METHOD, m.as_str()),
+                            TlcError::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
+                            TlcError::Undefined(m) => (DEFERRED_UNDEFINED, m.as_str()),
+                            TlcError::Module(m) => (DEFERRED_MODULE, m.as_str()),
+                            TlcError::Arithmetic(op, m) => (
                                 match op {
                                     ArithmeticFault::DivisionByZero => DEFERRED_DIVISION_BY_ZERO,
                                     ArithmeticFault::InvalidPower => DEFERRED_POWER,
@@ -505,8 +506,8 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                                 },
                                 m.as_str(),
                             ),
-                            DeferredFault::Overflow(m) => (DEFERRED_OVERFLOW, m.as_str()),
-                            DeferredFault::Assert(m) => (DEFERRED_ASSERT, m.as_str()),
+                            TlcError::Overflow(m) => (DEFERRED_OVERFLOW, m.as_str()),
+                            TlcError::Assert(m) => (DEFERRED_ASSERT, m.as_str()),
                         };
                         buf.push(tag);
                         write_u32(buf, msg.len() as u32);
@@ -894,22 +895,22 @@ impl<'a> WireReader<'a> {
                         let tag = self.u8();
                         let msg = self.str_bytes().to_string();
                         let err = match tag {
-                            DEFERRED_EVAL => DeferredFault::Eval(msg),
-                            DEFERRED_METHOD => DeferredFault::Method(msg),
-                            DEFERRED_SOURCED => DeferredFault::Sourced(msg),
-                            DEFERRED_UNDEFINED => DeferredFault::Undefined(msg),
-                            DEFERRED_MODULE => DeferredFault::Module(msg),
+                            DEFERRED_EVAL => TlcError::Eval(msg),
+                            DEFERRED_METHOD => TlcError::Method(msg),
+                            DEFERRED_SOURCED => TlcError::Sourced(msg),
+                            DEFERRED_UNDEFINED => TlcError::Undefined(msg),
+                            DEFERRED_MODULE => TlcError::Module(msg),
                             DEFERRED_DIVISION_BY_ZERO => {
-                                DeferredFault::Arithmetic(ArithmeticFault::DivisionByZero, msg)
+                                TlcError::Arithmetic(ArithmeticFault::DivisionByZero, msg)
                             }
                             DEFERRED_POWER => {
-                                DeferredFault::Arithmetic(ArithmeticFault::InvalidPower, msg)
+                                TlcError::Arithmetic(ArithmeticFault::InvalidPower, msg)
                             }
                             DEFERRED_MODULO => {
-                                DeferredFault::Arithmetic(ArithmeticFault::InvalidModulo, msg)
+                                TlcError::Arithmetic(ArithmeticFault::InvalidModulo, msg)
                             }
-                            DEFERRED_OVERFLOW => DeferredFault::Overflow(msg),
-                            _ => DeferredFault::Assert(msg),
+                            DEFERRED_OVERFLOW => TlcError::Overflow(msg),
+                            _ => TlcError::Assert(msg),
                         };
                         Lazy::FailedFilter(base, budget.items(passed)?, err)
                     }
@@ -937,7 +938,7 @@ impl<'a> WireReader<'a> {
     ) -> Option<bool> {
         let tag = self.u8();
         if matches!(tag, TAG_ORDERED_FUNCTION | TAG_ORDERED_RECORD)
-            || (exact_dom && v.normalization() == warpspec_value::Normalization::Insertion)
+            || (exact_dom && v.normalization() == warpspec_tlc_value::Normalization::Insertion)
         {
             return None;
         }
@@ -3643,7 +3644,7 @@ mod tests {
             ArithmeticFault::InvalidModulo,
             ArithmeticFault::InvalidPower,
         ] {
-            let err = DeferredFault::Arithmetic(op, "failure".into());
+            let err = TlcError::Arithmetic(op, "failure".into());
             let value = Value::Lazy(LazySet::new(Lazy::FailedFilter(
                 int_set(&[1]),
                 budget.items(vec![]).unwrap(),

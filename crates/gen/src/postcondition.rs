@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use warpspec_value::draw::{DrawRecord, StartupDraw};
+use warpspec_tlc_value::draw::{DrawRecord, StartupDraw};
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde::Deserialize;

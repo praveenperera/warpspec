@@ -804,10 +804,10 @@ pub(crate) fn cv_tla(c: &Value) -> String {
         };
     };
     match &**sym {
-        warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Filter(_)
-        | warpspec_value::Lazy::FailedFilter(..)
-        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
         Lazy::Nat => "Nat".into(),
         Lazy::Int => "Int".into(),
         Lazy::Strings => "STRING".into(),

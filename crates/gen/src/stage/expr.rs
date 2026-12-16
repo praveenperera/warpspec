@@ -639,7 +639,11 @@ impl RuntimeOp {
                                 format!("{i} => gm::rec_of(arena(), &[{}]), ", pairs(xs))
                             })
                             .collect();
-                        let call = format!("match {code} {{ {cases}_ => (0u32, false) }}");
+                        // a failed operation leaves FALSE, as `gm` does, which every value of
+                        // another kind clashes with, so a comparison on it is TLC's error
+                        let call = format!(
+                            "match {code} {{ {cases}_ => (gm::boolean(arena(), false), false) }}"
+                        );
                         return match g {
                             None => call,
                             Some(g) => format!(
@@ -761,7 +765,7 @@ impl RuntimeOp {
                     Fold::Choose => (
                         "u32::MAX",
                         format!("if {value} {{ acc = {elem}; break; }}"),
-                        "if acc == u32::MAX { (0u32, false) } else { (acc, true) }",
+                        "if acc == u32::MAX { (gm::boolean(arena(), false), false) } else { (acc, true) }",
                     ),
                     Fold::Filter => (
                         "Vec::new()",

@@ -1291,7 +1291,7 @@ pub fn tlc_text(c: &Value) -> String {
 
 fn write_tlc(c: &Value, o: &mut String) {
     match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Bool(b) => o.push_str(if *b { "TRUE" } else { "FALSE" }),
         Value::Int(i) => o.push_str(&i.to_string()),
         Value::Str(s) => {
@@ -1323,7 +1323,7 @@ fn write_tlc(c: &Value, o: &mut String) {
         Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => {
             let kv = c.stage_graph().unwrap_or_default();
             let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
-            let sh = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
+            let sh = if matches!(c, Value::Rec(_, warpspec_tlc_value::RecordForm::Record)) {
                 Shape::Rec
             } else {
                 Shape::of(&keys)
@@ -1431,11 +1431,11 @@ mod tests {
     #[test]
     fn text_is_tlcs_one_line_form() {
         let empty_key = Value::Rec(
-            warpspec_value::Items::small(vec![(
+            warpspec_tlc_value::Items::small(vec![(
                 crate::stage::TlcOrder::default().name(String::new()),
                 Value::Int(1),
             )]),
-            warpspec_value::RecordForm::Function,
+            warpspec_tlc_value::RecordForm::Function,
         );
         assert_eq!(tlc_text(&empty_key), r#"("" :> 1)"#);
         let v = Value::tuple_entries(vec![

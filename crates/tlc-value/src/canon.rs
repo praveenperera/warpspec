@@ -1,0 +1,166 @@
+//! The one boundary from TLC's object model into canonical values
+//!
+//! [`Value::to_canon`] reads a [`Value`] into a [`CanonValue`] of a [`Tree`] exactly when the
+//! canonical value behaves as TLC's object does under every operation the core defines: it
+//! admits only the Java classes the canonical form stands for (a set enumeration TLC has
+//! normalized, a tuple, a record whose fields all print as names, and a function on its listed
+//! keys that is neither a sequence nor a record), and only collections whose members or keys
+//! are all comparable. It reads the value as it is, never forcing a lazy set, normalizing an
+//! order or guessing which operand TLC would make the receiver, and it publishes nothing
+//! back into the value. Anything else is declined ([`Decline`]), for the reference evaluator
+//! to answer
+
+use warpspec_value::canon::{
+    AdmissionError, CanonValue, CheckError, Decline, Function, Name, OpError, Tree,
+};
+use warpspec_value::is_name;
+
+use crate::{Atom, Budget, Dom, Interner, Normalization, RecordForm, RuntimeClass, Value};
+
+impl Value {
+    /// The canonical value of this value in `tree`, whose names take the ranks `interner`
+    /// gave them, or why it has none
+    ///
+    /// Every string and model value inside must be an atom of `interner` whose rank TLC's order
+    /// fixes ([`Interner::can_snapshot_order`]); the tree must rank each name it already holds
+    /// as `interner` does, and must not have made a name of its own that `interner` ranks
+    /// differently. Reading the value raises no error TLC would raise: a value TLC has not
+    /// normalized is declined, not normalized here
+    pub fn to_canon(
+        &self,
+        interner: &Interner,
+        tree: &Tree,
+        b: Budget<'_>,
+    ) -> Result<CanonValue, AdmissionError> {
+        Admit { interner, tree, b }.value(self)
+    }
+}
+
+/// One walk of [`Value::to_canon`]
+struct Admit<'a, 'b> {
+    interner: &'a Interner,
+    tree: &'a Tree,
+    b: Budget<'b>,
+}
+
+impl Admit<'_, '_> {
+    fn value(&self, v: &Value) -> Result<CanonValue, AdmissionError> {
+        self.b.tick()?;
+        let class = v.runtime_class();
+        match v.normalization() {
+            Normalization::Normalized => {}
+            Normalization::Insertion => {
+                return Err(identity(format!(
+                    "TLC has yet to normalize the order of this {class:?}"
+                )));
+            }
+            Normalization::Lazy => {
+                return Err(identity(format!(
+                    "TLC keeps this {class:?} unlisted or unbuilt"
+                )));
+            }
+        }
+        match v {
+            Value::Bool(x) => Ok(self.tree.bool(*x)),
+            Value::Int(i) => match i32::try_from(*i) {
+                Ok(i) => Ok(self.tree.int(i)),
+                Err(_) => Err(identity(format!("{i} is outside TLC's 32-bit integers"))),
+            },
+            Value::Str(s) => Ok(self.tree.str(self.name(s)?)?),
+            Value::Model(m) => Ok(self.tree.model(self.name(m)?)?),
+            Value::Set(xs) => {
+                self.b.admit_items::<CanonValue>(xs.len())?;
+                let members = xs.iter().map(|x| self.value(x)).collect::<Result<_, _>>()?;
+                built(self.tree.set(members))
+            }
+            Value::Seq(xs, Dom::Tuple) => {
+                self.b.admit_items::<CanonValue>(xs.len())?;
+                let elems = xs.iter().map(|x| self.value(x)).collect::<Result<_, _>>()?;
+                built(self.tree.seq(elems))
+            }
+            Value::Rec(fs, RecordForm::Record) if !fs.is_empty() => {
+                // a RecordValue prints its fields verbatim, and a canonical record prints as
+                // the function it is, with fields only when every one is a name
+                if let Some((bad, _)) = fs.iter().find(|(n, _)| !is_name(n.as_str())) {
+                    return Err(identity(format!(
+                        "a record with field {bad:?}, which TLC prints verbatim"
+                    )));
+                }
+                self.b.admit_items::<(Name, CanonValue)>(fs.len())?;
+                let fields = fs
+                    .iter()
+                    .map(|(n, x)| Ok((self.name(n)?, self.value(x)?)))
+                    .collect::<Result<_, AdmissionError>>()?;
+                built(self.tree.record(fields))
+            }
+            Value::Fun(kv, Dom::Listed) => {
+                self.b.admit_items::<(CanonValue, CanonValue)>(kv.len())?;
+                let graph: Vec<_> = kv
+                    .iter()
+                    .map(|(k, x)| Ok((self.value(k)?, self.value(x)?)))
+                    .collect::<Result<_, AdmissionError>>()?;
+                let n = graph.len();
+                let f = Function::new(self.tree, graph).map_err(|e| match e {
+                    // a duplicate key is a broken object, not an error TLC raises reading it
+                    CheckError::Tlc(f) => AdmissionError::Decline(Decline::Layout(f.to_string())),
+                    CheckError::Decline(d) => AdmissionError::Decline(d),
+                })?;
+                match &f {
+                    Function::Fun(g) if g.graph().len() == n => Ok(f.build()?),
+                    Function::Fun(_) => Err(Decline::Layout(
+                        "a function object that lists a key twice".into(),
+                    )
+                    .into()),
+                    // TLC holds this FcnRcdValue apart from the tuple or record that is its
+                    // canonical form, and compares and prints it differently
+                    Function::Seq(_) | Function::Rec(_) => Err(identity(format!(
+                        "a {:?} whose canonical form is a sequence or record",
+                        RuntimeClass::FcnRcd
+                    ))),
+                }
+            }
+            Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => Err(identity(format!(
+                "a {class:?} built in a form the canonical value does not keep"
+            ))),
+            Value::Lazy(_) | Value::LazyFun(_) => Err(identity(format!(
+                "TLC keeps this {class:?} unlisted or unbuilt"
+            ))),
+        }
+    }
+
+    /// The tree's name for `a`, at the rank `a` has in the interner's order
+    fn name(&self, a: &Atom) -> Result<Name, Decline> {
+        if a.interner_id() == 0 {
+            return Err(Decline::NameOrder(format!(
+                "{a:?} is staged, outside every interner"
+            )));
+        }
+        if self.interner.get(a.as_str()).as_ref() != Some(a) {
+            return Err(Decline::NameOrder(format!(
+                "{a:?} belongs to another interner"
+            )));
+        }
+        if !self.interner.can_snapshot_order() && a.rank() >= self.interner.known_prefix() {
+            return Err(Decline::NameOrder(format!(
+                "{a:?} was interned after names whose order TLC's environment decides"
+            )));
+        }
+        let rank = u32::try_from(a.rank())
+            .map_err(|_| Decline::NameOrder(format!("{a:?} ranks past u32")))?;
+        self.tree.names().ranked(a.as_str(), rank)
+    }
+}
+
+fn identity(why: String) -> AdmissionError {
+    AdmissionError::Decline(Decline::Identity(why))
+}
+
+/// A compound value the tree built, where a TLC error from building it means the object was
+/// broken (a key or field given twice), not that TLC raises one
+fn built(r: Result<CanonValue, OpError>) -> Result<CanonValue, AdmissionError> {
+    r.map_err(|e| match e {
+        OpError::Tlc(f) => AdmissionError::Decline(Decline::Layout(f.to_string())),
+        OpError::Decline(d) => AdmissionError::Decline(d),
+        OpError::Stop(s) => AdmissionError::Stop(s),
+    })
+}

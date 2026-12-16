@@ -2,15 +2,16 @@
 //! re-exported from [`warpspec_value`] and [`warpspec_sema`].
 
 pub use warpspec_sema::{Atom, Interner};
-pub use warpspec_value::{
-    Budget, Cancel, Cutoff, Dom, Items, LIST_LIMIT, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
+pub use warpspec_tlc_value::{
+    Budget, Cancel, Cutoff, Dom, Items, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet, Listed,
+    Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
     definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
     holds_multi_field_record, holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted,
     lazy_len, materialize, member, model_type, same, strictly_sorted, subset_at, subseteq,
     tlc_is_empty, tlc_size, union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error,
     walkable,
 };
+pub use warpspec_value::LIST_LIMIT;
 /// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
 /// matches wire encoding/decoding order, so coordinator and worker traversals assign
 /// identical indices to every nested `LazySet`.
@@ -37,7 +38,7 @@ pub(crate) fn holds_record_key(v: &Value) -> bool {
 pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
     let mut result = Ok(());
     visit_values(v, &mut |v| {
-        if let Value::Rec(fs, warpspec_value::RecordForm::Record) = v {
+        if let Value::Rec(fs, warpspec_tlc_value::RecordForm::Record) = v {
             for (name, _) in fs.iter() {
                 let key = name.as_str();
                 if key.contains("|->") || key.contains([']', ',']) || key.trim() != key {
@@ -174,8 +175,8 @@ pub(crate) fn clear_inline_sources(v: &Value) {
     }
 }
 
-use crate::error::{DeferredFault, R};
-use warpspec_value::{Carried, Obligation, ObligationSet, Site, Unmet};
+use crate::error::{R, TlcError};
+use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 
 /// A lazy function and the work TLC postpones until it converts the whole function
 #[derive(Clone)]
@@ -225,7 +226,7 @@ pub(crate) struct FilterPrefix {
 }
 
 impl FilterPrefix {
-    pub(crate) fn new(passed: Items<Value>, fault: DeferredFault) -> Self {
+    pub(crate) fn new(passed: Items<Value>, fault: TlcError) -> Self {
         let site = Site::new("lazy filter predicate");
         Self {
             passed: Carried::pure(passed).with_obligation(Obligation::Deferred {
@@ -299,12 +300,12 @@ mod tests {
             Ok(Value::Int(41))
         ));
 
-        let fault = DeferredFault::Assert("reached the second member".into());
+        let fault = TlcError::Assert("reached the second member".into());
         let prefix = FilterPrefix::new(Items::small(vec![Value::Int(7)]), fault.clone());
         assert!(matches!(prefix.get(0), Ok(Value::Int(7))));
         let Err(error) = prefix.clone().get(1) else {
             panic!("predicate must fail")
         };
-        assert_eq!(DeferredFault::of(&error), Some(fault));
+        assert_eq!(TlcError::of(&error), Some(fault));
     }
 }

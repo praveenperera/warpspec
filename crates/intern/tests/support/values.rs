@@ -70,23 +70,24 @@ pub fn nested(seed: u64, depth: u32) -> DynVal {
 }
 
 fn build(r: &mut Lcg, depth: u32) -> DynVal {
-    let leaf = |r: &mut Lcg| match r.below(4) {
-        0 => int(r.below(5) as i32 - 1),
-        1 => s(["a", "b", "node-1"][r.below(3) as usize]),
-        2 => m(["n1", "n2", "n3"][r.below(3) as usize]),
-        _ => b(r.below(2) == 0),
-    };
     if depth == 0 {
-        return leaf(r);
+        let kind = r.below(4);
+        return leaf(r, kind);
     }
     match r.below(6) {
-        0 => leaf(r),
+        0 => {
+            let kind = r.below(4);
+            leaf(r, kind)
+        }
         1 => seq((0..r.below(4)).map(|_| build(r, depth - 1)).collect()),
-        // sets hold one kind, so their members compare as TLC requires
-        // members of a set must compare, as TLC sorts them: distinct first elements decide
-        2 => set((0..r.below(4) as i32)
-            .map(|i| seq(vec![int(i), build(r, depth - 1)]))
-            .collect()),
+        // a set's members join to one sort, as the core requires of every collection: tuples
+        // of one length whose second elements are all of one kind
+        2 => {
+            let kind = r.below(5);
+            set((0..r.below(4) as i32)
+                .map(|i| seq(vec![int(i), member(r, kind)]))
+                .collect())
+        }
         3 => rec(vec![("x", build(r, depth - 1)), ("y", build(r, depth - 1))]),
         4 => {
             let keys = r.below(16);
@@ -97,6 +98,28 @@ fn build(r: &mut Lcg, depth: u32) -> DynVal {
                     .collect(),
             )
         }
-        _ => set((0..r.below(4)).map(|_| int(r.below(6) as i32)).collect()),
+        _ => ints_set(r),
     }
+}
+
+/// An integer, a string, an untyped model value or a Boolean, by `kind`
+fn leaf(r: &mut Lcg, kind: u64) -> DynVal {
+    match kind {
+        0 => int(r.below(5) as i32 - 1),
+        1 => s(["a", "b", "node-1"][r.below(3) as usize]),
+        2 => m(["n1", "n2", "n3"][r.below(3) as usize]),
+        _ => b(r.below(2) == 0),
+    }
+}
+
+/// A leaf of `kind`, or for kind 4 a set of integers
+fn member(r: &mut Lcg, kind: u64) -> DynVal {
+    match kind {
+        4 => ints_set(r),
+        k => leaf(r, k),
+    }
+}
+
+fn ints_set(r: &mut Lcg) -> DynVal {
+    set((0..r.below(4)).map(|_| int(r.below(6) as i32)).collect())
 }

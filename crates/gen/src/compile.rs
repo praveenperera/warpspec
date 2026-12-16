@@ -1763,7 +1763,7 @@ fn compile_staged(
             vec![b]
         } else {
             // a lazy \cap or \ a successor holds is evaluated after its constraints, below
-            let mut branches = warpspec_value::BudgetedVec::new();
+            let mut branches = warpspec_tlc_value::BudgetedVec::new();
             let mut after_live = false;
             let mut statements = 0usize;
             for action in &plan {

@@ -2564,17 +2564,59 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
     if rng.chance(1, 10) {
         features.insert("function_membership");
+        // a set of functions asks its domain about the function's keys, which a record
+        // there stops on and a tuple there does not
         let test = rng.pick(&[
             r"<<1, 2>> \in ({[a |-> 1]} \cup {[a |-> 2]})",
             r"[a |-> 1] \in ({<<1, 2>>} \cup {<<2, 3>>})",
             r"<<1, 2>> \in {[a |-> i] : i \in {1, 2}}",
+            r"(<<y, 2>> :> 1) \in [{[a |-> 1]} -> {1}]",
+            r"([a |-> y] :> 1) \in [{<<0, 2>>} -> {1}]",
+            r"(<<y, 2>> :> 1) \in [{[a |-> y]} -> {1}]",
+            r"([a |-> y] :> 1) \in [{<<y, 2>>} -> {1}]",
         ]);
         return TextSpec {
             module: wrap(
                 "",
-                &format!("VARIABLE x\nInit == x = ({test})\nNext == UNCHANGED x\n"),
+                &format!(
+                    "VARIABLE x\nInit == \\E y \\in {{0, 1}} : x = ({test})\nNext == UNCHANGED x\n"
+                ),
             ),
             cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 10) {
+        features.insert("arena_comparison");
+        // `s` is held in the compiled models' interned arena, which may meet a comparison TLC
+        // never makes, on a key whose domain bit is masked or on what a failed CHOOSE leaves;
+        // a function against a string is TLC's error whichever is the receiver
+        let (next, inv) = rng.pick(&[
+            (
+                r"s' = {s}",
+                r"[(<<1, 0>> :> 5) EXCEPT ![<<x, s>>] = 6] = (<<1, 0>> :> 5)",
+            ),
+            (
+                r"s' = s \cup {(x :> 1)}",
+                r#"\A f \in s : f # "a""#,
+            ),
+            (
+                r"s' = s \cup {(x :> 1)}",
+                r"x = 2 => (CHOOSE f \in s : f \in Nat) = 0",
+            ),
+            (
+                r"s' = s \cup {((x + 1) :> 1)}",
+                r"\A f \in s : \A k \in DOMAIN f : [f EXCEPT ![k] = 2][k] = 2",
+            ),
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE x, s\nInit == x \\in {{0, 2}} /\\ s = {{}}\nNext == x < 4 /\\ x' = x + 1 /\\ {next}\nInv == {inv}\n"
+                ),
+            ),
+            cfg: cfg(&[], &["Inv".to_string()], "", false),
             features,
         };
     }
@@ -3623,6 +3665,7 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "arena_comparison",
                     "function_membership",
                     "variant_domain",
                     "guarded_filter",
