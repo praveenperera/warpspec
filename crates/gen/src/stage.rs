@@ -21676,7 +21676,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             V::Fun(entries) => {
                 if mode == Formatting::Print
-                    && crate::univ::domain_sort_stops(
+                    && repr_of(v).domain_sort_stops(
                         &entries.iter().map(|(k, _)| k).collect::<Vec<_>>(),
                         &self.order,
                     )

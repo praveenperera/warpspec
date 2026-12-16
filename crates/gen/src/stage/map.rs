@@ -1253,17 +1253,35 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         // a fixed operand can still carry the deferred sort failure of an override.
         // for a runtime domain only the keys present in this state participate
+        let fixed_stops = |c: &Value| {
+            let Value::Fun(kv, _) = c else { return false };
+            let repr = crate::univ::FcnRepr::of_cv(c).expect("function");
+            repr.domain_sort_stops(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>(), &self.order)
+        };
         for (v, dom) in [(a, &da), (b, &db)] {
-            let ks: Vec<_> = match v {
-                V::C(Value::Fun(kv, _)) => kv.iter().map(|(k, _)| k).collect(),
-                V::Fun(kv) => kv.iter().map(|(k, _)| k).collect(),
-                V::Map { .. } | V::E(..) => {
+            let stops = match v {
+                V::C(c) => fixed_stops(c),
+                V::Fun(kv) => super::repr_of(v)
+                    .domain_sort_stops(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>(), &self.order),
+                V::E(u, index) => {
+                    // each alternative retains its own normalization state
+                    let failed: Vec<_> = u
+                        .list
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| fixed_stops(c).then_some(i))
+                        .collect();
+                    let hit = self.one_of(cx, index, &failed);
+                    self.raise_if(cx, hit, Kind::Error(super::Raise::Core))?;
+                    continue;
+                }
+                V::Map { .. } => {
                     self.check_sortable(cx, &keys, dom)?;
                     continue;
                 }
                 _ => continue,
             };
-            if crate::univ::domain_sort_stops(&ks, &self.order) {
+            if stops {
                 self.check(cx, false.into(), Kind::Error(super::Raise::Core));
                 return Ok(V::C(Value::Bool(false)));
             }

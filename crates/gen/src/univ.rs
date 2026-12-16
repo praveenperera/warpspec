@@ -1940,24 +1940,30 @@ pub enum Unfingerprintable {
 ///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
 ///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
 ///   keys are `1..n` (including empty)
+/// - `NormalizedFcn`: the same explicit domain after TLC has established its order.
+///   Sorting it again can compare two keys in a direction TLC never used
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FcnRepr {
     Tuple,
     Record,
     IntervalFcn,
     DomainFcn,
+    NormalizedFcn,
 }
 
 impl FcnRepr {
     pub(crate) fn of_cv(c: &Value) -> Option<Self> {
         match c {
             Value::Rec(_, RecordForm::Record) => Some(Self::Record),
-            Value::Rec(_, RecordForm::Function) => Some(Self::DomainFcn),
-            Value::Seq(_, dom) | Value::Fun(_, dom) => Some(match dom {
-                Dom::Tuple => Self::Tuple,
-                Dom::Interval => Self::IntervalFcn,
-                Dom::Listed | Dom::Unbuilt => Self::DomainFcn,
-            }),
+            Value::Seq(_, Dom::Tuple) | Value::Fun(_, Dom::Tuple) => Some(Self::Tuple),
+            Value::Seq(_, Dom::Interval) | Value::Fun(_, Dom::Interval) => Some(Self::IntervalFcn),
+            Value::Rec(_, RecordForm::Function) | Value::Seq(..) | Value::Fun(..) => {
+                Some(match c.normalization() {
+                    warpspec_value::Normalization::Normalized => Self::NormalizedFcn,
+                    warpspec_value::Normalization::Insertion
+                    | warpspec_value::Normalization::Lazy => Self::DomainFcn,
+                })
+            }
             _ => None,
         }
     }
@@ -2012,15 +2018,18 @@ impl FcnDomain {
     }
 }
 
-/// Sorting a function compares its keys even before equality checks the two sizes
-pub(crate) fn domain_sort_stops(keys: &[&Value], ord: &TlcOrder) -> bool {
-    if keys.len() < 2
-        || keys.iter().all(|k| matches!(k, Value::Int(_)))
-        || keys.iter().all(|k| matches!(k, Value::Str(_)))
-    {
-        return false;
+impl FcnRepr {
+    /// FcnRcdValue.normalize skips the sort when isNorm is already set
+    pub(crate) fn domain_sort_stops(self, keys: &[&Value], ord: &TlcOrder) -> bool {
+        if self != Self::DomainFcn
+            || keys.len() < 2
+            || keys.iter().all(|k| matches!(k, Value::Int(_)))
+            || keys.iter().all(|k| matches!(k, Value::Str(_)))
+        {
+            return false;
+        }
+        crate::stage::sort_stops(&keys.iter().copied().cloned().collect::<Vec<_>>(), ord)
     }
-    crate::stage::sort_stops(&keys.iter().copied().cloned().collect::<Vec<_>>(), ord)
 }
 
 /// TLC normalizes each function before comparing lengths, then compares compound
@@ -2034,8 +2043,8 @@ pub(crate) fn domains_stop(
 ) -> bool {
     let ints = |ks: &[&Value]| ks.iter().all(|k| matches!(k, Value::Int(_)));
     (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
-        || (x == FcnRepr::DomainFcn && domain_sort_stops(xs, ord))
-        || (y == FcnRepr::DomainFcn && domain_sort_stops(ys, ord))
+        || x.domain_sort_stops(xs, ord)
+        || y.domain_sort_stops(ys, ord)
         || (xs.len() == ys.len()
             && ((x.has_intv() && !ints(ys))
                 || (y.has_intv() && !ints(xs))

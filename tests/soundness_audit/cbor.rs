@@ -49,21 +49,52 @@ Inv == Cardinality(FromCBOR(<<217,1,2,139,0,1,2,3,4,5,6,7,8,9,10>>)) = x + 11
 /// against the tuple again would turn an invariant violation into an evaluation error
 #[test]
 fn nested_functions_keep_the_normalized_domain() {
-    let tla = r"---- MODULE M ----
+    for (case, comparison, verdict) in [
+        (
+            "nested functions",
+            r"FromCBOR(<<217,1,2,130>> \o F(0) \o F(1)) = {}",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "unequal domains",
+            r"FromCBOR(F(0)) = [i \in {1} |-> x]",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "runtime domain",
+            r"FromCBOR(F(0)) = [i \in {j \in {1, 2} : j <= x} |-> 0]",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "self comparison",
+            "FromCBOR(F(0)) # FromCBOR(F(0))",
+            Verdict::Violated(12, "Inv"),
+        ),
+        // the opposite byte order makes the decoder itself compare the record with the tuple
+        (
+            "reversed keys",
+            r"FromCBOR(<<217,1,2,130>> \o R(0) \o R(1)) = {}",
+            Verdict::Error(75),
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE M ----
 EXTENDS Naturals, CBOR, Sequences
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
-F == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,0>>
-G == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,1>>
-Inv == x # 0 \/ FromCBOR(<<217,1,2,130>> \o F \o G) = {}
+F(i) == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,i>>
+R(i) == <<217,128,232,130,130,129,1,i,130,162,97,97,1,97,98,2,0>>
+Inv == x # 0 \/ {comparison}
 ====
-";
-    assert_verdict(
-        "normalized CBOR domain",
-        tla,
-        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        &[],
-        Verdict::Violated(12, "Inv"),
-    );
+"
+        );
+        assert_verdict(
+            case,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[],
+            verdict,
+        );
+    }
 }
