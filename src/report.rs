@@ -377,17 +377,16 @@ impl Draft {
     /// keeps what it printed on the way, as it printed it before it stopped
     pub fn close_stop(&mut self, verdict: &mut Verdict) {
         let reported = verdict.reported();
-        match reported.as_ref() {
+        let keep_prints = match reported.as_ref() {
             Verdict::Stopped(stop) => {
                 self.discard_formatted_trace();
-                if stop.kind != crate::outcome::StopKind::Capacity {
-                    self.prints.truncate(self.startup_prints);
-                }
+                stop.kind == crate::outcome::StopKind::Capacity
             }
             Verdict::EncodingLimit(_) => {
                 // the path to the limit and its prints still describe the run
                 self.verification_trace = None;
                 self.lasso_trace = None;
+                true
             }
             Verdict::Passed(_)
             | Verdict::Simulated
@@ -400,17 +399,14 @@ impl Draft {
             | Verdict::LivenessViolated { .. }
             | Verdict::PostconditionFailed { .. }
             | Verdict::Error(_) => return,
-        }
+        };
         // a continued search whose primary failure stopped the check has no final list or totals
         if let std::borrow::Cow::Owned(stop) = reported {
             *verdict = stop;
         }
         // only the typed fields below can describe a partial search
         self.runner = None;
-        self.diagnostics.clear_outputs();
-        self.diagnostic_lines = 0;
-        self.rebuild = None;
-        self.trace_dumps.clear();
+        self.clear_search_outputs(keep_prints);
         self.stopped_dfid = None;
         // replay can place the stop even when a runtime effect leaves the verdict unsettled
         if self
@@ -434,18 +430,25 @@ impl Draft {
         }
     }
 
+    fn clear_search_outputs(&mut self, keep_prints: bool) {
+        if !keep_prints {
+            self.prints.truncate(self.startup_prints);
+        }
+        self.diagnostics.clear_outputs();
+        self.diagnostic_lines = 0;
+        self.rebuild = None;
+        self.trace_dumps.clear();
+    }
+
     /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
     /// totals, alias and postcondition reports, trace dumps) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
     pub fn clear_verdict_outputs(&mut self) {
-        self.diagnostics.clear_outputs();
+        self.clear_search_outputs(false);
         self.discard_formatted_trace();
-        self.rebuild = None;
         self.then_deadlocked = false;
         self.stopped_bfs = None;
         self.init_diagnostic = None;
-        self.diagnostic_lines = 0;
         self.postcondition = None;
-        self.trace_dumps.clear();
     }
 }
 

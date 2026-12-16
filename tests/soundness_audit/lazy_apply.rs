@@ -1194,6 +1194,27 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
 #[test]
 fn print_formats_its_first_argument_after_evaluating_its_second() {
     let dir = tempfile::tempdir().expect("temp dir");
+    // the inner line is printed again during error replay. The outer line
+    // cannot start because formatting its first argument fails
+    let (spec, config) = write_spec(
+        dir.path(),
+        "PrintReplay",
+        r#"---- MODULE PrintReplay ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == Print({1, "a"}, PrintT("first")) /\ x' = x
+===="#,
+        "INIT Init NEXT Next",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) =
+            crate::support::check(&spec, &config, backend, &["--threads".into(), "1".into()]);
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation");
+        assert_eq!(v["prints"], json!(["\"first\"", "\"first\""]));
+        assert_eq!(v["trace"][0]["vars"]["x"], 0);
+    }
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
     let module = |name: &str, f: &str, inv: &str| {
         format!(

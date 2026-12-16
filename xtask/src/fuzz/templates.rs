@@ -570,7 +570,7 @@ Next == W /\ UNCHANGED x"#
 
 fn mixed_failures(rng: &mut Rng) -> TextSpec {
     if rng.below(8) == 0 {
-        let (modules, body) = match rng.below(10) {
+        let (modules, body) = match rng.below(13) {
             0 => (
                 ", FiniteSets",
                 r"Init == x = {[a : {1}, b : {2}]}
@@ -625,6 +625,29 @@ Inv == x = 1",
                 r#"Init == x \in [f : 0..64]
 Next == UNCHANGED x
 Inv == ToString(x) # """#,
+            ),
+            9 => (
+                ", FiniteSets",
+                r#"ASSUME IsFiniteSet(Print(1, {1, "a"}))
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE"#,
+            ),
+            10 => (
+                "",
+                r#"Init == x = 0
+Next == PrintT(<<{x, "a"}>>) /\ UNCHANGED x
+Inv == TRUE"#,
+            ),
+            11 => (
+                ", FiniteSets, Functions",
+                r"VARIABLE y
+F == {g \in [{1} -> {(20 :> x @@ 30 :> 1 @@ 10 :> TRUE)}] : TRUE}
+Init == x = 1 /\ y = 0
+Next == /\ \E g \in F : Cardinality({g[1], (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)}) = 2
+        /\ \E h \in F : ~IsInjective(h[1])
+        /\ UNCHANGED <<x, y>>
+Inv == TRUE",
             ),
             _ => (
                 "",

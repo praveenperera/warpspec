@@ -10137,6 +10137,129 @@ ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
 }
 
 #[test]
+fn independent_evaluations_do_not_share_normalization() {
+    let helper = r"---- MODULE Sub ----
+EXTENDS TLC, Integers, FiniteSets, Functions
+CONSTANT P
+Norm == Cardinality({P, (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)}) = 2
+Check == ~IsInjective(P)
+Sort == Cardinality(P) = 2
+Absent == [a |-> 1] \notin P
+====";
+    for (name, body) in [
+        (
+            "FilterOrder",
+            r"VARIABLES x, y
+F == {g \in [{1} -> {(20 :> x @@ 30 :> 1 @@ 10 :> TRUE)}] : TRUE}
+Init == x = 1 /\ y = 0
+Next == /\ \E g \in F : Cardinality({g[1], (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)}) = 2
+        /\ \E h \in F : ~IsInjective(h[1])
+        /\ UNCHANGED <<x, y>>",
+        ),
+        (
+            "SubOrder",
+            r"VARIABLE x
+S == INSTANCE Sub WITH P <- (20 :> x @@ 30 :> 1 @@ 10 :> TRUE)
+Init == x = 1
+Next == S!Norm /\ S!Check /\ UNCHANGED x",
+        ),
+        (
+            "SubMembers",
+            r"VARIABLE x
+S == INSTANCE Sub WITH P <- {<<x, 2>>, <<2, 3>>}
+Init == x = 1
+Next == S!Sort /\ S!Absent /\ UNCHANGED x",
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS TLC, Integers, FiniteSets, Functions\n{body}\n====\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.tla"));
+        std::fs::write(dir.path().join("Sub.tla"), helper).unwrap();
+        std::fs::write(&path, spec).unwrap();
+        std::fs::write(path.with_extension("cfg"), "INIT Init NEXT Next").unwrap();
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                path.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            // a compiled graph can lose the order Java uses for IsInjective
+            if matches!(backend, "jit" | "rustc")
+                && name != "SubMembers"
+                && out.status.code() == Some(1)
+            {
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["reason"], "unsupported");
+                assert!(v["stats"].is_null() && v["trace"].is_null());
+            } else {
+                assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prints_require_all_values_to_format_before_emitting_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Output.tla");
+    std::fs::write(dir.path().join("Output.cfg"), "INIT Init NEXT Next").unwrap();
+    for call in [r#"PrintT({1, "a"})"#, r#"IsFiniteSet(Print(1, {1, "a"}))"#] {
+        for (assume, next, exit) in [
+            (format!("ASSUME {call}"), "TRUE", 10),
+            (String::new(), call, 75),
+        ] {
+            std::fs::write(
+                &spec,
+                format!(
+                    "---- MODULE Output ----\nEXTENDS TLC, FiniteSets\nVARIABLE x\n\
+                    {assume}\nInit == x = 0\nNext == {next} /\\ x' = x\n====\n"
+                ),
+            )
+            .unwrap();
+            for args in [
+                &["--no-cache"][..],
+                &["--cpu-backend", "interp"],
+                &["--cpu-backend", "jit"],
+                &["--cpu-backend", "jit", "--compact", "64"],
+                &["--cpu-backend", "rustc"],
+            ] {
+                let out = run(&[
+                    &[
+                        "check",
+                        spec.to_str().unwrap(),
+                        "--cpu",
+                        "--threads",
+                        "1",
+                        "--json",
+                    ][..],
+                    args,
+                ]
+                .concat());
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(exit), "{args:?} {call}: {v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{args:?} {call}: {v}");
+                if exit == 75 {
+                    assert_eq!(v["error"]["kind"], "next_evaluation");
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0);
+                } else {
+                    assert_eq!(v["error"]["kind"], "assumption");
+                    assert!(v["trace"].is_null());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_unprintable_assumption_cannot_pass_silently() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Output.tla");

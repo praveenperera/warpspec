@@ -1201,7 +1201,15 @@ impl Parser<'_> {
                 self.at += 1;
             }
         }
-        Value::insertion_record(fs, warpspec_value::Budget::OUTSIDE_EVAL)
+        let b = warpspec_value::Budget::OUTSIDE_EVAL;
+        // search-only names have no rank in the replay interner. Normalizing
+        // their storage slots would replace the observed order with text order
+        let names: Vec<_> = fs.iter().map(|(name, _)| name.as_str()).collect();
+        if self.order.fields(&names).is_none() {
+            Value::replayed_record(fs, b)
+        } else {
+            Value::insertion_record(fs, b)
+        }
     }
 
     fn name(&mut self) -> R<String> {
@@ -1401,6 +1409,14 @@ mod tests {
         let record = parse_value(&order, text, &HashSet::new()).unwrap();
         assert_eq!(value(&record).to_tla(), text);
         assert_eq!(crate::const_eval::to_tlc_string(&record), text);
+
+        order.close();
+        let text = "[z_dyn |-> [y_dyn |-> 2, b_dyn |-> 1], a_dyn |-> 0]";
+        let record = parse_value(&order, text, &HashSet::new()).unwrap();
+        record.deep_normalize(order.budget()).unwrap();
+        assert_eq!(value(&record).to_tla(), text);
+        assert_eq!(crate::const_eval::to_tlc_string(&record), text);
+        assert_eq!(order.names(), ["a", "z"]);
     }
 
     #[test]

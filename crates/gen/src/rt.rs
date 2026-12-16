@@ -531,6 +531,7 @@ impl<
                 // TLC evaluates both arguments before `Print` formats the first, so the
                 // second sees a function the first holds as it was
                 self.record_print_norm(cx, &o, &o_orig)?;
+                self.record_print_norm(cx, &x, &x_orig)?;
                 self.print(cx, "Print", &[o, x.clone()])?;
                 cx.fn_origins = x_orig;
                 cx.lazy_dom = x_lazy;
@@ -751,6 +752,11 @@ impl<
     /// `Print` (two values) or `PrintT` (one)
     fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
         self.volatile();
+        // the effect guard includes all preceding checks. Both values must
+        // format successfully before PrBegin can start a line
+        for v in vals {
+            self.check_print(cx, v)?;
+        }
         if cx.mute_prints {
             if cx.live {
                 return Err(
@@ -774,32 +780,32 @@ impl<
         }
         self.rt.note(op);
         if !cx.when.runs() {
+            if cx.always_raises().is_some() || !self.fires_now(cx)? {
+                return Ok(());
+            }
             let mut parts = Vec::new();
             for v in vals {
-                match v {
-                    V::C(c) => parts.push(tlc_text(c)),
-                    _ => {
+                match self.const_cv_ref(v) {
+                    Some(c) => parts.push(self.read_builtins(|b| b.normalized_string(&c))?),
+                    None => {
                         return Err(
                             format!("{op} of a value known only at run time in Init").into()
                         );
                     }
                 }
             }
-            if self.fires_now(cx)? {
-                let id = self.rt.next_fx();
-                cx.effects.push_start(Start {
-                    id,
-                    what: StartKind::Print(parts),
-                });
-            }
+            let id = self.rt.next_fx();
+            cx.effects.push_start(Start {
+                id,
+                what: StartKind::Print(parts),
+            });
             return Ok(());
         }
-        // a print the search runs, whose place among the successors' checks is TLC's only
-        // while one worker checks each as Next generates it
-        self.rt.prints.set(true);
         let Some(on) = self.effect_guard(cx)? else {
             return Ok(());
         };
+        // only reachable prints constrain the order of successor checks
+        self.rt.prints.set(true);
         let fx = self.effect_id(cx);
         let tok = self.host(cx, HostFn::PrBegin, [on.into(), fx]);
         let mut o = Out {
@@ -983,10 +989,20 @@ impl<
         )
     }
 
+    // a failing alternative is excluded by check_print at run time. It
+    // must not prevent other alternatives from producing their own text
+    fn print_constant(&self, cx: &mut Cx, o: &mut Out, on: &Root, c: &Value) -> R<()> {
+        if !c.formatting_raises_core()? {
+            let text = self.read_builtins(|b| b.normalized_string(c))?;
+            self.put(cx, o, on, &text);
+        }
+        Ok(())
+    }
+
     /// Appends value `v` as TLC prints it, where `on` holds
     fn print_value(&self, cx: &mut Cx, o: &mut Out, on: &Root, v: &V) -> R<()> {
         match v {
-            V::C(c) => self.put(cx, o, on, &tlc_text(c)),
+            V::C(c) => self.print_constant(cx, o, on, c)?,
             V::I(c) => {
                 if !o.muted {
                     self.flush(cx, o);
@@ -1015,7 +1031,7 @@ impl<
                 if !o.muted {
                     for (j, x) in u.list.iter().enumerate() {
                         let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
-                        self.put(cx, o, &g, &tlc_text(x));
+                        self.print_constant(cx, o, &g, x)?;
                     }
                 }
             }
@@ -1083,7 +1099,7 @@ impl<
                 for (j, shape) in u.list.iter().enumerate() {
                     let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
                     if crate::ty::is_atom_shape(shape) {
-                        self.put(cx, o, &g, &tlc_text(shape));
+                        self.print_constant(cx, o, &g, shape)?;
                         continue;
                     }
                     let kv: Vec<(Value, V)> = fields
@@ -1126,7 +1142,10 @@ impl<
             match (sh, k) {
                 (Shape::Seq, _) => {}
                 (Shape::Rec, Value::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
-                _ => self.put(cx, o, on, &format!("{} :> ", tlc_text(k))),
+                _ => {
+                    self.print_constant(cx, o, on, k)?;
+                    self.put(cx, o, on, " :> ");
+                }
             }
             self.print_value(cx, o, on, x)?;
         }
@@ -1181,7 +1200,7 @@ impl<
                 );
                 self.put(cx, o, &sep, ", ");
             }
-            self.put(cx, o, &here, &tlc_text(x));
+            self.print_constant(cx, o, &here, x)?;
             before = Some(match before {
                 None => here,
                 Some(b) => self.t(

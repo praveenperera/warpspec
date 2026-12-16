@@ -10650,6 +10650,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // has one member, and on a set it cannot list
             V::C(c @ (Value::Lazy(_) | Value::Set(_))) => match c.tlc_size_in(Some(&self.order)) {
                 Ok(n) => Ok(V::C(Value::Int(n as i64))),
+                // an unconditional startup failure still has its full TLC diagnostic
+                // guarded and runtime failures must stay in the ordered check stream
+                Err(f)
+                    if cx.when == crate::rt::When::Other
+                        && cx.conds.is_empty()
+                        && cx.checks.is_empty() =>
+                {
+                    Err(f)
+                }
                 Err(f) if f.is_tlc_error() && self.raising() => {
                     self.check(cx, false.into(), Self::eval_error_check_kind(&f));
                     Ok(V::C(Value::Int(0)))
@@ -21608,6 +21617,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(())
     }
 
+    /// Check both operands before emitting any part of a runtime print
+    pub(crate) fn check_print(&self, cx: &mut Cx, v: &V) -> R<()> {
+        // keep a constant failure visible to the effect guard, including
+        // when a literal set still holds its members in written order
+        let fails = match self.const_cv_ref(v) {
+            Some(c) => V::C(Value::Bool(c.formatting_raises_core()?)),
+            None => self.formatting_raises_core(cx, v)?,
+        };
+        let ok = self.not(cx, fails)?;
+        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+        Ok(())
+    }
+
     /// Whether printing this argument fails before the module exception.
     /// The checks belong to the diagnostic, so capture them without raising
     /// them on paths where the module accepts the argument
@@ -22446,8 +22468,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 {
                     return self
                         .with_effects(|b| b.print_t(&v))
-                        .map(V::C)
-                        .ok_or(crate::univ::Fault::EffectRequired);
+                        .ok_or(crate::univ::Fault::EffectRequired)?
+                        .map(V::C);
                 }
                 self.with_effects(|b| b.print_skipped("PrintT"))
                     .ok_or(crate::univ::Fault::EffectRequired)??;
@@ -22456,10 +22478,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             "Print" if args.len() == 2 => {
                 let out = self.ev(cx, env, &args[0])?;
                 let out_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_print_norm(cx, &out, &out_orig)?;
                 let v = self.ev(cx, env, &args[1])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
                 let v_lazy = cx.lazy_dom.take();
+                self.record_print_norm(cx, &out, &out_orig)?;
+                self.record_print_norm(cx, &v, &v_orig)?;
                 if cx.always_raises().is_some() {
                     cx.fn_origins = v_orig;
                     cx.lazy_dom = v_lazy;
@@ -22470,7 +22493,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 {
                     V::C(
                         self.with_effects(|b| b.print2(&out, &vc))
-                            .ok_or(crate::univ::Fault::EffectRequired)?,
+                            .ok_or(crate::univ::Fault::EffectRequired)??,
                     )
                 } else {
                     self.with_effects(|b| b.print_skipped("Print"))
@@ -22905,6 +22928,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             ("IsInjective", [f]) => {
                 if let Some(c) = self.const_cv(f) {
+                    // a staged graph has lost insertion order. A duplicate may
+                    // end Java's scan before a comparison that would fail
+                    if matches!(&c, Value::Fun(..) | Value::Rec(..))
+                        && let Some(kv) = c.stage_graph()
+                        && kv.len() > 2
+                        && sort_stops(
+                            &kv.into_iter().map(|(_, x)| x).collect::<Vec<_>>(),
+                            &self.order,
+                        )
+                    {
+                        return Err("IsInjective with unknown image comparison order".into());
+                    }
                     return warpspec_value::stdlib::is_injective(&c, self.order.budget())
                         .map(|b| V::C(Value::Bool(b)));
                 }

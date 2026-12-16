@@ -623,7 +623,10 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
             .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
         let java = uses.java_modules.contains(&om)
             && Id::lookup(&om, &on).is_some_and(|id| {
-                NATIVE.contains(&id) && (id.direct() || uses.builtin_text.contains(&om))
+                // the source quantifier for IsInjective compares in domain
+                // order, while Java walks the function in snapshot order
+                (NATIVE.contains(&id) || id == Id::IsInjective)
+                    && (id.direct() || uses.builtin_text.contains(&om))
             });
         if java {
             *d = Rc::new(Def {

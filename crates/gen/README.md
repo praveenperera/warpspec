@@ -10,6 +10,9 @@ Constants use `warpspec_value::Value` in both the generator and the interpreter.
 The generator keeps universe bounds and layout information in `univ.rs`.
 A set literal retains its written order for membership tests. Operations such
 as `Cardinality` force comparisons before the generator removes duplicates.
+If the size of a constant interval exceeds TLC's integer range, an
+unconditional startup error includes the bounds. During search the check
+applies only when evaluation reaches the expression.
 Finite sets compare by size and then by their members, including when one
 set is stored as a description. If the generator cannot reproduce TLC’s order, it
 stops without a verdict.

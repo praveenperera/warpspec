@@ -75,7 +75,7 @@ Module-scoped config values apply when the Java operator has a different paramet
 
 `JsonDeserialize` and `ndJsonDeserialize` accept bare field names and single-quoted strings, such as `{a: 'x', b: 1}`. If the checker cannot determine how TLC reads the input, it stops without a verdict.
 
-Startup `Print` and `PrintT` calls include constant bag differences. If a compiled check cannot format an assumption's output, it stops without a verdict.
+`Print` and `PrintT` write a line only after TLC can format every argument. This includes constant bag differences at startup. A comparison error during formatting fails the assumption or search step that called the operator.
 
 With `F <- G`, a constant definition `G` runs in the startup position of `F`. If `G` comes first, its body runs twice during startup. A direct read of `G` uses the last result. A definition that `G` reads before its own position still runs at that position. Each use of `F` evaluates the body of `G` again. For example, a print in that body can appear at startup and again during the search.
 
@@ -107,7 +107,7 @@ warpspec upgrade                                     # update to the latest rele
 
 WarpSpec prints a function with a nonempty domain as a record when every key is a string that TLC accepts as a field name. For example, `"a" :> 1` prints as `[a |-> 1]`. An empty key keeps the function form `("" :> 1)`.
 
-The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. JSON trace dumps keep the original keys, including spaces and empty names. Aliases and postconditions keep these field names and their order. If a field name makes the printed record ambiguous, replay stops with exit 1. A cold default check can run this model in the interpreter. JIT, rustc, and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records. Empty JSON objects are unsupported. Compiled checks stop if they cannot determine the order of strings created during search.
+The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. JSON trace dumps keep the original keys, including spaces and empty names. Aliases and postconditions keep the field order from the trace, even for names first read during search. If a field name makes the printed record ambiguous, replay stops with exit 1. A cold default check can run this model in the interpreter. JIT, rustc, and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records. Empty JSON objects are unsupported. Compiled checks stop if they cannot determine the order of strings created during search.
 
 The interpreter accepts functions on `1..n` as sequences. For example, `Tail([i \in 1..2 |-> i])[1]` returns `2`. Like TLC, `DOMAIN` keeps a function lazy inside an application target. JSON trace dumps preserve TLC’s record field order.
 

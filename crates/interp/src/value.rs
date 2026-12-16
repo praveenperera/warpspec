@@ -6,10 +6,10 @@ pub use warpspec_value::{
     Budget, Cancel, Cutoff, Dom, Items, LIST_LIMIT, Lazy, LazyEval, LazyFilterId, LazyFunId,
     LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
     definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
-    holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
-    is_reducible, is_unlisted, lazy_len, materialize, member, model_type, same, strictly_sorted,
-    subset_at, subseteq, tlc_is_empty, tlc_size, union_walk_refused, unprintable_initial,
-    unsorted_enum, unsorted_error, walkable,
+    holds_multi_field_record, holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted,
+    lazy_len, materialize, member, model_type, same, strictly_sorted, subset_at, subseteq,
+    tlc_is_empty, tlc_size, union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error,
+    walkable,
 };
 /// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
 /// matches wire encoding/decoding order, so coordinator and worker traversals assign
@@ -52,35 +52,42 @@ pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
     result
 }
 
+/// A fresh evaluation must own its listing, source and normalization cells.
+/// Cloning a container shares those cells even when they are nested
+pub(crate) fn can_reuse(v: &Value) -> bool {
+    let mut stable = true;
+    visit_values(v, &mut |x| {
+        stable &= !x.has_mutable_order() && !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
+    });
+    stable
+}
+
 /// Only reuse a completed walk with stable enumeration order and no lazy
 /// objects in its output. A union can lose duplicates when TLC lists it
 pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
     let mut reusable = true;
     visit_values(base, &mut |v| {
-        reusable &= match v {
-            Value::LazyFun(_) => false,
-            Value::Lazy(l) => match &**l {
-                // listing a singleton cannot change its walk. Larger literals
-                // must have completed their comparisons before we reuse a walk
-                Lazy::Unreduced(items, _, Origin::Enum) => {
-                    items.len() <= 1 || l.sorted_literal().is_some()
-                }
-                Lazy::Cup(..) | Lazy::Filter(_) | Lazy::FailedFilter(..) | Lazy::Unreduced(..) => {
-                    false
-                }
+        reusable &= !v.has_mutable_order()
+            && match v {
+                Value::LazyFun(_) => false,
+                Value::Lazy(l) => match &**l {
+                    // listing a singleton cannot change its walk. Larger literals
+                    // must have completed their comparisons before we reuse a walk
+                    Lazy::Unreduced(items, _, Origin::Enum) => {
+                        items.len() <= 1 || l.sorted_literal().is_some()
+                    }
+                    Lazy::Union(_)
+                    | Lazy::Perms(_)
+                    | Lazy::Cup(..)
+                    | Lazy::Filter(_)
+                    | Lazy::FailedFilter(..)
+                    | Lazy::Unreduced(..) => false,
+                    _ => true,
+                },
                 _ => true,
-            },
-            _ => true,
-        };
+            };
     });
-    for x in xs.iter() {
-        visit_values(x, &mut |v| {
-            if matches!(v, Value::Lazy(_) | Value::LazyFun(_)) {
-                reusable = false;
-            }
-        });
-    }
-    reusable
+    reusable && xs.iter().all(can_reuse)
 }
 
 fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
@@ -262,6 +269,21 @@ mod tests {
         let singleton = Value::unreduced_walk(passed.clone(), false, Origin::Enum);
         assert!(can_reuse_filter(&singleton, &passed));
         assert!(!can_reuse_filter(&base, &Items::small(vec![singleton])));
+        let union = Value::Lazy(LazySet::new(Lazy::Union(base.clone())));
+        assert!(!can_reuse_filter(&union, &passed));
+        let f = Value::insertion_function(
+            vec![(Value::Int(2), Value::TRUE), (Value::Int(1), Value::TRUE)],
+            Budget::OUTSIDE_EVAL,
+        )
+        .unwrap();
+        let nested = Value::tuple(Items::small(vec![f.clone()]));
+        assert!(!can_reuse_filter(&nested, &passed));
+        assert!(!can_reuse_filter(
+            &base,
+            &Items::small(vec![nested.clone()])
+        ));
+        f.normalize_order().unwrap();
+        assert!(!can_reuse(&nested));
     }
 
     #[test]

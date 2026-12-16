@@ -132,6 +132,19 @@ impl Value {
 
     /// Construct a RecordValue in file order, with canonical fields for lookup and hashing
     pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
+        Self::ordered_record(fields, b, crate::list::List::retain_order)
+    }
+
+    /// Keep the field order recorded by a search whose interner is no longer available
+    pub fn replayed_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
+        Self::ordered_record(fields, b, crate::list::List::retain_observed)
+    }
+
+    fn ordered_record(
+        fields: Vec<(crate::Atom, Self)>,
+        b: Budget<'_>,
+        retain: impl FnOnce(&crate::list::List<(crate::Atom, Self)>, crate::list::InsertionOrder),
+    ) -> R<Self> {
         if fields.len() <= 1 {
             return Ok(Self::Rec(b.items(fields)?, RecordForm::Record));
         }
@@ -145,7 +158,7 @@ impl Value {
         }
         let order = crate::list::InsertionOrder::invert(&indices, b)?;
         let sorted = b.items_from(fields.len(), indices.into_iter().map(|i| fields[i].clone()))?;
-        sorted.0.retain_order(order);
+        retain(&sorted.0, order);
         Ok(Self::Rec(sorted, RecordForm::Record))
     }
 
@@ -234,6 +247,16 @@ impl Value {
             self.insertion_order()
         };
         Ok((0..kv.len()).map(move |i| &kv[order.map_or(i, |p| p[i])]))
+    }
+
+    /// Whether a comparison can change this container's own iteration order
+    pub fn has_mutable_order(&self) -> bool {
+        match self {
+            Self::Seq(xs, _) => xs.0.has_mutable_order(),
+            Self::Rec(xs, _) => xs.0.has_mutable_order(),
+            Self::Fun(xs, _) => xs.0.has_mutable_order(),
+            _ => false,
+        }
     }
 
     /// Canonical slots in the original iteration order until TLC normalizes this value

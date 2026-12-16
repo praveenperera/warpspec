@@ -153,6 +153,19 @@ fn snapshots_and_normalized_identity_are_distinct() {
 }
 
 #[test]
+fn bag_cup_checks_the_limit_only_for_new_keys() {
+    let mut b = B;
+    b.max_set_size = Budget::TLC_VALUE_VEC_INITIAL;
+    let bag = graph(&(1..=10).map(|i| (i, 1)).collect::<Vec<_>>());
+    let merged = bags::bag_cup(&bag, &graph(&[(5, 1)]), b).unwrap();
+    assert_eq!(bags::copies_in(&Int(5), &merged, b).unwrap(), Int(2));
+    assert!(matches!(
+        bags::bag_cup(&bag, &graph(&[(11, 1)]), b),
+        Err(Fault::Eval(_))
+    ));
+}
+
+#[test]
 fn java_bags_snapshot_each_operand_and_fold_in_creation_order() {
     let a = graph(&[(2, 1)]);
     let c = graph(&[(1, 1), (2, 2)]);

@@ -151,6 +151,7 @@ pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
                 continue 'right;
             }
         }
+        b.check_set_size(out.len() as u64 + 1)?;
         b.push(&mut out, (k, v))?;
     }
     Value::insertion_function(out, b)

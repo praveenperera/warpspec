@@ -273,9 +273,10 @@ fn bag_cup_compares_from_the_right_key() {
             r"IsABag(([n \in Nat |-> n] :> 1) (+) (m1 :> 1))",
             Tlc::Passed((2, 3, 2)),
         ),
+        // the right record rejects the empty interval function as a non-record
         (
             r"(([i \in 1..0 |-> i] :> 1) (+) ([a |-> 1] :> 1))[[a |-> 1]] = 1",
-            Tlc::Refused,
+            Tlc::Successor(75, "next_evaluation", &trace),
         ),
         // TLC fails when lookup normalizes these keys. A sorted graph would
         // answer the lookup without ever comparing the function to a model value

@@ -148,8 +148,19 @@ fn the_widest_packed_fork_counts_every_copy() {
 #[test]
 fn slots_counting_past_a_u32_are_no_deadlock() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let tla = "---- MODULE CountSum ----\nEXTENDS Naturals\nVARIABLE x\nWide == (\\E a \\in 1..32767 : TRUE) /\\ (\\E b \\in 1..32769 : TRUE)\nInit == x = 0\nNext ==\n    \\/ x = 0 /\\ Wide /\\ x' = 1\n    \\/ x = 0 /\\ Wide /\\ x' = 2\n    \\/ x = 0 /\\ Wide /\\ x' = 3\n    \\/ x = 0 /\\ Wide /\\ x' = 4\n    \\/ x = 0 /\\ (\\E c \\in 1..4 : TRUE) /\\ x' = 5\n    \\/ x > 0 /\\ x' = x\n====\n";
-    let (tla, cfg) = write_spec(dir.path(), "CountSum", tla, "INIT Init\nNEXT Next\n");
+    let spec = "---- MODULE CountSum ----\nEXTENDS Naturals\nVARIABLE x\nWide == (\\E a \\in 1..32767 : TRUE) /\\ (\\E b \\in 1..32769 : TRUE)\nInit == x = 0\nNext ==\n    \\/ x = 0 /\\ Wide /\\ x' = 1\n    \\/ x = 0 /\\ Wide /\\ x' = 2\n    \\/ x = 0 /\\ Wide /\\ x' = 3\n    \\/ x = 0 /\\ Wide /\\ x' = 4\n    \\/ x = 0 /\\ (\\E c \\in 1..4 : TRUE) /\\ x' = 5\n    \\/ x > 0 /\\ x' = x\n====\n";
+    let (tla, cfg) = write_spec(dir.path(), "CountSum", spec, "INIT Init\nNEXT Next\n");
+    // TLC caches constant Wide as TRUE, so only the inline quantifier forks
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 6, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 14, "{backend}: {v}");
+    }
+    // reading x keeps Wide as an action. Each of its four calls now forks
+    // 32767 * 32769 times, so the sum exercises the full counter
+    let action = spec.replace("Wide == ", "Wide == x = 0 /\\ ");
+    std::fs::write(&tla, action).unwrap();
     let (code, v) = check(&tla, &cfg, "rustc");
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["stats"]["distinct"], 6, "{v}");

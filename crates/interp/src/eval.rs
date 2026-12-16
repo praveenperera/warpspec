@@ -272,7 +272,7 @@ fn snapshot(st: St<'_>, out: &mut Vec<Option<Value>>) {
 
 /// Whether `st` assigns each variable `kept` assigns the same value, as TLC's
 /// `TLCState.isSubset`: a pair TLC cannot compare is not the same
-fn within(kept: &[Option<Value>], st: St<'_>, budget: value::Budget<'_>) -> bool {
+fn within(kept: &[Option<Value>], st: St<'_>, same: impl Fn(&Value, &Value) -> bool) -> bool {
     for (i, k) in kept.iter().enumerate() {
         let Some(k) = k else { continue };
         let now = match st {
@@ -280,7 +280,7 @@ fn within(kept: &[Option<Value>], st: St<'_>, budget: value::Budget<'_>) -> bool
             St::Full(s) => s.get(i),
             St::Partial(s) => s.get(i).and_then(Option::as_ref),
         };
-        if !now.is_some_and(|now| value::same(now, k, budget)) {
+        if !now.is_some_and(|now| same(now, k)) {
             return false;
         }
     }
@@ -313,9 +313,9 @@ impl<T: Clone> Kept<T> {
 
     /// The value, when it may be reused in `cx`: under the same control, where each
     /// variable it was computed with holds the same value
-    fn reuse(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<T> {
+    fn reuse(&self, cx: &Ctx, same: impl Fn(&Value, &Value) -> bool) -> Option<T> {
         let (cur, next) = self.seen.split_at(self.split);
-        (self.enabled == cx.enabled && within(cur, cx.cur, budget) && within(next, cx.next, budget))
+        (self.enabled == cx.enabled && within(cur, cx.cur, &same) && within(next, cx.next, same))
             .then(|| self.value.clone())
     }
 }
@@ -343,7 +343,7 @@ impl<'p> Memo<'p> {
         self.0
             .borrow()
             .as_ref()?
-            .reuse(cx, budget)
+            .reuse(cx, |a, b| value::same(a, b, budget))
             .map(|c| c.into_callable(owner))
     }
 
@@ -399,9 +399,8 @@ impl<'p> Memo<'p> {
 /// The values an INSTANCE substitution's definition keeps, one computed unprimed and one
 /// primed, as TLC passes a substitution to the instantiated module's operators as a
 /// `LazyValue` that keeps its value. Only a definition that reaches no effect and no ENABLED
-/// keeps one ([`crate::load`]), so its value is the same wherever the states and control it
-/// was computed under are: keeping it longer than TLC's `LazyValue` does, and primed, saves
-/// evaluations and changes no value, print or error
+/// keeps one ([`crate::load`]). Each call gets a fresh `LazyValue` in TLC, so a result
+/// can outlive the call only if later comparisons cannot change it
 #[derive(Default)]
 pub(crate) struct SubstMemo([RefCell<Option<Kept<Value>>>; 2]);
 
@@ -412,15 +411,18 @@ impl std::fmt::Debug for SubstMemo {
 }
 
 impl SubstMemo {
-    fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
+    fn get(&self, cx: &Ctx) -> Option<Value> {
+        // a cache lookup between distinct calls must not normalize the new state
         self.0[usize::from(cx.primed)]
             .borrow()
             .as_ref()?
-            .reuse(cx, budget)
+            .reuse(cx, Value::identical)
     }
 
     fn put(&self, cx: &Ctx, v: &Value) {
-        *self.0[usize::from(cx.primed)].borrow_mut() = Some(Kept::of(cx, v));
+        *self.0[usize::from(cx.primed)].borrow_mut() = value::can_reuse(v)
+            .then(|| Kept::of(cx, v))
+            .filter(|kept| kept.seen.iter().flatten().all(value::can_reuse));
     }
 }
 
@@ -496,7 +498,7 @@ impl StateMemo {
             {
                 StateResult::Filter(xs.clone(), *walk)
             }
-            _ if value::holds_unsorted(val) || val.needs_fingerprint_norm() => return,
+            _ if !value::can_reuse(val) || val.needs_fingerprint_norm() => return,
             _ => StateResult::Value(val.clone()),
         };
         let mut keys = Vec::with_capacity(self.vars.len());
@@ -512,6 +514,9 @@ impl StateMemo {
                     None => return,
                 },
             };
+            if !value::can_reuse(cur) {
+                return;
+            }
             keys.push(cur.clone());
         }
         *self.last.borrow_mut() = Some((keys, result));
@@ -2806,7 +2811,7 @@ impl<'p> Machine<'p> {
             // use `subst` / `state_memo` only when already cached; never force an uncached
             // function constructor eagerly under KeepAll, as TLC evaluates only the applied entry
             if let Some(memo) = &op.subst {
-                if let Some(v) = memo.get(cx, self.budget()) {
+                if let Some(v) = memo.get(cx) {
                     return Ok(Callable::Val(v));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
@@ -3112,7 +3117,7 @@ impl<'p> Machine<'p> {
                 return self.build_func_cons(binds, &sets, body, &None, cx);
             }
             if let Some(memo) = &op.subst {
-                if let Some(v) = memo.get(cx, self.budget()) {
+                if let Some(v) = memo.get(cx) {
                     return Ok(v);
                 }
                 let v = self.eval(&op.body, &None, cx)?;

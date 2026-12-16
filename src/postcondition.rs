@@ -764,15 +764,7 @@ pub fn apply_finalizers(
 fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
     // retain the tickets until publication can cancel the complete batch
     draft.pending_writes = Default::default();
-    draft.trace = None;
-    draft.lasso_trace = None;
-    draft.trace_text = None;
-    draft.trace_bare_end = false;
-    draft.rebuild = None;
-    draft.view_error = None;
-    draft.alias = None;
-    draft.stopped_bfs = None;
-    draft.trace_dumps.clear();
+    draft.clear_verdict_outputs();
     dumps.clear();
 }
 

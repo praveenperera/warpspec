@@ -1050,6 +1050,13 @@ impl<'a> WireReader<'a> {
                 }
                 _ => None,
             },
+            // the same graph can be encoded as a record or a string-keyed function
+            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Fun(..))
+            | (TAG_FUN, Value::Rec(..))
+                if !exact_dom =>
+            {
+                None
+            }
             // lazy literals need the decoder to restore both written and listed order
             (TAG_HELD, _)
             | (TAG_LAZY_OTHER, _)
@@ -3670,6 +3677,26 @@ mod tests {
                 assert!(wire_eq_state(&buf, &[], &cand, &[], &i, b).unwrap());
                 assert!(!wire_identical_state(&buf, &[], &cand, &[], &i, b).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn wire_recognizes_the_same_graph_in_both_string_key_layouts() {
+        let b = Budget::OUTSIDE_EVAL;
+        let i = Interner::default();
+        let name = i.atom("a b");
+        let record = Value::rec(vec![(name.clone(), Value::Int(7))], b).unwrap();
+        let fun = Value::Fun(
+            value::Items::small(vec![(Value::Str(name.clone()), Value::Int(7))]),
+            Dom::Listed,
+        );
+        let atoms = [name];
+        for (stored, candidate) in [(&record, &fun), (&fun, &record)] {
+            let mut buf = Vec::new();
+            encode_value(&mut buf, stored, atoms.len(), &mut false);
+            let state = std::slice::from_ref(candidate);
+            assert!(wire_eq_state(&buf, &[], state, &atoms, &i, b).unwrap());
+            assert!(!wire_identical_state(&buf, &[], state, &atoms, &i, b).unwrap());
         }
     }
 

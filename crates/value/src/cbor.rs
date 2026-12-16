@@ -108,11 +108,11 @@ pub trait Build<V: Data> {
     fn boolean(&self, b: bool) -> V;
     /// Construct a tuple
     fn sequence(&self, xs: Vec<V>) -> R<V>;
-    /// Normalize distinct members
+    /// Build a set from distinct members in TLC's normalized order
     fn set(&self, xs: Vec<V>) -> R<V>;
     /// Preserve the record returned by TLC for a nonempty map on strings
     fn record(&self, fields: Vec<(V::Name, V)>) -> R<V>;
-    /// Normalize a graph with distinct keys according to its domain
+    /// Build a graph from distinct keys in TLC's normalized domain order
     fn function(&self, kv: Vec<(V, V)>) -> R<V>;
     /// Restore a decoded set compressed by canonical construction
     fn listed(&self, v: &V) -> R<V>;
@@ -383,8 +383,8 @@ impl<V: Data, B: Build<V>> Decoder<'_, V, B> {
             }
             TAG_SET => {
                 let n = self.array_head(start, "tag 258 must enclose an array")?;
-                let xs = self.items(n)?;
-                self.distinct(start, &xs, "element")?;
+                let mut xs = self.items(n)?;
+                self.distinct(start, &mut xs, "element", |x| x)?;
                 self.build.set(xs)
             }
             TAG_FUNCTION => {
@@ -420,11 +420,10 @@ impl<V: Data, B: Build<V>> Decoder<'_, V, B> {
     }
 
     /// The function of a map or tag 33000, as a sequence, record or function by its domain
-    fn function(&self, start: usize, kv: Vec<(V, V)>) -> R<V> {
-        let keys: Vec<V> = kv.iter().map(|(k, _)| k.clone()).collect();
-        self.distinct(start, &keys, "key")?;
+    fn function(&self, start: usize, mut kv: Vec<(V, V)>) -> R<V> {
+        self.distinct(start, &mut kv, "key", |(key, _)| key)?;
         // the override converts a nonempty string domain to a RecordValue, even for "0"
-        if !kv.is_empty() && keys.iter().all(|k| matches!(k.view(), View::Str(_))) {
+        if !kv.is_empty() && kv.iter().all(|(k, _)| matches!(k.view(), View::Str(_))) {
             let fields = kv
                 .into_iter()
                 .map(|(k, v)| {
@@ -444,18 +443,22 @@ impl<V: Data, B: Build<V>> Decoder<'_, V, B> {
     /// compares one way but not the other, such as a tuple and a longer record, fails only
     /// when the sort compares it that way, and the duplicate scan then compares neighbours
     /// in sorted order outside the Java's catch, so its failure is TLC's own message
-    fn distinct(&self, start: usize, items: &[V], what: &str) -> R<()> {
+    fn distinct<T>(
+        &self,
+        start: usize,
+        items: &mut [T],
+        what: &str,
+        key: impl Fn(&T) -> &V,
+    ) -> R<()> {
         let mut order: Vec<usize> = (0..items.len()).collect();
+        let at = |i: usize| key(&items[i]);
         java_sort(&mut order, &mut |i, j| {
-            tlc_cmp(&self.build, &items[i], &items[j]).map_err(|f| match f {
+            tlc_cmp(&self.build, at(i), at(j)).map_err(|f| match f {
                 Fault::Eval(_) | Fault::Module(_) => {
                     let (lo, hi) = (i.min(j), i.max(j));
                     self.error(
                         start,
-                        &format!(
-                            "TLC cannot compare the {what}s {} and {}",
-                            items[lo], items[hi]
-                        ),
+                        &format!("TLC cannot compare the {what}s {} and {}", at(lo), at(hi)),
                     )
                 }
                 // a refusal is no comparison TLC failed, so it stays a refusal
@@ -463,9 +466,22 @@ impl<V: Data, B: Build<V>> Decoder<'_, V, B> {
             })
         })?;
         for k in 1..order.len() {
-            let (a, b) = (&items[order[k - 1]], &items[order[k]]);
+            let (a, b) = (at(order[k - 1]), at(order[k]));
             if tlc_cmp(&self.build, a, b)? == Ordering::Equal {
                 return Err(self.error(start, &format!("the {what} {b} occurs twice")));
+            }
+        }
+        // each destination points to its source. Move whole entries along each cycle
+        // so a second sort cannot compare asymmetric keys in the other direction
+        for start in 0..order.len() {
+            let mut i = start;
+            loop {
+                let source = std::mem::replace(&mut order[i], i);
+                if source == start {
+                    break;
+                }
+                items.swap(i, source);
+                i = source;
             }
         }
         Ok(())

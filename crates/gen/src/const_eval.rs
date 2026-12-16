@@ -1420,10 +1420,10 @@ impl Builtins {
     /// `v` as `Print`, `PrintT`, `CSVWrite` and `CSVWriteRecord` write it, which
     /// deep-normalize it first (`Print` a copy of it), so every record lists its fields in
     /// TLC's order of their names
-    pub fn normalized_string(&self, v: &Value) -> String {
-        // a value held normalized has no record whose order is unknown
-        self.printer(|p| to_tlc_string_in(v, Some(p), HeldFields::NORMALIZED))
-            .0
+    pub fn normalized_string(&self, v: &Value) -> R<String> {
+        self.require_print_order(v, HeldFields::NORMALIZED)?;
+        warpspec_value::check_diagnostic(v).map_err(crate::stage::as_core_error)?;
+        self.tlc_string_strict(v, HeldFields::NORMALIZED)
     }
 
     /// `v`, held as `held`, as TLC's `ToString` writes it, which does not normalize it: in
@@ -2131,7 +2131,7 @@ impl Builtins {
             let line = self
                 .order
                 .string(format!("CounterExample written: {shown}"));
-            let s = self.normalized_string(&line);
+            let s = self.normalized_string(&line)?;
             self.print(s, OP);
         }
         self.leave(true, &name)?;
@@ -2182,21 +2182,21 @@ impl Builtins {
     }
 
     /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
-    pub fn print_t(&mut self, v: &Value) -> Value {
-        let s = self.normalized_string(v);
+    pub fn print_t(&mut self, v: &Value) -> R<Value> {
+        let s = self.normalized_string(v)?;
         self.print(s, "PrintT");
-        Value::Bool(true)
+        Ok(Value::Bool(true))
     }
 
     /// `Print(out, v)`, which is `v`, printing each as TLC's deep-normalized copy of it
-    pub fn print2(&mut self, out: &Value, v: &Value) -> Value {
+    pub fn print2(&mut self, out: &Value, v: &Value) -> R<Value> {
         let line = format!(
             "{}  {}",
-            self.normalized_string(out),
-            self.normalized_string(v)
+            self.normalized_string(out)?,
+            self.normalized_string(v)?
         );
         self.print(line, "Print");
-        v.clone()
+        Ok(v.clone())
     }
 
     /// Refuse a missing ordered print. A definition can also be a per-state
@@ -3905,9 +3905,13 @@ impl Builtins {
         match v {
             Value::Seq(xs, _) => xs.iter().try_for_each(visit),
             Value::Rec(fs, _) => {
-                self.order
-                    .fields(&fs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())
-                    .ok_or("record has unknown TLC field order")?;
+                // replayed fields already carry the search's order, including names
+                // made after startup. The printer reads those same snapshot slots
+                if !fs.has_observed_order() {
+                    self.order
+                        .fields(&fs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())
+                        .ok_or("record has unknown TLC field order")?;
+                }
                 if fs.len() > 1 && matches!(held, HeldFields::Unknown) {
                     let fields = self.printed(|p| record_in_order(v, fs, Some(p), held))?;
                     if fields
@@ -6346,7 +6350,7 @@ mod tests {
     fn prints_and_registers_settle_with_their_frame() {
         let mut b = Builtins::default();
         b.enter(FrameKind::Assume, "ASSUME");
-        b.print_t(&s("hi"));
+        b.print_t(&s("hi")).unwrap();
         assert_eq!(
             b.tlc("TLCSet", &[Value::Int(1), Value::Int(5)], &[])
                 .unwrap(),
@@ -6365,7 +6369,7 @@ mod tests {
 
         // a frame that depends on the state drops its print, noting it
         b.enter(FrameKind::Def, "D");
-        b.print2(&s("x"), &Value::Int(1));
+        b.print2(&s("x"), &Value::Int(1)).unwrap();
         b.leave(false, "Inv").unwrap();
         assert!(b.take_io().printed.is_empty());
         assert!(b.take_notes()[0].contains("Print in Inv not shown"));
@@ -6697,10 +6701,10 @@ mod tests {
         let mut b = Builtins::new(Config::default(), TlcOrder::default());
         b.enter(FrameKind::Assume, "ASSUME");
         let u0 = b.uncached();
-        b.print_t(&s("hi"));
+        b.print_t(&s("hi")).unwrap();
         let u1 = b.uncached();
         assert!(u1 > u0, "print_t must advance uncached");
-        b.print2(&s("a"), &Value::Int(1));
+        b.print2(&s("a"), &Value::Int(1)).unwrap();
         let u2 = b.uncached();
         assert!(u2 > u1, "print2 must advance uncached");
         let _ = b

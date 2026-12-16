@@ -1,6 +1,8 @@
 //! Budgeted interpreter values and TLC name interning
 use super::{Build, Data, Expand, View};
-use crate::{Atom, Budget, Dom, Fault, Interner, Items, Lazy, R, Value, finite, lazy_len};
+use crate::{
+    Atom, Budget, Dom, Fault, Interner, Items, Lazy, R, Value, finite, fun_sorted, lazy_len,
+};
 use std::cmp::Ordering;
 
 impl Data for Value {
@@ -56,13 +58,13 @@ impl Build<Value> for Reader<'_> {
     }
     fn set(&self, xs: Vec<Value>) -> R<Value> {
         // TLC wraps the complete decoded array, so no ValueVec grows
-        Value::set_unsized(xs, self.budget, true)
+        Ok(Value::set_sorted(self.budget.items(xs)?))
     }
     fn record(&self, fields: Vec<(Atom, Value)>) -> R<Value> {
         Value::rec(fields, self.budget)
     }
     fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {
-        Value::fun(kv, Dom::Listed, self.budget)
+        fun_sorted(kv, Dom::Listed, self.budget)
     }
     fn listed(&self, v: &Value) -> R<Value> {
         Ok(Value::Set(v.members(self.budget)?))

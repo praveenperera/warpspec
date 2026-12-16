@@ -889,7 +889,7 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
     svg_elem_checked(e, b, &|_| Ok(()))
 }
 
-/// Render an SVG element after checking the order of each attribute record
+/// Render an SVG element after checking the order of attribute and child records
 pub fn svg_elem_checked(
     e: &Value,
     b: Budget<'_>,
@@ -922,6 +922,11 @@ pub fn svg_elem_checked(
     out.push('>');
     let text_at = out.len();
     let children = get("children")?;
+    // SVG snapshots a child record's values in field order. A tuple
+    // already fixes the order, regardless of the records in its slots
+    if matches!(children, Value::Rec(fs, _) if fs.len() > 1) {
+        check_order(children)?;
+    }
     let entries = children.snapshot(b)?.ok_or_else(|| {
         bad(format!(
             "the children {children} are not a tuple or function"

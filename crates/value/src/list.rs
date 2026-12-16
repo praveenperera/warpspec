@@ -584,6 +584,8 @@ impl OrderLog {
 enum EntryOrder {
     Unbuilt,
     Normalized,
+    // the trace supplies TLC's normalized order when storage only knows text order
+    Observed(Vec<usize>),
     Unsortable(crate::DeferredFault),
     Insertion {
         slots: Vec<usize>,
@@ -599,6 +601,9 @@ impl<T> List<T> {
                 if normalized.get() {
                     target.mark_normalized(None);
                 }
+            }
+            Some(EntryOrder::Observed(slots)) => {
+                target.retain_observed(InsertionOrder(b.vec_of(slots)?))
             }
             Some(EntryOrder::Unsortable(f)) => target.defer_sort(f.clone()),
             Some(EntryOrder::Normalized) => target.retain_normalized_order(),
@@ -656,11 +661,29 @@ impl<T> List<T> {
         );
     }
 
+    pub(crate) fn retain_observed(&self, InsertionOrder(slots): InsertionOrder) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert_eq!(self.len(), slots.len());
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Observed(slots)))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn has_observed_order(&self) -> bool {
+        matches!(
+            self.header().order.get().map(Box::as_ref),
+            Some(EntryOrder::Observed(_))
+        )
+    }
+
     // normalization hides the original slots but preserves the evidence of field order
     pub(crate) fn tracks_order(&self) -> bool {
         matches!(
             self.header().order.get().map(Box::as_ref),
-            Some(EntryOrder::Insertion { .. } | EntryOrder::Normalized)
+            Some(EntryOrder::Insertion { .. } | EntryOrder::Normalized | EntryOrder::Observed(_))
         )
     }
 
@@ -674,8 +697,17 @@ impl<T> List<T> {
         );
     }
 
+    // even a normalized insertion can revert at the end of a speculative comparison
+    pub(crate) fn has_mutable_order(&self) -> bool {
+        matches!(
+            self.header().order.get().map(Box::as_ref),
+            Some(EntryOrder::Insertion { .. })
+        )
+    }
+
     pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
         match self.header().order.get()?.as_ref() {
+            EntryOrder::Observed(slots) => Some(slots),
             EntryOrder::Insertion { slots, normalized } if !normalized.get() => Some(slots),
             _ => None,
         }

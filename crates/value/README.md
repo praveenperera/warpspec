@@ -43,6 +43,10 @@ formatting. SVG requires a record for each element and reads attributes in
 snapshot order. `Value::tuple_items` converts an empty record to an empty
 tuple without changing the original record.
 
+The CBOR decoder keeps the order from TLC's duplicate check for set
+members and function keys. It moves each value with its key. Repeating the
+comparison in reverse can fail for a tuple and a longer record.
+
 Use `Value::to_fcn_rcd` for Java operators that convert arguments to
 functions. It materializes lazy functions and normalizes records in place.
 An insertion-ordered function keeps its order. `Value::snapshot` reads the

@@ -105,7 +105,11 @@ pub enum Met {
     /// TLC raises it where the interpreter met it, with this exit code, which the compiled
     /// pipeline's error must exit with too, and closes with these totals, which an error the
     /// compiled pipeline agrees with closes with too
-    Raised { exit: u8, totals: Option<BfsTotals> },
+    Raised {
+        exit: u8,
+        totals: Option<BfsTotals>,
+        startup: Vec<String>,
+    },
     /// TLC may raise it later or not at all (`Stop::MaybeEval`), so any error or stop of the
     /// compiled pipeline agrees with it
     Maybe,
@@ -986,7 +990,9 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
         (Verdict::Stopped(_), _) => true,
         // a value the compiled encoding cannot hold is no answer of TLC's, and stops the check
         (Verdict::EncodingLimit(_), _) | (Verdict::Error(_), Met::Maybe) => true,
-        (Verdict::Error(_), Met::Raised { exit, totals }) if v.exit_code(report.mode) == *exit => {
+        (Verdict::Error(_), Met::Raised { exit, totals, .. })
+            if v.exit_code(report.mode) == *exit =>
+        {
             // tier 0 stopped where TLC stops, so its totals are TLC's closing ones, where the
             // compiled search's are a snapshot from before the failing level
             if let Some(t) = *totals {
@@ -996,6 +1002,18 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
         }
         _ => false,
     };
+    // a rejected run may have printed past the interpreter's startup failure
+    if (!agrees || matches!(v, Verdict::Stopped(_)))
+        && let Met::Raised { startup, .. } = &met.met
+    {
+        report.startup_prints = report
+            .prints
+            .iter()
+            .take(report.startup_prints)
+            .zip(startup)
+            .take_while(|(a, b)| a == b)
+            .count();
+    }
     if agrees {
         return Agreement::Agrees(v);
     }
@@ -1663,7 +1681,11 @@ fn run(
         {
             t.handed = Some(Handed {
                 message: error_message(&r.verdict),
-                met: Met::Raised { exit, totals },
+                met: Met::Raised {
+                    exit,
+                    totals,
+                    startup: print_lines(&r.prints[..r.startup_prints.min(r.prints.len())]),
+                },
             });
         }
         return Ok(None);
@@ -2351,9 +2373,11 @@ mod tests {
                 met: Met::Raised {
                     exit: 75,
                     totals: None,
+                    startup: vec!["before".into()],
                 },
             }),
         });
+        draft.set_startup_prints(vec!["before".into(), "disputed".into()]);
         draft.trace = Some(serde_json::json!([{"state": 1, "vars": {"x": 0}}]));
         draft.lasso_trace = Some(serde_json::json!({"stem": [], "cycle": []}));
         draft.trace_text = Some("Error: Invariant Inv is violated.\nState 1:\nx = 0".into());
@@ -2378,6 +2402,7 @@ mod tests {
             verdict,
             Agreement::Disputed(Verdict::Stopped(ref s)) if s.kind == StopKind::Runner
         ));
+        assert_eq!(draft.prints, ["before"]);
         assert!(draft.trace.is_none());
         assert!(draft.lasso_trace.is_none());
         assert!(draft.trace_text.is_none());

@@ -14,8 +14,8 @@ fn spec(body: &str) -> String {
 
 /// Each TLC 2.19 stops: exit 75 on the initial state, or 76 on the successor for the
 /// record field. The empty interval reaches the function's domain through a state variable,
-/// a quantifier, a function value, `CHOOSE` or a record field, or the interval-domain
-/// function itself sits in a set, where the encoding drops whether it is one
+/// a quantifier, a function value, `CHOOSE` or a record field. A singleton set
+/// that holds the function itself preserves its form
 #[test]
 fn a_dropped_interval_form_never_passes() {
     for (what, body) in [
@@ -39,13 +39,18 @@ fn a_dropped_interval_form_never_passes() {
             "record field switching to an interval",
             "VARIABLES x, r\nInit == x = 0 /\\ r = [f |-> {}]\nNext == x' = 1 /\\ r' = [f |-> 2..1]\nInv == [i \\in r.f |-> 0] \\notin [a: {0}]",
         ),
-        (
-            "interval-domain function in a stored set",
-            "VARIABLES f\nInit == f = {[i \\in 2..1 |-> 0]}\nNext == f' = f\nInv == \\A x \\in f : x \\notin [a: {0}]",
-        ),
     ] {
         assert_verdict(what, &spec(body), CFG, &[], Verdict::Refused);
     }
+    assert_verdict(
+        "interval-domain function in a stored set",
+        &spec(
+            "VARIABLES f\nInit == f = {[i \\in 2..1 |-> 0]}\nNext == f' = f\nInv == \\A x \\in f : x \\notin [a: {0}]",
+        ),
+        CFG,
+        &[],
+        Verdict::ErrorTrace(75, "f", &["{<<>>}"]),
+    );
 }
 
 /// Copying an interval-domain function one variable further per step reaches the invariant

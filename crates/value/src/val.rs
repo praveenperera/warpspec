@@ -475,6 +475,11 @@ impl<T> Items<T> {
         self.0.copy_order_to(&updated.0, b)?;
         Ok(updated)
     }
+    /// Whether the trace supplied the order of these entries after normalization
+    pub fn has_observed_order(&self) -> bool {
+        self.0.has_observed_order()
+    }
+
     /// Iterate in TLC snapshot order without normalizing the shared entries
     pub fn snapshot_iter(&self) -> impl ExactSizeIterator<Item = &T> {
         let order = self.0.insertion_order();
