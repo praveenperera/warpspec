@@ -399,6 +399,16 @@ impl<'p> Memo<'p> {
     }
 }
 
+/// Which values a machine keeps of one global operator between evaluations, as the load
+/// decided once for every machine of the run; each machine's [`OpCache`] holds the values
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CachePlan {
+    /// Whether it is an INSTANCE substitution's definition that keeps its value ([`SubstMemo`])
+    pub(crate) subst: bool,
+    /// The state variables a state-level definition's kept value is keyed by ([`StateMemo`])
+    pub(crate) state_memo: Option<Vec<VarId>>,
+}
+
 /// What the machine keeps of one global operator between evaluations, beside its resolved
 /// definition, which holds none of it
 #[derive(Debug, Default)]
@@ -412,6 +422,18 @@ pub(crate) struct OpCache {
     pub(crate) state_memo: Option<StateMemo>,
     /// The domain sets evaluated once for a constant recursive function definition
     pub(crate) rec_dom: RefCell<Option<Vec<Value>>>,
+}
+
+impl OpCache {
+    /// An empty cache of the shape `plan` gives
+    pub(crate) fn of(plan: &CachePlan) -> Self {
+        OpCache {
+            memo: RefCell::new(None),
+            subst: plan.subst.then(SubstMemo::default),
+            state_memo: plan.state_memo.clone().map(StateMemo::new),
+            rec_dom: RefCell::new(None),
+        }
+    }
 }
 
 /// The values an INSTANCE substitution's definition keeps, one computed unprimed and one
@@ -790,7 +812,7 @@ pub(crate) struct Machine<'p> {
     /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
     pub prints: RefCell<Vec<Vec<String>>>,
     /// What the machine may do outside its evaluation, fixed when it is made
-    pub(crate) authority: crate::capability::Authority,
+    pub(crate) authority: crate::capability::Authority<'p>,
     /// TLC's registers, which TLCSet writes and TLCGet reads
     pub regs: RefCell<HashMap<Register, Value>>,
     /// The registers once Init's states were all checked: TLC computes them on its main
@@ -1056,7 +1078,7 @@ impl<'p> Machine<'p> {
     /// passes and short of the memory `memory` lets the check hold
     pub(crate) fn with_limits(
         prog: &'p Program,
-        authority: crate::capability::Authority,
+        authority: crate::capability::Authority<'p>,
         cutoff: Cutoff,
         memory: MemoryLimit,
         stack: usize,
@@ -1445,7 +1467,7 @@ impl<'p> Machine<'p> {
 
     fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         match &e.kind {
-            ExprKind::Lit(l) => Ok(value::literal(l)),
+            ExprKind::Lit(l) => Ok(self.prog.literal(l)),
             ExprKind::Const(c) => Ok(self.prog.constant(*c).clone()),
             ExprKind::EvalError(m) => Err(Fault::eval(m.to_string())),
             ExprKind::Unsupported(m) => Err(Fault::unsupported(m.to_string())),
@@ -1650,7 +1672,7 @@ impl<'p> Machine<'p> {
             ExprKind::Record(fs) => {
                 let fs = fs
                     .iter()
-                    .map(|(a, x)| Ok((a.clone(), self.eval(x, env, cx)?)))
+                    .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
                 Value::rec(fs, self.budget())
             }
@@ -1658,7 +1680,7 @@ impl<'p> Machine<'p> {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
                 let fs = fs
                     .iter()
-                    .map(|(a, x)| Ok((a.clone(), self.eval(x, env, cx)?)))
+                    .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
                 Ok(Value::Lazy(LazySet::new(Lazy::RecSet(fs))))
             }
@@ -1672,6 +1694,7 @@ impl<'p> Machine<'p> {
                 }
             }
             ExprKind::Field(r, a) => {
+                let a = self.prog.atom(*a);
                 let rv = match &r.kind {
                     // one field of a record the Java builds, whose order it then never shows
                     ExprKind::Builtin(BuiltinId::Java(op), args)
@@ -2841,20 +2864,44 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
-    /// IOUtils constructs ENV in its static initializer on the first method call
-    pub(crate) fn initialize_io_utils(&self) {
-        if !self.environment_loaded.replace(true) {
-            let interner = &self.prog.interner;
-            match warpspec_sema::order::io_environment(&[]) {
-                Ok(entries) => {
-                    for (key, value) in entries {
-                        interner.atom(&key);
-                        interner.atom(&value);
-                    }
-                }
-                Err(reason) => interner.unknown_environment(reason),
-            }
+    /// Whether IOUtils has read its environment in this machine
+    pub(crate) fn io_utils_initialized(&self) -> bool {
+        self.environment_loaded.get()
+    }
+
+    /// Starts this machine where another of the same run left IOUtils: initialized there, its
+    /// environment's names are already among those this machine's interner was seeded with
+    pub(crate) fn thaw_io_utils(&self, initialized: bool) {
+        self.environment_loaded.set(initialized);
+    }
+
+    /// IOUtils constructs ENV in its static initializer on the first method call, interning
+    /// every variable's name and value. The environment comes from the run's host where the
+    /// machine is live, from the inputs a recorded run was given, and nowhere else: a machine
+    /// that may not read the host refuses rather than initialize IOUtils without it
+    pub(crate) fn initialize_io_utils(&self) -> R<()> {
+        if self.environment_loaded.get() {
+            return Ok(());
         }
+        let Some(env) = self.authority.environment() else {
+            return Err(Fault::unsupported(
+                "IOUtils reading the environment as it initializes, in an evaluation that \
+                 may not read the host",
+            ));
+        };
+        let vars = env.all();
+        self.environment_loaded.set(true);
+        let interner = &self.prog.interner;
+        match vars.and_then(|vars| warpspec_sema::order::io_environment_of(vars, &[])) {
+            Ok(entries) => {
+                for (key, value) in entries {
+                    interner.atom(&key);
+                    interner.atom(&value);
+                }
+            }
+            Err(reason) => interner.unknown_environment(reason),
+        }
+        Ok(())
     }
 
     /// A replaced name resolves to the definition even when its target already holds a value
@@ -2865,8 +2912,7 @@ impl<'p> Machine<'p> {
             op.body.kind,
             ExprKind::Builtin(BuiltinId::Java(JavaNative::IoEnv), _)
         ) {
-            self.initialize_io_utils();
-            return Ok(());
+            return self.initialize_io_utils();
         }
         if !op.rec_fn {
             return match slot {
@@ -3682,7 +3728,7 @@ impl<'p> Machine<'p> {
             let keys = path
                 .iter()
                 .map(|el| match el {
-                    PathEl::Field(a) => Ok(Value::Str(a.clone())),
+                    PathEl::Field(a) => Ok(Value::Str(self.prog.atom(*a).clone())),
                     PathEl::Idx(ix) => {
                         let vs = ix
                             .iter()

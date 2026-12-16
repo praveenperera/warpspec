@@ -11,6 +11,7 @@ use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use univ::Value;
 use warpspec_sema::STANDARD_OPS;
 use warpspec_sema::evaluation::{DefinitionSlot, Startup as Retention};
@@ -24,10 +25,10 @@ use warpspec_syntax::resolved::Level;
 /// module-scoped override replaced it (`cfg_written`), else `g.cfg_def(n)`
 pub(crate) fn cfg_def_written<'a>(
     g: &Gen<'a>,
-    cfg_written: &'a HashMap<String, Rc<Def>>,
+    cfg_written: &'a HashMap<String, Arc<Def>>,
     n: &str,
 ) -> Option<&'a Def> {
-    cfg_written.get(n).map(Rc::as_ref).or_else(|| g.cfg_def(n))
+    cfg_written.get(n).map(Arc::as_ref).or_else(|| g.cfg_def(n))
 }
 
 /// Checks the cfg's INVARIANTs as TLC does first of all the cfg's names
@@ -38,7 +39,7 @@ pub(crate) fn cfg_def_written<'a>(
 pub(crate) fn check_invariants(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     levels: &HashMap<String, Level>,
     startup: &StartupScope<'_>,
     held: &HashMap<String, cfg::Value>,
@@ -61,7 +62,7 @@ pub(crate) fn check_invariants(
             act::CfgBinding::Undefined => {
                 return Err(undefined_in_cfg("INVARIANT", n));
             }
-            act::CfgBinding::Def(d) => cfg_written.get(n).map(Rc::as_ref).unwrap_or(d),
+            act::CfgBinding::Def(d) => cfg_written.get(n).map(Arc::as_ref).unwrap_or(d),
         };
         if !d.params.is_empty() {
             return Err(config_error(format!(
@@ -90,7 +91,7 @@ pub(crate) fn check_invariants(
 pub(crate) fn check_init_next(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup: &StartupScope<'_>,
 ) -> Result<()> {
     for (what, kind, n) in [
@@ -204,7 +205,7 @@ pub(crate) fn missing_next(cfg: &cfg::Base) -> color_eyre::Report {
 pub(crate) fn check_constraints(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup: &StartupScope<'_>,
 ) -> Result<()> {
     let value = |n: &str| cfg.constants.iter().find(|(c, _)| c == n).map(|(_, v)| v);
@@ -223,7 +224,7 @@ pub(crate) fn check_constraints(
                 act::CfgBinding::Skipped(m) => {
                     bail!("{what} {n}: defined in module {m}, which the generator skips");
                 }
-                act::CfgBinding::Def(d) => Some(cfg_written.get(n).map(Rc::as_ref).unwrap_or(d)),
+                act::CfgBinding::Def(d) => Some(cfg_written.get(n).map(Arc::as_ref).unwrap_or(d)),
                 act::CfgBinding::Undefined => None,
             };
             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
@@ -255,7 +256,7 @@ pub(crate) fn check_constraints(
 pub(crate) fn check_tableau(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup_true: &HashSet<&str>,
     spec_temporal: &[SpecTemporal],
     skip_liveness: bool,
@@ -280,7 +281,7 @@ pub(crate) fn check_tableau(
 fn tableau(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup_true: &HashSet<&str>,
     spec_temporal: &[SpecTemporal],
     skip_liveness: bool,
@@ -362,7 +363,7 @@ fn tableau(
 pub(crate) fn temporal_properties<'a>(
     g: &Gen<'a>,
     cfg: &'a cfg::Base,
-    cfg_written: &'a HashMap<String, Rc<Def>>,
+    cfg_written: &'a HashMap<String, Arc<Def>>,
     startup_true: &HashSet<&str>,
 ) -> Vec<(&'a String, &'a Def)> {
     cfg.properties
@@ -561,7 +562,7 @@ pub(crate) fn checked_names(cfg: &cfg::Base) -> HashMap<String, Ast> {
 /// state, else its body; none for an undefined one
 pub(crate) fn checked<'a>(
     g: &Gen<'a>,
-    cfg_written: &'a HashMap<String, Rc<Def>>,
+    cfg_written: &'a HashMap<String, Arc<Def>>,
     named: &'a HashMap<String, Ast>,
     n: &str,
 ) -> Option<&'a Ast> {
@@ -793,7 +794,7 @@ impl StartupScope<'_> {
 pub(crate) fn check_properties<'c>(
     g: &Gen,
     cfg: &'c cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup: &StartupScope<'_>,
     held: &HashMap<String, cfg::Value>,
     skip_liveness: bool,
@@ -1432,7 +1433,7 @@ fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_onl
 /// The original action scope for replaying startup draws before the ASSUMEs
 pub(crate) struct ReplayActions<'a> {
     pub(crate) cfg: &'a cfg::Base,
-    pub(crate) written: &'a HashMap<String, Rc<Def>>,
+    pub(crate) written: &'a HashMap<String, Arc<Def>>,
     pub(crate) root_overridden: &'a HashSet<String>,
     pub(crate) builtin_substs: &'a HashSet<String>,
 }

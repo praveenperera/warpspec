@@ -1433,7 +1433,7 @@ mod tests {
         };
         let m = Machine::with_limits(
             &prog,
-            crate::capability::grant(crate::capability::Recorded),
+            crate::capability::grant(crate::capability::Recorded::default()),
             cutoff,
             MemoryLimit::default(),
             8 * 1024 * 1024,

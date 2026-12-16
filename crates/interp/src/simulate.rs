@@ -118,9 +118,9 @@ impl Rng {
 }
 
 /// Runs random-walk simulation on `prog`.
-pub(crate) fn run(
-    prog: &Program,
-    authority: crate::capability::Authority,
+pub(crate) fn run<'p>(
+    prog: &'p Program,
+    authority: crate::capability::Authority<'p>,
     sim: &SimOptions,
     limits: Limits,
     stack: usize,
@@ -1182,12 +1182,12 @@ mod tests {
             &path.with_extension("tla"),
             &path.with_extension("cfg"),
             &Options::default(),
-            LoadMode::Simulate,
+            LoadMode::Simulate { seed: None },
         )
         .unwrap();
         let m = Machine::with_limits(
             &prog,
-            crate::capability::grant(crate::capability::Recorded),
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             crate::eval::stack_for(None),

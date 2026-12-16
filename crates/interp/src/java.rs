@@ -25,6 +25,7 @@ use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
     let_frame, lookup, push,
 };
+use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
 use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
@@ -34,7 +35,6 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSl
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_value::file::{self, FileWas, Update};
 use warpspec_value::memory::admit_hashmap_insert;
-warpspec_abi::effect_io!();
 
 /// Whether a file operation still needs permission to change the world
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,11 +69,8 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
     fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String>;
 }
 
-/// The enclosing check owns external effects. Without an owner no world effect can run
-pub type EffectPolicy = Option<std::sync::Arc<dyn EffectObserver>>;
-
-use warpspec_sema::overrides::EnvironmentInit;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
+use warpspec_sema::overrides::{EnvironmentInit, JavaOverride};
 
 /// The text of the bytes read from `p`, or `op`'s error for bytes that are not UTF-8
 fn utf8(bytes: Vec<u8>, p: &Path, op: &str) -> R<String> {
@@ -83,41 +80,6 @@ fn utf8(bytes: Vec<u8>, p: &Path, op: &str) -> R<String> {
             p.display()
         ))
     })
-}
-
-/// The program Java's launcher runs for `name`: a name with a slash as it is, any other
-/// the first executable file of that name on this process's `PATH`, not the one the
-/// command's environment sets; None where there is none
-fn java_program(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        return Some(PathBuf::from(name));
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path) {
-        // an empty entry is the working directory
-        let f = if dir.as_os_str().is_empty() {
-            PathBuf::from(name)
-        } else {
-            dir.join(name)
-        };
-        if std::fs::metadata(&f).is_ok_and(|m| executable(&m)) {
-            return Some(f);
-        }
-    }
-    None
-}
-
-/// Whether a file Java's launcher finds on `PATH` is one it runs: a file with an execute bit
-#[cfg(unix)]
-fn executable(m: &std::fs::Metadata) -> bool {
-    m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
-}
-
-/// Whether a file Java's launcher finds on `PATH` is one it runs, which elsewhere than Unix
-/// the process operators refuse before they look
-#[cfg(not(unix))]
-fn executable(m: &std::fs::Metadata) -> bool {
-    m.is_file()
 }
 
 /// How much of a Java operator's value its caller takes
@@ -146,80 +108,6 @@ impl Held {
 
 /// How far [`Machine::held`] follows definitions and arguments
 const HELD_DEPTH: u32 = 64;
-
-/// What file `p` holds on disk now
-fn file_was(p: &Path) -> FileWas {
-    if p.is_dir() {
-        return FileWas::Dir;
-    }
-    match std::fs::read(p) {
-        Ok(b) => FileWas::Bytes(b),
-        // a name under a file is missing too, as Java's `File.exists` finds it
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            FileWas::Missing
-        }
-        Err(e) => FileWas::Unreadable(e.to_string()),
-    }
-}
-
-/// Whether `p` leads to something other than a file or a directory: a pipe, socket or
-/// device, whose read takes what it gives from every later reader
-fn is_special(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir())
-}
-
-/// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it leads
-/// nowhere
-fn is_link(p: &Path) -> bool {
-    p.symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-}
-
-/// Whether this user may not open file `p` to write, which Java fails on
-fn write_denied(p: &Path) -> bool {
-    effect_io::probe_write(p).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-}
-
-/// `p` with the part of it that exists spelled canonically, links followed
-fn on_disk(p: &Path) -> PathBuf {
-    let mut base = p.to_path_buf();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(mut c) = base.canonicalize() {
-            for r in rest.iter().rev() {
-                c.push(r);
-            }
-            return c;
-        }
-        match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
-            (Some(f), Some(up)) => {
-                rest.push(f);
-                base = up.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-}
-
-/// The exit value Java's `Process.waitFor` gives
-fn exit_value(s: &std::process::ExitStatus) -> i64 {
-    if let Some(c) = s.code() {
-        return c as i64;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        if let Some(sig) = s.signal() {
-            return 128 + sig as i64;
-        }
-    }
-    -1
-}
 
 impl PendingWrite {
     fn pending(&self) -> file::Write<'_> {
@@ -271,11 +159,17 @@ impl<'p> Machine<'p> {
         taken: Taken,
     ) -> R<Value> {
         match op.reach() {
-            // a machine granted no effects refuses before the operator reads the
-            // environment, a file or a process, whatever stage it is in
-            Reach::Read | Reach::Write | Reach::Process if !self.authority.reaches_world() => {
+            // a machine refuses before the operator reaches the host in a way it may not,
+            // whatever stage it is in
+            Reach::Read if !self.may_read(op) => {
                 return Err(Fault::unsupported(format!(
-                    "{} in an evaluation that may have no effects",
+                    "{} in an evaluation that may not read the host",
+                    op.name()
+                )));
+            }
+            Reach::Write | Reach::Process if self.authority.host().is_none() => {
+                return Err(Fault::unsupported(format!(
+                    "{} in an evaluation that may not change the host",
                     op.name()
                 )));
             }
@@ -289,7 +183,7 @@ impl<'p> Machine<'p> {
             self.result_order(op)?;
         }
         if op.id().environment_init() == Some(EnvironmentInit::BeforeArguments) {
-            self.initialize_io_utils();
+            self.initialize_io_utils()?;
         }
         // the Java of these turns its arguments' errors into its result record, reads
         // its options first, or controls argument evaluation directly
@@ -332,7 +226,7 @@ impl<'p> Machine<'p> {
             })
             .collect::<R<Vec<Value>>>()?;
         if op.id().environment_init() == Some(EnvironmentInit::AfterArguments) {
-            self.initialize_io_utils();
+            self.initialize_io_utils()?;
         }
         match (op, vals.as_slice()) {
             (
@@ -656,19 +550,35 @@ impl<'p> Machine<'p> {
             .map_err(Fault::unsupported)
     }
 
-    fn world_owner(&self, op: JavaNative, what: &str) -> R<&dyn EffectObserver> {
+    /// The run's host, which `op` needs to `what`; refused where this machine may not change it
+    fn host(&self, op: &str, what: &str) -> R<&'p HostServices> {
+        self.authority.host().ok_or_else(|| {
+            Fault::unsupported(format!(
+                "{op} {what}, in an evaluation that may not change the host"
+            ))
+        })
+    }
+
+    /// What the run reads of the host, which `op` needs to `what`; refused where this machine
+    /// may not read it
+    fn reads(&self, op: &str, what: &str) -> R<&HostReads> {
+        self.authority.reads().ok_or_else(|| {
+            Fault::unsupported(format!(
+                "{op} {what}, in an evaluation that may not read the host"
+            ))
+        })
+    }
+
+    /// The host that performs a world effect of `op`, which runs once at startup, never for
+    /// each state nor in a run the caller may discard
+    fn world_host(&self, op: JavaNative, what: &str) -> R<&'p HostServices> {
         if self.stage.get() != Stage::Startup || self.cancellable() {
             return Err(Fault::unsupported(format!(
                 "{} {what}, which cannot run for each state outside ordered evaluation",
                 op.name()
             )));
         }
-        self.authority.owner().ok_or_else(|| {
-            Fault::unsupported(format!(
-                "{} {what}, an effect this speculative interpreter check does not perform",
-                op.name()
-            ))
-        })
+        self.host(&op.name(), what)
     }
 
     fn write_with<T>(
@@ -676,28 +586,53 @@ impl<'p> Machine<'p> {
         op: JavaNative,
         path: &Path,
         shown: &str,
-        mut apply: impl FnMut(WorldWritePermit<'_>) -> R<T>,
+        mut apply: impl FnMut(GrantedWrite<'_>) -> R<T>,
     ) -> R<T> {
-        let owner = self.world_owner(op, &format!("writes {shown}"))?;
+        let host = self.world_host(op, &format!("writes {shown}"))?;
         let mut result = None;
-        owner
-            .write(path, &mut |permit| {
-                self.changed_world.set(true);
-                result = Some(apply(permit));
-            })
-            .map_err(|why| Fault::unsupported(format!("{} writes {shown}, {why}", op.name())))?;
+        host.write(path, &mut |granted| {
+            self.changed_world.set(true);
+            result = Some(apply(granted));
+        })
+        .map_err(|why| Fault::unsupported(format!("{} writes {shown}, {why}", op.name())))?;
         result.ok_or_else(|| Fault::unsupported("missing startup write permit"))?
+    }
+
+    /// The value of the environment variable `name` as the run reads the host; IOUtils interned
+    /// it already
+    fn env_lookup(&self, name: &str) -> R<Option<String>> {
+        let env = self.authority.environment().ok_or_else(|| {
+            Fault::unsupported(format!(
+                "IOUtils!IOEnv reading {name}, in an evaluation that may not read the host"
+            ))
+        })?;
+        env.var(name).map_err(|why| {
+            Fault::unsupported(format!(
+                "IOUtils!IOEnv reading {name} from a captured environment IOUtils cannot read: \
+                 {why}"
+            ))
+        })
+    }
+
+    /// Whether this machine may make `op`'s read: IOEnv reads the run's environment, which a
+    /// recorded run may have been given, and any other read needs the live host
+    fn may_read(&self, op: JavaNative) -> bool {
+        if op.id() == JavaOverride::IoEnv {
+            self.authority.environment().is_some()
+        } else {
+            self.authority.reads().is_some()
+        }
     }
 
     /// A projection from the environment already interned by IOUtils
     fn env_var(&self, name: &Atom) -> R<Value> {
-        let Some(v) = std::env::var_os(name.as_str()) else {
+        let Some(v) = self.env_lookup(name.as_str())? else {
             return Err(Fault::eval(format!(
                 "Attempted to access nonexistent field {} of the record IOEnv",
                 name.as_str()
             )));
         };
-        Ok(Value::Str(self.prog.interner.atom(&v.to_string_lossy())))
+        Ok(Value::Str(self.prog.interner.atom(&v)))
     }
 
     /// DyadicRationals!Reduce as its Java computes it: `p` itself when `gcd(p.num, p.den)` is
@@ -1056,7 +991,7 @@ impl<'p> Machine<'p> {
                 "\"{n}\" \\in DOMAIN IOEnv, a name no environment variable can have"
             )));
         }
-        Ok(std::env::var_os(n).is_some())
+        Ok(self.env_lookup(n)?.is_some())
     }
 
     /// `p` resolved against the working directory as the system resolves it: a `..` steps
@@ -1076,11 +1011,12 @@ impl<'p> Machine<'p> {
                 "{op} of the path {p:?}, spelled empty, with a `.`, an empty name or a trailing slash, which Java resolves otherwise than the interpreter does"
             )));
         }
+        let host = self.reads(op, &format!("resolving {p:?}"))?;
         let raw = Path::new(p);
         let full = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
-            std::path::absolute(raw).unwrap_or_else(|_| raw.to_path_buf())
+            host.absolute(raw)
         };
         let missing = || Fault::eval(format!("{op}: {p}: No such file or directory"));
         let mut cur = PathBuf::new();
@@ -1088,11 +1024,11 @@ impl<'p> Machine<'p> {
             match c {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if cur.is_dir() {
-                        cur = cur.canonicalize().map_err(|_| missing())?;
+                    if host.is_dir(&cur) {
+                        cur = host.canonicalize(&cur).map_err(|_| missing())?;
                     } else {
-                        cur = on_disk(&cur);
-                        if !self.pending_directory(&cur)? {
+                        cur = host.on_disk(&cur);
+                        if !self.pending_directory(host, &cur)? {
                             return Err(missing());
                         }
                     }
@@ -1101,7 +1037,7 @@ impl<'p> Machine<'p> {
                 c => cur.push(c),
             }
         }
-        Ok(on_disk(&cur))
+        Ok(host.on_disk(&cur))
     }
 
     /// Retains the encoded bytes until trace recovery can no longer repeat the write
@@ -1128,10 +1064,14 @@ impl<'p> Machine<'p> {
     /// Checks the destinations while the search memory budget still applies
     pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
         let writes = self.pending_writes.take();
+        if writes.is_empty() {
+            return Ok(PendingWrites(writes));
+        }
+        let host = self.host("a runtime write", "checking where it writes")?;
         file::check_destinations(
             writes.iter().map(PendingWrite::pending),
             &self.memory,
-            effect_io::probe_write,
+            |p| host.probe_write(p),
         )?;
         Ok(PendingWrites(writes))
     }
@@ -1142,22 +1082,23 @@ impl<'p> Machine<'p> {
         let p = self.path(path, short)?;
         // CSV, Json and CBOR writers return TRUE on success, unlike Serialize and IOExec
         if self.stage.get() == Stage::Startup
-            && let Some(owner) = self.authority.owner()
-            && owner.startup_write(&p) == StartupWrite::Committed
+            && let Some(host) = self.authority.host()
+            && host.startup_write(&p) == StartupWrite::Committed
         {
             return Ok(());
         }
-        self.write_with(op, &p, path, |permit| write_bytes(permit, op, &p, data))
+        self.write_with(op, &p, path, |granted| write_bytes(granted, op, &p, data))
     }
 }
 
-fn write_bytes(permit: WorldWritePermit<'_>, op: JavaNative, p: &Path, data: &[u8]) -> R<()> {
+fn write_bytes(granted: GrantedWrite<'_>, op: JavaNative, p: &Path, data: &[u8]) -> R<()> {
+    let host = granted.host();
     let append = matches!(op, JavaNative::CsvWrite | JavaNative::CsvWriteRecord);
     let name = op.name();
     let short = name.rsplit('!').next().unwrap_or(&name);
     if let Some(dir) = p.parent()
         && !dir.as_os_str().is_empty()
-        && !dir.is_dir()
+        && !host.reads().is_dir(dir)
         && append
     {
         return Err(Fault::eval(format!(
@@ -1165,23 +1106,23 @@ fn write_bytes(permit: WorldWritePermit<'_>, op: JavaNative, p: &Path, data: &[u
             p.display()
         )));
     }
-    if p.is_dir() {
+    if host.reads().is_dir(p) {
         return Err(Fault::eval(format!(
             "{short}: {}: is a directory",
             p.display()
         )));
     }
     let mode = if append {
-        effect_io::WriteMode::Append
+        WriteMode::Append
     } else {
-        effect_io::WriteMode::Replace
+        WriteMode::Replace
     };
-    let r = effect_io::write_with_options(permit, p, data, mode, !append);
+    let r = granted.write_bytes(p, data, mode, !append);
     r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
 }
 
 impl<'p> Machine<'p> {
-    /// The bytes [`file_was`] found at `p`, or the error reading them gives
+    /// The bytes [`HostServices::file_was`] found at `p`, or the error reading them gives
     fn bytes_of(&self, p: &Path, was: FileWas, op: &str) -> R<Vec<u8>> {
         match was {
             FileWas::Bytes(b) => Ok(b),
@@ -1202,26 +1143,27 @@ impl<'p> Machine<'p> {
     /// one that may read it more or fewer times than TLC, would take input TLC or the
     /// pipeline after it reads, so tier 0 refuses one before it opens it
     fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
-        if is_special(p) {
+        let host = self.reads(op, &format!("reading {}", p.display()))?;
+        if host.is_special(p) {
             return Err(Fault::unsupported(format!(
                 "{op} reading {}, which is no regular file, so reading it takes what it holds from every later reader",
                 p.display()
             )));
         }
-        file_was(p).overlay(
+        host.file_was(p).overlay(
             p,
             self.pending_writes
                 .borrow()
                 .iter()
                 .map(PendingWrite::pending),
-            file::Identity::lookup,
+            |p| host.identity(p),
         )
     }
 
-    fn pending_directory(&self, p: &Path) -> R<bool> {
+    fn pending_directory(&self, host: &HostReads, p: &Path) -> R<bool> {
         for w in self.pending_writes.borrow().iter() {
             if w.pending()
-                .creates_directory(p, &mut file::Identity::lookup)?
+                .creates_directory(p, &mut |p| host.identity(p))?
             {
                 return Ok(true);
             }
@@ -1495,8 +1437,8 @@ impl<'p> Machine<'p> {
                 argv[0]
             )));
         }
-        let owner = self.world_owner(op, &format!("runs {}", argv.join(" ")))?;
-        let Some(program) = java_program(&argv[0]) else {
+        let host = self.world_host(op, &format!("runs {}", argv.join(" ")))?;
+        let Some(program) = host.program(&argv[0]) else {
             return Err(Fault::eval(format!(
                 "{short}: Cannot run program \"{}\": error=2, No such file or directory",
                 argv[0]
@@ -1507,28 +1449,16 @@ impl<'p> Machine<'p> {
             .into_iter()
             .map(|(k, v)| (k.into(), Some(v.into())))
             .collect();
-        let mut result = None;
-        owner
-            .process(&mut |permit| {
-                self.changed_world.set(true);
-                result = Some(effect_io::process(
-                    permit,
-                    effect_io::Process {
-                        program: program.as_os_str(),
-                        args: &args,
-                        env: &env,
-                        cwd: None,
-                    },
-                ));
+        let out = host
+            .run(program.as_os_str(), &args, &env, &mut || {
+                self.changed_world.set(true)
             })
-            .map_err(Fault::unsupported)?;
-        let out = result
-            .ok_or_else(|| Fault::unsupported("missing process permit"))?
+            .map_err(Fault::unsupported)?
             .map_err(|e| {
                 Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0]))
             })?;
         self.exec_record(
-            exit_value(&out.status),
+            out.exit,
             &String::from_utf8_lossy(&out.stdout),
             &String::from_utf8_lossy(&out.stderr),
         )
@@ -1653,20 +1583,21 @@ impl<'p> Machine<'p> {
             Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        self.write_with(op, &p, path, |permit| {
-            self.serialize_file(permit, &p, path, payload, has, failed)
+        self.write_with(op, &p, path, |granted| {
+            self.serialize_file(granted, &p, path, payload, has, failed)
         })
     }
 
     fn serialize_file(
         &self,
-        permit: WorldWritePermit<'_>,
+        granted: GrantedWrite<'_>,
         p: &Path,
         path: &str,
         payload: &str,
         has: impl Fn(&str) -> bool,
         failed: impl Fn(String) -> R<Value>,
     ) -> R<Value> {
+        let host = granted.host();
         // Java writes without reading what was there, where reading a pipe would take it
         let was = self.read_was(p, "Serialize")?;
         let is_dir = was == FileWas::Dir;
@@ -1676,13 +1607,13 @@ impl<'p> Machine<'p> {
         let whole = has("TRUNCATE_EXISTING") || has("APPEND");
         let prior = match was {
             // CREATE_NEW finds the link itself and makes nothing where it leads
-            FileWas::Missing if has("CREATE_NEW") && is_link(p) => {
+            FileWas::Missing if has("CREATE_NEW") && host.reads().is_link(p) => {
                 return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
             }
             FileWas::Missing => None,
             FileWas::Dir => Some(Vec::new()),
             FileWas::Bytes(b) => Some(b),
-            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || write_denied(p) => {
+            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || host.write_denied(p) => {
                 Some(Vec::new())
             }
             FileWas::Unreadable(e) => {
@@ -1694,7 +1625,7 @@ impl<'p> Machine<'p> {
         };
         let missing_dir = p
             .parent()
-            .is_some_and(|d| !d.as_os_str().is_empty() && !d.is_dir());
+            .is_some_and(|d| !d.as_os_str().is_empty() && !host.reads().is_dir(d));
         match &prior {
             None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
                 return failed(format!("java.nio.file.NoSuchFileException: {path}"));
@@ -1708,7 +1639,7 @@ impl<'p> Machine<'p> {
                 ));
             }
             // a file this user may not write, which Java opens and fails on
-            Some(_) if write_denied(p) => {
+            Some(_) if host.write_denied(p) => {
                 return failed(format!("java.nio.file.AccessDeniedException: {path}"));
             }
             _ => {}
@@ -1724,11 +1655,11 @@ impl<'p> Machine<'p> {
             _ => (bytes.to_vec(), false),
         };
         let mode = if append {
-            effect_io::WriteMode::Append
+            WriteMode::Append
         } else {
-            effect_io::WriteMode::Replace
+            WriteMode::Replace
         };
-        let r = effect_io::write_with_options(permit, p, &data, mode, false);
+        let r = granted.write_bytes(p, &data, mode, false);
         r.map_err(|e| Fault::unsupported(format!("Serialize: {}: {e}", p.display())))?;
         self.exec_record(0, "Finish writing to the file with success!", "")
     }
@@ -1933,18 +1864,20 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::Record(fs) => fs
                 .iter()
-                .find(|(n, _)| n == field)
+                .find(|(n, _)| self.prog.atom(*n) == field)
                 .map_or(Held::Unknown, |(_, x)| self.held(x, env, depth + 1)),
             ExprKind::Except(base, ups) => {
                 for (path, x) in ups.iter().rev() {
                     match path.as_slice() {
-                        [PathEl::Field(f)] if f == field => {
+                        [PathEl::Field(f)] if self.prog.atom(*f) == field => {
                             // the new value is in a frame of its own, `@`, which is the old
                             // value, whose form is not followed
                             let at = push(env, vec![Binding::Val(Value::TRUE)]);
                             return self.held(x, &at, depth + 1);
                         }
-                        [PathEl::Field(f), ..] if f == field => return Held::Unknown,
+                        [PathEl::Field(f), ..] if self.prog.atom(*f) == field => {
+                            return Held::Unknown;
+                        }
                         [PathEl::Field(_), ..] => {}
                         _ => return Held::Unknown,
                     }
@@ -1985,7 +1918,7 @@ impl<'p> Machine<'p> {
     /// evaluating `exp` raises a TLC evaluation/module/assert error whose message equals `err`.
     fn assert_error(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let want = match &args[0].kind {
-            ExprKind::Lit(Literal::Str(s)) => s,
+            ExprKind::Lit(Literal::Str(s)) => self.prog.atom(*s),
             _ => {
                 return Err(Fault::eval(
                     "In computing AssertError, a non-string literal expression was used as the err of an AssertError(err, exp).",

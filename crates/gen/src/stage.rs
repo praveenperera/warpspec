@@ -24,6 +24,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_lir::ir::ArenaFn;
 use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole, PathEl};
@@ -27561,7 +27562,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// `LET defs IN body`
     #[inline(never)]
-    fn ev_let(&self, cx: &mut Cx, env: &Env<'a>, defs: &'a [Rc<Def>], body: &'a Ast) -> R<V> {
+    fn ev_let(&self, cx: &mut Cx, env: &Env<'a>, defs: &'a [Arc<Def>], body: &'a Ast) -> R<V> {
         let env2 = self.bind_let(env, defs);
         self.passing().ev(cx, &env2, body)
     }
@@ -33484,17 +33485,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(acc)
     }
 
-    pub fn bind_let(&self, env: &Env<'a>, defs: &'a [Rc<Def>]) -> Env<'a> {
+    pub fn bind_let(&self, env: &Env<'a>, defs: &'a [Arc<Def>]) -> Env<'a> {
         self.bind_let_from(env, defs, LazyFrom::Expr)
     }
 
     /// Binds a `LET` walked as an action, whose zero-arg definitions re-evaluate volatile
     /// register reads and effects at each use (matching TLC's `getNextStates`)
-    pub fn bind_action_let(&self, env: &Env<'a>, defs: &'a [Rc<Def>]) -> Env<'a> {
+    pub fn bind_action_let(&self, env: &Env<'a>, defs: &'a [Arc<Def>]) -> Env<'a> {
         self.bind_let_from(env, defs, LazyFrom::ActionLet)
     }
 
-    fn bind_let_from(&self, env: &Env<'a>, defs: &'a [Rc<Def>], from: LazyFrom) -> Env<'a> {
+    fn bind_let_from(&self, env: &Env<'a>, defs: &'a [Arc<Def>], from: LazyFrom) -> Env<'a> {
         let mut env2 = env.clone();
         for d in defs {
             if d.in_recursive {

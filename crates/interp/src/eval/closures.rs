@@ -412,7 +412,7 @@ mod tests {
             &path.with_extension("tla"),
             &path.with_extension("cfg"),
             &Options::default(),
-            LoadMode::Simulate,
+            LoadMode::Simulate { seed: None },
         )
         .unwrap()
     }
@@ -439,7 +439,7 @@ mod tests {
         let prog = sim_closures();
         let m = Machine::with_limits(
             &prog,
-            crate::capability::grant(crate::capability::Recorded),
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             stack_for(None),
@@ -476,7 +476,7 @@ mod tests {
         };
         let m = Machine::with_limits(
             &prog,
-            crate::capability::grant(crate::capability::Recorded),
+            crate::capability::grant(crate::capability::Recorded::default()),
             cutoff,
             Default::default(),
             stack_for(None),
@@ -502,7 +502,7 @@ mod tests {
         let prog = sim_closures();
         let mut m = Machine::with_limits(
             &prog,
-            crate::capability::grant(crate::capability::Recorded),
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             stack_for(None),

@@ -9,14 +9,16 @@
 //! [`ExprKind::EvalError`], which fail only when evaluated, as TLC fails only on the branch it
 //! takes, so an unused definition or a dead branch holding one never changes a verdict
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Index;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::evaluation::Startup;
-use crate::order::Atom;
+use crate::order::Interner;
 use crate::overrides::{BagCheck, JavaOverride, OverrideEffect};
 
 /// The identity of one resolved expression node, unique in the process for as long as it runs
@@ -40,6 +42,83 @@ impl ExprId {
     /// The id as a number, for display and stable sorting
     pub fn get(self) -> u64 {
         self.0.get()
+    }
+}
+
+/// A string the spec states, a literal or a record field, by its place in the program's
+/// [`Names`]
+///
+/// The tree holds no interner's atom, so it belongs to no one machine and moves between
+/// threads: an engine maps each name to its own interner's atom once, where it starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Name(u32);
+
+impl Name {
+    /// The name's position in its table
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// The strings a resolved program states, each once, by [`Name`]
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    texts: Vec<Box<str>>,
+    ids: HashMap<Box<str>, Name>,
+}
+
+impl Names {
+    /// The text of `name`
+    pub fn text(&self, name: Name) -> &str {
+        &self.texts[name.index()]
+    }
+
+    /// Every name's text, by [`Name`]
+    pub fn texts(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.texts.iter().map(|t| &**t)
+    }
+
+    /// How many names the program states
+    pub fn len(&self) -> usize {
+        self.texts.len()
+    }
+
+    /// Whether the program states no string
+    pub fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+
+    /// The name of `text`, if the program states it
+    pub fn get(&self, text: &str) -> Option<Name> {
+        self.ids.get(text).copied()
+    }
+
+    fn name(&mut self, text: &str) -> Name {
+        if let Some(&n) = self.ids.get(text) {
+            return n;
+        }
+        let n = Name(u32::try_from(self.texts.len()).expect("more than u32::MAX names"));
+        self.texts.push(text.into());
+        self.ids.insert(text.into(), n);
+        n
+    }
+}
+
+/// The [`Names`] a load records as it resolves, through a shared reference
+#[derive(Debug, Default)]
+pub struct NameTable(RefCell<Names>);
+
+impl NameTable {
+    /// The name of `text`, interned in `interner` as TLC interns the string where the parser
+    /// meets it, so the interner's order is the one TLC's would have
+    pub fn name(&self, interner: &Interner, text: &str) -> Name {
+        interner.atom(text);
+        self.0.borrow_mut().name(text)
+    }
+
+    /// The names recorded so far, for the resolved program to keep
+    pub fn recorded(&self) -> Names {
+        self.0.borrow().clone()
     }
 }
 
@@ -127,7 +206,7 @@ pub struct LocalSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Literal {
     Int(i64),
-    Str(Atom),
+    Str(Name),
     Bool(bool),
 }
 
@@ -543,7 +622,7 @@ pub struct Lambda {
 #[derive(Debug)]
 pub enum PathEl {
     Idx(Vec<Expr>),
-    Field(Atom),
+    Field(Name),
 }
 
 /// A variable of an instantiated module that an `ENABLED` the module states primes as a
@@ -594,7 +673,7 @@ impl Expr {
 
     /// A node that fails, where evaluated, with an evaluation the engines do not perform
     pub fn unsupported(why: impl Into<String>) -> Self {
-        Expr::new(ExprKind::Unsupported(Rc::from(why.into())))
+        Expr::new(ExprKind::Unsupported(Arc::from(why.into())))
     }
 
     /// A Boolean literal
@@ -628,9 +707,9 @@ pub enum ExprKind {
     /// A construct TLC always stops on with an evaluation error (such as an unbounded CHOOSE
     /// or quantifier), which TLC catches and ignores if it only appears in an unused startup
     /// definition
-    EvalError(Rc<str>),
+    EvalError(Arc<str>),
     /// A construct no engine evaluates, with why
-    Unsupported(Rc<str>),
+    Unsupported(Arc<str>),
     Local(LocalSlot),
     /// `L :: e`, kept so `processConfigProps` and the liveness translator see TLC's
     /// `LabelNode`
@@ -649,7 +728,7 @@ pub enum ExprKind {
     /// A LET operator, an operator parameter or a LAMBDA applied
     CallLocal(LocalSlot, Vec<Expr>),
     /// A LAMBDA passed as an argument
-    Lambda(Rc<Lambda>),
+    Lambda(Arc<Lambda>),
     /// A global operator passed as an argument
     OpRef(OpId),
     Builtin(BuiltinId, Vec<Expr>),
@@ -673,12 +752,12 @@ pub enum ExprKind {
     SetMap(Box<Expr>, Vec<Bind>),
     FuncCons(Vec<Bind>, Box<Expr>),
     FuncSet(Box<Expr>, Box<Expr>),
-    Record(Vec<(Atom, Expr)>),
-    RecordSet(Vec<(Atom, Expr)>),
+    Record(Vec<(Name, Expr)>),
+    RecordSet(Vec<(Name, Expr)>),
     /// `[f EXCEPT !path = e, ...]`: each `e` is in a frame of one slot, `@`
     Except(Box<Expr>, Vec<(Vec<PathEl>, Expr)>),
     App(Box<Expr>, Vec<Expr>),
-    Field(Box<Expr>, Atom),
+    Field(Box<Expr>, Name),
     Tuple(Vec<Expr>),
     Product(Vec<Expr>),
     Unchanged(Box<Expr>),
@@ -799,7 +878,7 @@ impl ExprKind {
             | ExprKind::Primed(_)
             | ExprKind::OpRef(_) => {}
             ExprKind::Lambda(l) => {
-                if let Some(l) = Rc::get_mut(l) {
+                if let Some(l) = Arc::get_mut(l) {
                     f(&mut l.body);
                 }
             }

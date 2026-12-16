@@ -253,15 +253,6 @@ impl FilterPrefix {
     }
 }
 
-/// The value of a literal the spec states
-pub(crate) fn literal(l: &warpspec_sema::hir::Literal) -> Value {
-    match l {
-        warpspec_sema::hir::Literal::Int(n) => Value::Int(*n),
-        warpspec_sema::hir::Literal::Str(s) => Value::Str(s.clone()),
-        warpspec_sema::hir::Literal::Bool(b) => Value::Bool(*b),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

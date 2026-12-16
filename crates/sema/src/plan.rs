@@ -6,7 +6,7 @@
 //! that evaluates them, named here by [`ConstId`]
 
 use crate::evaluation::DefinitionSlot;
-use crate::hir::{ConstId, Expr, OpId, Ops, VarId};
+use crate::hir::{ConstId, Expr, Names, OpId, Ops, VarId};
 
 /// A spec's names bound once: its state variables, its operators and the constants the cfg
 /// gives values
@@ -22,6 +22,8 @@ pub struct ResolvedProgram {
     pub ops: Ops,
     /// The constants the cfg gives values, by [`ConstId`]
     pub consts: Vec<String>,
+    /// The strings the program states, by [`crate::hir::Name`]
+    pub names: Names,
 }
 
 impl ResolvedProgram {
@@ -157,7 +159,7 @@ pub enum SubstituteFailure {
 #[cfg(test)]
 mod tests {
     use super::{ResolvedProgram, StartupOrder};
-    use crate::hir::{ConstId, Expr, OpDef, OpId, Ops, VarId};
+    use crate::hir::{ConstId, Expr, Names, OpDef, OpId, Ops, VarId};
 
     fn op(name: &str) -> OpDef {
         OpDef {
@@ -186,6 +188,7 @@ mod tests {
             fresh: Vec::new(),
             ops,
             consts: vec!["N".into()],
+            names: Names::default(),
         };
         assert_eq!(p.var_name(VarId::from_index(1)), "y");
         assert_eq!(p.const_name(ConstId::from_index(0)), "N");

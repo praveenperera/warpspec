@@ -9,7 +9,7 @@
 //! that declaration, which TLC's lookup reads first, holds it
 
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{Ast, Def, InstanceRole, Module, rename};
 
@@ -43,6 +43,16 @@ impl ScopedOverrides {
     /// Whether the cfg scopes no override to a module
     pub fn is_empty(&self) -> bool {
         self.winners.is_empty()
+    }
+
+    /// Whether a scoped replacement wins the body module `module`'s `name` reads, which TLC
+    /// installs after every scoped value, so a value scoped to the same body is never read
+    pub fn replaces(&self, scopes: &Scopes<'_>, module: &str, name: &str) -> bool {
+        scopes.body_layers(module, name).iter().any(|l| {
+            self.winners
+                .iter()
+                .any(|(w, e)| w == l && matches!(e.kind, OverrideKind::Replace(_)))
+        })
     }
 
     /// The override the definition `d` of module `md` reads: that of the outermost body it
@@ -158,8 +168,8 @@ pub fn body_layers(md: &Module, d: &Def) -> Vec<DeclId> {
     layers
 }
 
-fn with_body(d: &Def, body: Ast) -> Rc<Def> {
-    Rc::new(Def {
+fn with_body(d: &Def, body: Ast) -> Arc<Def> {
+    Arc::new(Def {
         name: d.name.clone(),
         params: d.params.clone(),
         op_arity: d.op_arity.clone(),

@@ -1845,12 +1845,12 @@ mod tests {
             &path.with_extension("tla"),
             &path.with_extension("cfg"),
             &options,
-            LoadMode::Simulate,
+            LoadMode::Simulate { seed: None },
         )
         .unwrap();
         let m = Machine::with_limits(
             &prog,
-            crate::capability::grant(crate::capability::Recorded),
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             stack_for(None),

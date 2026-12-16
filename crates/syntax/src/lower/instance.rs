@@ -27,7 +27,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, PathEl};
 
@@ -35,7 +35,7 @@ use super::{Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, PathEl
 #[derive(Debug)]
 pub struct Expanded {
     /// The substitutions' definitions `I!__sub_x`, then each renamed definition of the group
-    pub defs: Vec<Rc<Def>>,
+    pub defs: Vec<Arc<Def>>,
     /// The group's assumptions, renamed
     pub assumes: Vec<Ast>,
     /// Each renamed definition: its new name, then its module of origin and its name there
@@ -93,12 +93,12 @@ impl Rewrite {
         name: String,
         origin: Option<(String, String)>,
         instance: InstanceRole,
-    ) -> Rc<Def> {
+    ) -> Arc<Def> {
         let n = bound.len();
         bound.extend(d.params.iter().cloned());
         let body = self.ast(&d.body, bound);
         bound.truncate(n);
-        Rc::new(Def {
+        Arc::new(Def {
             name,
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -357,7 +357,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             }
             _ => (vec![], e.clone()),
         };
-        defs.push(Rc::new(Def {
+        defs.push(Arc::new(Def {
             name: name.clone(),
             op_arity: vec![0; params.len()],
             params,
@@ -670,7 +670,7 @@ fn rename_ast_for_let_instances(
                 let body =
                     rename_ast_for_let_instances(&d.body, shadows, inst_declared, renames, next_id);
                 renames.truncate(pmark);
-                new_defs.push(Rc::new(Def {
+                new_defs.push(Arc::new(Def {
                     name,
                     params: new_params,
                     op_arity: d.op_arity.clone(),

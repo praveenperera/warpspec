@@ -965,9 +965,9 @@ fn node_id(index: usize) -> R<u32> {
 }
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
-pub(crate) fn run<F: FnMut(Progress)>(
-    prog: &Program,
-    authority: crate::capability::Authority,
+pub(crate) fn run<'p, F: FnMut(Progress)>(
+    prog: &'p Program,
+    authority: crate::capability::Authority<'p>,
     limits: Limits,
     stack: usize,
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,

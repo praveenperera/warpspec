@@ -33,7 +33,7 @@ use crate::error::{DeferredFault, Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
-use crate::load::{Program, WorkerSnapshot, load_for_worker};
+use crate::load::{FrozenProgram, Program};
 use crate::snapshot::FrozenConstants;
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
@@ -52,12 +52,7 @@ const WORKER_STACK: usize = 32 << 20;
 
 /// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
 pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -> bool {
-    if prog.workers <= 1
-        || prog.possible
-        || prog.worker_snapshot.is_none()
-        || prog.uses_trace
-        || prog.uses_pick_successor
-    {
+    if prog.workers <= 1 || prog.possible || prog.uses_trace || prog.uses_pick_successor {
         return false;
     }
     if has_live && (prog.plan.view.is_some() || prog.live_runtime) {
@@ -114,9 +109,21 @@ fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
 }
 
 fn search_uses_impure(prog: &Program) -> bool {
-    let pred = |e: &Expr| is_impure_expr(prog, e);
-    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), &pred);
-    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
+    search_reaches(prog, &|e: &Expr| is_impure_expr(prog, e))
+}
+
+/// Whether the search reaches an IOUtils operator, whose first call initializes IOUtils
+fn search_initializes_io_utils(prog: &Program) -> bool {
+    search_reaches(prog, &|e: &Expr| {
+        matches!(&e.kind, ExprKind::Builtin(bi, _)
+            if bi.effect_source().is_some_and(|id| id.environment_init().is_some()))
+    })
+}
+
+/// Whether an expression the search evaluates reaches one `pred` holds of
+fn search_reaches(prog: &Program, pred: &impl Fn(&Expr) -> bool) -> bool {
+    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), pred);
+    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, pred);
     prog.plan.init.iter().any(check_expr)
         || check_expr(&prog.plan.next)
         || prog.plan.invariants.iter().any(|(_, e)| check_expr(e))
@@ -1501,70 +1508,12 @@ pub(crate) fn decode_label(
 // Persistent Worker Pool (panic-safe, flat wire buffers)
 // ---------------------------------------------------------------------------
 
-static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Creates an exclusive, owner-only (`0700` on Unix) temporary directory with a random nonce
-/// and writes `snapshot.root_text` exclusively (`create_new(true)`).
-pub(crate) fn create_private_snapshot_dir(
-    snapshot: &WorkerSnapshot,
-) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    use std::hash::{BuildHasher, Hasher};
-    use std::io::Write as _;
-
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish();
-        let dir = base.join(format!("warpspec_interp_snap_{pid}_{seq}_{nonce:016x}"));
-        let builder = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                let mut b = std::fs::DirBuilder::new();
-                b.mode(0o700);
-                b
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::DirBuilder::new()
-            }
-        };
-        match builder.create(&dir) {
-            Ok(()) => {
-                let root_path = dir.join(&snapshot.root_file);
-                let mut open = std::fs::OpenOptions::new();
-                open.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    open.mode(0o600);
-                }
-                match open
-                    .open(&root_path)
-                    .and_then(|mut f| f.write_all(snapshot.root_text.as_bytes()))
-                {
-                    Ok(()) => return Some((dir, root_path)),
-                    Err(_) => {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        return None;
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
 struct WorkerInit {
-    root_spec_path: std::path::PathBuf,
-    /// What each worker's machine may do outside its evaluation: what the coordinator's may
-    authority: crate::capability::Shared,
-    snapshot: WorkerSnapshot,
+    /// The program every worker reads, which none reloads
+    program: Arc<FrozenProgram>,
+    /// Whether the coordinator's startup already initialized IOUtils, whose environment each
+    /// worker then holds through the interned names it starts from rather than reads again
+    environment_loaded: bool,
     interner_names: Vec<String>,
     /// The coordinator's constant values, which each worker keeps as its own
     constants: FrozenConstants,
@@ -1717,9 +1666,14 @@ impl ParPool {
         deadline: Option<Instant>,
         has_live: bool,
     ) -> Option<Self> {
-        let snapshot = prog.worker_snapshot.as_ref()?.clone();
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 || !prog.interner.can_snapshot_order() {
+            return None;
+        }
+        // a worker may not read the host, so one would refuse to initialize IOUtils where the
+        // coordinator's startup left that to the search
+        let environment_loaded = m.io_utils_initialized();
+        if !environment_loaded && search_initializes_io_utils(prog) {
             return None;
         }
         let interner_names = prog.interner.names();
@@ -1727,9 +1681,6 @@ impl ParPool {
         // constant values holding a lazy closure live in the coordinator's arena and cannot
         // move to a worker
         let constants = FrozenConstants::freeze(m, base_ranked)?;
-        // Create an exclusive, owner-only temporary directory with a random nonce so no
-        // pre-existing path can be reused, disclosed, or overwritten on shared temp volumes.
-        let (snap_dir, root_spec_path) = create_private_snapshot_dir(&snapshot)?;
         let base_atoms: Vec<Atom> = interner_names
             .iter()
             .map(|n| prog.interner.atom(n))
@@ -1737,9 +1688,8 @@ impl ParPool {
         let made_models = m.made_models_order.borrow().clone();
 
         let init = Arc::new(WorkerInit {
-            root_spec_path,
-            authority: m.authority.share(),
-            snapshot,
+            program: Arc::clone(prog.frozen()),
+            environment_loaded,
             interner_names,
             constants,
             made_models,
@@ -1779,13 +1729,12 @@ impl ParPool {
                     for h in handles {
                         let _ = h.join();
                     }
-                    let _ = std::fs::remove_dir_all(&snap_dir);
                     return None;
                 }
             }
         }
 
-        let handles = finish_init(&shared, handles, &snap_dir)?;
+        let handles = finish_init(&shared, handles)?;
 
         Some(Self {
             shared,
@@ -1996,8 +1945,14 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         shared: &shared,
         armed: true,
     };
-    let loaded = load_for_worker(&init.root_spec_path, &init.snapshot, &init.interner_names);
-    let prog = match loaded {
+    // the worker's program shares the coordinator's frozen one, with an interner that starts
+    // where the coordinator's stood and the coordinator's cfg constants
+    let instance = Program::instance(
+        Arc::clone(&init.program),
+        &init.interner_names,
+        &init.constants,
+    );
+    let prog = match instance {
         Ok(p) => p,
         Err(_) => {
             mark_init(&shared, true);
@@ -2011,11 +1966,14 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     };
     let m = Machine::with_limits(
         &prog,
-        init.authority.authority(),
+        // a worker reaches no host: the search it runs has no effect, and what IOUtils read
+        // at startup comes to it with the coordinator's names
+        crate::capability::grant(crate::capability::NoEffects),
         cutoff,
         init.limits.memory,
         WORKER_STACK,
     );
+    m.thaw_io_utils(init.environment_loaded);
     let atoms: Vec<Atom> = init
         .interner_names
         .iter()
@@ -3092,11 +3050,7 @@ fn run_live_states_job<'p>(
         }
     }
 }
-fn finish_init(
-    shared: &Shared,
-    handles: Vec<JoinHandle<()>>,
-    snap_dir: &std::path::Path,
-) -> Option<Vec<JoinHandle<()>>> {
+fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<JoinHandle<()>>> {
     let mut st = shared.mu.lock().expect("pool mutex");
     while st.init_remaining > 0 {
         st = shared.cv_done.wait(st).expect("pool mutex");
@@ -3111,10 +3065,8 @@ fn finish_init(
         for h in handles {
             let _ = h.join();
         }
-        let _ = std::fs::remove_dir_all(snap_dir);
         return None;
     }
-    let _ = std::fs::remove_dir_all(snap_dir);
     Some(handles)
 }
 
@@ -3417,18 +3369,9 @@ mod tests {
         }
     }
 
+    /// A worker that panics as it starts fails the pool, which joins every peer first
     #[test]
-    fn finish_init_joins_peers_before_removing_snapshot_dir() {
-        let snap_dir = std::env::temp_dir().join(format!(
-            "warpspec_par_init_cleanup_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&snap_dir);
-        std::fs::create_dir_all(&snap_dir).expect("create temp snap_dir");
-        let root_file = snap_dir.join("Spec.tla");
-        std::fs::write(&root_file, "---- MODULE Spec ----\n====\n").expect("write root file");
-
+    fn finish_init_joins_peers_when_a_worker_panics() {
         let shared = Arc::new(Shared {
             mu: Mutex::new(PoolState {
                 epoch: 0,
@@ -3443,7 +3386,7 @@ mod tests {
             cv_done: Condvar::new(),
         });
 
-        let peer_saw_snap = Arc::new(AtomicBool::new(false));
+        let peer_done = Arc::new(AtomicBool::new(false));
         let peer_started = Arc::new(std::sync::Barrier::new(2));
 
         let shared_panic = Arc::clone(&shared);
@@ -3459,8 +3402,7 @@ mod tests {
 
         let shared_peer = Arc::clone(&shared);
         let barrier_peer = Arc::clone(&peer_started);
-        let saw = Arc::clone(&peer_saw_snap);
-        let root_for_peer = root_file.clone();
+        let done = Arc::clone(&peer_done);
         let h_peer = std::thread::spawn(move || {
             barrier_peer.wait();
             // Wait until the panicking worker's PanicGuard has woken finish_init.
@@ -3470,23 +3412,17 @@ mod tests {
                     st = shared_peer.cv_workers.wait(st).expect("pool mutex");
                 }
             }
-            // Give finish_init a chance to delete snap_dir early if it does not join first.
+            // a pool that returned before joining would miss this
             std::thread::sleep(Duration::from_millis(30));
-            if std::fs::read_to_string(&root_for_peer).is_ok() {
-                saw.store(true, Ordering::SeqCst);
-            }
+            done.store(true, Ordering::SeqCst);
             mark_init(&shared_peer, false);
         });
 
-        let out = finish_init(&shared, vec![h_panic, h_peer], &snap_dir);
+        let out = finish_init(&shared, vec![h_panic, h_peer]);
         assert!(out.is_none(), "init must fail when a worker panics");
         assert!(
-            peer_saw_snap.load(Ordering::SeqCst),
-            "snap_dir was removed before peer worker finished reading it"
-        );
-        assert!(
-            !snap_dir.exists(),
-            "snap_dir must still be removed after peer workers are joined"
+            peer_done.load(Ordering::SeqCst),
+            "the pool returned before its peer worker finished"
         );
     }
 

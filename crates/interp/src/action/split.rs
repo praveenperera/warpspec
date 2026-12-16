@@ -9,13 +9,14 @@ use crate::level::{Outer, expr_level};
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_sema::actions::{self, ActionHost, Body, Callee, HostError, Lookup, Written};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup};
 use warpspec_sema::level::{Level, LevelSemantics};
 use warpspec_syntax::lower::{Ast, Bound, Def, strip_hygiene_suffix};
 
 pub(crate) struct Source {
-    pub(crate) defs: Vec<Rc<Def>>,
+    pub(crate) defs: Vec<Arc<Def>>,
     pub(crate) spec: Option<Ast>,
     pub(crate) declared: HashSet<String>,
     pub(crate) substituted: HashSet<String>,
@@ -44,7 +45,7 @@ pub(crate) struct Planned<'p> {
 struct Sites<'p> {
     expr: HashMap<*const Ast, &'p Expr>,
     bounds: HashMap<*const Bound, &'p Bind>,
-    groups: HashMap<*const Rc<Def>, &'p LetGroup>,
+    groups: HashMap<*const Arc<Def>, &'p LetGroup>,
     locals: HashMap<ExprId, &'p Def>,
 }
 
@@ -263,7 +264,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
             bind_slots(self.sites.bounds[&std::ptr::from_ref(b)], &v).map_err(fault)?,
         ))
     }
-    fn bind_let(&self, env: &Env<'p>, ds: &'p [Rc<Def>]) -> Env<'p> {
+    fn bind_let(&self, env: &Env<'p>, ds: &'p [Arc<Def>]) -> Env<'p> {
         let_frame(self.sites.groups[&ds.as_ptr()], env, LetFrom::Action)
     }
     fn bind_args(&self, c: &Callee<'p, Env<'p>, String>, args: &[Arg<'p>]) -> Env<'p> {

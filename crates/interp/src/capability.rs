@@ -1,11 +1,26 @@
-//! What a machine may do outside the evaluation it runs, chosen by type where the machine is
-//! made: [`NoEffects`] refuses every print, read of the world and file or process effect,
-//! [`Recorded`] keeps prints and observations in a private ledger and touches nothing outside,
-//! and [`Live`] performs them through the owner of the run's
-//! [`warpspec_abi::effect_gate::EffectGate`]
+//! What a machine may do outside the evaluation it runs, chosen by type where the run is made:
+//! [`NoEffects`] refuses every print, register write and read of the host, [`Recorded`] keeps
+//! prints and register writes in a private ledger and reads nothing but the inputs it was
+//! given, and [`Live`] performs effects through the run's host, whose
+//! [`warpspec_abi::effect_gate::EffectGate`] grants each before it happens
 //!
-//! A machine holds its authority for its whole life, so no evaluation can widen it: a probe
-//! made with [`NoEffects`] or [`Recorded`] has no owner to ask for a write permit at all
+//! A machine holds its authority for its whole life, so no evaluation can widen it. Only a
+//! [`Live`] authority holds a reference to the host ([`crate::host::HostServices`]): a machine
+//! made with [`NoEffects`] or [`Recorded`] cannot name it, so it reads no environment variable,
+//! file or process whatever it evaluates. A [`Live`] exists only inside the run that owns the
+//! host, which lends it for that run's lifetime: nothing outside the crate can make one
+//!
+//! ```compile_fail
+//! // a live authority cannot be made from nothing
+//! let live = warpspec_interp::Live { host: todo!() };
+//! ```
+//!
+//! ```compile_fail
+//! // nor copied to a second machine
+//! fn two<'run>(live: warpspec_interp::Live<'run>) -> (warpspec_interp::Live<'run>, warpspec_interp::Live<'run>) {
+//!     (live.clone(), live)
+//! }
+//! ```
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -13,68 +28,81 @@ use std::sync::Arc;
 use warpspec_abi::SpeculativeLedger;
 use warpspec_abi::effect_gate::{AfterSearch, EffectEvent, EffectGate, SpeculativeRun};
 
-use crate::java::{EffectObserver, EffectPolicy};
+use crate::host::{HostReads, HostServices};
+use crate::java::EffectObserver;
 
-/// A machine's authority over effects, as one of the [`Capability`] types grants it; public
-/// only so the sealed grant can name it, and never exported from the crate
-pub enum Authority {
+/// A machine's authority over effects, as one of the [`Capability`] types grants it
+pub(crate) enum Authority<'run> {
     /// Every effect fails the evaluation that reaches it
     NoEffects,
-    /// Prints and observations stay in a private ledger, and world effects are refused
-    Recorded(RefCell<SpeculativeLedger>),
-    /// The owner of the run's gate performs each effect and accounts for it
-    Live(Arc<dyn EffectObserver>),
+    /// Prints and register writes stay in a private ledger; reads see only `inputs`
+    Recorded {
+        ledger: RefCell<SpeculativeLedger>,
+        inputs: CapturedInputs,
+    },
+    /// The run's host performs each effect once its gate accounts for it
+    Live(&'run HostServices),
 }
 
-impl Authority {
-    /// The authority a caller's [`EffectPolicy`] asks for: the owner's where there is one,
-    /// else a private record
-    pub(crate) fn of(policy: EffectPolicy) -> Self {
-        match policy {
-            Some(owner) => grant(Live(owner)),
-            None => grant(Recorded),
-        }
-    }
+/// Where a run's IOUtils reads the environment: the live host's, or the one a recorded run's
+/// caller supplied
+#[derive(Clone, Copy)]
+pub(crate) enum Environment<'a> {
+    Host(&'a HostReads),
+    /// `Err` with why where the caller captured an environment IOUtils cannot read
+    Captured(Result<&'a [(String, String)], &'a str>),
+}
 
-    /// What a machine on another thread of the same run is granted: the same owner, or a
-    /// private record or no effects of its own
-    pub(crate) fn share(&self) -> Shared {
+impl Environment<'_> {
+    /// The value of the variable `name`, none where it is unset, `Err` with why where the
+    /// environment is one IOUtils cannot read
+    pub(crate) fn var(self, name: &str) -> Result<Option<String>, String> {
         match self {
-            Authority::NoEffects => Shared::NoEffects,
-            Authority::Recorded(_) => Shared::Recorded,
-            Authority::Live(owner) => Shared::Live(owner.clone()),
+            Environment::Host(reads) => Ok(reads.env_var(name)),
+            Environment::Captured(vars) => Ok(vars
+                .map_err(str::to_string)?
+                .iter()
+                .find_map(|(k, v)| (k == name).then(|| v.clone()))),
         }
     }
 
-    /// The owner that performs world effects, none where this authority grants none
-    pub(crate) fn owner(&self) -> Option<&dyn EffectObserver> {
+    /// Every variable, in the order the process held them, `Err` with why where one is not
+    /// UTF-8
+    pub(crate) fn all(self) -> Result<Vec<(String, String)>, String> {
         match self {
-            Authority::Live(owner) => Some(owner.as_ref()),
-            Authority::NoEffects | Authority::Recorded(_) => None,
+            Environment::Host(reads) => reads.environment(),
+            Environment::Captured(vars) => vars.map(<[_]>::to_vec).map_err(str::to_string),
         }
     }
+}
 
-    /// Whether this authority lets an evaluation read or change anything outside the
-    /// machine: the environment, a file or a process
-    pub(crate) fn reaches_world(&self) -> bool {
+impl<'run> Authority<'run> {
+    /// The host this authority reaches, none where it grants no access to the host
+    pub(crate) fn host(&self) -> Option<&'run HostServices> {
         match self {
-            Authority::NoEffects => false,
-            Authority::Recorded(_) | Authority::Live(_) => true,
+            Authority::Live(host) => Some(host),
+            Authority::NoEffects | Authority::Recorded { .. } => None,
         }
     }
 
-    /// Whether this authority lets the run touch the world outside it
+    /// What this authority reads of the host, none where it grants no access to the host
+    pub(crate) fn reads(&self) -> Option<&'run HostReads> {
+        self.host().map(HostServices::reads)
+    }
+
+    /// The environment this authority reads, none where it may read none: the host's for a
+    /// live run, the supplied one for a recorded run whose caller supplied one
+    pub(crate) fn environment(&self) -> Option<Environment<'_>> {
+        match self {
+            Authority::Live(host) => Some(Environment::Host(host.reads())),
+            Authority::Recorded { inputs, .. } => inputs.environment().map(Environment::Captured),
+            Authority::NoEffects => None,
+        }
+    }
+
+    /// Whether this authority lets the run touch the host
     pub(crate) fn is_live(&self) -> bool {
         matches!(self, Authority::Live(_))
-    }
-
-    /// The private ledger a recorded run keeps
-    fn recorded() -> RefCell<SpeculativeLedger> {
-        RefCell::new(
-            EffectGate::new(AfterSearch::Nothing)
-                .expect("a private gate needs no owner")
-                .speculative_ledger(SpeculativeRun::Tier0),
-        )
     }
 
     /// Accounts for `event` before it happens, `Err` with why where this authority refuses it
@@ -84,11 +112,11 @@ impl Authority {
                 "{} in an evaluation that may have no effects",
                 event_name(event)
             )),
-            Authority::Recorded(ledger) => {
+            Authority::Recorded { ledger, .. } => {
                 ledger.borrow_mut().record(event);
                 Ok(())
             }
-            Authority::Live(owner) => owner.record(event, startup),
+            Authority::Live(host) => host.record(event, startup),
         }
     }
 
@@ -101,31 +129,11 @@ impl Authority {
     ) -> Result<(), String> {
         match self {
             Authority::NoEffects => Err("a print in an evaluation that may have no effects".into()),
-            Authority::Recorded(ledger) => {
+            Authority::Recorded { ledger, .. } => {
                 ledger.borrow_mut().buffer_print(output, line);
                 Ok(())
             }
-            Authority::Live(owner) => owner.print(startup, output, line),
-        }
-    }
-}
-
-/// An [`Authority`] as it crosses to another thread of the same run, where each machine
-/// keeps a ledger of its own
-#[derive(Clone, Debug)]
-pub(crate) enum Shared {
-    NoEffects,
-    Recorded,
-    Live(Arc<dyn EffectObserver>),
-}
-
-impl Shared {
-    /// The authority a machine on this thread holds
-    pub(crate) fn authority(&self) -> Authority {
-        match self {
-            Shared::NoEffects => grant(NoEffects),
-            Shared::Recorded => grant(Recorded),
-            Shared::Live(owner) => grant(Live(owner.clone())),
+            Authority::Live(host) => host.print(startup, output, line),
         }
     }
 }
@@ -138,73 +146,170 @@ fn event_name(event: EffectEvent) -> &'static str {
     }
 }
 
+/// The inputs a [`Recorded`] run reads in place of the host: exactly what its caller supplied,
+/// and nothing a read of the real host would fill in
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapturedInputs {
+    environment: Option<Result<Vec<(String, String)>, String>>,
+}
+
+impl CapturedInputs {
+    /// The environment variables `vars`, in the order the process held them, which IOUtils
+    /// reads as the run's environment
+    pub fn with_environment(vars: Vec<(String, String)>) -> Self {
+        CapturedInputs {
+            environment: Some(Ok(vars)),
+        }
+    }
+
+    /// This process's environment as it is now, read once through the host, for a recorded
+    /// run that must see what a live run of the same check saw
+    pub fn process_environment() -> Self {
+        CapturedInputs {
+            environment: Some(crate::host::process_environment()),
+        }
+    }
+
+    /// The captured environment, `Err` with why where the process held one IOUtils cannot
+    /// read, none where the caller supplied none
+    fn environment(&self) -> Option<Result<&[(String, String)], &str>> {
+        self.environment
+            .as_ref()
+            .map(|e| e.as_deref().map_err(String::as_str))
+    }
+}
+
 mod sealed {
     /// Keeps the set of capabilities closed: each grants exactly one [`super::Authority`]
-    pub trait Grant {
-        fn authority(self) -> super::Authority;
+    pub trait Grant<'run> {
+        fn authority(self) -> Granted<'run>;
     }
+
+    /// An authority as a capability grants it, which nothing outside the crate can open
+    pub struct Granted<'run>(pub(crate) super::Authority<'run>);
 }
 
 /// A grant of what a machine may do outside its evaluation: [`NoEffects`], [`Recorded`] or
 /// [`Live`]
-pub trait Capability: sealed::Grant {}
+pub trait Capability<'run>: sealed::Grant<'run> {}
 
-/// No effect at all: a print, a TLCSet, a read of the world, a file write or a process fails
+/// No effect at all: a print, a TLCSet, a read of the host, a file write or a process fails
 /// the evaluation that reaches it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoEffects;
 
-/// Prints, register writes and reads of the world are kept privately, for the caller to
-/// adopt or drop; a file write or a process is refused
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Recorded;
+/// Prints and register writes are kept privately, for the caller to adopt or drop; reads see
+/// only the [`CapturedInputs`] the caller supplied, and a file write or a process is refused
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    inputs: CapturedInputs,
+}
 
-/// Effects run through their owner, which holds the run's gate and grants each permit
+impl Recorded {
+    /// A recorded run that reads `inputs` in place of the host
+    pub fn with_inputs(inputs: CapturedInputs) -> Self {
+        Recorded { inputs }
+    }
+}
+
+/// Effects run through the host of the run that lends this, whose gate grants each permit. It
+/// is neither made outside the crate nor copied: one run lends one machine its host
+#[derive(Debug)]
+pub struct Live<'run> {
+    host: &'run HostServices,
+}
+
+impl<'run> Live<'run> {
+    /// The authority over `host` for one machine of the run that owns it
+    pub(crate) fn lend(host: &'run HostServices) -> Self {
+        Live { host }
+    }
+}
+
+impl<'run> sealed::Grant<'run> for NoEffects {
+    fn authority(self) -> sealed::Granted<'run> {
+        sealed::Granted(Authority::NoEffects)
+    }
+}
+
+impl<'run> sealed::Grant<'run> for Recorded {
+    fn authority(self) -> sealed::Granted<'run> {
+        sealed::Granted(Authority::Recorded {
+            ledger: RefCell::new(
+                EffectGate::new(AfterSearch::Nothing)
+                    .expect("a private gate needs no owner")
+                    .speculative_ledger(SpeculativeRun::Tier0),
+            ),
+            inputs: self.inputs,
+        })
+    }
+}
+
+impl<'run> sealed::Grant<'run> for Live<'run> {
+    fn authority(self) -> sealed::Granted<'run> {
+        sealed::Granted(Authority::Live(self.host))
+    }
+}
+
+impl<'run> Capability<'run> for NoEffects {}
+impl<'run> Capability<'run> for Recorded {}
+impl<'run> Capability<'run> for Live<'run> {}
+
+/// What a run's machine may do outside its evaluation, as the run's caller chose
 #[derive(Clone, Debug)]
-pub struct Live(Arc<dyn EffectObserver>);
+pub enum RunEffects {
+    /// Files, processes, prints and reads of the host go through this gate owner, which
+    /// grants each before it happens
+    Live(Arc<dyn EffectObserver>),
+    /// Prints and register writes stay in the run's private ledger, and the run reads only
+    /// these inputs: a file write, a process or any other read of the host is refused
+    Recorded(CapturedInputs),
+}
 
-impl Live {
-    /// The capability whose effects `owner` performs
-    pub fn new(owner: Arc<dyn EffectObserver>) -> Self {
-        Live(owner)
+impl Default for RunEffects {
+    /// A recorded run given no input
+    fn default() -> Self {
+        RunEffects::Recorded(CapturedInputs::default())
     }
 }
 
-impl sealed::Grant for NoEffects {
-    fn authority(self) -> Authority {
-        Authority::NoEffects
-    }
+/// The host a run owns, made once from its caller's [`RunEffects`]: the caller's gate owner,
+/// which the run lends its machine as [`Live`], or the inputs a recorded run reads in its place
+pub(crate) enum RunHost {
+    Live(HostServices),
+    Recorded(CapturedInputs),
 }
 
-impl sealed::Grant for Recorded {
-    fn authority(self) -> Authority {
-        Authority::Recorded(Authority::recorded())
+impl RunHost {
+    pub(crate) fn of(effects: RunEffects) -> Self {
+        match effects {
+            RunEffects::Live(owner) => RunHost::Live(HostServices::new(owner)),
+            RunEffects::Recorded(inputs) => RunHost::Recorded(inputs),
+        }
+    }
+
+    /// The authority this run's one machine holds
+    pub(crate) fn authority(&self) -> Authority<'_> {
+        match self {
+            RunHost::Live(host) => grant(Live::lend(host)),
+            RunHost::Recorded(inputs) => grant(Recorded::with_inputs(inputs.clone())),
+        }
     }
 }
-
-impl sealed::Grant for Live {
-    fn authority(self) -> Authority {
-        Authority::Live(self.0)
-    }
-}
-
-impl Capability for NoEffects {}
-impl Capability for Recorded {}
-impl Capability for Live {}
 
 /// The authority `cap` grants
-pub(crate) fn grant(cap: impl Capability) -> Authority {
-    sealed::Grant::authority(cap)
+pub(crate) fn grant<'run>(cap: impl Capability<'run>) -> Authority<'run> {
+    sealed::Grant::authority(cap).0
 }
 
 #[cfg(test)]
 mod tests {
     use warpspec_abi::effect_gate::{EffectEvent, Observation};
 
-    use super::{NoEffects, Recorded, grant};
+    use super::{CapturedInputs, NoEffects, Recorded, grant};
 
-    /// An effect-free machine refuses every effect, and a recorded one keeps prints and
-    /// reads privately and has no owner to perform a world effect
+    /// An effect-free machine refuses every effect and reads nothing; a recorded one keeps
+    /// prints privately, reads only the environment it was given, and reaches no host
     #[test]
     fn capabilities_bound_what_a_machine_may_do() {
         let none = grant(NoEffects);
@@ -216,17 +321,24 @@ mod tests {
         );
         assert!(none.record(EffectEvent::RegisterWrite, false).is_err());
         assert!(out.is_empty());
-        assert!(none.owner().is_none());
+        assert!(none.host().is_none());
+        assert!(none.reads().is_none());
+        assert!(none.environment().is_none());
 
-        let recorded = grant(Recorded);
+        let recorded = grant(Recorded::with_inputs(CapturedInputs::with_environment(
+            vec![("K".into(), "v".into())],
+        )));
         recorded
             .print(false, &mut out, vec!["x".into()])
             .expect("a recorded print");
         assert_eq!(out, vec![vec!["x".to_string()]]);
-        recorded
-            .record(EffectEvent::Observe(Observation::World), false)
-            .expect("a recorded read");
-        assert!(recorded.owner().is_none());
+        assert!(recorded.host().is_none());
+        assert!(recorded.reads().is_none());
         assert!(!recorded.is_live());
+        let env = recorded.environment().expect("the supplied environment");
+        assert_eq!(env.all(), Ok(vec![("K".to_string(), "v".to_string())]));
+        assert_eq!(env.var("K"), Ok(Some("v".to_string())));
+        assert_eq!(env.var("PATH"), Ok(None));
+        assert!(grant(Recorded::default()).environment().is_none());
     }
 }

@@ -3,7 +3,7 @@ use warpspec_abi::effect_gate::{
     AfterSearch, EffectEvent, EffectGate, FirstOwner, LiveStartup, ProcessPermit, StartupHandle,
     WorldWritePermit,
 };
-use warpspec_interp::{EffectObserver, EffectPolicy, StartupWrite};
+use warpspec_interp::{EffectObserver, RunEffects, StartupWrite};
 
 #[derive(Debug)]
 struct Startup(Mutex<(EffectGate, LiveStartup)>);
@@ -50,11 +50,11 @@ impl EffectObserver for Startup {
     }
 }
 
-pub fn startup() -> EffectPolicy {
+pub fn startup() -> RunEffects {
     let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
     let auth = gate.grant_live(FirstOwner::Tier0).unwrap().authority;
     let StartupHandle::Perform(auth) = gate.begin_startup(auth).unwrap() else {
         unreachable!()
     };
-    Some(Arc::new(Startup(Mutex::new((gate, auth)))))
+    RunEffects::Live(Arc::new(Startup(Mutex::new((gate, auth)))))
 }

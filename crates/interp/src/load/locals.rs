@@ -6,7 +6,7 @@
 //! expanded and before another module's INSTANCE copies it
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{self, Decl, Def, Module};
 
@@ -141,7 +141,7 @@ fn rename_module(m: &Module, x: &str, y: &str) -> Option<Module> {
         if d.params.iter().any(|p| p == x || p == y) || d.name == y {
             return None;
         }
-        defs.push(Rc::new(Def {
+        defs.push(Arc::new(Def {
             name: if d.name == x {
                 y.to_string()
             } else {

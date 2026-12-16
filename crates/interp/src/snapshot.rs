@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value as Json;
 use warpspec_sema::hir::OpId;
@@ -17,14 +18,14 @@ use warpspec_sema::{Atom, Interner};
 
 use crate::ReplayInputs;
 use crate::action::{Sink, enumerate_init, enumerate_named};
-use crate::capability::{Authority, Capability, grant};
+use crate::capability::{Authority, Capability, RunHost, grant};
 use crate::check::{Begun, Limits, Stop, UnderSymmetry, Verdict, run_startup, show_state, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, Register, St, Stage};
 use crate::list::List;
-use crate::load::{LoadMode, Options, Program, WorkerSnapshot, load, load_for_worker};
-use crate::par::{create_private_snapshot_dir, decode_value, encode_value, value_holds_opaque};
-use crate::value::{self, Cutoff, Items, Value, visit_lazy_values};
+use crate::load::{FrozenProgram, LoadMode, Options, Program, load};
+use crate::par::{decode_value, encode_value, value_holds_opaque};
+use crate::value::{self, Budget, Cutoff, Items, Value, visit_lazy_values};
 
 /// A shared unbuilt union reached from one bound of a recursive function's cached domain
 struct SharedCupRecDom {
@@ -37,6 +38,8 @@ struct SharedCupRecDom {
 /// and the closure arena that made them
 pub(crate) struct FrozenConstants {
     buf: Vec<u8>,
+    /// The values the cfg gives constants, by [`warpspec_sema::hir::ConstId`]
+    cfg: Vec<Range<usize>>,
     /// Each operator's kept value, by its id's index
     memos: Vec<Option<Range<usize>>>,
     /// Each recursive function's kept domain, a set per bound, by its id's index
@@ -81,6 +84,15 @@ impl FrozenConstants {
             }
             hits
         };
+        let cfg = prog
+            .consts
+            .iter()
+            .map(|v| {
+                let s = buf.len();
+                encode_value(&mut buf, v, base_ranked, &mut fresh);
+                s..buf.len()
+            })
+            .collect();
         let mut shared_cup_memos = Vec::new();
         let memos = prog
             .caches
@@ -126,11 +138,30 @@ impl FrozenConstants {
             .collect();
         Some(FrozenConstants {
             buf,
+            cfg,
             memos,
             rec_doms,
             shared_cup_memos,
             shared_cup_rec_doms,
         })
+    }
+
+    /// The values the cfg gives constants, decoded into `interner`, whose first strings are
+    /// `atoms` by rank as the frozen machine's were
+    pub(crate) fn cfg_constants(&self, atoms: &[Atom], interner: &Interner) -> R<Vec<Value>> {
+        self.cfg
+            .iter()
+            .map(|range| {
+                // the loader builds the cfg's values outside any evaluation, so they are
+                // decoded there too
+                decode_value(
+                    &self.buf[range.clone()],
+                    atoms,
+                    interner,
+                    Budget::OUTSIDE_EVAL,
+                )
+            })
+            .collect()
     }
 
     /// Keeps the frozen values in `m`, a machine over a program loaded with the same
@@ -284,7 +315,8 @@ impl FrozenRegisters {
 /// where the check's search starts, however many times it is thawed, and runs no startup
 /// effect again
 pub struct StartupSnapshot {
-    sources: WorkerSnapshot,
+    /// The program every machine thawed from this reads
+    program: Arc<FrozenProgram>,
     /// Every string interned when startup ended, by rank
     names: Vec<String>,
     constants: FrozenConstants,
@@ -327,8 +359,8 @@ pub fn startup(
     let stack = crate::eval::stack_for(limits.memory.address_space);
     on_stack(stack, "warpspec-interp-startup", move || {
         let prog = load(&spec, &cfg, &opts, LoadMode::Bfs)?;
-        let authority = Authority::of(opts.effects.clone());
-        let outcome = freeze_startup(&prog, authority, &limits, stack);
+        let host = RunHost::of(opts.effects.clone());
+        let outcome = freeze_startup(&prog, host.authority(), &limits, stack);
         prog.interner.check_order().map_err(Stop::Unsupported)?;
         outcome
     })
@@ -359,15 +391,12 @@ fn on_stack<T: Send>(
     })
 }
 
-fn freeze_startup(
-    prog: &Program,
-    authority: Authority,
+fn freeze_startup<'p>(
+    prog: &'p Program,
+    authority: Authority<'p>,
     limits: &Limits,
     stack: usize,
 ) -> Result<StartupOutcome, Stop> {
-    let sources = prog.worker_snapshot.clone().ok_or_else(|| {
-        Stop::Unsupported("a startup snapshot of a spec loaded from no file".into())
-    })?;
     let cutoff = Cutoff {
         deadline: Cell::new(limits.max_elapsed.map(|d| std::time::Instant::now() + d)),
         cancel: limits.cancel.clone(),
@@ -425,7 +454,7 @@ fn freeze_startup(
         )
     })?;
     let snapshot = StartupSnapshot {
-        sources,
+        program: Arc::clone(prog.frozen()),
         constants,
         registers,
         made_models: m.made_models_order.borrow().clone(),
@@ -471,7 +500,7 @@ impl StartupSnapshot {
     /// on a thread whose stack fits recursive definitions. The machine starts where the
     /// check's search starts: no startup effect runs again. Values belong to the machine's
     /// interner and stay inside `f`
-    pub fn with_machine<C: Capability + Send, T: Send>(
+    pub fn with_machine<C: Capability<'static> + Send, T: Send>(
         &self,
         cap: C,
         limits: Limits,
@@ -500,16 +529,9 @@ impl StartupSnapshot {
         })
     }
 
-    /// The program loaded again from the texts startup read, with its strings interned in
-    /// startup's order
+    /// A program of its own over the frozen one, with its strings interned in startup's order
     fn reload(&self) -> Result<Program, Stop> {
-        let (dir, root) = create_private_snapshot_dir(&self.sources).ok_or_else(|| {
-            Stop::Unsupported("no private directory to load the snapshot's spec from".into())
-        })?;
-        let loaded = load_for_worker(&root, &self.sources, &self.names);
-        // the loader keeps nothing of the file once it has read it
-        let _ = std::fs::remove_dir_all(&dir);
-        loaded
+        Program::instance(Arc::clone(&self.program), &self.names, &self.constants).map_err(stop)
     }
 
     /// Writes what startup computed into `m`, a machine over [`Self::reload`]'s program

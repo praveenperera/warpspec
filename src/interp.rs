@@ -1319,10 +1319,14 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
+        // verifying a trace replays what the live run saw, so it reads the environment that
+        // run read and touches nothing else
         effects: if matches!(attempt, Attempt::VerifyTrace) {
-            None
+            warpspec_interp::RunEffects::Recorded(
+                warpspec_interp::CapturedInputs::process_environment(),
+            )
         } else {
-            Some(generator.effects.clone())
+            warpspec_interp::RunEffects::Live(generator.effects.clone())
         },
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,

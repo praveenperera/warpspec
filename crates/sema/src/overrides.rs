@@ -624,7 +624,7 @@ impl BagCheck {
 
 /// Preserves source bodies used by Java overrides
 pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
-    use std::rc::Rc;
+    use std::sync::Arc;
     use warpspec_syntax::lower::Ast;
     for def in &mut module.defs {
         let OverrideResolution::Native(id) = resolve_declaration(
@@ -646,7 +646,7 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
         let mut args = vec![Ast::Str(d.name.clone())];
         args.extend(d.params.iter().cloned().map(Ast::Ident));
         args.push(d.body.clone());
-        *def = Rc::new(warpspec_syntax::lower::Def {
+        *def = Arc::new(warpspec_syntax::lower::Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),

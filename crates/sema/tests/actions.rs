@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use warpspec_sema::actions::{
@@ -115,7 +116,7 @@ struct Frame<'a> {
 
 enum Binding<'a> {
     Value(&'a str, V),
-    Lets(&'a [Rc<Def>]),
+    Lets(&'a [Arc<Def>]),
 }
 
 enum Local<'a> {
@@ -588,7 +589,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
         bind_bound(env, bound, value)
     }
 
-    fn bind_let(&self, env: &Env<'a>, defs: &'a [Rc<Def>]) -> Env<'a> {
+    fn bind_let(&self, env: &Env<'a>, defs: &'a [Arc<Def>]) -> Env<'a> {
         env.with(Binding::Lets(defs))
     }
 

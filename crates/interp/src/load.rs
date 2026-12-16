@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::cfg::cfg_names;
@@ -33,13 +34,14 @@ use warpspec_syntax::lower::{self, Ast, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
+use crate::capability::RunEffects;
 use crate::check::Stop;
 use crate::error::{Fault, R};
-use crate::eval::{Env, SubstMemo};
-use crate::java::EffectPolicy;
+use crate::eval::{CachePlan, Env, OpCache};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
-    BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, OpDef, OpId, Ops, VarId,
+    BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
+    Ops, VarId,
 };
 use warpspec_sema::plan::{
     CfgOp, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep, SubstituteFailure,
@@ -47,19 +49,6 @@ use warpspec_sema::plan::{
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
-
-/// Immutable snapshot of the spec, cfg, and imported module texts captured at load time so
-/// parallel BFS workers never re-read mutable files from disk.
-#[derive(Clone, Debug)]
-pub(crate) struct WorkerSnapshot {
-    pub(crate) root_file: String,
-    pub(crate) cfg_name: String,
-    pub(crate) cfg_text: String,
-    pub(crate) root_text: String,
-    /// Non-standard imported modules `(module_name, source_text)` loaded beside the root.
-    pub(crate) modules: Vec<(String, String)>,
-    pub(crate) opts: Options,
-}
 
 /// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
 /// endColumn, module]`).
@@ -114,17 +103,74 @@ pub(crate) struct SpecInfo {
     pub(crate) constraints: Option<Vec<SpecEntry>>,
 }
 
-/// A spec and its cfg, ready to check
+/// A spec and its cfg, ready to check, as one machine reads it: the [`FrozenProgram`] every
+/// machine of the run shares, and what this machine alone holds of it, its interner, the atoms
+/// of the program's strings in that interner, the cfg constants' values and its caches
 pub struct Program {
+    frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
-    /// The spec's names bound once: variables, operators and the cfg's constants
-    pub(crate) hir: ResolvedProgram,
-    /// The cfg's parts the check evaluates, and TLC's startup order
-    pub(crate) plan: CheckPlan,
+    /// The atom of each string the program states, by [`Name`], in this program's interner
+    atoms: Vec<Atom>,
     /// What the machine keeps of each operator between evaluations, by its id's index
     pub(crate) caches: Vec<crate::eval::OpCache>,
     /// The values the cfg gives constants, by [`ConstId`]
     pub(crate) consts: Vec<Value>,
+}
+
+impl std::ops::Deref for Program {
+    type Target = FrozenProgram;
+
+    fn deref(&self) -> &FrozenProgram {
+        &self.frozen
+    }
+}
+
+impl Program {
+    /// One machine's program over `frozen`, whose interner starts with `names` in their order:
+    /// the strings the machine that froze `constants` had interned, which keeps every string
+    /// this machine meets in the same TLC order. Its caches start empty, for `constants` to
+    /// fill once the machine exists
+    pub(crate) fn instance(
+        frozen: Arc<FrozenProgram>,
+        names: &[String],
+        constants: &crate::snapshot::FrozenConstants,
+    ) -> R<Self> {
+        let interner = Interner::with_order(names.iter().cloned());
+        let ranked: Vec<Atom> = names.iter().map(|n| interner.atom(n)).collect();
+        let consts = constants.cfg_constants(&ranked, &interner)?;
+        let atoms = frozen.hir.names.texts().map(|t| interner.atom(t)).collect();
+        let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
+        Ok(Program {
+            frozen,
+            interner,
+            atoms,
+            caches,
+            consts,
+        })
+    }
+
+    /// What this program shares with every machine of the run
+    pub(crate) fn frozen(&self) -> &Arc<FrozenProgram> {
+        &self.frozen
+    }
+}
+
+// every machine of a run reads the one frozen program from its own thread, so nothing of a
+// single machine may enter it
+const _: () = {
+    const fn shared_across_threads<T: Send + Sync>() {}
+    shared_across_threads::<FrozenProgram>();
+};
+
+/// What loading a spec and its cfg decided that no evaluation changes, which every machine of
+/// a run shares, on any thread: no value, interner or cache of one machine is in it
+pub struct FrozenProgram {
+    /// The spec's names bound once: variables, operators and the cfg's constants
+    pub(crate) hir: ResolvedProgram,
+    /// The cfg's parts the check evaluates, and TLC's startup order
+    pub(crate) plan: CheckPlan,
+    /// Which values a machine keeps of each operator, by its id's index
+    pub(crate) cache_plan: Vec<CachePlan>,
     pub(crate) init_sources: Vec<InitSource>,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
@@ -186,8 +232,6 @@ pub struct Program {
     pub(crate) view_uses_ctx: bool,
     /// Whether any `ACTION_CONSTRAINT` reaches `TLCExt!PickSuccessor`
     pub(crate) uses_pick_successor: bool,
-    /// Immutable snapshot used to construct worker-local `Program` clones for parallel BFS
-    pub(crate) worker_snapshot: Option<WorkerSnapshot>,
     /// How many strings and names were interned when the spec loaded, before evaluation
     /// made any
     pub(crate) interned_at_load: usize,
@@ -257,8 +301,9 @@ pub(crate) enum SpecConstant {
     /// A constant definition TLC computes at startup, by the name the spec gives it
     Def(String, OpId),
     /// A LET definition TLC reads as the value of its body, a numeral or a string, which
-    /// startup gave the literal: no Boolean, so not a spec, by the name the spec gives it
-    Equals(String, Value),
+    /// startup gave the literal: no Boolean, so not a spec, by the name the spec gives it,
+    /// with the value as TLC prints it
+    Equals(String, String),
     /// `[]P` in SPECIFICATION where `P` is a SANY `OpApplNode` at constant or state level
     /// (`SpecProcessor.processConfigSpec`, `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255)
     CannotHandleFormula { spec: String, loc: String },
@@ -283,7 +328,7 @@ enum SpecBound<'b> {
     /// A parameter of an applied operator, bound to the argument in the caller's scope
     Param(&'b str, &'b Ast, SpecScope<'b>),
     /// A LET definition, whose body is read in the scope of its LET
-    Let(&'b Rc<Def>, SpecScope<'b>),
+    Let(&'b Arc<Def>, SpecScope<'b>),
 }
 
 /// The parameters and LET definitions around a part of a SPECIFICATION conjunct, innermost
@@ -312,7 +357,7 @@ fn spec_lookup<'s, 'b>(scope: &'s SpecScope<'b>, n: &str) -> Option<&'s SpecBoun
 
 /// `scope` with the definitions of a LET, each read where it is defined: after the ones
 /// before it; a RECURSIVE one that names a later one sees it as a name TLC leaves whole
-fn spec_let<'b>(scope: &SpecScope<'b>, defs: &'b [Rc<Def>]) -> SpecScope<'b> {
+fn spec_let<'b>(scope: &SpecScope<'b>, defs: &'b [Arc<Def>]) -> SpecScope<'b> {
     defs.iter().fold(scope.clone(), |up, d| {
         spec_bind(up.clone(), SpecBound::Let(d, up))
     })
@@ -454,9 +499,10 @@ pub struct Options {
     pub max_set_size: u64,
     /// A finalizer consumes the worker counterexample or its register writes
     pub counterexample: bool,
-    /// Whether the check writes files and starts processes as TLC does, or refuses the spec
-    /// at the first operator that would
-    pub effects: EffectPolicy,
+    /// What the check may do outside its evaluation: write files, start processes and read
+    /// the host through its caller's gate, or keep its prints and read only what the caller
+    /// captured
+    pub effects: RunEffects,
     /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
     pub symmetry_liveness: SymmetryLiveness,
     /// TLC's `-fp`, the fingerprint polynomial whose hash codes order TLC's Java hash maps
@@ -508,7 +554,7 @@ impl Default for Options {
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
             counterexample: false,
-            effects: EffectPolicy::default(),
+            effects: RunEffects::default(),
             symmetry_liveness: SymmetryLiveness::default(),
             fp: None,
             seed: None,
@@ -598,8 +644,9 @@ pub(crate) enum LoadMode {
     /// Breadth-first search (`check::run`), which tracks `_POSSIBLE` predicates during search
     /// and reports per-worker register snapshots (except under `--continue` or `--simulate`)
     Bfs,
-    /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses
-    Simulate,
+    /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses,
+    /// whose draws start from `seed` where the simulator knows it
+    Simulate { seed: Option<u64> },
     /// Trace conformance (`conform::run`), which does not check `_POSSIBLE` witnesses
     Conform,
 }
@@ -609,26 +656,7 @@ pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode)
     let cfg_name = cfg_path.display().to_string();
     let cfg_text = std::fs::read_to_string(cfg_path)
         .map_err(|e| config(format!("cannot read {cfg_name}: {e}")))?;
-    load_inner(spec, &cfg_name, &cfg_text, opts, mode, None, None)
-}
-
-/// Loads `snapshot` for a parallel worker thread from an immutable in-memory snapshot (using
-/// `root_spec_path` pointing to a private snapshot copy of the root `.tla` file), preserving
-/// the coordinator's exact post-startup interner rank order (`interner_names`).
-pub(crate) fn load_for_worker(
-    root_spec_path: &Path,
-    snapshot: &WorkerSnapshot,
-    interner_names: &[String],
-) -> L<Program> {
-    load_inner(
-        root_spec_path,
-        &snapshot.cfg_name,
-        &snapshot.cfg_text,
-        &snapshot.opts,
-        LoadMode::Bfs,
-        Some(interner_names),
-        Some(&snapshot.modules),
-    )
+    load_inner(spec, &cfg_name, &cfg_text, opts, mode)
 }
 
 /// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
@@ -660,8 +688,6 @@ fn load_inner(
     cfg_text: &str,
     opts: &Options,
     mode: LoadMode,
-    interner_names: Option<&[String]>,
-    snapshot_modules: Option<&[(String, String)]>,
 ) -> L<Program> {
     let cfg = cfg::parse(cfg_name, cfg_text).map_err(|d| {
         match cfg::out_of_range_numeral(&d.diagnostic) {
@@ -675,16 +701,7 @@ fn load_inner(
     if !allow_possible && !cfg.possible.is_empty() {
         return Err(unsupported("the cfg's _POSSIBLE"));
     }
-    let base_library = if let Some(mods) = snapshot_modules {
-        // Worker mode: resolve imports strictly from the coordinator's captured module texts
-        // plus bundled modules, never re-reading user directories on disk.
-        let lib = bundled::all().fold(
-            Library::with_path(vec![SearchDir::RootDir]),
-            |lib, (n, src)| lib.with_module(n, src),
-        );
-        mods.iter()
-            .fold(lib, |lib, (n, src)| lib.with_module(n.clone(), src.clone()))
-    } else {
+    let base_library = {
         let path = opts
             .lib_first
             .iter()
@@ -751,7 +768,7 @@ fn load_inner(
             warpspec_sema::OVERRIDES_PROPERTY,
         )));
     }
-    if snapshot_modules.is_none() {
+    {
         let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
         if let Some(dir) = spec.parent() {
             search_dirs.push(dir.to_path_buf());
@@ -857,7 +874,7 @@ fn load_inner(
     let instance_params = scope.instance_params;
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // internal reference reads the override exactly when it stands for the root's declaration
-    {
+    let superseded_values = {
         let declared: HashSet<&str> = out
             .iter()
             .flat_map(|m| &m.constants)
@@ -877,42 +894,39 @@ fn load_inner(
             })
             .collect();
         follow_internal_refs(&mut out, &scopes, &unscoped, &instance_params)?;
-        apply_scoped_replacements(&mut out, &scopes, &cfg, &unscoped)?;
-    }
+        apply_scoped_replacements(&mut out, &scopes, &cfg, &unscoped)?
+    };
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
     // LOCAL definition
     let visible = visible_names(&sources, checked.root());
     let hidden: HashSet<String> = locals.difference(&visible).cloned().collect();
 
-    let interner = match interner_names {
-        Some(names) => Interner::with_order(names.iter().cloned()),
-        None => {
-            // TLC parses and interns the spec's tokens and string literals before
-            // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
-            // names must come after the spec's own interned strings
-            let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
-                spec,
-                &base_library,
-                opts.generate_spec_te,
-            );
-            let possible_names = (!cfg.possible.is_empty())
-                .then(|| {
-                    warpspec_syntax::tlc_interned_names_with_spec_te(
-                        spec,
-                        &library,
-                        opts.generate_spec_te,
-                    )
-                })
+    let interner = {
+        // TLC parses and interns the spec's tokens and string literals before
+        // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
+        // names must come after the spec's own interned strings
+        let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
+            spec,
+            &base_library,
+            opts.generate_spec_te,
+        );
+        let possible_names = (!cfg.possible.is_empty())
+            .then(|| {
+                warpspec_syntax::tlc_interned_names_with_spec_te(
+                    spec,
+                    &library,
+                    opts.generate_spec_te,
+                )
+            })
+            .into_iter()
+            .flatten();
+        Interner::with_order(
+            cfg_names(&cfg)
                 .into_iter()
-                .flatten();
-            Interner::with_order(
-                cfg_names(&cfg)
-                    .into_iter()
-                    .chain(spec_names)
-                    .chain(possible_names),
-            )
-        }
+                .chain(spec_names)
+                .chain(possible_names),
+        )
     };
     // TLC puts a standard module's Java methods into its cfg table over the root's own
     // definitions of the same names when an INSTANCE loads the module, which the one
@@ -963,7 +977,15 @@ fn load_inner(
             .collect(),
     };
     let mut loader = Loader::new(
-        &cfg, &out, &scopes, scoping, &locals, hidden, standard, interner,
+        &cfg,
+        &out,
+        &scopes,
+        scoping,
+        &locals,
+        hidden,
+        standard,
+        interner,
+        superseded_values,
     )?;
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
@@ -971,33 +993,7 @@ fn load_inner(
     loader.substitutions = substitutions;
     loader.substituted_copies = scope.substituted_copies;
     loader.parsed = parsed_modules(&checked);
-    let mut prog = loader.finish(&cfg, opts, &fresh)?;
-    if interner_names.is_none()
-        && let Some(root_sf) = checked
-            .sources()
-            .iter()
-            .find(|f| f.name.as_ref() == checked.root())
-    {
-        let root_file = spec
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("{}.tla", checked.root()));
-        let modules = checked
-            .sources()
-            .iter()
-            .filter(|f| !f.standard && f.name.as_ref() != checked.root())
-            .map(|f| (f.name.to_string(), f.text.to_string()))
-            .collect();
-        prog.worker_snapshot = Some(WorkerSnapshot {
-            root_file,
-            cfg_name: cfg_name.to_string(),
-            cfg_text: cfg_text.to_string(),
-            root_text: root_sf.text.to_string(),
-            modules,
-            opts: opts.clone(),
-        });
-    }
-    Ok(prog)
+    loader.finish(&cfg, opts, mode, &fresh)
 }
 
 /// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
@@ -1080,13 +1076,13 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         None => return Err(unsupported(format!("module {name} not found"))),
     };
     // `THEOREM T == e` is the definition `T!:`; TLA+ also lets `T` name e
-    let theorems: Vec<Rc<Def>> = m
+    let theorems: Vec<Arc<Def>> = m
         .defs
         .iter()
         .filter_map(|d| {
             let n = d.name.strip_suffix(lower::THEOREM_STATEMENT)?;
             (!m.defs.iter().any(|x| x.name == n)).then(|| {
-                Rc::new(Def {
+                Arc::new(Def {
                     name: n.to_string(),
                     params: vec![],
                     op_arity: vec![],
@@ -1271,7 +1267,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
             if copied.iter().any(|r| r.contains(&k)) {
                 d.clone()
             } else {
-                Rc::new(lower::resolve_def_symbols(d, &user))
+                Arc::new(lower::resolve_def_symbols(d, &user))
             }
         })
         .collect();
@@ -1399,7 +1395,7 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 return d.clone();
             }
             let cleaned = lower::alpha_rename_let_instance_shadows(d, &ext_names, &decl_params);
-            Rc::new(Def {
+            Arc::new(Def {
                 name: cleaned.name,
                 params: cleaned.params,
                 op_arity: cleaned.op_arity,
@@ -1481,12 +1477,15 @@ fn declaration_defs(modules: &[Module], id: &DeclId) -> Vec<(usize, usize)> {
 /// the one owner every engine shares ([`warpspec_sema::scoped`]), before the loader binds
 /// names. One that names what M does not define, or a right side the root does not define,
 /// is refused rather than guessed
+///
+/// The values the cfg scopes to a module whose body such a replacement wins, `(module, name)`,
+/// come back for the loader to skip
 fn apply_scoped_replacements(
     out: &mut [Module],
     scopes: &Scopes<'_>,
     cfg: &Config,
     unscoped: &[&str],
-) -> L<()> {
+) -> L<HashSet<(String, String)>> {
     let scoped: Vec<(&str, &str, &str)> = cfg
         .constants
         .iter()
@@ -1500,7 +1499,7 @@ fn apply_scoped_replacements(
         })
         .collect();
     if scoped.is_empty() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
     for &(m, x, y) in &scoped {
         if scopes.node(m, x).is_none() {
@@ -1522,7 +1521,21 @@ fn apply_scoped_replacements(
     let unscoped: HashSet<String> = unscoped.iter().map(|n| n.to_string()).collect();
     overrides
         .apply_replacements(out, scopes, &unscoped)
-        .map_err(unsupported)
+        .map_err(unsupported)?;
+    Ok(cfg
+        .constants
+        .iter()
+        .filter_map(|c| match c {
+            Constant::Value {
+                name,
+                module: Some(m),
+                ..
+            } if overrides.replaces(scopes, &m.name, &name.name) => {
+                Some((m.name.clone(), name.name.clone()))
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// Points each INSTANCE copy's internal reference at the unscoped override TLC reads there,
@@ -1600,7 +1613,7 @@ fn follow_internal_refs(
                     }
                     let body = lower::rename(&d.body, &r.names, n)
                         .map_err(|w| unsupported(format!("CONSTANT {n}: {}: {w}", r.def)))?;
-                    md.defs[x] = Rc::new(Def {
+                    md.defs[x] = Arc::new(Def {
                         name: d.name.clone(),
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
@@ -1633,7 +1646,7 @@ fn record_apart(
     group: &[Module],
     m: &Module,
     out: &[Module],
-    copies: &[Rc<Def>],
+    copies: &[Arc<Def>],
     apart: &mut Apart,
 ) {
     let owner = if inst.name.is_empty() {
@@ -1714,7 +1727,7 @@ struct Substitution {
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
 struct Loader<'a> {
     modules: &'a [Module],
-    defs: Vec<Rc<Def>>,
+    defs: Vec<Arc<Def>>,
     /// Each definition's module of origin and its name there
     origins: Vec<(String, String)>,
     /// Whether each definition is an INSTANCE's copy, which TLC keeps once computed whatever
@@ -1745,6 +1758,11 @@ struct Loader<'a> {
     substituted_copies: HashSet<String>,
     standard: StandardScope,
     interner: Interner,
+    /// The strings the resolved program states, named as the resolver meets them
+    names: NameTable,
+    /// The values the cfg scopes to a module, `(module, name)`, whose body a scoped
+    /// replacement wins, as TLC installs replacements after values
+    superseded_values: HashSet<(String, String)>,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
     /// and its name there (0 constant, 1 state, 2 action, 3 temporal)
     sany_levels: HashMap<(String, String), u8>,
@@ -1785,6 +1803,7 @@ impl<'a> Loader<'a> {
         hidden: HashSet<String>,
         standard: StandardScope,
         interner: Interner,
+        superseded_values: HashSet<(String, String)>,
     ) -> L<Self> {
         let Scoping { skipped, renamed } = scoping;
         let cfg_overrides =
@@ -1822,6 +1841,8 @@ impl<'a> Loader<'a> {
             substituted_copies: HashSet::new(),
             standard,
             interner,
+            names: NameTable::default(),
+            superseded_values,
             sany_levels: HashMap::new(),
             renamed,
             replaced_defs: HashSet::new(),
@@ -2000,6 +2021,15 @@ impl<'a> Loader<'a> {
                 // it reads too, whatever the copy substitutes. However, TLC's `processModuleOverrides`
                 // runs after `modConstants` and overwrites Java-overridden operators with their
                 // Java methods, so skip `self.consts` for Java-overridden targets.
+                // a scoped replacement of the same body wins, as TLC installs it after every
+                // scoped value
+                Constant::Value {
+                    name,
+                    module: Some(m),
+                    ..
+                } if self
+                    .superseded_values
+                    .contains(&(m.name.clone(), name.name.clone())) => {}
                 Constant::Value {
                     name,
                     module: Some(m),
@@ -2241,7 +2271,7 @@ impl<'a> Loader<'a> {
     }
 
     /// The definition the cfg names `n`, which is never another module's LOCAL one
-    fn cfg_def(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
+    fn cfg_def(&self, n: &str) -> Option<(OpId, &Arc<Def>)> {
         if self.hidden.contains(n) {
             return None;
         }
@@ -2264,7 +2294,7 @@ impl<'a> Loader<'a> {
         self.standard.library.contains(&self.origins[id.index()].0)
     }
 
-    fn def_named(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
+    fn def_named(&self, n: &str) -> Option<(OpId, &Arc<Def>)> {
         if self.consts.contains_key(n) || self.ambiguous.contains_key(n) {
             return None;
         }
@@ -2411,7 +2441,7 @@ impl<'a> Loader<'a> {
                     continue;
                 };
                 let id = id.index();
-                if !Rc::ptr_eq(d, &self.defs[id]) {
+                if !Arc::ptr_eq(d, &self.defs[id]) {
                     continue;
                 }
                 // a theorem's or assumption's statement is no operator definition, which alone
@@ -2539,7 +2569,7 @@ impl<'a> Loader<'a> {
             instance: of.instance,
             origin: of.origin.clone(),
         };
-        self.defs.push(Rc::new(d));
+        self.defs.push(Arc::new(d));
         let origin = self.origins[by.index()].clone();
         self.origins.push(origin);
         self.copied.push(false);
@@ -2649,7 +2679,13 @@ impl<'a> Loader<'a> {
         self.index.get(n).copied()
     }
 
-    fn finish(mut self, cfg: &Config, opts: &Options, fresh: &HashSet<String>) -> L<Program> {
+    fn finish(
+        mut self,
+        cfg: &Config,
+        opts: &Options,
+        mode: LoadMode,
+        fresh: &HashSet<String>,
+    ) -> L<Program> {
         // Snapshot the original un-overridden definition table before `push_copy` redirects
         // `self.index` for cfg substitutions, so Java-overridden operators that the interpreter
         // evaluates from their built-in TLA+ bodies never pick up cfg overrides on other operators
@@ -2840,7 +2876,7 @@ impl<'a> Loader<'a> {
                                 if d.params.iter().any(|p| p == name) {
                                     d.clone()
                                 } else {
-                                    Rc::new(Def {
+                                    Arc::new(Def {
                                         name: d.name.clone(),
                                         params: d.params.clone(),
                                         op_arity: d.op_arity.clone(),
@@ -2946,7 +2982,7 @@ impl<'a> Loader<'a> {
                     _ => lower::map_children(a, &mut |c| replace_self_whole(c, target, name)),
                 }
             }
-            let rewrites: Vec<(usize, Rc<Def>)> = (0..self.defs.len())
+            let rewrites: Vec<(usize, Arc<Def>)> = (0..self.defs.len())
                 .filter_map(|owner_id| {
                     let owner = &self.defs[owner_id];
                     if !owner.params.is_empty()
@@ -2969,7 +3005,7 @@ impl<'a> Loader<'a> {
                     (new_body != app.body).then(|| {
                         (
                             app_id.index(),
-                            Rc::new(Def {
+                            Arc::new(Def {
                                 name: app.name.clone(),
                                 params: app.params.clone(),
                                 op_arity: app.op_arity.clone(),
@@ -3034,6 +3070,7 @@ impl<'a> Loader<'a> {
             natives: &java_natives,
             skipped: &self.skipped,
             interner: &self.interner,
+            names: &self.names,
             fresh: &fresh_scopes,
         };
         let g = Globals {
@@ -3049,6 +3086,7 @@ impl<'a> Loader<'a> {
             natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
+            names: &self.names,
             fresh: &fresh_scopes,
         };
         // each definition, then each copy an instance's ENABLED reads its variables apart in
@@ -3136,9 +3174,7 @@ impl<'a> Loader<'a> {
         let makes_strings = op_makes_strings(&ops);
         let read_vars = op_read_vars(&ops);
         let total_vars = self.var_names.len();
-        let mut caches: Vec<crate::eval::OpCache> = std::iter::repeat_with(Default::default)
-            .take(ops.len())
-            .collect();
+        let mut cache_plan: Vec<CachePlan> = vec![CachePlan::default(); ops.len()];
         let mut rec_dom_owners: Vec<Option<OpId>> = vec![None; ops.len()];
         let rec_fns: Vec<bool> = ops
             .iter()
@@ -3177,7 +3213,7 @@ impl<'a> Loader<'a> {
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
             // a substitution by a variable, or by a constant, costs less to read than to keep
-            caches[i].subst = (!op.constant
+            cache_plan[i].subst = !op.constant
                 && op.params.is_empty()
                 && i < self.defs.len()
                 && !effectful[i]
@@ -3189,12 +3225,11 @@ impl<'a> Loader<'a> {
                         | ExprKind::Lit(_)
                         | ExprKind::Const(_)
                 )
-                && self.substitutions.contains(&op.name))
-            .then(SubstMemo::default);
+                && self.substitutions.contains(&op.name);
             // A pure state-level 0-arg set-building operator that depends only on a proper
             // subset of state variables (e.g. `totalOpOrder` depending only on `opQ`) can
             // safely memoize its last value by those variables' identities.
-            if caches[i].subst.is_none()
+            if !cache_plan[i].subst
                 && !op.constant
                 && !op.rec_fn
                 && op.params.is_empty()
@@ -3212,9 +3247,7 @@ impl<'a> Loader<'a> {
                         | ExprKind::Quant(..)
                 )
             {
-                caches[i].state_memo = Some(crate::eval::StateMemo::new(
-                    read_vars[i].iter().copied().collect(),
-                ));
+                cache_plan[i].state_memo = Some(read_vars[i].iter().copied().collect());
             }
         }
         for op in &mut ops {
@@ -3864,6 +3897,10 @@ impl<'a> Loader<'a> {
             }
         }
 
+        // every string the program states is named by now, and interned in the order TLC's
+        // parser met it
+        let names = self.names.recorded();
+        let atoms: Vec<Atom> = names.texts().map(|t| self.interner.atom(t)).collect();
         let record_order = {
             let mut all: Vec<&Expr> = ops
                 .iter()
@@ -3878,7 +3915,7 @@ impl<'a> Loader<'a> {
             all.extend(prop_parts.iter().map(PropPart::expr));
             all.extend(constraints.iter().chain(&action_constraints));
             all.extend(view.iter().chain(&symmetry));
-            record_order(&all, &self.interner, &const_table)
+            record_order(&all, &self.interner, &atoms, &const_table)
         };
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
         // each appended `_Track` call is a single unsplit conjunct
@@ -4084,14 +4121,16 @@ impl<'a> Loader<'a> {
         };
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
-        Ok(Program {
-            caches,
-            consts: const_table,
+        let frozen = FrozenProgram {
+            cache_plan,
             action_source,
             record_order,
             fp: opts.fp,
             seed: opts.seed,
-            simulation_seed: None,
+            simulation_seed: match mode {
+                LoadMode::Simulate { seed } => seed,
+                LoadMode::Bfs | LoadMode::Conform => None,
+            },
             workers: opts.workers,
             model_values,
             model_order,
@@ -4101,14 +4140,13 @@ impl<'a> Loader<'a> {
             view_reads_var,
             view_uses_ctx,
             uses_pick_successor,
-            worker_snapshot: None,
             interned_at_load,
-            interner,
             hir: ResolvedProgram {
                 vars: var_names,
                 fresh: fresh_names,
                 ops: Ops::new(ops),
                 consts: const_names,
+                names,
             },
             plan: CheckPlan {
                 init,
@@ -4152,6 +4190,14 @@ impl<'a> Loader<'a> {
             simulate_mode: opts.simulate_mode,
             jvm: opts.jvm.clone(),
             notes,
+        };
+        let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
+        Ok(Program {
+            frozen: Arc::new(frozen),
+            interner,
+            atoms,
+            caches,
+            consts: const_table,
         })
     }
 
@@ -4306,7 +4352,9 @@ impl<'a> Loader<'a> {
                 )));
             }
             let pred = Expr::new(ExprKind::Call(id, Vec::new()));
-            let name = Expr::new(ExprKind::Lit(Literal::Str(self.interner.atom(&n.name))));
+            let name = Expr::new(ExprKind::Lit(Literal::Str(
+                self.names.name(&self.interner, &n.name),
+            )));
             let tracked = Expr::new(ExprKind::Call(track, vec![pred, name]));
             match levels[id.index()] {
                 Level::Constant => {
@@ -4445,13 +4493,13 @@ impl<'a> Loader<'a> {
                 op_target: Option<Option<SubTarget>>,
                 up: SubScope<'b>,
             },
-            Let(&'b [Rc<Def>], SubScope<'b>),
+            Let(&'b [Arc<Def>], SubScope<'b>),
         }
         type SubScope<'b> = Option<Rc<SubFrame<'b>>>;
 
         enum Found<'a, 'b> {
             Param(&'b Ast, &'a SubScope<'b>, &'a Rc<[SubActive]>),
-            Let(&'b Rc<Def>, SubScope<'b>),
+            Let(&'b Arc<Def>, SubScope<'b>),
         }
 
         fn lookup<'a, 'b>(mut s: &'a SubScope<'b>, name: &str) -> Option<Found<'a, 'b>> {
@@ -4509,7 +4557,7 @@ impl<'a> Loader<'a> {
             mut name: &'b str,
             mut scope: SubScope<'b>,
             steps: &mut u32,
-        ) -> L<Option<(&'b Rc<Def>, SubScope<'b>, SubTarget)>> {
+        ) -> L<Option<(&'b Arc<Def>, SubScope<'b>, SubTarget)>> {
             loop {
                 *steps += 1;
                 if *steps > MAX_SUBSCRIPT_STEPS {
@@ -4517,7 +4565,7 @@ impl<'a> Loader<'a> {
                 }
                 match lookup(&scope, name) {
                     Some(Found::Let(d, s)) => {
-                        return Ok(Some((d, s, SubTarget::Let(Rc::as_ptr(d)))));
+                        return Ok(Some((d, s, SubTarget::Let(Arc::as_ptr(d)))));
                     }
                     Some(Found::Param(arg, arg_scope, _)) => match arg {
                         Ast::Ident(next_name) => {
@@ -4592,7 +4640,7 @@ impl<'a> Loader<'a> {
                                 let mut op_args = Vec::new();
                                 scope_op_args(&s, &mut op_args);
                                 let key = SubActive {
-                                    target: SubTarget::Let(Rc::as_ptr(d)),
+                                    target: SubTarget::Let(Arc::as_ptr(d)),
                                     op_args,
                                 };
                                 if active.contains(&key) {
@@ -4733,7 +4781,8 @@ impl<'a> Loader<'a> {
                 // definition
                 Some(SpecBound::Let(d, s)) if d.params.is_empty() => {
                     if let Some(v) = self.startup_literal(&d.body) {
-                        out.checks.push(SpecConstant::Equals(n.clone(), v));
+                        out.checks
+                            .push(SpecConstant::Equals(n.clone(), v.to_string()));
                         Ok(())
                     } else if self.spec_level(&d.body, s) == Level::State {
                         out.state = true;
@@ -4794,7 +4843,7 @@ impl<'a> Loader<'a> {
                 }
                 v => {
                     out.checks
-                        .push(SpecConstant::Equals(n.to_string(), v.clone()));
+                        .push(SpecConstant::Equals(n.to_string(), v.to_string()));
                     Ok(())
                 }
             };
@@ -4841,7 +4890,7 @@ impl<'a> Loader<'a> {
         )
     }
 
-    fn spec_def(&self, n: &str) -> Option<&Rc<Def>> {
+    fn spec_def(&self, n: &str) -> Option<&Arc<Def>> {
         self.def_named(n)
             .map(|(_, d)| d)
             .filter(|d| d.params.is_empty())
@@ -5165,7 +5214,7 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
         }
     }
 
-    fn bind_let(&self, env: &Self::Env, defs: &'b [Rc<Def>]) -> Self::Env {
+    fn bind_let(&self, env: &Self::Env, defs: &'b [Arc<Def>]) -> Self::Env {
         env.bind_let(defs)
     }
 }
@@ -5407,21 +5456,27 @@ const MERGED_LITERALS: &[(&str, &str)] = &[
 ];
 
 /// The [`RecordOrder`] of a spec whose expressions are `all`
-fn record_order(all: &[&Expr], interner: &Interner, consts: &[Value]) -> RecordOrder {
+fn record_order(
+    all: &[&Expr],
+    interner: &Interner,
+    atoms: &[Atom],
+    consts: &[Value],
+) -> RecordOrder {
     // `seen_whole` is false for a record literal its parent only compares, reads a field
     // of, or gives a Java operator that normalizes it first, so its order never shows
     fn find(
         e: &Expr,
+        atoms: &[Atom],
         consts: &[Value],
         seen_whole: bool,
         xy_reversed: bool,
         den_num_reversed: bool,
     ) -> Option<String> {
         let ascending = |xs: &[Expr]| {
-            let atoms: Option<Vec<&Atom>> = xs
+            let stated: Option<Vec<&Atom>> = xs
                 .iter()
                 .map(|x| match &x.kind {
-                    ExprKind::Lit(Literal::Str(a)) => Some(a),
+                    ExprKind::Lit(Literal::Str(a)) => Some(&atoms[a.index()]),
                     ExprKind::Const(c) => match &consts[c.index()] {
                         Value::Str(a) => Some(a),
                         _ => None,
@@ -5429,11 +5484,16 @@ fn record_order(all: &[&Expr], interner: &Interner, consts: &[Value]) -> RecordO
                     _ => None,
                 })
                 .collect();
-            atoms.is_some_and(|a| a.windows(2).all(|w| w[0] < w[1]))
+            stated.is_some_and(|a| a.windows(2).all(|w| w[0] < w[1]))
         };
         match &e.kind {
-            ExprKind::Record(fs) if seen_whole && fs.windows(2).any(|w| w[0].0 >= w[1].0) => {
-                let names: Vec<&str> = fs.iter().map(|(a, _)| a.as_str()).collect();
+            ExprKind::Record(fs)
+                if seen_whole
+                    && fs
+                        .windows(2)
+                        .any(|w| atoms[w[0].0.index()] >= atoms[w[1].0.index()]) =>
+            {
+                let names: Vec<&str> = fs.iter().map(|(a, _)| atoms[a.index()].as_str()).collect();
                 return Some(format!(
                     "the record [{} |-> ...] written out of that order",
                     names.join(" |-> ..., ")
@@ -5495,7 +5555,7 @@ fn record_order(all: &[&Expr], interner: &Interner, consts: &[Value]) -> RecordO
         let mut found = None;
         e.each_child(&mut |c| {
             if found.is_none() {
-                found = find(c, consts, !consumes, xy_reversed, den_num_reversed);
+                found = find(c, atoms, consts, !consumes, xy_reversed, den_num_reversed);
             }
         });
         found
@@ -5509,13 +5569,13 @@ fn record_order(all: &[&Expr], interner: &Interner, consts: &[Value]) -> RecordO
         (Some(d), Some(n)) if d > n
     );
     all.iter()
-        .find_map(|e| find(e, consts, true, xy_reversed, den_num_reversed))
+        .find_map(|e| find(e, atoms, consts, true, xy_reversed, den_num_reversed))
         .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
 }
 
 /// Why `e` reaches a part the interpreter does not evaluate (`ExprKind::Unsupported`), directly
 /// or through an operator already marked in `hit`
-fn expr_unevaluated(e: &Expr, hit: &[Option<Rc<str>>]) -> Option<Rc<str>> {
+fn expr_unevaluated(e: &Expr, hit: &[Option<std::sync::Arc<str>>]) -> Option<std::sync::Arc<str>> {
     match &e.kind {
         ExprKind::Unsupported(why) => Some(why.clone()),
         ExprKind::Call(id, _) | ExprKind::OpRef(id) if hit[id.index()].is_some() => {
@@ -5535,8 +5595,8 @@ fn expr_unevaluated(e: &Expr, hit: &[Option<Rc<str>>]) -> Option<Rc<str>> {
 
 /// Why each operator reaches a part the interpreter does not evaluate (`ExprKind::Unsupported`),
 /// directly or through an operator it calls or passes on, or none where it reaches none
-fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
-    let mut hit: Vec<Option<Rc<str>>> = vec![None; ops.len()];
+fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<std::sync::Arc<str>>> {
+    let mut hit: Vec<Option<std::sync::Arc<str>>> = vec![None; ops.len()];
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
@@ -5758,9 +5818,23 @@ impl Program {
     }
 
     /// The value a literal or a cfg constant stands for, none for any other node
+    /// The atom of `name`, a string the program states
+    pub(crate) fn atom(&self, name: Name) -> &Atom {
+        &self.atoms[name.index()]
+    }
+
+    /// The value of a literal the program states
+    pub(crate) fn literal(&self, l: &Literal) -> Value {
+        match l {
+            Literal::Int(n) => Value::Int(*n),
+            Literal::Str(s) => Value::Str(self.atom(*s).clone()),
+            Literal::Bool(b) => Value::Bool(*b),
+        }
+    }
+
     pub(crate) fn literal_value(&self, e: &Expr) -> Option<Value> {
         match &e.kind {
-            ExprKind::Lit(l) => Some(crate::value::literal(l)),
+            ExprKind::Lit(l) => Some(self.literal(l)),
             ExprKind::Const(c) => Some(self.constant(*c).clone()),
             _ => None,
         }

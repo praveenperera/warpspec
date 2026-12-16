@@ -8,6 +8,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use shadow::Loaded;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use univ::Value;
 use warpspec_modules::Standard;
 use warpspec_sema::{JAVA_STANDARD, OverrideEntry, OverrideKind, STANDARD, SpecProcessor};
@@ -296,7 +297,7 @@ pub fn postcondition_def<'m>(
     modules: &'m [Module],
     module: &str,
     op: &str,
-) -> Option<(&'m Module, &'m Rc<Def>)> {
+) -> Option<(&'m Module, &'m Arc<Def>)> {
     let find = |name: &str| modules.iter().find(|m| m.name == name);
     let root = find(module)?;
     // a LOCAL one that clashes with another module's goes by the name its rename gave it
@@ -575,7 +576,7 @@ fn load(
         }
     }
     // `THEOREM T == e` is the definition `T!:`; TLA+ also lets `T` name e, as `ASSUME T` does
-    let (statements, theorems): (Vec<usize>, Vec<Rc<Def>>) = m
+    let (statements, theorems): (Vec<usize>, Vec<Arc<Def>>) = m
         .defs
         .iter()
         .enumerate()
@@ -584,7 +585,7 @@ fn load(
                 .name
                 .strip_suffix(warpspec_syntax::lower::THEOREM_STATEMENT)?;
             (!m.defs.iter().any(|x| x.name == name)).then(|| {
-                let alias = Rc::new(Def {
+                let alias = Arc::new(Def {
                     name: name.to_string(),
                     params: vec![],
                     op_arity: vec![],
@@ -898,7 +899,7 @@ fn load(
         .enumerate()
         .map(|(k, d)| match copied(k) {
             true => d.clone(),
-            false => Rc::new(warpspec_syntax::lower::resolve_def_symbols(d, &user)),
+            false => Arc::new(warpspec_syntax::lower::resolve_def_symbols(d, &user)),
         })
         .collect();
     for a in &mut m.assumes {
@@ -932,7 +933,7 @@ fn load(
 ///
 /// Module loading appends nested instances after their users. The interpreter binds
 /// the whole group at once, but staged LET closures capture only earlier bindings
-fn let_bindings(defs: Vec<Rc<Def>>, refs: &[InternalRef]) -> Vec<Rc<Def>> {
+fn let_bindings(defs: Vec<Arc<Def>>, refs: &[InternalRef]) -> Vec<Arc<Def>> {
     let mut dependencies = vec![Vec::new(); defs.len()];
     let mut index = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
@@ -1122,7 +1123,7 @@ fn expand_let_instances(
         )?;
         let renamed =
             warpspec_syntax::lower::alpha_rename_let_instance_shadows(d, &shadows, &inst_declared);
-        defs.push(Rc::new(Def {
+        defs.push(Arc::new(Def {
             name: renamed.name,
             params: renamed.params,
             op_arity: renamed.op_arity,
@@ -1271,7 +1272,7 @@ fn standard_reached<'s>(sources: &'s Sources, module: &str) -> Vec<(&'s String, 
 /// operator by their symbols, which name only the evaluator's operators, and any other by its
 /// name under `stage::STANDARD`, which no definition, operator parameter or cfg substitution of
 /// the name replaces, as TLC's `I!Op` is the standard module's whatever the spec defines
-fn standard_alias(name: String, d: &Def) -> Rc<Def> {
+fn standard_alias(name: String, d: &Def) -> Arc<Def> {
     let params: Vec<String> = (1..=d.params.len()).map(|i| format!("${i}")).collect();
     let mut args: Vec<Ast> = params.iter().cloned().map(Ast::Ident).collect();
     let symbol = warpspec_syntax::lower::spelling(&d.name).filter(|_| {
@@ -1288,7 +1289,7 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         }
         _ => Ast::Apply(native, args),
     };
-    Rc::new(Def {
+    Arc::new(Def {
         name,
         params,
         op_arity: d.op_arity.clone(),
@@ -1481,7 +1482,7 @@ fn rename_local_clashes(
                 .find(|g| g.range.contains(&k))
                 .is_none_or(|g| g.range.contains(&j)),
         };
-        let renamed: std::result::Result<Vec<Rc<Def>>, String> = m.defs[range.clone()]
+        let renamed: std::result::Result<Vec<Arc<Def>>, String> = m.defs[range.clone()]
             .iter()
             .zip(range.clone())
             .map(|(d, k)| {
@@ -1491,7 +1492,7 @@ fn rename_local_clashes(
                 if d.params.iter().any(|p| *p == x || *p == y) {
                     return Err(format!("{} binds {x}", d.name));
                 }
-                Ok(Rc::new(Def {
+                Ok(Arc::new(Def {
                     name: if d.name == x {
                         y.clone()
                     } else {
@@ -1698,14 +1699,14 @@ pub(crate) struct Front {
     pub(crate) all_params: HashMap<String, Vec<String>>,
     /// The definition the cfg's VIEW names (through a `<-`) as its module wrote it: TLC
     /// takes the view's body from there, past the cfg's module-scoped overrides
-    pub(crate) view_written: Option<Rc<Def>>,
+    pub(crate) view_written: Option<Arc<Def>>,
     /// The definition each `-postCondition` names as its module wrote it, past the cfg's
     /// module-scoped override of that definition, in the command line's order
-    pub(crate) postconditions_written: Vec<Option<Rc<Def>>>,
+    pub(crate) postconditions_written: Vec<Option<Arc<Def>>>,
     /// The definitions of the cfg's INIT, NEXT, INVARIANT, PROPERTY and CONSTRAINT as their
     /// module wrote them, where a module-scoped override replaces the body every use reads
     /// but not the one TLC checks the cfg entry from
-    pub(crate) cfg_written: HashMap<String, Rc<Def>>,
+    pub(crate) cfg_written: HashMap<String, Arc<Def>>,
     /// Parsed AST modules for on-demand source span resolution of tableau errors
     pub(crate) parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
     /// The order TLC sorts strings and model values in
@@ -1865,7 +1866,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
     let is_unscoped = |n: &str| {
         cfg.substitutions.iter().any(|(x, _)| x == n) || cfg.constants.iter().any(|(c, _)| c == n)
     };
-    let cfg_written: HashMap<String, Rc<Def>> = cfg
+    let cfg_written: HashMap<String, Arc<Def>> = cfg
         .init
         .iter()
         .chain(&cfg.next)
@@ -1966,7 +1967,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
     refuse_cfg_overridden_let_instances(&mut modules, &scopes, &cfg, &scoped_values);
     // the others read the body every override leaves, found where `MOD!OP` names it: the
     // spec's modules or the module's own scope beside the root, which no override reaches
-    let postconditions_written: Vec<Option<Rc<Def>>> = postconditions_written
+    let postconditions_written: Vec<Option<Arc<Def>>> = postconditions_written
         .into_iter()
         .zip(&args.postconditions)
         .map(|(copied, p)| {
@@ -2060,7 +2061,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
         let mut found = !held.is_empty();
         for (i, j) in held {
             let d = &mut modules[i].defs[j];
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
@@ -2077,7 +2078,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
         if standard && let Some(root) = modules.last_mut() {
             let k = scopes.arity(None, n).unwrap_or(0);
             let def = format!("{name}/{k}");
-            root.defs.push(Rc::new(Def {
+            root.defs.push(Arc::new(Def {
                 name: def.clone(),
                 op_arity: vec![0; k],
                 params: (0..k).map(|i| format!("a{i}")).collect(),
@@ -2396,7 +2397,7 @@ fn resolve_standard_substitutions(
                 continue;
             }
             root.defs
-                .push(std::rc::Rc::new(warpspec_syntax::lower::Def {
+                .push(std::sync::Arc::new(warpspec_syntax::lower::Def {
                     name,
                     op_arity: vec![0; params.len()],
                     params,
@@ -2424,7 +2425,7 @@ fn resolve_standard_substitutions(
                 if warpspec_sema::overrides::bypasses_body(&om, &on, d.params.len()) {
                     return d.clone();
                 }
-                std::rc::Rc::new(match standard_copy(scopes, m, d) {
+                std::sync::Arc::new(match standard_copy(scopes, m, d) {
                     Some(_) => resolve_def_symbols(d, &copied),
                     None => resolve_def_symbols(d, &user),
                 })
@@ -2585,7 +2586,7 @@ fn follow_internal_refs(
                     }
                     let body = rename(&d.body, &r.names, n)
                         .map_err(|w| eyre!("CONSTANT {n}: {}: {w}", r.def))?;
-                    md.defs[x] = Rc::new(Def {
+                    md.defs[x] = Arc::new(Def {
                         name: d.name.clone(),
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
@@ -2662,7 +2663,7 @@ fn refuse_cfg_overridden_let_instances(
                             }
                             _ => walk(&d.body, overrides),
                         };
-                        Rc::new(Def {
+                        Arc::new(Def {
                             name: d.name.clone(),
                             params: d.params.clone(),
                             op_arity: d.op_arity.clone(),
@@ -2681,7 +2682,7 @@ fn refuse_cfg_overridden_let_instances(
     for md in modules.iter_mut() {
         for d in &mut md.defs {
             let body = walk(&d.body, &overrides);
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
@@ -2751,7 +2752,7 @@ fn apply_body_overrides(
     unscoped: &HashSet<String>,
 ) -> Result<()> {
     let replace = |d: &Def, body| {
-        Rc::new(Def {
+        Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -2863,7 +2864,7 @@ fn rename_standard_uses(
     y: &str,
 ) -> Result<()> {
     let replace = |d: &Def, body| {
-        Rc::new(Def {
+        Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -2918,7 +2919,7 @@ fn rename_standard_uses(
 /// the operator's top-level binding as in TLC, while operator parameters (such as `F` in
 /// `BagOfAll(F(_), B)`) stay bound to the caller's arguments.
 fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
-    type DefEntry = (String, String, Rc<Def>);
+    type DefEntry = (String, String, Arc<Def>);
     let mut def_lookup: HashMap<String, DefEntry> = HashMap::new();
     for md in modules.iter() {
         for d in &md.defs {
@@ -2942,7 +2943,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         bound: &HashSet<String>,
         def_lookup: &HashMap<String, DefEntry>,
         queued: &mut HashSet<String>,
-        queue: &mut Vec<(String, Rc<Def>)>,
+        queue: &mut Vec<(String, Arc<Def>)>,
     ) -> warpspec_syntax::lower::Bound {
         warpspec_syntax::lower::Bound {
             names: b.names.clone(),
@@ -2957,7 +2958,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         bound: &HashSet<String>,
         def_lookup: &HashMap<String, DefEntry>,
         queued: &mut HashSet<String>,
-        queue: &mut Vec<(String, Rc<Def>)>,
+        queue: &mut Vec<(String, Arc<Def>)>,
     ) -> String {
         if bound.contains(x) || x.starts_with(stage::STANDARD) {
             return x.to_string();
@@ -2986,7 +2987,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         bound: &HashSet<String>,
         def_lookup: &HashMap<String, DefEntry>,
         queued: &mut HashSet<String>,
-        queue: &mut Vec<(String, Rc<Def>)>,
+        queue: &mut Vec<(String, Arc<Def>)>,
     ) -> Ast {
         match a {
             Ast::Ident(x) => Ast::Ident(rewrite_name(x, bound, def_lookup, queued, queue)),
@@ -3008,7 +3009,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
                     .map(|d| {
                         let mut db = inner.clone();
                         db.extend(d.params.iter().cloned());
-                        Rc::new(Def {
+                        Arc::new(Def {
                             name: d.name.clone(),
                             params: d.params.clone(),
                             op_arity: d.op_arity.clone(),
@@ -3100,7 +3101,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
     }
 
     let mut queued: HashSet<String> = HashSet::new();
-    let mut queue: Vec<(String, Rc<Def>)> = Vec::new();
+    let mut queue: Vec<(String, Arc<Def>)> = Vec::new();
 
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {
@@ -3116,7 +3117,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             let bound: HashSet<String> = d.params.iter().cloned().collect();
             let new_body = rewrite_ast(&d.body, &bound, &def_lookup, &mut queued, &mut queue);
             if new_body != d.body {
-                md.defs[j] = Rc::new(Def {
+                md.defs[j] = Arc::new(Def {
                     name: d.name.clone(),
                     params: d.params.clone(),
                     op_arity: d.op_arity.clone(),
@@ -3129,14 +3130,14 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         }
     }
 
-    let mut pristine_defs: Vec<Rc<Def>> = Vec::new();
+    let mut pristine_defs: Vec<Arc<Def>> = Vec::new();
     let mut idx = 0;
     while idx < queue.len() {
         let (jb_name, orig_def) = queue[idx].clone();
         idx += 1;
         let bound: HashSet<String> = orig_def.params.iter().cloned().collect();
         let new_body = rewrite_ast(&orig_def.body, &bound, &def_lookup, &mut queued, &mut queue);
-        pristine_defs.push(Rc::new(Def {
+        pristine_defs.push(Arc::new(Def {
             name: jb_name,
             params: orig_def.params.clone(),
             op_arity: orig_def.op_arity.clone(),

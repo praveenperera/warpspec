@@ -528,7 +528,7 @@ Next == x' = x
             let owner = CheckEffects::new(AfterSearch::Nothing).unwrap();
             owner.lock().speculate(run);
             let opts = Options {
-                effects: Some(owner),
+                effects: warpspec_interp::RunEffects::Live(owner),
                 ..Options::default()
             };
             let report = check(&spec, &cfg, &opts, Limits::default()).unwrap();

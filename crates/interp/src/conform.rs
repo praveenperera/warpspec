@@ -95,9 +95,9 @@ impl FrontierEntry {
 }
 
 /// Runs tier-0 trace conformance on `prog`, returning the JSON representation of `Run`.
-pub(crate) fn run(
-    prog: &Program,
-    authority: crate::capability::Authority,
+pub(crate) fn run<'p>(
+    prog: &'p Program,
+    authority: crate::capability::Authority<'p>,
     opts: &ConformOptions,
     limits: Limits,
     stack: usize,

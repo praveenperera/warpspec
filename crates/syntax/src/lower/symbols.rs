@@ -7,7 +7,7 @@
 //! which resolves by name like any other operator's. SANY lets a module bind a standard
 //! symbol only where the standard module's is not in scope, so the two never meet in one scope
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Ast, Def, map_children};
 
@@ -53,7 +53,7 @@ fn walk(a: &Ast, user: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> Ast {
         Ast::Let(defs, body) => {
             let n = bound.len();
             bound.extend(defs.iter().map(|d| d.name.clone()));
-            let defs = defs.iter().map(|d| Rc::new(def(d, user, bound))).collect();
+            let defs = defs.iter().map(|d| Arc::new(def(d, user, bound))).collect();
             let body = walk(body, user, bound);
             bound.truncate(n);
             Ast::Let(defs, Box::new(body))

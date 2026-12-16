@@ -9,12 +9,13 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
 use crate::hir::{
     Bind, BuiltinId, ConstId, Expr, ExprKind, FreshVar, JavaNative, Lambda, LetDef, LetGroup,
-    Literal, LocalSlot, OpId, PathEl, Temporal, VarId,
+    Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
 };
 use crate::order::Interner;
 use crate::overrides::{
@@ -50,6 +51,8 @@ pub struct Globals<'a> {
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a HashSet<String>,
     pub interner: &'a Interner,
+    /// The strings the program states, each given its [`Name`] as the resolver meets it
+    pub names: &'a NameTable,
     /// The variables the instances' ENABLEDs prime apart, and where
     pub fresh: &'a FreshScopes,
 }
@@ -134,11 +137,11 @@ enum Entry {
     LetNative {
         bi: BuiltinId,
         arities: Rc<[u32]>,
-        refusal: Rc<str>,
+        refusal: Arc<str>,
     },
     /// A LET-instantiated Java operator no engine computes, refused only where referenced so
     /// unused bindings pulled in by `LET I == INSTANCE Mod` do not trip startup reachability
-    LetRefused(Rc<str>),
+    LetRefused(Arc<str>),
 }
 
 /// One frame of names
@@ -511,7 +514,7 @@ impl<'a> Resolver<'a> {
             };
         }
         if name == warpspec_syntax::lower::UNBOUNDED {
-            return mk(ExprKind::EvalError(Rc::from(
+            return mk(ExprKind::EvalError(Arc::from(
                 "TLC attempted to evaluate an unbounded CHOOSE or quantifier.",
             )));
         }
@@ -595,7 +598,7 @@ impl<'a> Resolver<'a> {
         let body = self.with_frame(ps.iter().map(|p| (p.clone(), Entry::Val)).collect(), |c| {
             c.expr(body)
         });
-        mk(ExprKind::Lambda(Rc::new(Lambda {
+        mk(ExprKind::Lambda(Arc::new(Lambda {
             params: ps.len() as u32,
             literal_body,
             body,
@@ -799,7 +802,9 @@ impl<'a> Resolver<'a> {
     fn plain(&mut self, a: &Ast) -> Expr {
         match a {
             Ast::Num(n) => mk(ExprKind::Lit(Literal::Int(*n))),
-            Ast::Str(s) => mk(ExprKind::Lit(Literal::Str(self.g.interner.atom(s)))),
+            Ast::Str(s) => mk(ExprKind::Lit(Literal::Str(
+                self.g.names.name(self.g.interner, s),
+            ))),
             Ast::Bool(b) => Expr::bool(*b),
             Ast::Ident(n) => self.ident(n),
             Ast::Intrinsic(warpspec_syntax::lower::Intrinsic::BagMethod, args) => {
@@ -899,12 +904,12 @@ impl<'a> Resolver<'a> {
             Ast::FuncSet(d, r) => mk(ExprKind::FuncSet(self.b(d), self.b(r))),
             Ast::Record(fs) => mk(ExprKind::Record(
                 fs.iter()
-                    .map(|(n, e)| (self.g.interner.atom(n), self.expr(e)))
+                    .map(|(n, e)| (self.g.names.name(self.g.interner, n), self.expr(e)))
                     .collect(),
             )),
             Ast::RecordSet(fs) => mk(ExprKind::RecordSet(
                 fs.iter()
-                    .map(|(n, e)| (self.g.interner.atom(n), self.expr(e)))
+                    .map(|(n, e)| (self.g.names.name(self.g.interner, n), self.expr(e)))
                     .collect(),
             )),
             Ast::Except(f, ups) => {
@@ -916,7 +921,9 @@ impl<'a> Resolver<'a> {
                             .iter()
                             .map(|el| match el {
                                 LPathEl::Idx(ix) => PathEl::Idx(self.all(ix)),
-                                LPathEl::Field(n) => PathEl::Field(self.g.interner.atom(n)),
+                                LPathEl::Field(n) => {
+                                    PathEl::Field(self.g.names.name(self.g.interner, n))
+                                }
                             })
                             .collect();
                         let e = self.with_frame(vec![("@".to_string(), Entry::Val)], |c| c.expr(e));
@@ -927,7 +934,7 @@ impl<'a> Resolver<'a> {
             }
             Ast::App(f, args) => mk(ExprKind::App(self.b(f), self.all(args))),
             Ast::Field(r, n) => {
-                let field = self.g.interner.atom(n);
+                let field = self.g.names.name(self.g.interner, n);
                 let r = self.expr(r);
                 match &r.kind {
                     // one variable of the environment, rather than the whole record
@@ -998,7 +1005,7 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    fn let_in(&mut self, defs: &[Rc<Def>], body: &Ast) -> Expr {
+    fn let_in(&mut self, defs: &[Arc<Def>], body: &Ast) -> Expr {
         let mut names: Vec<(String, Entry)> = Vec::with_capacity(defs.len());
         let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
         for d in defs {
@@ -1011,7 +1018,7 @@ impl<'a> Resolver<'a> {
                             .cfg_overrides
                             .contains(&(Some(om.clone()), on.clone())) =>
                 {
-                    let why: Rc<str> = Rc::from(format!(
+                    let why: Arc<str> = Arc::from(format!(
                         "{om}!{on} is overridden in the cfg, which the interpreter does not apply inside a LET INSTANCE"
                     ));
                     // refused only where referenced so unused LET INSTANCE bindings stay inert
@@ -1025,7 +1032,7 @@ impl<'a> Resolver<'a> {
                     if arities.is_empty()
                         && java_def_body(self.g.library, om, on, &arities, false).is_some() =>
                 {
-                    let why: Rc<str> = Rc::from(format!(
+                    let why: Arc<str> = Arc::from(format!(
                         "0-arity Java-overridden {om}!{on} inside a LET INSTANCE, where TLC's expression and action evaluators differ"
                     ));
                     (Entry::LetRefused(why), Some(Expr::bool(false)))
@@ -1255,7 +1262,7 @@ mod tests {
     use warpspec_syntax::lower::parse_module;
 
     use super::{FreshScopes, Globals, Resolver};
-    use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, OpId, VarId};
+    use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
     use crate::order::Interner;
 
     const SPEC: &str = "---- MODULE M ----
@@ -1292,6 +1299,7 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
             (HashMap::new(), HashSet::new(), HashSet::new());
         let (ambiguous, natives, skipped) = (HashMap::new(), HashMap::new(), HashSet::new());
         let interner = Interner::default();
+        let names = NameTable::default();
         let fresh = FreshScopes::default();
         let g = Globals {
             library: &library,
@@ -1306,6 +1314,7 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
             natives: &natives,
             skipped: &skipped,
             interner: &interner,
+            names: &names,
             fresh: &fresh,
         };
 
@@ -1318,7 +1327,7 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
             "{a:?}"
         );
         assert!(
-            matches!(&s.kind, ExprKind::Lit(Literal::Str(s)) if s.as_str() == "s"),
+            matches!(&s.kind, ExprKind::Lit(Literal::Str(s)) if *s == names.name(&interner, "s")),
             "{s:?}"
         );
 

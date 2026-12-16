@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use warpspec_interp::{
-    EvalFailure, Limits, NoEffects, Options, Recorded, StartupOutcome, StartupSnapshot, StepAction,
-    Stop, Verdict, startup,
+    CapturedInputs, EvalFailure, Limits, NoEffects, Options, Recorded, StartupOutcome,
+    StartupSnapshot, StepAction, Stop, Verdict, startup,
 };
 use warpspec_value::Value;
 
@@ -84,7 +84,7 @@ fn startup_runs_once_and_thawed_machines_start_where_the_search_starts() {
 
     for _ in 0..2 {
         let (steps, alias, post, prints) = snap
-            .with_machine(Recorded, Limits::default(), |m| {
+            .with_machine(Recorded::default(), Limits::default(), |m| {
                 let path = [state(m, 0, "a"), state(m, 2, "a"), state(m, 2, "b")];
                 let steps = m.replay(&path).expect("the path replays");
                 let plan = m.plan();
@@ -127,7 +127,7 @@ fn startup_runs_once_and_thawed_machines_start_where_the_search_starts() {
 fn a_path_no_behavior_takes_is_refused() {
     let (_dir, snap) = snapshot("refused");
     let refused = snap
-        .with_machine(Recorded, Limits::default(), |m| {
+        .with_machine(Recorded::default(), Limits::default(), |m| {
             let bad_step = m.replay(&[state(m, 0, "a"), state(m, 1, "a")]);
             let bad_start = m.replay(&[state(m, 2, "a")]);
             (bad_step, bad_start)
@@ -160,7 +160,7 @@ fn an_effect_free_machine_refuses_a_print_a_recorded_one_keeps_it() {
     assert!(matches!(free, Err(EvalFailure::Refused(_))), "{free:?}");
     assert!(free_prints.is_empty());
     let (kept, kept_prints) = snap
-        .with_machine(Recorded, Limits::default(), noisy)
+        .with_machine(Recorded::default(), Limits::default(), noisy)
         .expect("a machine thaws");
     assert_eq!(kept, Ok(true));
     assert_eq!(kept_prints, [vec!["1".to_string()]]);
@@ -192,10 +192,11 @@ fn a_settled_startup_keeps_what_it_printed() {
     }
 }
 
-/// A machine granted no effects refuses to read a file, which one that records its effects
-/// reads; a definition reading the state is computed on the step, not at startup
+/// Neither a machine granted no effects nor one that records them reads a file: a recorded
+/// one reads only the inputs its caller supplied, an environment here, and a definition
+/// reading the state is computed on the step, not at startup
 #[test]
-fn an_effect_free_machine_refuses_to_read_a_file() {
+fn a_machine_without_the_host_refuses_to_read_a_file() {
     let data = Dir(std::env::temp_dir().join(format!(
         "warpspec_interp_snapshot_{}_data",
         std::process::id()
@@ -209,25 +210,29 @@ fn an_effect_free_machine_refuses_to_read_a_file() {
         file.display()
     );
     let (_dir, snap) = ready("file", "Reads", &text, PLAIN_CFG);
-    let read = |free: bool| {
+    let read = |recorded: bool| {
         let eval = |m: &warpspec_interp::ReferenceMachine<'_>| {
             let op = m.program().op_named("Read").expect("Read");
             let s = [Value::Int(0)];
             m.evaluate(op, Some((&s, &s))).map(|v| v == Value::TRUE)
         };
-        if free {
-            snap.with_machine(NoEffects, Limits::default(), eval)
+        if recorded {
+            let inputs = CapturedInputs::with_environment(vec![("K".into(), "v".into())]);
+            snap.with_machine(Recorded::with_inputs(inputs), Limits::default(), eval)
         } else {
-            snap.with_machine(Recorded, Limits::default(), eval)
+            snap.with_machine(NoEffects, Limits::default(), eval)
         }
         .expect("a machine")
     };
-    assert!(
-        matches!(read(true), Err(EvalFailure::Refused(_))),
-        "{:?}",
-        read(true)
-    );
-    assert_eq!(read(false), Ok(true));
+    for recorded in [false, true] {
+        match read(recorded) {
+            Err(EvalFailure::Refused(why)) => {
+                assert!(why.contains("Json!JsonDeserialize"), "{why}");
+                assert!(why.contains("may not read the host"), "{why}");
+            }
+            other => panic!("recorded {recorded}: {other:?}"),
+        }
+    }
 }
 
 /// TLCCache keeps what startup cached in the machine that cached it, so a snapshot of it is

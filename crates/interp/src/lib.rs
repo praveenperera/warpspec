@@ -36,6 +36,7 @@ mod diag;
 mod early;
 mod error;
 mod eval;
+mod host;
 use warpspec_value::formats;
 mod java;
 mod level;
@@ -51,7 +52,7 @@ mod value;
 
 use std::path::{Path, PathBuf};
 
-pub use capability::{Capability, Live, NoEffects, Recorded};
+pub use capability::{Capability, CapturedInputs, Live, NoEffects, Recorded, RunEffects};
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
     Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
@@ -63,7 +64,7 @@ pub use diag::{
     DumpOption, DumpReport,
 };
 pub use eval::Draws;
-pub use java::{EffectObserver, EffectPolicy, PendingWrites, StartupWrite};
+pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use snapshot::{
@@ -119,8 +120,8 @@ pub fn check_with_progress<F: FnMut(Progress)>(
         .stack_size(stack)
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Bfs)?;
-            let authority = capability::Authority::of(opts.effects.clone());
-            let result = check::run(&prog, authority, limits, stack, start);
+            let host = capability::RunHost::of(opts.effects.clone());
+            let result = check::run(&prog, host.authority(), limits, stack, start);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
         });
@@ -167,10 +168,16 @@ pub fn simulate(
         .name("warpspec-interp-sim".into())
         .stack_size(stack)
         .spawn(move || {
-            let mut prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
-            prog.simulation_seed = Some(sim.startup_seed);
-            let authority = capability::Authority::of(opts.effects.clone());
-            let result = simulate::run(&prog, authority, &sim, limits, stack);
+            let prog = load::load(
+                &spec,
+                &cfg,
+                &opts,
+                load::LoadMode::Simulate {
+                    seed: Some(sim.startup_seed),
+                },
+            )?;
+            let host = capability::RunHost::of(opts.effects.clone());
+            let result = simulate::run(&prog, host.authority(), &sim, limits, stack);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
         });
@@ -219,8 +226,8 @@ pub fn conform(
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Conform)
                 .map_err(ConformStop::Stop)?;
-            let authority = capability::Authority::of(opts.effects.clone());
-            let result = conform::run(&prog, authority, &conform, limits, stack);
+            let host = capability::RunHost::of(opts.effects.clone());
+            let result = conform::run(&prog, host.authority(), &conform, limits, stack);
             prog.interner
                 .check_order()
                 .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;

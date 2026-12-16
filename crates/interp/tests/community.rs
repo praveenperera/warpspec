@@ -5,13 +5,13 @@
 
 use std::path::PathBuf;
 
-use warpspec_interp::{EffectPolicy, Limits, Options, Report, Stop, Verdict, check};
+use warpspec_interp::{CapturedInputs, Limits, Options, Report, RunEffects, Stop, Verdict, check};
 
 fn spec(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
 }
 
-fn run(name: &str, effects: EffectPolicy) -> Result<Report, Stop> {
+fn run(name: &str, effects: RunEffects) -> Result<Report, Stop> {
     let opts = Options {
         effects,
         ..Options::default()
@@ -40,7 +40,10 @@ fn refusal(r: Result<Report, Stop>) -> String {
 
 #[test]
 fn pure_operators_print_as_tlc_prints_them() {
-    let r = run("CommunityPure", None).expect("tier 0 checks it");
+    // IOUtils reads the environment as it initializes, which a recorded run takes from
+    // what its caller captured
+    let captured = CapturedInputs::with_environment(vec![("K".into(), "v".into())]);
+    let r = run("CommunityPure", RunEffects::Recorded(captured)).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
     // TLC's output, line for line
@@ -87,11 +90,12 @@ fn processes_in_assumes_run_once_each_as_tlc_runs_them() {
 }
 
 #[test]
-fn a_speculative_check_refuses_the_first_process() {
-    // the cold tier-0 check runs beside or before the compiled one, which runs it for real
-    let m = refusal(run("CommunityExec", None));
+fn a_recorded_check_refuses_the_first_process() {
+    // a recorded run reaches no host, whatever inputs it was given
+    let captured = CapturedInputs::with_environment(Vec::new());
+    let m = refusal(run("CommunityExec", RunEffects::Recorded(captured)));
     assert!(m.contains("IOUtils!IOExec"), "{m}");
-    assert!(m.contains("speculative"), "{m}");
+    assert!(m.contains("may not change the host"), "{m}");
 }
 
 #[test]
@@ -107,7 +111,7 @@ fn a_process_for_each_state_is_refused() {
 #[test]
 fn tostring_of_a_record_of_several_fields_is_refused() {
     for name in ["CommunityRecordOrder", "CommunityRecordInOrder"] {
-        let m = refusal(run(name, None));
+        let m = refusal(run(name, RunEffects::default()));
         assert!(
             m.starts_with("ToString of a value holding a record of several fields"),
             "{name}: {m}"
@@ -118,7 +122,7 @@ fn tostring_of_a_record_of_several_fields_is_refused() {
 /// A record written out of TLC's order of its names is refused where ToJson shows it
 #[test]
 fn json_of_a_record_tlc_holds_as_written_is_refused() {
-    let m = refusal(run("CommunityRecordJsonOrder", None));
+    let m = refusal(run("CommunityRecordJsonOrder", RunEffects::default()));
     assert!(m.starts_with("Json!ToJson of a record"), "{m}");
     assert!(m.contains("[b |-> ..., a |-> ...]"), "{m}");
 }
@@ -127,7 +131,7 @@ fn json_of_a_record_tlc_holds_as_written_is_refused() {
 /// startup and in the invariant (TLC 2026.11.28: 2 states generated, 1 distinct)
 #[test]
 fn a_record_written_in_tlcs_order_converts_to_json_as_tlc_does() {
-    let r = run("CommunityJsonInOrder", None).expect("tier 0 checks it");
+    let r = run("CommunityJsonInOrder", RunEffects::default()).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     let json = r#""{\"a\":2,\"b\":1}""#;
