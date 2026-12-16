@@ -18,7 +18,7 @@ use warpspec_sema::{Atom, Interner};
 use crate::ReplayInputs;
 use crate::action::{Sink, enumerate_init, enumerate_named};
 use crate::capability::{Authority, Capability, grant};
-use crate::check::{Begun, Limits, Stop, Verdict, run_startup, show_state, stop};
+use crate::check::{Begun, Limits, Stop, UnderSymmetry, Verdict, run_startup, show_state, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, Register, St, Stage};
 use crate::list::List;
@@ -212,10 +212,21 @@ struct FrozenRegisters {
 
 impl FrozenRegisters {
     /// `m`'s registers, in key order so the snapshot does not depend on hashing; none where
-    /// one holds a lazy function or filter
+    /// one holds a lazy function or filter, or an unbuilt union a constant definition shares,
+    /// whose sharing a register's copy would lose
     fn freeze(m: &Machine<'_>, base_ranked: usize) -> Option<Self> {
         let regs = m.regs.borrow();
-        if regs.values().any(value_holds_opaque) {
+        let shares_cup = |v: &Value| {
+            let mut shared = false;
+            if m.has_shared_cups() {
+                visit_lazy_values(v, &mut |l| shared |= m.shared_cup_direct(l).is_some());
+            }
+            shared
+        };
+        if regs
+            .values()
+            .any(|v| value_holds_opaque(v) || shares_cup(v))
+        {
             return None;
         }
         let mut keyed: Vec<(FrozenRegister, &Value)> = regs
@@ -292,7 +303,15 @@ pub enum StartupOutcome {
     Ready(Box<StartupSnapshot>),
     /// Settled before any state, as TLC settles it: a false ASSUME, a cfg TLC refuses, a
     /// tableau it cannot build
-    Settled(Verdict),
+    Settled {
+        verdict: Verdict,
+        /// What startup printed before it settled, a line of strings for each Print or PrintT
+        prints: Vec<Vec<String>>,
+        /// Why each PROPERTY is checked as it is, as far as startup got
+        notes: Vec<String>,
+        /// The temporal PROPERTIES under a SYMMETRY, where startup listed them
+        under_symmetry: Option<UnderSymmetry>,
+    },
 }
 
 /// Loads the spec `spec` under the cfg `cfg` and runs TLC's startup once, in the order a
@@ -360,7 +379,17 @@ fn freeze_startup(
         return Err(Stop::Memory(why));
     }
     match begun? {
-        Begun::Settled { verdict, .. } => return Ok(StartupOutcome::Settled(verdict)),
+        Begun::Settled {
+            verdict,
+            under_symmetry,
+        } => {
+            return Ok(StartupOutcome::Settled {
+                verdict,
+                prints: m.prints.take(),
+                notes,
+                under_symmetry,
+            });
+        }
         Begun::Searching(_) => {}
     }
     // what TLC computes once at startup is done, as the check's search begins
@@ -372,6 +401,15 @@ fn freeze_startup(
                 .into(),
         ));
     }
+    // TLCCache keys its entries by the expression of one loaded program, so a machine
+    // thawed over another load would miss what startup cached and compute it again
+    if !m.cache.borrow().is_empty() {
+        return Err(Stop::Unsupported(
+            "a startup snapshot after startup filled TLCExt!TLCCache, whose entries live in \
+             one machine"
+                .into(),
+        ));
+    }
     let names = prog.interner.names();
     let opaque = || {
         Stop::Unsupported(
@@ -379,7 +417,13 @@ fn freeze_startup(
         )
     };
     let constants = FrozenConstants::freeze(&m, names.len()).ok_or_else(opaque)?;
-    let registers = FrozenRegisters::freeze(&m, names.len()).ok_or_else(opaque)?;
+    let registers = FrozenRegisters::freeze(&m, names.len()).ok_or_else(|| {
+        Stop::Unsupported(
+            "a startup snapshot of a register holding a lazy function or filter, or a union a \
+             constant definition shares, which live in one machine"
+                .into(),
+        )
+    })?;
     let snapshot = StartupSnapshot {
         sources,
         constants,
@@ -441,8 +485,18 @@ impl StartupSnapshot {
                 cancel: limits.cancel.clone(),
             };
             let m = Machine::with_limits(&prog, grant(cap), cutoff, limits.memory, stack);
-            self.thaw(&m).map_err(stop)?;
-            Ok(f(&ReferenceMachine { m }))
+            let thawed = self.thaw(&m);
+            if let Some(why) = m.memory.stopped() {
+                return Err(Stop::Memory(why));
+            }
+            thawed.map_err(stop)?;
+            let machine = ReferenceMachine { m };
+            let out = f(&machine);
+            if let Some(why) = machine.m.memory.stopped() {
+                return Err(Stop::Memory(why));
+            }
+            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            Ok(out)
         })
     }
 
@@ -590,6 +644,13 @@ impl<'p> ReferenceMachine<'p> {
             )));
         }
         let cx = match step {
+            Some(_) if self.m.prog.uses_pick_successor => {
+                return Err(EvalFailure::Refused(
+                    "a step through TLCExt!PickSuccessor, which reads the states the search has \
+                     seen"
+                        .into(),
+                ));
+            }
             Some((s, t)) => {
                 self.expect_state(s)?;
                 self.expect_state(t)?;
@@ -621,6 +682,11 @@ impl<'p> ReferenceMachine<'p> {
         }
         if prog.uses_trace {
             return refuse("that reads TLCExt!Trace");
+        }
+        if prog.uses_pick_successor {
+            return refuse(
+                "through TLCExt!PickSuccessor, which reads the states the search has seen",
+            );
         }
         let Some(first) = path.first() else {
             return Ok(Vec::new());

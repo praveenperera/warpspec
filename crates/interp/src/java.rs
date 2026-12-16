@@ -270,8 +270,19 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         taken: Taken,
     ) -> R<Value> {
-        if self.stage.get() == Stage::Startup && op.reach() == Reach::Read {
-            self.observe(EffectEvent::Observe(Observation::World))?;
+        match op.reach() {
+            // a machine granted no effects refuses before the operator reads the
+            // environment, a file or a process, whatever stage it is in
+            Reach::Read | Reach::Write | Reach::Process if !self.authority.reaches_world() => {
+                return Err(Fault::unsupported(format!(
+                    "{} in an evaluation that may have no effects",
+                    op.name()
+                )));
+            }
+            Reach::Read if self.stage.get() == Stage::Startup => {
+                self.observe(EffectEvent::Observe(Observation::World))?;
+            }
+            _ => {}
         }
         // the names' order is fixed at load, so this refuses before any effect
         if taken == Taken::Whole && op.gives_result_record() {

@@ -54,6 +54,15 @@ impl Authority {
         }
     }
 
+    /// Whether this authority lets an evaluation read or change anything outside the
+    /// machine: the environment, a file or a process
+    pub(crate) fn reaches_world(&self) -> bool {
+        match self {
+            Authority::NoEffects => false,
+            Authority::Recorded(_) | Authority::Live(_) => true,
+        }
+    }
+
     /// Whether this authority lets the run touch the world outside it
     pub(crate) fn is_live(&self) -> bool {
         matches!(self, Authority::Live(_))

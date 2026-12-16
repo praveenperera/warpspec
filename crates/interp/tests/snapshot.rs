@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use warpspec_interp::{
     EvalFailure, Limits, NoEffects, Options, Recorded, StartupOutcome, StartupSnapshot, StepAction,
-    startup,
+    Stop, Verdict, startup,
 };
 use warpspec_value::Value;
 
@@ -36,21 +36,37 @@ impl Drop for Dir {
     }
 }
 
-fn snapshot(test: &str) -> (Dir, StartupSnapshot) {
+/// Runs startup once on the module `text`, named `name`, under the cfg `cfg`, in a
+/// directory of the test's own
+fn start(test: &str, name: &str, text: &str, cfg: &str) -> (Dir, Result<StartupOutcome, Stop>) {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_interp_snapshot_{}_{test}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("a spec directory");
     let dir = Dir(dir);
-    let (spec, cfg) = (dir.0.join("Snap.tla"), dir.0.join("Snap.cfg"));
-    std::fs::write(&spec, SPEC).expect("write the spec");
-    std::fs::write(&cfg, CFG).expect("write the cfg");
-    match startup(&spec, &cfg, &Options::default(), Limits::default()) {
-        Ok(StartupOutcome::Ready(s)) => (dir, *s),
-        Ok(StartupOutcome::Settled(v)) => panic!("startup settled the check: {v:?}"),
-        Err(e) => panic!("startup stopped: {e:?}"),
+    let (spec, conf) = (
+        dir.0.join(format!("{name}.tla")),
+        dir.0.join(format!("{name}.cfg")),
+    );
+    std::fs::write(&spec, text).expect("write the spec");
+    std::fs::write(&conf, cfg).expect("write the cfg");
+    let outcome = startup(&spec, &conf, &Options::default(), Limits::default());
+    (dir, outcome)
+}
+
+fn ready(test: &str, name: &str, text: &str, cfg: &str) -> (Dir, StartupSnapshot) {
+    match start(test, name, text, cfg) {
+        (dir, Ok(StartupOutcome::Ready(s))) => (dir, *s),
+        (_, Ok(StartupOutcome::Settled { verdict, .. })) => {
+            panic!("startup settled the check: {verdict:?}")
+        }
+        (_, Err(e)) => panic!("startup stopped: {e:?}"),
     }
+}
+
+fn snapshot(test: &str) -> (Dir, StartupSnapshot) {
+    ready(test, "Snap", SPEC, CFG)
 }
 
 fn state(m: &warpspec_interp::ReferenceMachine<'_>, x: i64, y: &str) -> Vec<Value> {
@@ -154,4 +170,77 @@ fn an_effect_free_machine_refuses_a_print_a_recorded_one_keeps_it() {
 fn snapshots_cross_threads() {
     fn shared<T: Send + Sync>() {}
     shared::<StartupSnapshot>();
+}
+
+const PLAIN_CFG: &str = "INIT Init\nNEXT Next\n";
+
+/// TLC prints what an ASSUME prints before it finds the ASSUME false, and a startup that
+/// settles keeps those lines
+#[test]
+fn a_settled_startup_keeps_what_it_printed() {
+    let text = "---- MODULE Early ----\nEXTENDS TLC\nVARIABLE x\n\
+                ASSUME PrintT(\"before\") /\\ FALSE\nInit == x = 0\nNext == x' = x\n====\n";
+    match start("settled", "Early", text, PLAIN_CFG).1 {
+        Ok(StartupOutcome::Settled {
+            verdict: Verdict::Assumption { .. },
+            prints,
+            ..
+        }) => assert_eq!(prints, [vec!["\"before\"".to_string()]]),
+        Ok(StartupOutcome::Settled { verdict, .. }) => panic!("settled otherwise: {verdict:?}"),
+        Ok(StartupOutcome::Ready(_)) => panic!("a false ASSUME let the search start"),
+        Err(e) => panic!("startup stopped: {e:?}"),
+    }
+}
+
+/// A machine granted no effects refuses to read a file, which one that records its effects
+/// reads; a definition reading the state is computed on the step, not at startup
+#[test]
+fn an_effect_free_machine_refuses_to_read_a_file() {
+    let data = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_data",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&data.0).expect("a data directory");
+    let file = data.0.join("one.json");
+    std::fs::write(&file, "[1]").expect("write the data");
+    let text = format!(
+        "---- MODULE Reads ----\nEXTENDS Naturals, Json\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = x\nRead == JsonDeserialize(\"{}\") = <<x + 1>>\n====\n",
+        file.display()
+    );
+    let (_dir, snap) = ready("file", "Reads", &text, PLAIN_CFG);
+    let read = |free: bool| {
+        let eval = |m: &warpspec_interp::ReferenceMachine<'_>| {
+            let op = m.program().op_named("Read").expect("Read");
+            let s = [Value::Int(0)];
+            m.evaluate(op, Some((&s, &s))).map(|v| v == Value::TRUE)
+        };
+        if free {
+            snap.with_machine(NoEffects, Limits::default(), eval)
+        } else {
+            snap.with_machine(Recorded, Limits::default(), eval)
+        }
+        .expect("a machine")
+    };
+    assert!(
+        matches!(read(true), Err(EvalFailure::Refused(_))),
+        "{:?}",
+        read(true)
+    );
+    assert_eq!(read(false), Ok(true));
+}
+
+/// TLCCache keeps what startup cached in the machine that cached it, so a snapshot of it is
+/// refused rather than thawed with the cache empty, where a hit TLC takes would compute again
+#[test]
+fn a_startup_that_fills_tlc_cache_is_not_frozen() {
+    let text = "---- MODULE Cached ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\n\
+                F(k) == TLCCache(k + 1, k)\nASSUME F(1) = 2\nInit == x = 0\n\
+                Next == x' = x\n====\n";
+    match start("cache", "Cached", text, PLAIN_CFG).1 {
+        Err(Stop::Unsupported(why)) => assert!(why.contains("TLCCache"), "{why}"),
+        Err(e) => panic!("stopped otherwise: {e:?}"),
+        Ok(StartupOutcome::Ready(_)) => panic!("a filled TLCCache was frozen"),
+        Ok(StartupOutcome::Settled { verdict, .. }) => panic!("settled: {verdict:?}"),
+    }
 }
