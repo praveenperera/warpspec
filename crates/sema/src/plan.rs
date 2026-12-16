@@ -131,14 +131,27 @@ pub struct StartupStep {
 #[derive(Clone, Debug)]
 pub enum StartupKind {
     /// The definition `by`, which the cfg substitutes for the declared constant `constant`
-    /// and TLC computes as it reads the cfg, refusing the cfg where that fails
+    /// and TLC computes as it reads the cfg
     Substitute {
         constant: String,
         by: String,
         op: OpId,
+        /// What TLC does when computing `by` fails
+        on_failure: SubstituteFailure,
     },
     /// A constant definition, the one the cfg replaces it by where it does
     Define(OpId, DefinitionSlot),
+}
+
+/// What TLC does when computing a cfg substitution's definition at startup fails, by the
+/// level it bounds the body at (`getLevelBound` in `SpecProcessor.processConstantDefns`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubstituteFailure {
+    /// A constant-level body: TLC drops the error, keeps no value, and computes the
+    /// definition again at each use, which raises the error there
+    Dropped,
+    /// A body above constant level: TLC stops as it reads the cfg (code 2281)
+    StopsCfg,
 }
 
 #[cfg(test)]

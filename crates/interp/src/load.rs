@@ -42,7 +42,7 @@ use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, OpDef, OpId, Ops, VarId,
 };
 use warpspec_sema::plan::{
-    CfgOp, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep,
+    CfgOp, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep, SubstituteFailure,
 };
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
@@ -2339,6 +2339,11 @@ impl<'a> Loader<'a> {
                         constant: c.constant.clone(),
                         by: c.by.clone(),
                         op: c.of,
+                        on_failure: if self.above_constant(&self.defs[c.of.index()].body) {
+                            SubstituteFailure::StopsCfg
+                        } else {
+                            SubstituteFailure::Dropped
+                        },
                     },
                 });
                 at += 1;

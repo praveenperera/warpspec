@@ -34,7 +34,7 @@ use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SuccEntry};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use warpspec_sema::hir::Expr;
-use warpspec_sema::plan::StartupKind;
+use warpspec_sema::plan::{StartupKind, SubstituteFailure};
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -1136,23 +1136,28 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     let startup = prog.plan.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
-            StartupKind::Define(id, slot) => {
-                match m.compute_startup(*id, *slot) {
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-                    _ => Ok(()),
-                }
-            }
-            StartupKind::Substitute { constant, by, op } => {
-                match m.compute_startup(*op, DefinitionSlot::Replacement) {
-                    Ok(()) => Ok(()),
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(f) => Err(Stop::Unsupported(format!(
-                        "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
-                        f.message()
-                    ))),
-                }
-            }
+            // TLC drops an error computing a definition and keeps no value for it, so each
+            // use computes it again and raises the error there
+            StartupKind::Define(id, slot) => match m.compute_startup(*id, *slot) {
+                Err(f) if f.is_refusal() => Err(stop(f)),
+                Ok(()) | Err(_) => Ok(()),
+            },
+            StartupKind::Substitute {
+                constant,
+                by,
+                op,
+                on_failure,
+            } => match (
+                m.compute_startup(*op, DefinitionSlot::Replacement),
+                on_failure,
+            ) {
+                (Err(f), _) if f.is_refusal() => Err(stop(f)),
+                (Ok(()), _) | (Err(_), SubstituteFailure::Dropped) => Ok(()),
+                (Err(f), SubstituteFailure::StopsCfg) => Err(Stop::Unsupported(format!(
+                    "the cfg substitutes {by}, above constant level, for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
+                    f.message()
+                ))),
+            },
         }
     });
     m.startup_at.set(None);
