@@ -10,7 +10,6 @@
 //! SPECIFICATION's fairness are kept as written for the liveness pass (`live.rs`), which
 //! refuses what it does not check as TLC does
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -35,12 +34,14 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
 use crate::check::Stop;
-use crate::compile::{Compiler, DefScope, FreshScopes, Globals, Scope};
 use crate::error::{Fault, R};
 use crate::eval::{Env, SubstMemo};
-use crate::ir::{Bi, Expr, OpDef, OpId};
-use crate::java::{EffectPolicy, Java};
+use crate::java::EffectPolicy;
 use crate::value::{Atom, Budget, Interner, Items, Value};
+use warpspec_sema::hir::{
+    BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, OpDef, OpId, VarId,
+};
+use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
 
@@ -117,9 +118,13 @@ pub struct Program {
     pub(crate) vars: Vec<String>,
     /// The variables an instance's ENABLED primes apart from what the instance substitutes
     /// for them, each named as [`Apart`] names it, whose slots in an ENABLED's witness follow
-    /// `vars`' ([`crate::ir::FreshVar`])
+    /// `vars`' ([`warpspec_sema::hir::FreshVar`])
     pub(crate) fresh: Vec<String>,
     pub(crate) ops: Vec<OpDef>,
+    /// What the machine keeps of each operator between evaluations, by its id's index
+    pub(crate) caches: Vec<crate::eval::OpCache>,
+    /// The values the cfg gives constants, by [`ConstId`]
+    pub(crate) consts: Vec<Value>,
     /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
     /// TLC reports once it has checked `spec_checks`
     pub(crate) init: Option<Expr>,
@@ -140,11 +145,11 @@ pub struct Program {
     /// action properties, and temporal formulas once startup has run
     pub(crate) prop_parts: Vec<PropPart>,
     /// Source locations of heap-allocated `And` conjuncts and `\A` bodies reachable from
-    /// `PropPart::Opaque`, keyed by `&Expr as *const Expr as usize`
-    pub(crate) prop_locs: HashMap<usize, String>,
+    /// `PropPart::Opaque`, keyed by the node's [`ExprId`]
+    pub(crate) prop_locs: HashMap<ExprId, String>,
     /// Source names of `CallLocal` / `Local` sites reachable from `PropPart::Opaque` (operator
-    /// parameter names as TLC's `processConfigProps` threads them), keyed by `&Expr as *const Expr as usize`
-    pub(crate) prop_call_names: HashMap<usize, String>,
+    /// parameter names as TLC's `processConfigProps` threads them), keyed by the node's [`ExprId`]
+    pub(crate) prop_call_names: HashMap<ExprId, String>,
     /// Whether `--skip-liveness` is active (only `[]P` invariants from PROPERTYs are checked)
     pub(crate) skip_liveness: bool,
     /// The SPECIFICATION's fairness conjuncts, which the liveness pass reads; none for INIT and
@@ -254,7 +259,7 @@ pub(crate) enum OnFull {
 /// Whether `e` calls one of TLC's runtime operators, whose effects or values depend on when
 /// TLC evaluates them
 fn calls_runtime(e: &Expr) -> bool {
-    if matches!(e, Expr::Builtin(bi, _) if bi.impure()) {
+    if matches!(&e.kind, ExprKind::Builtin(bi, _) if bi.impure()) {
         return true;
     }
     let mut any = false;
@@ -287,7 +292,7 @@ impl Startup {
     /// Whether startup keeps the value of `id` once it computes it at step `at`: its own step
     /// has come
     pub(crate) fn keeps(&self, id: OpId, at: u32) -> bool {
-        self.keeps_at.get(id as usize).is_some_and(|&k| k <= at)
+        self.keeps_at.get(id.index()).is_some_and(|&k| k <= at)
     }
 }
 
@@ -636,7 +641,7 @@ fn expr_calls_op(e: &Expr, target: OpId) -> bool {
         if *hit {
             return;
         }
-        if matches!(e, Expr::Call(id, _) | Expr::OpRef(id) if *id == target) {
+        if matches!(&e.kind, ExprKind::Call(id, _) | ExprKind::OpRef(id) if *id == target) {
             *hit = true;
             return;
         }
@@ -779,9 +784,9 @@ fn load_inner(
     // are accepted, and any other local copy of a standard/proof module is refused
     let is_native_op = |op: &str| {
         op == "Range"
-            || crate::compile::builtin(op).is_some()
-            || Java::has_op_name(op)
-            || crate::compile::is_java_override_name(op)
+            || BuiltinId::named(op).is_some()
+            || JavaNative::has_op_name(op)
+            || warpspec_sema::resolve::is_java_override_name(op)
     };
     for f in checked.sources() {
         if let Loaded::Ignored(why) = Loaded::of(f, is_native_op) {
@@ -797,7 +802,7 @@ fn load_inner(
     // bundled modules (such as `Relation`) not depended on by any loaded Java-backed module are
     // lowered from their actual local source, matching TLC
     if let Some((owner, dep)) =
-        modified_java_bundled_in(checked.sources(), bundled::source, Java::overrides)
+        modified_java_bundled_in(checked.sources(), bundled::source, JavaNative::overrides)
     {
         let msg = if owner == dep {
             format!(
@@ -1861,7 +1866,7 @@ impl<'a> Loader<'a> {
                 match l.index.get(&d.name) {
                     // two modules defining a name alike share one definition here, where
                     // TLC keeps a declaration in each
-                    Some(&id) if *l.defs[id as usize] == **d => {
+                    Some(&id) if *l.defs[id.index()] == **d => {
                         l.shared.entry(d.name.clone()).or_insert_with(|| {
                             format!("{}, which two loaded modules define", d.name)
                         });
@@ -1875,7 +1880,8 @@ impl<'a> Loader<'a> {
                         );
                     }
                     None => {
-                        l.index.insert(d.name.clone(), l.defs.len() as OpId);
+                        l.index
+                            .insert(d.name.clone(), OpId::from_index(l.defs.len()));
                         l.defs.push(d.clone());
                         l.origins.push(origin);
                         l.copied.push(m.origins.contains_key(&d.name));
@@ -1930,14 +1936,14 @@ impl<'a> Loader<'a> {
                 let Some(&id) = self.index.get(&d.name) else {
                     continue;
                 };
-                if *self.defs[id as usize] != **d {
+                if *self.defs[id.index()] != **d {
                     continue;
                 }
                 let scope = match apart.get(&(m.name.clone(), d.name.clone())) {
                     Some(vs) => DefScope::Inside(Rc::new(vs.clone())),
                     None => DefScope::Outside,
                 };
-                let at = &mut scopes[id as usize];
+                let at = &mut scopes[id.index()];
                 *at = match at.take() {
                     Some(was) if was != scope => Some(DefScope::Ambiguous),
                     _ => Some(scope),
@@ -2021,7 +2027,7 @@ impl<'a> Loader<'a> {
                     // it does not for an unscoped value, which the interpreter tells apart
                     // only for a body of constant level, where the two agree
                     if targets.iter().any(|t| {
-                        let id = self.index[t] as usize;
+                        let id = (self.index[t]).index();
                         let (om, on) = &self.origins[id];
                         !((STANDARD.contains(&om.as_str()) || self.standard.library.contains(om))
                             && warpspec_sema::overrides::installed(
@@ -2042,7 +2048,7 @@ impl<'a> Loader<'a> {
                     }
                     let v = self.cfg_value(value)?;
                     for t in targets {
-                        let id = self.index[&t] as usize;
+                        let id = (self.index[&t]).index();
                         let (om, on) = &self.origins[id];
                         if !((STANDARD.contains(&om.as_str())
                             || self.standard.library.contains(om))
@@ -2213,7 +2219,7 @@ impl<'a> Loader<'a> {
     /// operator, before any replacement
     fn arity(&self, n: &str) -> Option<usize> {
         if let Some(&id) = self.index.get(n) {
-            return Some(self.defs[id as usize].params.len());
+            return Some(self.defs[id.index()].params.len());
         }
         if let Some(m) = self
             .modules
@@ -2222,7 +2228,7 @@ impl<'a> Loader<'a> {
         {
             return Some(m.constant_arity.get(n).copied().unwrap_or(0));
         }
-        crate::compile::builtin(n).map(|(_, k)| k)
+        BuiltinId::named(n).map(|(_, k)| k)
     }
 
     /// The names of module `m`'s definition `x` and of each INSTANCE copy of it, or none when
@@ -2230,11 +2236,11 @@ impl<'a> Loader<'a> {
     fn scoped_defs(&self, m: &str, x: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for (n, &id) in &self.index {
-            let (om, on) = &self.origins[id as usize];
+            let (om, on) = &self.origins[id.index()];
             if om != m || on != x {
                 continue;
             }
-            if !self.defs[id as usize].params.is_empty()
+            if !self.defs[id.index()].params.is_empty()
                 || self.hidden.contains(n)
                 || self.ambiguous.contains_key(n)
             {
@@ -2267,7 +2273,7 @@ impl<'a> Loader<'a> {
     /// Whether definition `id` was written in a standard or library module warpspec bundles,
     /// some of whose operators TLC computes in Java rather than by their definitions
     fn library_def(&self, id: OpId) -> bool {
-        self.standard.library.contains(&self.origins[id as usize].0)
+        self.standard.library.contains(&self.origins[id.index()].0)
     }
 
     fn def_named(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
@@ -2276,7 +2282,7 @@ impl<'a> Loader<'a> {
         }
         let n = self.replace.get(n).map_or(n, String::as_str);
         let id = *self.index.get(n)?;
-        Some((id, &self.defs[id as usize]))
+        Some((id, &self.defs[id.index()]))
     }
 
     /// Whether TLC bounds the level of `a` above constant (`getLevelBound`), through the
@@ -2322,14 +2328,16 @@ impl<'a> Loader<'a> {
         let effects = op_effects(ops);
         let repeat_shows = op_repeat_shows(ops, assumes, seeded);
         let makes_strings = op_makes_strings(ops);
-        let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
+        let shows = |id: OpId| effects[id.index()] || makes_strings[id.index()];
         // a definition that draws is computed in its place too, as the search refuses a draw
         let draws = ops_reaching(ops, |bi| {
             matches!(
                 bi,
-                Bi::RandomElement
-                    | Bi::Java(
-                        Java::RandomSubset | Java::RandomSetOfSubsets | Java::RandomSubsetSet
+                BuiltinId::RandomElement
+                    | BuiltinId::Java(
+                        JavaNative::RandomSubset
+                            | JavaNative::RandomSetOfSubsets
+                            | JavaNative::RandomSubsetSet
                     )
             )
         });
@@ -2338,10 +2346,10 @@ impl<'a> Loader<'a> {
         // there what the interpreter cannot follow
         let unevaluated = op_unevaluated(ops);
         let refuse_unevaluated = |id: OpId| -> L<()> {
-            if let Some(why) = &unevaluated[id as usize] {
+            if let Some(why) = &unevaluated[id.index()] {
                 return Err(unsupported(format!(
                     "the definition {}, which TLC computes at startup, reaches {why}",
-                    ops[id as usize].name
+                    ops[id.index()].name
                 )));
             }
             Ok(())
@@ -2386,14 +2394,14 @@ impl<'a> Loader<'a> {
                 )));
             }
             for c in subs {
-                if mi != root && repeat_shows[c.of as usize] {
+                if mi != root && repeat_shows[c.of.index()] {
                     return Err(unsupported(format!(
                         "the cfg substitutes {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, for the constant {} of the extended module {}, which TLC computes again for each module extending it",
                         c.by, c.constant, m.name
                     )));
                 }
                 refuse_unevaluated(c.of)?;
-                let keep = &mut startup.keeps_at[c.of as usize];
+                let keep = &mut startup.keeps_at[c.of.index()];
                 *keep = (*keep).min(at);
                 startup.steps.push(StartupStep {
                     at,
@@ -2409,7 +2417,7 @@ impl<'a> Loader<'a> {
                 let Some(&id) = orig_index.get(&d.name) else {
                     continue;
                 };
-                let id = id as usize;
+                let id = id.index();
                 if !Rc::ptr_eq(d, &self.defs[id]) {
                     continue;
                 }
@@ -2427,23 +2435,22 @@ impl<'a> Loader<'a> {
                         .index
                         .get(by)
                         .copied()
-                        .filter(|&b| self.defs[b as usize].params.is_empty()),
-                    None => Some(id as OpId),
+                        .filter(|&b| self.defs[b.index()].params.is_empty()),
+                    None => Some(OpId::from_index(id)),
                 };
                 if let Some(e) = effective.filter(|&e| {
-                    ops[e as usize].startup.get().keeps_value()
-                        || ops[e as usize].startup.get().keeps_domain()
+                    ops[e.index()].startup.keeps_value() || ops[e.index()].startup.keeps_domain()
                 }) {
                     // the built-in modules' definitions are TLC's, whose Java the generator
                     // shares the interpreter's refusal of where a spec reaches it
                     if !self.standard.library.contains(&m.name) {
-                        if ops[e as usize].startup.get().keeps_domain() {
-                            if let Expr::FuncCons(binds, _) = &ops[e as usize].body {
+                        if ops[e.index()].startup.keeps_domain() {
+                            if let ExprKind::FuncCons(binds, _) = &(ops[e.index()].body).kind {
                                 for b in binds {
                                     if let Some(why) = expr_unevaluated(&b.set, &unevaluated) {
                                         return Err(unsupported(format!(
                                             "the definition {}, whose domain TLC computes at startup, reaches {why}",
-                                            ops[e as usize].name
+                                            ops[e.index()].name
                                         )));
                                     }
                                 }
@@ -2452,13 +2459,16 @@ impl<'a> Loader<'a> {
                             refuse_unevaluated(e)?;
                         }
                     }
-                    let keep = &mut startup.keeps_at[e as usize];
+                    let keep = &mut startup.keeps_at[e.index()];
                     *keep = (*keep).min(at);
-                    if shows(e) || draws[e as usize] {
-                        startup.eager[e as usize] = true;
+                    if shows(e) || draws[e.index()] {
+                        startup.eager[e.index()] = true;
                         startup.steps.push(StartupStep {
                             at,
-                            kind: StartupKind::Define(e, DefinitionSlot::of(id as OpId, e)),
+                            kind: StartupKind::Define(
+                                e,
+                                DefinitionSlot::of(OpId::from_index(id), e),
+                            ),
                         });
                     }
                 }
@@ -2525,8 +2535,8 @@ impl<'a> Loader<'a> {
     /// Pushes a copy of the definition `by` named `x`, which `x` names from now on in place
     /// of any cfg replacement, and returns its id
     fn push_copy(&mut self, x: &str, by: OpId) -> OpId {
-        let id = self.defs.len() as OpId;
-        let of = &self.defs[by as usize];
+        let id = OpId::from_index(self.defs.len());
+        let of = &self.defs[by.index()];
         let d = Def {
             name: x.to_string(),
             params: of.params.clone(),
@@ -2537,11 +2547,11 @@ impl<'a> Loader<'a> {
             origin: of.origin.clone(),
         };
         self.defs.push(Rc::new(d));
-        let origin = self.origins[by as usize].clone();
+        let origin = self.origins[by.index()].clone();
         self.origins.push(origin);
         self.copied.push(false);
         self.homes.push(None);
-        let scope = self.scopes[by as usize].clone();
+        let scope = self.scopes[by.index()].clone();
         self.scopes.push(scope);
         self.index.insert(x.to_string(), id);
         self.replace.remove(x);
@@ -2594,7 +2604,7 @@ impl<'a> Loader<'a> {
         }
         while let Some(j) = reach.todo.pop() {
             let (h, f) = reach.pairs[j].clone();
-            reach.visit(&self.defs[h as usize].body, &f, Some(j));
+            reach.visit(&self.defs[h.index()].body, &f, Some(j));
         }
         // a copy reads a variable apart where its body does or a copy it calls does
         let mut reads = reach.reads.clone();
@@ -2615,7 +2625,7 @@ impl<'a> Loader<'a> {
         for (i, (h, f)) in reach.pairs.iter().enumerate() {
             let id = if reads[i] {
                 specials.push((*h, f.clone()));
-                (self.defs.len() + specials.len() - 1) as OpId
+                OpId::from_index(self.defs.len() + specials.len() - 1)
             } else {
                 *h
             };
@@ -2665,7 +2675,7 @@ impl<'a> Loader<'a> {
         let bare = |n: &str| {
             self.index
                 .get(n)
-                .is_some_and(|&id| self.defs[id as usize].params.is_empty())
+                .is_some_and(|&id| self.defs[id.index()].params.is_empty())
         };
         let mut substituted: Vec<(String, String)> = self
             .replace
@@ -2736,7 +2746,7 @@ impl<'a> Loader<'a> {
                 collect_ast_names(&self.defs[id].body, &mut refs);
                 for r in refs {
                     if let Some(&tid) = orig_index.get(r) {
-                        let tid = tid as usize;
+                        let tid = tid.index();
                         if tid < orig_len && visited.insert(tid) {
                             let (tom, ton) = &self.origins[tid];
                             if !((STANDARD.contains(&tom.as_str())
@@ -2756,7 +2766,7 @@ impl<'a> Loader<'a> {
             }
             helper_ids.sort_unstable();
             for hid in helper_ids {
-                let clean_id = self.defs.len() as OpId;
+                let clean_id = OpId::from_index(self.defs.len());
                 let name = self.defs[hid].name.clone();
                 self.defs.push(self.defs[hid].clone());
                 self.origins.push(self.origins[hid].clone());
@@ -2776,35 +2786,43 @@ impl<'a> Loader<'a> {
         // module's source comes from, and a cfg replacement `Op <- R` calls R, as TLC does.
         // Each is inlined where applied, as TLC calls the method there rather than keep a
         // value at startup, and a copy the cfg substitutes for a constant is not one
-        let natives: HashMap<String, (Bi, Vec<u32>)> = self
+        let natives: HashMap<String, (BuiltinId, Vec<u32>)> = self
             .index
             .iter()
             .filter(|(name, _)| !self.replace.contains_key(*name))
             .filter_map(|(name, &id)| {
-                let (om, on) = &self.origins[id as usize];
+                let (om, on) = &self.origins[id.index()];
                 // a definition a module sees alone keeps its Java under the name it took apart
-                let base = crate::compile::unqualified(name);
+                let base = warpspec_sema::resolve::unqualified(name);
                 let written = self.renamed.get(base).map_or(base, |(_, x)| x.as_str());
                 if written != on.as_str() || !self.standard.library.contains(om) {
                     return None;
                 }
-                let (op, n) = Java::of(om, on)?;
-                (n == op_params[id as usize].len())
-                    .then(|| (name.clone(), (Bi::Java(op), op_params[id as usize].clone())))
+                let (op, n) = JavaNative::of(om, on)?;
+                (n == op_params[id.index()].len()).then(|| {
+                    (
+                        name.clone(),
+                        (BuiltinId::Java(op), op_params[id.index()].clone()),
+                    )
+                })
             })
             .collect();
-        let java_natives: HashMap<String, (Bi, Vec<u32>)> = java_index
+        let java_natives: HashMap<String, (BuiltinId, Vec<u32>)> = java_index
             .iter()
             .filter_map(|(name, &id)| {
-                let (om, on) = &self.origins[id as usize];
-                let base = crate::compile::unqualified(name);
+                let (om, on) = &self.origins[id.index()];
+                let base = warpspec_sema::resolve::unqualified(name);
                 let written = self.renamed.get(base).map_or(base, |(_, x)| x.as_str());
                 if written != on.as_str() || !self.standard.library.contains(om) {
                     return None;
                 }
-                let (op, n) = Java::of(om, on)?;
-                (n == op_params[id as usize].len())
-                    .then(|| (name.clone(), (Bi::Java(op), op_params[id as usize].clone())))
+                let (op, n) = JavaNative::of(om, on)?;
+                (n == op_params[id.index()].len()).then(|| {
+                    (
+                        name.clone(),
+                        (BuiltinId::Java(op), op_params[id.index()].clone()),
+                    )
+                })
             })
             .collect();
         // Lowering a recursive function `f[i \in S] == ...` inlines `f`'s constructor into
@@ -2940,7 +2958,7 @@ impl<'a> Loader<'a> {
                     let owner = &self.defs[owner_id];
                     if !owner.params.is_empty()
                         || !matches!(owner.body, Ast::FuncCons(..))
-                        || copy_ids.contains(&(owner_id as OpId))
+                        || copy_ids.contains(&OpId::from_index(owner_id))
                         || self.replace.contains_key(&owner.name)
                         || self.consts.contains_key(&owner.name)
                         || self.ambiguous.contains_key(&owner.name)
@@ -2950,14 +2968,14 @@ impl<'a> Loader<'a> {
                     let &app_id =
                         self.index
                             .get(&format!("{}{}", owner.name, lower::FUNCTION_APP))?;
-                    let app = &self.defs[app_id as usize];
+                    let app = &self.defs[app_id.index()];
                     if app.params.len() != 1 {
                         return None;
                     }
                     let new_body = replace_self_whole(&app.body, &owner.body, &owner.name);
                     (new_body != app.body).then(|| {
                         (
-                            app_id as usize,
+                            app_id.index(),
                             Rc::new(Def {
                                 name: app.name.clone(),
                                 params: app.params.clone(),
@@ -2983,18 +3001,35 @@ impl<'a> Loader<'a> {
             .collect();
         fresh_names.sort();
         let fresh_names: Vec<String> = fresh_names.into_iter().map(|(_, n)| n).collect();
-        let java_consts: HashMap<String, Value> = self
-            .consts
+        // the cfg's values, one table every resolved `Const` indexes, in name order so the ids
+        // do not depend on hashing
+        let mut const_names: Vec<&String> = self.consts.keys().collect();
+        const_names.sort();
+        let const_ids: HashMap<String, ConstId> = const_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ((*n).clone(), ConstId::from_index(i)))
+            .collect();
+        let const_table: Vec<Value> = const_names
+            .iter()
+            .map(|n| self.consts[*n].clone())
+            .collect();
+        let java_consts: HashMap<String, ConstId> = const_ids
             .iter()
             .filter(|(k, _)| declared_consts.contains(k.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, &c)| (k.clone(), c))
+            .collect();
+        let var_ids: HashMap<String, VarId> = self
+            .vars
+            .iter()
+            .map(|(n, &i)| (n.clone(), VarId::from_index(i as usize)))
             .collect();
         let empty_replace: HashMap<String, String> = HashMap::new();
         let empty_replaced_consts: HashSet<String> = HashSet::new();
         let empty_cfg_overrides: HashSet<(Option<String>, String)> = HashSet::new();
         let java_g = Globals {
             library: &self.standard.library,
-            vars: &self.vars,
+            vars: &var_ids,
             consts: &java_consts,
             replace: &empty_replace,
             replaced_consts: &empty_replaced_consts,
@@ -3009,8 +3044,8 @@ impl<'a> Loader<'a> {
         };
         let g = Globals {
             library: &self.standard.library,
-            vars: &self.vars,
-            consts: &self.consts,
+            vars: &var_ids,
+            consts: &const_ids,
             replace: &self.replace,
             replaced_consts: &self.replaced_consts,
             cfg_overrides: &self.cfg_overrides,
@@ -3023,19 +3058,17 @@ impl<'a> Loader<'a> {
             fresh: &fresh_scopes,
         };
         // each definition, then each copy an instance's ENABLED reads its variables apart in
-        let compiled = (0..self.defs.len()).map(|id| (id, None)).chain(
-            specials
-                .iter()
-                .map(|(id, f)| (*id as usize, Some(f.clone()))),
-        );
+        let compiled = (0..self.defs.len())
+            .map(|id| (id, None))
+            .chain(specials.iter().map(|(id, f)| (id.index(), Some(f.clone()))));
         let mut ops: Vec<OpDef> = compiled
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
-                let mut uses_cfg_replace = self.replaced_defs.contains(&(id as OpId));
+                let mut uses_cfg_replace = self.replaced_defs.contains(&OpId::from_index(id));
                 let use_java_g = has_op_override
-                    && (java_clean_ids.contains(&(id as OpId))
+                    && (java_clean_ids.contains(&OpId::from_index(id))
                         || (id < orig_len
-                            && !copy_ids.contains(&(id as OpId))
+                            && !copy_ids.contains(&OpId::from_index(id))
                             && (STANDARD.contains(&om.as_str())
                                 || self.standard.library.contains(om))
                             && warpspec_sema::overrides::bypasses_body(
@@ -3044,31 +3077,36 @@ impl<'a> Loader<'a> {
                                 self.defs[id].params.len(),
                             )));
                 let globals = if use_java_g { &java_g } else { &g };
-                let body =
-                    match crate::compile::java_def_body(globals.library, om, on, params, true) {
-                        Some(body) => body,
-                        None => match apart {
-                            Some(f) => {
-                                let mut c = Compiler::primed_apart(globals, f);
-                                let e = c.def(d);
-                                if !use_java_g {
-                                    uses_cfg_replace |= c.used_replace();
-                                }
-                                e
+                let body = match warpspec_sema::resolve::java_def_body(
+                    globals.library,
+                    om,
+                    on,
+                    params,
+                    true,
+                ) {
+                    Some(body) => body,
+                    None => match apart {
+                        Some(f) => {
+                            let mut c = Resolver::primed_apart(globals, f);
+                            let e = c.def(d);
+                            if !use_java_g {
+                                uses_cfg_replace |= c.used_replace();
                             }
-                            None => {
-                                let mut c = Compiler::new(globals);
-                                let e = c.def(d);
-                                if !use_java_g {
-                                    uses_cfg_replace |= c.used_replace();
-                                }
-                                e
+                            e
+                        }
+                        None => {
+                            let mut c = Resolver::new(globals);
+                            let e = c.def(d);
+                            if !use_java_g {
+                                uses_cfg_replace |= c.used_replace();
                             }
-                        },
-                    };
-                let read_once = crate::compile::read_once(&body, params);
+                            e
+                        }
+                    },
+                };
+                let read_once = warpspec_sema::resolve::read_once(&body, params);
                 let recursive = d.in_recursive;
-                let library = self.library_def(id as OpId);
+                let library = self.library_def(OpId::from_index(id));
                 OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
@@ -3077,11 +3115,7 @@ impl<'a> Loader<'a> {
                     body,
                     constant: false,
                     startup: Default::default(),
-                    memo: RefCell::new(None),
-                    rec_dom: RefCell::new(None),
                     least_level: 0,
-                    subst: None,
-                    state_memo: None,
                     uses_cfg_replace,
                     recursive,
                     library,
@@ -3108,20 +3142,23 @@ impl<'a> Loader<'a> {
         let makes_strings = op_makes_strings(&ops);
         let read_vars = op_read_vars(&ops);
         let total_vars = self.var_names.len();
+        let mut caches: Vec<crate::eval::OpCache> = std::iter::repeat_with(Default::default)
+            .take(ops.len())
+            .collect();
         let mut rec_dom_owners: Vec<Option<OpId>> = vec![None; ops.len()];
         let rec_fns: Vec<bool> = ops
             .iter()
             .enumerate()
             .map(|(i, op)| {
-                if matches!(op.body, Expr::FuncCons(..))
+                if matches!(op.body.kind, ExprKind::FuncCons(..))
                     && let Some(&app_id) =
                         self.index
                             .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
-                    && (expr_calls_op(&ops[app_id as usize].body, app_id)
-                        || expr_calls_op(&ops[app_id as usize].body, i as OpId))
+                    && (expr_calls_op(&ops[app_id.index()].body, app_id)
+                        || expr_calls_op(&ops[app_id.index()].body, OpId::from_index(i)))
                 {
-                    if i < self.defs.len() && !copy_ids.contains(&(i as OpId)) {
-                        rec_dom_owners[app_id as usize] = Some(i as OpId);
+                    if i < self.defs.len() && !copy_ids.contains(&(OpId::from_index(i))) {
+                        rec_dom_owners[app_id.index()] = Some(OpId::from_index(i));
                     }
                     true
                 } else {
@@ -3141,27 +3178,29 @@ impl<'a> Loader<'a> {
                 && !v
                 && i < self.defs.len()
                 && !self.statement(i)
-                && !copy_ids.contains(&(i as OpId))
-                && !java_clean_ids.contains(&(i as OpId))
+                && !copy_ids.contains(&OpId::from_index(i))
+                && !java_clean_ids.contains(&OpId::from_index(i))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
-            op.startup.set(warpspec_sema::evaluation::Startup::of(
-                l, keepable, op.rec_fn,
-            ));
+            op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
             // a substitution by a variable, or by a constant, costs less to read than to keep
-            op.subst = (!op.constant
+            caches[i].subst = (!op.constant
                 && op.params.is_empty()
                 && i < self.defs.len()
                 && !effectful[i]
                 && !matches!(
-                    op.body,
-                    Expr::Var(_) | Expr::Primed(_) | Expr::Fresh(_) | Expr::Lit(_)
+                    op.body.kind,
+                    ExprKind::Var(_)
+                        | ExprKind::Primed(_)
+                        | ExprKind::Fresh(_)
+                        | ExprKind::Lit(_)
+                        | ExprKind::Const(_)
                 )
                 && self.substitutions.contains(&op.name))
             .then(SubstMemo::default);
             // A pure state-level 0-arg set-building operator that depends only on a proper
             // subset of state variables (e.g. `totalOpOrder` depending only on `opQ`) can
             // safely memoize its last value by those variables' identities.
-            if op.subst.is_none()
+            if caches[i].subst.is_none()
                 && !op.constant
                 && !op.rec_fn
                 && op.params.is_empty()
@@ -3172,11 +3211,14 @@ impl<'a> Loader<'a> {
                 && !read_vars[i].is_empty()
                 && read_vars[i].len() < total_vars
                 && matches!(
-                    op.body,
-                    Expr::SetFilter(..) | Expr::SetMap(..) | Expr::FuncCons(..) | Expr::Quant(..)
+                    op.body.kind,
+                    ExprKind::SetFilter(..)
+                        | ExprKind::SetMap(..)
+                        | ExprKind::FuncCons(..)
+                        | ExprKind::Quant(..)
                 )
             {
-                op.state_memo = Some(crate::eval::StateMemo::new(
+                caches[i].state_memo = Some(crate::eval::StateMemo::new(
                     read_vars[i].iter().copied().collect(),
                 ));
             }
@@ -3185,7 +3227,7 @@ impl<'a> Loader<'a> {
             refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
         let top = |a: &Ast| {
-            let mut e = Compiler::new(&g).top(a);
+            let mut e = Resolver::new(&g).top(a);
             refuse_effectful_let_inst_subs(&mut e, &effectful);
             e
         };
@@ -3278,12 +3320,14 @@ impl<'a> Loader<'a> {
                 let init = match inits.len() {
                     0 => None,
                     1 => Some(top(inits[0])),
-                    _ => Some(Expr::And(inits.into_iter().map(top).collect())),
+                    _ => Some(Expr::new(ExprKind::And(
+                        inits.into_iter().map(top).collect(),
+                    ))),
                 };
                 spec_action = next.cloned();
                 let next_expr = match next {
                     Some(n) => top(n),
-                    None => Expr::Lit(Value::FALSE),
+                    None => Expr::bool(false),
                 };
                 (init, next_expr)
             }
@@ -3308,8 +3352,8 @@ impl<'a> Loader<'a> {
                     )));
                 }
                 (
-                    Some(Expr::Call(init, Vec::new())),
-                    Expr::Call(next, Vec::new()),
+                    Some(Expr::new(ExprKind::Call(init, Vec::new()))),
+                    Expr::new(ExprKind::Call(next, Vec::new())),
                 )
             }
             (None, None, None) if self.var_names.is_empty() => {
@@ -3326,7 +3370,7 @@ impl<'a> Loader<'a> {
                     )));
                 }
                 // with no variables and no behavior, TLC checks the ASSUMEs and finds no state
-                (Some(Expr::Lit(Value::FALSE)), Expr::Lit(Value::FALSE))
+                (Some(Expr::bool(false)), Expr::bool(false))
             }
             _ => {
                 return Err(config(
@@ -3367,7 +3411,7 @@ impl<'a> Loader<'a> {
                      no variables",
                 ));
             }
-            (Some(Expr::Lit(Value::FALSE)), Expr::Lit(Value::FALSE))
+            (Some(Expr::bool(false)), Expr::bool(false))
         } else {
             (init, next)
         };
@@ -3377,12 +3421,12 @@ impl<'a> Loader<'a> {
         // refuses what might read a prime
         let state_level = |what: &str, n: &cfg::Name, levels: &[Level]| -> L<Expr> {
             let id = named(what, n)?;
-            if levels[id as usize] > Level::State {
+            if levels[id.index()] > Level::State {
                 return Err(unsupported(format!(
                     "the {what} {n}, which is not a state predicate"
                 )));
             }
-            Ok(Expr::Call(id, Vec::new()))
+            Ok(Expr::new(ExprKind::Call(id, Vec::new())))
         };
         // a declared constant or a definition the cfg gives a value may name an INVARIANT or
         // PROPERTY: the value outranks the definition, and TLC checks nothing for TRUE and
@@ -3408,12 +3452,12 @@ impl<'a> Loader<'a> {
         // state, and `Inv == 1 + 1` exits 151); `FALSE` is an application, so TLC computes it
         let literal = |id: OpId| {
             matches!(
-                ops[id as usize].body,
-                Expr::Lit(Value::Int(_) | Value::Str(_))
+                ops[id.index()].body.kind,
+                ExprKind::Lit(Literal::Int(_) | Literal::Str(_))
             )
         };
         let startup_check = |kind: CheckKind, n: &cfg::Name, id: OpId| {
-            let at_startup = ops[id as usize].startup.get().keeps_value() && !literal(id);
+            let at_startup = ops[id.index()].startup.keeps_value() && !literal(id);
             (at_startup && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
                 kind,
                 name: n.name.clone(),
@@ -3426,7 +3470,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let e = state_level("INVARIANT", n, &sany_levels)?;
-            if let Expr::Call(id, _) = e {
+            if let ExprKind::Call(id, _) = e.kind {
                 constant_checks.extend(startup_check(CheckKind::Invariant, n, id));
             }
             invariants.push((n.name.clone(), e));
@@ -3591,7 +3635,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let e = state_level("CONSTRAINT", n, &levels)?;
-            if let Expr::Call(id, _) = e {
+            if let ExprKind::Call(id, _) = e.kind {
                 constant_checks.extend(startup_check(CheckKind::Constraint, n, id));
             }
             constraints.push(e);
@@ -3603,11 +3647,11 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let id = named("ACTION_CONSTRAINT", n)?;
-            if levels[id as usize] > Level::Action {
+            if levels[id.index()] > Level::Action {
                 return Err(unsupported(format!("the ACTION_CONSTRAINT {n}")));
             }
             constant_checks.extend(startup_check(CheckKind::ActionConstraint, n, id));
-            action_constraints.push(Expr::Call(id, Vec::new()));
+            action_constraints.push(Expr::new(ExprKind::Call(id, Vec::new())));
         }
         let user_constraints = constraints.len();
         let user_action_constraints = action_constraints.len();
@@ -3631,38 +3675,40 @@ impl<'a> Loader<'a> {
                     ctx: &mut bool,
                     state_level: &mut bool,
                 ) {
-                    match e {
-                        Expr::Var(i) | Expr::Primed(i) => {
-                            if let Some(slot) = reads.get_mut(*i as usize) {
+                    match &e.kind {
+                        ExprKind::Var(i) | ExprKind::Primed(i) => {
+                            if let Some(slot) = reads.get_mut(i.index()) {
                                 *slot = true;
                             }
                         }
-                        Expr::Prime(_) | Expr::Unchanged(_) | Expr::Enabled(_) => {
+                        ExprKind::Prime(_) | ExprKind::Unchanged(_) | ExprKind::Enabled(_) => {
                             reads.fill(true);
                             *ctx = true;
                         }
-                        Expr::Call(id, _) | Expr::OpRef(id) => {
-                            let idx = *id as usize;
+                        ExprKind::Call(id, _) | ExprKind::OpRef(id) => {
+                            let idx = id.index();
                             if !seen_ops[idx] {
                                 seen_ops[idx] = true;
                                 walk_view(&ops[idx].body, ops, seen_ops, reads, ctx, state_level);
                             }
                         }
-                        Expr::Builtin(bi, _) => match bi {
-                            Bi::TlcGet | Bi::TlcSet => {
+                        ExprKind::Builtin(bi, _) => match bi {
+                            BuiltinId::TlcGet | BuiltinId::TlcSet => {
                                 *ctx = true;
                                 *state_level = true;
                             }
-                            Bi::Print
-                            | Bi::PrintT
-                            | Bi::RandomElement
-                            | Bi::JavaTime
-                            | Bi::DotDiGraph => *ctx = true,
-                            Bi::Java(Java::Trace) => {
+                            BuiltinId::Print
+                            | BuiltinId::PrintT
+                            | BuiltinId::RandomElement
+                            | BuiltinId::JavaTime
+                            | BuiltinId::DotDiGraph => *ctx = true,
+                            BuiltinId::Java(JavaNative::Trace) => {
                                 *ctx = true;
                                 *state_level = true;
                             }
-                            Bi::Java(j) if matches!(j, Java::TlcFp) || !j.id().pure() => {
+                            BuiltinId::Java(j)
+                                if matches!(j, JavaNative::TlcFp) || !j.id().pure() =>
+                            {
                                 *ctx = true;
                             }
                             _ => {}
@@ -3691,7 +3737,7 @@ impl<'a> Loader<'a> {
         if let (Some(n), Some(e)) = (&cfg.view, &view)
             && level(e) == Level::Constant
             && !view_state_level
-            && !matches!(e, Expr::Call(id, _) if literal(*id))
+            && !matches!(&e.kind, ExprKind::Call(id, _) if literal(*id))
         {
             return Err(unsupported(format!("the VIEW {n}, a constant")));
         }
@@ -3700,12 +3746,12 @@ impl<'a> Loader<'a> {
             .as_ref()
             .map(|n| {
                 let id = named("SYMMETRY", n)?;
-                if levels[id as usize] > Level::Constant {
+                if levels[id.index()] > Level::Constant {
                     return Err(unsupported(format!(
                         "the SYMMETRY {n}, which is not constant"
                     )));
                 }
-                Ok(Expr::Call(id, Vec::new()))
+                Ok(Expr::new(ExprKind::Call(id, Vec::new())))
             })
             .transpose()?;
         // TLC validates `_RL_REWARD` as a 0-arity operator at startup (`SpecProcessor.processRLReward`)
@@ -3723,7 +3769,7 @@ impl<'a> Loader<'a> {
         }
         // TLC does not reject a temporal-level NEXT at config load time (`SpecProcessor.processConfigInitAndNext`):
         // if Init yields no states or Next short-circuits before evaluating a temporal operator, TLC succeeds;
-        // otherwise reaching `Expr::Temporal` at runtime raises `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` (exit 75).
+        // otherwise reaching `ExprKind::Temporal` at runtime raises `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` (exit 75).
 
         let mut assumes = Vec::new();
         for m in self.modules {
@@ -3737,7 +3783,7 @@ impl<'a> Loader<'a> {
         // the spec uses the constant or not; the interpreter computes the constant ones and
         // leaves the rest to the compiled pipeline, which follows TLC there
         for c in &copies {
-            if levels[c.copy as usize] > Level::Constant || volatile[c.copy as usize] {
+            if levels[c.copy.index()] > Level::Constant || volatile[c.copy.index()] {
                 return Err(unsupported(format!(
                     "the cfg substitutes {}, which reads the state or TLC's registers, for the constant {}, which TLC computes before its checker exists",
                     c.by, c.constant
@@ -3757,8 +3803,8 @@ impl<'a> Loader<'a> {
         // holding the value its first use after startup gives
         let effects = op_effects(&ops);
         for (id, op) in ops.iter_mut().enumerate() {
-            if op.startup.get().keeps_value() && effects[id] && !startup.eager[id] {
-                op.startup.set(warpspec_sema::evaluation::Startup::PerUse);
+            if op.startup.keeps_value() && effects[id] && !startup.eager[id] {
+                op.startup = warpspec_sema::evaluation::Startup::PerUse;
             }
         }
         // TLC computes a cfg substitution's definition once for it, then each definition
@@ -3766,15 +3812,15 @@ impl<'a> Loader<'a> {
         // order, than the root module's order tier 0 follows
         let writes = ops_reaching(
             &ops,
-            |bi| matches!(bi, Bi::Java(j) if j.id().changes_files()),
+            |bi| matches!(bi, BuiltinId::Java(j) if j.id().changes_files()),
         );
         if let Some(root) = self.modules.last() {
             for step in &startup.steps {
                 let id = match &step.kind {
                     StartupKind::Define(id, _) | StartupKind::Substitute { op: id, .. } => *id,
                 };
-                let (om, on) = &self.origins[id as usize];
-                if writes[id as usize] && *om != root.name {
+                let (om, on) = &self.origins[id.index()];
+                if writes[id.index()] && *om != root.name {
                     return Err(unsupported(format!(
                         "{om}!{on}, a definition of another module than the root that writes a file at startup, which TLC computes in an order the interpreter does not reproduce"
                     )));
@@ -3782,7 +3828,7 @@ impl<'a> Loader<'a> {
             }
         }
         for (name, by) in &self.replace {
-            if self.index.get(by).is_some_and(|&id| writes[id as usize]) {
+            if self.index.get(by).is_some_and(|&id| writes[id.index()]) {
                 return Err(unsupported(format!(
                     "the cfg's {name} <- {by}, where {by} writes a file, which TLC does once for the substitution and again for the definition"
                 )));
@@ -3792,7 +3838,7 @@ impl<'a> Loader<'a> {
             && self
                 .index
                 .get(&n.name)
-                .is_some_and(|&id| writes[id as usize])
+                .is_some_and(|&id| writes[id.index()])
         {
             return Err(unsupported(format!(
                 "the SYMMETRY {}, which writes a file, and which TLC computes again for the symmetry after startup",
@@ -3829,7 +3875,7 @@ impl<'a> Loader<'a> {
             all.extend(prop_parts.iter().map(PropPart::expr));
             all.extend(constraints.iter().chain(&action_constraints));
             all.extend(view.iter().chain(&symmetry));
-            record_order(&all, &self.interner)
+            record_order(&all, &self.interner, &const_table)
         };
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
         // each appended `_Track` call is a single unsplit conjunct
@@ -3843,7 +3889,7 @@ impl<'a> Loader<'a> {
             actions: spec_next_name.and_then(|n| {
                 let eff = self.replace.get(&n).map_or(n.as_str(), String::as_str);
                 let &id = self.index.get(eff)?;
-                let body = &self.defs[id as usize].body;
+                let body = &self.defs[id.index()].body;
                 // Only report a single unsplit action for built-in forms where `Tool.getActions`
                 // emits one `Action(this, next, con, opDefNode)` without unwrapping (`Label`,
                 // `Let`, `SubstIn`, user-defined op calls) or splitting (`\/`, `\E`).
@@ -3955,8 +4001,9 @@ impl<'a> Loader<'a> {
                 .chain(&action_constraints)
                 .any(calls_runtime);
         let observe_counterexample = {
-            let visible = |bi: &Bi| {
-                matches!(bi, Bi::Print | Bi::PrintT) || matches!(bi, Bi::Java(j) if !j.id().pure())
+            let visible = |bi: &BuiltinId| {
+                matches!(bi, BuiltinId::Print | BuiltinId::PrintT)
+                    || matches!(bi, BuiltinId::Java(j) if !j.id().pure())
             };
             let hit = ops_reaching(&ops, visible);
             let observed = |e: &Expr| expr_reaches(e, &hit, visible);
@@ -3964,16 +4011,16 @@ impl<'a> Loader<'a> {
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(opts.counterexample, walk)
         };
         let live_runtime = {
-            let leaf = |bi: &Bi| {
+            let leaf = |bi: &BuiltinId| {
                 matches!(
                     bi,
-                    Bi::TlcGet
-                        | Bi::TlcSet
-                        | Bi::RandomElement
-                        | Bi::Print
-                        | Bi::PrintT
-                        | Bi::JavaTime
-                ) || matches!(bi, Bi::Java(j) if !j.id().pure())
+                    BuiltinId::TlcGet
+                        | BuiltinId::TlcSet
+                        | BuiltinId::RandomElement
+                        | BuiltinId::Print
+                        | BuiltinId::PrintT
+                        | BuiltinId::JavaTime
+                ) || matches!(bi, BuiltinId::Java(j) if !j.id().pure())
             };
             let hit = ops_reaching(&ops, leaf);
             init.iter()
@@ -3989,7 +4036,7 @@ impl<'a> Loader<'a> {
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_trace = {
-            let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::Trace));
+            let leaf = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(JavaNative::Trace));
             let hit = ops_reaching(&ops, leaf);
             init.iter()
                 .chain([&next])
@@ -4002,7 +4049,7 @@ impl<'a> Loader<'a> {
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_pick_successor = {
-            let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::PickSuccessor));
+            let leaf = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor));
             let hit = ops_reaching(&ops, leaf);
             init.iter()
                 .chain([&next])
@@ -4015,10 +4062,14 @@ impl<'a> Loader<'a> {
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_random_search = {
-            let leaf = |bi: &Bi| {
+            let leaf = |bi: &BuiltinId| {
                 matches!(
                     bi,
-                    Bi::Java(Java::RandomSubset | Java::RandomSetOfSubsets | Java::RandomSubsetSet)
+                    BuiltinId::Java(
+                        JavaNative::RandomSubset
+                            | JavaNative::RandomSetOfSubsets
+                            | JavaNative::RandomSubsetSet
+                    )
                 )
             };
             let hit = ops_reaching(&ops, leaf);
@@ -4031,6 +4082,8 @@ impl<'a> Loader<'a> {
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         Ok(Program {
+            caches,
+            consts: const_table,
             action_source,
             record_order,
             effects: opts.effects.clone(),
@@ -4141,7 +4194,7 @@ impl<'a> Loader<'a> {
             return None;
         }
         let &id = self.index.get(eff)?;
-        let home = self.homes[id as usize]?;
+        let home = self.homes[id.index()]?;
         let m = &self.modules[home];
         if m.origins.contains_key(eff) {
             return None;
@@ -4179,7 +4232,7 @@ impl<'a> Loader<'a> {
         // TLC's generated module extending both fails semantic analysis
         for name in POSSIBLE_EXPORTS {
             match self.def_named(name) {
-                Some((id, _)) if self.origins[id as usize].0 == POSSIBLE_MODULE => {}
+                Some((id, _)) if self.origins[id.index()].0 == POSSIBLE_MODULE => {}
                 _ => {
                     return Err(unsupported(format!(
                         "the cfg's _POSSIBLE beside a definition of {name} in the spec"
@@ -4243,10 +4296,10 @@ impl<'a> Loader<'a> {
                     "TLC requires possible not to take any argument, but one was given: {n}"
                 )));
             }
-            let pred = Expr::Call(id, Vec::new());
-            let name = Expr::Lit(Value::Str(self.interner.atom(&n.name)));
-            let tracked = Expr::Call(track, vec![pred, name]);
-            match levels[id as usize] {
+            let pred = Expr::new(ExprKind::Call(id, Vec::new()));
+            let name = Expr::new(ExprKind::Lit(Literal::Str(self.interner.atom(&n.name))));
+            let tracked = Expr::new(ExprKind::Call(track, vec![pred, name]));
+            match levels[id.index()] {
                 Level::Constant => {
                     return Err(unsupported(format!(
                         "the _POSSIBLE {n}, a constant TLC refuses once it computed it at startup, or tracks on each state when that fails"
@@ -4743,7 +4796,7 @@ impl<'a> Loader<'a> {
                 "the SPECIFICATION's conjunct {n}, which is above state level"
             ))),
             Some((id, d)) if d.params.is_empty() && !self.above_constant(&ident) => {
-                if ops[id as usize].startup.get().keeps_value() && !self.replace.contains_key(n) {
+                if ops[id.index()].startup.keeps_value() && !self.replace.contains_key(n) {
                     out.checks.push(SpecConstant::Def(n.to_string(), id));
                     Ok(())
                 } else {
@@ -4873,51 +4926,51 @@ impl<'a> Loader<'a> {
         &self,
         a: &Ast,
         e: &Expr,
-        locs: &mut HashMap<usize, String>,
-        call_names: &mut HashMap<usize, String>,
+        locs: &mut HashMap<ExprId, String>,
+        call_names: &mut HashMap<ExprId, String>,
     ) {
-        match (a, e) {
-            (Ast::And(xs), Expr::And(exs)) => {
+        match (a, &e.kind) {
+            (Ast::And(xs), ExprKind::And(exs)) => {
                 for (x, ex) in xs.iter().zip(exs) {
                     if let Some(loc) = self.locate(x) {
-                        locs.insert(ex as *const Expr as usize, loc);
+                        locs.insert(ex.id(), loc);
                     }
                     self.record_prop_meta(x, ex, locs, call_names);
                 }
             }
-            (Ast::Quant(true, _, body), Expr::Quant(true, _, e_body)) => {
+            (Ast::Quant(true, _, body), ExprKind::Quant(true, _, e_body)) => {
                 if let Some(loc) = self.locate(body) {
-                    locs.insert(&**e_body as *const Expr as usize, loc);
+                    locs.insert(e_body.id(), loc);
                 }
                 self.record_prop_meta(body, e_body, locs, call_names);
             }
-            (Ast::Let(defs, body), Expr::Let(e_let, e_body)) => {
+            (Ast::Let(defs, body), ExprKind::Let(e_let, e_body)) => {
                 for (d, ed) in defs.iter().zip(&e_let.defs) {
                     self.record_prop_meta(&d.body, &ed.body, locs, call_names);
                 }
                 self.record_prop_meta(body, e_body, locs, call_names);
             }
-            (Ast::Label(inner), Expr::Label(e_inner)) => {
+            (Ast::Label(inner), ExprKind::Label(e_inner)) => {
                 self.record_prop_meta(inner, e_inner, locs, call_names);
             }
-            (Ast::Apply(n, args), Expr::CallLocal(_, e_args)) => {
-                call_names.insert(e as *const Expr as usize, n.clone());
+            (Ast::Apply(n, args), ExprKind::CallLocal(_, e_args)) => {
+                call_names.insert(e.id(), n.clone());
                 for (arg, e_arg) in args.iter().zip(e_args) {
                     self.record_prop_meta(arg, e_arg, locs, call_names);
                 }
             }
             (Ast::Ident(n), _) => {
-                call_names.insert(e as *const Expr as usize, n.clone());
+                call_names.insert(e.id(), n.clone());
             }
-            (Ast::Apply(_, args), Expr::Call(_, e_args)) => {
+            (Ast::Apply(_, args), ExprKind::Call(_, e_args)) => {
                 for (arg, e_arg) in args.iter().zip(e_args) {
                     self.record_prop_meta(arg, e_arg, locs, call_names);
                 }
             }
-            (Ast::Lambda(_, body), Expr::Lambda(lam)) => {
+            (Ast::Lambda(_, body), ExprKind::Lambda(lam)) => {
                 self.record_prop_meta(body, &lam.body, locs, call_names);
             }
-            (Ast::Temporal(_, xs), Expr::Temporal(_, exs)) => {
+            (Ast::Temporal(_, xs), ExprKind::Temporal(_, exs)) => {
                 for (x, ex) in xs.iter().zip(exs) {
                     self.record_prop_meta(x, ex, locs, call_names);
                 }
@@ -5053,7 +5106,7 @@ impl<'b> ModuleNames<'b> for &'b Loader<'_> {
         }
         match self.def_named(n) {
             Some((id, d)) => {
-                let (m, on) = &self.origins[id as usize];
+                let (m, on) = &self.origins[id.index()];
                 if self.standard.library.contains(m)
                     && let Some(op) = JavaOp::in_module(m, on)
                 {
@@ -5113,11 +5166,11 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
 fn stated_apart<'b>(
     a: &'b Ast,
     scope: &DefScope,
-    at: &mut HashMap<usize, DefScope>,
+    at: &mut HashMap<AstSite, DefScope>,
     roots: &mut Vec<(&'b Ast, Scope)>,
 ) {
     if FreshScopes::primes_apart(a) {
-        at.insert(a as *const Ast as usize, scope.clone());
+        at.insert(AstSite::of(a), scope.clone());
         if let DefScope::Inside(f) = scope {
             roots.push((a, f.clone()));
         }
@@ -5156,7 +5209,7 @@ impl ApartReach<'_, '_> {
                     self.reads[i] = true;
                 }
             } else if let Some(h) = self.loader.resolve_op(n)
-                && let Some(both) = self.loader.scopes[h as usize].narrowed(f)
+                && let Some(both) = self.loader.scopes[h.index()].narrowed(f)
             {
                 let j = match self.index.get(&(h, both.clone())) {
                     Some(&j) => j,
@@ -5222,7 +5275,7 @@ fn is_symbol(n: &str) -> bool {
 
 /// Whether `n` is an operator of the standard modules a cfg may name as a replacement
 fn is_standard_op(n: &str) -> bool {
-    crate::compile::builtin(n).is_some()
+    BuiltinId::named(n).is_some()
 }
 
 /// Whether `e` itself, apart from the operators it calls, may print, set TLC's registers,
@@ -5238,7 +5291,7 @@ fn has_effects(e: &Expr) -> bool {
 }
 
 /// Whether `bi` is an operator with an effect [`op_effects`] looks for
-fn is_effect_bi(bi: &Bi) -> bool {
+fn is_effect_bi(bi: &BuiltinId) -> bool {
     bi.effect_source().is_some_and(|id| id.startup_eager())
 }
 
@@ -5259,7 +5312,7 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
 fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> Vec<bool> {
     let changes = ops_reaching(
         ops,
-        |bi| matches!(bi, Bi::Java(j) if j.id().changes_files()),
+        |bi| matches!(bi, BuiltinId::Java(j) if j.id().changes_files()),
     );
     let changes_files = ops
         .iter()
@@ -5269,20 +5322,20 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
             expr_reaches(
                 e,
                 &changes,
-                |bi| matches!(bi, Bi::Java(j) if j.id().changes_files()),
+                |bi| matches!(bi, BuiltinId::Java(j) if j.id().changes_files()),
             )
         });
     let mut shows = ops_reaching(ops, |bi| match bi {
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
         // draw for an extending module is unobservable unless it also makes strings whose
         // interning order would shift; under -seed an extra draw would shift later draws
-        Bi::RandomElement => seeded,
+        BuiltinId::RandomElement => seeded,
         _ => bi
             .effect_source()
             .is_some_and(|id| id.shows_when_repeated(changes_files)),
     });
     if !seeded {
-        let draws = ops_reaching(ops, |bi| matches!(bi, Bi::RandomElement));
+        let draws = ops_reaching(ops, |bi| matches!(bi, BuiltinId::RandomElement));
         let strings = op_makes_strings(ops);
         for ((s, &d), &st) in shows.iter_mut().zip(&draws).zip(&strings) {
             *s |= d && st;
@@ -5293,7 +5346,7 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
 
 /// Whether `e` is an operator with an effect [`has_effects`] looks for
 fn is_effect(e: &Expr) -> bool {
-    matches!(e, Expr::Builtin(bi, _) if is_effect_bi(bi))
+    matches!(&e.kind, ExprKind::Builtin(bi, _) if is_effect_bi(bi))
 }
 
 /// The model values a cfg value names, recording first-seen order for TLC's model indices
@@ -5345,11 +5398,12 @@ const MERGED_LITERALS: &[(&str, &str)] = &[
 ];
 
 /// The [`RecordOrder`] of a spec whose expressions are `all`
-fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
+fn record_order(all: &[&Expr], interner: &Interner, consts: &[Value]) -> RecordOrder {
     // `seen_whole` is false for a record literal its parent only compares, reads a field
     // of, or gives a Java operator that normalizes it first, so its order never shows
     fn find(
         e: &Expr,
+        consts: &[Value],
         seen_whole: bool,
         xy_reversed: bool,
         den_num_reversed: bool,
@@ -5357,15 +5411,19 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
         let ascending = |xs: &[Expr]| {
             let atoms: Option<Vec<&Atom>> = xs
                 .iter()
-                .map(|x| match x {
-                    Expr::Lit(Value::Str(a)) => Some(a),
+                .map(|x| match &x.kind {
+                    ExprKind::Lit(Literal::Str(a)) => Some(a),
+                    ExprKind::Const(c) => match &consts[c.index()] {
+                        Value::Str(a) => Some(a),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .collect();
             atoms.is_some_and(|a| a.windows(2).all(|w| w[0] < w[1]))
         };
-        match e {
-            Expr::Record(fs) if seen_whole && fs.windows(2).any(|w| w[0].0 >= w[1].0) => {
+        match &e.kind {
+            ExprKind::Record(fs) if seen_whole && fs.windows(2).any(|w| w[0].0 >= w[1].0) => {
                 let names: Vec<&str> = fs.iter().map(|(a, _)| a.as_str()).collect();
                 return Some(format!(
                     "the record [{} |-> ...] written out of that order",
@@ -5373,15 +5431,19 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
                 ));
             }
             // TLC's f @@ g lists f's fields, then g's others
-            Expr::Builtin(Bi::AtAt, _) if seen_whole => {
+            ExprKind::Builtin(BuiltinId::AtAt, _) if seen_whole => {
                 return Some("@@, whose record TLC lists with the left side's fields first".into());
             }
             // the Java builds these records in its own order of their fields: CSVRead's
             // in the order of the columns it is given
-            Expr::Builtin(Bi::Java(Java::CsvRead), args) if matches!(args.first(), Some(Expr::Tuple(cols)) if ascending(cols)) =>
+            ExprKind::Builtin(BuiltinId::Java(JavaNative::CsvRead), args) if matches!(args.first(), Some(Expr { kind: ExprKind::Tuple(cols), .. }) if ascending(cols)) =>
                 {}
-            Expr::Builtin(
-                Bi::Java(j @ (Java::CsvRead | Java::JsonDeserialize | Java::NdJsonDeserialize)),
+            ExprKind::Builtin(
+                BuiltinId::Java(
+                    j @ (JavaNative::CsvRead
+                    | JavaNative::JsonDeserialize
+                    | JavaNative::NdJsonDeserialize),
+                ),
                 _,
             ) => {
                 return Some(format!(
@@ -5389,14 +5451,15 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
                     j.name()
                 ));
             }
-            Expr::Builtin(Bi::Java(Java::DyadicReduce), _) if den_num_reversed => {
+            ExprKind::Builtin(BuiltinId::Java(JavaNative::DyadicReduce), _) if den_num_reversed => {
                 return Some(
                     "DyadicRationals!Reduce, whose records the Java builds as [den, num]".into(),
                 );
             }
-            Expr::Builtin(Bi::Java(j @ (Java::PointOnLine | Java::NodeOfRingNetwork)), _)
-                if xy_reversed =>
-            {
+            ExprKind::Builtin(
+                BuiltinId::Java(j @ (JavaNative::PointOnLine | JavaNative::NodeOfRingNetwork)),
+                _,
+            ) if xy_reversed => {
                 return Some(format!(
                     "{}, whose records the Java builds as [x, y]",
                     j.name()
@@ -5405,17 +5468,17 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
             _ => {}
         }
         let consumes = matches!(
-            e,
-            Expr::Eq(..)
-                | Expr::Neq(..)
-                | Expr::In(..)
-                | Expr::NotIn(..)
-                | Expr::Field(..)
+            &e.kind,
+            ExprKind::Eq(..)
+                | ExprKind::Neq(..)
+                | ExprKind::In(..)
+                | ExprKind::NotIn(..)
+                | ExprKind::Field(..)
                 // TLC reads the domains of these normalized
-                | Expr::Builtin(Bi::AtAt | Bi::Domain, _)
-                | Expr::Builtin(
-                    Bi::Java(
-                        Java::ChiSquare | Java::CsvWriteRecord | Java::ToCbor | Java::CborSerialize
+                | ExprKind::Builtin(BuiltinId::AtAt | BuiltinId::Domain, _)
+                | ExprKind::Builtin(
+                    BuiltinId::Java(
+                        JavaNative::ChiSquare | JavaNative::CsvWriteRecord | JavaNative::ToCbor | JavaNative::CborSerialize
                     ),
                     _
                 )
@@ -5423,7 +5486,7 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
         let mut found = None;
         e.each_child(&mut |c| {
             if found.is_none() {
-                found = find(c, !consumes, xy_reversed, den_num_reversed);
+                found = find(c, consts, !consumes, xy_reversed, den_num_reversed);
             }
         });
         found
@@ -5437,17 +5500,17 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
         (Some(d), Some(n)) if d > n
     );
     all.iter()
-        .find_map(|e| find(e, true, xy_reversed, den_num_reversed))
+        .find_map(|e| find(e, consts, true, xy_reversed, den_num_reversed))
         .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
 }
 
-/// Why `e` reaches a part the interpreter does not evaluate (`Expr::Unsupported`), directly
+/// Why `e` reaches a part the interpreter does not evaluate (`ExprKind::Unsupported`), directly
 /// or through an operator already marked in `hit`
 fn expr_unevaluated(e: &Expr, hit: &[Option<Rc<str>>]) -> Option<Rc<str>> {
-    match e {
-        Expr::Unsupported(why) => Some(why.clone()),
-        Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize].is_some() => {
-            hit[*id as usize].clone()
+    match &e.kind {
+        ExprKind::Unsupported(why) => Some(why.clone()),
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) if hit[id.index()].is_some() => {
+            hit[id.index()].clone()
         }
         _ => {
             let mut why = None;
@@ -5461,7 +5524,7 @@ fn expr_unevaluated(e: &Expr, hit: &[Option<Rc<str>>]) -> Option<Rc<str>> {
     }
 }
 
-/// Why each operator reaches a part the interpreter does not evaluate (`Expr::Unsupported`),
+/// Why each operator reaches a part the interpreter does not evaluate (`ExprKind::Unsupported`),
 /// directly or through an operator it calls or passes on, or none where it reaches none
 fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
     let mut hit: Vec<Option<Rc<str>>> = vec![None; ops.len()];
@@ -5485,9 +5548,12 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
 }
 
 fn direct_effect(e: &Expr) -> bool {
-    match e {
-        Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) | Expr::CallLocal(..) => true,
-        Expr::Builtin(bi, _) => bi.impure(),
+    match &e.kind {
+        ExprKind::Enabled(_)
+        | ExprKind::Temporal(..)
+        | ExprKind::Unsupported(_)
+        | ExprKind::CallLocal(..) => true,
+        ExprKind::Builtin(bi, _) => bi.impure(),
         _ => false,
     }
 }
@@ -5501,8 +5567,8 @@ fn reaches_effect(e: &Expr, effectful: &[bool]) -> bool {
     if direct_effect(e) {
         return true;
     }
-    if let Expr::Call(id, _) | Expr::OpRef(id) = e
-        && effectful.get(*id as usize).copied().unwrap_or(false)
+    if let ExprKind::Call(id, _) | ExprKind::OpRef(id) = &e.kind
+        && effectful.get(id.index()).copied().unwrap_or(false)
     {
         return true;
     }
@@ -5516,18 +5582,17 @@ fn reaches_effect(e: &Expr, effectful: &[bool]) -> bool {
 }
 
 /// Only nullary substitutions share a LET cache. Refuse a cached substitution that
-/// can reach an effect, register read, or local operator call with [`Expr::Unsupported`]:
+/// can reach an effect, register read, or local operator call with [`ExprKind::Unsupported`]:
 /// TLC builds a separate `SubstInNode` per instantiated definition rather than sharing one
 /// `LET` cache across `I!D` and `I!E`, so sharing an effectful substitution would diverge
 fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
-    if let Expr::Let(g, _) = e {
+    if let ExprKind::Let(g, _) = &mut e.kind {
         for d in &mut g.defs {
             if d.instance == lower::InstanceRole::Substitution
                 && d.params.is_empty()
                 && reaches_effect(&d.body, effectful)
             {
-                d.body =
-                    Expr::Unsupported("an effectful WITH substitution in a LET INSTANCE".into());
+                d.body = Expr::unsupported("an effectful WITH substitution in a LET INSTANCE");
             }
         }
     }
@@ -5540,31 +5605,31 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
 /// pure), `TLCGet`, `RandomElement` or `JavaTime`, directly or through an operator they
 /// call or pass on
 fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
-    ops_reaching_expr(ops, |e| match e {
-        Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) => true,
-        Expr::Builtin(bi, _) => bi.impure(),
+    ops_reaching_expr(ops, |e| match &e.kind {
+        ExprKind::Enabled(_) | ExprKind::Temporal(..) | ExprKind::Unsupported(_) => true,
+        ExprKind::Builtin(bi, _) => bi.impure(),
         _ => false,
     })
 }
 
 /// Which state variables each operator reads (transitively through calls).
-fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<u32>> {
-    fn direct(e: &Expr, vars: &mut BTreeSet<u32>, calls: &mut Vec<OpId>) {
-        match e {
-            Expr::Var(v) | Expr::Primed(v) => {
+fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<VarId>> {
+    fn direct(e: &Expr, vars: &mut BTreeSet<VarId>, calls: &mut Vec<OpId>) {
+        match &e.kind {
+            ExprKind::Var(v) | ExprKind::Primed(v) => {
                 vars.insert(*v);
             }
-            Expr::Call(id, args) => {
+            ExprKind::Call(id, args) => {
                 calls.push(*id);
                 for a in args {
                     direct(a, vars, calls);
                 }
             }
-            Expr::OpRef(id) => calls.push(*id),
+            ExprKind::OpRef(id) => calls.push(*id),
             _ => e.each_child(&mut |c| direct(c, vars, calls)),
         }
     }
-    let mut vars: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); ops.len()];
+    let mut vars: Vec<BTreeSet<VarId>> = vec![BTreeSet::new(); ops.len()];
     let mut calls: Vec<Vec<OpId>> = vec![Vec::new(); ops.len()];
     for (i, op) in ops.iter().enumerate() {
         direct(&op.body, &mut vars[i], &mut calls[i]);
@@ -5574,7 +5639,7 @@ fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<u32>> {
         for i in 0..ops.len() {
             let mut add = Vec::new();
             for &callee in &calls[i] {
-                for &v in &vars[callee as usize] {
+                for &v in &vars[callee.index()] {
                     if !vars[i].contains(&v) {
                         add.push(v);
                     }
@@ -5600,24 +5665,33 @@ fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, |bi| {
         matches!(
             bi,
-            Bi::Concat | Bi::Tail | Bi::SubSeq | Bi::ToString | Bi::Java(_)
+            BuiltinId::Concat
+                | BuiltinId::Tail
+                | BuiltinId::SubSeq
+                | BuiltinId::ToString
+                | BuiltinId::Java(_)
         )
     })
 }
 
 /// Which operators reach a builtin `leaf` picks when evaluated, directly or through an
 /// operator they call or pass on
-fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&Bi) -> bool + Copy) -> Vec<bool> {
-    ops_reaching_expr(ops, |e| matches!(e, Expr::Builtin(bi, _) if leaf(bi)))
+fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&BuiltinId) -> bool + Copy) -> Vec<bool> {
+    ops_reaching_expr(
+        ops,
+        |e| matches!(&e.kind, ExprKind::Builtin(bi, _) if leaf(bi)),
+    )
 }
 
 /// Which operators reach an expression `leaf` picks when evaluated, directly or through an
 /// operator they call or pass on
 fn ops_reaching_expr(ops: &[OpDef], leaf: impl Fn(&Expr) -> bool + Copy) -> Vec<bool> {
     fn reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Expr) -> bool + Copy) -> bool {
-        match e {
-            e if leaf(e) => true,
-            Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize] => true,
+        if leaf(e) {
+            return true;
+        }
+        match &e.kind {
+            ExprKind::Call(id, _) | ExprKind::OpRef(id) if hit[id.index()] => true,
             _ => {
                 let mut any = false;
                 e.each_child(&mut |c| any = any || reaches(c, hit, leaf));
@@ -5641,10 +5715,10 @@ fn ops_reaching_expr(ops: &[OpDef], leaf: impl Fn(&Expr) -> bool + Copy) -> Vec<
 }
 
 /// Whether `e` reaches a builtin `leaf` picks, or an operator `hit` marks
-fn expr_reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Bi) -> bool + Copy) -> bool {
-    match e {
-        Expr::Builtin(bi, _) if leaf(bi) => true,
-        Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize] => true,
+fn expr_reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&BuiltinId) -> bool + Copy) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(bi, _) if leaf(bi) => true,
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) if hit[id.index()] => true,
         _ => {
             let mut any = false;
             e.each_child(&mut |c| any = any || expr_reaches(c, hit, leaf));
@@ -5660,7 +5734,26 @@ impl Program {
         // `I!__sub_x` names the substitution of x
         match n.rsplit_once("__sub_") {
             Some((_, x)) => x,
-            None => crate::compile::unqualified(n),
+            None => warpspec_sema::resolve::unqualified(n),
+        }
+    }
+
+    /// What the machine keeps of operator `id` between evaluations
+    pub(crate) fn cache(&self, id: OpId) -> &crate::eval::OpCache {
+        &self.caches[id.index()]
+    }
+
+    /// The value the cfg gives the constant `c`
+    pub(crate) fn constant(&self, c: ConstId) -> &Value {
+        &self.consts[c.index()]
+    }
+
+    /// The value a literal or a cfg constant stands for, none for any other node
+    pub(crate) fn literal_value(&self, e: &Expr) -> Option<Value> {
+        match &e.kind {
+            ExprKind::Lit(l) => Some(crate::value::literal(l)),
+            ExprKind::Const(c) => Some(self.constant(*c).clone()),
+            _ => None,
         }
     }
 
@@ -5741,7 +5834,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|s| match s.kind {
-                StartupKind::Define(id, _) => Some(prog.ops[id as usize].name.as_str()),
+                StartupKind::Define(id, _) => Some(prog.ops[id.index()].name.as_str()),
                 StartupKind::Substitute { .. } => None,
             })
             .collect();

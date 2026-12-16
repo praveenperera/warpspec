@@ -20,15 +20,15 @@ use std::collections::BTreeSet;
 
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
-use crate::ir::{Bi, Expr, OpDef, OpId};
 use crate::load::Program;
 use crate::value::Value;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
 
 /// One conjunct of the cfg's CONSTRAINTs, in the order TLC asks them
 pub(crate) struct Conjunct {
     pub at: ConjunctAt,
     /// The variables it reads, when it may be asked before the successor is complete
-    pub early: Option<Vec<u32>>,
+    pub early: Option<Vec<VarId>>,
 }
 
 /// Where a conjunct's expression is: the call of the `j`th CONSTRAINT, or conjunct `k` of
@@ -45,8 +45,8 @@ impl ConjunctAt {
     pub fn expr(self, prog: &Program) -> &Expr {
         match self {
             ConjunctAt::Whole(j) => &prog.constraints[j],
-            ConjunctAt::Part(id, k) => match &prog.ops[id as usize].body {
-                Expr::And(xs) => &xs[k],
+            ConjunctAt::Part(id, k) => match &(prog.ops[id.index()].body).kind {
+                ExprKind::And(xs) => &xs[k],
                 _ => unreachable!("a split constraint's body is a conjunction"),
             },
         }
@@ -82,7 +82,7 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
         else {
             return;
         };
-        if !vars.iter().all(|&i| next[i as usize].is_some()) {
+        if !vars.iter().all(|i| next[i.index()].is_some()) {
             return;
         }
         match holds(m, *at, &Ctx::succ(None, St::Partial(next))) {
@@ -134,75 +134,75 @@ pub(crate) enum Decided {
 }
 
 /// Whether a builtin's value or effect is the same wherever it is evaluated
-pub(crate) fn pure(bi: Bi) -> bool {
+pub(crate) fn pure(bi: BuiltinId) -> bool {
     match bi {
         // prints, registers, the level, the clock and randomness
-        Bi::Print
-        | Bi::PrintT
-        | Bi::TlcGet
-        | Bi::TlcSet
-        | Bi::DotDiGraph
-        | Bi::JavaTime
-        | Bi::RandomElement
-        | Bi::Any => false,
+        BuiltinId::Print
+        | BuiltinId::PrintT
+        | BuiltinId::TlcGet
+        | BuiltinId::TlcSet
+        | BuiltinId::DotDiGraph
+        | BuiltinId::JavaTime
+        | BuiltinId::RandomElement
+        | BuiltinId::Any => false,
         // operators that may intern a new string, which ranks the strings interned after it
-        Bi::ToString | Bi::Concat | Bi::Tail | Bi::SubSeq => false,
+        BuiltinId::ToString | BuiltinId::Concat | BuiltinId::Tail | BuiltinId::SubSeq => false,
         // the Java operators, by what they do beyond their value
-        Bi::Java(j) => j.same_everywhere(),
-        Bi::Plus
-        | Bi::Minus
-        | Bi::Times
-        | Bi::Div
-        | Bi::Mod
-        | Bi::Pow
-        | Bi::Lt
-        | Bi::Gt
-        | Bi::Le
-        | Bi::Ge
-        | Bi::Range
-        | Bi::Neg
-        | Bi::Nat
-        | Bi::IntSet
-        | Bi::Real
-        | Bi::Union
-        | Bi::Intersect
-        | Bi::SetMinus
-        | Bi::Subseteq
-        | Bi::Subset
-        | Bi::BigUnion
-        | Bi::Domain
-        | Bi::Boolean
-        | Bi::Strings
-        | Bi::Seq
-        | Bi::Len
-        | Bi::Append
-        | Bi::Head
-        | Bi::SelectSeq
-        | Bi::IsFiniteSet
-        | Bi::Cardinality
-        | Bi::Assert
-        | Bi::ColonGt
-        | Bi::AtAt
-        | Bi::BagMethod(_)
-        | Bi::Permutations
-        | Bi::SortSeq
-        | Bi::TlcEval
+        BuiltinId::Java(j) => j.same_everywhere(),
+        BuiltinId::Plus
+        | BuiltinId::Minus
+        | BuiltinId::Times
+        | BuiltinId::Div
+        | BuiltinId::Mod
+        | BuiltinId::Pow
+        | BuiltinId::Lt
+        | BuiltinId::Gt
+        | BuiltinId::Le
+        | BuiltinId::Ge
+        | BuiltinId::Range
+        | BuiltinId::Neg
+        | BuiltinId::Nat
+        | BuiltinId::IntSet
+        | BuiltinId::Real
+        | BuiltinId::Union
+        | BuiltinId::Intersect
+        | BuiltinId::SetMinus
+        | BuiltinId::Subseteq
+        | BuiltinId::Subset
+        | BuiltinId::BigUnion
+        | BuiltinId::Domain
+        | BuiltinId::Boolean
+        | BuiltinId::Strings
+        | BuiltinId::Seq
+        | BuiltinId::Len
+        | BuiltinId::Append
+        | BuiltinId::Head
+        | BuiltinId::SelectSeq
+        | BuiltinId::IsFiniteSet
+        | BuiltinId::Cardinality
+        | BuiltinId::Assert
+        | BuiltinId::ColonGt
+        | BuiltinId::AtAt
+        | BuiltinId::BagMethod(_)
+        | BuiltinId::Permutations
+        | BuiltinId::SortSeq
+        | BuiltinId::TlcEval
         // the folds apply the operator they are passed, whose reads are the operator's own
-        | Bi::FoldSet
-        | Bi::FoldFunction
-        | Bi::FoldSeq
-        | Bi::FoldFunctionOnSet
-        | Bi::FoldLeft
-        | Bi::FoldRight
-        | Bi::FoldLeftDomain
-        | Bi::FoldRightDomain
-        | Bi::Quantify
-        | Bi::SelectInSeq
-        | Bi::SelectInSubSeq
-        | Bi::SelectLastInSeq
-        | Bi::SelectLastInSubSeq
-        | Bi::RemoveFirstMatch
-        | Bi::FoldBag => true,
+        | BuiltinId::FoldSet
+        | BuiltinId::FoldFunction
+        | BuiltinId::FoldSeq
+        | BuiltinId::FoldFunctionOnSet
+        | BuiltinId::FoldLeft
+        | BuiltinId::FoldRight
+        | BuiltinId::FoldLeftDomain
+        | BuiltinId::FoldRightDomain
+        | BuiltinId::Quantify
+        | BuiltinId::SelectInSeq
+        | BuiltinId::SelectInSubSeq
+        | BuiltinId::SelectLastInSeq
+        | BuiltinId::SelectLastInSubSeq
+        | BuiltinId::RemoveFirstMatch
+        | BuiltinId::FoldBag => true,
     }
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn pure(bi: Bi) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Reads {
     /// The variables, or None for every one (ENABLED, a prime)
-    vars: Option<BTreeSet<u32>>,
+    vars: Option<BTreeSet<VarId>>,
     pure: bool,
 }
 
@@ -230,30 +230,34 @@ impl Reads {
 }
 
 fn reads(e: &Expr, ops: &[Reads]) -> Reads {
-    let mut r = match e {
-        Expr::Var(i) => Reads {
+    let mut r = match &e.kind {
+        ExprKind::Var(i) => Reads {
             vars: Some(BTreeSet::from([*i])),
             pure: true,
         },
-        Expr::Primed(_) | Expr::Prime(_) | Expr::Enabled(_) | Expr::Unchanged(_) => Reads {
+        ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Enabled(_)
+        | ExprKind::Unchanged(_) => Reads {
             vars: None,
             pure: true,
         },
-        Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Compose(..) | Expr::Temporal(..) => {
-            Reads {
-                vars: None,
-                pure: false,
-            }
-        }
-        Expr::Builtin(bi, _) => Reads {
+        ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Temporal(..) => Reads {
+            vars: None,
+            pure: false,
+        },
+        ExprKind::Builtin(bi, _) => Reads {
             vars: Some(BTreeSet::new()),
             pure: pure(*bi),
         },
-        Expr::Call(id, _) | Expr::OpRef(id) => ops[*id as usize].clone(),
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) => ops[id.index()].clone(),
         _ => Reads::NONE,
     };
     // ENABLED reads every variable whatever its action names
-    if !matches!(e, Expr::Enabled(_)) {
+    if !matches!(&e.kind, ExprKind::Enabled(_)) {
         e.each_child(&mut |c| r.join(&reads(c, ops)));
     }
     r
@@ -289,18 +293,18 @@ pub(crate) fn conjuncts(ops: &[OpDef], constraints: &[Expr]) -> Vec<Conjunct> {
     let all = op_reads(ops);
     let mut out = Vec::new();
     for (j, c) in constraints.iter().enumerate() {
-        let Expr::Call(id, args) = c else {
+        let ExprKind::Call(id, args) = &c.kind else {
             unreachable!("a CONSTRAINT is a call of the definition the cfg names")
         };
-        let op = &ops[*id as usize];
+        let op = &ops[id.index()];
         let early = |e: &Expr| {
             let r = reads(e, &all);
             r.vars.filter(|_| r.pure).map(|v| v.into_iter().collect())
         };
-        match &op.body {
+        match &op.body.kind {
             // a kept definition is computed once, so it is asked whole; `_Track` calls pass arguments
-            Expr::And(xs)
-                if !op.startup.get().keeps_value() && op.params.is_empty() && args.is_empty() =>
+            ExprKind::And(xs)
+                if !op.startup.keeps_value() && op.params.is_empty() && args.is_empty() =>
             {
                 for (k, x) in xs.iter().enumerate() {
                     out.push(Conjunct {

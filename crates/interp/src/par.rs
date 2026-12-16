@@ -31,7 +31,6 @@ use crate::check::{
 use crate::early::{self, Decided, Known};
 use crate::error::{DeferredFault, Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
-use crate::ir::{Bi, Expr};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{Program, WorkerSnapshot, load_for_worker};
@@ -39,6 +38,7 @@ use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
     visit_lazy_values,
 };
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
 
 /// Minimum number of parents on a BFS level before spawning the parallel worker pool.
 pub(crate) const PAR_THRESHOLD: usize = 32;
@@ -77,7 +77,9 @@ pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -
 
 /// Whether any invariant expression reaches `TLCGet("level")`.
 pub(crate) fn inv_uses_level(prog: &Program) -> bool {
-    let op_hit = ops_reaching_pred(&prog.ops, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _)));
+    let op_hit = ops_reaching_pred(&prog.ops, &|e| {
+        matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
+    });
     prog.invariants
         .iter()
         .map(|(_, e)| e)
@@ -92,22 +94,26 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
                 })
                 .map(crate::load::PropPart::expr),
         )
-        .any(|e| expr_reaches_pred(e, &op_hit, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _))))
+        .any(|e| {
+            expr_reaches_pred(e, &op_hit, &|e| {
+                matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
+            })
+        })
 }
 
-fn is_impure_expr(e: &Expr) -> bool {
-    match e {
-        Expr::Builtin(Bi::TlcGet, args) => !matches!(
+fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(BuiltinId::TlcGet, args) => !matches!(
             args.as_slice(),
-            [Expr::Lit(Value::Str(s))] if matches!(s.as_str(), "level" | "config")
+            [arg] if matches!(prog.literal_value(arg), Some(Value::Str(s)) if matches!(s.as_str(), "level" | "config"))
         ),
-        Expr::Builtin(bi, _) => bi.impure(),
+        ExprKind::Builtin(bi, _) => bi.impure(),
         _ => false,
     }
 }
 
 fn search_uses_impure(prog: &Program) -> bool {
-    let pred = is_impure_expr;
+    let pred = |e: &Expr| is_impure_expr(prog, e);
     let op_hit = ops_reaching_pred(&prog.ops, &pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
     prog.init.iter().any(check_expr)
@@ -121,7 +127,10 @@ fn search_uses_impure(prog: &Program) -> bool {
         || prog.fairness.iter().any(check_expr)
 }
 
-fn ops_reaching_pred(ops: &[crate::ir::OpDef], pred: &impl Fn(&Expr) -> bool) -> Vec<bool> {
+fn ops_reaching_pred(
+    ops: &[warpspec_sema::hir::OpDef],
+    pred: &impl Fn(&Expr) -> bool,
+) -> Vec<bool> {
     let mut hit = vec![false; ops.len()];
     loop {
         let mut changed = false;
@@ -141,8 +150,8 @@ fn expr_reaches_pred(e: &Expr, op_hit: &[bool], pred: &impl Fn(&Expr) -> bool) -
     if pred(e) {
         return true;
     }
-    match e {
-        Expr::Call(id, _) | Expr::OpRef(id) if op_hit[*id as usize] => return true,
+    match &e.kind {
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) if op_hit[id.index()] => return true,
         _ => {}
     }
     let mut found = false;
@@ -1726,7 +1735,7 @@ impl ParPool {
         }
         // Constant memos containing opaque lazy closures (`LazyFun` / `Lazy::Filter`) are
         // bound to the coordinator's arena and cannot be transferred to worker threads.
-        if prog.ops.iter().any(|op| {
+        if prog.caches.iter().any(|op| {
             op.memo.borrow().as_ref().is_some_and(value_holds_opaque)
                 || op
                     .rec_dom
@@ -1751,7 +1760,7 @@ impl ParPool {
         let mut shared_cup_memos = Vec::new();
         let has_shared_cups = m.has_shared_cups();
         let startup_memos: Vec<Option<Range<usize>>> = prog
-            .ops
+            .caches
             .iter()
             .enumerate()
             .map(|(idx, op)| {
@@ -1777,7 +1786,7 @@ impl ParPool {
             .collect();
         let mut shared_cup_rec_doms = Vec::new();
         let startup_rec_doms: Vec<Option<Vec<Range<usize>>>> = prog
-            .ops
+            .caches
             .iter()
             .enumerate()
             .map(|(idx, op)| {
@@ -2096,7 +2105,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         .collect();
     let base_ranked = atoms.len();
 
-    for (op, range_opt) in prog.ops.iter().zip(&init.startup_memos) {
+    for (op, range_opt) in prog.caches.iter().zip(&init.startup_memos) {
         if let Some(range) = range_opt {
             let Ok(v) = decode_value(
                 &init.startup_memos_buf[range.clone()],
@@ -2112,7 +2121,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
             *op.memo.borrow_mut() = Some(v);
         }
     }
-    for (op, ranges) in prog.ops.iter().zip(&init.startup_rec_doms) {
+    for (op, ranges) in prog.caches.iter().zip(&init.startup_rec_doms) {
         if let Some(ranges) = ranges {
             let mut sets = Vec::with_capacity(ranges.len());
             for range in ranges {
@@ -2133,7 +2142,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         }
     }
     for (op_idx, hits) in &init.shared_cup_memos {
-        if let Some(op) = prog.ops.get(*op_idx)
+        if let Some(op) = prog.caches.get(*op_idx)
             && let Some(v) = op.memo.borrow().as_ref()
         {
             let mut lazy_idx = 0usize;
@@ -2156,7 +2165,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         hits,
     } in &init.shared_cup_rec_doms
     {
-        if let Some(op) = prog.ops.get(*op_idx)
+        if let Some(op) = prog.caches.get(*op_idx)
             && let Some(sets) = op.rec_dom.borrow().as_ref()
             && let Some(v) = sets.get(*bound_idx)
         {

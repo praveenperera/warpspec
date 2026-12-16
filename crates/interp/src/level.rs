@@ -13,8 +13,9 @@ use warpspec_sema::level::{Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank
 pub(crate) use warpspec_sema::level::{Level, LevelSemantics};
 
 use crate::eval::{Binding, Closure, Env, lookup};
-use crate::ir::{Bi, Expr, LetGroup, OpDef, OpId, PathEl, Slot};
-use crate::java::Java;
+use warpspec_sema::hir::{
+    BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpDef, OpId, PathEl,
+};
 
 /// What the run's frames beneath a walked expression are to the level rules
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,7 +123,7 @@ pub(crate) enum Key {
     Op(OpId),
     /// An expression read in a scope: a LET definition's body in the scope around its LET,
     /// or an argument in its caller's, whose level is the same at every reference there
-    Expr(usize, Scope),
+    Expr(ExprId, Scope),
 }
 
 /// The interpreter's compiled operators, as the level rules read them
@@ -134,25 +135,17 @@ pub(crate) struct IrLevels<'p> {
 
 /// The level a call of the built-in operator `bi` counts at least under `sem`, and whether
 /// its arguments count too
-fn builtin_level(bi: &Bi, sem: LevelSemantics) -> (Level, bool) {
+fn builtin_level(bi: &BuiltinId, sem: LevelSemantics) -> (Level, bool) {
     let op = match bi {
-        Bi::TlcGet => JavaOp::named("TLCGet"),
-        Bi::Java(j) => j.op(),
+        BuiltinId::TlcGet => JavaOp::named("TLCGet"),
+        BuiltinId::Java(j) => j.level_op(),
         _ => None,
     };
     op.map_or((Level::Constant, true), |op| op.read(sem))
 }
 
-impl Java {
-    /// The operator TLC computes in Java, where its `minLevel` is above constant
-    pub(crate) fn op(self) -> Option<JavaOp> {
-        let (module, op) = self.source()?;
-        JavaOp::in_module(module, op)
-    }
-}
-
 fn key(e: &Expr, scope: Scope) -> Key {
-    Key::Expr(e as *const Expr as usize, scope)
+    Key::Expr(e.id(), scope)
 }
 
 impl<'p> IrLevels<'p> {
@@ -175,7 +168,7 @@ impl<'p> IrLevels<'p> {
     }
 
     fn least(&self, id: OpId) -> Level {
-        from_rank(self.ops[id as usize].least_level)
+        from_rank(self.ops[id.index()].least_level)
     }
 
     /// Operator `id`'s body, read as a call with `args` from `c` reads it
@@ -185,7 +178,7 @@ impl<'p> IrLevels<'p> {
         args: Option<(&'p [Expr], &Ctx<'p>)>,
         sem: LevelSemantics,
     ) -> Unfold<Node<'p>, Key> {
-        let op = &self.ops[id as usize];
+        let op = &self.ops[id.index()];
         let by_args = args.is_some_and(|(xs, _)| {
             reads_by_args(sem, op.params.iter().map(|&a| a as usize), xs.len())
         });
@@ -214,7 +207,7 @@ impl<'p> IrLevels<'p> {
     /// called with `args` from `c`
     fn let_call(
         &self,
-        d: &'p crate::ir::LetDef,
+        d: &'p warpspec_sema::hir::LetDef,
         home: Ctx<'p>,
         around: Scope,
         args: &'p [Expr],
@@ -241,7 +234,7 @@ impl<'p> IrLevels<'p> {
     }
 
     /// What slot `s` of `c` read as a value is
-    fn local(&self, s: Slot, c: &Ctx<'p>) -> Form<Node<'p>, Key> {
+    fn local(&self, s: LocalSlot, c: &Ctx<'p>) -> Form<Node<'p>, Key> {
         // what a name stands for is read in one scope at every reference to it, so its level
         // is kept for that scope: a chain of LET definitions each naming the one before twice
         // is walked once per definition, not once per path through the chain
@@ -276,7 +269,7 @@ impl<'p> IrLevels<'p> {
                 }
             };
         }
-        let s = Slot {
+        let s = LocalSlot {
             depth: s.depth - c.len,
             idx: s.idx,
         };
@@ -299,7 +292,7 @@ impl<'p> IrLevels<'p> {
     /// What slot `s` of `c` applied to `args` is
     fn call_local(
         &self,
-        s: Slot,
+        s: LocalSlot,
         args: &'p [Expr],
         c: &Ctx<'p>,
         sem: LevelSemantics,
@@ -325,7 +318,7 @@ impl<'p> IrLevels<'p> {
                 }
             };
         }
-        let s = Slot {
+        let s = LocalSlot {
             depth: s.depth - c.len,
             idx: s.idx,
         };
@@ -375,29 +368,32 @@ impl<'p> LevelHost for IrLevels<'p> {
         };
         let at = |x: &'p Expr| Node::Expr(x, c.clone());
         let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(self, n));
-        match e {
-            Expr::Lit(_) | Expr::EvalError(_) | Expr::Unsupported(_) => Form::Constant,
-            Expr::Var(_) | Expr::Fresh(_) => Form::Variable,
-            Expr::Local(s) => self.local(*s, c),
-            Expr::CallLocal(s, args) => self.call_local(*s, args, c, sem),
-            Expr::Primed(_) => Form::Action(Vec::new()),
-            Expr::Prime(x) | Expr::Unchanged(x) => Form::Action(vec![at(x)]),
-            Expr::SquareAct(a, v) | Expr::AngleAct(a, v) | Expr::Compose(a, v) => {
+        match &e.kind {
+            ExprKind::Lit(_)
+            | ExprKind::Const(_)
+            | ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_) => Form::Constant,
+            ExprKind::Var(_) | ExprKind::Fresh(_) => Form::Variable,
+            ExprKind::Local(s) => self.local(*s, c),
+            ExprKind::CallLocal(s, args) => self.call_local(*s, args, c, sem),
+            ExprKind::Primed(_) => Form::Action(Vec::new()),
+            ExprKind::Prime(x) | ExprKind::Unchanged(x) => Form::Action(vec![at(x)]),
+            ExprKind::SquareAct(a, v) | ExprKind::AngleAct(a, v) | ExprKind::Compose(a, v) => {
                 Form::Action(vec![at(a), at(v)])
             }
-            Expr::Enabled(x) => Form::Enabled(vec![at(x)]),
-            Expr::Temporal(..) => Form::Temporal,
-            Expr::Call(id, args) => Form::Use {
+            ExprKind::Enabled(x) => Form::Enabled(vec![at(x)]),
+            ExprKind::Temporal(..) => Form::Temporal,
+            ExprKind::Call(id, args) => Form::Use {
                 least: self.least(*id),
                 args: nodes(args, c),
                 unfold: Some(self.call(*id, Some((args, c)), sem)),
             },
-            Expr::OpRef(id) => Form::Use {
+            ExprKind::OpRef(id) => Form::Use {
                 least: self.least(*id),
                 args: Vec::new(),
                 unfold: Some(self.call(*id, None, sem)),
             },
-            Expr::Builtin(bi, args) => {
+            ExprKind::Builtin(bi, args) => {
                 let (least, reads) = builtin_level(bi, sem);
                 Form::Use {
                     least,
@@ -405,8 +401,8 @@ impl<'p> LevelHost for IrLevels<'p> {
                     unfold: None,
                 }
             }
-            Expr::Lambda(l) => Form::Other(vec![under(&l.body, 1)]),
-            Expr::Let(g, body) => match sem {
+            ExprKind::Lambda(l) => Form::Other(vec![under(&l.body, 1)]),
+            ExprKind::Let(g, body) => match sem {
                 LevelSemantics::SanyLexical => Form::Let {
                     defs: Vec::new(),
                     body: Node::Expr(body, c.push(self, Kind::Let(g, c.clone()))),
@@ -421,15 +417,17 @@ impl<'p> LevelHost for IrLevels<'p> {
                     body: under(body, 1),
                 },
             },
-            Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+            ExprKind::Quant(_, bs, body)
+            | ExprKind::FuncCons(bs, body)
+            | ExprKind::SetMap(body, bs) => {
                 let mut v: Vec<_> = bs.iter().map(|b| at(&b.set)).collect();
                 v.push(under(body, bs.len()));
                 Form::Other(v)
             }
-            Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
                 Form::Other(vec![at(&b.set), under(body, 1)])
             }
-            Expr::Except(f, ups) => {
+            ExprKind::Except(f, ups) => {
                 let mut v = vec![at(f)];
                 for (path, x) in ups {
                     for el in path {
@@ -454,7 +452,7 @@ impl<'p> LevelHost for IrLevels<'p> {
 pub(crate) fn op_levels(ops: &[OpDef], sem: LevelSemantics) -> Vec<Level> {
     let mut w = LevelWalk::new(IrLevels::new(ops, Outer::Bound), sem);
     (0..ops.len())
-        .map(|i| w.level(&Node::Op(i as OpId)))
+        .map(|i| w.level(&Node::Op(OpId::from_index(i))))
         .collect()
 }
 

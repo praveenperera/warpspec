@@ -4,7 +4,7 @@
 //! would otherwise leave nothing to report
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Run, Tlc, arg, assert_report, check_every_run, write_spec};
 
 const SPEC: &str = r"---- MODULE Startup ----
 EXTENDS Integers
@@ -65,6 +65,46 @@ fn a_constant_false_constraint_is_refused_at_startup() {
                         assert_eq!((counts(&v).0, counts(&v).1), (0, 2), "{at}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A constant the cfg gives a value is that value, not text of the spec. TLC computes
+/// `Inv == C` under `C = 1` at startup and refuses the invariant (exit 151, TLC 2026.11.28),
+/// as it does `Inv == 1`
+#[test]
+fn an_invariant_naming_a_cfg_constant_is_computed_at_startup() {
+    let tla = "---- MODULE M ----\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == C\n====\n";
+    let cfg = "CONSTANT C = 1\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        assert_report(
+            &format!("{run:?}"),
+            code,
+            v,
+            &Tlc::Config("The invariant of Inv is equal to 1"),
+        );
+    }
+}
+
+/// `TLCExt!AssertError(err, e)` requires `err` to be a string literal where it is written,
+/// so a constant the cfg gives a string fails the ASSUME (exit 10, TLC 2026.11.28: "a
+/// non-string expression ... was used as the err of an AssertError(err, exp)"); the
+/// generator refuses AssertError, and the default backend gives tier 0's answer
+#[test]
+fn assert_error_refuses_a_cfg_string_as_its_message() {
+    let tla = "---- MODULE M ----\nEXTENDS TLCExt, Integers\nCONSTANT C\nVARIABLE x\n\
+               Init == x = 0\nNext == x' = x\nASSUME AssertError(C, 1 \\div 0)\n====\n";
+    let cfg = "CONSTANT C = \"boom\"\nINIT Init\nNEXT Next\n";
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        let at = format!("{run:?}: {v}");
+        match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => {
+                assert_eq!(code, Some(10), "{at}");
+                assert_eq!(v["error"]["kind"], "assumption", "{at}");
+            }
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                assert_report(&format!("{run:?}"), code, v, &Tlc::Refused);
             }
         }
     }

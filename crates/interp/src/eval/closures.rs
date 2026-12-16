@@ -336,7 +336,7 @@ impl<'p> Machine<'p> {
         for (set, _) in self.shared_cups.borrow().iter() {
             live.set(set)?;
         }
-        for op in &self.prog.ops {
+        for op in &self.prog.caches {
             live.values(op.memo.borrow().iter())?;
             live.values(op.rec_dom.borrow().iter().flatten())?;
             if let Some(memo) = &op.subst {

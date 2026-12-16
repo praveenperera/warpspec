@@ -25,10 +25,10 @@ use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
 };
-use crate::ir::{Expr, OpId, Temporal};
 use crate::level::{Level, Outer};
 use crate::load::{PropPart, SymmetryLiveness};
 use crate::value::Value;
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
 
 pub(crate) use warpspec_tableau::tlc_schedule::{ActionCheck, Fair, Schedule};
 
@@ -301,15 +301,18 @@ fn always_expr_name<'p>(
     p: &'p Expr,
     env: &Env<'p>,
 ) -> String {
-    if let Some(n) = prog.prop_call_names.get(&(p as *const Expr as usize)) {
+    if let Some(n) = prog.prop_call_names.get(&p.id()) {
         return n.clone();
     }
-    match p {
-        Expr::Lit(Value::Bool(true)) => "TRUE".to_string(),
-        Expr::Lit(Value::Bool(false)) => "FALSE".to_string(),
-        Expr::Var(i) => prog.vars[*i as usize].clone(),
-        Expr::Call(id, args) if args.is_empty() => prog.ops[*id as usize].name.clone(),
-        Expr::Local(s) => match lookup(env, *s).0 {
+    match &p.kind {
+        ExprKind::Lit(_) | ExprKind::Const(_)
+            if let Some(Value::Bool(b)) = prog.literal_value(p) =>
+        {
+            if b { "TRUE" } else { "FALSE" }.to_string()
+        }
+        ExprKind::Var(i) => prog.vars[i.index()].clone(),
+        ExprKind::Call(id, args) if args.is_empty() => prog.ops[id.index()].name.clone(),
+        ExprKind::Local(s) => match lookup(env, *s).0 {
             Binding::Let(d, ..) => d.name.clone(),
             _ => fallback.to_string(),
         },
@@ -322,7 +325,7 @@ fn always_expr_name<'p>(
 /// TLC's catch of `TLCRuntimeException` so the quantifier falls through to level checking)
 fn const_quant_instances<'p>(
     m: &Machine<'p>,
-    binds: &'p [crate::ir::Bind],
+    binds: &'p [warpspec_sema::hir::Bind],
     env: &Env<'p>,
 ) -> Result<Option<Vec<Env<'p>>>, Stop> {
     let mut sets = Vec::with_capacity(binds.len());
@@ -386,7 +389,7 @@ fn split_prop<'p>(
     let prog = m.prog;
     let d = depth + 1;
     let global = |n: &'p str| scope.enter(n, prog.action_source.substituted.contains(n));
-    let local = |ld: &'p crate::ir::LetDef| {
+    let local = |ld: &'p warpspec_sema::hir::LetDef| {
         scope.enter(
             &ld.name,
             ld.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
@@ -394,31 +397,31 @@ fn split_prop<'p>(
     };
     let loc_of = |x: &'p Expr| -> &str {
         prog.prop_locs
-            .get(&(x as *const Expr as usize))
+            .get(&x.id())
             .map(String::as_str)
             .unwrap_or(name)
     };
     let call_site_name = |x: &'p Expr| -> &str {
         prog.prop_call_names
-            .get(&(x as *const Expr as usize))
+            .get(&x.id())
             .map(String::as_str)
             .unwrap_or(name)
     };
-    match e {
-        Expr::Let(g, body) => {
+    match &e.kind {
+        ExprKind::Let(g, body) => {
             let next = let_frame(g, env, LetFrom::Expression);
             return split_prop(
                 m, property, name, whole, body, &next, skip, out, skipped, scope, d,
             );
         }
-        Expr::And(xs) => {
+        ExprKind::And(xs) => {
             for x in xs {
                 let by = loc_of(x);
                 split_prop(m, property, by, false, x, env, skip, out, skipped, scope, d)?;
             }
             return Ok(());
         }
-        Expr::Quant(true, binds, body) => {
+        ExprKind::Quant(true, binds, body) => {
             if let Some(all) = const_quant_instances(m, binds, env)? {
                 if all.is_empty() {
                     let what = if whole { "is" } else { "holds" };
@@ -436,8 +439,8 @@ fn split_prop<'p>(
                 return Ok(());
             }
         }
-        Expr::Call(id, args) if scope.unfolds(args.len()) => {
-            let op = &prog.ops[*id as usize];
+        ExprKind::Call(id, args) if scope.unfolds(args.len()) => {
+            let op = &prog.ops[id.index()];
             if !op.recursive && op.params.len() == args.len() {
                 if op.library {
                     return Err(Stop::Unsupported(format!(
@@ -446,8 +449,8 @@ fn split_prop<'p>(
                     )));
                 }
                 if args.is_empty() {
-                    if op.startup.get().keeps_value()
-                        && let Some(v) = op.memo.borrow().clone()
+                    if op.startup.keeps_value()
+                        && let Some(v) = prog.cache(*id).memo.borrow().clone()
                     {
                         return match v {
                             Value::Bool(true) => Ok(()),
@@ -501,7 +504,7 @@ fn split_prop<'p>(
                 );
             }
         }
-        Expr::Local(s) => {
+        ExprKind::Local(s) => {
             let (b, frame) = lookup(env, *s);
             match b {
                 Binding::Val(Value::Bool(true)) => return Ok(()),
@@ -543,7 +546,7 @@ fn split_prop<'p>(
                     let by = call_site_name(e);
                     match c.clone() {
                         Closure::Global(id) => {
-                            let op = &prog.ops[id as usize];
+                            let op = &prog.ops[id.index()];
                             if op.params.is_empty() && !op.recursive {
                                 if op.library {
                                     return Err(Stop::Unsupported(format!(
@@ -592,7 +595,7 @@ fn split_prop<'p>(
                 _ => {}
             }
         }
-        Expr::CallLocal(s, args) if scope.unfolds(args.len()) => {
+        ExprKind::CallLocal(s, args) if scope.unfolds(args.len()) => {
             let (b, frame) = lookup(env, *s);
             match b {
                 Binding::Let(ld, ..) if !ld.recursive && ld.params.len() == args.len() => {
@@ -626,7 +629,7 @@ fn split_prop<'p>(
                     let by = call_site_name(e);
                     match c.clone() {
                         Closure::Global(id) => {
-                            let op = &prog.ops[id as usize];
+                            let op = &prog.ops[id.index()];
                             if !op.recursive && op.params.len() == args.len() {
                                 if op.library {
                                     return Err(Stop::Unsupported(format!(
@@ -713,19 +716,23 @@ fn split_prop<'p>(
                 _ => {}
             }
         }
-        Expr::Lit(Value::Bool(true)) => return Ok(()),
-        Expr::Lit(Value::Bool(false)) => {
+        ExprKind::Lit(_) | ExprKind::Const(_)
+            if let Some(Value::Bool(b)) = prog.literal_value(e) =>
+        {
+            if b {
+                return Ok(());
+            }
             return Err(Stop::Config(
                 "The spec is trivially false because FALSE is false.".into(),
             ));
         }
         _ => {}
     }
-    let (node, form) = match e {
-        Expr::Label(inner) => (&**inner, Form::Other),
-        Expr::Temporal(Temporal::Always, xs) if xs.len() == 1 => match &xs[0] {
-            step @ Expr::SquareAct(..) => (e, Form::Square(step)),
-            p => (e, Form::Always(p)),
+    let (node, form) = match &e.kind {
+        ExprKind::Label(inner) => (&**inner, Form::Other),
+        ExprKind::Temporal(Temporal::Always, xs) if xs.len() == 1 => match &xs[0].kind {
+            ExprKind::SquareAct(..) => (e, Form::Square(&xs[0])),
+            _ => (e, Form::Always(&xs[0])),
         },
         _ => (e, Form::Other),
     };
@@ -819,7 +826,7 @@ struct Host<'m, 'p> {
     m: &'m Machine<'p>,
     /// The state-level parts already checked ([`Host::probe`]), by expression and frames,
     /// each holding its frames so no other frames take their address while the plan is built
-    probed: RefCell<HashMap<(usize, usize), Env<'p>>>,
+    probed: RefCell<HashMap<(ExprId, usize), Env<'p>>>,
 }
 
 fn env_id(env: &Env<'_>) -> usize {
@@ -843,7 +850,7 @@ impl<'m, 'p> Host<'m, 'p> {
         };
         Ok(Some(match c {
             Closure::Global(id) => {
-                let op = &m.prog.ops[id as usize];
+                let op = &m.prog.ops[id.index()];
                 if op.params.is_empty() {
                     (&op.body, None)
                 } else {
@@ -903,7 +910,7 @@ impl<'m, 'p> Host<'m, 'p> {
                 "PROPERTY {name}: its definitions name each other more than {MAX_DEPTH} deep"
             ))));
         }
-        let at = (e as *const Expr as usize, env_id(env));
+        let at = (e.id(), env_id(env));
         if self.probed.borrow().contains_key(&at) {
             return Ok(());
         }
@@ -915,15 +922,17 @@ impl<'m, 'p> Host<'m, 'p> {
                 .map_err(PlanError::Fault);
         }
         let d = depth + 1;
-        match e {
-            Expr::Label(x) => self.probe(name, x, env, d),
-            Expr::And(xs) | Expr::Or(xs) => xs.iter().try_for_each(|x| self.probe(name, x, env, d)),
-            Expr::Not(x) => self.probe(name, x, env, d),
-            Expr::Implies(p, q) => {
+        match &e.kind {
+            ExprKind::Label(x) => self.probe(name, x, env, d),
+            ExprKind::And(xs) | ExprKind::Or(xs) => {
+                xs.iter().try_for_each(|x| self.probe(name, x, env, d))
+            }
+            ExprKind::Not(x) => self.probe(name, x, env, d),
+            ExprKind::Implies(p, q) => {
                 self.probe(name, p, env, d)?;
                 self.probe(name, q, env, d)
             }
-            Expr::If(c, x, y) => match self.guard(c, env)? {
+            ExprKind::If(c, x, y) => match self.guard(c, env)? {
                 Some(b) => self.probe(name, if b { x } else { y }, env, d),
                 None => {
                     self.probe(name, c, env, d)?;
@@ -932,7 +941,7 @@ impl<'m, 'p> Host<'m, 'p> {
                 }
             },
             // an ENABLED and a quantifier are atoms TLC builds without evaluating their parts
-            Expr::Enabled(_) | Expr::Quant(..) => Ok(()),
+            ExprKind::Enabled(_) | ExprKind::Quant(..) => Ok(()),
             _ => match self.unfold(e, env)? {
                 Some((b, en)) => self.probe(name, b, &en, d),
                 None => Ok(()),
@@ -958,7 +967,7 @@ fn is_concrete_key(v: &Value) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 enum CalleeId {
     Global(OpId),
-    Let(usize, usize),
+    Let(ExprId, usize),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -975,42 +984,44 @@ struct InterpCallKey {
 
 impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     type Node = Expr;
-    type Binds = [crate::ir::Bind];
+    type Binds = [warpspec_sema::hir::Bind];
     type Env = Env<'p>;
     type Error = PlanError;
     type CallKey = InterpCallKey;
 
-    fn shape(&self, e: &'p Expr, env: &Env<'p>) -> Shape<'p, Expr, [crate::ir::Bind]> {
-        match e {
-            Expr::Label(x) => Shape::Label(x),
-            Expr::And(xs) => Shape::And(xs),
-            Expr::Or(xs) => Shape::Or(xs),
-            Expr::Not(x) => Shape::Not(x),
-            Expr::Implies(p, q) => Shape::Implies(p, q),
-            Expr::If(c, x, y) => Shape::If(c, x, y),
-            Expr::Quant(univ, binds, body) => Shape::Quant(*univ, binds, body),
-            Expr::Temporal(Temporal::Always, xs) if xs.len() == 1 => Shape::Always(&xs[0]),
-            Expr::Temporal(Temporal::Eventually, xs) if xs.len() == 1 => Shape::Eventually(&xs[0]),
-            Expr::Temporal(Temporal::LeadsTo, xs) if xs.len() == 2 => {
+    fn shape(&self, e: &'p Expr, env: &Env<'p>) -> Shape<'p, Expr, [warpspec_sema::hir::Bind]> {
+        match &e.kind {
+            ExprKind::Label(x) => Shape::Label(x),
+            ExprKind::And(xs) => Shape::And(xs),
+            ExprKind::Or(xs) => Shape::Or(xs),
+            ExprKind::Not(x) => Shape::Not(x),
+            ExprKind::Implies(p, q) => Shape::Implies(p, q),
+            ExprKind::If(c, x, y) => Shape::If(c, x, y),
+            ExprKind::Quant(univ, binds, body) => Shape::Quant(*univ, binds, body),
+            ExprKind::Temporal(Temporal::Always, xs) if xs.len() == 1 => Shape::Always(&xs[0]),
+            ExprKind::Temporal(Temporal::Eventually, xs) if xs.len() == 1 => {
+                Shape::Eventually(&xs[0])
+            }
+            ExprKind::Temporal(Temporal::LeadsTo, xs) if xs.len() == 2 => {
                 Shape::LeadsTo(&xs[0], &xs[1])
             }
-            Expr::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) if xs.len() == 2 => {
+            ExprKind::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) if xs.len() == 2 => {
                 Shape::Fair {
                     strong: *kind == Temporal::Sf,
                     sub: &xs[0],
                     act: &xs[1],
                 }
             }
-            Expr::Enabled(x) => Shape::Enabled(x),
-            Expr::AngleAct(act, sub) => Shape::Angle { act, sub },
-            Expr::SquareAct(act, sub) => Shape::Square { act, sub },
-            Expr::Let(..) => Shape::Let,
-            Expr::Local(s) => match lookup(env, *s).0 {
+            ExprKind::Enabled(x) => Shape::Enabled(x),
+            ExprKind::AngleAct(act, sub) => Shape::Angle { act, sub },
+            ExprKind::SquareAct(act, sub) => Shape::Square { act, sub },
+            ExprKind::Let(..) => Shape::Let,
+            ExprKind::Local(s) => match lookup(env, *s).0 {
                 Binding::Thunk(..) | Binding::Arg(..) => Shape::Param,
                 Binding::Let(..) | Binding::Op(_) => Shape::Local(&[]),
                 _ => Shape::Other,
             },
-            Expr::CallLocal(_, args) => Shape::Local(args),
+            ExprKind::CallLocal(_, args) => Shape::Local(args),
             _ => Shape::Other,
         }
     }
@@ -1021,9 +1032,9 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
 
     fn unfold(&self, e: &'p Expr, env: &Env<'p>) -> Result<Option<Scoped<'p, Self>>, PlanError> {
         let prog = self.m.prog;
-        Ok(match e {
-            Expr::Call(id, args) => {
-                let op = &prog.ops[*id as usize];
+        Ok(match &e.kind {
+            ExprKind::Call(id, args) => {
+                let op = &prog.ops[id.index()];
                 // TLC's `Liveness.astToLiveAppl` only expands RECURSIVE operators at temporal level
                 if op.recursive && self.level(e, env, LevelSemantics::TlcBound) < Level::Temporal {
                     None
@@ -1031,13 +1042,13 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                     self.call(Closure::Global(*id), args, env)?
                 }
             }
-            Expr::CallLocal(s, args) => {
+            ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Op(c) => {
                         let c = c.clone();
                         let is_rec = match &c {
-                            Closure::Global(id) => prog.ops[*id as usize].recursive,
+                            Closure::Global(id) => prog.ops[id.index()].recursive,
                             Closure::Let(d, _) => d.recursive,
                             Closure::Lambda(..) => false,
                         };
@@ -1063,22 +1074,20 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                     _ => None,
                 }
             }
-            Expr::Local(s) => {
+            ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => Some((*x, tenv.clone())),
                     Binding::Let(d, ..) if d.params.is_empty() => {
                         Some((&d.body, Some(frame.clone())))
                     }
-                    Binding::Op(Closure::Global(id))
-                        if prog.ops[*id as usize].params.is_empty() =>
-                    {
-                        Some((&prog.ops[*id as usize].body, None))
+                    Binding::Op(Closure::Global(id)) if prog.ops[id.index()].params.is_empty() => {
+                        Some((&prog.ops[id.index()].body, None))
                     }
                     _ => None,
                 }
             }
-            Expr::Let(g, body) => Some((&**body, let_frame(g, env, LetFrom::Expression))),
+            ExprKind::Let(g, body) => Some((&**body, let_frame(g, env, LetFrom::Expression))),
             _ => None,
         })
     }
@@ -1087,7 +1096,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     /// as the generator expands it
     fn instances(
         &self,
-        binds: &'p [crate::ir::Bind],
+        binds: &'p [warpspec_sema::hir::Bind],
         env: &Env<'p>,
     ) -> Result<Vec<Env<'p>>, PlanError> {
         let m = self.m;
@@ -1188,27 +1197,27 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
 
     fn recursive_call_key(&self, e: &'p Expr, env: &Env<'p>) -> Option<InterpCallKey> {
         let prog = self.m.prog;
-        let (callee, params, args): (CalleeId, &[u32], &[Expr]) = match e {
-            Expr::Call(id, args) => {
-                let op = &prog.ops[*id as usize];
+        let (callee, params, args): (CalleeId, &[u32], &[Expr]) = match &e.kind {
+            ExprKind::Call(id, args) => {
+                let op = &prog.ops[id.index()];
                 if !op.recursive {
                     return None;
                 }
                 (CalleeId::Global(*id), &op.params, args)
             }
-            Expr::CallLocal(s, args) => {
+            ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Let(d, ..) if d.recursive => (
-                        CalleeId::Let(d as *const _ as usize, Rc::as_ptr(frame) as usize),
+                        CalleeId::Let(d.body.id(), Rc::as_ptr(frame) as usize),
                         &d.params,
                         args,
                     ),
-                    Binding::Op(Closure::Global(id)) if prog.ops[*id as usize].recursive => {
-                        (CalleeId::Global(*id), &prog.ops[*id as usize].params, args)
+                    Binding::Op(Closure::Global(id)) if prog.ops[id.index()].recursive => {
+                        (CalleeId::Global(*id), &prog.ops[id.index()].params, args)
                     }
                     Binding::Op(Closure::Let(d, f)) if d.recursive => (
-                        CalleeId::Let(d as *const _ as usize, Rc::as_ptr(f) as usize),
+                        CalleeId::Let(d.body.id(), Rc::as_ptr(f) as usize),
                         &d.params,
                         args,
                     ),

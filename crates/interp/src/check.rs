@@ -25,7 +25,6 @@ use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
-use crate::ir::Expr;
 use crate::list::List;
 use crate::live::{
     self, AtomFault, Plan, PlanError, Recorder, ResolvedProps, ScheduleError, resolve_props,
@@ -34,6 +33,7 @@ use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, Star
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SuccEntry};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
+use warpspec_sema::hir::Expr;
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;

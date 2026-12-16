@@ -16,10 +16,10 @@ use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Env, LetFrom, Machine, Members, St, let_frame, lookup, push,
 };
-use crate::ir::{Bi, Expr, OpId};
 use crate::list::List;
 use crate::load::AfterAssigned;
 use crate::value::{self, Value};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
 
 /// TLC prints operator arguments as part of the call but they are not state values
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +84,7 @@ impl Act {
 /// A part of an `UNCHANGED`: a variable, a variable an instance's ENABLED primes apart, with
 /// its substitution in its scope, or another expression in its scope
 enum Same<'p> {
-    Var(u32),
+    Var(VarId),
     Fresh(u32, &'p Expr, Env<'p>),
     Expr(&'p Expr, Env<'p>),
 }
@@ -220,20 +220,20 @@ pub(crate) struct FannedState {
 }
 
 /// A function constructor's bounds and body, with the frames it is evaluated in
-type Lambda<'p> = (&'p [crate::ir::Bind], &'p Expr, Env<'p>);
+type Lambda<'p> = (&'p [warpspec_sema::hir::Bind], &'p Expr, Env<'p>);
 
 /// Whether walking `e` as an action may fork, or reach what does
 fn may_fork(e: &Expr) -> bool {
-    match e {
-        Expr::Or(_)
-        | Expr::Quant(false, ..)
-        | Expr::Implies(..)
-        | Expr::In(..)
-        | Expr::Builtin(Bi::Subseteq, _)
-        | Expr::Call(..)
-        | Expr::CallLocal(..)
-        | Expr::App(..)
-        | Expr::Compose(..) => true,
+    match &e.kind {
+        ExprKind::Or(_)
+        | ExprKind::Quant(false, ..)
+        | ExprKind::Implies(..)
+        | ExprKind::In(..)
+        | ExprKind::Builtin(BuiltinId::Subseteq, _)
+        | ExprKind::Call(..)
+        | ExprKind::CallLocal(..)
+        | ExprKind::App(..)
+        | ExprKind::Compose(..) => true,
         _ => {
             let mut any = false;
             e.each_child(&mut |c| any = any || may_fork(c));
@@ -726,16 +726,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         if fuel > 8 {
             return Ok(None);
         }
-        Ok(match f {
-            Expr::FuncCons(binds, body) => Some((binds, body, env.clone())),
-            Expr::Local(s) => match lookup(env, *s) {
+        Ok(match &f.kind {
+            ExprKind::FuncCons(binds, body) => Some((binds, body, env.clone())),
+            ExprKind::Local(s) => match lookup(env, *s) {
                 (Binding::Let(d, ..), frame) if d.params.is_empty() => {
                     self.lambda_of(&d.body, &Some(frame.clone()), fuel + 1)?
                 }
                 _ => None,
             },
-            Expr::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.ops[*id as usize];
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.m.prog.ops[id.index()];
                 match self.lambda_of(&op.body, &None, fuel + 1)? {
                     Some((_, body, _)) if self.m.kept(*id) && may_fork(body) => {
                         return Err(Fault::unsupported(format!(
@@ -758,14 +758,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// a TLC evaluation error
     fn resolve_alias(&self, e: &'p Expr, env: Env<'p>) -> R<(&'p Expr, Env<'p>)> {
         let _g = self.m.enter()?;
-        match e {
-            Expr::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.ops[*id as usize];
+        match &e.kind {
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.m.prog.ops[id.index()];
                 if op.params.is_empty() && !self.m.kept(*id) {
                     return self.resolve_alias(&op.body, None);
                 }
             }
-            Expr::Local(s) => {
+            ExprKind::Local(s) => {
                 let (b, frame) = lookup(&env, *s);
                 match b {
                     Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
@@ -775,7 +775,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         return self.resolve_alias(&d.body, Some(frame.clone()));
                     }
                     Binding::Op(Closure::Global(id)) => {
-                        let op = &self.m.prog.ops[*id as usize];
+                        let op = &self.m.prog.ops[id.index()];
                         if op.params.is_empty() && !self.m.kept(*id) {
                             return self.resolve_alias(&op.body, None);
                         }
@@ -786,8 +786,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     _ => {}
                 }
             }
-            Expr::Label(x) => return self.resolve_alias(x, env),
-            Expr::Let(g, body) => {
+            ExprKind::Label(x) => return self.resolve_alias(x, env),
+            ExprKind::Let(g, body) => {
                 let fenv = let_frame(g, &env, LetFrom::Action);
                 return self.resolve_alias(body, fenv);
             }
@@ -798,7 +798,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     /// Whether `v` is a variable this walk primes apart: it searches an ENABLED's witness,
     /// which holds a slot for it
-    fn apart(&self, v: &crate::ir::FreshVar) -> bool {
+    fn apart(&self, v: &warpspec_sema::hir::FreshVar) -> bool {
         !self.init && (v.slot as usize) < self.next.len()
     }
 
@@ -809,17 +809,17 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// otherwise its substitution
     fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool) -> R<Option<(u32, bool)>> {
         let (e, env) = self.resolve_alias(e, env.clone())?;
-        match e {
-            Expr::Var(i) => Ok(Some((*i, primed))),
-            Expr::Fresh(v) if primed && self.apart(v) => Ok(Some((v.slot, true))),
-            Expr::Fresh(v) => self.var_of(&v.sub, &env, primed),
-            Expr::Primed(i) => {
+        match &e.kind {
+            ExprKind::Var(i) => Ok(Some((i.slot(), primed))),
+            ExprKind::Fresh(v) if primed && self.apart(v) => Ok(Some((v.slot, true))),
+            ExprKind::Fresh(v) => self.var_of(&v.sub, &env, primed),
+            ExprKind::Primed(i) => {
                 if primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
                 }
-                Ok(Some((*i, true)))
+                Ok(Some((i.slot(), true)))
             }
-            Expr::Prime(x) => {
+            ExprKind::Prime(x) => {
                 if primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
                 }
@@ -835,9 +835,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             if std::ptr::eq(root, e) {
                 return Some(source);
             }
-            let parts = match root {
-                Expr::And(xs) | Expr::Or(xs) => xs.as_slice(),
-                Expr::Quant(_, _, body) => std::slice::from_ref(body.as_ref()),
+            let parts = match &root.kind {
+                ExprKind::And(xs) | ExprKind::Or(xs) => xs.as_slice(),
+                ExprKind::Quant(_, _, body) => std::slice::from_ref(body.as_ref()),
                 _ => return None,
             };
             parts
@@ -847,16 +847,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         }
         let prog = self.m.prog;
         let root = prog.init.as_ref()?;
-        let parts = match root {
-            Expr::And(xs) if prog.init_sources.len() > 1 => xs.as_slice(),
+        let parts = match &root.kind {
+            ExprKind::And(xs) if prog.init_sources.len() > 1 => xs.as_slice(),
             _ => std::slice::from_ref(root),
         };
         parts
             .iter()
             .zip(&prog.init_sources)
             .find_map(|(part, source)| {
-                let body = match part {
-                    Expr::Call(id, _) => &prog.ops[*id as usize].body,
+                let body = match &part.kind {
+                    ExprKind::Call(id, _) => &prog.ops[id.index()].body,
                     _ => part,
                 };
                 find(body, source, e)
@@ -1115,8 +1115,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
             return self.guard(e, env, k, act);
         }
-        match e {
-            Expr::And(xs) => match xs.split_first() {
+        match &e.kind {
+            ExprKind::And(xs) => match xs.split_first() {
                 None => self.proceed(k, act),
                 Some((x, rest)) => {
                     let node = Cont::Exprs {
@@ -1127,7 +1127,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.go(x, env, Some(&node), act)
                 }
             },
-            Expr::Or(xs) => {
+            ExprKind::Or(xs) => {
                 for x in xs {
                     if !self.go(x, env, k, act)? {
                         return Ok(false);
@@ -1137,11 +1137,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             // TLC replaces a constant definition with the value it computed at startup, so
             // in an action it is that value, and what it prints is printed once
-            Expr::Call(id, args) if args.is_empty() && self.m.kept(*id) => {
+            ExprKind::Call(id, args) if args.is_empty() && self.m.kept(*id) => {
                 self.guard(e, env, k, act)
             }
-            Expr::Call(id, args) => self.call(*id, args, env, k, act),
-            Expr::Local(s) => {
+            ExprKind::Call(id, args) => self.call(*id, args, env, k, act),
+            ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
@@ -1153,14 +1153,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         self.go(&d.body, &fenv, k, act)
                     }
                     Binding::Op(Closure::Global(id))
-                        if self.m.prog.ops[*id as usize].params.is_empty() =>
+                        if self.m.prog.ops[id.index()].params.is_empty() =>
                     {
                         self.call(*id, &[], env, k, act)
                     }
                     _ => self.guard(e, env, k, act),
                 }
             }
-            Expr::CallLocal(s, args) => {
+            ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Op(Closure::Global(id)) => {
@@ -1184,12 +1184,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     _ => self.guard(e, env, k, act),
                 }
             }
-            Expr::Label(x) => self.go(x, env, k, act),
-            Expr::Let(g, body) => {
+            ExprKind::Label(x) => self.go(x, env, k, act),
+            ExprKind::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Action);
                 self.go(body, &env, k, act)
             }
-            Expr::Quant(false, binds, body) => {
+            ExprKind::Quant(false, binds, body) => {
                 let sets = {
                     let cx = self.cx();
                     self.m.bind_sets(binds, env, &cx)?
@@ -1202,7 +1202,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 })?;
                 Ok(cont)
             }
-            Expr::Quant(true, binds, body) => {
+            ExprKind::Quant(true, binds, body) => {
                 let sets = {
                     let cx = self.cx();
                     self.m.bind_sets(binds, env, &cx)?
@@ -1224,14 +1224,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 };
                 self.proceed(Some(&node), act)
             }
-            Expr::If(c, a, b) => {
+            ExprKind::If(c, a, b) => {
                 let c = {
                     let cx = self.cx();
                     self.m.bool(c, env, &cx)?
                 };
                 self.go(if c { a } else { b }, env, k, act)
             }
-            Expr::Case(arms, other) => {
+            ExprKind::Case(arms, other) => {
                 for (p, x) in arms {
                     let c = {
                         let cx = self.cx();
@@ -1248,7 +1248,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     )),
                 }
             }
-            Expr::Implies(a, b) => {
+            ExprKind::Implies(a, b) => {
                 let c = {
                     let cx = self.cx();
                     self.m.bool(a, env, &cx)?
@@ -1259,7 +1259,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.proceed(k, act)
                 }
             }
-            Expr::Eq(lhs, rhs) => {
+            ExprKind::Eq(lhs, rhs) => {
                 if let Some(i) = self.target(lhs, env)? {
                     let v = {
                         let cx = self.cx();
@@ -1269,7 +1269,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 self.guard(e, env, k, act)
             }
-            Expr::In(lhs, set) => {
+            ExprKind::In(lhs, set) => {
                 if let Some(i) = self.target(lhs, env)? {
                     let s = {
                         let cx = self.cx();
@@ -1282,7 +1282,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             // TLC assigns an unassigned `x \subseteq S` (`x' \subseteq S` in Next or ENABLED)
             // each member of `SUBSET S` as it does `x \in SUBSET S`, and tests an assigned
             // one as a guard
-            Expr::Builtin(Bi::Subseteq, xs) => {
+            ExprKind::Builtin(BuiltinId::Subseteq, xs) => {
                 let [lhs, set] = &xs[..] else {
                     unreachable!("\\subseteq has two operands")
                 };
@@ -1296,14 +1296,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 self.guard(e, env, k, act)
             }
-            Expr::Unchanged(x) => {
+            ExprKind::Unchanged(x) => {
                 let mut parts = Vec::new();
                 self.flatten_unchanged(x, env, &mut parts)?;
                 self.unchanged(&parts, k, act)
             }
             // TLC's split into actions stops at `[A]_v`, so both of its alternatives keep the
             // name of the action holding it
-            Expr::SquareAct(a, v) => {
+            ExprKind::SquareAct(a, v) => {
                 if !self.go(a, env, k, act)? {
                     return Ok(false);
                 }
@@ -1311,7 +1311,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.flatten_unchanged(v, env, &mut parts)?;
                 self.unchanged(&parts, k, act)
             }
-            Expr::AngleAct(a, v) => {
+            ExprKind::AngleAct(a, v) => {
                 if self.init {
                     return Err(Fault::unsupported("<<A>>_v in Init"));
                 }
@@ -1323,14 +1323,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 };
                 self.go(a, env, Some(&node), act)
             }
-            Expr::Compose(a, b) => {
+            ExprKind::Compose(a, b) => {
                 if self.init {
                     self.guard(e, env, k, act)
                 } else {
                     self.compose(a, b, env, k, act)
                 }
             }
-            Expr::App(f, args) => match self.lambda_of(f, env, 0)? {
+            ExprKind::App(f, args) => match self.lambda_of(f, env, 0)? {
                 Some((binds, body, fenv)) => {
                     let env2 = {
                         let cx = self.cx();
@@ -1340,14 +1340,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 None => self.guard(e, env, k, act),
             },
-            Expr::Lit(Value::Bool(b)) => {
-                if *b {
+            ExprKind::Lit(_) | ExprKind::Const(_)
+                if let Some(Value::Bool(b)) = self.m.prog.literal_value(e) =>
+            {
+                if b {
                     self.proceed(k, act)
                 } else {
                     Ok(true)
                 }
             }
-            Expr::Temporal(t, _) => Err(Fault::eval(crate::eval::temporal_formula_error(*t))),
+            ExprKind::Temporal(t, _) => Err(Fault::eval(crate::eval::temporal_formula_error(*t))),
             _ => self.guard(e, env, k, act),
         }
     }
@@ -1377,7 +1379,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn call_let(
         &mut self,
-        d: &'p crate::ir::LetDef,
+        d: &'p warpspec_sema::hir::LetDef,
         frame: Rc<crate::eval::Frame<'p>>,
         args: &'p [Expr],
         env: &Env<'p>,
@@ -1397,7 +1399,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let op = &self.m.prog.ops[id as usize];
+        let op = &self.m.prog.ops[id.index()];
         if op.params.is_empty() {
             return self.go(&op.body, &None, k, act);
         }
@@ -1419,11 +1421,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
         let _g = self.m.enter()?;
         let (e, eenv) = self.resolve_alias(x, env.clone())?;
-        match e {
-            Expr::Var(i) => out.push(Same::Var(*i)),
-            Expr::Fresh(v) if self.apart(v) => out.push(Same::Fresh(v.slot, &v.sub, eenv)),
-            Expr::Fresh(v) => self.flatten_unchanged(&v.sub, &eenv, out)?,
-            Expr::Tuple(xs) => {
+        match &e.kind {
+            ExprKind::Var(i) => out.push(Same::Var(*i)),
+            ExprKind::Fresh(v) if self.apart(v) => out.push(Same::Fresh(v.slot, &v.sub, eenv)),
+            ExprKind::Fresh(v) => self.flatten_unchanged(&v.sub, &eenv, out)?,
+            ExprKind::Tuple(xs) => {
                 for y in xs {
                     self.flatten_unchanged(y, &eenv, out)?;
                 }
@@ -1482,12 +1484,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
                 let now = self.m.var(self.s, i, false)?;
-                match &self.next[i as usize] {
+                match &self.next[i.index()] {
                     None => {
-                        self.next[i as usize] = Some(now);
+                        self.next[i.index()] = Some(now);
                         let asked = self.ask();
                         let r = self.unchanged(more, k, act);
-                        self.next[i as usize] = None;
+                        self.next[i.index()] = None;
                         self.unask(asked);
                         r
                     }
