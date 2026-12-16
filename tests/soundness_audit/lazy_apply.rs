@@ -1555,6 +1555,36 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
 /// when an EXCEPT update supplies the only key read
 #[test]
 fn mixed_domains_stay_lazy_until_a_function_is_listed() {
+    // equality forces both domains before it checks their sizes, then visits
+    // corresponding compound keys only until the first difference
+    for (inv, exit) in [
+        (r#"~((<<1>> :> 1) = (<<"a">> :> 1))"#, 75),
+        (r#"~(([a |-> 1] :> 1) = ([a |-> "x"] :> 1))"#, 75),
+        (r#"~(({1} :> 1) = ({"a"} :> 1))"#, 75),
+        (r#"~((<<1>> :> x) = (<<"a">> :> 1))"#, 75),
+        ("~(f = (1 :> x))", 75),
+        (r"~(f \in {1 :> x})", 75),
+        (r"~(f = [i \in {} |-> 1])", 75),
+        (r"~(f = [i \in {j \in {1, 2}: j <= x} |-> 0])", 75),
+        ("PrintT(([a |-> 1] :> x) @@ (<<1, 2>> :> 1))", 75),
+        (r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#, 0),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Naturals\nVARIABLE x\nf == ([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)\nInit == x = 1\nNext == x' = x\nInv == {inv}\n===="
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for (run, code, v) in crate::support::check_every_run(&tla, cfg, &[], &[]) {
+            let at = format!("{inv} {run:?}");
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["prints"], json!([]), "{at}");
+            if exit == 75 {
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+            } else {
+                assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            }
+        }
+    }
     for (definition, inv) in [
         ("", r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#),
         (r#"f == [y \in {1, "a"} |-> 0]"#, "<<f, 1>>[2] = 1"),

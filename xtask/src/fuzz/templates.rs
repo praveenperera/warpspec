@@ -782,6 +782,27 @@ enum KeyClass {
 
 fn override_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["override"]);
+    if rng.chance(1, 12) {
+        let (feature, inv) = match rng.below(5) {
+            0 => ("compound_domain", r#"~((<<1>> :> n) = (<<"a">> :> 1))"#),
+            1 => ("override_membership", r"~(f \in {1 :> n})"),
+            2 => ("override_print", "PrintT(f)"),
+            3 => ("override_self", "f = f"),
+            _ => (
+                "override_copy",
+                r#"LET p == "a1" :> 1 @@ "z1" :> 2 IN PrintT(p) /\ ToString(p) = "[a1 |-> 1, z1 |-> 2]""#,
+            ),
+        };
+        features.insert(feature);
+        let body = format!(
+            "VARIABLE n\nPrior == [z1 |-> 0, a1 |-> 0]\nf == ([a |-> 1] :> n) @@ (<<1, 2>> :> 1)\nInit == n = 0\nNext == n' = n\nInv == {inv}\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
     let class = match rng.below(16) {
         0 => KeyClass::Mixed,
         1..=7 => KeyClass::Str,
@@ -3211,6 +3232,11 @@ mod tests {
         );
         let o = features(Template::Override);
         for f in [
+            "compound_domain",
+            "override_membership",
+            "override_print",
+            "override_self",
+            "override_copy",
             "override_left",
             "override_right",
             "override_swap",

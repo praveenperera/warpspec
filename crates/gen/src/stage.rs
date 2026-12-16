@@ -15,9 +15,9 @@ use crate::ctx::Feedback;
 use crate::ty::{Edge, Lay, Layout, MAX_SEQ_BITS, Past, Pos, Reach, Ty, clog2};
 use crate::univ::Staged;
 use crate::univ::{
-    CapSide, Clash, FcnDomain, FcnRepr, Lazy, R, SetRep, SortShape, TlcEnumerableClass, Top, Univ,
-    Value, cap_enumerated_side, clash, domains_stop, eval_error, model_type, set_eq, top_cv,
-    tuple_order,
+    CapSide, Clash, FcnDomain, FcnRepr, Formatting, Lazy, R, SetRep, SortShape, TlcEnumerableClass,
+    Top, Univ, Value, cap_enumerated_side, clash, domains_stop, eval_error, model_type, set_eq,
+    top_cv, tuple_order,
 };
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -6104,7 +6104,7 @@ enum Sig {
     /// a set's elements, in TLC's order
     Set(Vec<Sig>),
     /// a function's, tuple's or record's keys and values
-    Fcn(Vec<(Value, Sig)>),
+    Fcn(FcnRepr, Vec<(Value, Sig)>),
     /// a set with no listing
     Other,
 }
@@ -6125,7 +6125,10 @@ fn sig(c: &Value, ord: &TlcOrder) -> Sig {
         ),
         Value::Lazy(_) => Sig::Other,
         _ => match c.stage_graph() {
-            Some(g) => Sig::Fcn(g.into_iter().map(|(k, v)| (k, sig(&v, ord))).collect()),
+            Some(g) => Sig::Fcn(
+                FcnRepr::of_cv(c).expect("function graph"),
+                g.into_iter().map(|(k, v)| (k, sig(&v, ord))).collect(),
+            ),
             None => Sig::Other,
         },
     }
@@ -6138,7 +6141,7 @@ fn sig_top(s: &Sig) -> Option<Top> {
         Sig::Str => Top::Str,
         Sig::Model(m) => Top::Model(*m),
         Sig::Set(_) => Top::Set,
-        Sig::Fcn(_) => Top::Fcn,
+        Sig::Fcn(..) => Top::Fcn,
         Sig::Other => return None,
     })
 }
@@ -6181,21 +6184,14 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
                 _ => (s, eq),
             }
         }
-        (Sig::Fcn(g), Sig::Fcn(h)) => {
+        (Sig::Fcn(x, g), Sig::Fcn(y, h)) => {
             let keys: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
             let other: Vec<&Value> = h.iter().map(|(k, _)| k).collect();
+            if domains_stop(&keys, *x, &other, *y, ord) {
+                return (Stops::Always, false);
+            }
             if keys != other {
-                let s = if domains_stop(
-                    &keys,
-                    FcnRepr::of_keys(&keys),
-                    &other,
-                    FcnRepr::of_keys(&other),
-                ) {
-                    Stops::Always
-                } else {
-                    Stops::Never
-                };
-                return (s, false);
+                return (Stops::Never, false);
             }
             match ord.members(&keys) {
                 Some(order) => in_order(order.into_iter().map(|i| (&g[i].1, &h[i].1)), ord),
@@ -6675,15 +6671,16 @@ fn tlc_eq_as(x: &Value, y: &Value, ord: &TlcOrder) -> R<bool> {
             (Some(g), Some(h)) => {
                 let keys: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
                 let other: Vec<&Value> = h.iter().map(|(k, _)| k).collect();
+                if domains_stop(
+                    &keys,
+                    FcnRepr::of_cv(x).unwrap_or(FcnRepr::DomainFcn),
+                    &other,
+                    FcnRepr::of_cv(y).unwrap_or(FcnRepr::DomainFcn),
+                    ord,
+                ) {
+                    return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
+                }
                 if keys != other {
-                    if domains_stop(
-                        &keys,
-                        FcnRepr::of_cv(x).unwrap_or(FcnRepr::DomainFcn),
-                        &other,
-                        FcnRepr::of_cv(y).unwrap_or(FcnRepr::DomainFcn),
-                    ) {
-                        return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
-                    }
                     return Ok(false);
                 }
                 let Some(order) = ord.members(&keys) else {
@@ -8132,9 +8129,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             let idx: Vec<Value> = (1..=l as i64).map(Value::Int).collect();
                             let idx: Vec<&Value> = idx.iter().collect();
                             if matches!(a, Seq(..)) {
-                                domains_stop(&idx, seq_repr, &keys, other_repr)
+                                domains_stop(&idx, seq_repr, &keys, other_repr, &self.order)
                             } else {
-                                domains_stop(&keys, other_repr, &idx, seq_repr)
+                                domains_stop(&keys, other_repr, &idx, seq_repr, &self.order)
                             }
                         })
                         .collect();
@@ -8224,12 +8221,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let ka: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
                 let kb: Vec<&Value> = h.iter().map(|(k, _)| k).collect();
+                if domains_stop(&ka, repr_of(a), &kb, repr_of(b), &self.order) {
+                    return Ok(Tri::stop());
+                }
                 if ka != kb {
-                    return Ok(if domains_stop(&ka, repr_of(a), &kb, repr_of(b)) {
-                        Tri::stop()
-                    } else {
-                        Tri::val(no())
-                    });
+                    return Ok(Tri::val(no()));
                 }
                 let order = self.order.members(&ka);
                 let items: Vec<(V, V, V)> = g
@@ -21627,8 +21623,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // keep a constant failure visible to the effect guard, including
         // when a literal set still holds its members in written order
         let fails = match self.const_cv_ref(v) {
-            Some(c) => V::C(Value::Bool(c.formatting_raises_core()?)),
-            None => self.formatting_raises_core(cx, v)?,
+            Some(c) => V::C(Value::Bool(Formatting::Print.raises_core(&c, &self.order)?)),
+            None => self.format_failure(cx, v, Formatting::Print)?,
         };
         let ok = self.not(cx, fails)?;
         self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
@@ -21639,6 +21635,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// The checks belong to the diagnostic, so capture them without raising
     /// them on paths where the module accepts the argument
     fn formatting_raises_core(&self, cx: &mut Cx, v: &V) -> R<V> {
+        self.format_failure(cx, v, Formatting::Diagnostic)
+    }
+
+    fn format_failure(&self, cx: &mut Cx, v: &V, mode: Formatting) -> R<V> {
         let boolean = |b| V::C(Value::Bool(b));
         let mut parts = Vec::new();
         if matches!(v, V::Set(..) | V::Elems(_) | V::Sparse(..))
@@ -21648,48 +21648,59 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             parts.push(fails);
         }
         match v {
-            V::C(c) => return Ok(boolean(c.formatting_raises_core()?)),
+            V::C(c) => return Ok(boolean(mode.raises_core(c, &self.order)?)),
             V::I(_) | V::B(_) => return Ok(boolean(false)),
             V::E(u, index) => {
                 for (i, c) in u.list.iter().enumerate() {
-                    if c.formatting_raises_core()? {
+                    if mode.raises_core(c, &self.order)? {
                         parts.push(V::B(Root::from(index).binary(BinOp::Eq, Root::from(&i))));
                     }
                 }
             }
             V::Set(u, words) => {
                 for (i, c) in u.list.iter().enumerate() {
-                    if c.formatting_raises_core()? {
+                    if mode.raises_core(c, &self.order)? {
                         parts.push(self.dom_bit(cx, words, i));
                     }
                 }
             }
             V::Tup(xs) | V::Elems(xs) => {
                 for x in xs {
-                    parts.push(self.formatting_raises_core(cx, x)?);
+                    parts.push(self.format_failure(cx, x, mode)?);
                 }
             }
             V::Rec(fields) => {
                 for (_, x) in fields {
-                    parts.push(self.formatting_raises_core(cx, x)?);
+                    parts.push(self.format_failure(cx, x, mode)?);
                 }
             }
             V::Fun(entries) => {
+                if mode == Formatting::Print
+                    && crate::univ::domain_sort_stops(
+                        &entries.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                        &self.order,
+                    )
+                {
+                    return Ok(boolean(true));
+                }
                 for (k, x) in entries {
-                    if k.formatting_raises_core()? {
+                    if Formatting::Diagnostic.raises_core(k, &self.order)? {
                         return Ok(boolean(true));
                     }
-                    parts.push(self.formatting_raises_core(cx, x)?);
+                    parts.push(self.format_failure(cx, x, mode)?);
                 }
             }
             V::Map {
                 keys, dom, vals, ..
             } => {
+                if mode == Formatting::Print {
+                    parts.push(self.sort_stop(cx, &V::Set(keys.clone(), dom.clone()))?);
+                }
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
-                    let held = if k.formatting_raises_core()? {
+                    let held = if Formatting::Diagnostic.raises_core(k, &self.order)? {
                         boolean(true)
                     } else {
-                        self.formatting_raises_core(cx, x)?
+                        self.format_failure(cx, x, mode)?
                     };
                     let present = self.dom_bit(cx, dom, i);
                     parts.push(self.and(cx, present, held)?);
@@ -21698,7 +21709,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::Var(u, index, fields) => {
                 let shape = V::E(u.clone(), index.clone());
                 for (name, x) in fields {
-                    let held = self.formatting_raises_core(cx, x)?;
+                    let held = self.format_failure(cx, x, mode)?;
                     if !matches!(held, V::C(Value::Bool(false))) {
                         let present = self.has_field(cx, &shape, name)?;
                         parts.push(self.and(cx, present, held)?);
@@ -21709,7 +21720,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let (_, entries) = fun.listed()?;
                 for (key, present, value) in entries {
                     let k = self.formatting_raises_core(cx, key)?;
-                    let x = self.formatting_raises_core(cx, value)?;
+                    let x = self.format_failure(cx, value, mode)?;
                     let held = self.or(cx, k, x)?;
                     parts.push(self.and(cx, present.clone(), held)?);
                 }
@@ -21730,13 +21741,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                         self.union_of(cx, outer.clone(), SetBuild::Listed)
                     })?;
-                    let nested = self.formatting_raises_core(cx, &listed)?;
+                    let nested = self.format_failure(cx, &listed, mode)?;
                     return self.or(cx, fails, nested);
                 }
-                SetX::Tagged { set, .. } => return self.formatting_raises_core(cx, set),
+                SetX::Tagged { set, .. } => return self.format_failure(cx, set, mode),
                 SetX::Guarded(entries) => {
                     for (x, present) in entries {
-                        let held = self.formatting_raises_core(cx, x)?;
+                        let held = self.format_failure(cx, x, mode)?;
                         parts.push(self.and(cx, present.clone(), held)?);
                     }
                 }
@@ -21744,32 +21755,32 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // expansion fails. Flattening them would compare members
                 // that the diagnostic never needs to compare
                 SetX::Cup(a, b) | SetX::Cap(a, b) | SetX::Diff(a, b) => {
-                    parts.push(self.formatting_raises_core(cx, a)?);
-                    parts.push(self.formatting_raises_core(cx, b)?);
+                    parts.push(self.format_failure(cx, a, mode)?);
+                    parts.push(self.format_failure(cx, b, mode)?);
                 }
                 SetX::FuncSet(domain, range, _) => {
-                    parts.push(self.formatting_raises_core(cx, domain)?);
-                    parts.push(self.formatting_raises_core(cx, range)?);
+                    parts.push(self.format_failure(cx, domain, mode)?);
+                    parts.push(self.format_failure(cx, range, mode)?);
                 }
-                SetX::Subset(s) => return self.formatting_raises_core(cx, s),
+                SetX::Subset(s) => return self.format_failure(cx, s, mode),
                 SetX::Product(sets) => {
                     for s in sets {
-                        parts.push(self.formatting_raises_core(cx, s)?);
+                        parts.push(self.format_failure(cx, s, mode)?);
                     }
                 }
                 SetX::RecSet(fields) => {
                     for (_, s) in fields {
-                        parts.push(self.formatting_raises_core(cx, s)?);
+                        parts.push(self.format_failure(cx, s, mode)?);
                     }
                 }
                 SetX::Filter(base, filtered) => {
-                    parts.push(self.formatting_raises_core(cx, base)?);
-                    parts.push(self.formatting_raises_core(cx, filtered)?);
+                    parts.push(self.format_failure(cx, base, mode)?);
+                    parts.push(self.format_failure(cx, filtered, mode)?);
                 }
             },
             V::Sparse(..) => {
                 for (x, present) in self.sp_members(cx, v)? {
-                    let held = self.formatting_raises_core(cx, &x)?;
+                    let held = self.format_failure(cx, &x, mode)?;
                     parts.push(self.and(cx, present, held)?);
                 }
             }
@@ -21781,7 +21792,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 for k in 1..=cap.ok_or("formatting an unbounded sequence")? {
                     let i = V::C(Value::Int(k as i64));
                     let x = self.seq_at(cx, t, code, &i)?;
-                    let held = self.formatting_raises_core(cx, &x)?;
+                    let held = self.format_failure(cx, &x, mode)?;
                     let present = self.arith(cx, "<=", i, len.clone())?;
                     parts.push(self.and(cx, present, held)?);
                 }
@@ -33755,16 +33766,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.with_effects(|b| b.note_combined(&f, &g, &both));
                 }
                 // keep the original key order of a constant override until TLC normalizes it
-                let combined =
-                    if let (V::C(f @ Value::Fun(..)), V::C(g @ Value::Fun(..))) = (&x, &y) {
-                        let keys = keys(&kv);
-                        self.order.require_order(&keys)?;
-                        let combined =
-                            warpspec_value::stdlib::override_function(f, g, self.order.budget())?;
-                        Some(crate::univ::Record::for_layout(&combined, &self.order)?)
-                    } else {
-                        None
-                    };
+                let combined = if let (Some(f), Some(g)) =
+                    (self.const_cv_ref(&x), self.const_cv_ref(&y))
+                    && matches!(
+                        (&*f, &*g),
+                        (Value::Fun(..), Value::Fun(..))
+                            | (
+                                Value::Rec(_, warpspec_value::RecordForm::Function),
+                                Value::Rec(_, warpspec_value::RecordForm::Function)
+                            )
+                    ) {
+                    let keys = keys(&kv);
+                    self.order.require_order(&keys)?;
+                    let combined =
+                        warpspec_value::stdlib::override_function(&f, &g, self.order.budget())?;
+                    Some(crate::univ::Record::for_layout(&combined, &self.order)?)
+                } else {
+                    None
+                };
                 self.order
                     .tracker
                     .ranks
@@ -33774,7 +33793,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     other,
                     ..Default::default()
                 };
-                if let Some(c @ Value::Fun(..)) = combined {
+                if let Some(c @ (Value::Fun(..) | Value::Rec(..))) = combined {
                     Ok(V::C(c))
                 } else if kv.is_empty() {
                     Ok(empty_fcn(Repr::Listed))

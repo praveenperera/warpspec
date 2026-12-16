@@ -992,7 +992,7 @@ impl<
     // a failing alternative is excluded by check_print at run time. It
     // must not prevent other alternatives from producing their own text
     fn print_constant(&self, cx: &mut Cx, o: &mut Out, on: &Root, c: &Value) -> R<()> {
-        if !c.formatting_raises_core()? {
+        if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
             let text = self.read_builtins(|b| b.normalized_string(c))?;
             self.put(cx, o, on, &text);
         }
@@ -1143,7 +1143,12 @@ impl<
                 (Shape::Seq, _) => {}
                 (Shape::Rec, Value::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
                 _ => {
-                    self.print_constant(cx, o, on, k)?;
+                    if kv.len() == 1 {
+                        let text = self.read_builtins(|b| b.singleton_key_string(k))?;
+                        self.put(cx, o, on, &text);
+                    } else {
+                        self.print_constant(cx, o, on, k)?;
+                    }
                     self.put(cx, o, on, " :> ");
                 }
             }
@@ -1318,7 +1323,7 @@ fn write_tlc(c: &Value, o: &mut String) {
         Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => {
             let kv = c.stage_graph().unwrap_or_default();
             let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
-            let sh = if matches!(c, Value::Rec(_, _)) {
+            let sh = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
                 Shape::Rec
             } else {
                 Shape::of(&keys)
@@ -1425,6 +1430,14 @@ mod tests {
 
     #[test]
     fn text_is_tlcs_one_line_form() {
+        let empty_key = Value::Rec(
+            warpspec_value::Items::small(vec![(
+                crate::stage::TlcOrder::default().name(String::new()),
+                Value::Int(1),
+            )]),
+            warpspec_value::RecordForm::Function,
+        );
+        assert_eq!(tlc_text(&empty_key), r#"("" :> 1)"#);
         let v = Value::tuple_entries(vec![
             crate::stage::TlcOrder::default().string("a\"b".into()),
             Value::Int(-3),

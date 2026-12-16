@@ -1258,6 +1258,7 @@ Next == UNCHANGED x
 #[test]
 fn assumptions_intern_json_names_in_input_order() {
     let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("prior.json"), r#"{"a1":1,"z1":2}"#).unwrap();
     for (op, data) in [
         (
             "JsonDeserialize",
@@ -1273,10 +1274,11 @@ fn assumptions_intern_json_names_in_input_order() {
             r#"---- MODULE M ----
 EXTENDS Naturals, TLC, Sequences, Json, SequencesExt
 VARIABLE x
+Prior == [z1 |-> 0, a1 |-> 0]
 ASSUME Len({op}("in.json")) = 2
     /\ PrintT(SetToSeq({{"a" \o "_val", "z" \o "_key"}}))
     /\ SetToSeq({{"a" \o "_val", "z" \o "_key"}})[1] = ("z" \o "_key")
-Init == x = 0
+Init == x = 0 /\ PrintT(JsonDeserialize("prior.json"))
 Next == UNCHANGED x
 ====
 "#
@@ -1299,7 +1301,11 @@ Next == UNCHANGED x
             let v = json(&out);
             assert_eq!(out.status.code(), Some(0), "{op} {b}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
-            assert_eq!(v["prints"], json!([r#"<<"z_key", "a_val">>"#]), "{b}: {v}");
+            assert_eq!(
+                v["prints"],
+                json!([r#"<<"z_key", "a_val">>"#, "[z1 |-> 2, a1 |-> 1]"]),
+                "{b}: {v}"
+            );
             assert!(v["trace"].is_null(), "{b}: {v}");
         }
     }

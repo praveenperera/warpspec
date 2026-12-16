@@ -1251,6 +1251,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             self.not_fn_error(cx, a, b);
             return Ok(V::C(Value::Bool(false)));
         };
+        // a fixed operand can still carry the deferred sort failure of an override.
+        // for a runtime domain only the keys present in this state participate
+        for (v, dom) in [(a, &da), (b, &db)] {
+            let ks: Vec<_> = match v {
+                V::C(Value::Fun(kv, _)) => kv.iter().map(|(k, _)| k).collect(),
+                V::Fun(kv) => kv.iter().map(|(k, _)| k).collect(),
+                V::Map { .. } | V::E(..) => {
+                    self.check_sortable(cx, &keys, dom)?;
+                    continue;
+                }
+                _ => continue,
+            };
+            if crate::univ::domain_sort_stops(&ks, &self.order) {
+                self.check(cx, false.into(), Kind::Error(super::Raise::Core));
+                return Ok(V::C(Value::Bool(false)));
+            }
+        }
         // TLC compares the domains before any value
         let (mut sure, mut unsure) = self.keys_clash(cx, &keys, &da, &db)?;
         // a function on an interval of integers, such as a tuple, compares its domain with

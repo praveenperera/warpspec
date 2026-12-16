@@ -284,6 +284,49 @@ impl Value {
         log.try_order(|| self.deep_normalize(b.with_order_log(log)))
     }
 
+    /// Render a normalized copy without publishing changes to the original function order
+    pub fn with_print_copy<T>(
+        &self,
+        b: Budget<'_>,
+        render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
+    ) -> R<T> {
+        let log = crate::list::OrderLog::default();
+        let b = b.with_order_log(&log);
+        log.isolated(|| {
+            let copy = self.print_copy(b)?;
+            copy.deep_normalize(b)?;
+            render(&copy, b)
+        })
+    }
+
+    // the same function can occur as both a key and an image
+    // so restoring order after rendering alone would be too late
+    // SetEnumValue.deepCopy returns the set itself, including its shared listing
+    fn print_copy(&self, b: Budget<'_>) -> R<Self> {
+        b.tick()?;
+        Ok(match self {
+            Self::Seq(xs, dom) => Self::Seq(
+                xs.updated(b.try_collect(xs.iter().map(|v| v.print_copy(b)))?, b)?,
+                *dom,
+            ),
+            Self::Rec(fs, form) => Self::Rec(
+                fs.updated(
+                    b.try_collect(fs.iter().map(|(n, v)| Ok((n.clone(), v.print_copy(b)?))))?,
+                    b,
+                )?,
+                *form,
+            ),
+            Self::Fun(kv, dom) => Self::Fun(
+                kv.updated(
+                    b.try_collect(kv.iter().map(|(k, v)| Ok((k.clone(), v.print_copy(b)?))))?,
+                    b,
+                )?,
+                *dom,
+            ),
+            _ => self.clone(),
+        })
+    }
+
     /// Normalize nested values in snapshot order before normalizing their container
     pub fn deep_normalize(&self, b: Budget<'_>) -> R<()> {
         b.tick()?;

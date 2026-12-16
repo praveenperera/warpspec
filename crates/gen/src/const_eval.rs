@@ -1421,9 +1421,18 @@ impl Builtins {
     /// deep-normalize it first (`Print` a copy of it), so every record lists its fields in
     /// TLC's order of their names
     pub fn normalized_string(&self, v: &Value) -> R<String> {
-        self.require_print_order(v, HeldFields::NORMALIZED)?;
-        warpspec_value::check_diagnostic(v).map_err(crate::stage::as_core_error)?;
-        self.tlc_string_strict(v, HeldFields::NORMALIZED)
+        v.with_print_copy(self.order.budget(), |v, _| {
+            self.require_print_order(v, HeldFields::NORMALIZED)?;
+            warpspec_value::check_diagnostic(v)?;
+            self.tlc_string_strict(v, HeldFields::NORMALIZED)
+        })
+        .map_err(crate::stage::as_core_error)
+    }
+
+    /// A single key is never compared while the function is normalized
+    pub(crate) fn singleton_key_string(&self, key: &Value) -> R<String> {
+        self.require_print_order(key, HeldFields::UNKNOWN)?;
+        self.tlc_string_strict(key, HeldFields::UNKNOWN)
     }
 
     /// `v`, held as `held`, as TLC's `ToString` writes it, which does not normalize it: in
@@ -3926,7 +3935,10 @@ impl Builtins {
                         .fields(&fs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())
                         .ok_or("record has unknown TLC field order")?;
                 }
-                if fs.len() > 1 && matches!(held, HeldFields::Unknown) {
+                if fs.len() > 1
+                    && matches!(held, HeldFields::Unknown)
+                    && v.insertion_order().is_none()
+                {
                     let fields = self.printed(|p| record_in_order(v, fs, Some(p), held))?;
                     if fields
                         .iter()
@@ -5676,7 +5688,7 @@ fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                write_tlc(o, k, ord, member);
+                write_tlc(o, k, ord, HeldFields::UNKNOWN);
                 o.push_str(" :> ");
                 write_tlc(o, x, ord, member);
             }

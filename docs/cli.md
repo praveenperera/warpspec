@@ -354,6 +354,8 @@ Use `--cpu --cpu-backend interp` for records with field names that are not TLC i
 
 If a JSON record introduces several new field names during the search, the compiled backends can stop with exit 1 because the field order depends on the search. The interpreter keeps the order that it observed in each state or register.
 
+`Print` and `PrintT` normalize copies of records and functions. A print can fail if TLC cannot sort the keys of a function. Printing leaves the original function in its previous order for a later `ToString` call. A single key needs no comparison, so a record used as the only key keeps its field order.
+
 In a `POSTCONDITION`, `PrintT` orders fields in `CounterExample` and `TLCGet("stats")` by the order in which TLC first saw each name. For example, an action normally prints `name` before `location`. A spec that mentions `location` first can reverse that order. For a completed breadth-first search, the default statistics order is `worker`, `duration`, `generated`, `diameter`, `distinct`, `initial`, `queue`. Calling `ToString` on a fresh record preserves the order in which TLC built it.
 
 The interpreter preserves all record fields from `IODeserialize`, including `""` and `"a b"`. JSON trace dumps use the structured state, so a key such as `"a |-> 1, b"` stays one key. A dump reports an error if it needs the printed form of a function with composite keys and cannot read the record fields safely. If a trace describes a set such as `Nat` or `SUBSET (1..13)` and the dump cannot list its members, the dump reports an error and writes no JSON. The check still reports the violation.

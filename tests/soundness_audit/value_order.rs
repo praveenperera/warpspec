@@ -102,6 +102,49 @@ Next == LET k1 == ToString(10 + 10) k2 == ToString(50 + 50)
 #[test]
 fn failed_constant_normalization_preserves_construction_order() {
     let want = Tlc::Passed((1, 2, 1));
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let tla = r#"---- MODULE M ----
+EXTENDS TLC
+VARIABLE x
+Prior == [z1 |-> 0, a1 |-> 0]
+ASSUME PrintT("a1" :> 1 @@ "z1" :> 1)
+Init == x = 0 /\ LET p == "a1" :> 1 @@ "z1" :> 2
+                 IN /\ PrintT(<<p, p :> 9>>)
+                    /\ PrintT(ToString(p))
+                    /\ PrintT(<<2>> :> 1 @@ <<1>> :> 2)
+                    /\ PrintT(ToString(([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)))
+Next == x' = x
+Inv == TRUE
+===="#;
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        let report = assert_report(&format!("{run:?}"), code, v, &want);
+        assert_eq!(
+            report["prints"],
+            json!([
+                "[z1 |-> 1, a1 |-> 1]",
+                "<<[z1 |-> 2, a1 |-> 1], ([a1 |-> 1, z1 |-> 2] :> 9)>>",
+                r#""[a1 |-> 1, z1 |-> 2]""#,
+                "(<<1>> :> 2 @@ <<2>> :> 1)",
+                r#""([a |-> 1] :> 2 @@ <<1, 2>> :> 1)""#,
+            ]),
+            "{run:?}"
+        );
+    }
+    for init in [
+        r"PrintT(f) /\ x = 0",
+        r"Print(f, 0) = 0 /\ x = 0",
+        r"f = f /\ x = 0",
+        r"f = (1 :> 1) \/ x = 0",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nf == ([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)\nInit == {init}\nNext == x' = x\nInv == TRUE\n===="
+        );
+        for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
+            let at = format!("{init} {run:?}");
+            let report = assert_report(&at, code, v, &Tlc::InitEvaluation);
+            assert_eq!(report["prints"], json!([]), "{at}");
+        }
+    }
     verify(
         r#"FiniteSets
 VARIABLE x

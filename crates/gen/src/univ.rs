@@ -161,10 +161,36 @@ pub(crate) fn union_parts(union: &Lazy) -> impl DoubleEndedIterator<Item = &Valu
     pair.into_iter().flatten().chain(many)
 }
 
+/// Only Print and PrintT normalize copies before requesting diagnostic text
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Formatting {
+    Diagnostic,
+    Print,
+}
+
+impl Formatting {
+    pub(crate) fn raises_core(self, v: &Value, ord: &TlcOrder) -> R<bool> {
+        let result = match self {
+            Self::Diagnostic => warpspec_value::check_diagnostic(v),
+            Self::Print => v
+                .with_print_copy(ord.budget(), |copy, _| {
+                    warpspec_value::check_diagnostic(copy)
+                })
+                .map_err(Fault::wrapped),
+        };
+        match result {
+            Ok(()) => Ok(false),
+            Err(f) if f.class().eval_error_kind() == Some(warpspec_value::EvalErrorKind::Core) => {
+                Ok(true)
+            }
+            Err(f) => Err(f),
+        }
+    }
+}
+
 pub(crate) trait Staged {
     fn has_field_name(&self, name: &str) -> bool;
     fn check_union_enumeration(&self) -> R<()>;
-    fn formatting_raises_core(&self) -> R<bool>;
     fn argument_error(&self, message: String) -> Fault;
     fn canonical_members(xs: Vec<Value>) -> Result<Vec<Value>, Vec<Value>>;
     fn tuple_entries(xs: Vec<Value>) -> Value;
@@ -228,15 +254,6 @@ impl Staged for Value {
             return Err(eval_error(format!("Attempted to enumerate {self}")));
         }
         Ok(())
-    }
-    fn formatting_raises_core(&self) -> R<bool> {
-        match warpspec_value::check_diagnostic(self) {
-            Ok(()) => Ok(false),
-            Err(f) if f.class().eval_error_kind() == Some(warpspec_value::EvalErrorKind::Core) => {
-                Ok(true)
-            }
-            Err(f) => Err(f),
-        }
     }
     fn argument_error(&self, message: String) -> Fault {
         Fault::module_argument(self, message)
@@ -1923,7 +1940,7 @@ pub enum Unfingerprintable {
 ///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
 ///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
 ///   keys are `1..n` (including empty)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FcnRepr {
     Tuple,
     Record,
@@ -1942,20 +1959,6 @@ impl FcnRepr {
                 Dom::Listed | Dom::Unbuilt => Self::DomainFcn,
             }),
             _ => None,
-        }
-    }
-    /// The form of a canonical constant with keys `ks`, which `Value::stage_fun` gives it
-    pub(crate) fn of_keys(ks: &[&Value]) -> Self {
-        if !ks.is_empty() && ks.iter().all(|k| crate::plan::is_field(k)) {
-            Self::Record
-        } else if ks
-            .iter()
-            .enumerate()
-            .all(|(i, k)| **k == Value::Int(i as i64 + 1))
-        {
-            Self::Tuple
-        } else {
-            Self::DomainFcn
         }
     }
 
@@ -2009,22 +2012,34 @@ impl FcnDomain {
     }
 }
 
-/// Whether TLC stops on `x = y` for functions, tuples or records of representations `x` and
-/// `y` whose domains `xs` and `ys` differ, before it compares any value. A non-empty record `x`
-/// calls `y.toRcd()` first (stopping whenever `y` is an interval-domain function — even empty —
-/// or has any non-string key). Of two domains of equal size, a tuple or interval-domain
-/// function stops on keys that are not integers, untyped model values included, and otherwise
-/// TLC compares the keys themselves, stopping on two it cannot compare
-pub(crate) fn domains_stop(xs: &[&Value], x: FcnRepr, ys: &[&Value], y: FcnRepr) -> bool {
+/// Sorting a function compares its keys even before equality checks the two sizes
+pub(crate) fn domain_sort_stops(keys: &[&Value], ord: &TlcOrder) -> bool {
+    if keys.len() < 2
+        || keys.iter().all(|k| matches!(k, Value::Int(_)))
+        || keys.iter().all(|k| matches!(k, Value::Str(_)))
+    {
+        return false;
+    }
+    crate::stage::sort_stops(&keys.iter().copied().cloned().collect::<Vec<_>>(), ord)
+}
+
+/// TLC normalizes each function before comparing lengths, then compares compound
+/// keys in domain order only up to the first difference
+pub(crate) fn domains_stop(
+    xs: &[&Value],
+    x: FcnRepr,
+    ys: &[&Value],
+    y: FcnRepr,
+    ord: &TlcOrder,
+) -> bool {
     let ints = |ks: &[&Value]| ks.iter().all(|k| matches!(k, Value::Int(_)));
     (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
+        || (x == FcnRepr::DomainFcn && domain_sort_stops(xs, ord))
+        || (y == FcnRepr::DomainFcn && domain_sort_stops(ys, ord))
         || (xs.len() == ys.len()
             && ((x.has_intv() && !ints(ys))
                 || (y.has_intv() && !ints(xs))
-                || xs.iter().any(|k| {
-                    ys.iter()
-                        .any(|l| clash(top_cv(k), top_cv(l)) == Some(Clash::Error))
-                })))
+                || ordered_stop(xs, ys, ord)))
 }
 
 /// The positions of a tuple's keys 1..n in index order
@@ -2140,16 +2155,13 @@ fn stops_eq(a: &Value, b: &Value, ord: &TlcOrder) -> bool {
             (Some(g), Some(h)) => {
                 let ks: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
                 let ls: Vec<&Value> = h.iter().map(|(l, _)| l).collect();
+                let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
+                let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
+                if domains_stop(&ks, ra, &ls, rb, ord) {
+                    return true;
+                }
                 if ks != ls {
-                    let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
-                    let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
-                    if domains_stop(&ks, ra, &ls, rb) {
-                        return true;
-                    }
-                    if ks.len() != ls.len() {
-                        return false;
-                    }
-                    return ordered_stop(&ks, &ls, ord);
+                    return false;
                 }
                 match ord.members(&ks) {
                     Some(order) => pairs_stop(order.iter().map(|&i| (&g[i].1, &h[i].1)), ord),
@@ -2873,13 +2885,15 @@ mod tests {
             &[&a],
             FcnRepr::Record,
             &[],
-            FcnRepr::IntervalFcn
+            FcnRepr::IntervalFcn,
+            &ord
         ));
         assert!(!domains_stop(
             &[],
             FcnRepr::IntervalFcn,
             &[&a],
-            FcnRepr::Record
+            FcnRepr::Record,
+            &ord
         ));
 
         let rec_set = crate::univ::OrderTracker::default().describe(Lazy::RecSet(vec![(

@@ -102,6 +102,21 @@ enum Chars {
 }
 
 impl Machine<'_> {
+    fn print_operand(&self, x: &Value) -> R<String> {
+        if x.has_opaque_lazy() {
+            return Err(Fault::unsupported(
+                "printing a lazy function or filter whose TLA+ text is not preserved",
+            ));
+        }
+        x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
+            Err(Fault::Unsupported(_)) if !self.expired() && self.memory.stopped().is_none() => {
+                Ok(x.to_string())
+            }
+            result => result,
+        })
+        .map_err(Fault::wrapped)
+    }
+
     /// A sequence parameter of a Java method, including its diagnostic on rejection
     fn sequence_argument(
         &self,
@@ -810,54 +825,12 @@ impl<'p> Machine<'p> {
             Bi::Cardinality => warpspec_value::stdlib::cardinality(&ev(0)?, self.budget()),
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
-                if out.has_opaque_lazy() || v.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "Print of a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                let fmt_val = |x: &Value| -> R<String> {
-                    match x.to_tla_string(self.budget()) {
-                        Ok(s) => Ok(s),
-                        Err(Fault::Unsupported(_)) => Ok(x.to_string()),
-                        // MethodValue.apply wraps Print's RuntimeException in EvalException(2154),
-                        // which TLC exits 75 for (matching Fault::Eval)
-                        Err(
-                            Fault::Eval(m)
-                            | Fault::Method(m)
-                            | Fault::Sourced(m)
-                            | Fault::Module(m)
-                            | Fault::Arithmetic(_, m)
-                            | Fault::Overflow(m)
-                            | Fault::Assert(m),
-                        ) => Err(Fault::eval(m)),
-                        Err(f) => Err(f),
-                    }
-                };
-                self.print_line(vec![fmt_val(&out)?, fmt_val(&v)?])?;
+                self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
                 Ok(v)
             }
             Bi::PrintT => {
                 let out = ev(0)?;
-                if out.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "PrintT of a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                let rendered = match out.to_tla_string(self.budget()) {
-                    Ok(s) => s,
-                    Err(Fault::Unsupported(_)) => out.to_string(),
-                    Err(
-                        Fault::Eval(m)
-                        | Fault::Method(m)
-                        | Fault::Sourced(m)
-                        | Fault::Module(m)
-                        | Fault::Arithmetic(_, m)
-                        | Fault::Overflow(m)
-                        | Fault::Assert(m),
-                    ) => return Err(Fault::eval(m)),
-                    Err(f) => return Err(f),
-                };
-                self.print_line(vec![rendered])?;
+                self.print_line(vec![self.print_operand(&out)?])?;
                 Ok(Value::TRUE)
             }
             Bi::Assert => {
