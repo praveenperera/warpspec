@@ -633,32 +633,16 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn observe(&self, event: EffectEvent) -> R<()> {
-        if let Some(owner) = &self.prog.effects {
-            owner
-                .record(event, self.stage.get() == Stage::Startup)
-                .map_err(Fault::unsupported)?;
-        }
-        Ok(())
+        self.authority
+            .record(event, self.stage.get() == Stage::Startup)
+            .map_err(Fault::unsupported)
     }
 
     pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
         let mut output = self.prints.borrow_mut();
-        if let Some(owner) = &self.prog.effects {
-            owner
-                .print(self.stage.get() == Stage::Startup, &mut output, line)
-                .map_err(Fault::unsupported)
-        } else {
-            // standalone evaluations have private output and no live world authority
-            let mut private = self.private_output.borrow_mut();
-            let ledger = private.get_or_insert_with(|| {
-                use warpspec_abi::effect_gate::{AfterSearch, EffectGate, SpeculativeRun};
-                EffectGate::new(AfterSearch::Nothing)
-                    .expect("private interpreter gate")
-                    .speculative_ledger(SpeculativeRun::Tier0)
-            });
-            ledger.buffer_print(&mut *output, line);
-            Ok(())
-        }
+        self.authority
+            .print(self.stage.get() == Stage::Startup, &mut output, line)
+            .map_err(Fault::unsupported)
     }
 
     fn world_owner(&self, op: JavaNative, what: &str) -> R<&dyn EffectObserver> {
@@ -668,7 +652,7 @@ impl<'p> Machine<'p> {
                 op.name()
             )));
         }
-        self.prog.effects.as_deref().ok_or_else(|| {
+        self.authority.owner().ok_or_else(|| {
             Fault::unsupported(format!(
                 "{} {what}, an effect this speculative interpreter check does not perform",
                 op.name()
@@ -1112,7 +1096,7 @@ impl<'p> Machine<'p> {
     /// Retains the encoded bytes until trace recovery can no longer repeat the write
     fn write_file(&self, op: JavaNative, path: &Atom, data: Vec<u8>) -> R<()> {
         if self.stage.get() == Stage::Ordered {
-            if !op.id().runtime_writer() || self.prog.effects.is_none() {
+            if !op.id().runtime_writer() || !self.authority.is_live() {
                 return Err(Fault::unsupported("runtime write without an ordered check"));
             }
             let path = self.path(path.as_str(), &op.name())?;
@@ -1147,7 +1131,7 @@ impl<'p> Machine<'p> {
         let p = self.path(path, short)?;
         // CSV, Json and CBOR writers return TRUE on success, unlike Serialize and IOExec
         if self.stage.get() == Stage::Startup
-            && let Some(owner) = &self.prog.effects
+            && let Some(owner) = self.authority.owner()
             && owner.startup_write(&p) == StartupWrite::Committed
         {
             return Ok(());

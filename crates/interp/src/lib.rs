@@ -2,15 +2,20 @@
 //! with no code generation and no compiler, as TLC would
 //!
 //! It reads the spec with [`warpspec_syntax`] (SANY's checks, the lowered expression tree and
-//! TLC's cfg), resolves every name once, and searches breadth first, counting, ranking and
-//! printing what it finds as warpspec's CPU runner does. Values are compact (integers,
-//! Booleans, strings and model values inline; sets, sequences, records and functions shared
-//! behind `Rc`), ordered as TLC orders them, and hashed structurally.
+//! TLC's cfg), resolves every name once into [`warpspec_sema::hir`], and searches breadth
+//! first, counting, ranking and printing what it finds as warpspec's CPU runner does. Values
+//! are compact (integers, Booleans, strings and model values inline; sets, sequences, records
+//! and functions shared behind `Rc`), ordered as TLC orders them, and hashed structurally.
 //!
 //! Soundness comes first: whatever the interpreter does not evaluate as TLC does stops the
 //! check with [`Stop::Unsupported`] instead of a guess, so a caller can hand the spec to
 //! another engine. A search that grows past its [`Limits`] stops with [`Stop::Limit`], and
 //! one that would pass the memory they let it hold with [`Stop::Memory`]
+//!
+//! [`startup`] runs TLC's startup once into a [`StartupSnapshot`], from which any number of
+//! [`ReferenceMachine`]s start where the search starts, to replay a path of concrete states
+//! or evaluate the ALIAS or a POSTCONDITION on them. Each machine holds one [`Capability`]
+//! ([`NoEffects`], [`Recorded`] or [`Live`]) for its whole life
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -23,6 +28,7 @@
 mod action;
 mod builtins;
 mod bundled;
+mod capability;
 mod cbor;
 mod check;
 mod conform;
@@ -39,11 +45,13 @@ mod load;
 mod memory;
 mod par;
 mod simulate;
+mod snapshot;
 mod tlc_bin;
 mod value;
 
 use std::path::{Path, PathBuf};
 
+pub use capability::{Capability, Live, NoEffects, Recorded};
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
     Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
@@ -58,6 +66,10 @@ pub use eval::Draws;
 pub use java::{EffectObserver, EffectPolicy, PendingWrites, StartupWrite};
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};
+pub use snapshot::{
+    EvalFailure, ReferenceMachine, ReplayedStep, ShownState, StartupOutcome, StartupSnapshot,
+    StepAction, startup,
+};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_value::draw::DrawRecord;
@@ -107,7 +119,8 @@ pub fn check_with_progress<F: FnMut(Progress)>(
         .stack_size(stack)
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Bfs)?;
-            let result = check::run(&prog, limits, stack, start);
+            let authority = capability::Authority::of(opts.effects.clone());
+            let result = check::run(&prog, authority, limits, stack, start);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
         });
@@ -156,7 +169,8 @@ pub fn simulate(
         .spawn(move || {
             let mut prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
             prog.simulation_seed = Some(sim.startup_seed);
-            let result = simulate::run(&prog, &sim, limits, stack);
+            let authority = capability::Authority::of(opts.effects.clone());
+            let result = simulate::run(&prog, authority, &sim, limits, stack);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
         });
@@ -205,7 +219,8 @@ pub fn conform(
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Conform)
                 .map_err(ConformStop::Stop)?;
-            let result = conform::run(&prog, &conform, limits, stack);
+            let authority = capability::Authority::of(opts.effects.clone());
+            let result = conform::run(&prog, authority, &conform, limits, stack);
             prog.interner
                 .check_order()
                 .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;

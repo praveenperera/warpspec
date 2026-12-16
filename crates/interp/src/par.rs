@@ -34,9 +34,9 @@ use crate::eval::{Ctx, Machine, St, Stage};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{Program, WorkerSnapshot, load_for_worker};
+use crate::snapshot::FrozenConstants;
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
-    visit_lazy_values,
 };
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
 
@@ -1505,7 +1505,7 @@ static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// Creates an exclusive, owner-only (`0700` on Unix) temporary directory with a random nonce
 /// and writes `snapshot.root_text` exclusively (`create_new(true)`).
-fn create_private_snapshot_dir(
+pub(crate) fn create_private_snapshot_dir(
     snapshot: &WorkerSnapshot,
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     use std::hash::{BuildHasher, Hasher};
@@ -1560,26 +1560,14 @@ fn create_private_snapshot_dir(
     None
 }
 
-struct SharedCupRecDom {
-    op_idx: usize,
-    bound_idx: usize,
-    hits: Vec<(usize, String)>,
-}
-
 struct WorkerInit {
     root_spec_path: std::path::PathBuf,
+    /// What each worker's machine may do outside its evaluation: what the coordinator's may
+    authority: crate::capability::Shared,
     snapshot: WorkerSnapshot,
     interner_names: Vec<String>,
-    startup_memos_buf: Vec<u8>,
-    startup_memos: Vec<Option<Range<usize>>>,
-    startup_rec_doms: Vec<Option<Vec<Range<usize>>>>,
-    /// For each startup memo (`op_idx`) containing any `Value::Lazy` handle registered in
-    /// `Machine::shared_cups`, records `(lazy_idx, name)` pairs in `visit_lazy_values`
-    /// traversal order so workers re-register the corresponding decoded `LazySet` handles.
-    shared_cup_memos: Vec<(usize, Vec<(usize, String)>)>,
-    /// Same as `shared_cup_memos`, for each cached recursive-function domain set decoded from
-    /// `startup_rec_doms`
-    shared_cup_rec_doms: Vec<SharedCupRecDom>,
+    /// The coordinator's constant values, which each worker keeps as its own
+    constants: FrozenConstants,
     made_models: Vec<String>,
     limits: Limits,
     deadline: Option<Instant>,
@@ -1734,103 +1722,26 @@ impl ParPool {
         if workers <= 1 || !prog.interner.can_snapshot_order() {
             return None;
         }
-        // Constant memos containing opaque lazy closures (`LazyFun` / `Lazy::Filter`) are
-        // bound to the coordinator's arena and cannot be transferred to worker threads.
-        if prog.caches.iter().any(|op| {
-            op.memo.borrow().as_ref().is_some_and(value_holds_opaque)
-                || op
-                    .rec_dom
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|sets| sets.iter().any(value_holds_opaque))
-        }) {
-            return None;
-        }
+        let interner_names = prog.interner.names();
+        let base_ranked = interner_names.len();
+        // constant values holding a lazy closure live in the coordinator's arena and cannot
+        // move to a worker
+        let constants = FrozenConstants::freeze(m, base_ranked)?;
         // Create an exclusive, owner-only temporary directory with a random nonce so no
         // pre-existing path can be reused, disclosed, or overwritten on shared temp volumes.
         let (snap_dir, root_spec_path) = create_private_snapshot_dir(&snapshot)?;
-
-        let interner_names = prog.interner.names();
-        let base_ranked = interner_names.len();
         let base_atoms: Vec<Atom> = interner_names
             .iter()
             .map(|n| prog.interner.atom(n))
-            .collect();
-        let mut dummy_fresh = false;
-        let mut startup_memos_buf = Vec::new();
-        let mut shared_cup_memos = Vec::new();
-        let has_shared_cups = m.has_shared_cups();
-        let startup_memos: Vec<Option<Range<usize>>> = prog
-            .caches
-            .iter()
-            .enumerate()
-            .map(|(idx, op)| {
-                op.memo.borrow().as_ref().map(|v| {
-                    if has_shared_cups {
-                        let mut hits = Vec::new();
-                        let mut lazy_idx = 0usize;
-                        visit_lazy_values(v, &mut |l| {
-                            if let Some(name) = m.shared_cup_direct(l) {
-                                hits.push((lazy_idx, name));
-                            }
-                            lazy_idx += 1;
-                        });
-                        if !hits.is_empty() {
-                            shared_cup_memos.push((idx, hits));
-                        }
-                    }
-                    let s = startup_memos_buf.len();
-                    encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
-                    s..startup_memos_buf.len()
-                })
-            })
-            .collect();
-        let mut shared_cup_rec_doms = Vec::new();
-        let startup_rec_doms: Vec<Option<Vec<Range<usize>>>> = prog
-            .caches
-            .iter()
-            .enumerate()
-            .map(|(idx, op)| {
-                op.rec_dom.borrow().as_ref().map(|sets| {
-                    sets.iter()
-                        .enumerate()
-                        .map(|(bidx, v)| {
-                            if has_shared_cups {
-                                let mut hits = Vec::new();
-                                let mut lazy_idx = 0usize;
-                                visit_lazy_values(v, &mut |l| {
-                                    if let Some(name) = m.shared_cup_direct(l) {
-                                        hits.push((lazy_idx, name));
-                                    }
-                                    lazy_idx += 1;
-                                });
-                                if !hits.is_empty() {
-                                    shared_cup_rec_doms.push(SharedCupRecDom {
-                                        op_idx: idx,
-                                        bound_idx: bidx,
-                                        hits,
-                                    });
-                                }
-                            }
-                            let s = startup_memos_buf.len();
-                            encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
-                            s..startup_memos_buf.len()
-                        })
-                        .collect()
-                })
-            })
             .collect();
         let made_models = m.made_models_order.borrow().clone();
 
         let init = Arc::new(WorkerInit {
             root_spec_path,
+            authority: m.authority.share(),
             snapshot,
             interner_names,
-            startup_memos_buf,
-            startup_memos,
-            startup_rec_doms,
-            shared_cup_memos,
-            shared_cup_rec_doms,
+            constants,
             made_models,
             limits: limits.clone(),
             deadline,
@@ -2098,7 +2009,13 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         deadline: Cell::new(init.deadline),
         cancel: init.limits.cancel.clone(),
     };
-    let m = Machine::with_limits(&prog, cutoff, init.limits.memory, WORKER_STACK);
+    let m = Machine::with_limits(
+        &prog,
+        init.authority.authority(),
+        cutoff,
+        init.limits.memory,
+        WORKER_STACK,
+    );
     let atoms: Vec<Atom> = init
         .interner_names
         .iter()
@@ -2106,83 +2023,10 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         .collect();
     let base_ranked = atoms.len();
 
-    for (op, range_opt) in prog.caches.iter().zip(&init.startup_memos) {
-        if let Some(range) = range_opt {
-            let Ok(v) = decode_value(
-                &init.startup_memos_buf[range.clone()],
-                &atoms,
-                &prog.interner,
-                m.budget(),
-            ) else {
-                mark_init(&shared, true);
-                guard.armed = false;
-                return;
-            };
-            value::clear_inline_sources(&v);
-            *op.memo.borrow_mut() = Some(v);
-        }
-    }
-    for (op, ranges) in prog.caches.iter().zip(&init.startup_rec_doms) {
-        if let Some(ranges) = ranges {
-            let mut sets = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                let Ok(v) = decode_value(
-                    &init.startup_memos_buf[range.clone()],
-                    &atoms,
-                    &prog.interner,
-                    m.budget(),
-                ) else {
-                    mark_init(&shared, true);
-                    guard.armed = false;
-                    return;
-                };
-                value::clear_inline_sources(&v);
-                sets.push(v);
-            }
-            *op.rec_dom.borrow_mut() = Some(sets);
-        }
-    }
-    for (op_idx, hits) in &init.shared_cup_memos {
-        if let Some(op) = prog.caches.get(*op_idx)
-            && let Some(v) = op.memo.borrow().as_ref()
-        {
-            let mut lazy_idx = 0usize;
-            let mut next = 0usize;
-            visit_lazy_values(v, &mut |l| {
-                if let Some((target_idx, name)) = hits.get(next)
-                    && *target_idx == lazy_idx
-                {
-                    m.push_shared_cup(l.clone(), name.clone());
-                    next += 1;
-                }
-                lazy_idx += 1;
-            });
-            debug_assert_eq!(next, hits.len());
-        }
-    }
-    for SharedCupRecDom {
-        op_idx,
-        bound_idx,
-        hits,
-    } in &init.shared_cup_rec_doms
-    {
-        if let Some(op) = prog.caches.get(*op_idx)
-            && let Some(sets) = op.rec_dom.borrow().as_ref()
-            && let Some(v) = sets.get(*bound_idx)
-        {
-            let mut lazy_idx = 0usize;
-            let mut next = 0usize;
-            visit_lazy_values(v, &mut |l| {
-                if let Some((target_idx, name)) = hits.get(next)
-                    && *target_idx == lazy_idx
-                {
-                    m.push_shared_cup(l.clone(), name.clone());
-                    next += 1;
-                }
-                lazy_idx += 1;
-            });
-            debug_assert_eq!(next, hits.len());
-        }
+    if init.constants.thaw(&m, &atoms).is_err() {
+        mark_init(&shared, true);
+        guard.armed = false;
+        return;
     }
     for mv in &init.made_models {
         if m.made_models.borrow_mut().insert(mv.clone()) {
@@ -3277,6 +3121,7 @@ fn finish_init(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::visit_lazy_values;
 
     fn interval(lo: i64, hi: i64) -> Value {
         Value::Lazy(LazySet::new(Lazy::Interval(lo, hi)))

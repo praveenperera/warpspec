@@ -789,7 +789,8 @@ pub(crate) struct Machine<'p> {
     pub prog: &'p Program,
     /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
     pub prints: RefCell<Vec<Vec<String>>>,
-    pub(crate) private_output: RefCell<Option<warpspec_abi::SpeculativeLedger>>,
+    /// What the machine may do outside its evaluation, fixed when it is made
+    pub(crate) authority: crate::capability::Authority,
     /// TLC's registers, which TLCSet writes and TLCGet reads
     pub regs: RefCell<HashMap<Register, Value>>,
     /// The registers once Init's states were all checked: TLC computes them on its main
@@ -1055,6 +1056,7 @@ impl<'p> Machine<'p> {
     /// passes and short of the memory `memory` lets the check hold
     pub(crate) fn with_limits(
         prog: &'p Program,
+        authority: crate::capability::Authority,
         cutoff: Cutoff,
         memory: MemoryLimit,
         stack: usize,
@@ -1069,7 +1071,7 @@ impl<'p> Machine<'p> {
             actions: Default::default(),
             prog,
             prints: RefCell::new(Vec::new()),
-            private_output: Default::default(),
+            authority,
             regs: RefCell::new(HashMap::new()),
             init_regs: RefCell::new(None),
             reg_writes: Cell::new(0),

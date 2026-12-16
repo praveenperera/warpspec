@@ -439,6 +439,7 @@ mod tests {
         let prog = sim_closures();
         let m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded),
             Default::default(),
             Default::default(),
             stack_for(None),
@@ -473,7 +474,13 @@ mod tests {
             deadline: Cell::new(Some(Instant::now())),
             cancel: None,
         };
-        let m = Machine::with_limits(&prog, cutoff, Default::default(), stack_for(None));
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded),
+            cutoff,
+            Default::default(),
+            stack_for(None),
+        );
         let props = resolve_props(&m).unwrap_or_else(|_| panic!("SimClosures props resolve"));
         let state = [Value::Int(0)];
         let inv = &props.invariants[0];
@@ -495,6 +502,7 @@ mod tests {
         let prog = sim_closures();
         let mut m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded),
             Default::default(),
             Default::default(),
             stack_for(None),

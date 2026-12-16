@@ -965,8 +965,9 @@ fn node_id(index: usize) -> R<u32> {
 }
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
-pub fn run<F: FnMut(Progress)>(
+pub(crate) fn run<F: FnMut(Progress)>(
     prog: &Program,
+    authority: crate::capability::Authority,
     limits: Limits,
     stack: usize,
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
@@ -975,7 +976,7 @@ pub fn run<F: FnMut(Progress)>(
         deadline: Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
         cancel: limits.cancel.clone(),
     };
-    let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
+    let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
     let r = run_with(&m, prog, limits.clone(), &mut notes, progress);
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
@@ -1343,54 +1344,18 @@ fn run_with<'a, F: FnMut(Progress)>(
                 .map_err(stop)?,
         ))
     };
-    let Prepared { init, props } = match prepare(m) {
-        Ok(prepared) => prepared,
-        Err(e) => return failed(e.into_verdict()?, None),
-    };
-    notes.extend(props.notes.iter().cloned());
-    // TLC builds the tableau, where it finds a tautology or a failing constant part, before
-    // it checks the ASSUMEs
-    if prog.continue_search && !props.temporal.is_empty() {
-        return Err(Stop::Unsupported(
-            "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
-                .into(),
-        ));
-    }
-    // TLC's -continue reports a false [][A]_v on a successor and searches on
-    // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
-    // initial PROPERTY predicate, where this search would stop at the property and drop
-    // them, so it refuses any PROPERTY as the compiled engines do rather than answer
-    // otherwise than TLC
-    if prog.continue_search && !(props.action_props.is_empty() && props.init_props.is_empty()) {
-        return Err(Stop::Unsupported(
-            "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
-             --skip-liveness"
-                .into(),
-        ));
-    }
-    let plan = match Plan::new(m, &props.temporal) {
-        Ok(p) => p,
-        Err(e) => return failed(StartupFail::from(e).into_verdict()?, None),
-    };
-    let mut under_symmetry =
-        prog.plan
-            .symmetry
-            .as_ref()
-            .and(plan.as_ref())
-            .map(|p| UnderSymmetry {
-                tableau: p.tableau_props.clone(),
-            });
-    // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
-    // TLCGet("distinct") starts at 0
-    m.diameter.set(Some(1));
-    m.queue.set(crate::eval::Queue::Running);
-    m.distinct.set(Some(0));
-    if let Some(message) = check_assumptions(m)? {
-        return failed(Verdict::Assumption { message }, under_symmetry);
-    }
-    let perms = match &prog.plan.symmetry {
-        Some(e) => permutations(m, e).map_err(stop)?,
-        None => Vec::new(),
+    let Started {
+        init,
+        props,
+        plan,
+        mut under_symmetry,
+        perms,
+    } = match run_startup(m, notes)? {
+        Begun::Searching(started) => *started,
+        Begun::Settled {
+            verdict,
+            under_symmetry,
+        } => return failed(verdict, under_symmetry),
     };
     // under a SYMMETRY without VIEW a cycle of orbits need not be one of any behavior, so
     // the temporal PROPERTIES are checked over every state by a second search. With BOTH
@@ -1514,6 +1479,102 @@ fn run_with<'a, F: FnMut(Progress)>(
         cov_report,
         dump_report,
     ))
+}
+
+/// What TLC's startup leaves the search: Init, the PROPERTIES resolved, the liveness plan,
+/// the SYMMETRY's permutations and what the report says of the symmetry
+pub(crate) struct Started<'p> {
+    pub init: &'p Expr,
+    pub props: ResolvedProps<'p>,
+    pub plan: Option<Plan<'p>>,
+    pub under_symmetry: Option<UnderSymmetry>,
+    pub perms: Vec<HashMap<Atom, Value>>,
+}
+
+/// How TLC's startup ended: ready to search, or with the check settled before any state
+pub(crate) enum Begun<'p> {
+    Searching(Box<Started<'p>>),
+    Settled {
+        verdict: Verdict,
+        under_symmetry: Option<UnderSymmetry>,
+    },
+}
+
+/// TLC's startup in its order: the constants and the cfg ([`prepare`]), the checker's
+/// tableau, the ASSUMEs once the checker exists, and the SYMMETRY's permutations. Every
+/// caller that runs startup runs it here, so a snapshot of it is the check's own
+pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Result<Begun<'a>, Stop> {
+    let prog = m.prog;
+    let Prepared { init, props } = match prepare(m) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            return Ok(Begun::Settled {
+                verdict: e.into_verdict()?,
+                under_symmetry: None,
+            });
+        }
+    };
+    notes.extend(props.notes.iter().cloned());
+    // TLC builds the tableau, where it finds a tautology or a failing constant part, before
+    // it checks the ASSUMEs
+    if prog.continue_search && !props.temporal.is_empty() {
+        return Err(Stop::Unsupported(
+            "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
+                .into(),
+        ));
+    }
+    // TLC's -continue reports a false [][A]_v on a successor and searches on
+    // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
+    // initial PROPERTY predicate, where this search would stop at the property and drop
+    // them, so it refuses any PROPERTY as the compiled engines do rather than answer
+    // otherwise than TLC
+    if prog.continue_search && !(props.action_props.is_empty() && props.init_props.is_empty()) {
+        return Err(Stop::Unsupported(
+            "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
+             --skip-liveness"
+                .into(),
+        ));
+    }
+    let plan = match Plan::new(m, &props.temporal) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(Begun::Settled {
+                verdict: StartupFail::from(e).into_verdict()?,
+                under_symmetry: None,
+            });
+        }
+    };
+    let under_symmetry = prog
+        .plan
+        .symmetry
+        .as_ref()
+        .and(plan.as_ref())
+        .map(|p| UnderSymmetry {
+            tableau: p.tableau_props.clone(),
+        });
+    // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
+    // TLCGet("distinct") starts at 0
+    m.diameter.set(Some(1));
+    m.queue.set(crate::eval::Queue::Running);
+    m.distinct.set(Some(0));
+    if let Some(message) = check_assumptions(m)? {
+        return Ok(Begun::Settled {
+            verdict: Verdict::Assumption { message },
+            under_symmetry,
+        });
+    }
+    let perms = match &prog.plan.symmetry {
+        Some(e) => permutations(m, e).map_err(stop)?,
+        None => Vec::new(),
+    };
+    // under a SYMMETRY without VIEW a cycle of orbits need not be one of any behavior, so
+    Ok(Begun::Searching(Box::new(Started {
+        init,
+        props,
+        plan,
+        under_symmetry,
+        perms,
+    })))
 }
 
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by

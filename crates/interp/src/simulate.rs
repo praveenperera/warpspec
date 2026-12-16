@@ -120,6 +120,7 @@ impl Rng {
 /// Runs random-walk simulation on `prog`.
 pub(crate) fn run(
     prog: &Program,
+    authority: crate::capability::Authority,
     sim: &SimOptions,
     limits: Limits,
     stack: usize,
@@ -132,7 +133,7 @@ pub(crate) fn run(
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
         cancel: limits.cancel.clone(),
     };
-    let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
+    let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, sim, start);
     if let Some(why) = m.memory.stopped() {
         return Err(Stop::Memory(why));
@@ -1186,6 +1187,7 @@ mod tests {
         .unwrap();
         let m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded),
             Default::default(),
             Default::default(),
             crate::eval::stack_for(None),

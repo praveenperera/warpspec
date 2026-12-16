@@ -97,6 +97,7 @@ impl FrontierEntry {
 /// Runs tier-0 trace conformance on `prog`, returning the JSON representation of `Run`.
 pub(crate) fn run(
     prog: &Program,
+    authority: crate::capability::Authority,
     opts: &ConformOptions,
     limits: Limits,
     stack: usize,
@@ -111,7 +112,7 @@ pub(crate) fn run(
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
         cancel: limits.cancel.clone(),
     };
-    let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
+    let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, opts, start);
     if let Some(why) = m.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));

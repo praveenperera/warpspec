@@ -41,7 +41,9 @@ use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, OpDef, OpId, Ops, VarId,
 };
-use warpspec_sema::plan::{CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep};
+use warpspec_sema::plan::{
+    CfgOp, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep,
+};
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
@@ -159,8 +161,6 @@ pub struct Program {
     pub(crate) live_runtime: bool,
     /// How the temporal PROPERTIES are checked under `symmetry`
     pub(crate) symmetry_liveness: SymmetryLiveness,
-    /// Whether the check writes files and starts processes
-    pub(crate) effects: EffectPolicy,
     /// TLC's `-fp` ([`Options::fp`])
     pub(crate) fp: Option<u8>,
     /// TLC's `-seed` ([`Options::seed`])
@@ -3693,6 +3693,15 @@ impl<'a> Loader<'a> {
         // TLC does not reject an undefined or constant ALIAS when reading the cfg: if no
         // counterexample trace is printed the check passes, and when a trace is printed TLC
         // reports the alias error in `_ALIASEvalError` on each state (handled by the ALIAS pass).
+        let cfg_op = |n: &cfg::Name| CfgOp {
+            name: n.as_str().to_string(),
+            op: self
+                .cfg_def(n.as_str())
+                .filter(|(_, d)| d.params.is_empty())
+                .map(|(id, _)| id),
+        };
+        let alias = cfg.alias.as_ref().map(cfg_op);
+        let postconditions = cfg.postconditions.iter().map(cfg_op).collect();
         if init.as_ref().is_some_and(|i| level(i) > Level::State) {
             return Err(unsupported(
                 "an initial predicate that is not a state predicate",
@@ -4017,7 +4026,6 @@ impl<'a> Loader<'a> {
             consts: const_table,
             action_source,
             record_order,
-            effects: opts.effects.clone(),
             fp: opts.fp,
             seed: opts.seed,
             simulation_seed: None,
@@ -4050,6 +4058,8 @@ impl<'a> Loader<'a> {
                 fairness,
                 assumes,
                 startup,
+                alias,
+                postconditions,
             },
             init_sources,
             fingerprint_source,

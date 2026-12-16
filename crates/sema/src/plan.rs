@@ -67,6 +67,21 @@ pub struct CheckPlan {
     pub assumes: Vec<(String, Expr)>,
     /// What TLC computes at startup, in its order
     pub startup: StartupOrder,
+    /// The cfg's ALIAS, which TLC evaluates only on the states of a trace it prints
+    pub alias: Option<CfgOp>,
+    /// The cfg's POSTCONDITIONs, in cfg order, which TLC evaluates once the search ends
+    pub postconditions: Vec<CfgOp>,
+}
+
+/// A definition the cfg names that TLC looks up only when it evaluates it, so a name
+/// nothing defines is no error until then
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfgOp {
+    /// The name the cfg gives
+    pub name: String,
+    /// The parameterless definition it names, through the cfg's replacements; none where
+    /// nothing defines it so
+    pub op: Option<OpId>,
 }
 
 /// TLC's startup (`SpecProcessor.processConstantDefns`) as an engine follows it. TLC walks

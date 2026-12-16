@@ -1850,6 +1850,7 @@ mod tests {
         .unwrap();
         let m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded),
             Default::default(),
             Default::default(),
             stack_for(None),
