@@ -167,12 +167,22 @@ fn values_order_as_tlc_orders_them() {
     assert_eq!(chosen, h(&a, set(ints(&[2]))));
     assert_eq!(a.rt_fmt_tlc(sub), "{{}, {1}, {2}, {1, 2}}");
 
-    // values whose sorts do not join are declined, never TLC's error: an integer and a
-    // string, a sequence and a record, typed model values of different types or with other
-    // values, and a set and a function
+    // a Boolean, integer or string and a value of another kind are TLC's error whichever is
+    // the receiver
+    for (x, y) in [(int(1), s("a")), (b(true), int(1)), (s("a"), set(vec![]))] {
+        for (p, q) in [(x.clone(), y.clone()), (y, x)] {
+            assert!(
+                matches!(
+                    cmp(p.clone(), q.clone()),
+                    Err(RtError::Tlc(OpFault::KindClash { .. }))
+                ),
+                "{p:?} {q:?}"
+            );
+        }
+    }
+    // other values whose sorts do not join are declined: a sequence and a record, typed model
+    // values of different types or with other values, and a set and a function
     for (x, y) in [
-        (int(1), s("a")),
-        (b(true), int(1)),
         (seq(ints(&[1])), rec(vec![("a", int(1))])),
         (m("a_1"), int(1)),
         (m("a_1"), m("b_1")),
@@ -343,19 +353,27 @@ fn equality_follows_tlc() {
         eq(rec(vec![("a", int(1))]), rec(vec![("b", s("x"))])),
         Ok(false)
     );
+    // a scalar and a value of another kind are TLC's error whichever is the receiver
+    for (x, y) in [(int(1), s("a")), (set(vec![]), int(0))] {
+        assert!(
+            matches!(
+                eq(x.clone(), y.clone()),
+                Err(RtError::Tlc(OpFault::KindClash { .. }))
+            ),
+            "{x:?} {y:?}"
+        );
+    }
     // any other pair whose sorts do not join is declined, even where TLC answers FALSE
     // without comparing members, as for sets of different sizes: the core proves an answer
     // only where it is TLC's whichever operand is the receiver, and leaves the rest to the
     // reference evaluator
     for (x, y) in [
-        (int(1), s("a")),
         (set(ints(&[1])), set(vec![s("a")])),
         (set(ints(&[1])), set(vec![s("a"), s("b")])),
         (seq(ints(&[1, 2])), rec(vec![("a", int(1))])),
         (seq(ints(&[1])), seq(vec![s("a")])),
         (m("a_1"), int(1)),
         (m("a_1"), m("b_1")),
-        (set(vec![]), int(0)),
     ] {
         assert!(
             matches!(
@@ -636,9 +654,12 @@ fn set_operators() {
         a.rt_choose(x, |v| Ok(a.rt_int(v)? > 5)),
         Err(RtError::Tlc(OpFault::ChooseEmpty))
     );
-    // a string in a set of integers is TLC's error, but one this core declines to raise
+    // a string in a set of integers is TLC's error: TLC compares it with a member
     let str_a = a.intern_str("a").unwrap();
-    assert!(matches!(a.rt_mem(str_a, x), Err(RtError::Decline(_))));
+    assert!(matches!(
+        a.rt_mem(str_a, x),
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
+    ));
     // SUBSET of a set too large to list
     let big = a.intern_set((0..21).map(i).collect()).unwrap();
     assert!(matches!(
@@ -687,7 +708,11 @@ fn function_and_record_operators() {
         a.rt_apply(r, i(1)),
         Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
-    assert!(matches!(a.rt_apply(f, st("a")), Err(RtError::Decline(_))));
+    // TLC compares a string key with a function's integer keys and fails
+    assert!(matches!(
+        a.rt_apply(f, st("a")),
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
+    ));
     assert!(matches!(
         a.rt_apply(i(1), i(1)),
         Err(RtError::Tlc(OpFault::TypeMismatch { .. }))

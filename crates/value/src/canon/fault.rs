@@ -37,6 +37,15 @@ pub enum OpFault {
     },
     /// A record with a field twice, or a function graph with one key mapped to two values
     DuplicateKey { key: String },
+    /// Two values of kinds TLC never compares, whichever is the receiver
+    /// ([`super::Sorts::clash`])
+    KindClash {
+        /// What compared them
+        op: &'static str,
+        /// The values, as TLC prints them
+        a: String,
+        b: String,
+    },
 }
 
 impl fmt::Display for OpFault {
@@ -65,6 +74,9 @@ impl fmt::Display for OpFault {
                 write!(f, "{op} expects {expected}, but got {got}")
             }
             OpFault::DuplicateKey { key } => write!(f, "{key} is given twice"),
+            OpFault::KindClash { op, a, b } => {
+                write!(f, "attempted to {op} {a} with {b}, a value of another kind")
+            }
         }
     }
 }

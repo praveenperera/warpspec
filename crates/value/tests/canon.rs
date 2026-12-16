@@ -144,7 +144,13 @@ fn order_is_total_and_consistent_on_every_proven_pair() {
                     assert_eq!(a == Ordering::Equal, x == y, "{x} vs {y}");
                     answered += 1;
                 }
-                (Err(_), Err(_)) => {
+                (Err(a), Err(b)) => {
+                    // TLC's error, or a decline, whichever is the receiver
+                    assert_eq!(
+                        std::mem::discriminant(&a),
+                        std::mem::discriminant(&b),
+                        "{x} vs {y}"
+                    );
                     assert!(t.eq(x, y).is_err() && t.eq(y, x).is_err(), "{x} = {y}");
                     declined += 1;
                 }
@@ -338,11 +344,17 @@ fn tuples_records_and_other_functions_stay_apart_but_join_the_empty_function() {
     let empty = v.seq(vec![]);
     for (x, y) in [(&tup, &rec), (&tup, &fun), (&rec, &fun)] {
         assert!(
-            matches!(t.eq(x, y), Err(Decline::Incomparable { .. })),
+            matches!(
+                t.eq(x, y),
+                Err(CheckError::Decline(Decline::Incomparable { .. }))
+            ),
             "{x} = {y}"
         );
         assert!(
-            matches!(t.eq(y, x), Err(Decline::Incomparable { .. })),
+            matches!(
+                t.eq(y, x),
+                Err(CheckError::Decline(Decline::Incomparable { .. }))
+            ),
             "{y} = {x}"
         );
     }
@@ -458,4 +470,164 @@ fn a_name_table_keeps_ranks_fixed() {
     assert_eq!(made.rank(), 6);
     assert!(names.ranked("f", 3).is_ok());
     assert!(matches!(names.ranked("g", 7), Err(Decline::NameOrder(_))));
+}
+
+/// Booleans, integers and strings compare only within their kind, and TLC's sets and
+/// functions convert none of them, so a comparison across those kinds is TLC's error
+/// whichever is the receiver (checked against tla2tools.jar: `1 = "a"`, `"a" = 1`,
+/// `FALSE = 0`, `<<>> = 0`, `0 = {}`, `[a |-> 1] = 1`, `"ab" = <<"a", "b">>`)
+#[test]
+fn kinds_tlc_never_compares_are_its_error_whichever_is_the_receiver() {
+    let t = tree();
+    let v = V(&t);
+    let clash = |x: &CanonValue, y: &CanonValue| {
+        for (a, b) in [(x, y), (y, x)] {
+            for got in [t.eq(a, b).map(|_| ()), t.cmp(a, b).map(|_| ())] {
+                assert!(
+                    matches!(got, Err(CheckError::Tlc(OpFault::KindClash { .. }))),
+                    "{a} vs {b}: {got:?}"
+                );
+            }
+        }
+    };
+    let (one, a, fls) = (v.int(1), v.str("a"), t.bool(false));
+    let empty_seq = v.seq(vec![]);
+    let empty_set = v.set(vec![]);
+    for (x, y) in [
+        (&one, &a),
+        (&fls, &v.int(0)),
+        (&empty_seq, &v.int(0)),
+        (&v.int(0), &empty_set),
+        (&v.rec(vec![("a", v.int(1))]), &one),
+        (&v.str("ab"), &v.seq(vec![v.str("a"), v.str("b")])),
+        (&fls, &empty_set),
+    ] {
+        clash(x, y);
+    }
+    // a model value keeps the pair open: an untyped one compares with every value, and a
+    // typed one's comparison depends on its letter
+    assert_eq!(t.eq(&v.model("n"), &one), Ok(false));
+    assert!(matches!(
+        t.eq(&v.model("a_1"), &one),
+        Err(CheckError::Decline(Decline::Incomparable { .. }))
+    ));
+    // two kinds neither of which is a scalar may still answer for one receiver
+    assert!(matches!(
+        t.eq(&v.set(vec![one.clone()]), &v.seq(vec![one.clone()])),
+        Err(CheckError::Decline(Decline::Incomparable { .. }))
+    ));
+    // a nested clash is no error: `<<1, 2>> = <<2, "a">>` is FALSE at the first element
+    assert!(matches!(
+        t.eq(
+            &v.seq(vec![v.int(1), v.int(2)]),
+            &v.seq(vec![v.int(2), v.str("a")])
+        ),
+        Err(CheckError::Decline(_))
+    ));
+    // TLC searches a set it has not normalized in insertion order, so `1 \in {1, "a"}` is
+    // TRUE while `1 \in {"a", 1}` fails: a set of two kinds stays declined
+    assert!(matches!(
+        t.set(vec![one.clone(), a.clone()]),
+        Err(OpError::Decline(Decline::Mixed { .. }))
+    ));
+    // a member of another kind is compared with one of the set's: `"a" \in {1}` fails
+    assert!(matches!(
+        ops::mem::<_, OpError>(&t, &a, &v.set(vec![one.clone()])),
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+    // and so is a key of another kind looked up in a function: `(2 :> 1 @@ 5 :> 1)["a"]`
+    let f = v.fun(vec![(v.int(2), one.clone()), (v.int(5), one.clone())]);
+    for op in [
+        ops::apply::<_, OpError>(&t, &f, &a),
+        ops::except::<_, OpError>(&t, &f, &a, &one),
+    ] {
+        assert!(
+            matches!(op, Err(OpError::Tlc(OpFault::KindClash { .. }))),
+            "{op:?}"
+        );
+    }
+}
+
+/// TLC's EXCEPT fails on a tuple or record given a key of another kind, but on a function
+/// with the same graph compares the key with its own: an untyped model value, which compares
+/// with every key, and any key of the empty function leave that function as it is (checked
+/// against tla2tools.jar: `[(1 :> 1) EXCEPT ![mv] = 2]` passes, `[<<1>> EXCEPT ![mv] = 2]`
+/// fails), so those keys are declined on the canonical tuple and record
+#[test]
+fn except_declines_keys_whose_answer_depends_on_how_tlc_holds_the_function() {
+    let t = tree();
+    let v = V(&t);
+    let (one, two) = (v.int(1), v.int(2));
+    let tup = v.seq(vec![one.clone()]);
+    let rec = v.rec(vec![("a", one.clone())]);
+    let empty = v.seq(vec![]);
+    for (f, x) in [
+        (&tup, v.model("n")),
+        (&rec, v.model("n")),
+        (&empty, v.str("a")),
+        (&empty, v.model("n")),
+    ] {
+        let got = ops::except::<_, OpError>(&t, f, &x, &two);
+        assert!(
+            matches!(got, Err(OpError::Decline(Decline::Identity(_)))),
+            "[{f} EXCEPT ![{x}] = 2]: {got:?}"
+        );
+    }
+    // every form fails on a string key of a tuple, and none on an integer outside it
+    assert!(matches!(
+        ops::except::<_, OpError>(&t, &tup, &v.str("a"), &two),
+        Err(OpError::Tlc(OpFault::TypeMismatch { .. }))
+    ));
+    assert_eq!(
+        ops::except::<_, OpError>(&t, &empty, &one, &two),
+        Ok(empty.clone())
+    );
+    assert_eq!(
+        ops::except::<_, OpError>(&t, &tup, &one, &two),
+        Ok(v.seq(vec![two.clone()]))
+    );
+}
+
+/// A value, field name or collection of another store is declined before this store reads
+/// its sort or rank
+#[test]
+fn operands_of_another_store_are_declined() {
+    let (t, u) = (tree(), tree());
+    let (v, w) = (V(&t), V(&u));
+    let theirs = w.set(vec![w.int(1)]);
+    assert!(matches!(
+        ops::mem::<_, OpError>(&t, &v.int(1), &theirs),
+        Err(OpError::Decline(Decline::Layout(_)))
+    ));
+    let their_rec = w.rec(vec![("a", w.int(1))]);
+    let mine = v.rec(vec![("a", v.int(1))]);
+    let their_name = u.names().name("a");
+    assert!(matches!(
+        ops::field::<_, OpError>(&t, &mine, &their_name),
+        Err(OpError::Decline(Decline::Layout(_)))
+    ));
+    assert!(matches!(
+        ops::apply::<_, OpError>(&t, &their_rec, &v.str("a")),
+        Err(OpError::Decline(_))
+    ));
+    assert!(matches!(
+        CheckedFields::new(&t, vec![(their_name, v.int(1))]),
+        Err(CheckError::Decline(Decline::Layout(_)))
+    ));
+}
+
+/// The ranks a table takes from TLC's order stop at `i32::MAX`, leaving the ones above for the
+/// names the table makes itself
+#[test]
+fn given_ranks_leave_room_for_made_names() {
+    let names = NameTable::new(std::iter::empty());
+    assert!(matches!(
+        names.ranked("late", u32::MAX - 1),
+        Err(Decline::NameOrder(_))
+    ));
+    let top = names
+        .ranked("top", i32::MAX as u32)
+        .expect("TLC's highest rank");
+    let made = names.name("fresh");
+    assert!(made.rank() > top.rank());
 }

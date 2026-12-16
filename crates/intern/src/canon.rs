@@ -90,6 +90,10 @@ impl Store for InternArena {
     fn owns(&self, v: Handle) -> bool {
         self.try_get(v).is_some()
     }
+
+    fn owns_str(&self, s: &StrId) -> bool {
+        self.strs.try_get(s.0).is_some()
+    }
 }
 
 impl Build for InternArena {
@@ -148,13 +152,15 @@ impl InternArena {
         Read::model_type(self, &m)
     }
 
-    /// TLC's order on two values (`compareTo`), which sorts sets and decides `CHOOSE`
+    /// TLC's order on two values (`compareTo`), which sorts sets and decides `CHOOSE`: TLC's
+    /// error for values of kinds TLC never compares, declined where not otherwise proven
     pub fn rt_cmp(&self, a: Handle, b: Handle) -> Rt<Ordering> {
         Ok(canon::cmp(self, a, b)?)
     }
 
-    /// TLC's equality (`=`): TRUE or FALSE for comparable values, an error for values TLC
-    /// cannot compare, such as `1 = "a"`
+    /// TLC's equality (`=`): TRUE or FALSE for comparable values, TLC's error for values of
+    /// kinds TLC never compares, such as `1 = "a"`, and declined for others not proven
+    /// comparable, such as a record and a tuple
     pub fn rt_eq(&self, a: Handle, b: Handle) -> Rt<bool> {
         Ok(canon::eq(self, a, b)?)
     }

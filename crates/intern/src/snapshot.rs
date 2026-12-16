@@ -443,6 +443,10 @@ impl Store for Restored<'_, '_> {
     fn owns(&self, v: Handle) -> bool {
         self.found(v).is_some()
     }
+
+    fn owns_str(&self, s: &StrId) -> bool {
+        self.walk.arena.owns_str(s)
+    }
 }
 
 struct Out(Vec<u8>);

@@ -8,7 +8,7 @@ use warpspec_tlc_value::{
     Atom, Budget, Dom, Interner, Items, Lazy, LazySet, RuntimeClass, Value, cmp, eq,
 };
 use warpspec_value::canon::{
-    self, AdmissionError, Build, CanonValue, Decline, NameTable, OpError, OpFault, Tree,
+    self, AdmissionError, Build, CanonValue, CheckError, Decline, NameTable, OpError, OpFault, Tree,
 };
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
@@ -93,19 +93,31 @@ fn admissible(i: &Interner) -> Vec<Value> {
     ]
 }
 
-/// The reference's answer must be the core's wherever the core answers, and the core must
-/// decline wherever the reference raises TLC's error
+/// How the core met a comparison the reference made
+#[derive(Debug, PartialEq, Eq)]
+enum Met {
+    Answered,
+    Raised,
+    Declined,
+}
+
+/// The reference's answer must be the core's wherever the core answers, the reference must
+/// raise TLC's error wherever the core does, and the core may decline anything else
 fn agree<T: PartialEq + std::fmt::Debug>(
     what: &str,
     reference: Result<T, warpspec_value::Fault>,
-    core: Result<T, Decline>,
-) -> bool {
+    core: Result<T, CheckError>,
+) -> Met {
     match (reference, core) {
         (Ok(r), Ok(c)) => {
             assert_eq!(r, c, "{what}");
-            true
+            Met::Answered
         }
-        (_, Err(_)) => false,
+        (Err(_), Err(CheckError::Tlc(_))) => Met::Raised,
+        (Ok(r), Err(CheckError::Tlc(e))) => {
+            panic!("{what}: TLC answers {r:?}, the core raises {e}")
+        }
+        (_, Err(CheckError::Decline(_))) => Met::Declined,
         (Err(r), Ok(c)) => panic!("{what}: TLC raises {r}, the core answers {c:?}"),
     }
 }
@@ -130,7 +142,7 @@ fn admitted_values_order_as_the_object_model_does_for_both_receivers() {
     let t = tree();
     let vs = admissible(&i);
     let cs: Vec<CanonValue> = vs.iter().map(|v| v.to_canon(&i, &t, B).unwrap()).collect();
-    let (mut answered, mut declined) = (0, 0);
+    let (mut answered, mut raised, mut declined) = (0, 0, 0);
     for (x, cx) in vs.iter().zip(&cs) {
         for (y, cy) in vs.iter().zip(&cs) {
             let c = agree(&format!("{x} vs {y}"), cmp(x, y, B), t.cmp(cx, cy));
@@ -138,17 +150,24 @@ fn admitted_values_order_as_the_object_model_does_for_both_receivers() {
             // one proof decides both
             assert_eq!(c, e, "{x} vs {y}");
             match c {
-                true => answered += 1,
-                false => declined += 1,
+                Met::Answered => answered += 1,
+                Met::Raised => raised += 1,
+                Met::Declined => declined += 1,
             }
         }
     }
     assert!(answered > vs.len() * 4, "only {answered} pairs answered");
-    assert!(declined > vs.len(), "only {declined} pairs declined");
-    // a string and an integer are declined, never TLC's error
+    assert!(raised > vs.len(), "only {raised} pairs raised TLC's error");
+    assert!(declined > 0, "no pair declined");
+    // a string and an integer are TLC's error whichever is the receiver
     let one = Value::Int(1).to_canon(&i, &t, B).unwrap();
     let a = Value::Str(i.atom("a")).to_canon(&i, &t, B).unwrap();
-    assert!(matches!(t.cmp(&one, &a), Err(Decline::Incomparable { .. })));
+    for (x, y) in [(&one, &a), (&a, &one)] {
+        assert!(matches!(
+            t.cmp(x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+    }
 }
 
 #[test]

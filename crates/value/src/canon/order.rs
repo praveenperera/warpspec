@@ -6,13 +6,14 @@
 //! then the domains key by key, then the values. That order is defined here only on a
 //! [`ComparablePair`], whose sorts join ([`super::sort`]): there it is total, cannot fail,
 //! and is TLC's whichever operand is the receiver. Equality there is identity of the
-//! canonical forms. A pair whose sorts do not join is declined ([`Decline`]), never answered
-//! with TLC's error or a guess
+//! canonical forms. A pair whose sorts do not join is TLC's error when their kinds clash
+//! ([`super::Sorts::clash`]), and declined ([`Decline`]) otherwise, never answered with a
+//! guess
 
 use std::cmp::Ordering;
 
 use super::fmt::node_string;
-use super::{Decline, Node, Read, SortId, Store};
+use super::{CheckError, Decline, Node, OpFault, Read, SortId, Store};
 
 /// A function's graph viewed without building it: a sequence keys `1..n`, a record its field
 /// names
@@ -123,28 +124,26 @@ pub struct ComparablePair<'s, S: Store + ?Sized> {
 }
 
 impl<'s, S: Store + ?Sized> ComparablePair<'s, S> {
-    /// The pair `a`, `b`, or a decline naming `op` when their sorts do not join
+    /// The pair `a`, `b`; when their sorts do not join, TLC's error naming `op` if their
+    /// kinds clash, and a decline otherwise
     pub fn new(
         store: &'s S,
         op: &'static str,
         a: S::Ref<'s>,
         b: S::Ref<'s>,
-    ) -> Result<Self, Decline> {
+    ) -> Result<Self, CheckError> {
         if !store.owns(a) || !store.owns(b) {
-            return Err(Decline::Layout("a part of another store".into()));
+            return Err(Decline::Layout("a part of another store".into()).into());
         }
-        match store.sorts().join(store.sort(a), store.sort(b)) {
+        let (sa, sb) = (store.sort(a), store.sort(b));
+        match store.sorts().join(sa, sb) {
             Some(joined) => Ok(ComparablePair {
                 store,
                 a,
                 b,
                 joined,
             }),
-            None => Err(Decline::Incomparable {
-                op,
-                a: node_string(store, store.node(a)),
-                b: node_string(store, store.node(b)),
-            }),
+            None => Err(unjoined(store, op, (sa, a), (sb, b))),
         }
     }
 
@@ -165,20 +164,44 @@ impl<'s, S: Store + ?Sized> ComparablePair<'s, S> {
     }
 }
 
-/// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`; declined
-/// where the pair is not proven comparable
+/// Why two values whose sorts do not join have no comparison: TLC's error when their kinds
+/// clash, so TLC fails whichever is the receiver, and a decline otherwise
+fn unjoined<'s, S: Store + ?Sized>(
+    store: &'s S,
+    op: &'static str,
+    (sa, a): (SortId, S::Ref<'s>),
+    (sb, b): (SortId, S::Ref<'s>),
+) -> CheckError {
+    let (a, b) = (
+        node_string(store, store.node(a)),
+        node_string(store, store.node(b)),
+    );
+    if store.sorts().clash(sa, sb) {
+        CheckError::Tlc(OpFault::KindClash { op, a, b })
+    } else {
+        CheckError::Decline(Decline::Incomparable { op, a, b })
+    }
+}
+
+/// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`; TLC's
+/// error where their kinds clash and declined where the pair is otherwise not proven
+/// comparable
 pub fn cmp<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
-) -> Result<Ordering, Decline> {
+) -> Result<Ordering, CheckError> {
     Ok(ComparablePair::new(s, "compare", a, b)?.cmp())
 }
 
-/// TLC's equality (`=`) on `a` and `b`; declined where the pair is not proven comparable, such
-/// as `1 = "a"`, which TLC fails on, or a record and a tuple, which TLC fails on only as the
-/// record's comparison
-pub fn eq<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> Result<bool, Decline> {
+/// TLC's equality (`=`) on `a` and `b`: TLC's error where their kinds clash, such as
+/// `1 = "a"`, and declined where the pair is otherwise not proven comparable, such as a record
+/// and a tuple, which TLC fails on only as the record's comparison
+pub fn eq<'s, S: Store + ?Sized>(
+    s: &'s S,
+    a: S::Ref<'s>,
+    b: S::Ref<'s>,
+) -> Result<bool, CheckError> {
     if s.same(a, b) && s.owns(a) {
         return Ok(true);
     }
@@ -304,25 +327,24 @@ pub(crate) struct Probe<'s, S: Store + ?Sized> {
 }
 
 impl<'s, S: Store + ?Sized> Probe<'s, S> {
-    /// `x` as a probe of a collection whose members join to `members`, or a decline naming
-    /// `op` and the collection `of` when `x` is not comparable with them
+    /// `x` as a probe of a collection whose members join to `members`; when `x` is not
+    /// comparable with them, TLC's error naming `op` and the collection `of` if their kinds
+    /// clash, since TLC compares `x` with a member whatever form it holds the collection in,
+    /// and a decline otherwise
     pub(crate) fn new(
         store: &'s S,
         op: &'static str,
         x: S::Ref<'s>,
         members: SortId,
         of: S::Ref<'s>,
-    ) -> Result<Self, Decline> {
-        if !store.owns(x) {
-            return Err(Decline::Layout("a part of another store".into()));
+    ) -> Result<Self, CheckError> {
+        if !store.owns(x) || !store.owns(of) {
+            return Err(Decline::Layout("a part of another store".into()).into());
         }
-        match store.sorts().join(store.sort(x), members) {
+        let sx = store.sort(x);
+        match store.sorts().join(sx, members) {
             Some(_) => Ok(Probe { store, x }),
-            None => Err(Decline::Incomparable {
-                op,
-                a: node_string(store, store.node(x)),
-                b: node_string(store, store.node(of)),
-            }),
+            None => Err(unjoined(store, op, (sx, x), (members, of))),
         }
     }
 

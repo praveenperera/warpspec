@@ -10,8 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    Build, ComparablePair, Decline, Name, NameTable, Node, OpError, Read, ResourceStop, Sealed,
-    SortId, Sorts, Store, TableId, ops, write_tlc,
+    Build, CheckError, ComparablePair, Decline, Name, NameTable, Node, OpError, Read, ResourceStop,
+    Sealed, SortId, Sorts, Store, TableId, ops, write_tlc,
 };
 
 /// An immutable canonical value that owns its parts: the form the compiler sees a constant in
@@ -231,13 +231,15 @@ impl Tree {
         ops::function(self, graph)
     }
 
-    /// TLC's order on `a` and `b`, declined where they are not proven comparable
-    pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, Decline> {
+    /// TLC's order on `a` and `b`: TLC's error where their kinds clash, declined where they
+    /// are otherwise not proven comparable
+    pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, CheckError> {
         Ok(ComparablePair::new(self, "compare", a, b)?.cmp())
     }
 
-    /// TLC's equality on `a` and `b`, declined where they are not proven comparable
-    pub fn eq(&self, a: &CanonValue, b: &CanonValue) -> Result<bool, Decline> {
+    /// TLC's equality on `a` and `b`: TLC's error where their kinds clash, declined where
+    /// they are otherwise not proven comparable
+    pub fn eq(&self, a: &CanonValue, b: &CanonValue) -> Result<bool, CheckError> {
         Ok(ComparablePair::new(self, "check equality of", a, b)?.eq())
     }
 }
@@ -309,6 +311,10 @@ impl Store for Tree {
 
     fn owns<'s>(&'s self, v: &'s CanonValue) -> bool {
         v.0.store == self.names.id()
+    }
+
+    fn owns_str(&self, s: &Name) -> bool {
+        s.table() == self.names.id()
     }
 }
 

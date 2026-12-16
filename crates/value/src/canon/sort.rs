@@ -306,6 +306,30 @@ impl Sorts {
         self.join(a, b).is_some()
     }
 
+    /// Whether TLC fails comparing a value of sort `a` with one of sort `b` whichever is the
+    /// receiver: they are of two kinds and one is a Boolean, integer or string. TLC's classes
+    /// for those compare only within their kind, and its sets and functions convert neither,
+    /// so `1 = "a"`, `"a" = 1`, `{} = 0` and `<<>> = 0` all fail. A model value keeps the
+    /// pair open, as a typed one's comparison depends on its letter
+    pub fn clash(&self, a: SortId, b: SortId) -> bool {
+        /// The kind TLC's class of a value of this sort has, none for a model value
+        fn kind(s: &Sort) -> Option<u8> {
+            match s {
+                Sort::Never | Sort::Model(_) => None,
+                Sort::Bool => Some(0),
+                Sort::Int => Some(1),
+                Sort::Str => Some(2),
+                Sort::Set(_) => Some(3),
+                Sort::Fcn(_) => Some(4),
+            }
+        }
+        let t = self.read();
+        match (kind(&t.sorts[a.0 as usize]), kind(&t.sorts[b.0 as usize])) {
+            (Some(x), Some(y)) => x != y && x.min(y) <= 2,
+            _ => false,
+        }
+    }
+
     /// The join of every sort in `sorts`, or `None` when two of them do not join
     pub fn join_all(&self, sorts: impl IntoIterator<Item = SortId>) -> Option<SortId> {
         let mut acc = SortId::NEVER;

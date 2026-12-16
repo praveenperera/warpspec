@@ -7,7 +7,7 @@
 use std::fmt;
 
 use warpspec_value::ResourceStop;
-use warpspec_value::canon::{Decline, OpError, OpFault};
+use warpspec_value::canon::{CheckError, Decline, OpError, OpFault};
 
 /// A runtime error: an evaluation error TLC also reports, an answer the value core does not
 /// prove, a limit of the arena, or a C callback's failure
@@ -42,6 +42,12 @@ impl From<Decline> for RtError {
 impl From<ResourceStop> for RtError {
     fn from(s: ResourceStop) -> Self {
         RtError::Stop(s)
+    }
+}
+
+impl From<CheckError> for RtError {
+    fn from(e: CheckError) -> Self {
+        OpError::from(e).into()
     }
 }
 
@@ -132,7 +138,9 @@ impl RtError {
             RtError::Tlc(OpFault::EmptySeq { .. }) => RtStatus::EmptySeq,
             RtError::Tlc(OpFault::ChooseEmpty) => RtStatus::ChooseEmpty,
             RtError::Tlc(OpFault::NotInDomain { .. }) => RtStatus::NotInDomain,
-            RtError::Tlc(OpFault::TypeMismatch { .. }) => RtStatus::TypeMismatch,
+            RtError::Tlc(OpFault::TypeMismatch { .. } | OpFault::KindClash { .. }) => {
+                RtStatus::TypeMismatch
+            }
             RtError::Tlc(OpFault::DuplicateKey { .. }) => RtStatus::DuplicateKey,
             RtError::Decline(_) => RtStatus::Declined,
             // the arena holds every value it is asked for until a table fills, so a value it

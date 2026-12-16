@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Decline;
 
+/// The highest rank [`NameTable::ranked`] takes: TLC's `UniqueString` table numbers its
+/// strings with Java `int`s, so none passes `i32::MAX`, and the ranks above it stay free for
+/// the names a table makes itself
+const GIVEN_RANKS: u32 = i32::MAX as u32;
+
 /// Which table a name belongs to
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TableId(u64);
@@ -173,9 +178,9 @@ impl NameTable {
                 "{text:?} ranks {rank}, past a name this table made at rank {made}"
             )));
         }
-        if rank == u32::MAX {
+        if rank > GIVEN_RANKS {
             return Err(Decline::NameOrder(format!(
-                "{text:?} ranks past every rank a table holds"
+                "{text:?} ranks {rank}, past every rank TLC gives a name"
             )));
         }
         Ok(self.append(&mut names, text, rank))

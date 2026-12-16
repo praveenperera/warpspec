@@ -9,6 +9,7 @@
 //! in the store the collection was checked against, through the store's sealed constructors
 
 use std::cmp::Ordering;
+use std::fmt;
 
 use super::order::cmp_proven;
 use super::{Build, Decline, Node, OpFault, Read, ResourceStop, SortId, Store, to_tlc_string};
@@ -184,18 +185,48 @@ pub struct CheckedFields<'s, S: Store + ?Sized> {
     sort: SortId,
 }
 
-/// Why parts make no record or function: a field name or key given twice with two values,
-/// which TLC raises too, or parts this core declines
+/// Why parts make no record or function, or two values no comparison: an error TLC raises
+/// too, such as a field name given twice or a comparison of kinds TLC never compares, or
+/// parts this core declines
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckError {
     Tlc(OpFault),
     Decline(Decline),
 }
 
+impl From<Decline> for CheckError {
+    fn from(d: Decline) -> Self {
+        CheckError::Decline(d)
+    }
+}
+
+impl fmt::Display for CheckError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            CheckError::Tlc(e) => e.fmt(f),
+            CheckError::Decline(d) => d.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CheckError {}
+
+/// Declines fields named by another store's strings, which this store cannot rank
+fn foreign_name<S: Store + ?Sized>(
+    store: &S,
+    fields: &[(S::Str, S::Child)],
+) -> Result<(), Decline> {
+    match fields.iter().all(|(n, _)| store.owns_str(n)) {
+        true => Ok(()),
+        false => Err(Decline::Layout("a field name of another store".into())),
+    }
+}
+
 impl<'s, S: Store + ?Sized> CheckedFields<'s, S> {
     /// The record of `fields`, in any order, sorted by name; a name given twice is TLC's
     /// error. No fields make no record: the function on `{}` is `<<>>`
     pub fn new(store: &'s S, mut fields: Vec<(S::Str, S::Child)>) -> Result<Self, CheckError> {
+        foreign_name(store, &fields)?;
         fields.sort_by(|a, b| store.str_cmp(&a.0, &b.0));
         if let Some(w) = fields.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(CheckError::Tlc(OpFault::DuplicateKey {
@@ -208,6 +239,7 @@ impl<'s, S: Store + ?Sized> CheckedFields<'s, S> {
     /// The record of `fields` as a store lists them, strictly by name in TLC's order:
     /// declined otherwise
     pub fn sorted(store: &'s S, fields: Vec<(S::Str, S::Child)>) -> Result<Self, Decline> {
+        foreign_name(store, &fields)?;
         if let Some(w) = fields
             .windows(2)
             .find(|w| store.str_cmp(&w[0].0, &w[1].0) != Ordering::Less)

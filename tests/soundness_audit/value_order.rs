@@ -499,6 +499,58 @@ Inv == {inv}
     }
 }
 
+/// The generated code may meet an arena comparison TLC never makes: on a key whose domain bit
+/// it then masks, or on the placeholder a failed operation leaves before that failure is
+/// raised. Such a comparison must leave TLC's verdict alone, and a comparison of kinds TLC
+/// never compares, such as a function against a string, is TLC's error on every backend.
+/// Each case holds TLC 2026.11.28's answer (`-workers 1`)
+#[test]
+fn a_comparison_tlc_never_makes_keeps_its_verdict() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let passed = Tlc::Passed((6, 6, 3));
+    let trace = [json!({"n": 0, "s": []}), json!({"n": 1, "s": [{"2": 1}]})];
+    let cases = [
+        // `n` is never 1, so TLC never compares `s` with the domain key's `0`
+        (
+            r"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE n, s, m
+Init == n \in {0, 2} /\ m = 0 /\ s = {}
+Next == m < 2 /\ m' = m + 1 /\ n' = (IF n = 0 THEN 2 ELSE 0) /\ s' = {s}
+Inv == [(<<1, 0>> :> 5) EXCEPT ![<<n, s>>] = 6] = (<<1, 0>> :> 5)
+====",
+            passed,
+        ),
+        // where `b` holds, `0` is no key of `f`, so TLC never compares `"a"` with it
+        (
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE b, f, s, m
+Init == b \in {TRUE, FALSE} /\ f = (IF b THEN ("a" :> 1) ELSE (0 :> 1)) /\ m = 0 /\ s = {}
+Next == m < 2 /\ m' = m + 1 /\ b' = b /\ f' = f /\ s' = s \cup {("a" :> s)}
+Inv == b => \A g \in s : \A k \in DOMAIN g : [f EXCEPT ![k] = 3]["a"] = 3
+===="#,
+            passed,
+        ),
+        // a function against a string fails whichever is the receiver
+        (
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE s, n
+Init == s = {} /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ s' = s \cup {((n + 2) :> 1)}
+Inv == \A f \in s : f # "a"
+===="#,
+            Tlc::InvEvaluation(&trace),
+        ),
+    ];
+    for (tla, want) in &cases {
+        for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+            assert_report(&format!("{run:?} {tla}"), code, v, want);
+        }
+    }
+}
+
 /// `SetOfFcnsValue.member` asks the required domain whether it equals the domain of a function
 /// it lists, so a record there stops on a tuple key while a tuple there is only unequal to a
 /// record key. Each case holds TLC 2026.11.28's answer (`-workers 1`); a domain whose members

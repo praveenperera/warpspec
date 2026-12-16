@@ -252,7 +252,9 @@ pub fn expect(got: Rt<u32>, want: u32) {
 
 /// The value as a pair with success, the placeholder `fail` on an error. The pair cannot
 /// say whether the error is TLC's, so the arena keeps one that is not for the run to read
-/// ([`InternArena::unanswered`])
+/// ([`InternArena::unanswered`]). A handle's placeholder is FALSE, which clashes with every
+/// value of another kind, so an operation the generated code runs on it before raising this
+/// failure meets TLC's error, not a decline
 #[inline]
 fn ok<T>(a: &InternArena, r: Rt<T>, fail: T) -> (T, bool) {
     match r {

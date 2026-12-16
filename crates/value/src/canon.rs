@@ -125,6 +125,9 @@ pub trait Store: Read {
     /// Whether `v` is a value of this store, as far as the store can tell: a value of another
     /// store has sorts and names this one does not rank
     fn owns<'s>(&'s self, v: Self::Ref<'s>) -> bool;
+
+    /// Whether `s` is a string or field name of this store, which ranks it
+    fn owns_str(&self, s: &Self::Str) -> bool;
 }
 
 /// A [`Store`] that can hold new values, which TLC's operators build

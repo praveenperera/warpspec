@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use warpspec_value::canon::{CanonValue, NameTable, OpError, Tree, ops};
+use warpspec_value::canon::{CanonValue, CheckError, NameTable, OpError, Tree, ops};
 
 use warpspec_intern::gm::Lazy as InternLazy;
 use warpspec_intern::{DynVal, Handle, InternArena, NameOrder, RtError};
@@ -15,8 +15,8 @@ use warpspec_tlc_value::{Budget, Dom, Lazy, LazySet, Value, cmp, eq, member};
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
 
-/// The reference's answer must be the core's wherever the core answers, and the core must
-/// decline wherever the reference raises TLC's error
+/// The reference's answer must be the core's wherever the core answers, the reference must
+/// raise TLC's error wherever the core does, and the core may decline anything else
 fn agree<T: PartialEq + std::fmt::Debug>(
     what: &str,
     reference: Result<T, warpspec_value::Fault>,
@@ -27,7 +27,7 @@ fn agree<T: PartialEq + std::fmt::Debug>(
             assert_eq!(r, c, "{what}");
             true
         }
-        (_, Err(RtError::Decline(_))) => false,
+        (Err(_), Err(RtError::Tlc(_))) | (_, Err(RtError::Decline(_))) => false,
         (r, c) => panic!("{what}: reference {r:?}, core {c:?}"),
     }
 }
@@ -284,9 +284,10 @@ fn canonical_values_print_and_compare_as_the_arena_does() {
                     assert_eq!(tree.eq(x, y), Ok(a == Ordering::Equal), "{x} = {y}");
                     compared += 1;
                 }
-                (Err(_), Err(RtError::Decline(_))) => {
+                (Err(CheckError::Decline(_)), Err(RtError::Decline(_))) => {
                     assert!(tree.eq(x, y).is_err(), "{x} = {y}");
                 }
+                (Err(CheckError::Tlc(a)), Err(RtError::Tlc(b))) => assert_eq!(a, b, "{x} vs {y}"),
                 (a, b) => panic!("{x} vs {y}: canonical {a:?}, arena {b:?}"),
             }
         }

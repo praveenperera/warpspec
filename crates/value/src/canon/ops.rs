@@ -28,7 +28,7 @@ pub trait OpErr: From<OpFault> + From<Decline> + From<ResourceStop> {}
 
 impl<E: From<OpFault> + From<Decline> + From<ResourceStop>> OpErr for E {}
 
-fn checked<E: OpErr>(e: CheckError) -> E {
+fn checked<E: From<OpFault> + From<Decline>>(e: CheckError) -> E {
     match e {
         CheckError::Tlc(f) => f.into(),
         CheckError::Decline(d) => d.into(),
@@ -106,16 +106,31 @@ fn as_str<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Option<&'s str> {
     }
 }
 
-/// The sort the members of set `v` join to
-fn elem_sort<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> SortId {
-    s.sorts()
+/// The sort set `v`'s members join to; declined for a set of another store, whose sort is no
+/// id in this store's table
+fn elem_sort<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<SortId, Decline> {
+    if !s.owns(v) {
+        return Err(foreign());
+    }
+    Ok(s.sorts()
         .elem(s.sort(v))
-        .expect("a set's sort is a set sort")
+        .expect("a set's sort is a set sort"))
 }
 
-/// The sort the keys of function `f` join to
-fn key_sort<'s, S: Store + ?Sized>(s: &'s S, f: S::Ref<'s>, g: Fcn<'s, S>) -> SortId {
-    match g {
+fn foreign() -> Decline {
+    Decline::Layout("a part of another store".into())
+}
+
+/// The sort the keys of function `f` join to; declined for a function of another store
+fn key_sort<'s, S: Store + ?Sized>(
+    s: &'s S,
+    f: S::Ref<'s>,
+    g: Fcn<'s, S>,
+) -> Result<SortId, Decline> {
+    if !s.owns(f) {
+        return Err(foreign());
+    }
+    Ok(match g {
         _ if g.is_empty() => SortId::NEVER,
         Fcn::Seq(_) => SortId::INT,
         Fcn::Rec(_) => SortId::STR,
@@ -123,7 +138,7 @@ fn key_sort<'s, S: Store + ?Sized>(s: &'s S, f: S::Ref<'s>, g: Fcn<'s, S>) -> So
             .sorts()
             .fun_key(s.sort(f))
             .expect("a graph's sort is a function sort"),
-    }
+    })
 }
 
 /// An integer, refused outside TLC's 32-bit range
@@ -340,7 +355,8 @@ pub fn mem<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     if xs.is_empty() {
         return Ok(false);
     }
-    let probe = Probe::new(s, "test membership of", x, elem_sort(s, set), set)?;
+    let probe =
+        Probe::new(s, "test membership of", x, elem_sort(s, set)?, set).map_err(checked::<E>)?;
     Ok(probe.search(xs.len(), |i| s.child(&xs[i])).is_ok())
 }
 
@@ -362,7 +378,7 @@ fn merge<'s, S: Build + ?Sized, E: OpErr>(
     let (xs, ys) = (set_members(s, a, op)?, set_members(s, b, op)?);
     if !xs.is_empty() && !ys.is_empty() {
         // every member of one is compared with members of the other
-        super::ComparablePair::new(s, op, a, b)?;
+        super::ComparablePair::new(s, op, a, b).map_err(checked::<E>)?;
     }
     let mut out = Vec::with_capacity(xs.len() + ys.len());
     // whether the result is `a`: every member of `a` kept and none only of `b`
@@ -470,9 +486,10 @@ pub fn is_subseteq<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
         return Ok(false);
     }
     // member by member even when `a` is larger, as TLC tests it
-    super::ComparablePair::new(s, "test inclusion of", a, b)?;
+    super::ComparablePair::new(s, "test inclusion of", a, b).map_err(checked::<E>)?;
     for x in xs {
-        let probe = Probe::new(s, "\\subseteq", s.child(x), elem_sort(s, b), b)?;
+        let probe =
+            Probe::new(s, "\\subseteq", s.child(x), elem_sort(s, b)?, b).map_err(checked::<E>)?;
         if probe.search(ys.len(), |i| s.child(&ys[i])).is_err() {
             return Ok(false);
         }
@@ -619,6 +636,9 @@ fn find<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     x: S::Ref<'s>,
     op: &'static str,
 ) -> Result<Option<usize>, E> {
+    if !s.owns(f) || !s.owns(x) {
+        return Err(foreign().into());
+    }
     let wrong = |expected| OpFault::TypeMismatch {
         op,
         expected,
@@ -635,7 +655,7 @@ fn find<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
             _ => Err(wrong("a string argument for a record").into()),
         },
         Fcn::Fun(kv) => {
-            let probe = Probe::new(s, op, x, key_sort(s, f, g), f)?;
+            let probe = Probe::new(s, op, x, key_sort(s, f, g)?, f).map_err(checked::<E>)?;
             Ok(probe.search(kv.len(), |i| s.child(&kv[i].0)).ok())
         }
     }
@@ -665,6 +685,9 @@ pub fn field<'s, S: Build + ?Sized, E: OpErr>(
     r: S::Ref<'s>,
     name: &S::Str,
 ) -> Result<S::Child, E> {
+    if !s.owns(r) || !s.owns_str(name) {
+        return Err(foreign().into());
+    }
     match s.node(r) {
         // the receiver's kind is checked before the name is made a value, so a full store
         // reports the receiver's error rather than running out of room
@@ -698,6 +721,23 @@ pub fn except<'s, S: Build + ?Sized, E: OpErr>(
     v: S::Ref<'s>,
 ) -> Result<S::Child, E> {
     let g = fcn(s, f, "EXCEPT")?;
+    // TLC's EXCEPT on a tuple or record fails on a key of another kind, while on a function
+    // with the same graph it compares the key with its own and leaves the function as it
+    // is: the answers part for a model value, which every key compares with, and for any
+    // key of the empty function. Which form TLC holds is no part of the value
+    let open = match (g, s.node(x)) {
+        (Fcn::Fun(_), _) | (_, Node::Int(_)) => false,
+        (_, Node::Model(_)) => true,
+        (g, _) => g.is_empty(),
+    };
+    if open {
+        return Err(Decline::Identity(format!(
+            "[{} EXCEPT ![{}] = ...] fails on a tuple or record but not on a function",
+            to_tlc_string(s, f),
+            to_tlc_string(s, x)
+        ))
+        .into());
+    }
     let Some(i) = find::<S, E>(s, f, g, x, "EXCEPT")? else {
         return Ok(s.own(f));
     };
@@ -718,7 +758,7 @@ pub fn except<'s, S: Build + ?Sized, E: OpErr>(
         Fcn::Fun(kv) => {
             let mut out = kv.to_vec();
             out[i].1 = s.own(v);
-            Ok(Function::ordered(s, out, key_sort(s, f, g))?.build()?)
+            Ok(Function::ordered(s, out, key_sort(s, f, g)?)?.build()?)
         }
     }
 }
@@ -737,7 +777,7 @@ pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
     if a.is_empty() {
         return Ok(s.own(g));
     }
-    let key = match s.sorts().join(key_sort(s, f, a), key_sort(s, g, b)) {
+    let key = match s.sorts().join(key_sort(s, f, a)?, key_sort(s, g, b)?) {
         Some(k) => k,
         None => {
             return Err(Decline::Incomparable {

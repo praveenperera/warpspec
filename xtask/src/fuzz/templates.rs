@@ -2586,6 +2586,40 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
             features,
         };
     }
+    if rng.chance(1, 10) {
+        features.insert("arena_comparison");
+        // `s` is held in the compiled models' interned arena, which may meet a comparison TLC
+        // never makes, on a key whose domain bit is masked or on what a failed CHOOSE leaves;
+        // a function against a string is TLC's error whichever is the receiver
+        let (next, inv) = rng.pick(&[
+            (
+                r"s' = {s}",
+                r"[(<<1, 0>> :> 5) EXCEPT ![<<x, s>>] = 6] = (<<1, 0>> :> 5)",
+            ),
+            (
+                r"s' = s \cup {(x :> 1)}",
+                r#"\A f \in s : f # "a""#,
+            ),
+            (
+                r"s' = s \cup {(x :> 1)}",
+                r"x = 2 => (CHOOSE f \in s : f \in Nat) = 0",
+            ),
+            (
+                r"s' = s \cup {((x + 1) :> 1)}",
+                r"\A f \in s : \A k \in DOMAIN f : [f EXCEPT ![k] = 2][k] = 2",
+            ),
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE x, s\nInit == x \\in {{0, 2}} /\\ s = {{}}\nNext == x < 4 /\\ x' = x + 1 /\\ {next}\nInv == {inv}\n"
+                ),
+            ),
+            cfg: cfg(&[], &["Inv".to_string()], "", false),
+            features,
+        };
+    }
     let steps = rng.range(2, 4);
     let (init, init_feature) = match rng.below(4) {
         0 => ("{}", "init_empty"),
@@ -3631,6 +3665,7 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "arena_comparison",
                     "function_membership",
                     "variant_domain",
                     "guarded_filter",

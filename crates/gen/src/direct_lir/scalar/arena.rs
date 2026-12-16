@@ -112,7 +112,13 @@ impl Values {
                         A::RecOfVec.sig().1,
                         index.lt(Val::u64(arms.len() as u64))?,
                         |_| Val::arena(A::RecOfVec, vec![buf.get()]),
-                        |_| Ok(Val::tuple(vec![Val::u32(0), Val::bool(false)])),
+                        // a failed operation leaves FALSE, as `gm` does
+                        |_| {
+                            Ok(Val::tuple(vec![
+                                Val::arena(A::Boolean, vec![Val::bool(false)])?,
+                                Val::bool(false),
+                            ]))
+                        },
                     );
                 }
                 Collection::Record(xs) | Collection::Function(xs) => {
@@ -265,7 +271,9 @@ impl Values {
         let (result, ok) = match fold {
             Fold::Choose => {
                 let ok = acc.get().ne(Val::u32(u32::MAX))?;
-                (Val::select(ok.clone(), acc.get(), Val::u32(0))?, ok)
+                // no witness leaves FALSE, the placeholder every failed operation leaves
+                let fls = Val::arena(A::Boolean, vec![Val::bool(false)])?;
+                (Val::select(ok.clone(), acc.get(), fls)?, ok)
             }
             Fold::Filter | Fold::Map | Fold::Fun | Fold::Select => {
                 let op = match fold {
