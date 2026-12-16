@@ -35,3 +35,25 @@ object-model = [
 
 [dev-dependencies]
 tempfile = "3"
+
+# the integration tests drive the object model; the core alone builds and tests without them
+
+[[test]]
+name = "canon"
+required-features = ["object-model"]
+
+[[test]]
+name = "fault_provenance"
+required-features = ["object-model"]
+
+[[test]]
+name = "obligations"
+required-features = ["object-model"]
+
+[[test]]
+name = "order_agreement"
+required-features = ["object-model"]
+
+[[test]]
+name = "runtime"
+required-features = ["object-model"]
