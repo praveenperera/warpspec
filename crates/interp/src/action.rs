@@ -418,7 +418,7 @@ pub(crate) fn compose_states<'p>(
     env: &Env<'p>,
     s: St<'_>,
 ) -> R<Vec<Vec<Option<Value>>>> {
-    let mut t_buf = vec![None; m.prog.vars.len()];
+    let mut t_buf = vec![None; m.prog.hir.vars.len()];
     let mut iss = Vec::new();
     let mut sink = Sink::Collect(&mut iss);
     let mut e = Enum {
@@ -494,7 +494,7 @@ pub(crate) fn witnesses<'p>(
     found: &mut dyn FnMut(St<'_>) -> R<bool>,
 ) -> R<()> {
     // the variables an instance's ENABLED primes apart follow the state's own
-    let mut next = vec![None; m.prog.vars.len() + m.prog.fresh.len()];
+    let mut next = vec![None; m.prog.hir.vars.len() + m.prog.hir.fresh.len()];
     let mut e = Enum {
         m,
         s,
@@ -529,7 +529,7 @@ pub(crate) fn witnesses_changed<'p>(
     s: St<'_>,
 ) -> R<bool> {
     let mut found = false;
-    let mut next = vec![None; m.prog.vars.len() + m.prog.fresh.len()];
+    let mut next = vec![None; m.prog.hir.vars.len() + m.prog.hir.fresh.len()];
     let mut on_found = |_: St<'_>| -> R<bool> {
         found = true;
         Ok(false)
@@ -735,7 +735,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 _ => None,
             },
             ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.ops[id.index()];
+                let op = &self.m.prog.hir.ops[*id];
                 match self.lambda_of(&op.body, &None, fuel + 1)? {
                     Some((_, body, _)) if self.m.kept(*id) && may_fork(body) => {
                         return Err(Fault::unsupported(format!(
@@ -760,7 +760,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let _g = self.m.enter()?;
         match &e.kind {
             ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.ops[id.index()];
+                let op = &self.m.prog.hir.ops[*id];
                 if op.params.is_empty() && !self.m.kept(*id) {
                     return self.resolve_alias(&op.body, None);
                 }
@@ -775,7 +775,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         return self.resolve_alias(&d.body, Some(frame.clone()));
                     }
                     Binding::Op(Closure::Global(id)) => {
-                        let op = &self.m.prog.ops[id.index()];
+                        let op = &self.m.prog.hir.ops[*id];
                         if op.params.is_empty() && !self.m.kept(*id) {
                             return self.resolve_alias(&op.body, None);
                         }
@@ -846,7 +846,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 .find_map(|(x, s)| find(x, s.as_ref()?, e))
         }
         let prog = self.m.prog;
-        let root = prog.init.as_ref()?;
+        let root = prog.plan.init.as_ref()?;
         let parts = match &root.kind {
             ExprKind::And(xs) if prog.init_sources.len() > 1 => xs.as_slice(),
             _ => std::slice::from_ref(root),
@@ -856,7 +856,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .zip(&prog.init_sources)
             .find_map(|(part, source)| {
                 let body = match &part.kind {
-                    ExprKind::Call(id, _) => &prog.ops[id.index()].body,
+                    ExprKind::Call(id, _) => &prog.hir.ops[*id].body,
                     _ => part,
                 };
                 find(body, source, e)
@@ -1007,7 +1007,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| v.is_none())
-                .map(|(j, _)| self.m.prog.vars[j].as_str())
+                .map(|(j, _)| self.m.prog.hir.vars[j].as_str())
                 .collect();
             self.partial = Some(Partial {
                 vars: self.next.clone(),
@@ -1153,7 +1153,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         self.go(&d.body, &fenv, k, act)
                     }
                     Binding::Op(Closure::Global(id))
-                        if self.m.prog.ops[id.index()].params.is_empty() =>
+                        if self.m.prog.hir.ops[*id].params.is_empty() =>
                     {
                         self.call(*id, &[], env, k, act)
                     }
@@ -1399,7 +1399,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let op = &self.m.prog.ops[id.index()];
+        let op = &self.m.prog.hir.ops[id];
         if op.params.is_empty() {
             return self.go(&op.body, &None, k, act);
         }

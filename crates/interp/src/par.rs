@@ -60,7 +60,7 @@ pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -
     {
         return false;
     }
-    if has_live && (prog.view.is_some() || prog.live_runtime) {
+    if has_live && (prog.plan.view.is_some() || prog.live_runtime) {
         return false;
     }
     if limits
@@ -77,10 +77,11 @@ pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -
 
 /// Whether any invariant expression reaches `TLCGet("level")`.
 pub(crate) fn inv_uses_level(prog: &Program) -> bool {
-    let op_hit = ops_reaching_pred(&prog.ops, &|e| {
+    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), &|e| {
         matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
     });
-    prog.invariants
+    prog.plan
+        .invariants
         .iter()
         .map(|(_, e)| e)
         .chain(
@@ -114,17 +115,17 @@ fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
 
 fn search_uses_impure(prog: &Program) -> bool {
     let pred = |e: &Expr| is_impure_expr(prog, e);
-    let op_hit = ops_reaching_pred(&prog.ops, &pred);
+    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), &pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
-    prog.init.iter().any(check_expr)
-        || check_expr(&prog.next)
-        || prog.invariants.iter().any(|(_, e)| check_expr(e))
+    prog.plan.init.iter().any(check_expr)
+        || check_expr(&prog.plan.next)
+        || prog.plan.invariants.iter().any(|(_, e)| check_expr(e))
         || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
-        || prog.constraints.iter().any(check_expr)
-        || prog.action_constraints.iter().any(check_expr)
-        || prog.view.iter().any(check_expr)
-        || prog.symmetry.iter().any(check_expr)
-        || prog.fairness.iter().any(check_expr)
+        || prog.plan.constraints.iter().any(check_expr)
+        || prog.plan.action_constraints.iter().any(check_expr)
+        || prog.plan.view.iter().any(check_expr)
+        || prog.plan.symmetry.iter().any(check_expr)
+        || prog.plan.fairness.iter().any(check_expr)
 }
 
 fn ops_reaching_pred(
@@ -2043,7 +2044,7 @@ impl ParPool {
                 let vars = decode_state(
                     &buf[range],
                     None,
-                    prog.vars.len(),
+                    prog.hir.vars.len(),
                     &self.base_atoms,
                     &prog.interner,
                     m.budget(),
@@ -2188,7 +2189,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
             m.made_models_order.borrow_mut().push(mv.clone());
         }
     }
-    let perms = match &prog.symmetry {
+    let perms = match &prog.plan.symmetry {
         Some(e) => match permutations_of(&m, e) {
             Ok(p) => p,
             Err(_) => {
@@ -2223,7 +2224,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     mark_init(&shared, false);
 
     let mut local_epoch = 0u64;
-    let mut buf = vec![None; prog.vars.len()];
+    let mut buf = vec![None; prog.hir.vars.len()];
 
     loop {
         let job = {
@@ -2479,10 +2480,10 @@ fn worker_judge<'a>(
             Err(why) => return Ok(WorkerInModel::NotBoolean(Pruner::Constraint, why)),
         }
     }
-    if !prog.action_constraints.is_empty() {
+    if !prog.plan.action_constraints.is_empty() {
         m.level.set(level.saturating_sub(1));
         let cx = Ctx::succ(Some(s), t);
-        for c in &prog.action_constraints {
+        for c in &prog.plan.action_constraints {
             match m
                 .eval(c, &None, &cx)
                 .map_err(|f| (Pruner::ActionConstraint, f))?
@@ -2528,7 +2529,7 @@ fn worker_derived_key<'a>(
     // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable even
     // under VIEW, which normalizes (sorts) any unsorted `SetEnumValue`
     t.iter().try_for_each(check_unsorted)?;
-    if let Some(v) = &prog.view
+    if let Some(v) = &prog.plan.view
         && perms.is_empty()
     {
         m.level.set(level);
@@ -2543,7 +2544,7 @@ fn worker_derived_key<'a>(
     t.iter().try_for_each(check_fp)?;
     if perms.is_empty() {
         if t.iter().any(Value::needs_fingerprint_norm) {
-            let mut norm = Vec::with_capacity(prog.vars.len());
+            let mut norm = Vec::with_capacity(prog.hir.vars.len());
             for v in t.iter() {
                 let nv = v.clone().normalized_for_fingerprint(budget)?;
                 check_fp(&nv)?;
@@ -2557,7 +2558,7 @@ fn worker_derived_key<'a>(
         return Ok((None, None, t.hash64()));
     }
     let built = if t.iter().any(Value::needs_fingerprint_norm) {
-        let mut norm = Vec::with_capacity(prog.vars.len());
+        let mut norm = Vec::with_capacity(prog.hir.vars.len());
         for v in t.iter() {
             let nv = v.clone().normalized_for_fingerprint(budget)?;
             check_fp(&nv)?;
@@ -2568,7 +2569,7 @@ fn worker_derived_key<'a>(
         t.to_list()
     };
     let orbit = min_orbit(&built, perms, budget)?;
-    if let Some(v) = &prog.view {
+    if let Some(v) = &prog.plan.view {
         check_view_symmetry_order(prog, &built, &orbit)?;
         m.level.set(if orbit.changed { 1 } else { level });
         let key_res = m
@@ -2683,7 +2684,7 @@ fn expand_one_parent<'p>(
     let s = match decode_state(
         parent_wire,
         None,
-        prog.vars.len(),
+        prog.hir.vars.len(),
         atoms,
         &prog.interner,
         m.budget(),
@@ -2704,7 +2705,7 @@ fn expand_one_parent<'p>(
     // Restore TLC's `Listed` marker on filters kept inside a state only when no VIEW is in
     // use. Under VIEW, if any state variable holds an unreduced `Origin::Filter`, fall back to
     // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
-    if prog.view.is_some() && s.iter().any(value_holds_filter) {
+    if prog.plan.view.is_some() && s.iter().any(value_holds_filter) {
         return ParentResult {
             buf: Vec::new(),
             count: 0,
@@ -2715,7 +2716,7 @@ fn expand_one_parent<'p>(
             interned_fresh: true,
         };
     }
-    if prog.view.is_none() {
+    if prog.plan.view.is_none() {
         s.iter().for_each(value::fingerprinted);
     }
 
@@ -2834,7 +2835,7 @@ fn expand_one_parent<'p>(
                     Some(v) => encode_state(&mut wbuf, v, base_ranked, &mut fresh),
                     None => encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh),
                 };
-                if prog.view.is_some() && t.iter().any(value_holds_filter) {
+                if prog.plan.view.is_some() && t.iter().any(value_holds_filter) {
                     fresh = true;
                     return Ok(false);
                 }
@@ -2914,7 +2915,7 @@ fn expand_one_parent<'p>(
                             let bits = decode_state(
                                 &wbuf[state.clone()],
                                 Some(&s),
-                                prog.vars.len(),
+                                prog.hir.vars.len(),
                                 atoms,
                                 &prog.interner,
                                 m.budget(),
@@ -3056,7 +3057,7 @@ fn init_member<'a>(
 ) -> InitMember {
     let member = job.members.start + idx as u128;
     let check_invs = job.check_invs;
-    let Some(init) = &prog.init else {
+    let Some(init) = &prog.plan.init else {
         return InitMember::GiveUp;
     };
     let mut buf = Vec::new();
@@ -3064,7 +3065,7 @@ fn init_member<'a>(
     let mut gave_up = false;
     let mut deferred = false;
     let mut charged = 0usize;
-    let mut next = vec![None; prog.vars.len()];
+    let mut next = vec![None; prog.hir.vars.len()];
     let reached = Cell::new(false);
     // TLCGet("level") is 0 while Init is computed
     m.level.set(0);
@@ -3163,13 +3164,13 @@ fn run_inv_job<'a>(
             let res = match decode_state(
                 wire,
                 None,
-                prog.vars.len(),
+                prog.hir.vars.len(),
                 atoms,
                 &prog.interner,
                 m.budget(),
             ) {
                 Ok(s) => {
-                    if prog.view.is_none() {
+                    if prog.plan.view.is_none() {
                         s.iter().for_each(value::fingerprinted);
                     }
                     match eval_invariants(m, props, St::Full(&s), job.depth) {
@@ -3225,13 +3226,13 @@ fn run_live_states_job<'p>(
             let r = decode_state(
                 wire,
                 None,
-                prog.vars.len(),
+                prog.hir.vars.len(),
                 atoms,
                 &prog.interner,
                 m.budget(),
             )
             .and_then(|s| {
-                if prog.view.is_none() {
+                if prog.plan.view.is_none() {
                     s.iter().for_each(value::fingerprinted);
                 }
                 let subset = match job.atoms {

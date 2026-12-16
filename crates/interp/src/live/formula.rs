@@ -157,6 +157,7 @@ pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, St
     let prog = m.prog;
     let mut out = ResolvedProps {
         invariants: prog
+            .plan
             .invariants
             .iter()
             .map(|(n, e)| ScopedProp {
@@ -310,8 +311,8 @@ fn always_expr_name<'p>(
         {
             if b { "TRUE" } else { "FALSE" }.to_string()
         }
-        ExprKind::Var(i) => prog.vars[i.index()].clone(),
-        ExprKind::Call(id, args) if args.is_empty() => prog.ops[id.index()].name.clone(),
+        ExprKind::Var(i) => prog.hir.vars[i.index()].clone(),
+        ExprKind::Call(id, args) if args.is_empty() => prog.hir.ops[*id].name.clone(),
         ExprKind::Local(s) => match lookup(env, *s).0 {
             Binding::Let(d, ..) => d.name.clone(),
             _ => fallback.to_string(),
@@ -440,7 +441,7 @@ fn split_prop<'p>(
             }
         }
         ExprKind::Call(id, args) if scope.unfolds(args.len()) => {
-            let op = &prog.ops[id.index()];
+            let op = &prog.hir.ops[*id];
             if !op.recursive && op.params.len() == args.len() {
                 if op.library {
                     return Err(Stop::Unsupported(format!(
@@ -546,7 +547,7 @@ fn split_prop<'p>(
                     let by = call_site_name(e);
                     match c.clone() {
                         Closure::Global(id) => {
-                            let op = &prog.ops[id.index()];
+                            let op = &prog.hir.ops[id];
                             if op.params.is_empty() && !op.recursive {
                                 if op.library {
                                     return Err(Stop::Unsupported(format!(
@@ -629,7 +630,7 @@ fn split_prop<'p>(
                     let by = call_site_name(e);
                     match c.clone() {
                         Closure::Global(id) => {
-                            let op = &prog.ops[id.index()];
+                            let op = &prog.hir.ops[id];
                             if !op.recursive && op.params.len() == args.len() {
                                 if op.library {
                                     return Err(Stop::Unsupported(format!(
@@ -742,7 +743,9 @@ fn split_prop<'p>(
         expr,
         env: env.clone(),
     };
-    match liveness::classify(node, form, |x| crate::level::bound(&prog.ops, x, env)) {
+    match liveness::classify(node, form, |x| {
+        crate::level::bound(prog.hir.ops.defs(), x, env)
+    }) {
         Property::Invariant(p) => out.invariants.push(scoped(
             scope
                 .symbol(&always_expr_name(prog, name, p, env))
@@ -799,8 +802,8 @@ impl<'p> Plan<'p> {
         // orbits without a VIEW, only a check needing no tableau is, and only the compiled
         // pipeline checks that graph (with a VIEW, tier 0 checks TLC's VIEW(min_orbit(s))
         // graph directly under `SymmetryLiveness::Orbits`)
-        if prog.view.is_none()
-            && prog.symmetry.is_some()
+        if prog.plan.view.is_none()
+            && prog.plan.symmetry.is_some()
             && prog.symmetry_liveness == SymmetryLiveness::Orbits
             && plan.tableau_props.is_empty()
         {
@@ -812,7 +815,7 @@ impl<'p> Plan<'p> {
         // under a VIEW the lasso is TLC's replay of each view's first successor, which would
         // run Next's effects again; it evaluates no CONSTRAINT or ACTION_CONSTRAINT, so what
         // they call is not run again
-        if prog.view.is_some() && prog.live_runtime {
+        if prog.plan.view.is_some() && prog.live_runtime {
             return Err(PlanError::Fault(refuse(
                 "temporal PROPERTIES under a VIEW in a spec that calls TLC's runtime operators",
             )));
@@ -850,7 +853,7 @@ impl<'m, 'p> Host<'m, 'p> {
         };
         Ok(Some(match c {
             Closure::Global(id) => {
-                let op = &m.prog.ops[id.index()];
+                let op = &m.prog.hir.ops[id];
                 if op.params.is_empty() {
                     (&op.body, None)
                 } else {
@@ -1027,14 +1030,14 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     }
 
     fn level(&self, e: &'p Expr, env: &Env<'p>, sem: LevelSemantics) -> Level {
-        crate::level::expr_level(&self.m.prog.ops, e, env, sem, Outer::Bound)
+        crate::level::expr_level(self.m.prog.hir.ops.defs(), e, env, sem, Outer::Bound)
     }
 
     fn unfold(&self, e: &'p Expr, env: &Env<'p>) -> Result<Option<Scoped<'p, Self>>, PlanError> {
         let prog = self.m.prog;
         Ok(match &e.kind {
             ExprKind::Call(id, args) => {
-                let op = &prog.ops[id.index()];
+                let op = &prog.hir.ops[*id];
                 // TLC's `Liveness.astToLiveAppl` only expands RECURSIVE operators at temporal level
                 if op.recursive && self.level(e, env, LevelSemantics::TlcBound) < Level::Temporal {
                     None
@@ -1048,7 +1051,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                     Binding::Op(c) => {
                         let c = c.clone();
                         let is_rec = match &c {
-                            Closure::Global(id) => prog.ops[id.index()].recursive,
+                            Closure::Global(id) => prog.hir.ops[*id].recursive,
                             Closure::Let(d, _) => d.recursive,
                             Closure::Lambda(..) => false,
                         };
@@ -1081,8 +1084,8 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                     Binding::Let(d, ..) if d.params.is_empty() => {
                         Some((&d.body, Some(frame.clone())))
                     }
-                    Binding::Op(Closure::Global(id)) if prog.ops[id.index()].params.is_empty() => {
-                        Some((&prog.ops[id.index()].body, None))
+                    Binding::Op(Closure::Global(id)) if prog.hir.ops[*id].params.is_empty() => {
+                        Some((&prog.hir.ops[*id].body, None))
                     }
                     _ => None,
                 }
@@ -1199,7 +1202,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         let prog = self.m.prog;
         let (callee, params, args): (CalleeId, &[u32], &[Expr]) = match &e.kind {
             ExprKind::Call(id, args) => {
-                let op = &prog.ops[id.index()];
+                let op = &prog.hir.ops[*id];
                 if !op.recursive {
                     return None;
                 }
@@ -1213,8 +1216,8 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                         &d.params,
                         args,
                     ),
-                    Binding::Op(Closure::Global(id)) if prog.ops[id.index()].recursive => {
-                        (CalleeId::Global(*id), &prog.ops[id.index()].params, args)
+                    Binding::Op(Closure::Global(id)) if prog.hir.ops[*id].recursive => {
+                        (CalleeId::Global(*id), &prog.hir.ops[*id].params, args)
                     }
                     Binding::Op(Closure::Let(d, f)) if d.recursive => (
                         CalleeId::Let(d.body.id(), Rc::as_ptr(f) as usize),
@@ -1284,7 +1287,7 @@ impl<'m, 'p> Build<'m, 'p> {
         let (mut fair, mut assume) = (Vec::new(), Vec::new());
         let mut tr = Translator::new(&self.host, &mut self.atoms);
         let mut ordered = Vec::new();
-        for item in liveness::setup(&prog.fairness, temporal) {
+        for item in liveness::setup(&prog.plan.fairness, temporal) {
             match item {
                 Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
                 Setup::Property(part) => {
@@ -1343,7 +1346,7 @@ impl<'m, 'p> Build<'m, 'p> {
                 error: TableauError::Eval(liveness::DNF_ERROR.into()),
             });
         }
-        if prog.view.is_some()
+        if prog.plan.view.is_some()
             && plan.fair.is_empty()
             && plan.checks.iter().any(|c| c.tableau.safety_sink.is_some())
         {
@@ -1377,7 +1380,7 @@ impl<'m, 'p> Build<'m, 'p> {
             .map(|&k| self.atoms.step[k].clone())
             .collect();
         let live_effects = prog.live_runtime
-            && prog.view.is_none()
+            && prog.plan.view.is_none()
             && !prog.uses_trace
             && plan.schedule.solutions.iter().all(|s| s.tableau_size <= 1);
         Ok(Some(Plan {

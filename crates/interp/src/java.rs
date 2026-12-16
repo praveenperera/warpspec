@@ -534,11 +534,11 @@ impl<'p> Machine<'p> {
                 let current_vals: Option<Vec<Value>> = match cx.cur {
                     crate::eval::St::Full(s) => Some(s.to_vec()),
                     crate::eval::St::Partial(p)
-                        if p.len() >= self.prog.vars.len()
-                            && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+                        if p.len() >= self.prog.hir.vars.len()
+                            && p[..self.prog.hir.vars.len()].iter().all(Option::is_some) =>
                     {
                         Some(
-                            p[..self.prog.vars.len()]
+                            p[..self.prog.hir.vars.len()]
                                 .iter()
                                 .map(|o| o.clone().expect("checked all Some"))
                                 .collect(),
@@ -1813,7 +1813,7 @@ impl<'p> Machine<'p> {
                 }
             }
             ExprKind::Call(id, args) => {
-                let op = &self.prog.ops[id.index()];
+                let op = &self.prog.hir.ops[*id];
                 if op.params.is_empty() {
                     return Some((&op.body, None));
                 }
@@ -1832,7 +1832,7 @@ impl<'p> Machine<'p> {
                         Some((&l.body, push(lenv, slots)))
                     }
                     Binding::Op(Closure::Global(id)) => {
-                        let op = &self.prog.ops[id.index()];
+                        let op = &self.prog.hir.ops[*id];
                         let slots = self.unevaluated(args, &op.params, env)?;
                         Some((&op.body, push(&None, slots)))
                     }
@@ -2032,7 +2032,7 @@ impl<'p> Machine<'p> {
     ///   evaluates `expr` twice without caching, matching default BFS TLC (`TLCStateMut.setCached`
     ///   returns `null`, causing `Tool.java` to fall back to `TLCCache(e, d) == e`).
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if expr_reaches_cfg_replace(&args[0], env, &self.prog.ops) {
+        if expr_reaches_cfg_replace(&args[0], env, self.prog.hir.ops.defs()) {
             return Err(Fault::unsupported(
                 "TLCExt!TLCCache over an expression referencing a cfg-replaced operator, whose pre-replacement SANY level differs",
             ));
@@ -2046,7 +2046,7 @@ impl<'p> Machine<'p> {
             .entry(key_expr)
             .or_insert_with(|| {
                 level::expr_level(
-                    &self.prog.ops,
+                    self.prog.hir.ops.defs(),
                     &args[0],
                     env,
                     LevelSemantics::SanyLexical,
@@ -2104,16 +2104,16 @@ impl<'p> Machine<'p> {
                 "TLCStateFun.fingerPrint: PickSuccessor cannot fingerprint an ENABLED witness state",
             ));
         }
-        let next_vals: Vec<Value> = if self.prog.vars.is_empty() {
+        let next_vals: Vec<Value> = if self.prog.hir.vars.is_empty() {
             Vec::new()
         } else {
             match cx.next {
                 crate::eval::St::Full(s) => s.to_vec(),
                 crate::eval::St::Partial(p)
-                    if p.len() >= self.prog.vars.len()
-                        && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+                    if p.len() >= self.prog.hir.vars.len()
+                        && p[..self.prog.hir.vars.len()].iter().all(Option::is_some) =>
                 {
-                    p[..self.prog.vars.len()]
+                    p[..self.prog.hir.vars.len()]
                         .iter()
                         .map(|o| o.clone().expect("checked all Some"))
                         .collect()
@@ -2125,7 +2125,7 @@ impl<'p> Machine<'p> {
                 }
             }
         };
-        if self.prog.view.is_some() || self.prog.symmetry.is_some() {
+        if self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some() {
             return Err(Fault::unsupported(
                 "TLCExt!PickSuccessor with VIEW or SYMMETRY",
             ));

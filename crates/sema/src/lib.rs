@@ -15,6 +15,8 @@
 //! - [`hir`]: the resolved program every engine reads (`Expr`, `ExprId`, `OpId`, `BuiltinId`),
 //!   with no evaluated value and no cache in it.
 //! - [`resolve`]: binds the lowered tree's names into [`hir`] once, when the spec loads.
+//! - [`plan`]: the resolved program and the cfg parts a check evaluates against it
+//!   (`ResolvedProgram`, `CheckPlan`), with TLC's startup order (`StartupOrder`).
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
 
@@ -28,6 +30,7 @@ pub mod level;
 pub mod liveness;
 pub mod order;
 pub mod overrides;
+pub mod plan;
 pub mod resolve;
 pub mod scopes;
 pub mod shadow;

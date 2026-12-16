@@ -138,7 +138,7 @@ fn base_action(name: &str) -> &str {
 pub(crate) fn state_fp(prog: &Program, state: &[Value], budget: Budget<'_>) -> R<i64> {
     let fp64 = ValueFp64::new(usize::from(prog.fp.unwrap_or(0)))?;
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
-    for (name, val) in prog.vars.iter().zip(state.iter()) {
+    for (name, val) in prog.hir.vars.iter().zip(state.iter()) {
         let vfp = match fp64.fingerprint(val, budget) {
             Ok(x) => x as u64,
             Err(_) => {

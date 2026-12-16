@@ -193,7 +193,9 @@ fn run_inner<'a>(
                 .into(),
         ));
     }
-    if temporal.is_some() && (prog.view.is_some() || prog.symmetry.is_some() || prog.uses_trace) {
+    if temporal.is_some()
+        && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
+    {
         return Err(Stop::Unsupported(
             "simulated liveness with VIEW, SYMMETRY or Trace".into(),
         ));
@@ -203,7 +205,7 @@ fn run_inner<'a>(
     // (matching TLC's simulator, which completes Init before checking any initial state so
     // Init's register writes finish first and `TLCGet("level")` stays 0 throughout Init).
     let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
-    let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
+    let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
@@ -1016,7 +1018,7 @@ fn check_constraint<'a>(
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
-    for c in &prog.constraints {
+    for c in &prog.plan.constraints {
         match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),
@@ -1043,7 +1045,7 @@ fn check_action_constraint<'a>(
 ) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
-    for c in &prog.action_constraints {
+    for c in &prog.plan.action_constraints {
         match m.eval(c, &None, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),

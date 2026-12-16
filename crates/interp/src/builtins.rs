@@ -526,7 +526,7 @@ impl<'p> Machine<'p> {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
                         let literal = match &op {
-                            Closure::Global(id) => self.prog.ops[id.index()].literal_body,
+                            Closure::Global(id) => self.prog.hir.ops[*id].literal_body,
                             Closure::Let(d, _) => d.literal_body,
                             Closure::Lambda(l, _) => l.literal_body,
                         };
@@ -1395,7 +1395,7 @@ impl<'p> Machine<'p> {
                     && (!entries
                         .iter()
                         .all(|(_, mult)| matches!(mult, Value::Int(n) if *n > 0))
-                        || !is_order_independent_fold(op, base, &entries, &self.prog.ops))
+                        || !is_order_independent_fold(op, base, &entries, self.prog.hir.ops.defs()))
                 {
                     return Err(Fault::unsupported(
                         "BagsExt!FoldBag with an order-sensitive, invalid, or overflow-prone multi-key bag, whose TLC domain construction order is not tracked",

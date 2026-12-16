@@ -828,7 +828,7 @@ pub(crate) struct Machine<'p> {
     /// by definition: TLC shares one such value and builds it in place on the first
     /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
     shared_cups: RefCell<Vec<(LazySet, String)>>,
-    /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
+    /// The step of TLC's startup being computed ([`warpspec_sema::plan::StartupOrder`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
     environment_loaded: Cell<bool>,
@@ -1286,6 +1286,7 @@ impl<'p> Machine<'p> {
         let i = &self.prog.interner;
         let fields: Vec<(Atom, Value)> = self
             .prog
+            .hir
             .vars
             .iter()
             .zip(vals)
@@ -1398,7 +1399,7 @@ impl<'p> Machine<'p> {
     pub fn var(&self, st: St<'_>, v: VarId, primed: bool) -> R<Value> {
         let i = v.index();
         let name = || {
-            let n = &self.prog.vars[i];
+            let n = &self.prog.hir.vars[i];
             if primed { format!("{n}'") } else { n.clone() }
         };
         match st {
@@ -1794,7 +1795,7 @@ impl<'p> Machine<'p> {
                 // the initial state being built; never a witness that holds variables an
                 // instance's ENABLED primes apart past the state's own, which the action
                 // would read in place of the expressions they stand for
-                St::Partial(p) if p.len() == self.prog.vars.len() => {
+                St::Partial(p) if p.len() == self.prog.hir.vars.len() => {
                     let base = if cx.primed {
                         self.next_state_level()
                     } else {
@@ -1850,7 +1851,7 @@ impl<'p> Machine<'p> {
         let fresh_union = match &b.set.kind {
             ExprKind::Builtin(BuiltinId::BigUnion, _) => true,
             ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.prog.ops[id.index()];
+                let op = &self.prog.hir.ops[*id];
                 !self.kept(*id) && matches!(op.body.kind, ExprKind::Builtin(BuiltinId::BigUnion, _))
             }
             _ => false,
@@ -2112,7 +2113,7 @@ impl<'p> Machine<'p> {
         match &set.kind {
             ExprKind::SetFilter(b, body) => Some(((b, body), Some(env))),
             ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.prog.ops[id.index()];
+                let op = &self.prog.hir.ops[*id];
                 let cache = self.prog.cache(*id);
                 match &op.body.kind {
                     ExprKind::SetFilter(b, body)
@@ -2311,7 +2312,7 @@ impl<'p> Machine<'p> {
         match &set.kind {
             ExprKind::SetEnum(xs) => Some(Written::Members(xs, env.clone(), *cx, None)),
             ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.prog.ops[id.index()];
+                let op = &self.prog.hir.ops[*id];
                 let cache = self.prog.cache(*id);
                 let ExprKind::SetEnum(xs) = &op.body.kind else {
                     return None;
@@ -2466,7 +2467,7 @@ impl<'p> Machine<'p> {
                 Ok(v)
             }
             Binding::Op(c) => match c {
-                Closure::Global(id) if self.prog.ops[id.index()].params.is_empty() => {
+                Closure::Global(id) if self.prog.hir.ops[*id].params.is_empty() => {
                     self.call_global(*id, &[], env, cx)
                 }
                 _ => Err(Fault::unsupported("an operator used as a value")),
@@ -2558,7 +2559,7 @@ impl<'p> Machine<'p> {
             let v = match v {
                 Err(f) if eager && matches!(build, FunctionBuild::Construct(_)) && DeferredFault::of(&f).is_some() => {
                     let recursive = match &body.kind {
-                        ExprKind::Call(id, _) => self.prog.ops[id.index()].rec_dom_owner.is_some(),
+                        ExprKind::Call(id, _) => self.prog.hir.ops[*id].rec_dom_owner.is_some(),
                         ExprKind::CallLocal(s, _) => matches!(lookup(env, *s).0, Binding::Let(d, ..)
                             if d.recursive && d.name.ends_with(warpspec_syntax::lower::FUNCTION_APP)),
                         _ => false,
@@ -2745,7 +2746,7 @@ impl<'p> Machine<'p> {
                         Ok(res)
                     }
                     Binding::Op(Closure::Global(id))
-                        if self.prog.ops[id.index()].params.is_empty() =>
+                        if self.prog.hir.ops[*id].params.is_empty() =>
                     {
                         self.call_global_lazy(*id, &[], env, cx, mode)
                     }
@@ -2761,8 +2762,8 @@ impl<'p> Machine<'p> {
         let ExprKind::Call(id, _) = &body.kind else {
             return None;
         };
-        let owner = self.prog.ops[id.index()].rec_dom_owner?;
-        let op = &self.prog.ops[owner.index()];
+        let owner = self.prog.hir.ops[*id].rec_dom_owner?;
+        let op = &self.prog.hir.ops[owner];
         let cache = self.prog.cache(owner);
         if !op.startup.keeps_domain() || cache.rec_dom.borrow().is_some() {
             return None;
@@ -2779,11 +2780,11 @@ impl<'p> Machine<'p> {
         if self
             .startup_at
             .get()
-            .is_some_and(|at| !self.prog.startup.keeps(id, at))
+            .is_some_and(|at| !self.prog.plan.startup.keeps(id, at))
         {
             return Ok(());
         }
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         for v in &sets {
             self.clear_sources(v)?;
@@ -2803,13 +2804,13 @@ impl<'p> Machine<'p> {
     /// Whether the definition can supply a single value. After startup an eager
     /// definition with no value failed to fold and TLC evaluates its body at every use
     pub(crate) fn kept(&self, id: OpId) -> bool {
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         op.startup.keeps_value() && (!self.past_fold(id) || cache.memo.borrow().is_some())
     }
 
     fn past_fold(&self, id: OpId) -> bool {
-        self.startup_at.get().is_none() && self.prog.startup.eager[id.index()]
+        self.startup_at.get().is_none() && self.prog.plan.startup.eager[id.index()]
     }
 
     /// The value available when TLC reads the cfg, before register writes can take effect
@@ -2823,7 +2824,7 @@ impl<'p> Machine<'p> {
     /// `Ctx::CONSTANT` when `op.startup.keeps_domain()` is true) and caches them without holding a
     /// `RefCell` borrow across `bind_sets` or `store_rec_dom`
     fn get_or_eval_rec_dom(&self, id: OpId, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         let cached = cache.rec_dom.borrow().clone();
         if let Some(sets) = cached {
@@ -2856,7 +2857,7 @@ impl<'p> Machine<'p> {
 
     /// A replaced name resolves to the definition even when its target already holds a value
     pub(crate) fn compute_startup(&self, id: OpId, slot: DefinitionSlot) -> R<()> {
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         if matches!(
             op.body.kind,
@@ -2892,7 +2893,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         mode: LazyMode,
     ) -> R<Callable<'p>> {
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             if self.kept(id) {
@@ -2902,7 +2903,7 @@ impl<'p> Machine<'p> {
                     Err(f)
                         if mode == LazyMode::KeepAll
                             && f.is_tlc_error()
-                            && !self.prog.startup.eager[id.index()] => {}
+                            && !self.prog.plan.startup.eager[id.index()] => {}
                     result => return result.map(Callable::Val),
                 }
             }
@@ -2943,7 +2944,7 @@ impl<'p> Machine<'p> {
             return self.eval_lazy_mode(&op.body, &None, cx, body_mode);
         }
         if let Some(owner_id) = op.rec_dom_owner {
-            let owner = &self.prog.ops[owner_id.index()];
+            let owner = &self.prog.hir.ops[owner_id];
             if owner.startup.keeps_domain() {
                 return self.eval_rec_fn_app(op, owner_id, args, env, cx, Some(mode));
             }
@@ -3160,7 +3161,7 @@ impl<'p> Machine<'p> {
 
     /// Evaluates the definition body and replaces the stored value only on success
     fn fold_global(&self, id: OpId) -> R<Value> {
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         let ranked = self.prog.interner.ranked();
         // a deferred SpecProcessor fold runs with startup control even when
@@ -3182,7 +3183,7 @@ impl<'p> Machine<'p> {
         // TLC keeps a definition's value from its own step of startup on; a
         // substitution or replacement computing it earlier leaves it to be computed
         // again there
-        if at.is_some_and(|at| !self.prog.startup.keeps(id, at)) {
+        if at.is_some_and(|at| !self.prog.plan.startup.keeps(id, at)) {
             return Ok(v);
         }
         // SpecProcessor discards a constant that fails deepNormalize. Its
@@ -3212,7 +3213,7 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let op = &self.prog.ops[id.index()];
+        let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             if self.kept(id) {
@@ -3246,7 +3247,7 @@ impl<'p> Machine<'p> {
             return self.eval(&op.body, &None, cx);
         }
         if let Some(owner_id) = op.rec_dom_owner {
-            let owner = &self.prog.ops[owner_id.index()];
+            let owner = &self.prog.hir.ops[owner_id];
             if owner.startup.keeps_domain() {
                 return match self.eval_rec_fn_app(op, owner_id, args, env, cx, None)? {
                     Callable::Val(v) => Ok(v),
@@ -3286,7 +3287,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         lazy: Option<LazyMode>,
     ) -> R<Callable<'p>> {
-        let owner = &self.prog.ops[owner_id.index()];
+        let owner = &self.prog.hir.ops[owner_id];
         let (ExprKind::Case(arms, None), ExprKind::FuncCons(binds, _)) =
             (&op.body.kind, &owner.body.kind)
         else {
@@ -3475,7 +3476,7 @@ impl<'p> Machine<'p> {
         let slots: Vec<Binding<'p>> = args.into_iter().map(Binding::Val).collect();
         match c {
             Closure::Global(id) => {
-                let op = &self.prog.ops[id.index()];
+                let op = &self.prog.hir.ops[*id];
                 if op.params.len() != slots.len() || op.params.iter().any(|&k| k > 0) {
                     return Err(Fault::unsupported(format!(
                         "{} applied as an operator argument",
@@ -3896,7 +3897,7 @@ impl<'p> Machine<'p> {
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
             let body = self.lazy_funs.borrow()[id.0 as usize].entry().body;
-            if crate::load::diagnostic_has_effects(body, &self.prog.ops) {
+            if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
                 ))

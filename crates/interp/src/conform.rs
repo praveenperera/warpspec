@@ -167,7 +167,7 @@ fn run_inner<'a>(
         ))));
     }
     let known_actions = next_action_names(m);
-    let steps = parse_and_resolve(&opts.log_text, &prog.vars, &known_actions)?;
+    let steps = parse_and_resolve(&opts.log_text, &prog.hir.vars, &known_actions)?;
     let observations = steps.len() as u64;
 
     let checked_invs: Vec<String> = if opts.invariants {
@@ -214,7 +214,7 @@ fn run_inner<'a>(
     let mut frontier: BudgetedVec<FrontierEntry> = BudgetedVec::new();
     let mut init_count: u64 = 0;
     let mut limit_stop: Option<String> = None;
-    let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
+    let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
@@ -1086,7 +1086,7 @@ fn state_kept<'a>(
     let prev = m.level.get();
     let out = (|| -> Result<bool, Fault> {
         m.level.set(level);
-        for c in &prog.constraints {
+        for c in &prog.plan.constraints {
             match m.eval(c, &None, &Ctx::succ(None, St::Full(next)))? {
                 Value::Bool(true) => {}
                 Value::Bool(false) => return Ok(false),
@@ -1100,7 +1100,7 @@ fn state_kept<'a>(
         if let Some(cur) = cur {
             m.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(cur), St::Full(next));
-            for c in &prog.action_constraints {
+            for c in &prog.plan.action_constraints {
                 match m.eval(c, &None, &cx)? {
                     Value::Bool(true) => {}
                     Value::Bool(false) => return Ok(false),
@@ -1401,7 +1401,7 @@ fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) ->
     let mut diffs = Vec::new();
     for (idx, expected) in &obs.vars {
         if !value_matches_json(&st[*idx], expected, budget) {
-            let name = &prog.vars[*idx];
+            let name = &prog.hir.vars[*idx];
             diffs.push(json!({
                 "var": name,
                 "expected": expected,

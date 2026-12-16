@@ -134,7 +134,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
         };
         match self.sites.get(site).map(|e| &e.kind) {
             Some(ExprKind::Call(id, _)) => {
-                let op = &self.m.prog.ops[id.index()];
+                let op = &self.m.prog.hir.ops[*id];
                 let Some(d) = src.defs.get(id.index()) else {
                     return Lookup::Opaque(written);
                 };
@@ -191,7 +191,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
     fn level(&self, a: &'p Ast, env: &Env<'p>) -> Level {
         self.sites.get(a).map_or(Level::Constant, |e| {
             expr_level(
-                &self.m.prog.ops,
+                self.m.prog.hir.ops.defs(),
                 e,
                 env,
                 LevelSemantics::SanyLexical,
@@ -289,7 +289,7 @@ pub(crate) enum SplitFailure {
 
 impl<'p> Machine<'p> {
     pub(crate) fn next_actions(&self) -> std::result::Result<&[Planned<'p>], SplitFailure> {
-        if self.prog.vars.is_empty() {
+        if self.prog.hir.vars.is_empty() {
             return Ok(self.actions.get_or_init(Vec::new));
         }
         if let Some(actions) = self.actions.get() {
@@ -297,12 +297,12 @@ impl<'p> Machine<'p> {
         }
         let src = &self.prog.action_source;
         let mut sites = Sites::default();
-        for (d, op) in src.defs.iter().zip(&self.prog.ops) {
+        for (d, op) in src.defs.iter().zip(self.prog.hir.ops.defs()) {
             sites.index(&d.body, &op.body);
         }
-        let (root, name) = match (&src.spec, &self.prog.next.kind) {
+        let (root, name) = match (&src.spec, &self.prog.plan.next.kind) {
             (Some(a), _) => {
-                sites.index(a, &self.prog.next);
+                sites.index(a, &self.prog.plan.next);
                 (Body::Plain(a), None)
             }
             (None, ExprKind::Call(id, _)) => {
@@ -353,7 +353,7 @@ impl<'p> Machine<'p> {
                             let name = match v {
                                 Arg::Val(v) => return v.to_string(),
                                 Arg::Op(Closure::Global(id)) => {
-                                    src.display(&self.prog.ops[id.index()].name)
+                                    src.display(&self.prog.hir.ops[*id].name)
                                 }
                                 Arg::Op(Closure::Lambda(..)) => "LAMBDA".into(),
                                 Arg::Op(Closure::Let(d, _)) => src.display(&d.name),

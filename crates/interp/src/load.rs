@@ -39,8 +39,9 @@ use crate::eval::{Env, SubstMemo};
 use crate::java::EffectPolicy;
 use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
-    BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, OpDef, OpId, VarId,
+    BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, OpDef, OpId, Ops, VarId,
 };
+use warpspec_sema::plan::{CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep};
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
@@ -114,30 +115,20 @@ pub(crate) struct SpecInfo {
 /// A spec and its cfg, ready to check
 pub struct Program {
     pub(crate) interner: Interner,
-    /// The state variables, in TLC's order
-    pub(crate) vars: Vec<String>,
-    /// The variables an instance's ENABLED primes apart from what the instance substitutes
-    /// for them, each named as [`Apart`] names it, whose slots in an ENABLED's witness follow
-    /// `vars`' ([`warpspec_sema::hir::FreshVar`])
-    pub(crate) fresh: Vec<String>,
-    pub(crate) ops: Vec<OpDef>,
+    /// The spec's names bound once: variables, operators and the cfg's constants
+    pub(crate) hir: ResolvedProgram,
+    /// The cfg's parts the check evaluates, and TLC's startup order
+    pub(crate) plan: CheckPlan,
     /// What the machine keeps of each operator between evaluations, by its id's index
     pub(crate) caches: Vec<crate::eval::OpCache>,
     /// The values the cfg gives constants, by [`ConstId`]
     pub(crate) consts: Vec<Value>,
-    /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
-    /// TLC reports once it has checked `spec_checks`
-    pub(crate) init: Option<Expr>,
     pub(crate) init_sources: Vec<InitSource>,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
-    /// The next-state action
-    pub(crate) next: Expr,
     pub(crate) action_source: crate::action::split::Source,
-    /// The cfg's INVARIANTs, in cfg order
-    pub(crate) invariants: Vec<(String, Expr)>,
     /// The cfg's INVARIANTs, then its PROPERTYs, that are constant definitions TLC computes
     /// at startup, which fail the cfg when the value computed is FALSE
     pub(crate) constant_checks: Vec<ConstantCheck>,
@@ -152,15 +143,10 @@ pub struct Program {
     pub(crate) prop_call_names: HashMap<ExprId, String>,
     /// Whether `--skip-liveness` is active (only `[]P` invariants from PROPERTYs are checked)
     pub(crate) skip_liveness: bool,
-    /// The SPECIFICATION's fairness conjuncts, which the liveness pass reads; none for INIT and
-    /// NEXT
-    pub(crate) fairness: Vec<Expr>,
-    pub(crate) constraints: Vec<Expr>,
     /// The CONSTRAINTs' conjuncts, in the order TLC asks them
     pub(crate) conjuncts: Vec<crate::early::Conjunct>,
     /// How many leading entries of `conjuncts` come from user `CONSTRAINT`s (before `_POSSIBLE`)
     pub(crate) user_conjuncts: usize,
-    pub(crate) action_constraints: Vec<Expr>,
     /// How many leading entries of `action_constraints` come from user `ACTION_CONSTRAINT`s
     /// (before `_POSSIBLE`)
     pub(crate) user_action_constraints: usize,
@@ -168,17 +154,11 @@ pub struct Program {
     pub(crate) possible: bool,
     /// Whether the generator can read the printed states back as values
     pub(crate) replay_trace: bool,
-    pub(crate) view: Option<Expr>,
     /// Whether Init, Next, the VIEW, the fairness or a temporal PROPERTY reaches one of TLC's
     /// runtime operators, whose effects or values depend on when TLC evaluates them
     pub(crate) live_runtime: bool,
-    pub(crate) symmetry: Option<Expr>,
     /// How the temporal PROPERTIES are checked under `symmetry`
     pub(crate) symmetry_liveness: SymmetryLiveness,
-    /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
-    pub(crate) assumes: Vec<(String, Expr)>,
-    /// TLC's startup, the definitions it computes before the cfg's checks in its order
-    pub(crate) startup: Startup,
     /// Whether the check writes files and starts processes
     pub(crate) effects: EffectPolicy,
     /// TLC's `-fp` ([`Options::fp`])
@@ -265,56 +245,6 @@ fn calls_runtime(e: &Expr) -> bool {
     let mut any = false;
     e.each_child(&mut |c| any = any || calls_runtime(c));
     any
-}
-
-/// TLC's startup (`SpecProcessor.processConstantDefns`) as the interpreter follows it. TLC
-/// walks the modules in the order they load: for each, it computes the definition the cfg
-/// substitutes for each of its constants (`C <- D`), then each of the module's definitions
-/// without parameters at constant level, through the cfg's override of it. A definition
-/// replaced by another (`F <- G`) computes `G` in `F`'s place, and one the cfg gives a value
-/// (`F = v`) computes nothing. TLC keeps the value of the definition it computes at a step,
-/// and computes any other it reaches there that it has not kept yet anew, so a substitution
-/// computed before a definition's step leaves it to be computed again there
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Startup {
-    /// The steps the interpreter computes: every substitution, which TLC refuses the cfg
-    /// over where it fails, and each definition that prints, sets a register or makes a
-    /// string, which TLC ranks as it makes it
-    pub(crate) steps: Vec<StartupStep>,
-    /// For each operator, the step of TLC's whole walk at which TLC keeps its value, `u32::MAX`
-    /// where startup never does; numbered with the steps the interpreter skips too
-    pub(crate) keeps_at: Vec<u32>,
-    /// Definitions evaluated in this walk, so a missing value afterwards means folding failed
-    pub(crate) eager: Vec<bool>,
-}
-
-impl Startup {
-    /// Whether startup keeps the value of `id` once it computes it at step `at`: its own step
-    /// has come
-    pub(crate) fn keeps(&self, id: OpId, at: u32) -> bool {
-        self.keeps_at.get(id.index()).is_some_and(|&k| k <= at)
-    }
-}
-
-/// One step of [`Startup`], with its place in TLC's whole walk
-#[derive(Clone, Debug)]
-pub(crate) struct StartupStep {
-    pub(crate) at: u32,
-    pub(crate) kind: StartupKind,
-}
-
-/// What a [`StartupStep`] computes
-#[derive(Clone, Debug)]
-pub(crate) enum StartupKind {
-    /// The definition `by`, which the cfg substitutes for the declared constant `constant`
-    /// and TLC computes as it reads the cfg, refusing the cfg where that fails
-    Substitute {
-        constant: String,
-        by: String,
-        op: OpId,
-    },
-    /// A constant definition, the one the cfg replaces it by where it does
-    Define(OpId, DefinitionSlot),
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the
@@ -2307,7 +2237,7 @@ impl<'a> Loader<'a> {
         a
     }
 
-    /// TLC's startup over `ops` (see [`Startup`]), where `copies` are the cfg's substitutions
+    /// TLC's startup over `ops` (see [`StartupOrder`]), where `copies` are the cfg's substitutions
     /// for declared constants and `overrides` the replacement of each definition the cfg
     /// replaces, which TLC computes in that definition's place. TLC computes a module's substitutions in the order of SANY's
     /// table of names, which neither the spec nor the cfg sets, so two of a module's that
@@ -2324,7 +2254,7 @@ impl<'a> Loader<'a> {
         overrides: &HashMap<String, OpId>,
         assumes: &[(String, Expr)],
         seeded: bool,
-    ) -> L<Startup> {
+    ) -> L<StartupOrder> {
         let effects = op_effects(ops);
         let repeat_shows = op_repeat_shows(ops, assumes, seeded);
         let makes_strings = op_makes_strings(ops);
@@ -2354,7 +2284,7 @@ impl<'a> Loader<'a> {
             }
             Ok(())
         };
-        let mut startup = Startup {
+        let mut startup = StartupOrder {
             steps: Vec::new(),
             keeps_at: vec![u32::MAX; ops.len()],
             eager: vec![false; ops.len()],
@@ -3014,6 +2944,7 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|n| self.consts[*n].clone())
             .collect();
+        let const_names: Vec<String> = const_names.into_iter().cloned().collect();
         let java_consts: HashMap<String, ConstId> = const_ids
             .iter()
             .filter(|(k, _)| declared_consts.contains(k.as_str()))
@@ -4102,36 +4033,41 @@ impl<'a> Loader<'a> {
             worker_snapshot: None,
             interned_at_load,
             interner,
-            vars: var_names,
-            fresh: fresh_names,
-            ops,
-            init,
+            hir: ResolvedProgram {
+                vars: var_names,
+                fresh: fresh_names,
+                ops: Ops::new(ops),
+                consts: const_names,
+            },
+            plan: CheckPlan {
+                init,
+                next,
+                invariants,
+                constraints,
+                action_constraints,
+                view,
+                symmetry,
+                fairness,
+                assumes,
+                startup,
+            },
             init_sources,
             fingerprint_source,
-            next,
-            invariants,
             spec_checks,
             constant_checks,
             prop_parts,
             prop_locs,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
-            fairness,
-            constraints,
             conjuncts,
             user_conjuncts,
-            action_constraints,
             user_action_constraints,
             possible: !cfg.possible.is_empty(),
             replay_trace: cfg.alias.is_some()
                 || !cfg.postconditions.is_empty()
                 || !cfg.possible.is_empty(),
-            view,
             live_runtime,
-            symmetry,
             symmetry_liveness: opts.symmetry_liveness,
-            assumes,
-            startup,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
             after_assigned: opts.after_assigned,
@@ -5730,7 +5666,7 @@ fn expr_reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&BuiltinId) -> bool + Copy
 impl Program {
     /// The name the instantiated module gives the variable an ENABLED primes apart in `slot`
     pub(crate) fn fresh_name(&self, slot: u32) -> &str {
-        let n = &self.fresh[slot as usize - self.vars.len()];
+        let n = &self.hir.fresh[slot as usize - self.hir.vars.len()];
         // `I!__sub_x` names the substitution of x
         match n.rsplit_once("__sub_") {
             Some((_, x)) => x,
@@ -5761,7 +5697,7 @@ impl Program {
     /// (`getLevelBound`): TLC splits an action over a domain it can evaluate before any state,
     /// and names an operator call's action by the call only when the arguments are such
     pub(crate) fn is_constant<'p>(&'p self, e: &'p Expr, env: &Env<'p>) -> bool {
-        crate::level::bound(&self.ops, e, env) == Level::Constant
+        crate::level::bound(self.hir.ops.defs(), e, env) == Level::Constant
     }
 }
 
@@ -5830,11 +5766,12 @@ mod tests {
         )
         .expect("loads");
         let defined_at_startup: Vec<&str> = prog
+            .plan
             .startup
             .steps
             .iter()
             .filter_map(|s| match s.kind {
-                StartupKind::Define(id, _) => Some(prog.ops[id.index()].name.as_str()),
+                StartupKind::Define(id, _) => Some(prog.hir.ops[id].name.as_str()),
                 StartupKind::Substitute { .. } => None,
             })
             .collect();

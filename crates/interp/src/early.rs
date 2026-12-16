@@ -44,8 +44,8 @@ impl ConjunctAt {
     /// The conjunct's expression
     pub fn expr(self, prog: &Program) -> &Expr {
         match self {
-            ConjunctAt::Whole(j) => &prog.constraints[j],
-            ConjunctAt::Part(id, k) => match &(prog.ops[id.index()].body).kind {
+            ConjunctAt::Whole(j) => &prog.plan.constraints[j],
+            ConjunctAt::Part(id, k) => match &(prog.hir.ops[id].body).kind {
                 ExprKind::And(xs) => &xs[k],
                 _ => unreachable!("a split constraint's body is a conjunction"),
             },

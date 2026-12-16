@@ -29,11 +29,12 @@ use crate::list::List;
 use crate::live::{
     self, AtomFault, Plan, PlanError, Recorder, ResolvedProps, ScheduleError, resolve_props,
 };
-use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
+use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SuccEntry};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use warpspec_sema::hir::Expr;
+use warpspec_sema::plan::StartupKind;
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -1131,7 +1132,7 @@ impl StartupFail {
 pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> {
     let prog = m.prog;
     // definitions run in module order so their prints and string ranks precede ASSUME
-    let startup = prog.startup.steps.iter().try_for_each(|step| {
+    let startup = prog.plan.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
             StartupKind::Define(id, slot) => {
@@ -1208,7 +1209,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     }
     constant_checks(m, prog, CheckKind::Property)?;
     let props = resolve_props(m)?;
-    let init = prog.init.as_ref().ok_or_else(|| {
+    let init = prog.plan.init.as_ref().ok_or_else(|| {
         Stop::Config("The configuration file did not specify the initial state predicate.".into())
     })?;
     constant_checks(m, prog, CheckKind::Constraint)?;
@@ -1223,7 +1224,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
 
 /// Evaluates ASSUMEs once the checker has finished temporal setup
 pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop> {
-    for (at, e) in &m.prog.assumes {
+    for (at, e) in &m.prog.plan.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
@@ -1371,13 +1372,14 @@ fn run_with<'a, F: FnMut(Progress)>(
         Ok(p) => p,
         Err(e) => return failed(StartupFail::from(e).into_verdict()?, None),
     };
-    let mut under_symmetry = prog
-        .symmetry
-        .as_ref()
-        .and(plan.as_ref())
-        .map(|p| UnderSymmetry {
-            tableau: p.tableau_props.clone(),
-        });
+    let mut under_symmetry =
+        prog.plan
+            .symmetry
+            .as_ref()
+            .and(plan.as_ref())
+            .map(|p| UnderSymmetry {
+                tableau: p.tableau_props.clone(),
+            });
     // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
     // TLCGet("distinct") starts at 0
     m.diameter.set(Some(1));
@@ -1386,7 +1388,7 @@ fn run_with<'a, F: FnMut(Progress)>(
     if let Some(message) = check_assumptions(m)? {
         return failed(Verdict::Assumption { message }, under_symmetry);
     }
-    let perms = match &prog.symmetry {
+    let perms = match &prog.plan.symmetry {
         Some(e) => permutations(m, e).map_err(stop)?,
         None => Vec::new(),
     };
@@ -1397,7 +1399,7 @@ fn run_with<'a, F: FnMut(Progress)>(
     // (`--unsafe-symmetry-liveness` / `warpspec tlc`) checks TLC's VIEW(min_orbit(s)) graph
     // directly
     let (live, unreduced) = match plan {
-        Some(p) if !perms.is_empty() && prog.view.is_some() => match prog.symmetry_liveness {
+        Some(p) if !perms.is_empty() && prog.plan.view.is_some() => match prog.symmetry_liveness {
             crate::load::SymmetryLiveness::Unreduced => {
                 return Err(Stop::Unsupported(
                     "liveness: temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked \
@@ -1414,7 +1416,7 @@ fn run_with<'a, F: FnMut(Progress)>(
             }
         },
         Some(p) if !perms.is_empty() => (None, Some(p)),
-        p => (p.map(|p| Recorder::new(p, prog.view.is_some())), None),
+        p => (p.map(|p| Recorder::new(p, prog.plan.view.is_some())), None),
     };
     let cov = prog
         .coverage
@@ -2250,7 +2252,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable
         // even under VIEW, normalizing (sorting) any unsorted `SetEnumValue`
         t.values().try_for_each(check_unsorted)?;
-        if let Some(v) = &self.prog.view
+        if let Some(v) = &self.prog.plan.view
             && self.perms.is_empty()
         {
             self.m.level.set(level);
@@ -2268,7 +2270,7 @@ impl<'m, 'p> Search<'m, 'p> {
         t.values().try_for_each(check_fp)?;
         if self.perms.is_empty() {
             if t.values().any(Value::needs_fingerprint_norm) {
-                let mut norm = Vec::with_capacity(self.prog.vars.len());
+                let mut norm = Vec::with_capacity(self.prog.hir.vars.len());
                 for v in t.values() {
                     let nv = v.clone().normalized_for_fingerprint(budget)?;
                     check_fp(&nv)?;
@@ -2288,7 +2290,7 @@ impl<'m, 'p> Search<'m, 'p> {
             });
         }
         let built = if t.values().any(Value::needs_fingerprint_norm) {
-            let mut norm = Vec::with_capacity(self.prog.vars.len());
+            let mut norm = Vec::with_capacity(self.prog.hir.vars.len());
             for v in t.values() {
                 let nv = v.clone().normalized_for_fingerprint(budget)?;
                 check_fp(&nv)?;
@@ -2299,7 +2301,7 @@ impl<'m, 'p> Search<'m, 'p> {
             t.to_list()
         };
         let orbit = min_orbit(&built, &self.perms, budget)?;
-        if let Some(v) = &self.prog.view {
+        if let Some(v) = &self.prog.plan.view {
             check_view_symmetry_order(self.prog, &built, &orbit)?;
             // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
             // and `Trace`) and on `new TLCStateMut(minvals)` otherwise (whose default
@@ -2396,7 +2398,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let Search { nodes, seen, .. } = self;
         let Seen { table, keys } = seen;
         table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
-        if self.prog.uses_pick_successor && self.prog.view.is_none() && self.prog.symmetry.is_none()
+        if self.prog.uses_pick_successor
+            && self.prog.plan.view.is_none()
+            && self.prog.plan.symmetry.is_none()
         {
             let n = self.nodes[id as usize].state.len();
             let bytes = n
@@ -2569,9 +2573,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let act_end = if temporal {
                 self.prog.user_action_constraints
             } else {
-                self.prog.action_constraints.len()
+                self.prog.plan.action_constraints.len()
             };
-            for c in &self.prog.action_constraints[..act_end] {
+            for c in &self.prog.plan.action_constraints[..act_end] {
                 match holds(c, &cx, Pruner::ActionConstraint) {
                     Ok(Some(res)) => {
                         out = Some(Ok(res));
@@ -2653,8 +2657,8 @@ impl<'m, 'p> Search<'m, 'p> {
     /// container grows, leaving an eighth of each limit for what evaluating the states between
     /// two readings allocates, and stops on an allocation that fails rather than abort
     fn room(&mut self, mut queue: Option<&mut BudgetedVec<u32>>) -> R<()> {
-        let keyed = self.prog.view.is_some() || !self.perms.is_empty();
-        let vars = self.prog.vars.len();
+        let keyed = self.prog.plan.view.is_some() || !self.perms.is_empty();
+        let vars = self.prog.hir.vars.len();
         let growth = self
             .nodes
             .projected_growth(1)
@@ -2773,7 +2777,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // on each, a repeat too, and checks each distinct one it keeps once.
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
-        let mut next = vec![None; prog.vars.len()];
+        let mut next = vec![None; prog.hir.vars.len()];
         let before = m.prints.borrow().len();
         m.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
@@ -2781,7 +2785,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut init_pool: Option<ParPool> = None;
         let invariants_hold = Cell::new(false);
         let mut fan = (self.checks == Checks::All
-            && self.prog.view.is_none()
+            && self.prog.plan.view.is_none()
             && self.perms.is_empty()
             && self.cov.is_none()
             && self.dump.is_none()
@@ -3056,7 +3060,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         self.within_limits()?;
 
-        let mut buf = vec![None; self.prog.vars.len()];
+        let mut buf = vec![None; self.prog.hir.vars.len()];
         let mut depth = 0;
         let mut par_eligible = self.checks == Checks::All
             && self.cov.is_none()
@@ -3067,8 +3071,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 .as_ref()
                 .is_some_and(Recorder::has_safety_temporal)
             && par::can_parallelize(self.prog, &self.limits, self.live.is_some());
-        let check_invs_on_kept =
-            self.prog.view.is_none() && self.perms.is_empty() && !par::inv_uses_level(self.prog);
+        let check_invs_on_kept = self.prog.plan.view.is_none()
+            && self.perms.is_empty()
+            && !par::inv_uses_level(self.prog);
         // a pool whose workers interned nothing past the coordinator's atoms searches Next
         let mut pool: Option<ParPool> = init_pool
             .filter(|p| reuse && par_eligible && p.base_ranked == self.prog.interner.ranked());
@@ -3673,7 +3678,7 @@ impl<'m, 'p> Search<'m, 'p> {
     ) -> R<ParStep> {
         let base_ranked = pool.base_ranked;
         let atoms = &pool.base_atoms;
-        let vars = self.prog.vars.len();
+        let vars = self.prog.hir.vars.len();
         let has_live = self.live.is_some();
         let mut fresh_parent = false;
         let mut parents_buf = Vec::with_capacity((win_end - win_start) * 64);
@@ -4111,7 +4116,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             // only when no VIEW is active; under VIEW, TLC does not fingerprint
                             // state variables outside the VIEW key (and any state holding a
                             // filter under VIEW falls back to sequential expansion).
-                            if self.prog.view.is_none() {
+                            if self.prog.plan.view.is_none() {
                                 pooled.iter().for_each(value::fingerprinted);
                             }
                             let key_val = match &derived_key {
@@ -4126,7 +4131,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                         budget,
                                         &mut intern,
                                     )?;
-                                    if self.prog.view.is_some() {
+                                    if self.prog.plan.view.is_some() {
                                         value::fingerprinted(&k);
                                     }
                                     Some(k)
@@ -4650,8 +4655,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 match self.derived_key(State::Built(&t), 1) {
                     Ok(d) => Some(d),
                     Err(f)
-                        if self.prog.view.is_none()
-                            && self.prog.symmetry.is_none()
+                        if self.prog.plan.view.is_none()
+                            && self.prog.plan.symmetry.is_none()
                             && self.prog.fingerprint_source.is_some()
                             && t.len() == 1
                             && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_) | value::Lazy::FunSet(..) | value::Lazy::RecSet(_) | value::Lazy::Subset(_)))
@@ -4680,7 +4685,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             value::Lazy::Subset(base) => format!("SUBSET {base}"),
                             _ => unreachable!(),
                         };
-                        let state = format!("{} = {shown}", self.prog.vars[0]);
+                        let state = format!("{} = {shown}", self.prog.hir.vars[0]);
                         self.m
                             .init_diagnostic
                             .replace(Some(InitDiagnostic::Fingerprint {
@@ -4850,7 +4855,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 prints: Vec::new(),
             }));
         }
-        let mut next = vec![None; prog.vars.len()];
+        let mut next = vec![None; prog.hir.vars.len()];
         let mut pass2_gen = 0u64;
         let mut pass2_past: Option<u64> = None;
         let mut pass2_stop: Option<Pass2> = None;
@@ -6004,7 +6009,7 @@ impl<'m, 'p> Search<'m, 'p> {
             engine_states: tr::StateSource::HeldState,
             features: tr::SpecFeatures {
                 symmetry: !self.perms.is_empty(),
-                view: self.prog.view.is_some(),
+                view: self.prog.plan.view.is_some(),
                 constraint: self.prog.user_conjuncts != 0,
                 action_constraint: self.prog.user_action_constraints != 0,
             },
@@ -6090,7 +6095,7 @@ impl<'m, 'p> Search<'m, 'p> {
         if prog.uses_random_search && self.cont.is_some() {
             return Err(recovery("a random draw during continued search"));
         }
-        let mut buf = vec![None; prog.vars.len()];
+        let mut buf = vec![None; prog.hir.vars.len()];
         let expanded = path.len()
             - usize::from(partial.is_none() && plan.performs(RecoveryPhase::FinalActionRebuild));
         let stored = |step: &Step| {
@@ -6370,7 +6375,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn first_initial_of_view_in(&self, to: u32) -> R<List<Value>> {
         let (m, prog) = (self.m, self.prog);
         let want = self.replay_key(to);
-        let mut buf = vec![None; prog.vars.len()];
+        let mut buf = vec![None; prog.hir.vars.len()];
         let mut found: Option<List<Value>> = None;
         m.level.set(0);
         let res = {
@@ -6403,7 +6408,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let (m, prog) = (self.m, self.prog);
         let want = self.replay_key(to);
         let cap = prog.max_set_size;
-        let mut buf = vec![None; prog.vars.len()];
+        let mut buf = vec![None; prog.hir.vars.len()];
         // the match and the action it is in, once found
         let mut matched: Option<(u64, Label, List<Value>)> = None;
         let mut action: Option<(u64, u64)> = None;
@@ -6498,7 +6503,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn successors_by_view_in(&self, from: &List<Value>) -> Option<ViewSuccs> {
         let (m, prog) = (self.m, self.prog);
         let cap = prog.max_set_size;
-        let mut buf = vec![None; prog.vars.len()];
+        let mut buf = vec![None; prog.hir.vars.len()];
         let mut out: ViewSuccs = Vec::new();
         let mut run: Option<(u64, u64)> = None;
         let mut over = false;
@@ -6725,8 +6730,8 @@ pub(crate) fn show_state<'v>(
     let mut text = String::new();
     let mut vars = Map::new();
     let mut tla = Map::new();
-    let many = prog.vars.len() > 1;
-    for (k, (var, v)) in prog.vars.iter().zip(s).enumerate() {
+    let many = prog.hir.vars.len() > 1;
+    for (k, (var, v)) in prog.hir.vars.iter().zip(s).enumerate() {
         if k > 0 {
             text.push('\n');
         }
