@@ -431,6 +431,18 @@ fn runtime_files(mut files: Vec<Entry>, kernels: bool, out_dir: &Path) {
     write_if_changed(out_dir.join("runtime_files.rs"), out).expect("write runtime_files.rs");
 }
 
+/// The repository's source directories whose code names a build's compiled code: the
+/// Cranelift backend and the IR it compiles, the arena whose seeded handles that code names as
+/// constants, the value core that orders and builds the arena's values, and the zero-rustc JIT
+const CODE_BUILD_DIRS: [&str; 6] = [
+    "crates/abi/src",
+    "crates/cranelift/src",
+    "crates/lir/src",
+    "crates/intern/src",
+    "crates/value/src",
+    "src/zero_rustc",
+];
+
 /// The repository files, relative to its root, whose contents name a build's compiled code
 fn code_build_files(root: &Path) -> Vec<PathBuf> {
     let mut files = vec![
@@ -439,15 +451,14 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("crates/cranelift/Cargo.toml"),
         PathBuf::from("crates/lir/Cargo.toml"),
         PathBuf::from("crates/intern/Cargo.toml"),
+        PathBuf::from("crates/value/Cargo.toml"),
         PathBuf::from("src/zero_rustc.rs"),
         PathBuf::from("crates/host/src/model_abi.rs"),
         PathBuf::from("crates/host/src/rt.rs"),
     ];
-    files.extend(walk(root, "crates/abi/src", true, "rs"));
-    files.extend(walk(root, "crates/cranelift/src", true, "rs"));
-    files.extend(walk(root, "crates/lir/src", true, "rs"));
-    files.extend(walk(root, "crates/intern/src", true, "rs"));
-    files.extend(walk(root, "src/zero_rustc", true, "rs"));
+    for dir in CODE_BUILD_DIRS {
+        files.extend(walk(root, dir, true, "rs"));
+    }
     files
 }
 
@@ -471,13 +482,7 @@ fn code_build(root: &Path, files: &[PathBuf], out_dir: &Path) {
             hash.update(part);
         }
     }
-    for dir in [
-        "crates/abi/src",
-        "crates/cranelift/src",
-        "crates/lir/src",
-        "crates/intern/src",
-        "src/zero_rustc",
-    ] {
+    for dir in CODE_BUILD_DIRS {
         let dir = root.join(dir);
         if dir.is_dir() {
             println!("cargo::rerun-if-changed={}", dir.display());

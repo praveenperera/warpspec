@@ -2,7 +2,8 @@
 //!
 //! [`Value::to_canon`] turns a [`Value`] into a [`CanonValue`] exactly when nothing TLC's Java
 //! heap keeps beside the value can change what TLC does with it: converting the canonical
-//! value back ([`CanonValue::to_value`]) gives a value of the same runtime identity. It refuses
+//! value back ([`CanonValue::to_value`]) gives a value of the same runtime identity, with a
+//! function's key layout marked checked, as the walk compared its keys in TLC's order. It refuses
 //! ([`IdentitySensitive`]) a set TLC keeps unlisted or a function it keeps unbuilt, entries
 //! whose order TLC has yet to normalize, a set or function domain whose members TLC's order
 //! could fail to compare, and a Java class other than the one the canonical value converts
@@ -205,12 +206,15 @@ impl CanonValue {
                 items(fs.iter().map(|(n, x)| (n.clone(), x.to_value())).collect()),
                 RecordForm::Record,
             ),
+            // the keys are in the order TLC's comparisons gave them, which `to_canon` checked
             CanonValue::Fun(kv) => Value::Fun(
-                items(
+                Items::normalized_domain(
                     kv.iter()
                         .map(|(k, x)| (k.to_value(), x.to_value()))
                         .collect(),
-                ),
+                    B,
+                )
+                .expect("allocating the entries of a canonical value's object"),
                 Dom::Listed,
             ),
         }
@@ -300,7 +304,8 @@ impl From<Fault> for CanonError {
 impl Value {
     /// The canonical value this value is, or why there is none (see [`IdentitySensitive`]).
     /// The one boundary from TLC's object model into canonical values: what it gives converts
-    /// back ([`CanonValue::to_value`]) to a value of this one's runtime identity
+    /// back ([`CanonValue::to_value`]) to a value of this one's runtime identity (see the module
+    /// documentation for a function's key layout)
     pub fn to_canon(&self, b: Budget<'_>) -> Result<CanonValue, CanonError> {
         Ok(canon(self, b)?.0)
     }
@@ -402,11 +407,14 @@ fn admit<T>(b: Budget<'_>, n: usize) -> Result<(), CanonError> {
 /// The canonical value of `v` and its shape
 fn canon(v: &Value, b: Budget<'_>) -> Result<(CanonValue, Shape), CanonError> {
     let class = v.runtime_class();
+    match v.normalization() {
+        // an unsorted enumeration is as much an insertion order as a record's fields
+        Normalization::Insertion => return Err(IdentitySensitive::InsertionOrder.into()),
+        Normalization::Lazy => return Err(IdentitySensitive::Lazy(class).into()),
+        Normalization::Normalized => {}
+    }
     if matches!(v, Value::Lazy(_) | Value::LazyFun(_)) || class == RuntimeClass::FcnLambda {
         return Err(IdentitySensitive::Lazy(class).into());
-    }
-    if v.normalization() != Normalization::Normalized {
-        return Err(IdentitySensitive::InsertionOrder.into());
     }
     let wrong_class = || CanonError::from(IdentitySensitive::Class(class));
     Ok(match v {

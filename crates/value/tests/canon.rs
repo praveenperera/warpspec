@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 
 use warpspec_value::canon::{self, Build, OpFault, Tree};
 use warpspec_value::{
-    Budget, CanonError, CanonValue, Dom, IdentitySensitive, Interner, Items, Lazy, LazySet,
-    NoAnswer, Refusal, RuntimeClass, Value, cmp, eq,
+    Budget, CanonError, CanonValue, Dom, DomainOrder, IdentitySensitive, Interner, Items, Lazy,
+    LazySet, NoAnswer, Refusal, RuntimeClass, Value, cmp, eq,
 };
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
@@ -92,10 +92,44 @@ fn canonical_values_convert_back_to_the_same_runtime_identity() {
             .to_canon(B)
             .unwrap_or_else(|e| panic!("{v} has no canonical value: {e}"));
         let back = c.to_value();
-        assert!(back.same_runtime_identity(&v), "{v} came back as {back}");
+        let unchecked = v
+            .fcn_spec()
+            .is_some_and(|s| s.order == DomainOrder::Unchecked);
+        if unchecked {
+            // the walk compared the keys in TLC's order, so the layout comes back checked
+            assert_eq!(back.fcn_spec().unwrap().order, DomainOrder::Normalized);
+            assert_eq!(back.fcn_spec().unwrap().kind, v.fcn_spec().unwrap().kind);
+            assert_eq!(back.runtime_class(), v.runtime_class());
+            assert_eq!(back.domain_form(), v.domain_form());
+            assert_eq!(back.normalization(), v.normalization());
+        } else {
+            assert!(back.same_runtime_identity(&v), "{v} came back as {back}");
+        }
         assert_eq!(c.to_string(), v.to_string());
         assert_eq!(back.to_canon(B).unwrap(), c);
+        assert!(
+            back.to_canon(B)
+                .unwrap()
+                .to_value()
+                .same_runtime_identity(&back)
+        );
     }
+}
+
+#[test]
+fn a_function_built_in_key_order_keeps_its_identity_through_canon() {
+    let v = Value::insertion_function(
+        vec![
+            (Value::Int(2), Value::Int(10)),
+            (Value::Int(5), Value::Int(20)),
+        ],
+        B,
+    )
+    .unwrap();
+    assert_eq!(v.fcn_spec().unwrap().order, DomainOrder::Normalized);
+    let back = v.to_canon(B).unwrap().to_value();
+    assert!(back.same_runtime_identity(&v), "{v} came back as {back}");
+    assert_eq!(back.to_string(), "(2 :> 10 @@ 5 :> 20)");
 }
 
 #[test]
@@ -172,6 +206,10 @@ fn identity_sensitive_values_are_refused() {
     let unsorted =
         Value::insertion_record(vec![(z.clone(), Value::Int(1)), (a, Value::Int(2))], B).unwrap();
     assert_eq!(refused(&unsorted), IdentitySensitive::InsertionOrder);
+    // and a set literal TLC keeps in written order, though TLC holds it listed
+    let literal = Value::enumeration(vec![Value::Model(i.atom("m1")), Value::Int(1)], B).unwrap();
+    assert_eq!(literal.runtime_class(), RuntimeClass::SetEnum);
+    assert_eq!(refused(&literal), IdentitySensitive::InsertionOrder);
 
     // a set whose members TLC's order cannot compare pairwise, held in storage order
     let stored = |xs: Vec<Value>| Value::Set(Items::small(xs));

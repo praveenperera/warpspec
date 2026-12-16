@@ -342,6 +342,18 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/intern/", &["intern_order"]),
     ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
+    // the arena's side of the value crate's canonical operators and printing
+    (
+        "crates/intern/src/canon",
+        &[
+            "intern_unlift",
+            "maps",
+            "bag_dispatch",
+            "record_order",
+            "sorted_domains",
+            "trace_validation",
+        ],
+    ),
     ("crates/intern/src/value", VALUES),
     ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
     (
@@ -491,6 +503,7 @@ const RULES: &[(&str, &[&str])] = &[
             "record_order",
             "sorted_domains",
             "maps",
+            "bag_dispatch",
         ],
     ),
     ("crates/value/src/canon/fmt", RECORDS),
@@ -951,6 +964,8 @@ mod tests {
             ("crates/value/src/canon/fmt.rs", "trace_validation"),
             ("crates/value/src/canon/order.rs", "intern_order"),
             ("crates/value/src/canon/ops.rs", "intern_unlift"),
+            ("crates/value/src/canon/ops.rs", "bag_dispatch"),
+            ("crates/intern/src/canon.rs", "trace_validation"),
             ("crates/interp/src/tlc_bin.rs", "trace_validation"),
             ("crates/interp/src/java.rs", "hostile_text"),
             ("crates/gen/src/alias.rs", "hostile_text"),
