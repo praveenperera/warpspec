@@ -1172,6 +1172,7 @@ dependencies = [
  "flate2",
  "libc",
  "proc-macro2",
+ "quote",
  "rayon",
  "regex",
  "roxmltree",

@@ -61,6 +61,8 @@ pub struct Cli {
 pub enum Cmd {
     /// Check repository files, commits and PR text for internal IDs
     CheckInternalIds(crate::ids::Options),
+    /// Check the crate layering, retired modules and legacy compiler mechanisms
+    CheckArch,
     /// Collect release evidence or refresh the test inventory
     ReleaseEvidence(crate::verify::release_record::collect::Options),
     /// Compare the CLI with the regression manifest
@@ -919,6 +921,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     let cache = util::cache_dir()?;
     match cli.cmd {
         Cmd::CheckInternalIds(opts) => return crate::ids::run(&root, opts),
+        Cmd::CheckArch => return crate::arch::run(&root),
         Cmd::ReleaseEvidence(opts) => release_record::collect::run(&root, opts)?,
         Cmd::CheckSweep { warpspec, flags } => crate::check_sweep::run(&root, &warpspec, &flags)?,
         Cmd::Homebrew { tag, sums } => crate::maintenance::homebrew(&root, &tag, sums.as_deref())?,

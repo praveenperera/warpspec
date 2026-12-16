@@ -104,3 +104,11 @@ place left open somewhere else.
   commit messages. Describe the behavior, regression, or invariant directly instead.
 - CI enforces this with `cargo xtask check-internal-ids` on tracked files and on pull request
   commits and titles.
+
+## Architecture rules
+
+- `cargo xtask check-arch` (required in CI) fails on a forbidden or missing crate edge, a
+  retired module, a compiled backend that walks slots or decodes `build`'s packed result
+  itself, or a legacy staging mechanism in `crates/gen/src`. The typed rule tables live in
+  `xtask/src/arch.rs`, each with a regression test. Never narrow a rule to make a change pass;
+  move the code to its owner instead.
