@@ -1079,7 +1079,18 @@ fn scan_backend_file(
     found: &mut Found,
 ) {
     scan_backend(path, toks, found);
-    for (target, line) in includes(toks) {
+    for (include, line) in includes(toks) {
+        let Include::File(target) = include else {
+            found.at_path(
+                RuleKind::MissingSource,
+                path,
+                Some(line),
+                "includes a file by a computed path, which no backend rule can follow; \
+                 include it by a literal path or declare it as a module"
+                    .to_owned(),
+            );
+            continue;
+        };
         let included = rel(
             root,
             &root.join(path).parent().unwrap_or(root).join(&target),
@@ -1115,19 +1126,34 @@ fn scan_backend_file(
     }
 }
 
-/// The files `include!("..")` names in `toks`, with the line of each
-fn includes(toks: &[Tok]) -> Vec<(String, usize)> {
+/// What an `include!` in a backend's production code pulls in
+enum Include {
+    /// A path literal, relative to the including file
+    File(String),
+    /// A path a macro computes (`concat!(env!(..), ..)`), which the check cannot follow
+    Computed,
+}
+
+/// Each `include!` in `toks`, with its line
+fn includes(toks: &[Tok]) -> Vec<(Include, usize)> {
     let mut out = Vec::new();
     for i in 0..toks.len() {
         let Some(("include", line)) = ident_at(toks, i) else {
             continue;
         };
-        if let (Some(Tok::Punct('!', _)), Some(Tok::Open(_)), Some(Tok::Lit(lit, _))) =
-            (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
-            && let Ok(target) = syn::parse_str::<syn::LitStr>(lit)
-        {
-            out.push((target.value(), line));
+        if !matches!(
+            (toks.get(i + 1), toks.get(i + 2)),
+            (Some(Tok::Punct('!', _)), Some(Tok::Open(_)))
+        ) {
+            continue;
         }
+        let file = match (toks.get(i + 3), toks.get(i + 4)) {
+            (Some(Tok::Lit(lit, _)), Some(Tok::Close)) => syn::parse_str::<syn::LitStr>(lit)
+                .ok()
+                .map(|target| target.value()),
+            _ => None,
+        };
+        out.push((file.map_or(Include::Computed, Include::File), line));
     }
     out
 }
@@ -1200,8 +1226,23 @@ struct TypeDef {
 /// The names a module's `use` declarations bring in, as written there
 #[derive(Default)]
 struct Imports {
-    named: BTreeMap<String, Vec<String>>,
+    /// Each name's targets; a name has several when `cfg`-gated `use`s import it
+    /// differently, and every one counts
+    named: BTreeMap<String, Vec<Vec<String>>>,
     globs: Vec<Vec<String>>,
+}
+
+impl Imports {
+    fn name(&mut self, name: String, target: Vec<String>) {
+        self.named.entry(name).or_default().push(target);
+    }
+}
+
+/// What a name in a generator module stands for
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Entity {
+    Module(ModPath),
+    Type(usize),
 }
 
 /// The generator's modules, type definitions and imports, for resolving the types a
@@ -1215,8 +1256,8 @@ struct GenIndex {
     imports: BTreeMap<ModPath, Imports>,
 }
 
-/// How deep a chain of imports and re-exports resolution follows
-const RESOLVE_DEPTH: usize = 16;
+/// A name lookup in progress, so a cycle of glob imports or re-exports ends
+type Visiting = BTreeSet<(ModPath, String)>;
 
 impl GenIndex {
     fn define(&mut self, def: TypeDef) {
@@ -1229,112 +1270,124 @@ impl GenIndex {
         self.defs.push(def);
     }
 
-    /// `segs`, written in `module`, as a path from the crate root; None for a path into
-    /// another crate
-    fn absolute(&self, module: &[String], segs: &[String], depth: usize) -> Option<Vec<String>> {
-        let (first, rest) = segs.split_first()?;
-        match first.as_str() {
-            "crate" => Some(rest.to_vec()),
-            "self" => Some([module, rest].concat()),
-            "super" => {
-                let (_, parent) = module.split_last()?;
-                if rest.first().is_some_and(|r| r == "super") {
-                    self.absolute(parent, rest, depth)
-                } else {
-                    Some([parent, rest].concat())
-                }
-            }
-            _ => {
-                let child = [module, std::slice::from_ref(first)].concat();
-                if self.modules.contains(&child) {
-                    return Some([module, segs].concat());
-                }
-                let imports = self.imports.get(module);
-                if depth < RESOLVE_DEPTH
-                    && let Some(target) = imports.and_then(|i| i.named.get(first))
-                {
-                    return self.absolute(module, &[target.as_slice(), rest].concat(), depth + 1);
-                }
-                // `use crate::stage::*` brings in `stage`'s child modules and imports too
-                if depth < RESOLVE_DEPTH {
-                    for glob in imports.map_or(&[][..], |i| &i.globs) {
-                        let Some(at) = self.absolute(module, glob, depth + 1) else {
-                            continue;
-                        };
-                        let child = [at.as_slice(), std::slice::from_ref(first)].concat();
-                        if self.modules.contains(&child) {
-                            return Some([at.as_slice(), segs].concat());
-                        }
-                        if let Some(target) = self.imports.get(&at).and_then(|i| i.named.get(first))
-                        {
-                            return self.absolute(
-                                &at,
-                                &[target.as_slice(), rest].concat(),
-                                depth + 1,
-                            );
-                        }
-                    }
-                }
-                self.modules
-                    .contains(std::slice::from_ref(first))
-                    .then(|| segs.to_vec())
-            }
-        }
+    fn imports_name(&self, module: &[String], name: &str) -> bool {
+        self.imports
+            .get(module)
+            .is_some_and(|i| i.named.contains_key(name))
     }
 
-    /// The definitions `segs`, written in `module`, names
-    fn resolve(&self, module: &[String], segs: &[String], depth: usize) -> Vec<usize> {
-        if depth >= RESOLVE_DEPTH {
-            return Vec::new();
+    /// What `name` stands for in `module`: the types and child module it defines, else what
+    /// its named imports bring in, else what its glob imports do, as rustc shadows them
+    fn names(&self, module: &[String], name: &str, visiting: &mut Visiting) -> BTreeSet<Entity> {
+        let mut out = BTreeSet::new();
+        if let Some(ids) = self.by_path.get(&(module.to_vec(), name.to_owned())) {
+            out.extend(ids.iter().copied().map(Entity::Type));
         }
-        let found = match segs {
-            [name] => self.lookup(module, name, depth),
-            _ => match self.absolute(module, segs, depth) {
-                Some(abs) => match abs.split_last() {
-                    Some((name, at)) => self.lookup(at, name, depth),
-                    None => Vec::new(),
-                },
-                None => Vec::new(),
-            },
+        let child = [module, &[name.to_owned()]].concat();
+        if self.modules.contains(&child) {
+            out.insert(Entity::Module(child));
+        }
+        let Some(imports) = self.imports.get(module) else {
+            return out;
         };
+        if !out.is_empty() || !visiting.insert((module.to_vec(), name.to_owned())) {
+            return out;
+        }
+        if let Some(targets) = imports.named.get(name) {
+            for target in targets {
+                out.extend(self.resolve_path(module, target, visiting));
+            }
+        } else {
+            for glob in &imports.globs {
+                for at in self.resolve_path(module, glob, visiting) {
+                    if let Entity::Module(at) = at {
+                        out.extend(self.names(&at, name, visiting));
+                    }
+                }
+            }
+        }
+        visiting.remove(&(module.to_vec(), name.to_owned()));
+        out
+    }
+
+    /// What `segs`, written in `module`, stands for, each segment looked up in what the one
+    /// before it names; empty for a path into another crate
+    fn resolve_path(
+        &self,
+        module: &[String],
+        segs: &[String],
+        visiting: &mut Visiting,
+    ) -> BTreeSet<Entity> {
+        let Some((first, rest)) = segs.split_first() else {
+            return BTreeSet::new();
+        };
+        let mut at = match first.as_str() {
+            "crate" => BTreeSet::from([Entity::Module(Vec::new())]),
+            "self" => BTreeSet::from([Entity::Module(module.to_vec())]),
+            "super" => module
+                .split_last()
+                .map(|(_, parent)| Entity::Module(parent.to_vec()))
+                .into_iter()
+                .collect(),
+            _ => {
+                let here = self.names(module, first, visiting);
+                // a crate root module named from below it, as 2015-style paths and macro
+                // expansions still do
+                let root = vec![first.clone()];
+                if here.is_empty()
+                    && !self.imports_name(module, first)
+                    && self.modules.contains(&root)
+                {
+                    BTreeSet::from([Entity::Module(root)])
+                } else {
+                    here
+                }
+            }
+        };
+        for seg in rest {
+            let mut next = BTreeSet::new();
+            for entity in &at {
+                let Entity::Module(m) = entity else {
+                    continue;
+                };
+                match seg.as_str() {
+                    "self" => {
+                        next.insert(entity.clone());
+                    }
+                    "super" => next.extend(
+                        m.split_last()
+                            .map(|(_, parent)| Entity::Module(parent.to_vec())),
+                    ),
+                    _ => next.extend(self.names(m, seg, visiting)),
+                }
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// The type definitions `segs`, written in `module`, names
+    fn resolve(&self, module: &[String], segs: &[String]) -> Vec<usize> {
+        let found: Vec<usize> = self
+            .resolve_path(module, segs, &mut Visiting::new())
+            .into_iter()
+            .filter_map(|e| match e {
+                Entity::Type(id) => Some(id),
+                Entity::Module(_) => None,
+            })
+            .collect();
         if !found.is_empty() {
             return found;
         }
         // a name the walk cannot place (a macro's import, a prelude the module builds) still
         // resolves when the crate defines exactly one type of that name; a name the module
         // imports by name is placed already, even when it lies in another crate
-        let imported = |name: &String| {
-            self.imports
-                .get(module)
-                .is_some_and(|i| i.named.contains_key(name))
-        };
         match (segs, segs.last().and_then(|n| self.by_name.get(n))) {
-            ([name], Some(ids)) if ids.len() == 1 && !imported(name) => ids.clone(),
+            ([name], Some(ids)) if ids.len() == 1 && !self.imports_name(module, name) => {
+                ids.clone()
+            }
             _ => Vec::new(),
         }
-    }
-
-    /// The definitions of `name` in, or imported into, `module`
-    fn lookup(&self, module: &[String], name: &str, depth: usize) -> Vec<usize> {
-        if depth >= RESOLVE_DEPTH {
-            return Vec::new();
-        }
-        if let Some(ids) = self.by_path.get(&(module.to_vec(), name.to_owned())) {
-            return ids.clone();
-        }
-        let Some(imports) = self.imports.get(module) else {
-            return Vec::new();
-        };
-        if let Some(target) = imports.named.get(name) {
-            return self.resolve(module, target, depth + 1);
-        }
-        let mut out = Vec::new();
-        for glob in &imports.globs {
-            if let Some(at) = self.absolute(module, glob, depth + 1) {
-                out.extend(self.lookup(&at, name, depth + 1));
-            }
-        }
-        out
     }
 }
 
@@ -1510,14 +1563,13 @@ fn collect_use(tree: &UseTree, prefix: &mut Vec<String>, imports: &mut Imports) 
         }
         UseTree::Name(n) if n.ident == "self" => {
             if let Some(last) = prefix.last() {
-                imports.named.insert(last.clone(), prefix.clone());
+                imports.name(last.clone(), prefix.clone());
             }
         }
         UseTree::Name(n) => {
             let name = n.ident.to_string();
-            imports
-                .named
-                .insert(name.clone(), [prefix.as_slice(), &[name]].concat());
+            let target = [prefix.as_slice(), std::slice::from_ref(&name)].concat();
+            imports.name(name, target);
         }
         UseTree::Rename(r) => {
             let target = if r.ident == "self" {
@@ -1525,7 +1577,7 @@ fn collect_use(tree: &UseTree, prefix: &mut Vec<String>, imports: &mut Imports) 
             } else {
                 [prefix.as_slice(), &[r.ident.to_string()]].concat()
             };
-            imports.named.insert(r.rename.to_string(), target);
+            imports.name(r.rename.to_string(), target);
         }
         UseTree::Glob(_) => imports.globs.push(prefix.clone()),
         UseTree::Group(g) => g.items.iter().for_each(|t| collect_use(t, prefix, imports)),
@@ -1672,7 +1724,13 @@ fn context_chain(start: usize, index: &GenIndex) -> Option<Vec<String>> {
                 chain.push(last.clone());
                 return Some(chain);
             }
-            for next in index.resolve(&def.module, mention, 0) {
+            for next in index.resolve(&def.module, mention) {
+                // a context imported or aliased under another name is still a context
+                if is_context(&index.defs[next].name) {
+                    let mut chain = chain_to(at, &parent);
+                    chain.push(index.defs[next].name.clone());
+                    return Some(chain);
+                }
                 if seen.insert(next) {
                     parent.insert(next, at);
                     queue.push_back(next);
@@ -2376,6 +2434,81 @@ mod tests {
     }
 
     #[test]
+    fn context_under_another_name_fails() {
+        for (model, chain) in [
+            (
+                "use crate::stage::Cx as StageState;\npub struct Slot { pub state: StageState }\n",
+                "through Slot -> Cx:",
+            ),
+            (
+                "use crate::stage::Cx as S;\npub type Held = S;\npub struct Slot { pub h: Held }\n",
+                "through Slot -> Held -> Cx:",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.write("crates/gen/src/model.rs", model);
+            let report = f.check(&clean_deps());
+            assert_eq!(report.kinds(), legacy(Legacy::ContextInModel), "{model}");
+            assert!(report.violations()[0].reason.contains(chain), "{report}");
+        }
+    }
+
+    #[test]
+    fn context_through_reexported_modules_and_chained_globs_fails() {
+        // two `Walk`s, so only resolution, not the one-definition fallback, can find it
+        for (lib, model) in [
+            (
+                "pub use crate::stage::act;\n",
+                "pub struct Slot { pub w: crate::act::Walk }\n",
+            ),
+            (
+                "pub use crate::stage::act;\n",
+                "use crate::act::Walk;\npub struct Slot { pub w: Walk }\n",
+            ),
+            (
+                "mod prelude;\n",
+                "use crate::prelude::*;\npub struct Slot { pub w: act::Walk }\n",
+            ),
+            (
+                "",
+                "use warpspec_lir::*;\nuse crate::stage::*;\npub struct Slot { pub w: act::Walk }\n",
+            ),
+            (
+                "",
+                "#[cfg(feature = \"a\")]\nuse crate::stage::act::Walk;\n\
+                 #[cfg(not(feature = \"a\"))]\nuse crate::stage::dynv::Walk;\n\
+                 pub struct Slot { pub w: Walk }\n",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/gen/src/lib.rs", lib);
+            f.write("crates/gen/src/prelude.rs", "pub use crate::stage::*;\n");
+            f.write("crates/gen/src/model.rs", model);
+            f.append("crates/gen/src/stage.rs", "pub mod act;\npub mod dynv;\n");
+            f.write(
+                "crates/gen/src/stage/act.rs",
+                "pub struct Walk { pub cx: super::Cx }\n",
+            );
+            f.write(
+                "crates/gen/src/stage/dynv.rs",
+                "pub struct Walk { pub n: u32 }\n",
+            );
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                legacy(Legacy::ContextInModel),
+                "{lib}{model}"
+            );
+            assert!(
+                report.violations()[0]
+                    .reason
+                    .contains("through Slot -> Walk -> Cx:"),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
     fn type_imported_from_another_crate_is_not_a_generator_type() {
         let f = Fixture::clean();
         f.write(
@@ -2449,10 +2582,16 @@ mod tests {
             "{report}"
         );
 
-        // an include that names no file fails instead of reading nothing
-        let f = Fixture::clean();
-        f.append("crates/cuda/src/run.rs", "include!(\"gone.rs\");\n");
-        assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+        // an include that names no file, or one the check cannot follow, fails instead of
+        // reading nothing
+        for include in [
+            "include!(\"gone.rs\");\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/walk.rs\"));\n",
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/cuda/src/run.rs", include);
+            assert_eq!(f.kinds(), only(RuleKind::MissingSource), "{include}");
+        }
     }
 
     #[test]
