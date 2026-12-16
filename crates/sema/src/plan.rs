@@ -94,9 +94,9 @@ pub struct CfgOp {
 /// computed before a definition's step leaves it to be computed again there
 #[derive(Clone, Debug, Default)]
 pub struct StartupOrder {
-    /// The steps an engine computes: every substitution, which TLC refuses the cfg over
-    /// where it fails, and each definition that prints, sets a register or makes a string,
-    /// which TLC ranks as it makes it
+    /// The steps an engine computes: every substitution, whose failure TLC drops or stops on
+    /// by its level ([`SubstituteFailure`]), and each definition that prints, sets a register
+    /// or makes a string, which TLC ranks as it makes it
     pub steps: Vec<StartupStep>,
     /// For each operator, the step of TLC's whole walk at which TLC keeps its value,
     /// `u32::MAX` where startup never does; numbered with the steps an engine skips too
