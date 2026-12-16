@@ -7,9 +7,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::check::{Trace, show_state};
+use crate::check::Trace;
 use crate::error::{Fault, R};
 use crate::load::Program;
+use crate::render::show_state;
 use crate::value::{Budget, Value};
 use warpspec_value::tlc_ext::ValueFp64;
 

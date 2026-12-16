@@ -126,18 +126,18 @@ impl std::ops::Deref for Program {
 }
 
 impl Program {
-    /// One machine's program over `frozen`, whose interner starts with `names` in their order:
-    /// the strings the machine that froze `constants` had interned, which keeps every string
-    /// this machine meets in the same TLC order. Its caches start empty, for `constants` to
-    /// fill once the machine exists
+    /// One machine's program over `frozen`, whose interner starts with the strings the machine
+    /// that froze `store` had interned, in their order, which keeps every string this machine
+    /// meets in the same TLC order. Its caches start empty, for `store` to fill once the
+    /// machine exists
     pub(crate) fn instance(
         frozen: Arc<FrozenProgram>,
-        names: &[String],
-        constants: &crate::snapshot::FrozenConstants,
+        store: &crate::snapshot::FrozenSemanticStore,
     ) -> R<Self> {
+        let names = store.names();
         let interner = Interner::with_order(names.iter().cloned());
         let ranked: Vec<Atom> = names.iter().map(|n| interner.atom(n)).collect();
-        let consts = constants.cfg_constants(&ranked, &interner)?;
+        let consts = store.cfg_constants(&ranked, &interner)?;
         let atoms = frozen.hir.names.texts().map(|t| interner.atom(t)).collect();
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
@@ -497,7 +497,9 @@ pub struct Options {
     pub after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub max_set_size: u64,
-    /// A finalizer consumes the worker counterexample or its register writes
+    /// A finalizer the caller runs after a breadth-first check consumes the worker
+    /// counterexample or its register writes ([`LoadMode::Bfs`]; a run that finalizes in the
+    /// interpreter reads its cfg instead)
     pub counterexample: bool,
     /// What the check may do outside its evaluation: write files, start processes and read
     /// the host through its caller's gate, or keep its prints and read only what the caller
@@ -642,8 +644,13 @@ fn value_err(f: Fault) -> Stop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadMode {
     /// Breadth-first search (`check::run`), which tracks `_POSSIBLE` predicates during search
-    /// and reports per-worker register snapshots (except under `--continue` or `--simulate`)
+    /// and reports per-worker register snapshots (except under `--continue` or `--simulate`).
+    /// Its caller finalizes it, and says whether a finalizer reads the counterexample
+    /// ([`Options::counterexample`])
     Bfs,
+    /// Breadth-first search whose finalizers are the cfg's own, run in the interpreter
+    /// ([`crate::run`]): a POSTCONDITION reads the counterexample. It checks no `_POSSIBLE`
+    Finalized,
     /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses,
     /// whose draws start from `seed` where the simulator knows it
     Simulate { seed: Option<u64> },
@@ -4048,7 +4055,13 @@ impl<'a> Loader<'a> {
             let hit = ops_reaching(&ops, visible);
             let observed = |e: &Expr| expr_reaches(e, &hit, visible);
             let walk = init.iter().chain([&next]).chain(&view).any(observed);
-            warpspec_abi::trace_recovery::WorkerObservers::from_sources(opts.counterexample, walk)
+            let finalizer = match mode {
+                LoadMode::Bfs | LoadMode::Simulate { .. } | LoadMode::Conform => {
+                    opts.counterexample
+                }
+                LoadMode::Finalized => !cfg.postconditions.is_empty(),
+            };
+            warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
         let live_runtime = {
             let leaf = |bi: &BuiltinId| {
@@ -4129,7 +4142,7 @@ impl<'a> Loader<'a> {
             seed: opts.seed,
             simulation_seed: match mode {
                 LoadMode::Simulate { seed } => seed,
-                LoadMode::Bfs | LoadMode::Conform => None,
+                LoadMode::Bfs | LoadMode::Finalized | LoadMode::Conform => None,
             },
             workers: opts.workers,
             model_values,

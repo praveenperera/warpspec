@@ -187,6 +187,58 @@ mod sealed {
 
     /// An authority as a capability grants it, which nothing outside the crate can open
     pub struct Granted<'run>(pub(crate) super::Authority<'run>);
+
+    /// Keeps the set of run grants closed: each makes exactly one [`super::RunHost`]
+    pub trait Host {
+        fn host(self) -> Hosted;
+    }
+
+    /// A run's host as a grant makes it, which nothing outside the crate can open
+    pub struct Hosted(pub(crate) super::RunHost);
+}
+
+/// What a whole run may do outside its evaluation, chosen once when it starts: [`NoEffects`],
+/// [`Recorded`] or [`LiveEffects`]. The run lends its one machine the matching [`Capability`]
+pub trait RunGrant: sealed::Host {}
+
+/// Effects run through `owner`, the gate owner that grants each before it happens
+#[derive(Clone)]
+pub struct LiveEffects {
+    owner: Arc<dyn EffectObserver>,
+}
+
+impl LiveEffects {
+    /// A run whose effects `owner` grants
+    pub fn new(owner: Arc<dyn EffectObserver>) -> Self {
+        LiveEffects { owner }
+    }
+}
+
+impl sealed::Host for NoEffects {
+    fn host(self) -> sealed::Hosted {
+        sealed::Hosted(RunHost::NoEffects)
+    }
+}
+
+impl sealed::Host for Recorded {
+    fn host(self) -> sealed::Hosted {
+        sealed::Hosted(RunHost::Recorded(self.inputs))
+    }
+}
+
+impl sealed::Host for LiveEffects {
+    fn host(self) -> sealed::Hosted {
+        sealed::Hosted(RunHost::Live(HostServices::new(self.owner)))
+    }
+}
+
+impl RunGrant for NoEffects {}
+impl RunGrant for Recorded {}
+impl RunGrant for LiveEffects {}
+
+/// The host a run starts with under `grant`
+pub(crate) fn host_of(grant: impl RunGrant) -> RunHost {
+    sealed::Host::host(grant).0
 }
 
 /// A grant of what a machine may do outside its evaluation: [`NoEffects`], [`Recorded`] or
@@ -276,6 +328,7 @@ impl Default for RunEffects {
 /// The host a run owns, made once from its caller's [`RunEffects`]: the caller's gate owner,
 /// which the run lends its machine as [`Live`], or the inputs a recorded run reads in its place
 pub(crate) enum RunHost {
+    NoEffects,
     Live(HostServices),
     Recorded(CapturedInputs),
 }
@@ -291,6 +344,7 @@ impl RunHost {
     /// The authority this run's one machine holds
     pub(crate) fn authority(&self) -> Authority<'_> {
         match self {
+            RunHost::NoEffects => grant(NoEffects),
             RunHost::Live(host) => grant(Live::lend(host)),
             RunHost::Recorded(inputs) => grant(Recorded::with_inputs(inputs.clone())),
         }

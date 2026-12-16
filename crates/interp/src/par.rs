@@ -34,7 +34,7 @@ use crate::eval::{Ctx, Machine, St, Stage};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{FrozenProgram, Program};
-use crate::snapshot::FrozenConstants;
+use crate::snapshot::FrozenSemanticStore;
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
 };
@@ -135,7 +135,7 @@ fn search_reaches(prog: &Program, pred: &impl Fn(&Expr) -> bool) -> bool {
         || prog.plan.fairness.iter().any(check_expr)
 }
 
-fn ops_reaching_pred(
+pub(crate) fn ops_reaching_pred(
     ops: &[warpspec_sema::hir::OpDef],
     pred: &impl Fn(&Expr) -> bool,
 ) -> Vec<bool> {
@@ -154,7 +154,7 @@ fn ops_reaching_pred(
     }
 }
 
-fn expr_reaches_pred(e: &Expr, op_hit: &[bool], pred: &impl Fn(&Expr) -> bool) -> bool {
+pub(crate) fn expr_reaches_pred(e: &Expr, op_hit: &[bool], pred: &impl Fn(&Expr) -> bool) -> bool {
     if pred(e) {
         return true;
     }
@@ -1511,13 +1511,10 @@ pub(crate) fn decode_label(
 struct WorkerInit {
     /// The program every worker reads, which none reloads
     program: Arc<FrozenProgram>,
-    /// Whether the coordinator's startup already initialized IOUtils, whose environment each
+    /// What the coordinator's startup left, which each worker starts from: its strings, the
+    /// values it kept, its model values and whether IOUtils read its environment, which each
     /// worker then holds through the interned names it starts from rather than reads again
-    environment_loaded: bool,
-    interner_names: Vec<String>,
-    /// The coordinator's constant values, which each worker keeps as its own
-    constants: FrozenConstants,
-    made_models: Vec<String>,
+    store: FrozenSemanticStore,
     limits: Limits,
     deadline: Option<Instant>,
     has_live: bool,
@@ -1676,23 +1673,19 @@ impl ParPool {
         if !environment_loaded && search_initializes_io_utils(prog) {
             return None;
         }
-        let interner_names = prog.interner.names();
-        let base_ranked = interner_names.len();
-        // constant values holding a lazy closure live in the coordinator's arena and cannot
-        // move to a worker
-        let constants = FrozenConstants::freeze(m, base_ranked)?;
-        let base_atoms: Vec<Atom> = interner_names
+        // values holding a lazy closure live in the coordinator's arena and cannot move to a
+        // worker
+        let store = FrozenSemanticStore::freeze(m).ok()?;
+        let base_atoms: Vec<Atom> = store
+            .names()
             .iter()
             .map(|n| prog.interner.atom(n))
             .collect();
-        let made_models = m.made_models_order.borrow().clone();
+        let base_ranked = base_atoms.len();
 
         let init = Arc::new(WorkerInit {
             program: Arc::clone(prog.frozen()),
-            environment_loaded,
-            interner_names,
-            constants,
-            made_models,
+            store,
             limits: limits.clone(),
             deadline,
             has_live,
@@ -1947,11 +1940,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     };
     // the worker's program shares the coordinator's frozen one, with an interner that starts
     // where the coordinator's stood and the coordinator's cfg constants
-    let instance = Program::instance(
-        Arc::clone(&init.program),
-        &init.interner_names,
-        &init.constants,
-    );
+    let instance = Program::instance(Arc::clone(&init.program), &init.store);
     let prog = match instance {
         Ok(p) => p,
         Err(_) => {
@@ -1973,23 +1962,18 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         init.limits.memory,
         WORKER_STACK,
     );
-    m.thaw_io_utils(init.environment_loaded);
     let atoms: Vec<Atom> = init
-        .interner_names
+        .store
+        .names()
         .iter()
         .map(|n| prog.interner.atom(n))
         .collect();
     let base_ranked = atoms.len();
 
-    if init.constants.thaw(&m, &atoms).is_err() {
+    if init.store.thaw(&m).is_err() {
         mark_init(&shared, true);
         guard.armed = false;
         return;
-    }
-    for mv in &init.made_models {
-        if m.made_models.borrow_mut().insert(mv.clone()) {
-            m.made_models_order.borrow_mut().push(mv.clone());
-        }
     }
     let perms = match &prog.plan.symmetry {
         Some(e) => match permutations_of(&m, e) {

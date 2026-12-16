@@ -12,10 +12,13 @@
 //! another engine. A search that grows past its [`Limits`] stops with [`Stop::Limit`], and
 //! one that would pass the memory they let it hold with [`Stop::Memory`]
 //!
-//! [`startup`] runs TLC's startup once into a [`StartupSnapshot`], from which any number of
-//! [`ReferenceMachine`]s start where the search starts, to replay a path of concrete states
-//! or evaluate the ALIAS or a POSTCONDITION on them. Each machine holds one [`Capability`]
-//! ([`NoEffects`], [`Recorded`] or [`Live`]) for its whole life
+//! [`startup`] runs TLC's startup once and hands the run's own machine on as a [`ReadyRun`],
+//! a [`ReferenceMachine`] in its first phase, branded by its [`RunIdentity`]: it searches,
+//! then finishes with TLC's finalizers (the ALIAS on the printed trace, the counterexample a
+//! POSTCONDITION reads, the POSTCONDITIONs) into a [`FinalReport`]. What startup left is also
+//! frozen into a [`StartupSnapshot`] for other threads and a compiler, or declined
+//! ([`CompileDecline`]). A run's grant ([`NoEffects`], [`Recorded`] or [`LiveEffects`])
+//! decides its effects for its whole life
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -36,6 +39,8 @@ mod diag;
 mod early;
 mod error;
 mod eval;
+mod execution;
+mod finalize;
 mod host;
 use warpspec_value::formats;
 mod java;
@@ -45,14 +50,19 @@ mod live;
 mod load;
 mod memory;
 mod par;
+mod render;
+mod run;
 mod simulate;
 mod snapshot;
+mod startup;
 mod tlc_bin;
 mod value;
 
 use std::path::{Path, PathBuf};
 
-pub use capability::{Capability, CapturedInputs, Live, NoEffects, Recorded, RunEffects};
+pub use capability::{
+    Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunEffects, RunGrant,
+};
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
     Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
@@ -64,13 +74,17 @@ pub use diag::{
     DumpOption, DumpReport,
 };
 pub use eval::Draws;
+pub use finalize::{DisplayRow, Finalized, PostconditionOutcome, Postconditions};
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
-pub use simulate::{SimOptions, SimReport, SimStats};
-pub use snapshot::{
-    EvalFailure, ReferenceMachine, ReplayedStep, ShownState, StartupOutcome, StartupSnapshot,
-    StepAction, startup,
+pub use render::ShownState;
+pub use run::{
+    FinalReport, Lookup, LookupRequirement, MachineRegisters, MachineSeenStates, Phase, Ready,
+    ReadyRun, ReferenceMachine, RunIdentity, Searched, SearchedRun, StartupOutcome, StartupReport,
+    UnusedProof, VerifiedSearchExit, startup,
 };
+pub use simulate::{SimOptions, SimReport, SimStats};
+pub use snapshot::{CompileDecline, CompilerInput, RunConfig, StartupOutput, StartupSnapshot};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_value::draw::DrawRecord;

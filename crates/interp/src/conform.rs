@@ -10,13 +10,15 @@ use std::time::Instant;
 use serde_json::{Map, Value as Json, json};
 
 use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
-use crate::check::{Limits, Prepared, StartupFail, Stop, check_assumptions, prepare, show_state};
+use crate::check::{Limits, Stop};
 use crate::diag::next_action_names;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
+use crate::render::show_state;
+use crate::startup::{Prepared, StartupFail, check_assumptions, prepare};
 use crate::value::{Budget, Value};
 
 fn hash_state(vals: &[Value]) -> u64 {

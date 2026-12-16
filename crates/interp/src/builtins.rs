@@ -9,6 +9,7 @@ use warpspec_value::stdlib::ModelUpdate;
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
+use crate::execution::Context;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
@@ -885,14 +886,22 @@ impl<'p> Machine<'p> {
                 }
                 // primed, it is the level of the next state (`s1`), which defaults to `level + 1`
                 // and is overridden inside ENABLED (1) and action composition (`\cdot`)
-                Value::Str(s) if s.as_str() == "level" => int(
-                    (if cx.primed {
-                        self.next_state_level()
-                    } else {
-                        self.level.get()
-                    }) as i64,
-                    || "the value of TLCGet(\"level\")".to_string(),
-                ),
+                // an ALIAS reads the levels of the trace state it shows, and a POSTCONDITION,
+                // evaluated on no state, reads 0
+                Value::Str(s) if s.as_str() == "level" => {
+                    let level = match &*self.context() {
+                        Context::Running if cx.primed => self.next_state_level(),
+                        Context::Running => self.level.get(),
+                        Context::DisplayAlias(f) | Context::WitnessAlias(f) if cx.primed => {
+                            f.successor_level
+                        }
+                        Context::DisplayAlias(f) | Context::WitnessAlias(f) => f.level,
+                        Context::Postcondition(_) => 0,
+                    };
+                    int(i64::try_from(level).unwrap_or(i64::MAX), || {
+                        "the value of TLCGet(\"level\")".to_string()
+                    })
+                }
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
                 Value::Str(s) if s.as_str().starts_with("-D") => {
                     match self.prog.jvm.get_tlc(s.as_str()) {
@@ -904,6 +913,15 @@ impl<'p> Machine<'p> {
                             Err(Fault::unsupported(why))
                         }
                     }
+                }
+                // once the search is done, a POSTCONDITION reads its totals
+                Value::Str(s)
+                    if let Context::Postcondition(f) = &*self.context()
+                        && let Some(n) = f.total(s.as_str()) =>
+                {
+                    int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                        format!("the value of TLCGet({s})")
+                    })
                 }
                 // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
                 // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,

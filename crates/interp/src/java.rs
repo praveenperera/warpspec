@@ -25,6 +25,7 @@ use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
     let_frame, lookup, push,
 };
+use crate::execution::{Context, Counterexample, Final};
 use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
@@ -431,6 +432,25 @@ impl<'p> Machine<'p> {
                 Ok(Value::Int(i64::from(fp as i32)))
             }
             (JavaNative::Trace, []) => {
+                match &*self.context() {
+                    // `Tool.evalAlias` binds `Trace` to the printed trace's prefix
+                    Context::DisplayAlias(frame) => {
+                        return Ok(Value::tuple(budget.items(frame.prefix.clone())?));
+                    }
+                    // the worker's pass evaluates the ALIAS without that binding, so TLCExt's
+                    // own `Trace` reads the worker's state, which is unconfirmed here
+                    Context::WitnessAlias(_) => {
+                        return Err(Fault::unsupported(
+                            "TLCExt!Trace in the ALIAS over a POSTCONDITION's counterexample",
+                        ));
+                    }
+                    Context::Postcondition(_) => {
+                        return Err(Fault::unsupported(
+                            "TLCExt!Trace in a POSTCONDITION, which has no current state",
+                        ));
+                    }
+                    Context::Running => {}
+                }
                 if let Some(prefix) = self.trace_prefix.borrow().clone() {
                     return Ok(Value::tuple(budget.items(prefix)?));
                 }
@@ -459,13 +479,30 @@ impl<'p> Machine<'p> {
                     "Trace cannot be evaluated without a current state",
                 ))
             }
-            (JavaNative::CounterExample, []) => Value::rec(
-                vec![
-                    (i.atom("state"), Value::empty_set()),
-                    (i.atom("action"), Value::empty_set()),
-                ],
-                budget,
-            ),
+            (JavaNative::CounterExample, []) => match &*self.context() {
+                // TLC's counterexample is empty until a POSTCONDITION reads a failure's
+                Context::Running
+                | Context::Postcondition(Final {
+                    counterexample: Counterexample::Empty,
+                    ..
+                }) => Value::rec(
+                    vec![
+                        (i.atom("state"), Value::empty_set()),
+                        (i.atom("action"), Value::empty_set()),
+                    ],
+                    budget,
+                ),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::States(_),
+                    ..
+                }) => Err(Fault::unsupported(
+                    "TLCExt!CounterExample's action records outside ToTrace, which the \
+                     interpreter does not build",
+                )),
+                Context::DisplayAlias(_) | Context::WitnessAlias(_) => {
+                    Err(Fault::unsupported("TLCExt!CounterExample in an ALIAS"))
+                }
+            },
             (JavaNative::ToTrace, _) => unreachable!("handled above"),
             (JavaNative::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
                 let mv_idx = |name: &str| self.model_index(name);
@@ -2063,7 +2100,13 @@ impl<'p> Machine<'p> {
         for v in &next_vals {
             crate::value::fingerprinted(v);
         }
-        if self.seen_states.borrow().contains(&next_vals) {
+        // an ALIAS pairs a trace state with another of the trace, which TLC's search put in
+        // its fingerprint set
+        let in_trace = match &*self.context() {
+            Context::DisplayAlias(_) | Context::WitnessAlias(_) => true,
+            Context::Running | Context::Postcondition(_) => false,
+        };
+        if in_trace || self.seen_states.borrow().contains(&next_vals) {
             return Ok(Value::TRUE);
         }
         let guard = self.bool(&args[0], env, cx)?;
@@ -2084,10 +2127,23 @@ impl<'p> Machine<'p> {
         let is_ce = self.resolve(&args[0], env.clone(), 0).is_some_and(
             |(e, _)| matches!(&e.kind, ExprKind::Builtin(BuiltinId::Java(JavaNative::CounterExample), a) if a.is_empty()),
         );
-        let ce = self.eval(&args[0], env, cx)?;
         if is_ce {
-            return Ok(Value::empty_seq());
+            return match &*self.context() {
+                Context::Running
+                | Context::Postcondition(Final {
+                    counterexample: Counterexample::Empty,
+                    ..
+                }) => Ok(Value::empty_seq()),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::States(states),
+                    ..
+                }) => Ok(Value::tuple(self.budget().items(states.clone())?)),
+                Context::DisplayAlias(_) | Context::WitnessAlias(_) => Err(Fault::unsupported(
+                    "TLCExt!ToTrace(CounterExample) in an ALIAS",
+                )),
+            };
         }
+        let ce = self.eval(&args[0], env, cx)?;
         let i = &self.prog.interner;
         let is_empty_ce_shape = if let Value::Rec(fs, _) = &ce {
             fs.len() == 2

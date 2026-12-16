@@ -881,6 +881,8 @@ pub(crate) struct Machine<'p> {
     pub seen_states: RefCell<std::collections::HashSet<Vec<Value>>>,
     /// The current behavior prefix of state records for `TLCExt!Trace` (`None` outside a state)
     pub trace_prefix: RefCell<Option<Vec<Value>>>,
+    /// What the evaluation in progress is part of, which only its phase owner sets
+    context: RefCell<crate::execution::Context>,
     /// Whether evaluation read a variable where it has no state since this was last cleared,
     /// which tells a formula that short-circuits before reading one from one that reads one
     pub read_stateless: Cell<bool>,
@@ -1122,6 +1124,7 @@ impl<'p> Machine<'p> {
             tlc_cache_levels: RefCell::new(HashMap::new()),
             seen_states: RefCell::new(std::collections::HashSet::new()),
             trace_prefix: RefCell::new(None),
+            context: RefCell::new(crate::execution::Context::Running),
             read_stateless: Cell::new(false),
             changed_world: Cell::new(false),
             pending_writes: RefCell::new(BudgetedVec::new()),
@@ -3421,6 +3424,23 @@ impl<'p> Machine<'p> {
             }
         }
         Ok(false)
+    }
+
+    /// Runs `f` in `context`, then puts back the context it replaced
+    pub(crate) fn in_context<T>(
+        &self,
+        context: crate::execution::Context,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let was = self.context.replace(context);
+        let out = f();
+        *self.context.borrow_mut() = was;
+        out
+    }
+
+    /// The context of the evaluation in progress
+    pub(crate) fn context(&self) -> std::cell::Ref<'_, crate::execution::Context> {
+        self.context.borrow()
     }
 
     /// Whether any constant definition with a repeated unbuilt union is registered.

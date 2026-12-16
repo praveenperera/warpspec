@@ -17,8 +17,8 @@ use warpspec_abi::check_order::{
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
-    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Prepared, PropertyKind, Pruner,
-    Replay, StartupFail, Stop, Trace, Verdict, check_assumptions, prepare, show_state,
+    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner, Replay, Stop,
+    Trace, Verdict,
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
@@ -27,6 +27,8 @@ use crate::eval::{Ctx, Draws, Machine, St, Stage};
 use crate::live::{self, Plan, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
+use crate::render::show_state;
+use crate::startup::{Prepared, StartupFail, check_assumptions, prepare};
 use crate::value::Value;
 
 /// Options for tier-0 random-walk simulation.
@@ -764,7 +766,7 @@ fn check_behavior<'p>(
         graph.expanded(m, from)?;
         graph.eval_source_state(m, from)?;
     }
-    live::check(m, graph, None)
+    Ok(live::check(m, graph, None)?.map(|(property, lasso, _)| (property, lasso)))
 }
 
 enum SimBreach {
