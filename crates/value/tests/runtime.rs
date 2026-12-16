@@ -535,11 +535,11 @@ fn printing_sorts_integer_snapshots_and_equality_normalizes_aliases() {
 
 #[test]
 fn module_errors_preserve_printing_faults_and_overflow() {
-    use warpspec_value::DeferredFault;
+    use warpspec_value::TlcError;
     let filter = lazy(Lazy::FailedFilter(
         lazy(Lazy::Interval(1, 3)),
         Items::empty(),
-        DeferredFault::Module("division".into()),
+        TlcError::Module("division".into()),
     ));
     assert_eq!(
         bags::bag_cardinality(&filter, B),

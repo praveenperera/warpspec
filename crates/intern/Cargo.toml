@@ -13,7 +13,14 @@ links = "warpspec_intern"
 build = "build.rs"
 
 [dependencies]
+# only the value semantics core: the runtime tree this crate ships in leaves out the object model
+warpspec-value = { path = "../value", version = "=0.5.0", default-features = false }
 
 [[bench]]
 name = "intern"
 harness = false
+
+# the parity tests hold the arena to the full object model, which runners never build
+[dev-dependencies]
+warpspec-value = { path = "../value", version = "=0.5.0" }
+warpspec-sema = { path = "../sema", version = "=0.5.0" }

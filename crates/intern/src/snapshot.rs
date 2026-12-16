@@ -17,6 +17,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::AtomicU32;
 
+use warpspec_value::canon::{self, Store};
+
 use crate::arena::{
     ArenaConfig, InternArena, NameOrder, Named, STR_SHARD_BITS, hash_bytes, hash_str,
 };
@@ -229,9 +231,12 @@ impl InternArena {
     /// and a function neither a sequence nor a record in disguise
     fn is_canonical(&self, v: &ArenaVal) -> bool {
         match v {
-            ArenaVal::Set(xs) => self.in_stored_order(xs.iter().copied()),
+            ArenaVal::Set(xs) => canon::in_stored_order(self, xs.iter().copied()),
             ArenaVal::Record(fs) => {
-                !fs.is_empty() && fs.windows(2).all(|w| self.str_cmp(w[0].0, w[1].0).is_lt())
+                !fs.is_empty()
+                    && fs
+                        .windows(2)
+                        .all(|w| Store::str_cmp(self, &w[0].0, &w[1].0).is_lt())
             }
             ArenaVal::Func(kv) => {
                 let on_1_to_n = kv.iter().enumerate().all(|(i, &(k, _))| {
@@ -243,7 +248,7 @@ impl InternArena {
                 !kv.is_empty()
                     && !on_1_to_n
                     && !on_strings
-                    && self.in_stored_order(kv.iter().map(|&(k, _)| k))
+                    && canon::in_stored_order(self, kv.iter().map(|&(k, _)| k))
             }
             ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => true,
             ArenaVal::Seq(_) => true,

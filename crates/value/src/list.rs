@@ -590,7 +590,7 @@ enum EntryOrder {
     Normalized,
     // the trace supplies TLC's normalized order when storage only knows text order
     Observed(Vec<usize>),
-    Unsortable(crate::DeferredFault),
+    Unsortable(crate::TlcError),
     Insertion {
         slots: Vec<usize>,
         normalized: std::rc::Rc<Cell<bool>>,
@@ -617,7 +617,7 @@ impl<T> List<T> {
         Ok(())
     }
 
-    pub(crate) fn defer_sort(&self, fault: crate::DeferredFault) {
+    pub(crate) fn defer_sort(&self, fault: crate::TlcError) {
         assert_eq!(self.header().strong.get(), 1);
         assert!(
             self.header()
@@ -627,7 +627,7 @@ impl<T> List<T> {
         );
     }
 
-    pub(crate) fn sort_fault(&self) -> Option<&crate::DeferredFault> {
+    pub(crate) fn sort_fault(&self) -> Option<&crate::TlcError> {
         match self.header().order.get()?.as_ref() {
             EntryOrder::Unsortable(fault) => Some(fault),
             _ => None,

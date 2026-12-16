@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use warpspec_value::LazySet;
 
 use warpspec_value::{
-    Budget, Carried, DeferredFault, Evidence, Fault, FaultClass, Interner, Lazy, Obligation,
-    ObligationSet, Site, Value,
+    Budget, Carried, Evidence, Fault, FaultClass, Interner, Lazy, Obligation, ObligationSet, Site,
+    TlcError, Value,
 };
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
@@ -46,7 +46,7 @@ fn every_obligation() -> Vec<Obligation> {
         Obligation::Forced(site("forced")),
         Obligation::Deferred {
             site: site("deferred"),
-            fault: DeferredFault::Module("division by zero".into()),
+            fault: TlcError::Module("division by zero".into()),
         },
         Obligation::unproven(site("unproven"), "no proof"),
     ]
@@ -140,7 +140,7 @@ fn finish_gives_the_value_only_when_nothing_is_owed() {
         .with_obligation(Obligation::Finite(site("S")))
         .with_obligation(Obligation::Deferred {
             site: site("{x \\in S : x \\div 0 = 1}"),
-            fault: DeferredFault::Module("division by zero".into()),
+            fault: TlcError::Module("division by zero".into()),
         })
         .finish()
         .unwrap_err()
@@ -252,7 +252,7 @@ fn evidence_is_only_built_where_the_check_passes() {
 fn forcing_raises_the_held_error_or_sheds_only_its_own_obligation() {
     let filter = site("{x \\in S : P}");
     let other = site("T");
-    let held = DeferredFault::Assert("P failed".into());
+    let held = TlcError::Assert("P failed".into());
     let c = Carried::pure(())
         .with_obligation(Obligation::Forced(other.clone()))
         .with_obligation(Obligation::Forced(filter.clone()))
@@ -262,7 +262,7 @@ fn forcing_raises_the_held_error_or_sheds_only_its_own_obligation() {
         })
         .with_obligation(Obligation::Deferred {
             site: filter.clone(),
-            fault: DeferredFault::Eval("second".into()),
+            fault: TlcError::Eval("second".into()),
         });
     // the first error the set holds is raised with its own class
     assert_eq!(
@@ -281,7 +281,7 @@ fn forcing_raises_the_held_error_or_sheds_only_its_own_obligation() {
             },
             Obligation::Deferred {
                 site: filter,
-                fault: DeferredFault::Eval("second".into()),
+                fault: TlcError::Eval("second".into()),
             },
         ]
     );
@@ -326,7 +326,7 @@ fn sites_that_read_alike_are_distinct_subjects() {
     let (p, q) = (Site::new("{x \\in S : P}"), Site::new("{x \\in S : P}"));
     let held = Carried::pure(()).with_obligation(Obligation::Deferred {
         site: q.clone(),
-        fault: DeferredFault::Eval("held by q".into()),
+        fault: TlcError::Eval("held by q".into()),
     });
     let forced = held.force(&p).unwrap();
     assert_eq!(forced.force(&q).unwrap_err(), Fault::eval("held by q"));

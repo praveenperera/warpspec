@@ -32,7 +32,7 @@ use warpspec_value::{
     ArithmeticFault, Budget, Dom, DomainOrder, FcnDomain, FcnKind, FcnSpec, LookupStrategy,
     RecordForm,
 };
-use warpspec_value::{Carried, DeferredFault, Fault, Obligation, ObligationSet, Site as ProofSite};
+use warpspec_value::{Carried, Fault, Obligation, ObligationSet, Site as ProofSite, TlcError};
 
 mod cycle;
 pub mod dynv;
@@ -1248,14 +1248,14 @@ impl std::fmt::Display for Stmt {
 /// The TLC evaluation error that ended a staged branch, keeping its message and TLC exception
 /// class together so explain and witness passes never re-parse or default the class
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BranchFailure(DeferredFault);
+pub struct BranchFailure(TlcError);
 
 impl BranchFailure {
     pub fn core(message: String) -> Self {
-        Self(DeferredFault::Eval(message))
+        Self(TlcError::Eval(message))
     }
     pub fn from_eval(m: &Fault) -> Option<Self> {
-        DeferredFault::of(m).map(Self)
+        TlcError::of(m).map(Self)
     }
     pub fn into_eval_error(self) -> Fault {
         self.0.into_fault()

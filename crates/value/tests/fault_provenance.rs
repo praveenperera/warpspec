@@ -1,9 +1,9 @@
 //! Typed fault provenance: every `Fault` variant's TLC exception class, the TLC-error /
-//! refusal partition, `DeferredFault` round trips, and the lossless legacy string bridge.
+//! refusal partition, `TlcError` round trips, and the lossless legacy string bridge.
 
 use warpspec_value::{
-    DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, Refusal,
-    TlcException, eval_error, module_error, undefined_identifier,
+    EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, Refusal, TlcError, TlcException,
+    eval_error, module_error, undefined_identifier,
 };
 
 /// One fault of each class, with a message naming it.
@@ -127,7 +127,7 @@ fn deferred_faults_round_trip_and_refusals_keep_their_message() {
             Ok(d) => {
                 assert_eq!(d.class(), class);
                 assert_eq!(d.message(), message);
-                assert_eq!(DeferredFault::of(&f).as_ref(), Some(&d));
+                assert_eq!(TlcError::of(&f).as_ref(), Some(&d));
                 assert_eq!(d.to_fault(), f);
                 assert_eq!(d.clone().into_fault(), f);
                 assert_eq!(Fault::from_deferred(d), f);
@@ -135,7 +135,7 @@ fn deferred_faults_round_trip_and_refusals_keep_their_message() {
             Err(r) => {
                 assert_eq!(r.class(), class);
                 assert_eq!(r.message(), message);
-                assert_eq!(DeferredFault::of(&f), None);
+                assert_eq!(TlcError::of(&f), None);
                 assert_eq!(r.into_fault(), f);
             }
         }

@@ -1,5 +1,27 @@
 # warpspec-value
 
+This crate owns TLC's value semantics. Its canonical core (`canon`, `error`,
+`integer`, `kind`, `text`) has no dependencies. `warpspec-intern` builds on it
+with default features off, so every runner gets the same order, equality,
+operators and printing as the evaluator. The default `object-model` feature adds
+`Value`, lazy sets, the standard modules and file I/O.
+
+- `canon::Store` and `canon::Build` describe where canonical values live. The
+  intern arena holds them as handles, and `CanonValue` holds them as owned trees.
+  TLC's `compareTo`, `equals`, printing and operators are written once in
+  `canon` and run on both.
+- `Value::to_canon` is the only way from the object model to canonical values.
+  It refuses with `IdentitySensitive` when the answer depends on TLC's heap
+  history: lazy sets (intervals too), unnormalized insertion order, members
+  that TLC's order cannot compare pairwise, and Java classes that the canonical
+  form doesn't keep. `CanonValue::to_value` converts back to a value with the
+  same runtime identity.
+- `Fault::split` sorts a failure into a `TlcError`, which TLC reports too and
+  must be reproduced, a `Refusal`, where warpspec cannot answer, and a
+  `ResourceStop`, such as a full table or the time limit. Only a `TlcError` may
+  be caught as TLC's fault. A refusal or a stop never becomes a verdict.
+
+
 Use one interner and evaluation budget for all values in a check.
 
 Use `Value::normalize_constant` before caching a definition. If a nested

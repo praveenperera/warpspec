@@ -1451,6 +1451,7 @@ dependencies = [
  "warpspec-syntax",
  "warpspec-tableau",
  "warpspec-trace",
+ "warpspec-value",
  "windows-sys",
 ]
 
@@ -1560,6 +1561,10 @@ dependencies = [
 [[package]]
 name = "warpspec-intern"
 version = "0.5.0"
+dependencies = [
+ "warpspec-sema",
+ "warpspec-value",
+]
 
 [[package]]
 name = "warpspec-interp"
@@ -1674,7 +1679,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "warpspec-intern",
  "warpspec-modules",
  "warpspec-sema",
 ]

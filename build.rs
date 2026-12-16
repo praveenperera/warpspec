@@ -4,8 +4,8 @@
 //! listing files, keeps a new file under host/src or kernels/src embedded without touching
 //! this script
 //!
-//! The runtime packages (warpspec-host, warpspec-intern, warpspec-store, warpspec-tableau and warpspec-modules)
-//! are direct dependencies whose build scripts report their source directories through their
+//! The runtime packages (warpspec-host, warpspec-intern, warpspec-value, warpspec-store,
+//! warpspec-tableau and warpspec-modules) are direct dependencies whose build scripts report their source directories through their
 //! `links` keys (`DEP_WARPSPEC_HOST_ROOT` and the rest), so the same tree comes together in the
 //! repository and from packaged crates, as `cargo install warpspec` builds them. A packaged
 //! crate's original manifest, with its path dependencies, is its `Cargo.toml.orig`, and
@@ -131,6 +131,7 @@ struct Runtime {
     intern: Package,
     store: Package,
     tableau: Package,
+    value: Package,
     modules: Package,
 }
 
@@ -143,6 +144,7 @@ impl Runtime {
             intern: Package::from_links("intern", "warpspec_intern", packaged)?,
             store: Package::from_links("store", "warpspec_store", packaged)?,
             tableau: Package::from_links("tableau", "warpspec_tableau", packaged)?,
+            value: Package::from_links("value", "warpspec_value", packaged)?,
             modules: Package::from_links("gen/modules", "warpspec_modules", packaged)?,
         })
     }
@@ -160,6 +162,7 @@ impl Runtime {
                     self.intern.name(),
                     self.store.name(),
                     self.tableau.name(),
+                    self.value.name(),
                 ],
                 out_dir,
             ),
@@ -178,6 +181,20 @@ impl Runtime {
             Package {
                 manifest,
                 ..self.tableau.clone()
+            }
+            .entries(&[]),
+        );
+        // only the canonical core, which needs neither the workspace nor the object model's
+        // dependencies
+        let manifest = out_dir.join("value.toml");
+        write_if_changed(&manifest, format!(
+            "[package]\nname = \"warpspec-value\"\nversion = \"{}\"\nedition = \"2024\"\n[features]\nobject-model = []\n",
+            env!("CARGO_PKG_VERSION")
+        )).expect("write the runtime value manifest");
+        files.extend(
+            Package {
+                manifest,
+                ..self.value.clone()
             }
             .entries(&[]),
         );

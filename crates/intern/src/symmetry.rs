@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 
 use crate::arena::InternArena;
-use crate::error::{Rt, RtError};
+use warpspec_value::canon::OpFault;
+
+use crate::error::Rt;
 use crate::value::{ArenaVal, Handle, ModelId};
 
 /// A permutation of model values; model values it does not name map to themselves
@@ -31,9 +33,10 @@ impl Perm {
         let mut set = vec![false; n];
         for &(a, b) in pairs {
             if set[a.0 as usize] && map[a.0 as usize] != b {
-                return Err(RtError::DuplicateKey {
+                return Err(OpFault::DuplicateKey {
                     key: format!("model value #{} in a permutation", a.0),
-                });
+                }
+                .into());
             }
             set[a.0 as usize] = true;
             map[a.0 as usize] = b;
@@ -41,9 +44,10 @@ impl Perm {
         let mut seen = vec![false; n];
         for m in &map {
             if std::mem::replace(&mut seen[m.0 as usize], true) {
-                return Err(RtError::DuplicateKey {
+                return Err(OpFault::DuplicateKey {
                     key: format!("image #{} in a permutation", m.0),
-                });
+                }
+                .into());
             }
         }
         Ok(Perm { map })
@@ -99,11 +103,12 @@ impl<'a> Permuter<'a> {
             ArenaVal::Model(m) => {
                 let img = self.perm.apply(*m);
                 if a.try_model(img).is_none() {
-                    return Err(RtError::TypeMismatch {
+                    return Err(OpFault::TypeMismatch {
                         op: "a symmetry permutation",
                         expected: "model values of this arena",
                         got: format!("model value #{}", img.0),
-                    });
+                    }
+                    .into());
                 }
                 a.intern_model(img)?
             }

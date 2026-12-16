@@ -174,7 +174,7 @@ pub(crate) fn clear_inline_sources(v: &Value) {
     }
 }
 
-use crate::error::{DeferredFault, R};
+use crate::error::{R, TlcError};
 use warpspec_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 
 /// A lazy function and the work TLC postpones until it converts the whole function
@@ -225,7 +225,7 @@ pub(crate) struct FilterPrefix {
 }
 
 impl FilterPrefix {
-    pub(crate) fn new(passed: Items<Value>, fault: DeferredFault) -> Self {
+    pub(crate) fn new(passed: Items<Value>, fault: TlcError) -> Self {
         let site = Site::new("lazy filter predicate");
         Self {
             passed: Carried::pure(passed).with_obligation(Obligation::Deferred {
@@ -299,12 +299,12 @@ mod tests {
             Ok(Value::Int(41))
         ));
 
-        let fault = DeferredFault::Assert("reached the second member".into());
+        let fault = TlcError::Assert("reached the second member".into());
         let prefix = FilterPrefix::new(Items::small(vec![Value::Int(7)]), fault.clone());
         assert!(matches!(prefix.get(0), Ok(Value::Int(7))));
         let Err(error) = prefix.clone().get(1) else {
             panic!("predicate must fail")
         };
-        assert_eq!(DeferredFault::of(&error), Some(fault));
+        assert_eq!(TlcError::of(&error), Some(fault));
     }
 }

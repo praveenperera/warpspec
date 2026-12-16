@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::error::{Rt, RtError};
+use warpspec_value::canon::{Build, ResourceStop, ops};
+
+use crate::error::Rt;
 use crate::table::{Full, Table};
 use crate::value::{ArenaVal, DynVal, Handle, Key, ModelId, StrId};
 
@@ -156,11 +158,8 @@ pub(crate) mod tag {
     pub(crate) const FUNC: u64 = 8;
 }
 
-/// The most members a set may have for `SUBSET` of it to be built
-pub const MAX_SUBSET_BASE: usize = 20;
-
-fn full(table: &'static str) -> impl Fn(Full) -> RtError {
-    move |_| RtError::Capacity { table }
+fn full(table: &'static str) -> impl Fn(Full) -> ResourceStop {
+    move |_| ResourceStop::Capacity { table }
 }
 
 impl Default for InternArena {
@@ -308,13 +307,17 @@ impl InternArena {
     pub(crate) fn model_rank(&self, m: ModelId) -> u32 {
         self.models.get(m.0).value.rank
     }
-
     /// The id of a string, interning it
     pub fn str_id(&self, s: &str) -> Rt<StrId> {
+        Ok(self.store_str(s)?)
+    }
+
+    /// [`InternArena::str_id`], stopping when the strings table is full
+    pub(crate) fn store_str(&self, s: &str) -> Result<StrId, ResourceStop> {
         let (id, _) = self
             .strs
             .intern(hash_str(s), s, |a, b| &*a.text == b, || self.named(s))
-            .map_err(full("string"))?;
+            .map_err(full("intern arena's string"))?;
         Ok(StrId(id))
     }
 
@@ -334,7 +337,7 @@ impl InternArena {
                 |a, b| &*a.text == b,
                 || self.named(name),
             )
-            .map_err(full("model value"))?;
+            .map_err(full("intern arena's model value"))?;
         Ok(ModelId(id))
     }
 
@@ -344,6 +347,12 @@ impl InternArena {
     }
 
     pub(crate) fn intern_key(&self, key: Key<'_>) -> Rt<Handle> {
+        Ok(self.store_key(key)?)
+    }
+
+    /// The handle of the value `key` describes, interning it; stops when the values table
+    /// is full
+    pub(crate) fn store_key(&self, key: Key<'_>) -> Result<Handle, ResourceStop> {
         let (hash, has_model) = self.hash_key(key);
         let (id, _) = self
             .vals
@@ -356,7 +365,7 @@ impl InternArena {
                     has_model,
                 },
             )
-            .map_err(full("value"))?;
+            .map_err(full("intern arena's value"))?;
         Ok(Handle(id))
     }
 
@@ -445,16 +454,12 @@ impl InternArena {
 
     /// An integer, refused outside TLC's 32-bit range
     pub fn intern_int(&self, i: i64) -> Rt<Handle> {
-        let i = i32::try_from(i).map_err(|_| RtError::IntOverflow {
-            expr: i.to_string(),
-        })?;
-        self.intern_key(Key::Int(i))
+        ops::int(self, i)
     }
 
     /// A string value
     pub fn intern_str(&self, s: &str) -> Rt<Handle> {
-        let id = self.str_id(s)?;
-        self.intern_key(Key::Str(id))
+        Ok(self.make_str(s)?)
     }
 
     /// The string value of an interned string
@@ -485,15 +490,8 @@ impl InternArena {
 
     /// The set of `xs`, sorted in TLC's order and deduplicated; fails as TLC does when two
     /// members cannot be compared
-    pub fn intern_set(&self, mut xs: Vec<Handle>) -> Rt<Handle> {
-        self.sort_set(&mut xs)?;
-        self.intern_key(Key::Set(&xs))
-    }
-
-    /// The set of `xs`, which must already be sorted in TLC's order without duplicates
-    pub(crate) fn intern_sorted_set(&self, xs: &[Handle]) -> Rt<Handle> {
-        debug_assert!(self.in_stored_order(xs.iter().copied()));
-        self.intern_key(Key::Set(xs))
+    pub fn intern_set(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        ops::set(self, xs)
     }
 
     /// The sequence (or tuple) `<<xs[0], xs[1], ...>>`
@@ -503,17 +501,8 @@ impl InternArena {
 
     /// The record with these fields, sorted by name; `[]` with no fields is the function on
     /// the empty set, `<<>>`
-    pub fn intern_record(&self, mut fs: Vec<(StrId, Handle)>) -> Rt<Handle> {
-        fs.sort_by(|a, b| self.str_cmp(a.0, b.0));
-        if let Some(w) = fs.windows(2).find(|w| w[0].0 == w[1].0) {
-            return Err(RtError::DuplicateKey {
-                key: format!("field {}", self.str(w[0].0)),
-            });
-        }
-        if fs.is_empty() {
-            return Ok(self.consts.empty_seq);
-        }
-        self.intern_key(Key::Record(&fs))
+    pub fn intern_record(&self, fs: Vec<(StrId, Handle)>) -> Rt<Handle> {
+        ops::record(self, fs)
     }
 
     /// The record with these named fields
@@ -528,45 +517,8 @@ impl InternArena {
     /// The function with this graph, in canonical form: on `1..n` or the empty set a
     /// sequence, on a nonempty set of strings a record, otherwise sorted by key in TLC's
     /// order. A key given twice with one value counts once; with two it is refused
-    pub fn intern_func(&self, mut kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
-        self.sort_by_key(&mut kv)?;
-        let mut out: Vec<(Handle, Handle)> = Vec::with_capacity(kv.len());
-        for (k, v) in kv {
-            match out.last() {
-                Some(&(pk, pv)) if pk == k => {
-                    if pv != v {
-                        return Err(RtError::DuplicateKey {
-                            key: format!("function key {}", self.rt_fmt_tlc(k)),
-                        });
-                    }
-                }
-                _ => out.push((k, v)),
-            }
-        }
-        self.intern_sorted_graph(&out)
-    }
-
-    /// The function with this graph, sorted by key without duplicates, in canonical form
-    pub(crate) fn intern_sorted_graph(&self, kv: &[(Handle, Handle)]) -> Rt<Handle> {
-        let is_seq = kv.iter().enumerate().all(
-            |(i, &(k, _))| matches!(self.get(k), ArenaVal::Int(n) if i64::from(*n) == i as i64 + 1),
-        );
-        if is_seq {
-            let xs: Vec<Handle> = kv.iter().map(|&(_, v)| v).collect();
-            return self.intern_seq(&xs);
-        }
-        let names: Option<Vec<(StrId, Handle)>> = kv
-            .iter()
-            .map(|&(k, v)| match self.get(k) {
-                ArenaVal::Str(s) => Some((*s, v)),
-                _ => None,
-            })
-            .collect();
-        if let Some(fs) = names {
-            // strings sort in the arena's order, as record fields do
-            return self.intern_key(Key::Record(&fs));
-        }
-        self.intern_key(Key::Func(kv))
+    pub fn intern_func(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
+        ops::function(self, kv)
     }
 
     /// Interns an owned value and everything inside it

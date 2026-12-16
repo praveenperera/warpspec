@@ -303,6 +303,8 @@ fn runtime_tree(cache: &Path) -> Result<()> {
         "store/Cargo.toml",
         "store/src/cset.rs",
         "tableau/src/product.rs",
+        "value/Cargo.toml",
+        "value/src/canon.rs",
     ] {
         ensure!(tree.join(file).is_file(), "{} lacks {file}", tree.display());
     }
@@ -329,6 +331,17 @@ fn runtime_tree(cache: &Path) -> Result<()> {
             "host/Cargo.toml names {dep} at {found:?}, not by its path {path}"
         );
     }
+    let intern: toml::Table =
+        toml::from_str(&std::fs::read_to_string(tree.join("intern/Cargo.toml"))?)?;
+    let found = intern
+        .get("dependencies")
+        .and_then(|d| d.get("warpspec-value"))
+        .and_then(|d| d.get("path"))
+        .and_then(toml::Value::as_str);
+    ensure!(
+        found == Some("../value"),
+        "intern/Cargo.toml names warpspec-value at {found:?}, not by its path ../value"
+    );
     let lock: toml::Table =
         toml::from_str(&std::fs::read_to_string(tree.join("host/Cargo.lock"))?)?;
     let sourced: Vec<&str> = lock

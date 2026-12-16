@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{DeferredFault, Fault, R};
+use crate::error::{Fault, R, TlcError};
 use crate::kind::{Clash, Top, clash};
 use crate::val::{Budget, Value, finite_val, model_type, tlc_enumerable, tlc_is_empty};
 
@@ -82,7 +82,7 @@ pub enum Obligation {
         /// Where the lazy set is.
         site: Site,
         /// The error forcing it raises.
-        fault: DeferredFault,
+        fault: TlcError,
     },
     /// A fact the producer could not prove, which no evidence discharges: a consumer that
     /// meets it refuses rather than answers.

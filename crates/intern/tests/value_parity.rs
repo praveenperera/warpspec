@@ -2,10 +2,11 @@
 //! TLC ordering, equality, membership, and lazy-set semantics across identical `UniqueString`
 //! intern orders.
 
-use warpspec_value::LazySet;
+use warpspec_value::canon::{OpError, Tree, ops};
+use warpspec_value::{CanonValue, LazySet};
 
 use warpspec_intern::gm::{self, Lazy as InternLazy};
-use warpspec_intern::{DynVal, InternArena, NameOrder};
+use warpspec_intern::{DynVal, InternArena, NameOrder, RtError};
 use warpspec_sema::Interner;
 use warpspec_value::{Budget, Dom, Lazy, Value, cmp, eq, member};
 
@@ -257,4 +258,154 @@ fn lazy_set_membership_matches_intern_arena() {
             }
         }
     }
+}
+
+/// Values in both representations: the object model's and the arena's
+fn both(interner: &Interner) -> Vec<(Value, DynVal)> {
+    let int = |i: i32| (Value::Int(i64::from(i)), DynVal::Int(i));
+    let st = |s: &str| (Value::Str(interner.atom(s)), DynVal::Str(s.into()));
+    let set = |xs: Vec<(Value, DynVal)>| {
+        let (vs, ds): (Vec<_>, Vec<_>) = xs.into_iter().unzip();
+        (Value::set(vs, B, true).unwrap(), DynVal::Set(ds))
+    };
+    let seq = |xs: Vec<(Value, DynVal)>| {
+        let (vs, ds): (Vec<_>, Vec<_>) = xs.into_iter().unzip();
+        (Value::seq(vs, B).unwrap(), DynVal::Seq(ds))
+    };
+    vec![
+        int(-2),
+        int(3),
+        st("z"),
+        st("a"),
+        (
+            Value::Model(interner.atom("m1")),
+            DynVal::Model("m1".into()),
+        ),
+        set(vec![]),
+        set(vec![int(3), int(1)]),
+        set(vec![int(1), int(2)]),
+        set(vec![st("a"), st("z")]),
+        set(vec![set(vec![int(1)]), set(vec![])]),
+        seq(vec![]),
+        seq(vec![int(1), st("a")]),
+        seq(vec![int(1), int(2), int(3)]),
+        (
+            Value::rec(
+                vec![
+                    (interner.atom("z"), Value::Int(1)),
+                    (interner.atom("a"), Value::Int(2)),
+                ],
+                B,
+            )
+            .unwrap(),
+            DynVal::Record(vec![
+                ("z".into(), DynVal::Int(1)),
+                ("a".into(), DynVal::Int(2)),
+            ]),
+        ),
+        (
+            Value::fun(
+                vec![
+                    (Value::Int(7), Value::Int(1)),
+                    (Value::Int(3), Value::Int(2)),
+                ],
+                Dom::Listed,
+                B,
+            )
+            .unwrap(),
+            DynVal::Func(vec![
+                (DynVal::Int(7), DynVal::Int(1)),
+                (DynVal::Int(3), DynVal::Int(2)),
+            ]),
+        ),
+    ]
+}
+
+#[test]
+fn canonical_values_print_and_compare_as_the_arena_does() {
+    let order = ["z", "a", "m1"];
+    let arena = InternArena::new().with_order(NameOrder::new(order));
+    let interner = Interner::with_order(order.iter().map(|s| (*s).to_string()));
+    let vals = both(&interner);
+    let cs: Vec<CanonValue> = vals.iter().map(|(v, _)| v.to_canon(B).unwrap()).collect();
+    let hs: Vec<_> = vals.iter().map(|(_, d)| arena.intern(d).unwrap()).collect();
+    for (c, &h) in cs.iter().zip(&hs) {
+        assert_eq!(c.to_string(), arena.rt_fmt_tlc(h));
+    }
+    let mut compared = 0;
+    for (x, &hx) in cs.iter().zip(&hs) {
+        for (y, &hy) in cs.iter().zip(&hs) {
+            match (x.tlc_cmp(y), arena.rt_cmp(hx, hy)) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a, b, "{x} vs {y}");
+                    compared += 1;
+                }
+                (Err(a), Err(RtError::Tlc(b))) => assert_eq!(a, b, "{x} vs {y}"),
+                (a, b) => panic!("{x} vs {y}: canonical {a:?}, arena {b:?}"),
+            }
+            assert_eq!(x.tlc_eq(y).ok(), arena.rt_eq(hx, hy).ok(), "{x} = {y}");
+        }
+    }
+    assert!(compared > cs.len() * 4, "only {compared} pairs compared");
+}
+
+#[test]
+fn canonical_operators_agree_with_the_arena() {
+    let order = ["z", "a", "m1"];
+    let arena = InternArena::new().with_order(NameOrder::new(order));
+    let interner = Interner::with_order(order.iter().map(|s| (*s).to_string()));
+    let tree = Tree(&interner);
+    let vals = both(&interner);
+    let cs: Vec<CanonValue> = vals.iter().map(|(v, _)| v.to_canon(B).unwrap()).collect();
+    let hs: Vec<_> = vals.iter().map(|(_, d)| arena.intern(d).unwrap()).collect();
+    // the same answer, or the same TLC error, from both representations
+    let agree = |what: &str, c: Result<CanonValue, OpError>, h: Result<_, RtError>| match (c, h) {
+        (Ok(c), Ok(h)) => assert_eq!(c.to_string(), arena.rt_fmt_tlc(h), "{what}"),
+        (Err(OpError::Tlc(a)), Err(RtError::Tlc(b))) => assert_eq!(a, b, "{what}"),
+        (c, h) => panic!("{what}: canonical {c:?}, arena {h:?}"),
+    };
+    let mut answered = 0;
+    for (x, &hx) in cs.iter().zip(&hs) {
+        agree(
+            &format!("UNION {x}"),
+            ops::big_union(&tree, x),
+            arena.rt_big_union(hx),
+        );
+        agree(
+            &format!("DOMAIN {x}"),
+            ops::domain(&tree, x),
+            arena.rt_domain(hx),
+        );
+        agree(
+            &format!("Tail({x})"),
+            ops::tail(&tree, x),
+            arena.rt_tail(hx),
+        );
+        for (y, &hy) in cs.iter().zip(&hs) {
+            let union = ops::union(&tree, x, y);
+            answered += usize::from(union.is_ok());
+            agree(&format!("{x} \\cup {y}"), union, arena.rt_union(hx, hy));
+            agree(
+                &format!("{x} \\ {y}"),
+                ops::diff(&tree, x, y),
+                arena.rt_diff(hx, hy),
+            );
+            agree(
+                &format!("{x} \\o {y}"),
+                ops::concat(&tree, x, y),
+                arena.rt_concat(hx, hy),
+            );
+            agree(
+                &format!("{x}[{y}]"),
+                ops::apply(&tree, x, y),
+                arena.rt_apply(hx, hy),
+            );
+            agree(
+                &format!("Append({x}, {y})"),
+                ops::append(&tree, x, y),
+                arena.rt_append(hx, hy),
+            );
+        }
+    }
+    assert!(answered >= 15, "only {answered} unions answered");
 }

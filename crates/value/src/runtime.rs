@@ -293,7 +293,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn sort_fault(&self) -> Option<&crate::DeferredFault> {
+    pub(crate) fn sort_fault(&self) -> Option<&crate::TlcError> {
         if let Self::Fun(xs, _) = self {
             xs.0.sort_fault()
         } else {

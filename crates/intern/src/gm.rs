@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::arena::{InternArena, NameOrder};
+use warpspec_value::canon::{OpFault, ResourceStop};
+
 use crate::error::{Rt, RtError};
 use crate::snapshot::Snapshot;
 use crate::symmetry::Perm;
@@ -297,10 +299,11 @@ fn interval_rt(a: &InternArena, lo: i64, hi: i64) -> Rt<Handle> {
     }
     let span = hi.abs_diff(lo);
     if span >= MAX_INTERVAL as u64 {
-        return Err(RtError::TooLarge {
+        return Err(ResourceStop::TooLarge {
             what: "an interval",
-            size: span.saturating_add(1).min(usize::MAX as u64) as usize,
-        });
+            size: span.saturating_add(1),
+        }
+        .into());
     }
     let xs = (lo..=hi).map(|i| a.intern_int(i)).collect::<Rt<Vec<_>>>()?;
     a.intern_set(xs)
@@ -518,11 +521,12 @@ impl Lazy {
     pub fn holds(&self, a: &InternArena, x: Handle) -> Rt<bool> {
         let other_kind = |what: &'static str| match a.get(x) {
             ArenaVal::Model(m) if a.model_type(*m).is_none() => Ok(false),
-            _ => Err(RtError::TypeMismatch {
+            _ => Err(OpFault::TypeMismatch {
                 op: "\\in",
                 expected: what,
                 got: a.rt_fmt_tlc(x),
-            }),
+            }
+            .into()),
         };
         let all = |s: &Lazy, xs: &[Handle]| -> Rt<bool> {
             for &m in xs {
@@ -550,11 +554,12 @@ impl Lazy {
             // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
             Lazy::Subset(s) => match a.get(x) {
                 ArenaVal::Set(xs) => all(s, xs),
-                _ => Err(RtError::TypeMismatch {
+                _ => Err(OpFault::TypeMismatch {
                     op: "\\in",
                     expected: "a set",
                     got: a.rt_fmt_tlc(x),
-                }),
+                }
+                .into()),
             },
             // a function over `1..n` is held as a sequence, so any other function is no tuple
             Lazy::Seq(s) => match a.get(x) {
@@ -636,10 +641,11 @@ impl Lazy {
             Listed::Set(s) if seq => a.rt_eq(dom, s),
             Listed::Set(s) => a.rt_eq(s, dom),
             Listed::Over => Ok(false),
-            Listed::Unlisted => Err(RtError::TooLarge {
+            Listed::Unlisted => Err(ResourceStop::TooLarge {
                 what: "the domain of a function set",
-                size: usize::MAX,
-            }),
+                size: u64::MAX,
+            }
+            .into()),
         }
     }
 
@@ -872,7 +878,7 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
         let img = match a.rt_permute_handle(h(x), p) {
             Ok(img) => img,
             // TLC can defer sorting a nested set until comparison reaches it
-            Err(RtError::Incomparable { .. }) => return (false, false),
+            Err(RtError::Tlc(OpFault::Incomparable { .. })) => return (false, false),
             Err(_) => return (true, false),
         };
         if check_pairs && !images.contains(&img) {
@@ -989,21 +995,21 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    Err(RtError::TooLarge {
+                    Err(RtError::Stop(ResourceStop::TooLarge {
                         what: "an interval",
                         ..
-                    })
+                    }))
                 ),
-                "expected RtError::TooLarge for {lo}..{hi}, got {err:?}"
+                "expected a too-large stop for {lo}..{hi}, got {err:?}"
             );
             assert_eq!(interval(&arena, lo, hi), (arena.consts.fls.raw(), false));
         }
         assert!(matches!(
             interval_rt(&arena, i64::MIN, i64::MAX),
-            Err(RtError::TooLarge {
+            Err(RtError::Stop(ResourceStop::TooLarge {
                 what: "an interval",
-                size: usize::MAX,
-            })
+                size: u64::MAX,
+            }))
         ));
         // empty and small intervals remain representable
         assert_eq!(interval(&arena, 5, -5), (arena.empty_set().raw(), true));

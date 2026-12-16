@@ -4,11 +4,11 @@
 //! its predecessor, starting with false. The number of boundaries at or below
 //! a unit is odd exactly when the predicate holds
 
-pub(super) fn is_letter(unit: u16) -> bool {
+pub(crate) fn is_letter(unit: u16) -> bool {
     LETTER.partition_point(|&start| start <= unit) % 2 == 1
 }
 
-pub(super) fn is_digit(unit: u16) -> bool {
+pub(crate) fn is_digit(unit: u16) -> bool {
     DIGIT.partition_point(|&start| start <= unit) % 2 == 1
 }
 

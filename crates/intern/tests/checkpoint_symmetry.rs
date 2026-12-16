@@ -10,8 +10,8 @@ use std::thread;
 
 use values::*;
 use warpspec_intern::{
-    ArenaConfig, ArenaVal, DynVal, Handle, InternArena, NameOrder, Perm, Permuter, RtError,
-    Snapshot,
+    ArenaConfig, ArenaVal, DynVal, Handle, InternArena, NameOrder, Perm, Permuter, ResourceStop,
+    RtError, Snapshot,
 };
 
 /// `v` with model values renamed by `f`
@@ -288,7 +288,12 @@ fn a_full_arena_reports_capacity() {
         a.intern_int(i).unwrap();
     }
     assert_eq!(a.len(), 10);
-    assert_eq!(a.intern_int(99), Err(RtError::Capacity { table: "value" }));
+    assert_eq!(
+        a.intern_int(99),
+        Err(RtError::Stop(ResourceStop::Capacity {
+            table: "intern arena's value"
+        }))
+    );
     // values already held still intern
     assert!(a.intern_int(5).is_ok());
     // the default arena's handles fit 32 bits with room for 2^26 - 1 values a shard

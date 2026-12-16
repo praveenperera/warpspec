@@ -5654,7 +5654,9 @@ fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields
         Value::Int(i) => {
             let _ = write!(o, "{i}");
         }
-        Value::Str(s) => warpspec_value::write_str_lit(o, s),
+        Value::Str(s) => {
+            let _ = warpspec_value::write_str_lit(o, s);
+        }
         Value::Model(m) => o.push_str(m),
         Value::Seq(xs, _) => {
             o.push_str("<<");

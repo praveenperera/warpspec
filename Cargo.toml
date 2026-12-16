@@ -161,6 +161,9 @@ warpspec-intern = { workspace = true }
 # build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
 warpspec-store = { workspace = true }
 warpspec-tableau = { workspace = true }
+# the canonical value core warpspec-intern builds on, which build.rs embeds from this direct
+# dependency's sources (DEP_WARPSPEC_VALUE_ROOT)
+warpspec-value = { workspace = true }
 # `warpspec pcal`: the PlusCal translator
 warpspec-pcal = { workspace = true }
 

@@ -10,7 +10,9 @@ use std::cmp::Ordering;
 
 use values::*;
 use warpspec_intern::gm::{self, Lazy};
-use warpspec_intern::{ArenaVal, DynVal, Handle, InternArena, NameOrder, RtError, Snapshot};
+use warpspec_intern::{
+    ArenaVal, DynVal, Handle, InternArena, NameOrder, OpFault, ResourceStop, RtError, Snapshot,
+};
 
 fn h(a: &InternArena, v: DynVal) -> Handle {
     a.intern(&v).unwrap()
@@ -80,11 +82,11 @@ fn equal_values_share_a_handle_whatever_their_construction() {
     );
     assert!(matches!(
         a.intern(&func(vec![(int(1), int(5)), (int(1), int(6))])),
-        Err(RtError::DuplicateKey { .. })
+        Err(RtError::Tlc(OpFault::DuplicateKey { .. }))
     ));
     assert!(matches!(
         a.intern(&rec(vec![("a", int(1)), ("a", int(2))])),
-        Err(RtError::DuplicateKey { .. })
+        Err(RtError::Tlc(OpFault::DuplicateKey { .. }))
     ));
 
     // decoding gives the canonical form back
@@ -166,7 +168,10 @@ fn values_order_as_tlc_orders_them() {
         (set(vec![]), seq(vec![])),
     ] {
         assert!(
-            matches!(cmp(x.clone(), y.clone()), Err(RtError::Incomparable { .. })),
+            matches!(
+                cmp(x.clone(), y.clone()),
+                Err(RtError::Tlc(OpFault::Incomparable { .. }))
+            ),
             "{x:?} {y:?}"
         );
     }
@@ -177,7 +182,7 @@ fn values_order_as_tlc_orders_them() {
     // so a set of both is refused
     assert!(matches!(
         a.intern(&set(vec![int(1), s("a")])),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
 }
 
@@ -339,7 +344,10 @@ fn equality_follows_tlc() {
         (set(vec![]), int(0)),
     ] {
         assert!(
-            matches!(eq(x.clone(), y.clone()), Err(RtError::Incomparable { .. })),
+            matches!(
+                eq(x.clone(), y.clone()),
+                Err(RtError::Tlc(OpFault::Incomparable { .. }))
+            ),
             "{x:?} {y:?}"
         );
     }
@@ -367,7 +375,7 @@ fn functions_on_different_domains_are_unequal_before_values_are_compared() {
     // on one domain, values that do not compare are still an error
     assert!(matches!(
         eq(rec(vec![("a", int(1))]), rec(vec![("a", s("bad"))])),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
 }
 
@@ -380,12 +388,15 @@ fn strings_are_sequences_to_len_tail_subseq_and_concat() {
     assert_eq!(a.rt_tail(st("abc")), Ok(st("bc")));
     // the tail of a one-character string is the empty string, not <<>>
     assert_eq!(a.rt_tail(st("a")), Ok(st("")));
-    assert_eq!(a.rt_tail(st("")), Err(RtError::EmptySeq { op: "Tail" }));
+    assert_eq!(
+        a.rt_tail(st("")),
+        Err(RtError::Tlc(OpFault::EmptySeq { op: "Tail" }))
+    );
     assert_eq!(a.rt_subseq(st("abc"), 2, 3), Ok(st("bc")));
     assert_eq!(a.rt_subseq(st("abc"), 3, 2), Ok(st("")));
     assert_eq!(
         a.rt_subseq(st("abc"), 2, 4),
-        Err(RtError::IndexOutOfBounds { index: 4, len: 3 })
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 4, len: 3 }))
     );
     assert_eq!(a.rt_concat(st("ab"), st("cd")), Ok(st("abcd")));
     // as in TLC, Head, Append, indexing and mixing a string with a sequence are errors
@@ -393,23 +404,23 @@ fn strings_are_sequences_to_len_tail_subseq_and_concat() {
     let s1 = h(&a, seq(ints(&[1])));
     assert!(matches!(
         a.rt_head(st("abc")),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_append(st("ab"), one),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_index(st("ab"), 1),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_concat(st("ab"), s1),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_concat(s1, st("ab")),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
 }
 
@@ -425,7 +436,7 @@ fn members_are_found_among_values_that_do_not_all_compare() {
     }
     assert!(matches!(
         a.rt_mem(h(&a, m("a_3")), set_h),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
     let f = h(
         &a,
@@ -451,23 +462,23 @@ fn dot_access_applies_any_function_to_the_field_name() {
     assert_eq!(a.rt_field(f, name("a")), a.intern_int(1));
     assert!(matches!(
         a.rt_field(f, name("b")),
-        Err(RtError::NotInDomain { .. })
+        Err(RtError::Tlc(OpFault::NotInDomain { .. }))
     ));
     let r = h(&a, rec(vec![("a", int(7))]));
     assert_eq!(a.rt_field(r, name("a")), a.intern_int(7));
     assert!(matches!(
         a.rt_field(r, name("b")),
-        Err(RtError::NotInDomain { .. })
+        Err(RtError::Tlc(OpFault::NotInDomain { .. }))
     ));
     // a sequence takes only integers, and an integer is not a function
     let s1 = h(&a, seq(ints(&[1])));
     assert!(matches!(
         a.rt_field(s1, name("a")),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_field(a.intern_int(1).unwrap(), name("a")),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
 }
 
@@ -481,11 +492,11 @@ fn dot_access_on_a_full_arena_reports_the_receiver() {
     let name = a.str_id("a").unwrap();
     assert!(matches!(
         a.rt_field(a.empty_seq(), name),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_field(a.empty_set(), name),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
 }
 
@@ -511,33 +522,42 @@ fn sequence_operators() {
     assert_eq!(a.rt_subseq(s123, 1, 3), Ok(s123));
     assert_eq!(
         a.rt_subseq(s123, 0, 1),
-        Err(RtError::IndexOutOfBounds { index: 0, len: 3 })
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 0, len: 3 }))
     );
     assert_eq!(
         a.rt_subseq(s123, 2, 4),
-        Err(RtError::IndexOutOfBounds { index: 4, len: 3 })
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 4, len: 3 }))
     );
     assert_eq!(a.rt_index(s123, 2), Ok(a.intern_int(2).unwrap()));
     assert_eq!(
         a.rt_index(s123, 0),
-        Err(RtError::IndexOutOfBounds { index: 0, len: 3 })
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 0, len: 3 }))
     );
     assert_eq!(
         a.rt_index(s123, 4),
-        Err(RtError::IndexOutOfBounds { index: 4, len: 3 })
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 4, len: 3 }))
     );
-    assert_eq!(a.rt_head(e), Err(RtError::EmptySeq { op: "Head" }));
-    assert_eq!(a.rt_tail(e), Err(RtError::EmptySeq { op: "Tail" }));
+    assert_eq!(
+        a.rt_head(e),
+        Err(RtError::Tlc(OpFault::EmptySeq { op: "Head" }))
+    );
+    assert_eq!(
+        a.rt_tail(e),
+        Err(RtError::Tlc(OpFault::EmptySeq { op: "Tail" }))
+    );
     let odd = a
         .rt_select_seq(s123, |x| Ok(a.rt_int(x)? % 2 == 1))
         .unwrap();
     assert_eq!(odd, h(&a, seq(ints(&[1, 3]))));
     // a record or set is not a sequence
     let r = h(&a, rec(vec![("a", int(1))]));
-    assert!(matches!(a.rt_len(r), Err(RtError::TypeMismatch { .. })));
+    assert!(matches!(
+        a.rt_len(r),
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
+    ));
     assert!(matches!(
         a.rt_append(a.empty_set(), one),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
 }
 
@@ -559,7 +579,7 @@ fn set_operators() {
     assert_eq!(a.rt_is_subseteq(a.empty_set(), x), Ok(true));
     assert!(matches!(
         a.rt_is_subseteq(x, h(&a, set(vec![s("a")]))),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
     let sub = a.rt_subset(x).unwrap();
     assert_eq!(a.rt_cardinality(sub), Ok(8));
@@ -586,23 +606,29 @@ fn set_operators() {
         .unwrap();
     assert_eq!(parity, h(&a, set(ints(&[0, 1]))));
     assert_eq!(a.rt_choose_min(y), Ok(i(2)));
-    assert_eq!(a.rt_choose_min(a.empty_set()), Err(RtError::ChooseEmpty));
+    assert_eq!(
+        a.rt_choose_min(a.empty_set()),
+        Err(RtError::Tlc(OpFault::ChooseEmpty))
+    );
     assert_eq!(
         a.rt_choose(x, |v| Ok(a.rt_int(v)? > 5)),
-        Err(RtError::ChooseEmpty)
+        Err(RtError::Tlc(OpFault::ChooseEmpty))
     );
     // membership compares, so a string in a set of integers is an error, as in TLC
     let str_a = a.intern_str("a").unwrap();
     assert!(matches!(
         a.rt_mem(str_a, x),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
     // SUBSET of a set too large to list
     let big = a.intern_set((0..21).map(i).collect()).unwrap();
-    assert!(matches!(a.rt_subset(big), Err(RtError::TooLarge { .. })));
+    assert!(matches!(
+        a.rt_subset(big),
+        Err(RtError::Stop(ResourceStop::TooLarge { .. }))
+    ));
     assert!(matches!(
         a.rt_big_union(x),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
 }
 
@@ -624,31 +650,31 @@ fn function_and_record_operators() {
     assert_eq!(a.rt_field(r, a.str_id("a").unwrap()), Ok(i(1)));
     assert!(matches!(
         a.rt_apply(s3, i(4)),
-        Err(RtError::NotInDomain { .. })
+        Err(RtError::Tlc(OpFault::NotInDomain { .. }))
     ));
     assert!(matches!(
         a.rt_apply(r, st("c")),
-        Err(RtError::NotInDomain { .. })
+        Err(RtError::Tlc(OpFault::NotInDomain { .. }))
     ));
     assert!(matches!(
         a.rt_apply(f, i(1)),
-        Err(RtError::NotInDomain { .. })
+        Err(RtError::Tlc(OpFault::NotInDomain { .. }))
     ));
     assert!(matches!(
         a.rt_apply(s3, st("a")),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_apply(r, i(1)),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
     assert!(matches!(
         a.rt_apply(f, st("a")),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
     assert!(matches!(
         a.rt_apply(i(1), i(1)),
-        Err(RtError::TypeMismatch { .. })
+        Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
 
     assert_eq!(
@@ -689,7 +715,7 @@ fn function_and_record_operators() {
     // a record and a function on integers cannot merge: their keys do not compare
     assert!(matches!(
         a.rt_func_merge(r, s3),
-        Err(RtError::Incomparable { .. })
+        Err(RtError::Tlc(OpFault::Incomparable { .. }))
     ));
 }
 
@@ -702,26 +728,26 @@ fn integers_are_32_bit() {
     );
     assert!(matches!(
         a.intern_int(1 << 31),
-        Err(RtError::IntOverflow { .. })
+        Err(RtError::Tlc(OpFault::IntOverflow { .. }))
     ));
     assert!(matches!(
         a.intern_int(-(1 << 31) - 1),
-        Err(RtError::IntOverflow { .. })
+        Err(RtError::Tlc(OpFault::IntOverflow { .. }))
     ));
     let max = a.intern_int(i64::from(i32::MAX)).unwrap();
     let one = a.intern_int(1).unwrap();
     let min = a.intern_int(i64::from(i32::MIN)).unwrap();
     assert!(matches!(
         a.rt_add(max, one),
-        Err(RtError::IntOverflow { .. })
+        Err(RtError::Tlc(OpFault::IntOverflow { .. }))
     ));
     assert!(matches!(
         a.rt_sub(min, one),
-        Err(RtError::IntOverflow { .. })
+        Err(RtError::Tlc(OpFault::IntOverflow { .. }))
     ));
     assert!(matches!(
         a.rt_mul(max, max),
-        Err(RtError::IntOverflow { .. })
+        Err(RtError::Tlc(OpFault::IntOverflow { .. }))
     ));
     assert_eq!(a.rt_sub(max, one), a.intern_int(i64::from(i32::MAX) - 1));
 }

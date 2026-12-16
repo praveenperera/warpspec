@@ -29,10 +29,11 @@ use serde_json::{Value as Json, json};
 use warpspec_sema::Atom;
 
 use crate::SetSource;
-use crate::error::{DeferredFault, Fault, R};
+use crate::error::{Fault, R, TlcError};
 use crate::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
 use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
+use crate::text::write_str_lit;
 
 /// Evaluation steps between deadline / cancellation clock checks.
 pub const TICKS_PER_CLOCK: u32 = 4096;
@@ -1049,7 +1050,7 @@ pub enum Lazy {
     /// `SetPredValue` without evaluating `P`, yields `passed` on demand in `elements()`, and
     /// raises the fault only if walked past `passed` or forced (`toSetEnum`, `toString`,
     /// `size`, `=`, or `fingerPrint`)
-    FailedFilter(Value, Items<Value>, DeferredFault),
+    FailedFilter(Value, Items<Value>, TlcError),
 }
 
 impl Lazy {
@@ -1616,13 +1617,15 @@ impl Value {
             Value::Int(i) => {
                 let _ = write!(out, "{i}");
             }
-            Value::Str(s) => write_str_lit(out, s.as_str()),
+            Value::Str(s) => {
+                let _ = write_str_lit(out, s.as_str());
+            }
             Value::Model(m) => out.push_str(m.as_str()),
             Value::Set(xs) => list(out, "{", xs, "}")?,
             Value::Seq(xs, _) => list(out, "<<", xs, ">>")?,
             Value::Rec(fs, form)
                 if *form == RecordForm::Record
-                    || fs.iter().all(|(n, _)| warpspec_intern::is_name(n.as_str())) =>
+                    || fs.iter().all(|(n, _)| crate::text::is_name(n.as_str())) =>
             {
                 out.push('[');
                 for (i, (n, v)) in fs.snapshot_iter().enumerate() {
@@ -1655,7 +1658,7 @@ impl Value {
                 // duplicate names can still print as a record before normalization fails
                 let record = self.sort_fault().is_some()
                     && kv.iter().all(
-                        |(k, _)| matches!(k, Value::Str(n) if warpspec_intern::is_name(n.as_str())),
+                        |(k, _)| matches!(k, Value::Str(n) if crate::text::is_name(n.as_str())),
                     );
                 out.push(if record { '[' } else { '(' });
                 for (i, (k, v)) in self
@@ -1791,23 +1794,6 @@ impl Value {
             },
         }
     }
-}
-
-/// Writes `s` as a TLA+ string literal, escaped as TLC prints it
-pub fn write_str_lit(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x0c' => out.push_str("\\f"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 impl fmt::Display for Value {
@@ -5507,7 +5493,7 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
                     budget.tick()?;
                     match check_enumerator_init(m, budget) {
                         Ok(()) => ok = true,
-                        Err(f) if DeferredFault::of(&f).is_none() => return Err(f),
+                        Err(f) if TlcError::of(&f).is_none() => return Err(f),
                         Err(f) => {
                             fault.get_or_insert(f);
                         }
@@ -5543,7 +5529,7 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
                 match first_element_of(s, budget) {
                     Ok(None) => empty = true,
                     Ok(Some(_)) => {}
-                    Err(f) if fs.len() == 1 || DeferredFault::of(&f).is_none() => return Err(f),
+                    Err(f) if fs.len() == 1 || TlcError::of(&f).is_none() => return Err(f),
                     Err(f) => {
                         fault.get_or_insert(f);
                     }
@@ -5675,7 +5661,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                     match first_element_of(s, budget) {
                         Ok(None) => empty = true,
                         Ok(Some(val)) => pairs.push((k.clone(), val)),
-                        Err(f) if fs.len() == 1 || DeferredFault::of(&f).is_none() => {
+                        Err(f) if fs.len() == 1 || TlcError::of(&f).is_none() => {
                             return Err(f);
                         }
                         Err(f) => {
@@ -5786,7 +5772,7 @@ fn union_walk(
                         Ok(true) if sorted => return Ok(true),
                         Ok(true) => held = true,
                         Ok(false) => {}
-                        Err(f) if sorted || DeferredFault::of(&f).is_none() => return Err(f),
+                        Err(f) if sorted || TlcError::of(&f).is_none() => return Err(f),
                         Err(_) => {}
                     }
                 }
@@ -5809,7 +5795,7 @@ fn union_walk(
             Ok(true) if sorted => return Ok(true),
             Ok(true) => held = true,
             Ok(false) => {}
-            Err(f) if sorted || DeferredFault::of(&f).is_none() => return Err(f),
+            Err(f) if sorted || TlcError::of(&f).is_none() => return Err(f),
             Err(f) => {
                 fault.get_or_insert(f);
             }
@@ -6115,7 +6101,7 @@ mod tests {
             Lazy::FailedFilter(
                 good.clone(),
                 B.items(vec![]).unwrap(),
-                DeferredFault::Eval("index".into()),
+                TlcError::Eval("index".into()),
             ),
         ] {
             let tuple = Value::tuple(B.items(vec![Value::Lazy(LazySet::new(set))]).unwrap());
@@ -6127,7 +6113,7 @@ mod tests {
         let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
             good,
             B.items(vec![]).unwrap(),
-            DeferredFault::Module("division".into()),
+            TlcError::Module("division".into()),
         )));
         assert!(matches!(
             Fault::module_argument(&filter, "range"),
@@ -6154,7 +6140,7 @@ mod tests {
         }
         for key in ["", "$x", "___", "123", "WF_x", "SF_1", "a²", "𐐀", "a\n\""] {
             let f = function(key);
-            let want = format!("(\"a\" :> 1 @@ {} :> 2)", warpspec_intern::str_lit(key));
+            let want = format!("(\"a\" :> 1 @@ {} :> 2)", crate::text::str_lit(key));
             assert_eq!(f.to_string(), want);
             assert_eq!(f.to_tla_string(B).unwrap(), want);
         }
@@ -6180,8 +6166,7 @@ mod tests {
     #[test]
     fn union_operations_wrap_faults_but_enumeration_preserves_them() {
         let lazy = |l| Value::Lazy(LazySet::new(l));
-        let fault =
-            DeferredFault::Arithmetic(crate::ArithmeticFault::DivisionByZero, "division".into());
+        let fault = TlcError::Arithmetic(crate::ArithmeticFault::DivisionByZero, "division".into());
         let filter = lazy(Lazy::FailedFilter(
             interval(0, 1),
             Items::small(vec![]),
