@@ -67,7 +67,51 @@ Inv == x # 0 \/ {comparison}
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    // the lower midpoint of the 32-key domain is a record, which cannot compare itself with a
+    // tuple; below 32 keys TLC searches from the start and meets the tuple first
+    for tuples in [7, 8] {
+        let mut bytes = vec![217, 128, 232, 152, 24 + tuples];
+        let start = if tuples == 8 { 8 } else { 0 };
+        for j in (start..24).chain(0..start) {
+            bytes.extend([130, 162, 97, 97, j, 97, 98, 0, 0]);
+        }
+        for j in 1..=tuples {
+            bytes.extend([130, 129, j, j]);
+        }
+        let data = bytes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        for key in ["<<1>>", "IF x = 0 THEN <<1>> ELSE <<2>>", "<<x+1>>"] {
+            let tla = module(&format!("FromCBOR(<<{data}>>)[{key}] = 1"));
+            let expected = if tuples == 8 {
+                Verdict::Error(75)
+            } else {
+                Verdict::Ok(2, 4)
+            };
+            assert_verdict(
+                &format!("{} keys, lookup {key}", tuples + 24),
+                &tla,
+                cfg,
+                &[],
+                expected,
+            );
+        }
+    }
     for (case, comparison, verdict) in [
+        // TLC's linear search asks the record first, which cannot compare itself with a tuple
+        ("first key raises", "Bad[<<1>>] = 1", Verdict::Error(75)),
+        (
+            "selected insertion order",
+            "(IF x=0 THEN Bad ELSE FromCBOR(F(0)))[<<1>>] = 1",
+            Verdict::Error(75),
+        ),
+        (
+            "selected normalized order",
+            "(IF x=0 THEN FromCBOR(F(0)) ELSE Bad)[<<1>>] = 1",
+            Verdict::Violated(12, "Inv"),
+        ),
         (
             "nested functions",
             r"FromCBOR(<<217,1,2,130>> \o F(0) \o F(1)) = {}",

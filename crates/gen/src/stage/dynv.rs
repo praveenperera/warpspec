@@ -336,8 +336,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// The id of constant `c` in the seed, its parts seeded first
     pub(super) fn h_seed(&self, c: &Value) -> R<u32> {
-        if let Some(raw) = self.seeds.borrow().vals.get(c) {
+        // the seed finds a constant by value, so one equal to it that TLC holds apart takes
+        // its own handle nowhere and refuses instead
+        if let Some((held, raw)) = self.seeds.borrow().vals.get_key_value(c) {
+            if !held.same_runtime_identity(c) {
+                return Err(format!(
+                    "interning {c}, which equals {held} but is a value TLC holds apart from it"
+                )
+                .into());
+            }
             return Ok(*raw);
+        }
+        if let Some(spec) = c.fcn_spec() {
+            arena_keeps(spec.order, c)?;
         }
         let list = |xs: &[Value]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
         let op = match c {
@@ -554,6 +565,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::Record(parts))
             }
             V::Fun(kv) => {
+                arena_keeps(kv.domain_order(), v)?;
                 let mut parts = Vec::new();
                 for (k, x) in kv {
                     parts.push((
@@ -600,6 +612,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::PackedSet { table, words })
             }
             V::Elems(xs) => {
+                // the arena sorts a set as it builds it, where TLC sorts one only when it
+                // compares, lists or fingerprints it, so a set whose sort may stop TLC
+                // refuses rather than stop where TLC would not
+                if !matches!(self.sort_stop(cx, v)?, V::C(Value::Bool(false))) {
+                    return Err(format!(
+                        "interning the set {v:?}, whose sort may stop TLC, which sorts it later than the arena would"
+                    )
+                    .into());
+                }
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
                 self.construct(
                     cx,
@@ -1667,5 +1688,18 @@ impl From<&Root> for ArenaArgs {
 impl<const N: usize> From<[Root; N]> for ArenaArgs {
     fn from(xs: [Root; N]) -> Self {
         Self(xs.map(StageExpr::from).into())
+    }
+}
+
+/// The arena holds a function by its keys alone, in its own order, so a function TLC still
+/// holds in construction order, or whose sort TLC defers an error from, refuses there
+fn arena_keeps(order: warpspec_value::DomainOrder, f: &impl std::fmt::Debug) -> R<()> {
+    use warpspec_value::DomainOrder;
+    match order {
+        DomainOrder::Normalized | DomainOrder::Unchecked => Ok(()),
+        DomainOrder::Insertion | DomainOrder::Failed => Err(format!(
+            "interning {f:?}, a function TLC holds in the order it was built, which the arena does not keep"
+        )
+        .into()),
     }
 }

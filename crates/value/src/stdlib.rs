@@ -199,8 +199,20 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
 pub fn override_function(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     let lhs = left.fcn_entries(b)?;
     let rhs = right.fcn_entries(b)?;
-    let mut out = lhs.ok_or_else(|| argument(Position::First, "@@", "function", left, b))?;
+    let lhs = lhs.ok_or_else(|| argument(Position::First, "@@", "function", left, b))?;
     let rhs = rhs.ok_or_else(|| argument(Position::Second, "@@", "function", right, b))?;
+    Value::insertion_function(override_entries(lhs, rhs, b)?, b)
+}
+
+/// The graph `TLC.CombineFcn` builds from two snapshots: every left entry in order, then each
+/// right entry whose key, as the receiver of `equals`, matches no left key. Images are carried
+/// unread, so a symbolic evaluator can override graphs of staged images
+pub fn override_entries<T: Clone>(
+    lhs: Vec<(Value, T)>,
+    rhs: Vec<(Value, T)>,
+    b: Budget<'_>,
+) -> R<Vec<(Value, T)>> {
+    let mut out = lhs;
     let len = out.len();
     b.check_set_size(len as u64)?;
     'rhs: for (k, v) in rhs {
@@ -213,7 +225,7 @@ pub fn override_function(left: &Value, right: &Value, b: Budget<'_>) -> R<Value>
         b.check_set_size(out.len() as u64 + 1)?;
         b.push(&mut out, (k, v))?;
     }
-    Value::insertion_function(out, b)
+    Ok(out)
 }
 
 /// FiniteSets checks Enumerable before it calls size

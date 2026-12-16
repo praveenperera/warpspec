@@ -461,17 +461,41 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("sub/a.json", <<{n}>>) /\ CSVRec
             );
         }
         7 => {
-            // the decoder normalizes the domain, EXCEPT keeps it, and @@ builds a new one
+            // the decoder normalizes the domain, EXCEPT keeps it, and @@ builds a new one; a
+            // lookup walks insertion order below 32 keys and searches TLC's order above, and a
+            // set's sort starts from the order it holds its members in
             let value = rng.range(1, 23);
-            let comparison = match rng.range(0, 4) {
+            let comparison = match rng.range(0, 19) {
                 0 => format!(r"FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{}}"),
                 1 => format!("FromCBOR(F({value}))[<<1>>] = {value}"),
                 2 => "([FromCBOR(F(0)) EXCEPT ![<<1>>] = x] @@ <<>>) = <<>>".into(),
                 3 => "(([a |-> 1, b |-> 2] :> x @@ <<1>> :> 0) @@ <<>>) # <<>>".into(),
+                4 => "([a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0)[<<x+1>>] = 1".into(),
+                5 => "(IF x=0 THEN FromCBOR(F(0)) ELSE ([a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0))[<<1>>] = 1".into(),
+                6 => format!(
+                    r"[k \in {{<<j>> : j \in 1..11}} \cup {{(5 :> j @@ 6 :> 0) : j \in 1..11}} \cup {{<<j, 0, 0>> : j \in 1..11}} |-> 0][<<{value}, 0, 0>>] = x"
+                ),
+                7 => "(IF x = 0 THEN <<[a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0>> ELSE <<FromCBOR(F(0))>>)[1][<<1>>] = 1".into(),
+                8 => "{[a |-> x], <<x, 0>>} # {}".into(),
+                9 => "{<<x, 0>>, [a |-> x]} # {}".into(),
+                // equal functions TLC holds apart, one per branch of a set
+                10 => r"(CHOOSE f \in (IF x = 0 THEN {FromCBOR(F(0))} ELSE {[a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0}) : TRUE)[<<1>>] = 1".into(),
+                11 => r"(CHOOSE f \in (IF x = 0 THEN {[a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0} ELSE {FromCBOR(F(0))}) : TRUE)[<<1>>] = 1".into(),
+                // a function a runtime value may be keeps the order it was built in
+                13 => r"(CHOOSE f \in {(<<>> :> x @@ [a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x)} : TRUE)[<<1>>] = x".into(),
+                // an IF between equal functions TLC holds apart keeps each arm's
+                14 => r"Append(<<0>>, IF x = 0 THEN (<<>> :> x @@ [a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x) ELSE FromCBOR(<<217,128,232,131,130,128,0,130,162,97,97,1,97,98,2,0,130,129,1,0>>))[2][<<1>>] = 0".into(),
+                // a listed set inside another compares as TLC sorts it
+                15 => r#"Cardinality({1..1, {1, "a"}}) = 2"#.into(),
+                16 => r#"IsInjective(<<{1, "a"}, {1}>>)"#.into(),
+                // set equality compares the members it pairs up, even one with itself, and
+                // only when the sizes agree
+                17 => r#"{{x, "a"}} = {{x, "a"}}"#.into(),
+                18 => r#"LET s == {{x, "a"}} IN s # {}"#.into(),
                 _ => r"[k \in {[a |-> 1, b |-> 2], <<1>>} |-> x] = <<>>".into(),
             };
             return small_case(
-                ", CBOR, Sequences",
+                ", CBOR, Sequences, FiniteSets, Functions",
                 format!(
                     r"Init == x = 0
 Next == UNCHANGED x

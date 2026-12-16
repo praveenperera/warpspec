@@ -3012,9 +3012,7 @@ impl<'p> Machine<'p> {
                 let mut fs = String::new();
                 fv.write_tla(&mut fs);
                 let ppr_f = crate::formats::ppr(&fs);
-                unbuilt_at(
-                    &fv,
-                    key,
+                fv.select_fault(key,
                     Fault::eval(format!(
                         "In applying the function\n{ppr_f},\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
                     )),
@@ -3661,10 +3659,10 @@ impl<'p> Machine<'p> {
         let Some((k, rest)) = keys.split_first() else {
             return Ok(v.clone());
         };
-        let found = v.apply(k, self.budget()).map_err(|f| unbuilt_at(v, k, f));
+        let found = v.apply(k, self.budget()).map_err(|f| v.select_fault(k, f));
         let Some(old) = found? else {
             return match (v, k) {
-                (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
+                (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
                 // a listed empty function has no key to compare, unlike a tuple
                 (Value::Seq(xs, Dom::Listed), _) if xs.is_empty() => Ok(v.clone()),
                 (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
@@ -3732,12 +3730,14 @@ impl<'p> Machine<'p> {
         if let Value::LazyFun(id) = v {
             return self.lazy_fun_select(*id, k);
         }
-        let found = v.apply(k, self.budget()).map_err(|f| unbuilt_at(v, k, f))?;
+        let found = v
+            .apply(k, self.budget())
+            .map_err(|f| v.select_fault(k, f))?;
         if found.is_some() {
             return Ok(found);
         }
         match (v, k) {
-            (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
+            (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
             (Value::Seq(xs, Dom::Listed), _) if xs.is_empty() => Ok(None),
             (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not an integer, of {v}"
@@ -4848,39 +4848,7 @@ pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
 
 /// `f[k]`, an error outside the domain
 pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value> {
-    match f.apply(k, budget).map_err(|e| unbuilt_at(f, k, e))? {
-        Some(v) => Ok(v),
-        None => Err(unbuilt_at(
-            f,
-            k,
-            Fault::eval(format!(
-                "Attempted to apply function:\n{f}\nto argument {k}, which is not in the domain of the function."
-            )),
-        )),
-    }
-}
-
-/// The fault `e` met applying `f` at `k`, which is TLC's only when TLC built `f`: TLC tests a
-/// key of a function it holds unbuilt against the set it was built on, and of one it
-/// normalized against its keys, so an error there depends on which TLC holds
-fn unbuilt_at(f: &Value, k: &Value, e: Fault) -> Fault {
-    match e {
-        Fault::Eval(_)
-        | Fault::Method(_)
-        | Fault::Sourced(_)
-        | Fault::Undefined(_)
-        | Fault::Module(_)
-        | Fault::Arithmetic(_, _)
-        | Fault::Assert(_)
-            if f.unbuilt() =>
-        {
-            Fault::unsupported(format!(
-                "applying a function TLC may hold unbuilt at {k}, outside its domain, which TLC \
-                 answers by whether it has normalized the function"
-            ))
-        }
-        e => e,
-    }
+    f.select(k, budget)
 }
 
 /// Function `f` with the value at key `k`, which is in its domain, replaced by `new`, its

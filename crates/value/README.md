@@ -17,6 +17,14 @@ update copies the current order and keeps its own normalization state.
   the caller. `snapshot` reads the current order. `graph` reads canonical order.
   TLC comparison, equality, domain access and fingerprinting normalize shared
   functions. Rust structural equality and hashing leave the order unchanged.
+- `function` owns TLC's function semantics. `Value::fcn_spec` gives the receiver
+  class and key-order evidence. `Value::select_slot` and `Value::select` are TLC's
+  lookup for every engine. `Items::normalized_graph` and `tlc_order` lay out keys
+  by TLC's comparisons, never by `Ord`. `Value::same_runtime_identity` tells
+  equal values TLC holds apart. `Budget::with_storage_sets` serves a caller that
+  holds sets sorted by `Ord`: set comparisons, including one against a described
+  set, sort them as TLC does first. Set equality compares every pair of members
+  it reaches, even of a set compared with itself.
 - Use `cmp`, `eq`, and `member` for fallible TLC operations. `flat_comparable`
   identifies values that permit structural equality without forcing.
   `Value::force` builds the outer value. `normalized_for_fingerprint` also

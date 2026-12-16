@@ -30,6 +30,7 @@ pub mod draw;
 pub mod error;
 pub mod file;
 pub mod formats;
+pub mod function;
 pub mod integer;
 pub mod kind;
 pub mod list;
@@ -45,6 +46,10 @@ pub use error::{
     MessageProvenance, R, Refusal, TlcException, eval_error, eval_message, module_error,
     undefined_identifier, unmarked,
 };
+pub use function::{
+    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy,
+    layout_sort_stops, tlc_order,
+};
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,
     MAX_SUBSET_BASE, SetRep, Top, clash,
@@ -56,12 +61,12 @@ pub use memory::{
 pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, Unmet};
 pub use runtime::{Normalization, RuntimeClass, SetSource, flat_comparable, module_argument};
 pub use val::{
-    Budget, Cancel, Cutoff, Dom, DomainOrder, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
-    check_diagnostic, cmp, definitely_non_enumerable, eq, failed_filter_error, fingerprinted,
-    finite, finite_val, fun_sorted, holds_multi_field_record, holds_unlisted_union, holds_unsorted,
-    is_empty_reducible, is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member,
-    model_type, same, set_enum_items, set_len, sort_dedup_with, strictly_sorted, subset_at,
+    Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,
+    Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic,
+    cmp, definitely_non_enumerable, eq, failed_filter_error, fingerprinted, finite, finite_val,
+    fun_sorted, holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
+    is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same,
+    set_enum_items, set_len, sort_dedup_with, storage_sort_stops, strictly_sorted, subset_at,
     subseteq, tlc_enumerable, tlc_is_empty, tlc_size, try_sort_by, union_finite,
     union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
     write_str_lit,

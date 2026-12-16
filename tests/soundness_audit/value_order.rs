@@ -1,6 +1,8 @@
 //! TLC orders sets by size and members, and functions by their current domain order
 
-use crate::support::{Expect, Tlc, assert_report, check_every_run};
+use crate::support::{
+    Expect, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check_every_run,
+};
 use serde_json::json;
 
 fn verify(body: &str, config: &str, want: Tlc<'_>, compiled: Tlc<'_>) {
@@ -201,5 +203,232 @@ Inv == x = <<>>
             report["trace"][0]["tla"]["x"], r#"("1" :> 2 @@ "0" :> 1)"#,
             "{run:?}"
         );
+    }
+}
+
+/// A function over 32 or more keys of several kinds holds them in TLC's order, which sorts
+/// by size before kind, so TLC's binary search finds each key the way TLC does
+#[test]
+fn mixed_keys_are_searched_in_tlc_order() {
+    let module = |inv: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in {{0, 1}}
+Next == UNCHANGED x
+S == {{<<j>> : j \in 1..11}} \cup {{(5 :> j @@ 6 :> 0) : j \in 1..11}} \cup {{<<j, 0, 0>> : j \in 1..11}}
+H == [k \in S |-> IF k \in {{<<5, 0, 0>>, <<6, 0, 0>>}} THEN 1 ELSE 0]
+Inv == x # 0 \/ {inv}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for inv in [
+        "H[<<5, 0, 0>>] = 0",
+        "H[<<x + 5, 0, 0>>] = 0",
+        "H[(5 :> 3 @@ 6 :> 0)] = 1",
+    ] {
+        assert_verdict(inv, &module(inv), cfg, &[], Verdict::Violated(12, "Inv"));
+    }
+}
+
+/// Two equal functions TLC holds apart, one in an order whose first key cannot compare
+/// itself with the argument, keep apart through a selection, a tuple and an application, so
+/// each state looks its key up as TLC does
+#[test]
+fn equal_functions_in_different_orders_keep_apart() {
+    let module = |inv: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in {{0, 1}}
+Next == UNCHANGED x
+Bad == [a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0
+Good == [k \in {{<<1>>, [a |-> 1, b |-> 2]}} |-> 0]
+Inv == {inv}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for lookup in [
+        "(IF x = 0 THEN Bad ELSE Good)[<<1>>]",
+        "(IF x = 0 THEN <<Bad>> ELSE <<Good>>)[1][<<1>>]",
+        r"[i \in {0, 1} |-> IF i = 0 THEN Bad ELSE Good][x][<<1>>]",
+    ] {
+        // only the state that selects Bad fails
+        for (skip, verdict) in [(0, Verdict::Ok(2, 4)), (1, Verdict::Error(75))] {
+            let inv = format!("x = {skip} \\/ {lookup} = 0");
+            assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+        }
+    }
+}
+
+/// TLC sorts a set from the order it holds the members in, and a record only compares itself
+/// with a tuple as the receiver of a smaller one's comparison, so whether the sort stops
+/// depends on that order: `{[a |-> 0], <<0, 0>>}` passes and `{<<0, 0>>, [a |-> 0]}` raises,
+/// as does the domain of a merge that holds the record first. A literal keeps the order it is
+/// written in, so every engine gives TLC's verdict; the generator holds a set it builds at
+/// runtime in its own order, so it refuses one whose sort depends on that order, while the
+/// default check with tier 0 gives TLC's verdict
+#[test]
+fn a_set_sort_follows_the_order_it_holds_members_in() {
+    let module = |init: &str, inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (inv, verdict) in [
+        ("{[a |-> 0], <<0, 0>>} # {}", Verdict::Ok(1, 2)),
+        ("{<<0, 0>>, [a |-> 0]} # {}", Verdict::Error(75)),
+        ("{<<0, 0>>, [a |-> 0], <<1, 1>>} # {}", Verdict::Error(75)),
+        ("{[a |-> 0], <<0, 0>>, <<1, 1>>} # {}", Verdict::Ok(1, 2)),
+    ] {
+        assert_verdict(inv, &module("x = 0", inv), cfg, &[], verdict);
+    }
+    for (inv, tier0) in [
+        ("{[a |-> x], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
+        ("{<<x, 0>>, [a |-> x]} # {}", Verdict::Error(75)),
+        ("{[a |-> 0], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
+        (
+            "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
+            Verdict::Error(75),
+        ),
+    ] {
+        let tla = module(r"x \in {0, 1}", inv);
+        assert_verdict_past(inv, &tla, cfg, &[], Verdict::Refused, tier0);
+    }
+}
+
+/// Two functions with the same graph that TLC holds apart, one whose lookup of `<<1>>` asks
+/// a record first and raises, one normalized so the tuple answers: a set built from either
+/// keeps the one it was built from, so the function a quantifier or `CHOOSE` picks still
+/// raises or answers as TLC's does
+#[test]
+fn sets_of_equal_functions_keep_each_ones_identity() {
+    let module = |inv: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, CBOR, Sequences, TLC
+VARIABLE x
+Init == x \in {{0, 1}}
+Next == UNCHANGED x
+Bad == [a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0
+Good == FromCBOR(<<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,0>>)
+Inv == {inv}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let pick = r"(CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {Good}) : TRUE)[<<1>>] = 0";
+    let every = r"\A f \in (IF x = 0 THEN {Bad} ELSE {Good}) : f[<<1>>] = 0";
+    for (inv, verdict) in [
+        (format!("x = 1 => {pick}"), Verdict::Ok(2, 4)),
+        (format!("x = 0 => {pick}"), Verdict::Error(75)),
+        (format!("x = 1 => {every}"), Verdict::Ok(2, 4)),
+        (format!("x = 0 => {every}"), Verdict::Error(75)),
+    ] {
+        assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+    }
+}
+
+/// A function a runtime value may be keeps the order it was built in and the error TLC's
+/// lookup meets walking it, and an `IF` between two functions joins them entry by entry only
+/// where TLC holds them alike apart from their images
+#[test]
+fn a_function_a_runtime_value_may_be_keeps_how_tlc_holds_it() {
+    let module = |inv: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, CBOR, Sequences, TLC
+VARIABLE x
+Init == x \in {{0, 1}}
+Next == UNCHANGED x
+z == x
+Bad == (<<>> :> z @@ [a |-> 1, b |-> 2] :> z) @@ (<<1>> :> z)
+Good == FromCBOR(<<217,128,232,131,130,128,0,130,162,97,97,1,97,98,2,0,130,129,1,0>>)
+Inv == {inv}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (inv, verdict) in [
+        (
+            r"x = 0 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
+            Verdict::Error(75),
+        ),
+        (
+            r"x = 0 => \A f \in {Bad} : f[<<1>>] = z",
+            Verdict::Error(75),
+        ),
+        (
+            r"x = 1 \/ (CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
+            Verdict::Error(75),
+        ),
+        (r"x = 0 => Good[<<1>>] = z", Verdict::Ok(2, 4)),
+    ] {
+        assert_verdict(inv, &module(inv), cfg, &[], verdict);
+    }
+    // the arms differ in how TLC holds them, so the generator selects between whole values,
+    // which it cannot list here
+    for inv in [
+        r"Append(<<0>>, IF x = 0 THEN Good ELSE Bad)[2][<<1>>] = 0",
+        r"Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0",
+        r"[<<0, 0>> EXCEPT ![2] = IF x = 0 THEN Good ELSE Bad][2][<<1>>] = 0",
+        r"(<<0>> \o <<IF x = 0 THEN Good ELSE Bad>>)[2][<<1>>] = 0",
+    ] {
+        assert_verdict_past(
+            inv,
+            &module(inv),
+            cfg,
+            &[],
+            Verdict::Refused,
+            Verdict::Error(75),
+        );
+    }
+}
+
+/// A set inside another compares as TLC sorts it, wherever the comparison is made, and set
+/// equality compares each pair of members it reaches, even a set's member with itself, and
+/// none when the sizes differ
+#[test]
+fn nested_sets_compare_as_tlc_sorts_and_pairs_them() {
+    let module = |inv: &str| {
+        format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, Functions
+VARIABLE x
+Init == x \in {{0, 1}}
+Next == UNCHANGED x
+Inv == {inv}
+====
+"#
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for inv in [
+        r#"Cardinality({1..1, {1, "a"}}) = 2"#,
+        r#"{[a |-> {1, "a"}], [a |-> {1}]} # {}"#,
+        r#"{[a |-> {1, "a"}], [a |-> {1, "a"}]} # {}"#,
+        r#"{<<{1, "a"}>>, <<{1}>>} # {}"#,
+        r#"Cardinality({{1, "a"}, {1}}) = 2"#,
+        r#"IsInjective(<<{1, "a"}, {1}>>)"#,
+        r#"{{1, "a"}} = {{1, "a"}}"#,
+    ] {
+        assert_verdict(inv, &module(inv), cfg, &[], Verdict::Error(75));
+    }
+    // the interned arena would sort `{x, "a"}` as it builds it, which TLC does only where it
+    // compares it, so the generator refuses
+    for (inv, tier0) in [
+        (r#"LET s == {{x, "a"}} IN s = s"#, Verdict::Error(75)),
+        (r#"LET s == {{x, "a"}} IN s # {}"#, Verdict::Ok(2, 4)),
+    ] {
+        assert_verdict_past(inv, &module(inv), cfg, &[], Verdict::Refused, tier0);
     }
 }

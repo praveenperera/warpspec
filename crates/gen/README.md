@@ -13,6 +13,22 @@ as `Cardinality` force comparisons before the generator removes duplicates.
 If the size of a constant interval exceeds TLC's integer range, an
 unconditional startup error includes the bounds. During search the check
 applies only when evaluation reaches the expression.
+Function application, `@@` and comparisons call the value crate through
+`TlcOrder::tlc`, the only way the generator gets a comparison budget. That
+call refuses when it compared names whose interning order is still unknown,
+and sorts each set it compares as TLC would from any order it
+might hold it in, refusing where that order decides. A universe never gives one
+code to two equal values that TLC holds apart: it hands out codes only through
+`Univ::code_of`, and two universes are the same only when each pair of members
+shares a runtime identity, so no bitset or enum moves between them unchecked.
+An `IF` between two functions joins them entry by entry only when both have
+one runtime shell (receiver class, domain order and key identities), and
+otherwise selects between every value either may be. Set equality compares
+each pair of members TLC pairs up, even a value with itself, and only when the
+sizes agree; placing members in a universe to compare them raises nothing. The
+interned arena holds a function by its keys and sorts a set as it builds it, so
+it refuses a function in construction order, an equal value TLC holds apart
+from one it holds, and a set whose sort may stop TLC.
 Finite sets compare by size and then by their members, including when one
 set is stored as a description. If the generator cannot reproduce TLC’s order, it
 stops without a verdict.

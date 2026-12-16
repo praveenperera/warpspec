@@ -3415,7 +3415,7 @@ fn sparse_sets_lower_to_every_dialect() {
     }
     // a sparse set whose element type holds nested sets of strings Init makes, which TLC
     // interns as its search makes them, in an order the generator does not know, cannot
-    // be keyed in TLC order and is refused cleanly when enumerated in successor order
+    // be sorted or keyed in TLC order, so the first comparison of those strings refuses
     let unkeyable_set = "\
 EXTENDS Naturals, FiniteSets, Sequences
 Zz(u) == \"z\" \\o \"z\"
@@ -3431,7 +3431,7 @@ TypeOK == x \\in ((SUBSET {Zz(0), Aa(0)}) \\X (0..3000)) /\\ s \\subseteq ((SUBS
         Err(e) => format!("{e:#}"),
     };
     assert!(
-        err.contains("sparse set") && err.contains("TLC order"),
+        err.contains("strings whose TLC interning order is not known"),
         "{err}"
     );
 }

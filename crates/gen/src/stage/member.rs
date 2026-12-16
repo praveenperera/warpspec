@@ -292,7 +292,7 @@ impl<'c> Members<'c> {
     pub(crate) fn test(&self, x: &Value, ord: &TlcOrder) -> R<Option<bool>> {
         match self.s {
             Value::Set(_) if self.search == Search::Normalized => {
-                warpspec_value::member(x, self.s, ord.budget()).map(Some)
+                ord.tlc(|b| warpspec_value::member(x, self.s, b)).map(Some)
             }
             Value::Set(xs) => {
                 let shape = || {

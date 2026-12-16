@@ -634,7 +634,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut acc = C(Value::Bool(true));
                 for (i, y) in u.list.iter().enumerate() {
                     let (code, m) = &ws[i / 64];
-                    if tu.idx.contains_key(y) || m >> (i % 64) & 1 == 0 {
+                    if tu.lists(y) || m >> (i % 64) & 1 == 0 {
                         continue;
                     }
                     let bit = self.bit(cx, code, (i % 64) as u32);

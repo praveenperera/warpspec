@@ -1070,8 +1070,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let vs = keys
                         .list
                         .iter()
-                        .map(|k| k2.idx.get(k).map_or_else(absent, |&i| vals[i].clone()))
-                        .collect();
+                        .map(|k| Ok(k2.code_of(k)?.map_or_else(absent, |i| vals[i].clone())))
+                        .collect::<R<_>>()?;
                     (ws, vs)
                 }
             }
@@ -1084,8 +1084,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut vs = vec![absent(); keys.len()];
                 for k in 1..=cap.unwrap_or(0) as i64 {
                     let inside = self.arith(cx, "<=", V::C(Value::Int(k)), len.clone())?;
-                    match keys.idx.get(&Value::Int(k)) {
-                        Some(&i) => {
+                    match keys.int_code(k) {
+                        Some(i) => {
                             bits[i] = inside;
                             vs[i] = self.seq_at(cx, t, c, &V::C(Value::Int(k)))?;
                         }
@@ -1165,8 +1165,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 for (n, x) in fs {
                     let has = self.has_field(cx, &shape, n)?;
                     let k = self.order.string(n.clone());
-                    match keys.idx.get(&k) {
-                        Some(&i) => {
+                    match keys.code_of(&k)? {
+                        Some(i) => {
                             bits[i] = has;
                             vs[i] = x.clone();
                         }
@@ -1196,8 +1196,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut present = Vec::new();
                 let mut vs = vec![absent(); keys.len()];
                 for (k, x) in g {
-                    match keys.idx.get(&k) {
-                        Some(&i) => {
+                    match keys.code_of(&k)? {
+                        Some(i) => {
                             present.push(i);
                             vs[i] = x;
                         }
@@ -1253,16 +1253,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         // a fixed operand can still carry the deferred sort failure of an override.
         // for a runtime domain only the keys present in this state participate
+        let sort_stops = |spec: warpspec_value::FcnSpec, keys: Vec<&Value>| {
+            self.order.stops(|b| spec.sort_stops(&keys, b))
+        };
         let fixed_stops = |c: &Value| {
             let Value::Fun(kv, _) = c else { return false };
-            let repr = crate::univ::FcnRepr::of_cv(c).expect("function");
-            repr.domain_sort_stops(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>(), &self.order)
+            sort_stops(
+                crate::univ::fcn_spec_of(c),
+                kv.iter().map(|(k, _)| k).collect(),
+            )
         };
         for (v, dom) in [(a, &da), (b, &db)] {
             let stops = match v {
                 V::C(c) => fixed_stops(c),
-                V::Fun(kv) => super::repr_of(v)
-                    .domain_sort_stops(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>(), &self.order),
+                V::Fun(kv) => sort_stops(super::repr_of(v), kv.iter().map(|(k, _)| k).collect()),
                 V::E(u, index) => {
                     // each alternative retains its own normalization state
                     let failed: Vec<_> = u
@@ -1560,16 +1564,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }))
     }
 
-    /// `f @@ g` for two functions of constant domains, which TLC builds key by key as
-    /// `merge_clash` says; its error is raised here, as the result holds no runtime domain
-    pub(super) fn graph_merge_clash(&self, cx: &mut Cx, f: &[Value], g: &[Value]) -> R<()> {
-        // listed as they are, where `union` may hold many sets of keys as a SUBSET
-        let keys = Univ::new([f, g].concat());
-        let ix = |ks: &[Value]| ks.iter().map(|k| keys.idx[k]).collect::<Vec<_>>();
-        let (df, dg) = (const_words(&keys, ix(f)), const_words(&keys, ix(g)));
-        self.merge_clash(cx, &keys, &df, &dg)
-    }
-
     /// TLC's error building `f @@ g`, whose domains are bitsets `df` and `dg` over `keys`: it
     /// compares each key of g with f's keys in turn until one is equal, so a key of g meets
     /// every key of f where f lacks it, and a pair TLC cannot compare stops it. A key of f's
@@ -1701,7 +1695,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         k: &V,
     ) -> R<V> {
         if let V::C(kc) = k {
-            let Some(&i) = keys.idx.get(kc) else {
+            let Some(i) = keys.code_of(kc)? else {
                 return Err(eval_error(format!("{kc} outside the domain")));
             };
             match self.dom_bit(cx, dom, i) {
@@ -1900,7 +1894,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let (lw, ew, cap) = Self::seq_parts(t);
         let wd = super::Word::of(&self.round.words, t);
-        let at = |k: usize| keys.idx.get(&Value::Int(k as i64)).copied();
+        let at = |k: usize| keys.int_code(k as i64);
         // every key that is no positive integer is absent, and each that is follows the one
         // before it; one past the type's length is a sequence too long for it
         let mut ok = V::C(Value::Bool(true));
@@ -2095,11 +2089,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             )?;
             err = self.or(cx, err, sure)?;
             unsure = self.or(cx, unsure, maybe)?;
-            let Some(ix) = ks
-                .iter()
-                .map(|k| keys.idx.get(k).copied())
-                .collect::<Option<Vec<usize>>>()
-            else {
+            let Some(ix) = keys.codes_of(ks.iter())? else {
                 continue;
             };
             let same = self.masks_eq(cx, dom, &const_words(keys, ix.iter().copied()))?;
@@ -2278,14 +2268,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::C(c) => {
                 let ds = c.elems()?;
                 let all = union(keys.list.clone(), ds.clone());
-                let da = self.as_map_dom(keys, dom, &all);
-                let db = const_words(&all, ds.iter().map(|x| all.idx[x]));
+                let da = self.as_map_dom(keys, dom, &all)?;
+                let ix = ds.iter().map(|x| all.code(x)).collect::<R<Vec<usize>>>()?;
+                let db = const_words(&all, ix);
                 self.keys_clash(cx, &all, &da, &db)
             }
             V::Set(u, ws) => {
                 let all = union(keys.list.clone(), u.list.clone());
-                let da = self.as_map_dom(keys, dom, &all);
-                let db = self.as_map_dom(u, ws, &all);
+                let da = self.as_map_dom(keys, dom, &all)?;
+                let db = self.as_map_dom(u, ws, &all)?;
                 self.keys_clash(cx, &all, &da, &db)
             }
             // elements of one class no key clashes with
@@ -2312,9 +2303,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A bitset over `from` as a bitset over `to`, a universe holding every member of `from`
-    fn as_map_dom(&self, from: &Univ, ws: &[(Root, u64)], to: &Univ) -> Vec<(Root, u64)> {
-        if from.list == to.list {
-            return ws.to_vec();
+    fn as_map_dom(&self, from: &Univ, ws: &[(Root, u64)], to: &Univ) -> R<Vec<(Root, u64)>> {
+        if from == to {
+            return Ok(ws.to_vec());
         }
         let mut parts: Vec<Vec<Root>> = vec![Vec::new(); to.words()];
         let mut masks = vec![0u64; to.words()];
@@ -2323,7 +2314,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if m >> (i % 64) & 1 == 0 {
                 continue;
             }
-            let j = to.idx[x];
+            let j = to.code(x)?;
             masks[j / 64] |= 1 << (j % 64);
             parts[j / 64].push(
                 Root::from(&p)
@@ -2332,7 +2323,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     .binary(BinOp::Shl, Root::from(&j % 64)),
             );
         }
-        parts
+        Ok(parts
             .into_iter()
             .zip(masks)
             .map(|(ps, m)| {
@@ -2342,7 +2333,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     (Root::combine(&ps, BinOp::BitOr), m)
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// A map's membership in a described constant set: `[D -> C]`, `S1 \X ... \X Sn`,
@@ -2381,7 +2372,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // 1, 2, ... the universe holds
                 let mut prefix = Vec::new();
                 let mut any = self.masks_eq(cx, dom, &const_words(keys, []))?;
-                while let Some(&i) = keys.idx.get(&Value::Int(prefix.len() as i64 + 1)) {
+                while let Some(i) = keys.int_code(prefix.len() as i64 + 1) {
                     prefix.push(i);
                     let hit = self.masks_eq(cx, dom, &const_words(keys, prefix.iter().copied()))?;
                     any = self.or(cx, any, hit)?;
@@ -2499,7 +2490,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
         }
         let Some(ix) = (1..=parts.len() as i64)
-            .map(|k| keys.idx.get(&Value::Int(k)).copied())
+            .map(|k| keys.int_code(k))
             .collect::<Option<Vec<usize>>>()
         else {
             return Ok(V::C(Value::Bool(false)));
@@ -2538,10 +2529,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let items: Vec<((Option<usize>, V), V)> = fs
             .iter()
             .map(|(n, s)| {
-                let at = keys.idx.get(&self.order.string(n.clone())).copied();
-                ((at, s.clone()), V::C(Value::Bool(true)))
+                let at = keys.code_of(&self.order.string(n.clone()))?;
+                Ok(((at, s.clone()), V::C(Value::Bool(true))))
             })
-            .collect();
+            .collect::<R<_>>()?;
         let all = self.test_reached(cx, &size.clone(), |cx| {
             self.search_unordered(cx, true, items, |cx, (at, s), _| {
                 let Some(i) = at.filter(|&i| may(dom, i)) else {
@@ -2724,9 +2715,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .ok_or_else(|| format!("initial value {v} is no function"))?;
         let mut m = 0u128;
         for (k, x) in g {
-            let i = *keys
-                .idx
-                .get(&k)
+            let i = keys
+                .code_of(&k)?
                 .ok_or_else(|| format!("initial value {v} has {k} outside its keys"))?;
             m |= 1 << i;
             // a zero-bit value still has to be the one value its type holds, and may sit at
@@ -2753,9 +2743,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .stage_graph()
             .ok_or_else(|| format!("initial value {v} is no function"))?;
         for (k, x) in g {
-            let i = *keys
-                .idx
-                .get(&k)
+            let i = keys
+                .code_of(&k)?
                 .ok_or_else(|| format!("initial value {v} has {k} outside its keys"))?;
             let p = dom[i / 64];
             words[p.w] |= 1 << (p.off + (i % 64) as u32);
@@ -3072,11 +3061,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         else {
             unreachable!()
         };
-        let same = match ks
-            .iter()
-            .map(|k| keys.idx.get(k).copied())
-            .collect::<Option<Vec<usize>>>()
-        {
+        let same = match keys.codes_of(ks.iter())? {
             Some(ix) => (
                 self.masks_eq(cx, dom, &const_words(keys, ix.iter().copied()))?,
                 ix,

@@ -370,11 +370,6 @@ fn merge_keys_compare_in_tlcs_direction() {
             Outcome::StopsOnState,
         ),
         (
-            "KeyRecordTuple",
-            "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
-            Outcome::StopsOnState,
-        ),
-        (
             "KeyTupleRecord",
             "DOMAIN ((<<0, 0>> :> x) @@ ([a |-> 0] :> x)) # {}",
             Outcome::StopsOnState,

@@ -245,7 +245,7 @@ impl Shaped {
     fn field(&self, f: &str) -> Option<Shaped> {
         match self {
             Shaped::Rec(fs) => fs.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone()),
-            Shaped::Val { value, hint, .. } => value.field(f).ok().map(|v| Shaped::Val {
+            Shaped::Val { value, hint, .. } => value.field_of(f).map(|v| Shaped::Val {
                 value: v,
                 hint: hint.field(f),
                 fun: false,
@@ -1415,7 +1415,7 @@ mod tests {
         order.close();
         let text = "[z_dyn |-> [y_dyn |-> 2, b_dyn |-> 1], a_dyn |-> 0]";
         let record = parse_value(&order, text, &HashSet::new()).unwrap();
-        record.deep_normalize(order.budget()).unwrap();
+        order.tlc(|b| record.deep_normalize(b)).unwrap();
         assert_eq!(value(&record).to_tla(), text);
         assert_eq!(crate::const_eval::to_tlc_string(&record), text);
         assert_eq!(order.names(), ["a", "z"]);

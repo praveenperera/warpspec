@@ -37,7 +37,10 @@ pub(crate) enum RecordMode<'a> {
 impl Record {
     /// Convert shared operator results to staged sets and keep non-name domains as functions
     pub(crate) fn for_layout(value: &Value, order: &TlcOrder) -> R<Value> {
-        let b = order.budget();
+        order.tlc(|b| Self::for_layout_in(value, order, b))
+    }
+
+    fn for_layout_in(value: &Value, order: &TlcOrder, b: Budget<'_>) -> R<Value> {
         let convert = |v: &Value| Self::for_layout(v, order);
         Ok(match value {
             Value::Rec(fields, RecordForm::Function)
@@ -143,7 +146,18 @@ impl Record {
         Ok(Value::record_entries(fs))
     }
 }
-use warpspec_value::{Atom, Budget, Dom, Items, Origin, RecordForm};
+use warpspec_value::{
+    Atom, Budget, Dom, DomainOrder, FcnDomain, FcnKind, FcnSpec, Items, Origin, RecordForm,
+};
+
+/// The receiver class and domain evidence of a constant function, or an explicit-key function
+/// without evidence for a value the value crate does not class as one
+pub(crate) fn fcn_spec_of(c: &Value) -> FcnSpec {
+    c.fcn_spec().unwrap_or(FcnSpec {
+        kind: FcnKind::DomainFcn,
+        order: DomainOrder::Unchecked,
+    })
+}
 pub use warpspec_value::{Lazy, Value, flat_comparable};
 fn entries<T>(xs: Vec<T>) -> Items<T> {
     Budget::OUTSIDE_EVAL
@@ -172,11 +186,10 @@ impl Formatting {
     pub(crate) fn raises_core(self, v: &Value, ord: &TlcOrder) -> R<bool> {
         let result = match self {
             Self::Diagnostic => warpspec_value::check_diagnostic(v),
-            Self::Print => v
-                .with_print_copy(ord.budget(), |copy, _| {
-                    warpspec_value::check_diagnostic(copy)
-                })
-                .map_err(Fault::wrapped),
+            Self::Print => ord.tlc(|b| {
+                v.with_print_copy(b, |copy, _| warpspec_value::check_diagnostic(copy))
+                    .map_err(Fault::wrapped)
+            }),
         };
         match result {
             Ok(()) => Ok(false),
@@ -225,8 +238,11 @@ pub(crate) trait Staged {
     fn int_extent(&self) -> Option<(i64, i64)>;
     fn stage_graph(&self) -> Option<Vec<(Value, Value)>>;
     fn record_fields(&self) -> Option<Vec<(String, Value)>>;
-    fn stage_apply(&self, arg: &Value) -> R<Value>;
-    fn field(&self, f: &str) -> R<Value>;
+    /// The image at key `k` found by value, to read the shape of a value the engine built or
+    /// to infer a type: no TLC comparison runs, so no answer may rest on it
+    fn image_of(&self, k: &Value) -> Option<Value>;
+    /// [`Staged::image_of`] at the field name `f`
+    fn field_of(&self, f: &str) -> Option<Value>;
     fn elems(&self) -> R<Vec<Value>>;
     fn tlc_enumerable_class(&self) -> TlcEnumerableClass;
     fn walk(&self) -> R<Vec<Value>>;
@@ -468,8 +484,8 @@ impl Staged for Value {
     /// is exactly 1..n
     fn tuple_graph(&self) -> Option<Vec<Value>> {
         let g = self.stage_graph()?;
-        let repr = FcnRepr::of_cv(self)?;
-        FcnDomain::of_repr(g.iter().map(|(k, _)| k), repr)
+        let kind = self.fcn_spec()?.kind;
+        FcnDomain::of(g.iter().map(|(k, _)| k), kind)
             .tuple
             .then(|| tuple_order(g.iter().map(|(k, _)| k)).map(|i| g[i].1.clone()))
             .map(Iterator::collect)
@@ -981,43 +997,33 @@ impl Staged for Value {
         Some(fs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
 
-    fn stage_apply(&self, arg: &Value) -> R<Value> {
-        match (self, arg) {
-            (Value::Seq(xs, _), Value::Int(i)) if *i >= 1 && (*i as usize) <= xs.len() => {
-                Ok(xs[*i as usize - 1].clone())
+    /// The elements of a finite set, enumerating symbolic sets when they are finite
+    fn image_of(&self, k: &Value) -> Option<Value> {
+        match (self, k) {
+            (Value::Seq(xs, _), Value::Int(i)) => usize::try_from(*i)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| xs.get(i))
+                .cloned(),
+            (Value::Rec(fs, _), Value::Str(n)) => {
+                fs.iter().find(|(f, _)| f == n).map(|(_, v)| v.clone())
             }
-            (Value::Rec(fs, _), Value::Str(k)) => fs
-                .iter()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| eval_error(format!("no field {k}"))),
-            (Value::Fun(kv, _), _) => kv
-                .iter()
-                .find(|(k, _)| k == arg)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| eval_error(format!("{arg} not in the domain of {self}"))),
-            _ => Err(eval_error(format!("cannot apply {self} to {arg}"))),
+            (Value::Fun(kv, _), _) => kv.iter().find(|(d, _)| d == k).map(|(_, v)| v.clone()),
+            _ => None,
         }
     }
 
-    fn field(&self, f: &str) -> R<Value> {
+    fn field_of(&self, f: &str) -> Option<Value> {
         match self {
-            Value::Rec(fs, _) => fs
-                .iter()
-                .find(|(n, _)| n == f)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
+            Value::Rec(fs, _) => fs.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone()),
             Value::Fun(kv, _) => kv
                 .iter()
-                .find(|(k, _)| matches!(k,Value::Str(n) if n == f))
-                .map(|(_, x)| x.clone())
-                .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
-            // TLC's error, as selecting a field is applying the record to its name
-            _ => Err(eval_error(format!("field {f} of a non-record {self}"))),
+                .find(|(k, _)| matches!(k, Value::Str(n) if n == f))
+                .map(|(_, v)| v.clone()),
+            _ => None,
         }
     }
 
-    /// The elements of a finite set, enumerating symbolic sets when they are finite
     fn elems(&self) -> R<Vec<Value>> {
         match self {
             Value::Set(xs) => Ok(xs.to_vec()),
@@ -1770,7 +1776,7 @@ impl Staged for Value {
                     }
                 }
                 // TLC takes only a function whose `toRcd()` succeeds, stopping on any other
-                Lazy::RecSet(fs) => match (self.stage_graph(), FcnDomain::of_cv(self)) {
+                Lazy::RecSet(fs) => match (self.stage_graph(), FcnDomain::of_value(self)) {
                     (Some(g), Some(dom)) if dom.record => {
                         let rf: Vec<(String, Value)> = g
                             .into_iter()
@@ -1927,150 +1933,6 @@ pub enum Unfingerprintable {
     Unordered(Value),
 }
 
-/// How TLC represents a function value, which determines `toRcd()`, `toTuple()`, and
-/// directional equality (`RecordValue.equals` / `FcnRcdValue.equals`):
-/// - `Tuple`: `TupleValue` (`<<...>>`, `Tail`, `SubSeq`, etc.) — `toTuple()` always succeeds;
-///   `toRcd()` succeeds iff empty (`<<>>`)
-/// - `Record`: `RecordValue` (`[a |-> ...]`) — `toRcd()` always succeeds; `toTuple()` succeeds
-///   iff empty; `RecordValue.equals(other)` calls `other.toRcd()` before comparing lengths
-/// - `IntervalFcn`: `FcnRcdValue(intv != null, domain == null)` (`[i \in a..b |-> e]` and
-///   elements of `[a..b -> R]`) — `toRcd()` always returns null, even when the interval is
-///   empty (`2..1`, `1..0`); `toTuple()` succeeds iff empty or `1..n`
-/// - `DomainFcn`: `FcnRcdValue(intv == null, domain != null)` (`[x \in S |-> e]` for
-///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
-///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
-///   keys are `1..n` (including empty)
-/// - `CheckedFcn`: the domain was normalized or has a verified insertion permutation
-/// - `FailedFcn`: the original insertion order caused a deferred comparison error
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum FcnRepr {
-    Tuple,
-    Record,
-    IntervalFcn,
-    DomainFcn,
-    CheckedFcn,
-    FailedFcn,
-}
-
-impl FcnRepr {
-    pub(crate) fn of_cv(c: &Value) -> Option<Self> {
-        match c {
-            Value::Rec(_, RecordForm::Record) => Some(Self::Record),
-            Value::Seq(_, Dom::Tuple) | Value::Fun(_, Dom::Tuple) => Some(Self::Tuple),
-            Value::Seq(_, Dom::Interval) | Value::Fun(_, Dom::Interval) => Some(Self::IntervalFcn),
-            Value::Fun(kv, _) => Some(Self::listed(kv.domain_order())),
-            Value::Rec(_, RecordForm::Function) | Value::Seq(..) => Some(Self::DomainFcn),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn listed(order: warpspec_value::DomainOrder) -> Self {
-        use warpspec_value::DomainOrder;
-        match order {
-            DomainOrder::Normalized | DomainOrder::Insertion => Self::CheckedFcn,
-            DomainOrder::Unknown => Self::DomainFcn,
-            DomainOrder::Failed => Self::FailedFcn,
-        }
-    }
-
-    /// Whether `toFcnRcd()` carries an `IntervalValue` domain (`intv != null`)
-    pub(crate) fn has_intv(self) -> bool {
-        matches!(self, Self::Tuple | Self::IntervalFcn)
-    }
-}
-
-/// What TLC's sets of tuples, sequences and records make of a function from its domain and
-/// representation (`toTuple`, `toRcd`, and `SetOfTuplesValue`'s integer-domain check)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FcnDomain {
-    /// `toTuple` takes it: its domain is 1..n (including empty)
-    pub tuple: bool,
-    /// `toRcd` takes it: not an interval-domain `FcnRcdValue`, and every key is a string
-    /// (which holds for `<<>>` and `[x \in {} |-> ...]` but not `[x \in 2..1 |-> ...]`)
-    pub record: bool,
-    /// every key is an integer, so a set of tuples finds it outside rather than stopping
-    pub ints: bool,
-}
-
-impl FcnDomain {
-    pub(crate) fn of_repr<'c>(
-        keys: impl IntoIterator<Item = &'c Value>,
-        repr: FcnRepr,
-    ) -> FcnDomain {
-        let (mut ints, mut all_strs, mut all_ints) = (Vec::new(), true, true);
-        for k in keys {
-            match k {
-                Value::Int(i) => {
-                    ints.push(*i);
-                    all_strs = false;
-                }
-                Value::Str(_) => all_ints = false,
-                _ => (all_ints, all_strs) = (false, false),
-            }
-        }
-        ints.sort_unstable();
-        FcnDomain {
-            tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
-            record: repr != FcnRepr::IntervalFcn && all_strs,
-            ints: all_ints,
-        }
-    }
-
-    pub(crate) fn of_cv(c: &Value) -> Option<FcnDomain> {
-        let repr = FcnRepr::of_cv(c)?;
-        let g = c.stage_graph()?;
-        Some(Self::of_repr(g.iter().map(|(k, _)| k), repr))
-    }
-}
-
-impl FcnRepr {
-    /// Use the result of sorting the original domain, never a second sort of its storage order
-    pub(crate) fn domain_sort_stops(self, keys: &[&Value], ord: &TlcOrder) -> bool {
-        if self == Self::FailedFcn {
-            return true;
-        }
-        if self != Self::DomainFcn
-            || keys.len() < 2
-            || keys.iter().all(|k| matches!(k, Value::Int(_)))
-            || keys.iter().all(|k| matches!(k, Value::Str(_)))
-        {
-            return false;
-        }
-        // a layout alone cannot tell which direction TLC compared asymmetric keys
-        if !crate::stage::sort_stops(&keys.iter().copied().cloned().collect::<Vec<_>>(), ord) {
-            return false;
-        }
-        for (i, &k) in keys.iter().enumerate() {
-            for &other in &keys[..i] {
-                if stops_eq(k, other, ord) != stops_eq(other, k, ord) {
-                    ord.tracker.record(k, other);
-                    return false;
-                }
-            }
-        }
-        true
-    }
-}
-
-/// TLC normalizes each function before comparing lengths, then compares compound
-/// keys in domain order only up to the first difference
-pub(crate) fn domains_stop(
-    xs: &[&Value],
-    x: FcnRepr,
-    ys: &[&Value],
-    y: FcnRepr,
-    ord: &TlcOrder,
-) -> bool {
-    let ints = |ks: &[&Value]| ks.iter().all(|k| matches!(k, Value::Int(_)));
-    (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
-        || x.domain_sort_stops(xs, ord)
-        || y.domain_sort_stops(ys, ord)
-        || (xs.len() == ys.len()
-            && ((x.has_intv() && !ints(ys))
-                || (y.has_intv() && !ints(xs))
-                || ordered_stop(xs, ys, ord)))
-}
-
 /// The positions of a tuple's keys 1..n in index order
 pub(crate) fn tuple_order<'c>(
     keys: impl IntoIterator<Item = &'c Value>,
@@ -2184,9 +2046,8 @@ fn stops_eq(a: &Value, b: &Value, ord: &TlcOrder) -> bool {
             (Some(g), Some(h)) => {
                 let ks: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
                 let ls: Vec<&Value> = h.iter().map(|(l, _)| l).collect();
-                let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
-                let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
-                if domains_stop(&ks, ra, &ls, rb, ord) {
+                let (sa, sb) = (fcn_spec_of(a), fcn_spec_of(b));
+                if ord.stops(|budget| sa.domains_stop(&ks, sb, &ls, budget)) {
                     return true;
                 }
                 if ks != ls {
@@ -2349,7 +2210,7 @@ impl OrderTracker {
     pub(crate) fn fold_graph<T>(&self, original: &Items<T>, graph: Vec<(Value, Value)>) -> Value {
         use warpspec_value::DomainOrder;
         // scalar enumerations still use the canonical tuple and named field layouts
-        if original.domain_order() == DomainOrder::Unknown
+        if original.domain_order() == DomainOrder::Unchecked
             || original.domain_order() == DomainOrder::Normalized
                 && (graph.iter().all(|(k, _)| matches!(k, Value::Int(_)))
                     || graph.iter().all(|(k, _)| crate::plan::is_field(k)))
@@ -2364,9 +2225,38 @@ impl OrderTracker {
         )
     }
 
+    /// A function TLC holds over keys of a domain it normalized, its keys in the order TLC's
+    /// comparisons give them, which is not the storage order where keys of several kinds
+    /// meet; a domain TLC cannot order refuses the generation at its end
     pub(crate) fn stage_fun(&self, mut kv: Vec<(Value, Value)>) -> Value {
         self.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
+        kv.dedup_by(|a, b| a.0 == b.0);
+        let scalar = kv.iter().all(|(k, _)| matches!(k, Value::Int(_)))
+            || kv.iter().all(|(k, _)| matches!(k, Value::Bool(_)))
+            || kv.iter().all(|(k, _)| matches!(k, Value::Str(_)));
+        if !scalar {
+            let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
+            match self.tlc(|b| warpspec_value::tlc_order(&keys, b)) {
+                Ok(order) => kv = order.into_iter().map(|i| kv[i].clone()).collect(),
+                Err(f) => self.refuse(f.message().to_string()),
+            }
+        }
         Value::sorted_graph(kv)
+    }
+
+    /// Runs a `warpspec_value` comparison, equality, lookup or sort on staged values, the one
+    /// way the generator asks TLC's semantics: a TLC error stays one, and comparing two names
+    /// whose interning order is not known refuses rather than answer in their text order. Gen
+    /// holds listed sets sorted by `Ord`, so each set a comparison reaches is first sorted as
+    /// TLC sorts it
+    pub(crate) fn tlc<T>(&self, run: impl FnOnce(Budget<'_>) -> R<T>) -> R<T> {
+        self.ranks
+            .observe(|| {
+                run(Budget::OUTSIDE_EVAL
+                    .with_order_log(&self.normalizations)
+                    .with_storage_sets())
+            })
+            .map_err(Fault::unsupported)?
     }
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
     /// `SUBSET b` form, the one `self.powerset` gives it
@@ -2453,10 +2343,18 @@ impl OrderTracker {
             std::rc::Rc::new(self.clone()),
         ))
     }
+    /// Defers a refusal to the end of generation, which stops it there, for a predicate that
+    /// cannot return one
+    pub(crate) fn refuse(&self, why: String) {
+        self.pending.borrow_mut().get_or_insert(why);
+    }
+
     fn record(&self, a: &Value, b: &Value) {
-        self.pending
-            .borrow_mut()
-            .get_or_insert_with(|| format!("{} and {}", a.brief(), b.brief()));
+        self.refuse(format!(
+            "TLC orders the sets {} and {} by their members, but their order or representation is uncertain",
+            a.brief(),
+            b.brief()
+        ));
     }
 }
 
@@ -2648,7 +2546,9 @@ pub struct Univ {
     /// The members in value order, so that ranging over a bitset's members, and `CHOOSE`
     /// taking the first that fits, follow TLC's order
     pub list: Vec<Value>,
-    pub idx: BTreeMap<Value, usize>,
+    /// Keyed by `Value`'s equality, which holds apart no runtime identity, so a code is read
+    /// only through `code_of`, which does
+    idx: BTreeMap<Value, usize>,
     /// For a universe inferred from Init rather than declared by TypeOK, the name that
     /// a request to widen it is filed under (see `stage::WIDEN`)
     pub tag: Option<String>,
@@ -2721,6 +2621,51 @@ impl Univ {
         }
     }
 
+    /// The code of the member equal to `x`, refusing where that member is a value TLC holds
+    /// apart from `x` (another class, domain form, normalization or key order, at any
+    /// depth), as one code cannot hold both
+    pub fn code_of(&self, x: &Value) -> R<Option<usize>> {
+        match self.idx.get(x) {
+            Some(&i) if self.list[i].same_runtime_identity(x) => Ok(Some(i)),
+            Some(&i) => Err(Fault::unsupported(format!(
+                "{x} and {}, equal values TLC holds apart, in one encoded universe",
+                self.list[i]
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// The code of member `x`, as `code_of` gives it, for a value the universe was built to
+    /// hold
+    pub fn code(&self, x: &Value) -> R<usize> {
+        self.code_of(x)?
+            .ok_or_else(|| Fault::unsupported(format!("{x} outside its encoded universe")))
+    }
+
+    /// The codes of `xs`, as `code_of` gives them, when the universe lists every one
+    pub fn codes_of<'a>(&self, xs: impl IntoIterator<Item = &'a Value>) -> R<Option<Vec<usize>>> {
+        let mut out = Vec::new();
+        for x in xs {
+            let Some(i) = self.code_of(x)? else {
+                return Ok(None);
+            };
+            out.push(i);
+        }
+        Ok(Some(out))
+    }
+
+    /// The code of integer `k`, which has one runtime identity, when the universe lists it
+    pub fn int_code(&self, k: i64) -> Option<usize> {
+        self.idx.get(&Value::Int(k)).copied()
+    }
+
+    /// Whether a member equal to `x` is listed, whatever runtime identity it holds: what a
+    /// request to widen the universe, or a test of one type covering another, asks, as a
+    /// universe lists each value once and encoding `x` still goes through `code_of`
+    pub fn lists(&self, x: &Value) -> bool {
+        self.idx.contains_key(x)
+    }
+
     /// Attaches per-member runtime-only integer extents (parallel to `self.list`).
     pub fn with_runtime_extents(mut self, extents: Vec<Option<(i64, i64)>>) -> Self {
         debug_assert_eq!(extents.len(), self.list.len());
@@ -2766,9 +2711,16 @@ impl Univ {
     }
 }
 
+// two universes of equal values that TLC holds apart give one code different meanings, so a
+// set or enum moves between them only through `code_of`
 impl PartialEq for Univ {
     fn eq(&self, o: &Self) -> bool {
-        self.list == o.list
+        self.list.len() == o.list.len()
+            && self
+                .list
+                .iter()
+                .zip(&o.list)
+                .all(|(x, y)| x.same_runtime_identity(y))
     }
 }
 
@@ -2840,7 +2792,8 @@ pub(crate) fn demote_all_err(fault: Fault) -> Fault {
 
 #[cfg(test)]
 mod tests {
-    use super::{FcnDomain, FcnRepr, Lazy, Staged, TlcOrder, Value, domains_stop, eq_stops};
+    use super::{Lazy, Staged, TlcOrder, Value, eq_stops};
+    use warpspec_value::{DomainOrder, FcnDomain, FcnKind, FcnSpec};
 
     #[test]
     fn lazy_union_keeps_its_membership_and_size_rules() {
@@ -2860,12 +2813,9 @@ mod tests {
     fn a_nested_string_function_keeps_non_identifier_keys() {
         let ord = TlcOrder::new(vec!["0".into()]);
         let key = ord.string("0".into());
-        let f = Value::fun(
-            vec![(key.clone(), Value::Int(7))],
-            super::Dom::Listed,
-            ord.budget(),
-        )
-        .unwrap();
+        let f = ord
+            .tlc(|b| Value::fun(vec![(key.clone(), Value::Int(7))], super::Dom::Listed, b))
+            .unwrap();
         let value = Value::tuple_entries(vec![f]);
         let Value::Seq(xs, _) = super::Record::for_layout(&value, &ord).unwrap() else {
             panic!("expected a tuple")
@@ -2898,20 +2848,20 @@ mod tests {
 
     #[test]
     fn empty_interval_function_fails_to_rcd_but_accepts_to_tuple() {
-        let intv_empty = FcnDomain::of_repr(&[], FcnRepr::IntervalFcn);
+        let intv_empty = FcnDomain::of(&[], FcnKind::IntervalFcn);
         assert!(!intv_empty.record);
         assert!(intv_empty.tuple);
         assert!(intv_empty.ints);
 
-        let tup_empty = FcnDomain::of_repr(&[], FcnRepr::Tuple);
+        let tup_empty = FcnDomain::of(&[], FcnKind::Tuple);
         assert!(tup_empty.record);
         assert!(tup_empty.tuple);
 
-        let set_empty = FcnDomain::of_repr(&[], FcnRepr::DomainFcn);
+        let set_empty = FcnDomain::of(&[], FcnKind::DomainFcn);
         assert!(set_empty.record);
         assert!(set_empty.tuple);
 
-        let nonseq_intv = FcnDomain::of_repr(&[Value::Int(2), Value::Int(3)], FcnRepr::IntervalFcn);
+        let nonseq_intv = FcnDomain::of(&[Value::Int(2), Value::Int(3)], FcnKind::IntervalFcn);
         assert!(!nonseq_intv.record);
         assert!(!nonseq_intv.tuple);
         assert!(nonseq_intv.ints);
@@ -2929,20 +2879,21 @@ mod tests {
         assert!(eq_stops(&rec, &tup2, &ord).unwrap());
         assert!(!eq_stops(&tup2, &rec, &ord).unwrap());
         assert!(!eq_stops(&rec, &empty, &ord).unwrap());
-        assert!(domains_stop(
-            &[&a],
-            FcnRepr::Record,
-            &[],
-            FcnRepr::IntervalFcn,
-            &ord
-        ));
-        assert!(!domains_stop(
-            &[],
-            FcnRepr::IntervalFcn,
-            &[&a],
-            FcnRepr::Record,
-            &ord
-        ));
+        let spec = |kind| FcnSpec {
+            kind,
+            order: DomainOrder::Normalized,
+        };
+        let b = warpspec_value::Budget::OUTSIDE_EVAL;
+        assert!(
+            spec(FcnKind::Record)
+                .domains_stop(&[&a], spec(FcnKind::IntervalFcn), &[], b)
+                .unwrap()
+        );
+        assert!(
+            !spec(FcnKind::IntervalFcn)
+                .domains_stop(&[], spec(FcnKind::Record), &[&a], b)
+                .unwrap()
+        );
 
         let rec_set = crate::univ::OrderTracker::default().describe(Lazy::RecSet(vec![(
             ord.name("a".into()),

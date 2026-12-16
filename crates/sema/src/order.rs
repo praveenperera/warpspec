@@ -234,6 +234,15 @@ impl NameRanks {
     }
 }
 
+/// Who answers for an unranked pair a scoped comparison met
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unranked {
+    // the model's order records it, for the search-order check to refuse on
+    Record,
+    // the scope returns it to its caller, which refuses or tries another way
+    Return,
+}
+
 /// Shared name ranks for one model, including strings interned during startup
 #[derive(Clone, Debug, Default)]
 pub struct TlcNameOrder {
@@ -243,9 +252,33 @@ pub struct TlcNameOrder {
 impl TlcNameOrder {
     /// Sort a TLA+ collection and record unranked comparisons in its members
     pub fn sort_value_by<T>(&self, xs: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
-        let previous = self.ranks.ordering_value.replace(true);
-        xs.sort_by(cmp);
-        self.ranks.ordering_value.set(previous);
+        self.scoped(Unranked::Record, || xs.sort_by(cmp));
+    }
+
+    /// Run `compare`, which orders or compares TLA+ values, and fail if it compared two names
+    /// whose TLC order is not known, rather than answer with their text order. The failure is
+    /// the caller's to act on, so a probe that refuses leaves `compared_unranked` as it was
+    pub fn observe<T>(&self, compare: impl FnOnce() -> T) -> Result<T, String> {
+        match self.scoped(Unranked::Return, compare) {
+            (out, false) => Ok(out),
+            (_, true) => {
+                Err("a comparison of strings whose TLC interning order is not known".to_string())
+            }
+        }
+    }
+
+    // every comparison of a value's names goes through one scope, so no caller can forget
+    // to record that an unranked pair fell back to text order
+    fn scoped<T>(&self, unranked_pair: Unranked, compare: impl FnOnce() -> T) -> (T, bool) {
+        let ranks = &self.ranks;
+        let ordering = ranks.ordering_value.replace(true);
+        let earlier = ranks.compared_unranked.replace(false);
+        let out = compare();
+        let unranked = ranks.compared_unranked.get();
+        ranks.ordering_value.set(ordering);
+        let recorded = unranked && unranked_pair == Unranked::Record;
+        ranks.compared_unranked.set(earlier || recorded);
+        (out, unranked)
     }
     /// Creates an order from `names`, each ranked by its first occurrence.
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
@@ -697,6 +730,10 @@ mod tests {
         let mut fields = ["a1", "prefix"];
         order.sort_value_by(&mut fields, |a, b| order.cmp_names(a, b));
         assert_eq!(fields, ["prefix", "a1"]);
+        assert!(!order.compared_unranked());
+        // a probe that is told about the unranked pair answers for it
+        let probe = order.observe(|| order.cmp_names("z1", "a1"));
+        assert!(probe.is_err());
         assert!(!order.compared_unranked());
         order.sort_value_by(&mut ["z1", "a1"], |a, b| order.cmp_names(a, b));
         assert!(order.compared_unranked());

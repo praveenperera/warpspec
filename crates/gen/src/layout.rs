@@ -22,7 +22,7 @@ struct Univs(Vec<Rc<Univ>>, TlcOrder);
 
 impl Univs {
     fn ix(&mut self, u: &Rc<Univ>) -> usize {
-        match self.0.iter().position(|x| x.list == u.list) {
+        match self.0.iter().position(|x| **x == **u) {
             Some(k) => k,
             None => {
                 self.0.push(u.clone());

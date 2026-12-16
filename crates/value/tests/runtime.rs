@@ -161,7 +161,7 @@ fn snapshots_and_normalized_identity_are_distinct() {
                     .unwrap();
             entries.push((rec, Int(99)));
         }
-        let f = Value::Fun(Items::normalized_domain(entries, B).unwrap(), Dom::Listed);
+        let f = Value::Fun(Items::normalized_graph(entries, B).unwrap(), Dom::Listed);
         let last = Int(tuples - 1);
         assert_eq!(f.apply(&tuple(vec![last.clone()]), B).unwrap(), Some(last));
     }

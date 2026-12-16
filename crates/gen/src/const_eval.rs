@@ -1421,12 +1421,14 @@ impl Builtins {
     /// deep-normalize it first (`Print` a copy of it), so every record lists its fields in
     /// TLC's order of their names
     pub fn normalized_string(&self, v: &Value) -> R<String> {
-        v.with_print_copy(self.order.budget(), |v, _| {
-            self.require_print_order(v, HeldFields::NORMALIZED)?;
-            warpspec_value::check_diagnostic(v)?;
-            self.tlc_string_strict(v, HeldFields::NORMALIZED)
+        self.order.tlc(|b| {
+            v.with_print_copy(b, |v, _| {
+                self.require_print_order(v, HeldFields::NORMALIZED)?;
+                warpspec_value::check_diagnostic(v)?;
+                self.tlc_string_strict(v, HeldFields::NORMALIZED)
+            })
+            .map_err(crate::stage::as_core_error)
         })
-        .map_err(crate::stage::as_core_error)
     }
 
     /// A single key is never compared while the function is normalized
@@ -1724,7 +1726,7 @@ impl Builtins {
         // ToString reads the Java constructors' field order. PrintT normalizes
         // these records in the spec's order of interned names instead
         let ce = run.counter_example.clone();
-        if let Ok(Value::Set(steps)) = ce.field("action") {
+        if let Some(Value::Set(steps)) = ce.field_of("action") {
             for step in steps {
                 if let Value::Seq(t, _) = &step
                     && let [_, action, _] = &t[..]
@@ -2376,8 +2378,7 @@ impl Builtins {
                 .draw_mismatch(format!("a call to {op} instead of the recorded {expected}"))
                 .into());
         }
-        let budget = self.order.budget();
-        let identity = call.try_map(|v| Input::new(v, budget));
+        let identity = self.order.tlc(|b| call.try_map(|v| Input::new(v, b)));
         match identity {
             Ok(inputs) if draw.call == inputs => {
                 let draw = draws.pop_front().expect("matched the front draw");
@@ -3080,7 +3081,7 @@ impl Builtins {
                             (Some(JavaStrings::ProcessRecord), Value::Rec(_, _)) => {
                                 // the IOUtils constructor makes stdout before stderr
                                 for name in ["stdout", "stderr"] {
-                                    if let Value::Str(s) = v.field(name)? {
+                                    if let Some(Value::Str(s)) = v.field_of(name) {
                                         self.order.intern(&s, at)?;
                                     }
                                 }
@@ -3319,13 +3320,22 @@ impl Builtins {
 
     fn community_method(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
         let method = JavaOverride::qualified(op)?;
-        warpspec_value::stdlib::community_method(method, args, self.order.budget()).map(|result| {
-            result.and_then(|value| crate::univ::Record::for_layout(&value, &self.order))
-        })
+        let result = self
+            .order
+            .tlc(|b| Ok(warpspec_value::stdlib::community_method(method, args, b)));
+        match result {
+            Ok(called) => called.map(|result| {
+                result.and_then(|value| crate::univ::Record::for_layout(&value, &self.order))
+            }),
+            Err(refused) => Some(Err(refused)),
+        }
     }
 
     fn set_to_seq(&self, s: &Value) -> R<Value> {
-        let b = self.order.budget();
+        self.order.tlc(|b| self.set_to_seq_in(s, b))
+    }
+
+    fn set_to_seq_in(&self, s: &Value, b: warpspec_value::Budget<'_>) -> R<Value> {
         let listed;
         let xs = match s {
             Value::Set(xs) => &xs[..],
@@ -3354,7 +3364,10 @@ impl Builtins {
     /// the one `-fp` picks or, where TLC picks one at random, the first, which a TLC run picks
     /// too, as the interpreter's `TLCFP` does
     fn tlc_fp(&self, v: &Value) -> R<Value> {
-        let budget = self.order.budget();
+        self.order.tlc(|budget| self.tlc_fp_in(v, budget))
+    }
+
+    fn tlc_fp_in(&self, v: &Value, budget: warpspec_value::Budget<'_>) -> R<Value> {
         let refuse = |why: &str| {
             warpspec_value::Fault::unsupported(crate::bundled::override_refusal(
                 "TLCExt!TLCFP",
@@ -3908,7 +3921,7 @@ impl Builtins {
 
     fn json_deserialize(&mut self, path: &str) -> R<Value> {
         let text = self.read_file(path, "JsonDeserialize")?;
-        let j = formats::parse_json(&text, path, self.order.budget())?;
+        let j = self.order.tlc(|b| formats::parse_json(&text, path, b))?;
         let v = self.json_input(&j)?;
         // the Java builds each record with its fields in the file's order
         self.note_unsorted_in(&v);
@@ -3917,7 +3930,8 @@ impl Builtins {
 
     fn nd_json_deserialize(&mut self, path: &str) -> R<Value> {
         let text = self.read_file(path, "ndJsonDeserialize")?;
-        let v = formats::parse_nd_json(&text, path, self.order.budget(), |j| self.json_input(j))?;
+        let order = self.order.clone();
+        let v = order.tlc(|b| formats::parse_nd_json(&text, path, b, |j| self.json_input(j)))?;
         self.note_unsorted_in(&v);
         Ok(v)
     }
@@ -3984,7 +3998,7 @@ impl Builtins {
     /// as a line after TLC deep-normalizes the sequence
     fn csv_write(&mut self, template: &str, v: &Value, path: &str) -> R<Value> {
         self.require_print_order(v, HeldFields::NORMALIZED)?;
-        let line = formats::csv_write(template, v, self.order.budget())?;
+        let line = self.order.tlc(|b| formats::csv_write(template, v, b))?;
         self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
         Ok(Value::Bool(true))
     }
@@ -3995,7 +4009,9 @@ impl Builtins {
     /// TLC's order of names, which `record_fields` keeps
     fn csv_write_record(&mut self, r: &Value, delim: &str, headers: bool, path: &str) -> R<Value> {
         self.require_print_order(r, HeldFields::NORMALIZED)?;
-        let text = formats::csv_write_record(r, delim, headers, self.order.budget())?;
+        let text = self
+            .order
+            .tlc(|b| formats::csv_write_record(r, delim, headers, b))?;
         self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
         Ok(Value::Bool(true))
     }
@@ -4223,7 +4239,7 @@ impl Builtins {
 
     /// Remembers RecordValue's construction order for an action and its location
     fn java_action(&mut self, action: Value) -> Value {
-        if let Ok(location) = action.field("location") {
+        if let Some(location) = action.field_of("location") {
             self.java_record(
                 location,
                 &["beginLine", "beginColumn", "endLine", "endColumn", "module"],
@@ -4779,15 +4795,15 @@ impl Builtins {
         let Value::Rec(_, _) = e else {
             return Err(bad(format!("an SVG element must be a record, not {e}")));
         };
-        let string = |f: &str| match e.field(f) {
-            Ok(Value::Str(s)) => Ok(s),
-            Ok(v) => Err(bad(format!("the {f} {v} is not a string"))),
-            Err(_) => Err(bad(format!("{e} has no field {f}"))),
+        let string = |f: &str| match e.field_of(f) {
+            Some(Value::Str(s)) => Ok(s),
+            Some(v) => Err(bad(format!("the {f} {v} is not a string"))),
+            None => Err(bad(format!("{e} has no field {f}"))),
         };
         let name = string("name")?;
         let attrs_v = e
-            .field("attrs")
-            .map_err(|_| bad(format!("{e} has no field attrs")))?;
+            .field_of("attrs")
+            .ok_or_else(|| bad(format!("{e} has no field attrs")))?;
         let attrs = attrs_v
             .record_fields()
             .ok_or_else(|| bad(format!("the attributes {attrs_v} are not a record")))?;
@@ -4806,8 +4822,8 @@ impl Builtins {
                 .replace(">>", "&gt;&gt;"),
         );
         let children = e
-            .field("children")
-            .map_err(|_| bad(format!("{e} has no field children")))?;
+            .field_of("children")
+            .ok_or_else(|| bad(format!("{e} has no field children")))?;
         let kids = held.field("children");
         let children: Vec<(Value, &HeldFields)> = match &children {
             Value::Seq(xs, _) => xs
@@ -4936,8 +4952,8 @@ fn point_on_line(
     for (i, p) in [from, to].into_iter().enumerate() {
         svg_record("PointOnLine", p, classes.get(i))?;
     }
-    let at = |p: &Value, f: &str| match p.field(f) {
-        Ok(Value::Int(i)) => int32("PointOnLine", &i),
+    let at = |p: &Value, f: &str| match p.field_of(f) {
+        Some(Value::Int(i)) => int32("PointOnLine", &i),
         _ => Err(eval_error(format!(
             "PointOnLine of {p}, which has no integer {f}"
         ))),
@@ -4980,8 +4996,7 @@ fn ints<const N: usize>(op: &str, xs: [&Value; N]) -> R<[i32; N]> {
 /// observed counts follow the expected ones at significance `alpha`. The counts pair up in
 /// the order of their functions' domains
 fn chi_square(expected: &Value, actual: &Value, alpha: &str, ord: &TlcOrder) -> R<Value> {
-    let b = ord.budget();
-    let result = formats::chi_square(expected, actual, alpha, b)?;
+    let result = ord.tlc(|b| formats::chi_square(expected, actual, alpha, b))?;
     Ok(Value::Bool(result.as_bool()?))
 }
 
@@ -6255,15 +6270,15 @@ mod tests {
             .map(|(k, t)| Value::tuple_entries(vec![Value::Int(*k), s(t)]))
             .collect();
         let le = |a: &Value, b: &Value| {
-            Ok(a.stage_apply(&Value::Int(1))?.as_int()?
-                <= b.stage_apply(&Value::Int(1))?.as_int()?)
+            Ok(a.select(&Value::Int(1), Budget::OUTSIDE_EVAL)?.as_int()?
+                <= b.select(&Value::Int(1), Budget::OUTSIDE_EVAL)?.as_int()?)
         };
         let Value::Seq(out, _) = sort_seq(tagged, le).unwrap() else {
             panic!()
         };
         let tags: Vec<Value> = out
             .iter()
-            .map(|x| x.stage_apply(&Value::Int(2)).unwrap())
+            .map(|x| x.select(&Value::Int(2), Budget::OUTSIDE_EVAL).unwrap())
             .collect();
         assert_eq!(tags, vec![s("b"), s("c"), s("a")]);
     }
@@ -6452,13 +6467,13 @@ mod tests {
         ));
         data["f"] = serde_json::json!({"key":0});
         let back = from_json(&Default::default(), &data, RecordMode::Compile).unwrap();
-        assert_eq!(back.field("n").unwrap(), Value::Int(3));
+        assert_eq!(back.field_of("n").unwrap(), Value::Int(3));
         assert_eq!(
-            back.field("s").unwrap(),
+            back.field_of("s").unwrap(),
             Value::tuple_entries(vec![Value::Int(1), Value::Int(2)])
         );
         assert_eq!(
-            back.field("f").unwrap(),
+            back.field_of("f").unwrap(),
             crate::stage::TlcOrder::default().record(vec![("key".into(), Value::Int(0))])
         );
     }

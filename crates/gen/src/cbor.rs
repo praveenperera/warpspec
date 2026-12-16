@@ -151,14 +151,8 @@ impl Build<Value> for Ranks<'_> {
         Value::input_record(fields, self.mode)
     }
     fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {
-        // the decoder has already normalized these keys using TLC's comparisons
-        Ok(match self.order.tracker.stage_fun(kv) {
-            Value::Fun(kv, dom) => Value::Fun(
-                warpspec_value::Items::normalized_domain(kv.to_vec(), self.order.budget())?,
-                dom,
-            ),
-            v => v,
-        })
+        // the decoder sorted these keys with TLC's comparisons, which the graph keeps
+        self.order.normalized_fun(kv)
     }
     fn listed(&self, v: &Value) -> R<Value> {
         Ok(Value::set_entries(v.elems()?))

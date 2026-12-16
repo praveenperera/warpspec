@@ -595,7 +595,7 @@ impl Ty {
                 for k in &d0 {
                     let vals = order
                         .tracker
-                        .stage_set(xs.iter().map(|x| x.stage_apply(k).unwrap()).collect());
+                        .stage_set(xs.iter().filter_map(|x| x.image_of(k)).collect());
                     out.push((k.clone(), Ty::of_set(order, &vals)?));
                 }
                 return Ok(Ty::Fun(out));
@@ -1281,14 +1281,13 @@ impl Ty {
             }
             Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
                 for (n, t) in fs {
-                    let sub: Vec<Value> = vals.iter().filter_map(|v| v.field(n).ok()).collect();
+                    let sub: Vec<Value> = vals.iter().filter_map(|v| v.field_of(n)).collect();
                     t.fit_init(slack, &format!("{path}.{n}"), &refs(&sub), notes);
                 }
             }
             Ty::Fun(kv) => {
                 for (k, t) in kv {
-                    let sub: Vec<Value> =
-                        vals.iter().filter_map(|v| v.stage_apply(k).ok()).collect();
+                    let sub: Vec<Value> = vals.iter().filter_map(|v| v.image_of(k)).collect();
                     t.fit_init(slack, &format!("{path}[{k}]"), &refs(&sub), notes);
                 }
             }
@@ -1320,7 +1319,7 @@ impl Ty {
             Ty::Enum(u) => {
                 let out: Vec<Value> = vals
                     .iter()
-                    .filter(|v| !u.idx.contains_key(**v))
+                    .filter(|v| !u.lists(v))
                     .map(|v| (*v).clone())
                     .collect();
                 widen_univ(u, out, path, "value", notes);
@@ -1330,7 +1329,7 @@ impl Ty {
                     .iter()
                     .filter_map(|v| v.elems().ok())
                     .flatten()
-                    .filter(|x| !u.idx.contains_key(x))
+                    .filter(|x| !u.lists(x))
                     .collect();
                 widen_univ(u, out, path, "member", notes);
             }

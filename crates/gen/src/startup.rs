@@ -1763,7 +1763,7 @@ pub(crate) fn check_constants(modules: &[Module], cfg: &cfg::Base) -> Result<()>
 pub(crate) fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     fn stops(c: &Value, ord: &stage::TlcOrder) -> bool {
         match c {
-            Value::Set(xs) => xs.iter().any(|x| stops(x, ord)) || stage::sort_stops(xs, ord),
+            Value::Set(xs) => xs.iter().any(|x| stops(x, ord)) || stage::sort_may_stop(xs, ord),
             Value::Seq(xs, _) => xs.iter().any(|x| stops(x, ord)),
             _ => false,
         }

@@ -2051,7 +2051,7 @@ struct Univs(Vec<Rc<Univ>>, crate::stage::WordHelpers, TlcOrder);
 
 impl Univs {
     fn ix(&mut self, u: &Rc<Univ>) -> usize {
-        match self.0.iter().position(|x| x.list == u.list) {
+        match self.0.iter().position(|x| **x == **u) {
             Some(k) => k,
             None => {
                 self.0.push(u.clone());
@@ -2326,7 +2326,7 @@ fn map_calls(
 ) -> usize {
     // the universe positions of keys 1, 2, ..., as far as it holds them
     let mut pre = Vec::new();
-    while let Some(&i) = keys.idx.get(&Value::Int(pre.len() as i64 + 1)) {
+    while let Some(i) = keys.int_code(pre.len() as i64 + 1) {
         pre.push(i);
     }
     let bit = |i: usize| format!("(d{l}[{}] >> {}) & 1 != 0", i / 64, i % 64);

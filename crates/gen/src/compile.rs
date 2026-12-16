@@ -71,10 +71,8 @@ pub(crate) fn compile(
         // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
         // whether two forms of one set are equal, so neither the model nor an error such as a
         // false ASSUME would be TLC's
-        if let Some(pair) = session.undecided.take() {
-            bail!(
-                "TLC orders the sets {pair} by their members, but their order or representation is uncertain"
-            );
+        if let Some(why) = session.undecided.take() {
+            bail!("{why}");
         }
         // an intermediate widening round, an enum promotion, or a temporaries-cap retry discards
         // this pass's result regardless, so skip settling `seen` until the round settles
