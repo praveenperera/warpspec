@@ -13,11 +13,13 @@
 //!   successors lowered once in `warpspec-lir`. It never names a slot function
 //!   ([`SLOT_FUNCTIONS`]), which is how a walker finds one to drive, or decodes `build`'s packed
 //!   result ([`BUILD_DECODERS`]) itself. This is checked by symbol over the backend's non-test
-//!   modules, so a thin adapter may keep its file name
+//!   modules and the files they `include!`, so a thin adapter may keep its file name. A slot
+//!   name counts in any string, byte string or C string literal (a trailing NUL aside) and
+//!   in attributes such as `link_name`, but not in doc comments or `cfg` attributes
 //! - legacy staging mechanisms ([`Legacy`]) anywhere in [`GEN_SRC`], tests included
 //!
-//! Source rules read Rust tokens and syntax trees, never raw text, so comments, doc comments
-//! and string literals never match. A rule whose subject is missing (a crate that was renamed,
+//! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
+//! comments never match, and only the slot-name rule reads string literals. A rule whose subject is missing (a crate that was renamed,
 //! a source root that is gone, a file that does not parse) is a violation, never a silent pass
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -951,8 +953,9 @@ enum Tok {
     Close,
 }
 
-/// Flattens `ts`; with `code_only`, leaves out attributes, doc comments included, whose
-/// literals are not code
+/// Flattens `ts`; with `code_only`, leaves out doc comments and `cfg` attributes, whose
+/// literals are prose or feature names rather than names the code looks up (a
+/// `link_name` or `export_name` stays)
 fn flatten(ts: TokenStream, out: &mut Vec<Tok>, code_only: bool) {
     let trees: Vec<TokenTree> = ts.into_iter().collect();
     let mut i = 0;
@@ -960,7 +963,12 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>, code_only: bool) {
         if code_only && matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == '#') {
             let inner = matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
             let at = i + 1 + usize::from(inner);
-            if matches!(trees.get(at), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket)
+            if let Some(TokenTree::Group(g)) = trees.get(at)
+                && g.delimiter() == Delimiter::Bracket
+                && matches!(
+                    g.stream().into_iter().next(),
+                    Some(TokenTree::Ident(id)) if id == "doc" || id == "cfg"
+                )
             {
                 i = at + 1;
                 continue;
@@ -1050,14 +1058,90 @@ fn check_backends(root: &Path, found: &mut Found) {
             );
             continue;
         }
+        let mut seen = BTreeSet::new();
         for (path, streams) in production_tokens(root, &src, found) {
             let mut toks = Vec::new();
             for ts in streams {
                 flatten(ts, &mut toks, true);
             }
-            scan_backend(&path, &toks, found);
+            scan_backend_file(root, &path, &toks, &mut seen, found);
         }
     }
+}
+
+/// Scans `toks`, the production code of `path`, and every file it pulls in with
+/// `include!`, which the module walk does not see
+fn scan_backend_file(
+    root: &Path,
+    path: &Path,
+    toks: &[Tok],
+    seen: &mut BTreeSet<PathBuf>,
+    found: &mut Found,
+) {
+    scan_backend(path, toks, found);
+    for (target, line) in includes(toks) {
+        let included = rel(
+            root,
+            &root.join(path).parent().unwrap_or(root).join(&target),
+        );
+        if !seen.insert(included.clone()) {
+            continue;
+        }
+        let text = match fs::read_to_string(root.join(&included)) {
+            Ok(text) => text,
+            Err(e) => {
+                found.at_path(
+                    RuleKind::MissingSource,
+                    path,
+                    Some(line),
+                    format!("includes `{target}`, which cannot be read, so no backend rule reads it: {e}"),
+                );
+                continue;
+            }
+        };
+        match TokenStream::from_str(&text) {
+            Ok(ts) => {
+                let mut inner = Vec::new();
+                flatten(ts, &mut inner, true);
+                scan_backend_file(root, &included, &inner, seen, found);
+            }
+            Err(e) => found.at_path(
+                RuleKind::UnparsableSource,
+                &included,
+                None,
+                format!("does not lex: {e}"),
+            ),
+        }
+    }
+}
+
+/// The files `include!("..")` names in `toks`, with the line of each
+fn includes(toks: &[Tok]) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let Some(("include", line)) = ident_at(toks, i) else {
+            continue;
+        };
+        if let (Some(Tok::Punct('!', _)), Some(Tok::Open(_)), Some(Tok::Lit(lit, _))) =
+            (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
+            && let Ok(target) = syn::parse_str::<syn::LitStr>(lit)
+        {
+            out.push((target.value(), line));
+        }
+    }
+    out
+}
+
+/// The text of a string, byte string or C string literal, without the NUL a C API
+/// lookup appends
+fn literal_text(lit: &str) -> Option<String> {
+    let text = match syn::parse_str::<syn::Lit>(lit).ok()? {
+        syn::Lit::Str(s) => s.value(),
+        syn::Lit::ByteStr(b) => String::from_utf8(b.value()).ok()?,
+        syn::Lit::CStr(c) => c.value().into_string().ok()?,
+        _ => return None,
+    };
+    Some(text.trim_end_matches('\0').to_owned())
 }
 
 fn scan_backend(path: &Path, toks: &[Tok], found: &mut Found) {
@@ -1080,7 +1164,7 @@ fn scan_backend(path: &Path, toks: &[Tok], found: &mut Found) {
             // naming a slot function is how a backend finds it to drive it, whatever the
             // lookup (`func`, `get`, a JIT symbol, a name comparison)
             Tok::Lit(lit, line) => {
-                let Some(value) = syn::parse_str::<syn::LitStr>(lit).ok().map(|l| l.value()) else {
+                let Some(value) = literal_text(lit) else {
                     continue;
                 };
                 if let Some(&slot) = SLOT_FUNCTIONS.iter().find(|s| **s == value) {
@@ -1165,10 +1249,31 @@ impl GenIndex {
                 if self.modules.contains(&child) {
                     return Some([module, segs].concat());
                 }
+                let imports = self.imports.get(module);
                 if depth < RESOLVE_DEPTH
-                    && let Some(target) = self.imports.get(module).and_then(|i| i.named.get(first))
+                    && let Some(target) = imports.and_then(|i| i.named.get(first))
                 {
                     return self.absolute(module, &[target.as_slice(), rest].concat(), depth + 1);
+                }
+                // `use crate::stage::*` brings in `stage`'s child modules and imports too
+                if depth < RESOLVE_DEPTH {
+                    for glob in imports.map_or(&[][..], |i| &i.globs) {
+                        let Some(at) = self.absolute(module, glob, depth + 1) else {
+                            continue;
+                        };
+                        let child = [at.as_slice(), std::slice::from_ref(first)].concat();
+                        if self.modules.contains(&child) {
+                            return Some([at.as_slice(), segs].concat());
+                        }
+                        if let Some(target) = self.imports.get(&at).and_then(|i| i.named.get(first))
+                        {
+                            return self.absolute(
+                                &at,
+                                &[target.as_slice(), rest].concat(),
+                                depth + 1,
+                            );
+                        }
+                    }
                 }
                 self.modules
                     .contains(std::slice::from_ref(first))
@@ -1196,9 +1301,15 @@ impl GenIndex {
             return found;
         }
         // a name the walk cannot place (a macro's import, a prelude the module builds) still
-        // resolves when the crate defines exactly one type of that name
+        // resolves when the crate defines exactly one type of that name; a name the module
+        // imports by name is placed already, even when it lies in another crate
+        let imported = |name: &String| {
+            self.imports
+                .get(module)
+                .is_some_and(|i| i.named.contains_key(name))
+        };
         match (segs, segs.last().and_then(|n| self.by_name.get(n))) {
-            ([_], Some(ids)) if ids.len() == 1 => ids.clone(),
+            ([name], Some(ids)) if ids.len() == 1 && !imported(name) => ids.clone(),
             _ => Vec::new(),
         }
     }
@@ -2236,6 +2347,112 @@ mod tests {
                 "{report}"
             );
         }
+    }
+
+    #[test]
+    fn context_reached_through_a_glob_imported_module_fails() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "use crate::stage::*;\npub struct Slot { pub walk: act::Walk }\n",
+        );
+        f.append("crates/gen/src/stage.rs", "pub mod act;\npub mod dynv;\n");
+        f.write(
+            "crates/gen/src/stage/act.rs",
+            "pub struct Walk { pub cx: super::Cx }\n",
+        );
+        f.write(
+            "crates/gen/src/stage/dynv.rs",
+            "pub struct Walk { pub n: u32 }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::ContextInModel), "{report}");
+        assert!(
+            report.violations()[0]
+                .reason
+                .contains("through Slot -> Walk -> Cx:"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn type_imported_from_another_crate_is_not_a_generator_type() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "use warpspec_lir::Plan;\npub struct Model { pub plan: Plan }\n",
+        );
+        f.append(
+            "crates/gen/src/stage.rs",
+            "pub struct Plan { pub cx: Cx }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+
+        // the generator's own `Plan`, named with no import, still resolves
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "pub struct Model { pub plan: Plan }\n",
+        );
+        f.append(
+            "crates/gen/src/stage.rs",
+            "pub struct Plan { pub cx: Cx }\n",
+        );
+        assert_eq!(f.kinds(), legacy(Legacy::ContextInModel));
+    }
+
+    #[test]
+    fn backend_slot_names_in_any_literal_or_included_file_fail() {
+        for (code, slot) in [
+            ("fn walk(m: &Module) { m.func_c(c\"build\"); }", "build"),
+            ("fn walk(m: &Module) { m.get(b\"enabled\"); }", "enabled"),
+            ("fn walk(m: &Module) { m.get(\"fault\\0\"); }", "fault"),
+            (
+                "unsafe extern \"C\" { #[link_name = \"pruned\"] fn pruned(); }",
+                "pruned",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/cuda/src/run.rs", code);
+            assert_eq!(
+                f.kinds(),
+                only(RuleKind::BackendSlotWalk { slot }),
+                "{code}"
+            );
+        }
+
+        let f = Fixture::clean();
+        f.append("crates/cuda/src/run.rs", "include!(\"walk.rs\");\n");
+        f.write(
+            "crates/cuda/src/walk.rs",
+            "fn walk(m: &Module) { m.func(\"cursor_done\"); let _ = OUTCOME_MASK; }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(
+            report.kinds(),
+            BTreeSet::from([
+                RuleKind::BackendSlotWalk {
+                    slot: "cursor_done"
+                },
+                RuleKind::BackendBuildDecode {
+                    symbol: "OUTCOME_MASK"
+                },
+            ]),
+            "{report}"
+        );
+        assert!(
+            report
+                .violations()
+                .iter()
+                .all(|v| v.at == Location::Path(PathBuf::from("crates/cuda/src/walk.rs"))),
+            "{report}"
+        );
+
+        // an include that names no file fails instead of reading nothing
+        let f = Fixture::clean();
+        f.append("crates/cuda/src/run.rs", "include!(\"gone.rs\");\n");
+        assert_eq!(f.kinds(), only(RuleKind::MissingSource));
     }
 
     #[test]

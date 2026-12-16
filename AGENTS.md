@@ -112,3 +112,8 @@ place left open somewhere else.
   itself, or a legacy staging mechanism in `crates/gen/src`. The typed rule tables live in
   `xtask/src/arch.rs`, each with a regression test. Never narrow a rule to make a change pass;
   move the code to its owner instead.
+- The `build` readers in `crates/gen/src/emit.rs`, `crates/cranelift/src/traced.rs` and
+  `crates/ptx/src/trace.rs` named under Backend parity are legacy owners these rules retire.
+  While they exist, keep them in parity. Never add a new reader beside them; move their logic
+  to the traced successors `warpspec-lir` lowers, and drop them from the parity list when they
+  go.
