@@ -640,7 +640,7 @@ impl RuntimeOp {
                             })
                             .collect();
                         // a failed operation leaves FALSE, as `gm` does, which every value of
-                        // another kind clashes with, so no operation on it waits on an answer
+                        // another kind clashes with, so a comparison on it is TLC's error
                         let call = format!(
                             "match {code} {{ {cases}_ => (gm::boolean(arena(), false), false) }}"
                         );
