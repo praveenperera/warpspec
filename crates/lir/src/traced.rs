@@ -114,12 +114,6 @@ pub struct SlotShape {
     pub every: Option<u32>,
 }
 
-/// The cursor words a trace event carries in `m`, `max(FAM, 1)` for a model with family
-/// slots, else 1, as [`SlotShape::of`] reads them
-pub(crate) fn cursor_words(m: &Module) -> usize {
-    SlotShape::of(m).map_or(1, |s| s.famw as usize)
-}
-
 fn u64_array(n: u64) -> Ty {
     Ty::Array(Box::new(Ty::Int(Int::U64)), n)
 }

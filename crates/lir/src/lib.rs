@@ -137,7 +137,7 @@ fn lower_gpu(module: GpuModule<Probe>, name: &str, dialect: Dialect) -> Result<L
             Err(e) => unsupported(LiveOff::Atoms(e)),
         },
     };
-    let meta = ModelMeta::new(name, &module, liveness);
+    let meta = ModelMeta::new(name, &*module, liveness);
     Ok(Lowered {
         code,
         module: module.into_verified().into_module(),

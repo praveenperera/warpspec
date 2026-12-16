@@ -9,6 +9,7 @@ use warpspec_lir::gpu::Kind;
 use warpspec_lir::ir::{
     Arg, Block, Expr, ExprKind, Func, HostFn, Int, Label, Module, Place, Stmt, Ty,
 };
+use warpspec_lir::meta::{ModelMeta, Pruned};
 use warpspec_lir::traced::TraceWalk;
 use warpspec_lir::verify::MODULE;
 use warpspec_lir::{GpuModule, VerifyError, verify, verify_probe};
@@ -18,6 +19,13 @@ fn verification_writes_the_trace_walks_and_takes_them_out_again() {
     let m = module("pruned_family");
     let shape = m.shape().expect("a model with slot functions");
     assert!(shape.family && shape.pruned, "{shape:?}");
+    // the metadata's pruned cursor is the verified shape's, as the walks report it
+    match ModelMeta::new("pruned_family", &m, None).pruned {
+        Pruned::Checked(codes) => {
+            assert_eq!(codes.cursor_words as u64, shape.famw);
+        }
+        other => panic!("{other:?}"),
+    }
     for walk in TraceWalk::ALL {
         let f = m.func(walk.name()).expect("the walk");
         assert!(f.sink);

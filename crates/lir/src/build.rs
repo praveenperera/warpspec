@@ -138,6 +138,8 @@ pub enum BuildError {
     },
     /// A packed leaf or wide carrier whose bits do not fit where they are placed
     InvalidLayout(String),
+    /// A finished module the verifier refuses
+    Unverified(crate::verify::VerifyError),
 }
 
 impl fmt::Display for BuildError {
@@ -207,6 +209,7 @@ impl fmt::Display for BuildError {
             Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
             Self::UnsupportedExpression(msg) => write!(f, "unsupported staged scalar: {msg}"),
             Self::InvalidMeta(msg) => write!(f, "inconsistent module metadata: {msg}"),
+            Self::Unverified(e) => write!(f, "a module the verifier refuses: {e}"),
             Self::IndexOutOfBounds { index, len } => {
                 write!(f, "index {index} out of bounds for array of length {len}")
             }
@@ -2709,9 +2712,13 @@ impl ModuleBuilder {
         })
     }
 
-    /// Finishes the [`Module`] and builds its validated [`ModelMeta`] for `name`.
-    pub fn finish_with_meta(self, name: &str) -> BuildResult<(Module, ModelMeta)> {
-        let module = self.finish()?;
+    /// Finishes the [`Module`], verifies it for a verdict run, and builds its [`ModelMeta`] for
+    /// `name`
+    pub fn finish_with_meta(
+        self,
+        name: &str,
+    ) -> BuildResult<(crate::verify::VerifiedModule, ModelMeta)> {
+        let module = crate::verify::verify(self.finish()?).map_err(BuildError::Unverified)?;
         let liveness = match &module.live {
             Liveness::Off => None,
             Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),

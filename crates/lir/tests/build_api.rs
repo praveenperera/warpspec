@@ -242,7 +242,9 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
     })
     .unwrap();
 
-    mb.finish_with_meta("direct_counter").unwrap()
+    // the raw module, as the optimizer and the emitters' harness take it
+    let (m, meta) = mb.finish_with_meta("direct_counter").unwrap();
+    (m.into_module(), meta)
 }
 
 #[test]

@@ -427,7 +427,6 @@ fn nested_expression_blocks_compile_and_run_on_metal() {
     .unwrap();
 
     let (m, meta) = mb.finish_with_meta("nested_blocks_metal").unwrap();
-    let m = warpspec_lir::verify(m).expect("a verified module");
     let m = warpspec_lir::GpuModule::try_from(m).expect("a GPU module");
     let msl = warpspec_lir::emit(&m, Dialect::Msl).expect("emit MSL");
     assert!(!msl.contains("[&]"), "MSL must not contain lambdas:\n{msl}");
