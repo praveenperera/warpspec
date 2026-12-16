@@ -43,6 +43,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
+| `cargo xtask check-arch` | Check the compiler's layering: forbidden and required crate dependencies, retired modules, compiled backends that walk slots themselves, and legacy staging mechanisms in `crates/gen/src`. The rules live in `xtask/src/arch.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |

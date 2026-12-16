@@ -1,0 +1,2826 @@
+//! Architecture guardrails, run as `cargo xtask check-arch`
+//!
+//! The compiler's layering is a set of typed rules checked against a checkout, so a change
+//! that brings back a retired owner fails CI rather than waiting for a reviewer to notice:
+//!
+//! - crate edges ([`FORBIDDEN_EDGES`], [`REQUIRED_EDGES`]), read from `cargo metadata` for
+//!   each of [`MANIFESTS`]. A forbidden edge counts direct and transitive production
+//!   dependencies (normal and build, on every target platform, optional or not);
+//!   dev-dependencies build only a crate's own tests and are not part of its dependency graph
+//! - retired modules ([`RETIRED_MODULES`]): a module whose job moved to another owner, found by
+//!   its file, its directory or a `mod` declaration of its name at the crate root
+//! - compiled trace walking ([`BACKEND_CRATES`]): a compiled backend runs the traced
+//!   successors lowered once in `warpspec-lir`. It never names a slot function
+//!   ([`SLOT_FUNCTIONS`]), which is how a walker finds one to drive, or decodes `build`'s packed
+//!   result ([`BUILD_DECODERS`]) itself. This is checked by symbol over the backend's non-test
+//!   modules and the files they `include!`, so a thin adapter may keep its file name. A slot
+//!   name counts in any string, byte string or C string literal (a trailing NUL aside) and
+//!   in attributes such as `link_name`, but not in doc comments or `cfg` attributes
+//! - legacy staging mechanisms ([`Legacy`]) anywhere in [`GEN_SRC`], tests included
+//!
+//! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
+//! comments never match, and only the slot-name rule reads string literals. A rule whose subject is missing (a crate that was renamed,
+//! a source root that is gone, a file that does not parse) is a violation, never a silent pass
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::str::FromStr;
+
+use color_eyre::eyre::{Result, WrapErr, bail};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use quote::ToTokens;
+use serde::Deserialize;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Fields, ImplItem, Item, Meta, MetaList, Token, UseTree};
+
+use crate::util;
+
+/// The manifests whose packages make up the dependency graph: the workspace and the host
+/// crate it excludes, which `warpspec check` builds against each generated model
+pub const MANIFESTS: &[&str] = &["Cargo.toml", "crates/host/Cargo.toml"];
+
+/// Production dependencies a crate must not have, directly or through other crates
+#[derive(Clone, Copy, Debug)]
+pub struct ForbiddenEdges {
+    /// The crate the rule constrains
+    pub from: &'static str,
+    /// The crates it must not reach
+    pub to: &'static [&'static str],
+}
+
+/// The layering below the compiler: values, then resolution, then the interpreter and LIR,
+/// none of which may reach the generator or a backend
+pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
+    ForbiddenEdges {
+        from: "warpspec-value",
+        to: &[
+            "warpspec-intern",
+            "warpspec-gen",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-sema",
+            "warpspec-host",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-sema",
+        to: &[
+            "warpspec-gen",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-interp",
+        to: &[
+            "warpspec-gen",
+            "warpspec-lir",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-lir",
+        to: &[
+            "warpspec-gen",
+            "warpspec-interp",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-intern",
+        to: &["warpspec-gen", "warpspec-interp"],
+    },
+];
+
+/// A direct normal dependency a crate must have
+#[derive(Clone, Copy, Debug)]
+pub struct RequiredEdge {
+    /// The crate that needs the dependency
+    pub from: &'static str,
+    /// The crate it must depend on
+    pub to: &'static str,
+    /// Why, for the report
+    pub why: &'static str,
+}
+
+/// Edges that keep one owner for a job
+pub const REQUIRED_EDGES: &[RequiredEdge] = &[RequiredEdge {
+    from: "warpspec-intern",
+    to: "warpspec-value",
+    why: "the arena stores warpspec-value's values and leaves TLC order, operations and \
+          formatting to it, so value semantics have one owner",
+}];
+
+/// A module whose job moved to another owner
+#[derive(Clone, Copy, Debug)]
+pub struct RetiredModule {
+    /// The crate's directory, relative to the checkout
+    pub crate_dir: &'static str,
+    /// The module's name at the crate root
+    pub module: &'static str,
+    /// Who owns the job now, for the report
+    pub owner: &'static str,
+}
+
+/// Modules that must stay deleted
+pub const RETIRED_MODULES: &[RetiredModule] = &[
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "emit",
+        owner: "Rust emission belongs to warpspec-lir's rust_emit, the one lowering every \
+                compiled backend shares",
+    },
+    RetiredModule {
+        crate_dir: "crates/intern",
+        module: "order",
+        owner: "TLC value order belongs to warpspec-value",
+    },
+    RetiredModule {
+        crate_dir: "crates/intern",
+        module: "ops",
+        owner: "TLC value operations belong to warpspec-value",
+    },
+    RetiredModule {
+        crate_dir: "crates/intern",
+        module: "fmt",
+        owner: "TLC value formatting belongs to warpspec-value",
+    },
+];
+
+/// The compiled backends, which run what `warpspec-lir` lowers and never walk a model's
+/// slots themselves
+pub const BACKEND_CRATES: &[&str] = &[
+    "crates/cranelift",
+    "crates/cuda",
+    "crates/gpu",
+    "crates/metal",
+    "crates/ptx",
+];
+
+/// The per-slot functions of a lowered model, which only the traced lowering in
+/// `warpspec-lir` drives one by one; a backend's search runs the whole `successors`, so a
+/// backend's production code never names one
+pub const SLOT_FUNCTIONS: &[&str] = &["build", "cursor_done", "enabled", "fault", "pruned"];
+
+/// The names that decode `build`'s packed `(count << 2) | outcome` result
+pub const BUILD_DECODERS: &[&str] = &["COUNT_SHIFT", "OUTCOME_MASK", "PACKING", "build_raw_count"];
+
+/// The generator's sources, scanned for [`Legacy`] mechanisms
+pub const GEN_SRC: &str = "crates/gen/src";
+
+/// The lattices that tried to track TLC's Java heap history inside the stager
+pub const HEAP_LATTICES: &[&str] = &[
+    "AssignedSet",
+    "GlobalNorm",
+    "LocalNorm",
+    "NormStatus",
+    "OrderLog",
+    "OriginTree",
+    "VarSetRep",
+    "ViewNorm",
+];
+
+/// A mechanism of the old one-pass stager that must not come back to the generator
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Legacy {
+    /// `temp::refs` and the other `temp` helpers that find temps by scanning code text
+    CodeTextScan,
+    /// `ExprKind::Runtime`, an expression that carries its Rust text
+    RuntimeRustText,
+    /// `StoredSets`, the table counterexample traces replay sets from
+    StoredSets,
+    /// `Feedback`, the side channel that reruns staging with what the last run learned
+    FeedbackRetry,
+    /// One of [`HEAP_LATTICES`]
+    HeapLattice(&'static str),
+    /// `thread_local!` state
+    ThreadLocal,
+    /// A compiled model or slot type that holds a staging context
+    ContextInModel,
+}
+
+impl Legacy {
+    /// What the mechanism is and what replaced it
+    fn why(self) -> &'static str {
+        match self {
+            Legacy::CodeTextScan => {
+                "temps found by scanning code text; staged code names temps through typed IR"
+            }
+            Legacy::RuntimeRustText => {
+                "Rust text inside a staged expression; lowering owns every emitted form"
+            }
+            Legacy::StoredSets => {
+                "a stored-set table traces replay from; traces replay through the interpreter"
+            }
+            Legacy::FeedbackRetry => {
+                "a side channel that reruns staging; layout is a fixpoint computed once"
+            }
+            Legacy::HeapLattice(_) => {
+                "TLC's Java heap history tracked in the compiler; identity-sensitive checks \
+                 decline to the interpreter"
+            }
+            Legacy::ThreadLocal => "ambient state; pass its owner explicitly",
+            Legacy::ContextInModel => {
+                "a staging context inside a compiled model; lowering reads typed IR only"
+            }
+        }
+    }
+}
+
+/// Which rule a violation breaks, with the rule's subject
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleKind {
+    /// `from` reaches `to` through production dependencies
+    ForbiddenDependency {
+        /// The constrained crate
+        from: &'static str,
+        /// The crate it must not reach
+        to: &'static str,
+    },
+    /// `from` has no direct normal dependency on `to`
+    MissingDependency {
+        /// The crate that needs the edge
+        from: &'static str,
+        /// The crate it must depend on
+        to: &'static str,
+    },
+    /// A crate a rule names is in none of [`MANIFESTS`]
+    UnknownCrate {
+        /// The crate's package name
+        name: &'static str,
+    },
+    /// A retired module is back
+    RetiredModule {
+        /// Its crate's directory
+        crate_dir: &'static str,
+        /// Its name
+        module: &'static str,
+    },
+    /// A compiled backend names one of [`SLOT_FUNCTIONS`] in production code
+    BackendSlotWalk {
+        /// The slot function
+        slot: &'static str,
+    },
+    /// A compiled backend decodes `build`'s packed result with one of [`BUILD_DECODERS`]
+    BackendBuildDecode {
+        /// The decoder
+        symbol: &'static str,
+    },
+    /// A legacy staging mechanism in [`GEN_SRC`]
+    LegacyMechanism(Legacy),
+    /// A source root or module file a rule reads is missing or unreadable
+    MissingSource,
+    /// A source file a rule reads does not parse as Rust
+    UnparsableSource,
+}
+
+impl RuleKind {
+    /// A short stable name for the report
+    pub fn slug(&self) -> &'static str {
+        match self {
+            RuleKind::ForbiddenDependency { .. } => "forbidden-dependency",
+            RuleKind::MissingDependency { .. } => "missing-dependency",
+            RuleKind::UnknownCrate { .. } => "unknown-crate",
+            RuleKind::RetiredModule { .. } => "retired-module",
+            RuleKind::BackendSlotWalk { .. } => "backend-slot-walk",
+            RuleKind::BackendBuildDecode { .. } => "backend-build-decode",
+            RuleKind::LegacyMechanism(_) => "legacy-mechanism",
+            RuleKind::MissingSource => "missing-source",
+            RuleKind::UnparsableSource => "unparsable-source",
+        }
+    }
+}
+
+/// Where a violation is
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Location {
+    /// A crate, by package name
+    Crate(String),
+    /// A file or directory, relative to the checkout
+    Path(PathBuf),
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Location::Crate(name) => write!(f, "crate {name}"),
+            Location::Path(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+/// One broken rule at one place
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchViolation {
+    /// The rule
+    pub rule: RuleKind,
+    /// Where it is broken
+    pub at: Location,
+    /// The 1-based lines of each occurrence in a file, in order; empty for a crate or a path
+    pub lines: Vec<usize>,
+    /// What is wrong and what owns the job instead
+    pub reason: String,
+}
+
+impl fmt::Display for ArchViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.rule.slug(), self.at)?;
+        if let Some(first) = self.lines.first() {
+            write!(f, ":{first}")?;
+            if self.lines.len() > 1 {
+                write!(f, " (+{} more)", self.lines.len() - 1)?;
+            }
+        }
+        write!(f, ": {}", self.reason)
+    }
+}
+
+/// Every violation found in a checkout, sorted by rule and place
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchReport {
+    violations: Vec<ArchViolation>,
+}
+
+impl ArchReport {
+    /// Whether the checkout breaks no rule
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// The violations
+    pub fn violations(&self) -> &[ArchViolation] {
+        &self.violations
+    }
+
+    /// The distinct rules broken
+    pub fn kinds(&self) -> BTreeSet<RuleKind> {
+        self.violations.iter().map(|v| v.rule).collect()
+    }
+}
+
+impl fmt::Display for ArchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_clean() {
+            return writeln!(f, "check-arch: no violations");
+        }
+        writeln!(f, "check-arch: {} violation(s)", self.violations.len())?;
+        for v in &self.violations {
+            writeln!(f, "  {v}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Violations as they are found, one entry per rule and place, each occurrence with its
+/// own reason
+#[derive(Default)]
+struct Found(BTreeMap<(RuleKind, Location), Vec<Hit>>);
+
+/// One occurrence: its line in a file, if any, and why it breaks the rule
+type Hit = (Option<usize>, String);
+
+impl Found {
+    fn add(&mut self, rule: RuleKind, at: Location, line: Option<usize>, reason: String) {
+        self.0.entry((rule, at)).or_default().push((line, reason));
+    }
+
+    fn at_path(&mut self, rule: RuleKind, path: &Path, line: Option<usize>, reason: String) {
+        self.add(rule, Location::Path(path.to_path_buf()), line, reason)
+    }
+
+    fn into_report(self) -> ArchReport {
+        let violations = self
+            .0
+            .into_iter()
+            .map(|((rule, at), mut hits)| {
+                // the reason shown is the first line's, which the report prints beside it
+                hits.sort_by_key(|(line, _)| *line);
+                let reason = hits[0].1.clone();
+                let mut lines: Vec<usize> = hits.iter().filter_map(|(line, _)| *line).collect();
+                lines.dedup();
+                ArchViolation {
+                    rule,
+                    at,
+                    lines,
+                    reason,
+                }
+            })
+            .collect();
+        ArchReport { violations }
+    }
+}
+
+/// How one crate depends on another, from `cargo metadata`'s `kind`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DepKind {
+    /// `[dependencies]`
+    Normal,
+    /// `[build-dependencies]`
+    Build,
+    /// `[dev-dependencies]`
+    Dev,
+}
+
+impl DepKind {
+    /// Whether the edge is part of the crate's own build, which a dev-dependency is not
+    pub fn is_production(self) -> bool {
+        !matches!(self, DepKind::Dev)
+    }
+}
+
+/// The dependency edges of each package in a checkout's manifests, by package name
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceDeps {
+    crates: BTreeMap<String, BTreeSet<(String, DepKind)>>,
+}
+
+#[derive(Deserialize)]
+struct RawMetadata {
+    packages: Vec<RawPackage>,
+}
+
+#[derive(Deserialize)]
+struct RawPackage {
+    name: String,
+    dependencies: Vec<RawDependency>,
+}
+
+#[derive(Deserialize)]
+struct RawDependency {
+    name: String,
+    kind: Option<RawKind>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawKind {
+    Dev,
+    Build,
+}
+
+impl WorkspaceDeps {
+    /// Adds a package with no edges, keeping any it has
+    pub fn add_crate(&mut self, name: &str) -> &mut Self {
+        self.crates.entry(name.to_owned()).or_default();
+        self
+    }
+
+    /// Adds an edge, and `from` as a package if it is not one yet
+    pub fn add_edge(&mut self, from: &str, to: &str, kind: DepKind) -> &mut Self {
+        self.crates
+            .entry(from.to_owned())
+            .or_default()
+            .insert((to.to_owned(), kind));
+        self
+    }
+
+    /// Removes every edge from `from` to `to`
+    pub fn remove_edge(&mut self, from: &str, to: &str) -> &mut Self {
+        if let Some(edges) = self.crates.get_mut(from) {
+            edges.retain(|(t, _)| t != to);
+        }
+        self
+    }
+
+    /// Removes a package and its edges, leaving edges to it from other packages
+    pub fn remove_crate(&mut self, name: &str) -> &mut Self {
+        self.crates.remove(name);
+        self
+    }
+
+    /// The packages and edges of `cargo metadata --format-version 1` output
+    pub fn from_metadata(json: &str) -> Result<Self> {
+        let raw: RawMetadata =
+            serde_json::from_str(json).wrap_err("parsing cargo metadata output")?;
+        let mut deps = Self::default();
+        for package in raw.packages {
+            deps.add_crate(&package.name);
+            for dep in package.dependencies {
+                let kind = match dep.kind {
+                    None => DepKind::Normal,
+                    Some(RawKind::Build) => DepKind::Build,
+                    Some(RawKind::Dev) => DepKind::Dev,
+                };
+                deps.add_edge(&package.name, &dep.name, kind);
+            }
+        }
+        Ok(deps)
+    }
+
+    /// Adds `other`'s packages and edges
+    pub fn merge(&mut self, other: Self) {
+        for (name, edges) in other.crates {
+            self.crates.entry(name).or_default().extend(edges);
+        }
+    }
+
+    /// Runs `cargo metadata --no-deps` on each of [`MANIFESTS`] under `root`
+    pub fn load(root: &Path) -> Result<Self> {
+        let mut deps = Self::default();
+        for manifest in MANIFESTS {
+            let path = root.join(manifest);
+            let mut cmd = util::cargo();
+            cmd.args(["metadata", "--no-deps", "--format-version", "1"])
+                .arg("--manifest-path")
+                .arg(&path);
+            let out = util::capture_now(&mut cmd)?;
+            if !out.status.success() {
+                bail!(
+                    "cargo metadata on {} failed ({}): {}",
+                    path.display(),
+                    out.status,
+                    out.stderr.trim()
+                );
+            }
+            deps.merge(
+                Self::from_metadata(&out.stdout)
+                    .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?,
+            );
+        }
+        Ok(deps)
+    }
+
+    /// Whether `name` is a package
+    pub fn contains(&self, name: &str) -> bool {
+        self.crates.contains_key(name)
+    }
+
+    /// Whether `from` depends on `to` directly with `kind`
+    pub fn has_edge(&self, from: &str, to: &str, kind: DepKind) -> bool {
+        self.crates
+            .get(from)
+            .is_some_and(|edges| edges.contains(&(to.to_owned(), kind)))
+    }
+
+    /// Whether `from` depends on `to` directly in its own build
+    pub fn has_production_edge(&self, from: &str, to: &str) -> bool {
+        self.crates
+            .get(from)
+            .is_some_and(|edges| edges.iter().any(|(t, k)| t == to && k.is_production()))
+    }
+
+    /// The shortest chain of production edges from `from` to `to`, both ends included
+    pub fn production_path(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut queue = VecDeque::from([from]);
+        let mut seen = BTreeSet::from([from]);
+        while let Some(at) = queue.pop_front() {
+            let Some(edges) = self.crates.get(at) else {
+                continue;
+            };
+            for (next, kind) in edges {
+                if !kind.is_production() || !seen.insert(next.as_str()) {
+                    continue;
+                }
+                parent.insert(next, at);
+                if next == to {
+                    let mut path = vec![to.to_owned()];
+                    let mut cur = to;
+                    while let Some(&p) = parent.get(cur) {
+                        path.push(p.to_owned());
+                        cur = p;
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                queue.push_back(next);
+            }
+        }
+        None
+    }
+}
+
+/// Checks the checkout at `root`, whose dependency graph is `deps`, against every rule
+pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
+    let mut found = Found::default();
+    check_edges(deps, &mut found);
+    check_retired(root, &mut found);
+    check_backends(root, &mut found);
+    check_gen(root, &mut found);
+    found.into_report()
+}
+
+/// Runs the check on the checkout at `root`, printing the report; fails on any violation
+pub fn run(root: &Path) -> Result<ExitCode> {
+    let deps = WorkspaceDeps::load(root)?;
+    let report = check_workspace(root, &deps);
+    if report.is_clean() {
+        print!("{report}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprint!("{report}");
+    Ok(ExitCode::FAILURE)
+}
+
+fn check_edges(deps: &WorkspaceDeps, found: &mut Found) {
+    let named: BTreeSet<&'static str> = FORBIDDEN_EDGES
+        .iter()
+        .flat_map(|r| std::iter::once(r.from).chain(r.to.iter().copied()))
+        .chain(REQUIRED_EDGES.iter().flat_map(|r| [r.from, r.to]))
+        .collect();
+    for name in named {
+        if !deps.contains(name) {
+            found.add(
+                RuleKind::UnknownCrate { name },
+                Location::Crate(name.to_owned()),
+                None,
+                format!(
+                    "no package of this name in {}; an architecture rule names it, so update \
+                     the rules in xtask/src/arch.rs if it was renamed or removed",
+                    MANIFESTS.join(" or ")
+                ),
+            );
+        }
+    }
+    for rule in FORBIDDEN_EDGES {
+        for &to in rule.to {
+            if let Some(path) = deps.production_path(rule.from, to) {
+                found.add(
+                    RuleKind::ForbiddenDependency {
+                        from: rule.from,
+                        to,
+                    },
+                    Location::Crate(rule.from.to_owned()),
+                    None,
+                    format!(
+                        "depends on {to} through {}; {} sits below {to}, so move the shared \
+                         code down a layer instead",
+                        path.join(" -> "),
+                        rule.from
+                    ),
+                );
+            }
+        }
+    }
+    for rule in REQUIRED_EDGES {
+        // a build-dependency serves only the build script, never the crate's own code
+        if deps.contains(rule.from) && !deps.has_edge(rule.from, rule.to, DepKind::Normal) {
+            found.add(
+                RuleKind::MissingDependency {
+                    from: rule.from,
+                    to: rule.to,
+                },
+                Location::Crate(rule.from.to_owned()),
+                None,
+                format!("has no normal dependency on {}: {}", rule.to, rule.why),
+            );
+        }
+    }
+}
+
+/// The crate root files under `src` that exist
+fn crate_roots(src: &Path) -> Vec<PathBuf> {
+    ["lib.rs", "main.rs"]
+        .iter()
+        .map(|f| src.join(f))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn rel(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
+/// A parsed file, or the violation that stops a rule from reading it
+fn parse(root: &Path, path: &Path, found: &mut Found) -> Option<(String, syn::File)> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            found.at_path(
+                RuleKind::MissingSource,
+                &rel(root, path),
+                None,
+                format!("cannot read it: {e}"),
+            );
+            return None;
+        }
+    };
+    match syn::parse_file(&text) {
+        Ok(file) => Some((text, file)),
+        Err(e) => {
+            found.at_path(
+                RuleKind::UnparsableSource,
+                &rel(root, path),
+                Some(e.span().start().line),
+                format!("does not parse, so no architecture rule can read it: {e}"),
+            );
+            None
+        }
+    }
+}
+
+fn check_retired(root: &Path, found: &mut Found) {
+    for retired in RETIRED_MODULES {
+        let rule = RuleKind::RetiredModule {
+            crate_dir: retired.crate_dir,
+            module: retired.module,
+        };
+        let src = root.join(retired.crate_dir).join("src");
+        for candidate in [
+            src.join(format!("{}.rs", retired.module)),
+            src.join(retired.module),
+        ] {
+            if candidate.exists() {
+                found.at_path(
+                    rule,
+                    &rel(root, &candidate),
+                    None,
+                    format!(
+                        "the {} module is retired: {}",
+                        retired.module, retired.owner
+                    ),
+                );
+            }
+        }
+        let roots = crate_roots(&src);
+        if roots.is_empty() {
+            found.at_path(
+                RuleKind::MissingSource,
+                &rel(root, &src),
+                None,
+                format!(
+                    "has no lib.rs or main.rs, so the retired {} module rule reads nothing; \
+                     update RETIRED_MODULES in xtask/src/arch.rs if the crate moved",
+                    retired.module
+                ),
+            );
+        }
+        for crate_root in roots {
+            let Some((_, file)) = parse(root, &crate_root, found) else {
+                continue;
+            };
+            for item in &file.items {
+                if let Item::Mod(m) = item
+                    && m.ident == retired.module
+                {
+                    found.at_path(
+                        rule,
+                        &rel(root, &crate_root),
+                        Some(m.ident.span().start().line),
+                        format!(
+                            "declares the retired {} module: {}",
+                            retired.module, retired.owner
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Whether a `#[cfg(..)]` among `attrs` compiles the item only for tests
+fn test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") && a.parse_args::<Meta>().is_ok_and(|m| cfg_test_only(&m))
+    })
+}
+
+fn cfg_test_only(meta: &Meta) -> bool {
+    let nested = |l: &MetaList| {
+        l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .ok()
+    };
+    match meta {
+        Meta::Path(p) => p.is_ident("test"),
+        Meta::List(l) if l.path.is_ident("all") => {
+            nested(l).is_some_and(|xs| xs.iter().any(cfg_test_only))
+        }
+        Meta::List(l) if l.path.is_ident("any") => {
+            nested(l).is_some_and(|xs| !xs.is_empty() && xs.iter().all(cfg_test_only))
+        }
+        _ => false,
+    }
+}
+
+/// The file a `mod name;` declared with `attrs` loads, where `decl_dir` is the declaring
+/// file's directory and `child_dir` the directory its submodules live in
+fn mod_file(attrs: &[Attribute], name: &str, decl_dir: &Path, child_dir: &Path) -> PathBuf {
+    let explicit = attrs.iter().find_map(|a| match &a.meta {
+        Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) => Some(s.value()),
+            _ => None,
+        },
+        _ => None,
+    });
+    if let Some(path) = explicit {
+        return decl_dir.join(path);
+    }
+    let flat = child_dir.join(format!("{name}.rs"));
+    if flat.is_file() {
+        flat
+    } else {
+        child_dir.join(name).join("mod.rs")
+    }
+}
+
+/// The directory the submodules of the file at `path` live in
+fn child_dir_of(path: &Path, is_root: bool) -> PathBuf {
+    let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if is_root || stem == "mod" {
+        dir
+    } else {
+        dir.join(stem)
+    }
+}
+
+/// The token streams of every non-test item reachable from a crate's roots, by file
+fn production_tokens(
+    root: &Path,
+    src: &Path,
+    found: &mut Found,
+) -> BTreeMap<PathBuf, Vec<TokenStream>> {
+    let mut walker = Walker {
+        root,
+        seen: BTreeSet::new(),
+        out: BTreeMap::new(),
+        found,
+    };
+    for crate_root in crate_roots(src) {
+        walker.file(&crate_root, true);
+    }
+    walker.out
+}
+
+/// A walk of a crate's module tree that leaves out test-only items
+struct Walker<'a> {
+    root: &'a Path,
+    seen: BTreeSet<PathBuf>,
+    out: BTreeMap<PathBuf, Vec<TokenStream>>,
+    found: &'a mut Found,
+}
+
+impl Walker<'_> {
+    fn push(&mut self, key: &Path, ts: TokenStream) {
+        self.out.entry(key.to_path_buf()).or_default().push(ts);
+    }
+
+    fn file(&mut self, path: &Path, is_root: bool) {
+        if !self.seen.insert(path.to_path_buf()) {
+            return;
+        }
+        let Some((_, file)) = parse(self.root, path, self.found) else {
+            return;
+        };
+        if test_only(&file.attrs) {
+            return;
+        }
+        let decl_dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let child_dir = child_dir_of(path, is_root);
+        let key = rel(self.root, path);
+        self.items(&key, &file.items, &decl_dir, &child_dir);
+    }
+
+    /// `items` of the file `key`, whose `mod` declarations load files relative to
+    /// `decl_dir` (a `#[path]`) or `child_dir`
+    fn items(&mut self, key: &Path, items: &[Item], decl_dir: &Path, child_dir: &Path) {
+        for item in items {
+            if test_only(item_attrs(item)) {
+                continue;
+            }
+            match item {
+                Item::Mod(m) => match &m.content {
+                    Some((_, inner)) => {
+                        let dir = child_dir.join(m.ident.to_string());
+                        self.items(key, inner, &dir, &dir);
+                    }
+                    None => {
+                        let file = mod_file(&m.attrs, &m.ident.to_string(), decl_dir, child_dir);
+                        self.file(&file, false);
+                    }
+                },
+                Item::Impl(imp) => {
+                    let mut imp = imp.clone();
+                    imp.items.retain(|i| !test_only(impl_item_attrs(i)));
+                    self.push(key, imp.to_token_stream());
+                }
+                _ => self.push(key, item.to_token_stream()),
+            }
+        }
+    }
+}
+
+fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+    match item {
+        ImplItem::Const(i) => &i.attrs,
+        ImplItem::Fn(i) => &i.attrs,
+        ImplItem::Type(i) => &i.attrs,
+        ImplItem::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+/// A token with its group structure kept as markers, for matching short sequences
+#[derive(Debug)]
+enum Tok {
+    Ident(String, usize),
+    Punct(char, Spacing),
+    Lit(String, usize),
+    Open(Delimiter),
+    Close,
+}
+
+/// Flattens `ts`; with `code_only`, leaves out doc comments and `cfg` attributes, whose
+/// literals are prose or feature names rather than names the code looks up (a
+/// `link_name` or `export_name` stays)
+fn flatten(ts: TokenStream, out: &mut Vec<Tok>, code_only: bool) {
+    let trees: Vec<TokenTree> = ts.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if code_only && matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == '#') {
+            let inner = matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+            let at = i + 1 + usize::from(inner);
+            if let Some(TokenTree::Group(g)) = trees.get(at)
+                && g.delimiter() == Delimiter::Bracket
+                && matches!(
+                    g.stream().into_iter().next(),
+                    Some(TokenTree::Ident(id)) if id == "doc" || id == "cfg"
+                )
+            {
+                i = at + 1;
+                continue;
+            }
+        }
+        match &trees[i] {
+            TokenTree::Ident(id) => out.push(Tok::Ident(id.to_string(), id.span().start().line)),
+            TokenTree::Punct(p) => out.push(Tok::Punct(p.as_char(), p.spacing())),
+            TokenTree::Literal(l) => out.push(Tok::Lit(l.to_string(), l.span().start().line)),
+            TokenTree::Group(g) => {
+                out.push(Tok::Open(g.delimiter()));
+                flatten(g.stream(), out, code_only);
+                out.push(Tok::Close);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn ident_at(toks: &[Tok], i: usize) -> Option<(&str, usize)> {
+    match toks.get(i) {
+        Some(Tok::Ident(s, line)) => Some((s, *line)),
+        _ => None,
+    }
+}
+
+/// Whether `toks[i..]` starts with `::`
+fn path_sep_at(toks: &[Tok], i: usize) -> bool {
+    matches!(
+        (toks.get(i), toks.get(i + 1)),
+        (
+            Some(Tok::Punct(':', Spacing::Joint)),
+            Some(Tok::Punct(':', _))
+        )
+    )
+}
+
+/// The lines where `a::b` appears, including `a::{.., b, ..}` in a use tree
+fn path_pairs(toks: &[Tok], a: &str, b: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for i in 0..toks.len() {
+        if ident_at(toks, i).is_none_or(|(s, _)| s != a) || !path_sep_at(toks, i + 1) {
+            continue;
+        }
+        match toks.get(i + 3) {
+            Some(Tok::Ident(s, line)) if s == b => lines.push(*line),
+            Some(Tok::Open(Delimiter::Brace)) => {
+                let mut depth = 0usize;
+                for (j, t) in toks.iter().enumerate().skip(i + 3) {
+                    match t {
+                        Tok::Open(_) => depth += 1,
+                        Tok::Close => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        // only the brace's own names, not a nested `c::b`
+                        Tok::Ident(s, line)
+                            if depth == 1
+                                && s == b
+                                && !matches!(toks.get(j - 1), Some(Tok::Punct(':', _))) =>
+                        {
+                            lines.push(*line)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn check_backends(root: &Path, found: &mut Found) {
+    for crate_dir in BACKEND_CRATES {
+        let src = root.join(crate_dir).join("src");
+        if crate_roots(&src).is_empty() {
+            found.at_path(
+                RuleKind::MissingSource,
+                &rel(root, &src),
+                None,
+                "has no lib.rs or main.rs, so the trace-walking rule reads nothing; update \
+                 BACKEND_CRATES in xtask/src/arch.rs if the backend moved"
+                    .to_owned(),
+            );
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for (path, streams) in production_tokens(root, &src, found) {
+            let mut toks = Vec::new();
+            for ts in streams {
+                flatten(ts, &mut toks, true);
+            }
+            scan_backend_file(root, &path, &toks, &mut seen, found);
+        }
+    }
+}
+
+/// Scans `toks`, the production code of `path`, and every file it pulls in with
+/// `include!`, which the module walk does not see
+fn scan_backend_file(
+    root: &Path,
+    path: &Path,
+    toks: &[Tok],
+    seen: &mut BTreeSet<PathBuf>,
+    found: &mut Found,
+) {
+    scan_backend(path, toks, found);
+    for (include, line) in includes(toks) {
+        let Include::File(target) = include else {
+            found.at_path(
+                RuleKind::MissingSource,
+                path,
+                Some(line),
+                "includes a file by a computed path, which no backend rule can follow; \
+                 include it by a literal path or declare it as a module"
+                    .to_owned(),
+            );
+            continue;
+        };
+        let included = rel(
+            root,
+            &root.join(path).parent().unwrap_or(root).join(&target),
+        );
+        if !seen.insert(included.clone()) {
+            continue;
+        }
+        let text = match fs::read_to_string(root.join(&included)) {
+            Ok(text) => text,
+            Err(e) => {
+                found.at_path(
+                    RuleKind::MissingSource,
+                    path,
+                    Some(line),
+                    format!("includes `{target}`, which cannot be read, so no backend rule reads it: {e}"),
+                );
+                continue;
+            }
+        };
+        match TokenStream::from_str(&text) {
+            Ok(ts) => {
+                let mut inner = Vec::new();
+                flatten(ts, &mut inner, true);
+                scan_backend_file(root, &included, &inner, seen, found);
+            }
+            Err(e) => found.at_path(
+                RuleKind::UnparsableSource,
+                &included,
+                None,
+                format!("does not lex: {e}"),
+            ),
+        }
+    }
+}
+
+/// What an `include!` in a backend's production code pulls in
+enum Include {
+    /// A path literal, relative to the including file
+    File(String),
+    /// A path a macro computes (`concat!(env!(..), ..)`), which the check cannot follow
+    Computed,
+}
+
+/// Each `include!` in `toks`, with its line
+fn includes(toks: &[Tok]) -> Vec<(Include, usize)> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let Some(("include", line)) = ident_at(toks, i) else {
+            continue;
+        };
+        if !matches!(
+            (toks.get(i + 1), toks.get(i + 2)),
+            (Some(Tok::Punct('!', _)), Some(Tok::Open(_)))
+        ) {
+            continue;
+        }
+        let file = match (toks.get(i + 3), toks.get(i + 4)) {
+            (Some(Tok::Lit(lit, _)), Some(Tok::Close)) => syn::parse_str::<syn::LitStr>(lit)
+                .ok()
+                .map(|target| target.value()),
+            _ => None,
+        };
+        out.push((file.map_or(Include::Computed, Include::File), line));
+    }
+    out
+}
+
+/// The text of a string, byte string or C string literal, without the NUL a C API
+/// lookup appends
+fn literal_text(lit: &str) -> Option<String> {
+    let text = match syn::parse_str::<syn::Lit>(lit).ok()? {
+        syn::Lit::Str(s) => s.value(),
+        syn::Lit::ByteStr(b) => String::from_utf8(b.value()).ok()?,
+        syn::Lit::CStr(c) => c.value().into_string().ok()?,
+        _ => return None,
+    };
+    Some(text.trim_end_matches('\0').to_owned())
+}
+
+fn scan_backend(path: &Path, toks: &[Tok], found: &mut Found) {
+    for tok in toks {
+        match tok {
+            Tok::Ident(name, line) => {
+                if let Some(&symbol) = BUILD_DECODERS.iter().find(|d| **d == name) {
+                    found.at_path(
+                        RuleKind::BackendBuildDecode { symbol },
+                        path,
+                        Some(*line),
+                        format!(
+                            "decodes build's packed result with `{symbol}`; a compiled backend \
+                             runs the traced successors warpspec-lir lowers once instead of \
+                             reading slot results itself"
+                        ),
+                    );
+                }
+            }
+            // naming a slot function is how a backend finds it to drive it, whatever the
+            // lookup (`func`, `get`, a JIT symbol, a name comparison)
+            Tok::Lit(lit, line) => {
+                let Some(value) = literal_text(lit) else {
+                    continue;
+                };
+                if let Some(&slot) = SLOT_FUNCTIONS.iter().find(|s| **s == value) {
+                    found.at_path(
+                        RuleKind::BackendSlotWalk { slot },
+                        path,
+                        Some(*line),
+                        format!(
+                            "names the slot function `{slot}` to drive a model's slots itself; a \
+                             compiled backend runs the traced successors warpspec-lir lowers once"
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A module of the generator crate, as its path from the crate root
+type ModPath = Vec<String>;
+
+/// A type the generator defines, for finding what a compiled model holds
+struct TypeDef {
+    name: String,
+    module: ModPath,
+    file: PathBuf,
+    line: usize,
+    /// Each type path its fields name, as written in `module`, generic arguments apart
+    mentions: Vec<Vec<String>>,
+}
+
+/// The names a module's `use` declarations bring in, as written there
+#[derive(Default)]
+struct Imports {
+    /// Each name's targets; a name has several when `cfg`-gated `use`s import it
+    /// differently, and every one counts
+    named: BTreeMap<String, Vec<Vec<String>>>,
+    globs: Vec<Vec<String>>,
+}
+
+impl Imports {
+    fn name(&mut self, name: String, target: Vec<String>) {
+        self.named.entry(name).or_default().push(target);
+    }
+}
+
+/// What a name in a generator module stands for
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Entity {
+    Module(ModPath),
+    Type(usize),
+}
+
+/// The generator's modules, type definitions and imports, for resolving the types a
+/// compiled model holds by module rather than by bare name
+#[derive(Default)]
+struct GenIndex {
+    defs: Vec<TypeDef>,
+    by_path: BTreeMap<(ModPath, String), Vec<usize>>,
+    by_name: BTreeMap<String, Vec<usize>>,
+    modules: BTreeSet<ModPath>,
+    imports: BTreeMap<ModPath, Imports>,
+}
+
+/// A name lookup in progress, so a cycle of glob imports or re-exports ends
+type Visiting = BTreeSet<(ModPath, String)>;
+
+impl GenIndex {
+    fn define(&mut self, def: TypeDef) {
+        let id = self.defs.len();
+        self.by_path
+            .entry((def.module.clone(), def.name.clone()))
+            .or_default()
+            .push(id);
+        self.by_name.entry(def.name.clone()).or_default().push(id);
+        self.defs.push(def);
+    }
+
+    fn imports_name(&self, module: &[String], name: &str) -> bool {
+        self.imports
+            .get(module)
+            .is_some_and(|i| i.named.contains_key(name))
+    }
+
+    /// What `name` stands for in `module`: the types and child module it defines, else what
+    /// its named imports bring in, else what its glob imports do, as rustc shadows them
+    fn names(&self, module: &[String], name: &str, visiting: &mut Visiting) -> BTreeSet<Entity> {
+        let mut out = BTreeSet::new();
+        if let Some(ids) = self.by_path.get(&(module.to_vec(), name.to_owned())) {
+            out.extend(ids.iter().copied().map(Entity::Type));
+        }
+        let child = [module, &[name.to_owned()]].concat();
+        if self.modules.contains(&child) {
+            out.insert(Entity::Module(child));
+        }
+        let Some(imports) = self.imports.get(module) else {
+            return out;
+        };
+        if !out.is_empty() || !visiting.insert((module.to_vec(), name.to_owned())) {
+            return out;
+        }
+        if let Some(targets) = imports.named.get(name) {
+            for target in targets {
+                out.extend(self.resolve_path(module, target, visiting));
+            }
+        } else {
+            for glob in &imports.globs {
+                for at in self.resolve_path(module, glob, visiting) {
+                    if let Entity::Module(at) = at {
+                        out.extend(self.names(&at, name, visiting));
+                    }
+                }
+            }
+        }
+        visiting.remove(&(module.to_vec(), name.to_owned()));
+        out
+    }
+
+    /// What `segs`, written in `module`, stands for, each segment looked up in what the one
+    /// before it names; empty for a path into another crate
+    fn resolve_path(
+        &self,
+        module: &[String],
+        segs: &[String],
+        visiting: &mut Visiting,
+    ) -> BTreeSet<Entity> {
+        let Some((first, rest)) = segs.split_first() else {
+            return BTreeSet::new();
+        };
+        let mut at = match first.as_str() {
+            "crate" => BTreeSet::from([Entity::Module(Vec::new())]),
+            "self" => BTreeSet::from([Entity::Module(module.to_vec())]),
+            "super" => module
+                .split_last()
+                .map(|(_, parent)| Entity::Module(parent.to_vec()))
+                .into_iter()
+                .collect(),
+            _ => {
+                let here = self.names(module, first, visiting);
+                // a crate root module named from below it, as 2015-style paths and macro
+                // expansions still do
+                let root = vec![first.clone()];
+                if here.is_empty()
+                    && !self.imports_name(module, first)
+                    && self.modules.contains(&root)
+                {
+                    BTreeSet::from([Entity::Module(root)])
+                } else {
+                    here
+                }
+            }
+        };
+        for seg in rest {
+            let mut next = BTreeSet::new();
+            for entity in &at {
+                let Entity::Module(m) = entity else {
+                    continue;
+                };
+                match seg.as_str() {
+                    "self" => {
+                        next.insert(entity.clone());
+                    }
+                    "super" => next.extend(
+                        m.split_last()
+                            .map(|(_, parent)| Entity::Module(parent.to_vec())),
+                    ),
+                    _ => next.extend(self.names(m, seg, visiting)),
+                }
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// The type definitions `segs`, written in `module`, names
+    fn resolve(&self, module: &[String], segs: &[String]) -> Vec<usize> {
+        let found: Vec<usize> = self
+            .resolve_path(module, segs, &mut Visiting::new())
+            .into_iter()
+            .filter_map(|e| match e {
+                Entity::Type(id) => Some(id),
+                Entity::Module(_) => None,
+            })
+            .collect();
+        if !found.is_empty() {
+            return found;
+        }
+        // a name the walk cannot place (a macro's import, a prelude the module builds) still
+        // resolves when the crate defines exactly one type of that name; a name the module
+        // imports by name is placed already, even when it lies in another crate
+        match (segs, segs.last().and_then(|n| self.by_name.get(n))) {
+            ([name], Some(ids)) if ids.len() == 1 && !self.imports_name(module, name) => {
+                ids.clone()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn check_gen(root: &Path, found: &mut Found) {
+    let src = root.join(GEN_SRC);
+    let mut files = Vec::new();
+    if let Err(e) = rust_files(&src, &mut files) {
+        found.at_path(
+            RuleKind::MissingSource,
+            Path::new(GEN_SRC),
+            None,
+            format!("cannot list the generator's sources, so no legacy rule reads them: {e}"),
+        );
+        return;
+    }
+    if files.is_empty() {
+        found.at_path(
+            RuleKind::MissingSource,
+            Path::new(GEN_SRC),
+            None,
+            "has no Rust files, so no legacy rule reads anything; update GEN_SRC in \
+             xtask/src/arch.rs if the generator moved"
+                .to_owned(),
+        );
+        return;
+    }
+    files.sort();
+    let mut index = GenIndex::default();
+    for path in &files {
+        let module = file_module(&src, path);
+        // every ancestor is a module too, whether or not it has a file of its own
+        for n in 0..=module.len() {
+            index.modules.insert(module[..n].to_vec());
+        }
+    }
+    for path in files {
+        let key = rel(root, &path);
+        let Some((text, file)) = parse(root, &path, found) else {
+            continue;
+        };
+        // a whole-file lex keeps macro bodies, whose names syn leaves as raw tokens
+        match TokenStream::from_str(&text) {
+            Ok(ts) => {
+                let mut toks = Vec::new();
+                flatten(ts, &mut toks, false);
+                scan_gen_tokens(&key, &toks, found);
+            }
+            Err(e) => found.at_path(
+                RuleKind::UnparsableSource,
+                &key,
+                None,
+                format!("does not lex: {e}"),
+            ),
+        }
+        let module = file_module(&src, &path);
+        scan_gen_items(&key, &module, &file.items, &mut index, found);
+    }
+    check_context_in_model(&index, found);
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            rust_files(&path, out)?;
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The module the file at `path` under `src` defines: `a/b.rs` and `a/b/mod.rs` are
+/// `a::b`, and the crate roots are the root
+fn file_module(src: &Path, path: &Path) -> ModPath {
+    let mut module: ModPath = path
+        .strip_prefix(src)
+        .unwrap_or(path)
+        .with_extension("")
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if module.last().is_some_and(|m| m == "mod")
+        || (module.len() == 1 && (module[0] == "lib" || module[0] == "main"))
+    {
+        module.pop();
+    }
+    module
+}
+
+fn scan_gen_tokens(path: &Path, toks: &[Tok], found: &mut Found) {
+    let mut add = |legacy: Legacy, line: usize, what: &str| {
+        found.at_path(
+            RuleKind::LegacyMechanism(legacy),
+            path,
+            Some(line),
+            format!("{what}: {}", legacy.why()),
+        )
+    };
+    for (i, tok) in toks.iter().enumerate() {
+        let Tok::Ident(name, line) = tok else {
+            continue;
+        };
+        let line = *line;
+        if let Some(&lattice) = HEAP_LATTICES.iter().find(|l| **l == name) {
+            add(Legacy::HeapLattice(lattice), line, &format!("`{lattice}`"));
+        }
+        match name.as_str() {
+            "StoredSets" => add(Legacy::StoredSets, line, "`StoredSets`"),
+            "Feedback" => add(Legacy::FeedbackRetry, line, "`Feedback`"),
+            "thread_local" if matches!(toks.get(i + 1), Some(Tok::Punct('!', _))) => {
+                add(Legacy::ThreadLocal, line, "`thread_local!`")
+            }
+            _ => {}
+        }
+    }
+    for line in path_pairs(toks, "ExprKind", "Runtime") {
+        add(Legacy::RuntimeRustText, line, "`ExprKind::Runtime`");
+    }
+    for line in path_pairs(toks, "temp", "refs") {
+        add(Legacy::CodeTextScan, line, "`temp::refs`");
+    }
+}
+
+/// The type paths in `ts`, each as its segment names, with generic arguments as paths of
+/// their own: `Vec<crate::stage::Slot>` is `Vec` and `crate::stage::Slot`
+fn type_paths(ts: TokenStream) -> Vec<Vec<String>> {
+    let mut toks = Vec::new();
+    flatten(ts, &mut toks, true);
+    let mut paths = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut joined = false;
+    let mut i = 0;
+    while i < toks.len() {
+        if let Tok::Ident(name, _) = &toks[i] {
+            if !joined && !cur.is_empty() {
+                paths.push(std::mem::take(&mut cur));
+            }
+            cur.push(name.clone());
+            joined = false;
+            i += 1;
+        } else if !cur.is_empty() && path_sep_at(&toks, i) {
+            joined = true;
+            i += 2;
+        } else {
+            if !cur.is_empty() {
+                paths.push(std::mem::take(&mut cur));
+            }
+            joined = false;
+            i += 1;
+        }
+    }
+    if !cur.is_empty() {
+        paths.push(cur);
+    }
+    paths
+}
+
+fn fields_paths(fields: &Fields) -> Vec<Vec<String>> {
+    fields
+        .iter()
+        .flat_map(|f| type_paths(f.ty.to_token_stream()))
+        .collect()
+}
+
+/// Records what `tree`, under the path `prefix`, brings into a module
+fn collect_use(tree: &UseTree, prefix: &mut Vec<String>, imports: &mut Imports) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use(&p.tree, prefix, imports);
+            prefix.pop();
+        }
+        UseTree::Name(n) if n.ident == "self" => {
+            if let Some(last) = prefix.last() {
+                imports.name(last.clone(), prefix.clone());
+            }
+        }
+        UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            let target = [prefix.as_slice(), std::slice::from_ref(&name)].concat();
+            imports.name(name, target);
+        }
+        UseTree::Rename(r) => {
+            let target = if r.ident == "self" {
+                prefix.clone()
+            } else {
+                [prefix.as_slice(), &[r.ident.to_string()]].concat()
+            };
+            imports.name(r.rename.to_string(), target);
+        }
+        UseTree::Glob(_) => imports.globs.push(prefix.clone()),
+        UseTree::Group(g) => g.items.iter().for_each(|t| collect_use(t, prefix, imports)),
+    }
+}
+
+/// Whether a signature takes text: a `str` or `String` anywhere in its inputs, generics or
+/// where clause, whatever the wrapper or bound
+fn takes_text(sig: &syn::Signature) -> bool {
+    let mut ts = sig.inputs.to_token_stream();
+    ts.extend(sig.generics.params.to_token_stream());
+    ts.extend(sig.generics.where_clause.to_token_stream());
+    type_paths(ts)
+        .iter()
+        .flatten()
+        .any(|seg| seg == "str" || seg == "String")
+}
+
+fn scan_gen_items(
+    path: &Path,
+    module: &[String],
+    items: &[Item],
+    index: &mut GenIndex,
+    found: &mut Found,
+) {
+    let in_temp = module.iter().any(|m| m == "temp");
+    let def = |name: &syn::Ident, mentions: Vec<Vec<String>>| TypeDef {
+        name: name.to_string(),
+        module: module.to_vec(),
+        file: path.to_path_buf(),
+        line: name.span().start().line,
+        mentions,
+    };
+    let mut text_fns = Vec::new();
+    for item in items {
+        match item {
+            Item::Struct(s) => index.define(def(&s.ident, fields_paths(&s.fields))),
+            Item::Enum(e) => {
+                let mut mentions = Vec::new();
+                for v in &e.variants {
+                    mentions.extend(fields_paths(&v.fields));
+                    if e.ident == "ExprKind" && v.ident == "Runtime" {
+                        found.at_path(
+                            RuleKind::LegacyMechanism(Legacy::RuntimeRustText),
+                            path,
+                            Some(v.ident.span().start().line),
+                            format!(
+                                "the `ExprKind::Runtime` variant: {}",
+                                Legacy::RuntimeRustText.why()
+                            ),
+                        );
+                    }
+                }
+                index.define(def(&e.ident, mentions));
+            }
+            Item::Type(t) => index.define(def(&t.ident, type_paths(t.ty.to_token_stream()))),
+            Item::Use(u) => collect_use(
+                &u.tree,
+                &mut Vec::new(),
+                index.imports.entry(module.to_vec()).or_default(),
+            ),
+            Item::Fn(f) if in_temp => text_fns.push(&f.sig),
+            Item::Impl(imp) if in_temp => {
+                text_fns.extend(imp.items.iter().filter_map(|i| match i {
+                    ImplItem::Fn(f) => Some(&f.sig),
+                    _ => None,
+                }))
+            }
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    let inner_module = [module, &[m.ident.to_string()]].concat();
+                    index.modules.insert(inner_module.clone());
+                    scan_gen_items(path, &inner_module, inner, index, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    for sig in text_fns.into_iter().filter(|s| takes_text(s)) {
+        found.at_path(
+            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
+            path,
+            Some(sig.ident.span().start().line),
+            format!(
+                "`{}` in the temp module takes code text: {}",
+                sig.ident,
+                Legacy::CodeTextScan.why()
+            ),
+        );
+    }
+}
+
+/// A staging context type: `Cx` or a split per-walk `*Cx`
+fn is_context(name: &str) -> bool {
+    name.ends_with("Cx")
+}
+
+/// A compiled model or slot type
+fn is_model(name: &str) -> bool {
+    name.ends_with("Model") || name.ends_with("Slot")
+}
+
+fn check_context_in_model(index: &GenIndex, found: &mut Found) {
+    for (id, def) in index.defs.iter().enumerate() {
+        if !is_model(&def.name) {
+            continue;
+        }
+        if let Some(chain) = context_chain(id, index) {
+            found.at_path(
+                RuleKind::LegacyMechanism(Legacy::ContextInModel),
+                &def.file,
+                Some(def.line),
+                format!(
+                    "`{}` holds a staging context through {}: {}",
+                    def.name,
+                    chain.join(" -> "),
+                    Legacy::ContextInModel.why()
+                ),
+            );
+        }
+    }
+}
+
+/// The shortest chain of generator types from the definition `start` to a context type it
+/// holds, each type resolved in the module that names it
+fn context_chain(start: usize, index: &GenIndex) -> Option<Vec<String>> {
+    let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut seen = BTreeSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    let chain_to = |mut at: usize, parent: &BTreeMap<usize, usize>| {
+        let mut chain = vec![index.defs[at].name.clone()];
+        while let Some(&p) = parent.get(&at) {
+            chain.push(index.defs[p].name.clone());
+            at = p;
+        }
+        chain.reverse();
+        chain
+    };
+    while let Some(at) = queue.pop_front() {
+        let def = &index.defs[at];
+        for mention in &def.mentions {
+            if let Some(last) = mention.last().filter(|n| is_context(n)) {
+                let mut chain = chain_to(at, &parent);
+                chain.push(last.clone());
+                return Some(chain);
+            }
+            for next in index.resolve(&def.module, mention) {
+                // a context imported or aliased under another name is still a context
+                if is_context(&index.defs[next].name) {
+                    let mut chain = chain_to(at, &parent);
+                    chain.push(index.defs[next].name.clone());
+                    return Some(chain);
+                }
+                if seen.insert(next) {
+                    parent.insert(next, at);
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// The crates the rules name, with only edges the layering allows
+    fn clean_deps() -> WorkspaceDeps {
+        let mut deps = WorkspaceDeps::default();
+        for (from, to) in [
+            ("warpspec-value", "warpspec-modules"),
+            ("warpspec-intern", "warpspec-value"),
+            ("warpspec-sema", "warpspec-syntax"),
+            ("warpspec-interp", "warpspec-value"),
+            ("warpspec-interp", "warpspec-sema"),
+            ("warpspec-lir", "warpspec-abi"),
+            ("warpspec-gen", "warpspec-value"),
+            ("warpspec-gen", "warpspec-intern"),
+            ("warpspec-gen", "warpspec-interp"),
+            ("warpspec-gen", "warpspec-lir"),
+            ("warpspec-gen", "warpspec-sema"),
+            ("warpspec-cranelift", "warpspec-lir"),
+            ("warpspec-ptx", "warpspec-lir"),
+            ("warpspec-host", "warpspec-intern"),
+        ] {
+            deps.add_edge(from, to, DepKind::Normal);
+        }
+        for leaf in ["warpspec-modules", "warpspec-syntax", "warpspec-abi"] {
+            deps.add_crate(leaf);
+        }
+        // tests may build models through the generator without layering the crate on it
+        deps.add_edge("warpspec-lir", "warpspec-gen", DepKind::Dev);
+        deps
+    }
+
+    /// A checkout with sources that break no rule
+    struct Fixture {
+        dir: TempDir,
+    }
+
+    impl Fixture {
+        fn clean() -> Self {
+            let f = Fixture {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            f.write(
+                "crates/gen/src/lib.rs",
+                r#"
+                //! Mentions of Feedback, StoredSets, OriginTree, thread_local! and
+                //! ExprKind::Runtime in comments never match
+                mod model;
+                mod stage;
+                /// `temp::refs` in a doc comment does not match either
+                pub fn note() -> &'static str {
+                    "Feedback StoredSets GlobalNorm thread_local! temp::refs Cx"
+                }
+                "#,
+            );
+            f.write(
+                "crates/gen/src/model.rs",
+                r#"
+                pub struct Slot { pub label: String, pub body: crate::stage::Core }
+                pub struct Model { pub slots: Vec<Slot> }
+                pub struct VerifiedModel<P> { pub model: Model, pub purpose: P }
+                "#,
+            );
+            f.write(
+                "crates/gen/src/stage.rs",
+                r#"
+                pub mod temp;
+                pub struct Cx { pub depth: usize }
+                pub struct Core { pub ops: Vec<ExprKind> }
+                pub enum ExprKind { Const(u64), Call(Box<ExprKind>) }
+                pub fn stage(cx: &mut Cx) -> Core { cx.depth += 1; Core { ops: vec![] } }
+                "#,
+            );
+            f.write(
+                "crates/gen/src/stage/temp.rs",
+                r#"
+                pub struct Temp(pub usize);
+                impl Temp { pub fn next(self) -> Temp { Temp(self.0 + 1) } }
+                pub fn renumber(ts: &[Temp]) -> Vec<Temp> { ts.iter().map(|t| Temp(t.0)).collect() }
+                "#,
+            );
+            f.write(
+                "crates/intern/src/lib.rs",
+                "mod arena;\npub use warpspec_value::Value;\n",
+            );
+            f.write("crates/intern/src/arena.rs", "pub struct Arena;\n");
+            for backend in BACKEND_CRATES {
+                f.write(
+                    &format!("{backend}/src/lib.rs"),
+                    r#"
+                    mod run;
+                    // m.func("build") and OUTCOME_MASK in a comment never match
+                    pub const NOTE: &str = "func(\"build\") COUNT_SHIFT";
+                    #[cfg(test)]
+                    mod tests {
+                        fn walk(m: &Module) { let _ = m.func("build"); let _ = OUTCOME_MASK; }
+                    }
+                    "#,
+                );
+                f.write(
+                    &format!("{backend}/src/run.rs"),
+                    r#"
+                    pub fn run(m: &Module) {
+                        let succ = m.func("successors");
+                        let traced = m.func("traced_successors");
+                        let _ = (succ, traced, CSET_COUNT_SHIFT);
+                    }
+                    #[cfg(all(test, feature = "slow"))]
+                    fn probe(m: &Module) { m.func("enabled"); }
+                    "#,
+                );
+            }
+            f
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            let path = self.root().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn append(&self, rel: &str, text: &str) {
+            let path = self.root().join(rel);
+            let mut cur = fs::read_to_string(&path).unwrap();
+            cur.push('\n');
+            cur.push_str(text);
+            fs::write(path, cur).unwrap();
+        }
+
+        fn check(&self, deps: &WorkspaceDeps) -> ArchReport {
+            check_workspace(self.root(), deps)
+        }
+
+        fn kinds(&self) -> BTreeSet<RuleKind> {
+            self.check(&clean_deps()).kinds()
+        }
+    }
+
+    fn only(kind: RuleKind) -> BTreeSet<RuleKind> {
+        BTreeSet::from([kind])
+    }
+
+    #[test]
+    fn clean_workspace_passes() {
+        let f = Fixture::clean();
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+        assert_eq!(report.to_string(), "check-arch: no violations\n");
+    }
+
+    #[test]
+    fn each_forbidden_edge_fails() {
+        let f = Fixture::clean();
+        for rule in FORBIDDEN_EDGES {
+            for &to in rule.to {
+                let mut deps = clean_deps();
+                deps.add_edge(rule.from, to, DepKind::Normal);
+                let report = f.check(&deps);
+                let kinds = report.kinds();
+                let expected = RuleKind::ForbiddenDependency {
+                    from: rule.from,
+                    to,
+                };
+                assert!(kinds.contains(&expected), "{} -> {to}: {report}", rule.from);
+                // crates above `rule.from` now reach `to` too, which are real violations, but
+                // the new edge breaks no other kind of rule
+                assert!(
+                    kinds
+                        .iter()
+                        .all(|k| matches!(k, RuleKind::ForbiddenDependency { .. })),
+                    "{} -> {to}: {report}",
+                    rule.from
+                );
+                let v = report
+                    .violations()
+                    .iter()
+                    .find(|v| v.rule == expected)
+                    .unwrap();
+                assert_eq!(v.at, Location::Crate(rule.from.to_owned()));
+            }
+        }
+    }
+
+    #[test]
+    fn transitive_and_build_edges_fail_and_dev_edges_do_not() {
+        let f = Fixture::clean();
+        let mut deps = clean_deps();
+        deps.add_edge("warpspec-modules", "warpspec-cranelift", DepKind::Build);
+        let report = f.check(&deps);
+        // warpspec-interp reaches the backend through warpspec-value, and the backend's own
+        // warpspec-lir comes along
+        let forbidden = |from, to| RuleKind::ForbiddenDependency { from, to };
+        assert_eq!(
+            report.kinds(),
+            BTreeSet::from([
+                forbidden("warpspec-value", "warpspec-cranelift"),
+                forbidden("warpspec-value", "warpspec-lir"),
+                forbidden("warpspec-interp", "warpspec-cranelift"),
+                forbidden("warpspec-interp", "warpspec-lir"),
+            ]),
+            "{report}"
+        );
+        let v = report
+            .violations()
+            .iter()
+            .find(|v| v.rule == forbidden("warpspec-value", "warpspec-cranelift"))
+            .unwrap();
+        assert!(
+            v.reason
+                .contains("through warpspec-value -> warpspec-modules -> warpspec-cranelift;"),
+            "{report}"
+        );
+
+        let mut deps = clean_deps();
+        deps.add_edge("warpspec-interp", "warpspec-gen", DepKind::Dev);
+        deps.add_edge("warpspec-value", "warpspec-gen", DepKind::Dev);
+        assert!(f.check(&deps).is_clean());
+    }
+
+    #[test]
+    fn missing_required_edge_fails() {
+        let f = Fixture::clean();
+        let expected = only(RuleKind::MissingDependency {
+            from: "warpspec-intern",
+            to: "warpspec-value",
+        });
+        let mut deps = clean_deps();
+        deps.remove_edge("warpspec-intern", "warpspec-value");
+        assert_eq!(f.check(&deps).kinds(), expected);
+        // a dev-dependency does not make the arena use warpspec-value's values
+        deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Dev);
+        assert_eq!(f.check(&deps).kinds(), expected);
+        // nor does a build-dependency, which only the build script sees
+        deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Build);
+        assert_eq!(f.check(&deps).kinds(), expected);
+        deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Normal);
+        assert!(f.check(&deps).is_clean());
+    }
+
+    #[test]
+    fn renamed_crate_fails_instead_of_passing_silently() {
+        let f = Fixture::clean();
+        let mut deps = clean_deps();
+        deps.remove_crate("warpspec-ptx");
+        assert_eq!(
+            f.check(&deps).kinds(),
+            only(RuleKind::UnknownCrate {
+                name: "warpspec-ptx"
+            })
+        );
+    }
+
+    #[test]
+    fn metadata_parses_each_dependency_kind() {
+        let json = r#"{"packages":[
+            {"name":"warpspec-intern","version":"0.5.0","dependencies":[
+                {"name":"warpspec-value","kind":null,"path":"/x"},
+                {"name":"cc","kind":"build"},
+                {"name":"warpspec-gen","kind":"dev"}]},
+            {"name":"warpspec-value","dependencies":[]}],
+            "workspace_members":[]}"#;
+        let deps = WorkspaceDeps::from_metadata(json).unwrap();
+        let mut expected = WorkspaceDeps::default();
+        expected
+            .add_edge("warpspec-intern", "warpspec-value", DepKind::Normal)
+            .add_edge("warpspec-intern", "cc", DepKind::Build)
+            .add_edge("warpspec-intern", "warpspec-gen", DepKind::Dev)
+            .add_crate("warpspec-value");
+        assert_eq!(deps, expected);
+        assert!(deps.has_production_edge("warpspec-intern", "cc"));
+        assert!(!deps.has_production_edge("warpspec-intern", "warpspec-gen"));
+
+        let odd = r#"{"packages":[{"name":"a","dependencies":[{"name":"b","kind":"weird"}]}]}"#;
+        assert!(WorkspaceDeps::from_metadata(odd).is_err());
+    }
+
+    #[test]
+    fn load_reads_cargo_metadata_of_each_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let package = |name: &str, deps: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{deps}"
+            )
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/value\", \"crates/intern\"]\n\
+             exclude = [\"crates/host\"]\n",
+        );
+        write("crates/value/Cargo.toml", &package("warpspec-value", ""));
+        write("crates/value/src/lib.rs", "");
+        write(
+            "crates/intern/Cargo.toml",
+            &package(
+                "warpspec-intern",
+                "[dependencies]\nwarpspec-value = { path = \"../value\" }\n\n\
+                 [dev-dependencies]\nwarpspec-host = { path = \"../host\" }\n",
+            ),
+        );
+        write("crates/intern/src/lib.rs", "");
+        write(
+            "crates/host/Cargo.toml",
+            &format!(
+                "{}\n[workspace]\n",
+                package(
+                    "warpspec-host",
+                    "[dependencies]\nwarpspec-intern = { path = \"../intern\" }\n"
+                )
+            ),
+        );
+        write("crates/host/src/lib.rs", "");
+
+        let deps = WorkspaceDeps::load(dir.path()).unwrap();
+        let mut expected = WorkspaceDeps::default();
+        expected
+            .add_edge("warpspec-intern", "warpspec-value", DepKind::Normal)
+            .add_edge("warpspec-intern", "warpspec-host", DepKind::Dev)
+            .add_edge("warpspec-host", "warpspec-intern", DepKind::Normal)
+            .add_crate("warpspec-value");
+        assert_eq!(deps, expected);
+    }
+
+    #[test]
+    fn each_retired_module_fails_by_file_directory_or_declaration() {
+        for retired in RETIRED_MODULES {
+            let expected = only(RuleKind::RetiredModule {
+                crate_dir: retired.crate_dir,
+                module: retired.module,
+            });
+            let src = format!("{}/src", retired.crate_dir);
+
+            let f = Fixture::clean();
+            f.write(&format!("{src}/{}.rs", retired.module), "pub fn x() {}\n");
+            assert_eq!(f.kinds(), expected, "{} file", retired.module);
+
+            let f = Fixture::clean();
+            f.write(
+                &format!("{src}/{}/mod.rs", retired.module),
+                "pub fn x() {}\n",
+            );
+            assert_eq!(f.kinds(), expected, "{} directory", retired.module);
+
+            // a `#[path]` relocation keeps the retired module's name
+            let f = Fixture::clean();
+            f.append(
+                &format!("{src}/lib.rs"),
+                &format!("#[path = \"moved.rs\"]\nmod {};\n", retired.module),
+            );
+            f.write(&format!("{src}/moved.rs"), "pub fn x() {}\n");
+            let report = f.check(&clean_deps());
+            assert_eq!(report.kinds(), expected, "{} declaration", retired.module);
+            assert_eq!(
+                report.violations()[0].at,
+                Location::Path(PathBuf::from(format!("{src}/lib.rs")))
+            );
+        }
+    }
+
+    #[test]
+    fn backend_slot_walks_fail_in_every_backend() {
+        // every way a walker finds a slot function names it
+        let forms = [
+            "m.func(\"{}\")",
+            "cx.get(r\"{}\")",
+            "jit.ptr(\"{}\")",
+            "m.funcs.iter().find(|f| f.name == \"{}\")",
+            "Module::func(m, r#\"{}\"#)",
+        ];
+        for backend in BACKEND_CRATES {
+            for (&slot, form) in SLOT_FUNCTIONS
+                .iter()
+                .flat_map(|s| forms.iter().map(move |f| (s, f)))
+            {
+                let lookup = form.replace("{}", slot);
+                let f = Fixture::clean();
+                f.append(
+                    &format!("{backend}/src/run.rs"),
+                    &format!("fn walk(m: &Module) {{ let _ = {lookup}; }}\n"),
+                );
+                let report = f.check(&clean_deps());
+                assert_eq!(
+                    report.kinds(),
+                    only(RuleKind::BackendSlotWalk { slot }),
+                    "{backend} {lookup}"
+                );
+                let v = &report.violations()[0];
+                assert_eq!(
+                    v.at,
+                    Location::Path(PathBuf::from(format!("{backend}/src/run.rs")))
+                );
+                assert_eq!(v.lines, vec![10]);
+            }
+        }
+    }
+
+    #[test]
+    fn backend_build_decodes_fail_in_every_backend() {
+        for backend in BACKEND_CRATES {
+            for &symbol in BUILD_DECODERS {
+                let f = Fixture::clean();
+                // a nested module behind a non-test cfg is still production code
+                f.append(
+                    &format!("{backend}/src/lib.rs"),
+                    "#[cfg(feature = \"trace\")]\nmod trace;\n",
+                );
+                f.write(
+                    &format!("{backend}/src/trace.rs"),
+                    &format!("use warpspec_abi::{{FORK_SITE, {symbol}}};\n"),
+                );
+                assert_eq!(
+                    f.kinds(),
+                    only(RuleKind::BackendBuildDecode { symbol }),
+                    "{backend} {symbol}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_backend_or_module_file_fails() {
+        let f = Fixture::clean();
+        fs::remove_dir_all(f.root().join("crates/ptx")).unwrap();
+        assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+
+        let f = Fixture::clean();
+        f.append("crates/cuda/src/lib.rs", "mod gone;\n");
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), only(RuleKind::MissingSource));
+        assert_eq!(
+            report.violations()[0].at,
+            Location::Path(PathBuf::from("crates/cuda/src/gone/mod.rs"))
+        );
+    }
+
+    fn legacy(l: Legacy) -> BTreeSet<RuleKind> {
+        only(RuleKind::LegacyMechanism(l))
+    }
+
+    #[test]
+    fn each_heap_lattice_fails() {
+        for &lattice in HEAP_LATTICES {
+            let f = Fixture::clean();
+            f.append(
+                "crates/gen/src/stage.rs",
+                &format!("pub struct Cache {{ seen: Vec<{lattice}> }}\n"),
+            );
+            assert_eq!(f.kinds(), legacy(Legacy::HeapLattice(lattice)), "{lattice}");
+        }
+    }
+
+    #[test]
+    fn each_named_mechanism_fails() {
+        let cases: &[(&str, &str, Legacy)] = &[
+            (
+                "crates/gen/src/model.rs",
+                "pub struct Meta { pub sets: crate::alias::StoredSets }\n",
+                Legacy::StoredSets,
+            ),
+            (
+                "crates/gen/src/stage.rs",
+                "pub fn widen(fb: &mut Feedback) {}\n",
+                Legacy::FeedbackRetry,
+            ),
+            (
+                "crates/gen/src/stage.rs",
+                "thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }\n",
+                Legacy::ThreadLocal,
+            ),
+            (
+                "crates/gen/src/stage.rs",
+                "fn f(e: &ExprKind) -> bool { matches!(e, ExprKind::Runtime(..)) }\n",
+                Legacy::RuntimeRustText,
+            ),
+            (
+                "crates/gen/src/stage.rs",
+                "fn g(code: &str) -> usize { temp::refs(code).count() }\n",
+                Legacy::CodeTextScan,
+            ),
+            (
+                "crates/gen/src/stage.rs",
+                "use self::temp::{Temp, refs};\n",
+                Legacy::CodeTextScan,
+            ),
+        ];
+        for (file, text, expected) in cases {
+            let f = Fixture::clean();
+            f.append(file, text);
+            assert_eq!(f.kinds(), legacy(*expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn nested_use_tree_names_do_not_count_as_temp_refs() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/gen/src/stage.rs",
+            "use self::temp::{Temp, other::refs};\n",
+        );
+        assert!(f.check(&clean_deps()).is_clean());
+    }
+
+    #[test]
+    fn runtime_variant_definition_fails() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/stage.rs",
+            r#"
+            pub mod temp;
+            pub struct Cx { pub depth: usize }
+            pub struct Core { pub ops: Vec<ExprKind> }
+            pub enum ExprKind { Const(u64), Runtime(Box<str>) }
+            "#,
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::RuntimeRustText));
+        assert_eq!(report.violations()[0].lines, vec![5]);
+    }
+
+    #[test]
+    fn temp_helpers_over_code_text_fail() {
+        for helper in [
+            "pub fn is_temp(code: &str) -> bool { code.is_empty() }",
+            "pub fn rename(code: String) -> String { code }",
+            "impl Temp { pub fn of(code: &std::borrow::Cow<'_, str>) -> Option<Temp> { None } }",
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/gen/src/stage/temp.rs", &format!("{helper}\n"));
+            assert_eq!(f.kinds(), legacy(Legacy::CodeTextScan), "{helper}");
+        }
+        // the same helper outside the temp module is not a temp scan
+        let f = Fixture::clean();
+        f.append(
+            "crates/gen/src/stage.rs",
+            "pub fn label(name: &str) -> String { name.to_owned() }\n",
+        );
+        assert!(f.check(&clean_deps()).is_clean());
+    }
+
+    #[test]
+    fn context_in_model_fails_directly_and_through_wrappers() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "pub struct Slot { pub label: String, pub cx: crate::stage::Cx }\n\
+             pub struct Model { pub slots: Vec<Slot> }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::ContextInModel));
+        // the slot and the model that holds it
+        assert_eq!(report.violations()[0].lines, vec![1, 2]);
+
+        let f = Fixture::clean();
+        f.append(
+            "crates/gen/src/model.rs",
+            "pub struct Lowered { pub walk: Option<Box<LowerCx>> }\n\
+             pub struct ProbeModel { pub parts: std::collections::BTreeMap<u32, Lowered> }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::ContextInModel));
+        assert!(
+            report.violations()[0]
+                .reason
+                .contains("ProbeModel -> Lowered -> LowerCx"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn unparsable_or_missing_generator_sources_fail() {
+        let f = Fixture::clean();
+        f.write("crates/gen/src/broken.rs", "pub fn x( {\n");
+        assert_eq!(f.kinds(), only(RuleKind::UnparsableSource));
+
+        let f = Fixture::clean();
+        fs::remove_dir_all(f.root().join("crates/gen")).unwrap();
+        assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+    }
+
+    #[test]
+    fn report_names_rule_place_and_lines() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/gen/src/stage.rs",
+            "pub fn a(f: Feedback) {}\npub fn b(f: Feedback) {}\n",
+        );
+        let text = f.check(&clean_deps()).to_string();
+        assert_eq!(
+            text,
+            "check-arch: 1 violation(s)\n  [legacy-mechanism] crates/gen/src/stage.rs:8 (+1 more): \
+             `Feedback`: a side channel that reruns staging; layout is a fixpoint computed \
+             once\n"
+        );
+    }
+
+    #[test]
+    fn context_resolution_follows_modules_not_bare_names() {
+        // two `Walk`s: the model holds the fieldless one, another module's holds a context
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "use crate::stage::dynv;\n\
+             pub struct Slot { pub label: String, pub fold: dynv::Fold }\n\
+             pub struct Model { pub slots: Vec<Slot> }\n",
+        );
+        f.append("crates/gen/src/stage.rs", "pub mod dynv;\npub mod act;\n");
+        f.write(
+            "crates/gen/src/stage/dynv.rs",
+            "pub struct Fold { pub walk: Walk }\npub enum Walk { InOrder, Reverse }\n",
+        );
+        f.write(
+            "crates/gen/src/stage/act.rs",
+            "pub struct Walk<'a> { pub done: Vec<super::Cx>, pub at: &'a str }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+
+        // the same shape reaching the context-holding `Walk` through `super::`, a re-export
+        // and a glob import fails, with the chain it took
+        for (model, dynv) in [
+            (
+                "pub struct Slot { pub fold: crate::stage::dynv::Fold }\n",
+                "pub struct Fold { pub walk: super::act::Walk<'static> }\n",
+            ),
+            (
+                "use crate::stage::dynv::Fold;\npub struct Slot { pub fold: Fold }\n",
+                "pub use super::act::Walk;\npub struct Fold { pub walk: Walk<'static> }\n",
+            ),
+            (
+                "use crate::stage::dynv::*;\npub struct Slot { pub fold: Fold }\n",
+                "use super::act::*;\npub struct Fold { pub walk: Option<Box<Walk<'static>>> }\n",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.write("crates/gen/src/model.rs", model);
+            f.append("crates/gen/src/stage.rs", "pub mod dynv;\npub mod act;\n");
+            f.write("crates/gen/src/stage/dynv.rs", dynv);
+            f.write(
+                "crates/gen/src/stage/act.rs",
+                "pub struct Walk<'a> { pub done: Vec<super::Cx>, pub at: &'a str }\n",
+            );
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                legacy(Legacy::ContextInModel),
+                "{model}{dynv}"
+            );
+            assert!(
+                report.violations()[0]
+                    .reason
+                    .contains("through Slot -> Fold -> Walk -> Cx:"),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_reached_through_a_glob_imported_module_fails() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "use crate::stage::*;\npub struct Slot { pub walk: act::Walk }\n",
+        );
+        f.append("crates/gen/src/stage.rs", "pub mod act;\npub mod dynv;\n");
+        f.write(
+            "crates/gen/src/stage/act.rs",
+            "pub struct Walk { pub cx: super::Cx }\n",
+        );
+        f.write(
+            "crates/gen/src/stage/dynv.rs",
+            "pub struct Walk { pub n: u32 }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::ContextInModel), "{report}");
+        assert!(
+            report.violations()[0]
+                .reason
+                .contains("through Slot -> Walk -> Cx:"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn context_under_another_name_fails() {
+        for (model, chain) in [
+            (
+                "use crate::stage::Cx as StageState;\npub struct Slot { pub state: StageState }\n",
+                "through Slot -> Cx:",
+            ),
+            (
+                "use crate::stage::Cx as S;\npub type Held = S;\npub struct Slot { pub h: Held }\n",
+                "through Slot -> Held -> Cx:",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.write("crates/gen/src/model.rs", model);
+            let report = f.check(&clean_deps());
+            assert_eq!(report.kinds(), legacy(Legacy::ContextInModel), "{model}");
+            assert!(report.violations()[0].reason.contains(chain), "{report}");
+        }
+    }
+
+    #[test]
+    fn context_through_reexported_modules_and_chained_globs_fails() {
+        // two `Walk`s, so only resolution, not the one-definition fallback, can find it
+        for (lib, model) in [
+            (
+                "pub use crate::stage::act;\n",
+                "pub struct Slot { pub w: crate::act::Walk }\n",
+            ),
+            (
+                "pub use crate::stage::act;\n",
+                "use crate::act::Walk;\npub struct Slot { pub w: Walk }\n",
+            ),
+            (
+                "mod prelude;\n",
+                "use crate::prelude::*;\npub struct Slot { pub w: act::Walk }\n",
+            ),
+            (
+                "",
+                "use warpspec_lir::*;\nuse crate::stage::*;\npub struct Slot { pub w: act::Walk }\n",
+            ),
+            (
+                "",
+                "#[cfg(feature = \"a\")]\nuse crate::stage::act::Walk;\n\
+                 #[cfg(not(feature = \"a\"))]\nuse crate::stage::dynv::Walk;\n\
+                 pub struct Slot { pub w: Walk }\n",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/gen/src/lib.rs", lib);
+            f.write("crates/gen/src/prelude.rs", "pub use crate::stage::*;\n");
+            f.write("crates/gen/src/model.rs", model);
+            f.append("crates/gen/src/stage.rs", "pub mod act;\npub mod dynv;\n");
+            f.write(
+                "crates/gen/src/stage/act.rs",
+                "pub struct Walk { pub cx: super::Cx }\n",
+            );
+            f.write(
+                "crates/gen/src/stage/dynv.rs",
+                "pub struct Walk { pub n: u32 }\n",
+            );
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                legacy(Legacy::ContextInModel),
+                "{lib}{model}"
+            );
+            assert!(
+                report.violations()[0]
+                    .reason
+                    .contains("through Slot -> Walk -> Cx:"),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_imported_from_another_crate_is_not_a_generator_type() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "use warpspec_lir::Plan;\npub struct Model { pub plan: Plan }\n",
+        );
+        f.append(
+            "crates/gen/src/stage.rs",
+            "pub struct Plan { pub cx: Cx }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+
+        // the generator's own `Plan`, named with no import, still resolves
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "pub struct Model { pub plan: Plan }\n",
+        );
+        f.append(
+            "crates/gen/src/stage.rs",
+            "pub struct Plan { pub cx: Cx }\n",
+        );
+        assert_eq!(f.kinds(), legacy(Legacy::ContextInModel));
+    }
+
+    #[test]
+    fn backend_slot_names_in_any_literal_or_included_file_fail() {
+        for (code, slot) in [
+            ("fn walk(m: &Module) { m.func_c(c\"build\"); }", "build"),
+            ("fn walk(m: &Module) { m.get(b\"enabled\"); }", "enabled"),
+            ("fn walk(m: &Module) { m.get(\"fault\\0\"); }", "fault"),
+            (
+                "unsafe extern \"C\" { #[link_name = \"pruned\"] fn pruned(); }",
+                "pruned",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/cuda/src/run.rs", code);
+            assert_eq!(
+                f.kinds(),
+                only(RuleKind::BackendSlotWalk { slot }),
+                "{code}"
+            );
+        }
+
+        let f = Fixture::clean();
+        f.append("crates/cuda/src/run.rs", "include!(\"walk.rs\");\n");
+        f.write(
+            "crates/cuda/src/walk.rs",
+            "fn walk(m: &Module) { m.func(\"cursor_done\"); let _ = OUTCOME_MASK; }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(
+            report.kinds(),
+            BTreeSet::from([
+                RuleKind::BackendSlotWalk {
+                    slot: "cursor_done"
+                },
+                RuleKind::BackendBuildDecode {
+                    symbol: "OUTCOME_MASK"
+                },
+            ]),
+            "{report}"
+        );
+        assert!(
+            report
+                .violations()
+                .iter()
+                .all(|v| v.at == Location::Path(PathBuf::from("crates/cuda/src/walk.rs"))),
+            "{report}"
+        );
+
+        // an include that names no file, or one the check cannot follow, fails instead of
+        // reading nothing
+        for include in [
+            "include!(\"gone.rs\");\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/walk.rs\"));\n",
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/cuda/src/run.rs", include);
+            assert_eq!(f.kinds(), only(RuleKind::MissingSource), "{include}");
+        }
+    }
+
+    #[test]
+    fn context_in_fn_pointers_and_associated_types_fails() {
+        for field in [
+            "pub run: fn(&mut crate::stage::Cx) -> u32",
+            "pub walks: Box<dyn Iterator<Item = crate::stage::Cx>>",
+            "pub table: Vec<(u32, [crate::stage::Cx; 2])>",
+        ] {
+            let f = Fixture::clean();
+            f.append(
+                "crates/gen/src/model.rs",
+                &format!("pub struct LiveSlot {{ {field} }}\n"),
+            );
+            assert_eq!(f.kinds(), legacy(Legacy::ContextInModel), "{field}");
+        }
+    }
+
+    #[test]
+    fn temp_submodules_and_text_bounds_fail() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/stage/temp.rs",
+            "pub mod scan;\npub struct Temp(pub usize);\n",
+        );
+        f.write(
+            "crates/gen/src/stage/temp/scan.rs",
+            "pub fn find(code: &str) -> usize { code.len() }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::CodeTextScan));
+        assert_eq!(
+            report.violations()[0].at,
+            Location::Path(PathBuf::from("crates/gen/src/stage/temp/scan.rs"))
+        );
+
+        for helper in [
+            "pub fn refs<S: AsRef<str>>(code: S) -> usize { code.as_ref().len() }",
+            "pub fn refs<S>(code: S) -> usize where S: Into<String> { code.into().len() }",
+            "pub fn walk(f: fn(&str) -> usize) -> usize { f(\"\") }",
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/gen/src/stage/temp.rs", helper);
+            assert_eq!(f.kinds(), legacy(Legacy::CodeTextScan), "{helper}");
+        }
+    }
+
+    #[test]
+    fn backend_test_methods_and_attributes_are_not_production_code() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/cranelift/src/run.rs",
+            r#"
+            /// build
+            #[doc = "enabled"]
+            #[cfg(feature = "fault")]
+            pub struct Kernel;
+            impl Kernel {
+                #[cfg(test)]
+                fn walk(m: &Module) { let _ = (m.func("build"), OUTCOME_MASK); }
+                pub fn run(&self) {}
+            }
+            "#,
+        );
+        f.write(
+            "crates/ptx/src/run.rs",
+            "#![cfg(test)]\nfn walk(m: &Module) { m.func(\"pruned\"); }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+
+        // the same method outside the test cfg is a walker
+        let f = Fixture::clean();
+        f.append(
+            "crates/cranelift/src/run.rs",
+            "pub struct Kernel;\nimpl Kernel {\n    fn walk(m: &Module) { m.func(\"build\"); }\n}\n",
+        );
+        assert_eq!(f.kinds(), only(RuleKind::BackendSlotWalk { slot: "build" }));
+    }
+
+    #[test]
+    fn retired_module_rule_fails_when_its_crate_is_gone() {
+        let f = Fixture::clean();
+        fs::remove_dir_all(f.root().join("crates/intern")).unwrap();
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), only(RuleKind::MissingSource));
+        assert_eq!(
+            report.violations()[0].at,
+            Location::Path(PathBuf::from("crates/intern/src"))
+        );
+    }
+
+    #[test]
+    fn each_line_keeps_its_own_reason() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "pub struct Slot { pub cx: crate::stage::Cx }\n\
+             pub struct Model { pub slots: Vec<Slot> }\n",
+        );
+        let report = f.check(&clean_deps());
+        let v = &report.violations()[0];
+        assert_eq!(v.lines, vec![1, 2]);
+        // line 1 is the slot, so the reason shown with it is the slot's
+        assert!(
+            v.reason
+                .starts_with("`Slot` holds a staging context through Slot -> Cx:"),
+            "{v}"
+        );
+    }
+
+    /// The checkout the compiler refactor starts from, with the legacy owners still in place
+    const PRE_REFACTOR: &str = "4c13b671";
+
+    #[test]
+    #[ignore = "reads a pre-refactor commit from git history, which shallow CI clones lack"]
+    fn pre_refactor_checkout_breaks_the_expected_rules() {
+        let repo = util::repo_root(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "archive",
+                "--format=tar",
+                PRE_REFACTOR,
+                "Cargo.toml",
+                "crates",
+                "src",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "git archive {PRE_REFACTOR}: {}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        let mut untar = std::process::Command::new("tar")
+            .current_dir(dir.path())
+            .arg("-x")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            untar
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&archive.stdout)
+                .unwrap();
+        }
+        assert!(untar.wait().unwrap().success());
+
+        let deps = WorkspaceDeps::load(dir.path()).unwrap();
+        let report = check_workspace(dir.path(), &deps);
+        let mut expected = BTreeSet::from([
+            RuleKind::ForbiddenDependency {
+                from: "warpspec-value",
+                to: "warpspec-intern",
+            },
+            RuleKind::ForbiddenDependency {
+                from: "warpspec-value",
+                to: "warpspec-sema",
+            },
+            RuleKind::MissingDependency {
+                from: "warpspec-intern",
+                to: "warpspec-value",
+            },
+            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
+            RuleKind::LegacyMechanism(Legacy::RuntimeRustText),
+            RuleKind::LegacyMechanism(Legacy::StoredSets),
+            RuleKind::LegacyMechanism(Legacy::FeedbackRetry),
+            RuleKind::LegacyMechanism(Legacy::ContextInModel),
+            RuleKind::BackendSlotWalk { slot: "build" },
+            RuleKind::BackendSlotWalk {
+                slot: "cursor_done",
+            },
+            RuleKind::BackendSlotWalk { slot: "enabled" },
+            RuleKind::BackendSlotWalk { slot: "fault" },
+            RuleKind::BackendSlotWalk { slot: "pruned" },
+            RuleKind::BackendBuildDecode {
+                symbol: "COUNT_SHIFT",
+            },
+            RuleKind::BackendBuildDecode {
+                symbol: "OUTCOME_MASK",
+            },
+            RuleKind::BackendBuildDecode { symbol: "PACKING" },
+            RuleKind::BackendBuildDecode {
+                symbol: "build_raw_count",
+            },
+        ]);
+        expected.extend(RETIRED_MODULES.iter().map(|r| RuleKind::RetiredModule {
+            crate_dir: r.crate_dir,
+            module: r.module,
+        }));
+        // every lattice but OrderLog, which lived in warpspec-value rather than the stager
+        expected.extend(
+            HEAP_LATTICES
+                .iter()
+                .filter(|l| **l != "OrderLog")
+                .map(|&l| RuleKind::LegacyMechanism(Legacy::HeapLattice(l))),
+        );
+        assert_eq!(report.kinds(), expected, "{report}");
+
+        // the walkers are the two hand-written backend trace walkers, and the model holds
+        // the stager's context through its slots
+        let places = |rule: RuleKind| -> BTreeSet<PathBuf> {
+            report
+                .violations()
+                .iter()
+                .filter(|v| v.rule == rule)
+                .filter_map(|v| match &v.at {
+                    Location::Path(p) => Some(p.clone()),
+                    Location::Crate(_) => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            places(RuleKind::BackendSlotWalk { slot: "build" }),
+            BTreeSet::from([
+                PathBuf::from("crates/cranelift/src/traced.rs"),
+                PathBuf::from("crates/ptx/src/trace.rs"),
+            ])
+        );
+        // `RtModel` names `operand::Node` and `dynv::Walk`, not the `expr::Node` and
+        // `act::Walk` that hold a context, so only the slot's own `cx` counts
+        assert_eq!(
+            places(RuleKind::LegacyMechanism(Legacy::ContextInModel)),
+            BTreeSet::from([PathBuf::from("crates/gen/src/model.rs")])
+        );
+    }
+}
