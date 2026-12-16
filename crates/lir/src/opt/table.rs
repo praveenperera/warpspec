@@ -13,6 +13,7 @@
 //! assigned, constants and the state behind an immutable reference), so reading the atoms where
 //! the table is used gives the values the original expression read
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -34,7 +35,7 @@ pub fn truth_tables(m: &Module) -> Module {
     out
 }
 
-/// Hashes an expression's address, which needs no SipHash
+/// Hashes an expression's address or an atom's index, which need no SipHash
 #[derive(Default)]
 struct PtrHasher(u64);
 
@@ -86,6 +87,19 @@ struct FnCx<'a> {
     users: HashMap<u32, Vec<u32>>,
     /// Locals read outside the initializers of def locals
     escapes: HashSet<u32>,
+    /// [`Eval`]'s buffers, kept from one table to the next, so that a table costs its own
+    /// evaluation rather than the size of the function, whose locals the memo has one entry
+    /// each for
+    scratch: RefCell<Scratch>,
+}
+
+/// What [`FnCx::truth_table`] evaluates in: each atom's value, all 0 between tables, and each
+/// def local's memo with the round it was stamped in, every round after the last table's
+#[derive(Default)]
+struct Scratch {
+    vals: Vec<i128>,
+    memo: Vec<(u32, i128)>,
+    round: u32,
 }
 
 impl<'a> FnCx<'a> {
@@ -116,6 +130,7 @@ impl<'a> FnCx<'a> {
             atom_expr: PtrMap::default(),
             users: HashMap::new(),
             escapes: HashSet::new(),
+            scratch: RefCell::default(),
         };
         cx.uses_block(&f.body);
         cx
@@ -361,12 +376,26 @@ impl<'a> FnCx<'a> {
                 ops: 0,
             });
         }
+        // the parts' atoms in the order they first appear; a set finds them in a wide support,
+        // which a search of the list would take time quadratic in
         let merge = |parts: &[Support], extra: u32| -> Option<Support> {
-            let mut atoms: Vec<usize> = Vec::new();
+            let all: usize = parts.iter().map(|s| s.atoms.len()).sum();
+            let mut atoms: Vec<usize> = Vec::with_capacity(all);
+            let wide = all > 16;
+            let mut seen: HashSet<usize, BuildHasherDefault<PtrHasher>> = if wide {
+                HashSet::with_capacity_and_hasher(all, BuildHasherDefault::default())
+            } else {
+                HashSet::default()
+            };
             let mut ops = extra;
             for s in parts {
                 for &a in &s.atoms {
-                    if !atoms.contains(&a) {
+                    let new = if wide {
+                        seen.insert(a)
+                    } else {
+                        !atoms.contains(&a)
+                    };
+                    if new {
                         atoms.push(a);
                     }
                 }
@@ -453,13 +482,22 @@ impl<'a> FnCx<'a> {
     fn truth_table(&self, e: &Expr, atoms: &[usize]) -> Option<u64> {
         let bits: u32 = atoms.iter().map(|&a| self.atoms[a].bits).sum();
         let n = 1usize << bits;
-        let mut table = 0u64;
+        let mut s = self.scratch.take();
+        // the atoms made since the last table start at 0, as every atom but this table's is
+        s.vals.resize(self.atoms.len(), 0);
+        // the rounds go on from the last table's, so none of its memo holds, and start over
+        // with a cleared memo once they would wrap
+        if s.memo.len() != self.f.locals.len() || s.round > u32::MAX - (1 << MAX_BITS) {
+            s.memo = vec![(0, 0); self.f.locals.len()];
+            s.round = 0;
+        }
         let mut ev = Eval {
             cx: self,
-            vals: vec![0; self.atoms.len()],
-            memo: vec![(0, 0); self.f.locals.len()],
-            round: 0,
+            vals: std::mem::take(&mut s.vals),
+            memo: std::mem::take(&mut s.memo),
+            round: s.round,
         };
+        let mut table = Some(0u64);
         for i in 0..n {
             let mut off = 0;
             for &a in atoms {
@@ -468,11 +506,24 @@ impl<'a> FnCx<'a> {
                 off += b;
             }
             ev.round += 1;
-            if ev.eval(e)? != 0 {
-                table |= 1 << i;
+            match ev.eval(e) {
+                Some(0) => {}
+                Some(_) => table = table.map(|t| t | 1 << i),
+                None => {
+                    table = None;
+                    break;
+                }
             }
         }
-        Some(table)
+        for &a in atoms {
+            ev.vals[a] = 0;
+        }
+        *self.scratch.borrow_mut() = Scratch {
+            vals: ev.vals,
+            memo: ev.memo,
+            round: ev.round,
+        };
+        table
     }
 
     /// The table lookup that replaces boolean `init` over `atoms`

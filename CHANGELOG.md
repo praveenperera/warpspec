@@ -26,7 +26,7 @@
 
 - The generator handles empty sequences and scales its staging limits with the model. Compiled checks now preserve lazy evaluation of functions and filters, handle bags with symmetric keys and report bag arithmetic overflow with TLC's exit code 255.
 - `cargo xtask audit-shards` lets idle workers take tests from busy workers. Release records use schema 2. Differential fuzzing now compares more CPU modes, state counts and counterexamples against TLC.
-
+- The IR optimizer's truth-table pass, which the generator runs on the IR it writes for the Cranelift JIT, no longer clears a memo the size of the function for each table or searches the atom list of each merge it makes one atom at a time, so optimizing a large liveness model takes about 30% fewer CPU cycles.
 ## [0.4.0] - 2026-12-11
 
 warpspec is now in beta. This release supports more TLA+ specs, reduces memory use on large searches, and lets you check GPU compatibility on a machine without a GPU.
