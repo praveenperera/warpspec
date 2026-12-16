@@ -6,7 +6,9 @@
 use serde_json::json;
 
 use crate::harness::AUTO_COLD;
-use crate::support::{Expect, Tlc, assert_every_run, assert_report, check, write_spec};
+use crate::support::{
+    Expect, Tlc, assert_every_run, assert_report, check, check_every_run, write_spec,
+};
 
 #[test]
 fn a_false_constant_conjunct_of_the_specification_is_tlcs_cfg_error() {
@@ -155,6 +157,28 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
             code,
             v,
             &Tlc::Passed((2, 3, 2)),
+        );
+    }
+}
+
+/// `B <-[Inner] MCB` replaces the body of Inner's `B`, which the named instance `I!B` copies,
+/// and `Nat <- [Z]Three` replaces the standard `Nat` wherever a module shares the body Z reads,
+/// the root's own `Nat` included as it extends Naturals too (TLC 2026.11.28: exit 12 on
+/// `x = <<2, 3, 3>>`)
+#[test]
+fn a_module_scoped_replacement_reaches_every_body_sharing_it() {
+    let inner = "EXTENDS FiniteSets\nB == {1, 2, 3}\nCount == Cardinality(B)";
+    let z = "LOCAL INSTANCE Naturals\nLOCAL INSTANCE FiniteSets\nSmall == Cardinality((0..5) \\cap Nat)";
+    let tla = "---- MODULE M ----\nEXTENDS Naturals, FiniteSets, TLC, Z\nVARIABLE x\nI == INSTANCE Inner\nMCB == {1, 2}\nThree == 0..2\nInit == x = <<I!Count, Small, Cardinality((0..5) \\cap Nat)>>\nNext == UNCHANGED x\nInv == x = <<2, 3, 6>>\n====\n";
+    let cfg =
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT B <-[Inner] MCB\nCONSTANT Nat <- [Z]Three\n";
+    let init = [json!({ "x": [2, 3, 3] })];
+    for (run, code, v) in check_every_run(tla, cfg, &[("Inner", inner), ("Z", z)], &[]) {
+        assert_report(
+            &format!("scoped replacement on {run:?}"),
+            code,
+            v,
+            &Tlc::Violated("Inv", &init),
         );
     }
 }

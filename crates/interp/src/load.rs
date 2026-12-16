@@ -877,6 +877,7 @@ fn load_inner(
             })
             .collect();
         follow_internal_refs(&mut out, &scopes, &unscoped, &instance_params)?;
+        apply_scoped_replacements(&mut out, &scopes, &cfg, &unscoped)?;
     }
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
@@ -1476,6 +1477,54 @@ fn declaration_defs(modules: &[Module], id: &DeclId) -> Vec<(usize, usize)> {
     held
 }
 
+/// Installs the cfg's module-scoped replacements `X <-[M] Y` in the loaded modules, through
+/// the one owner every engine shares ([`warpspec_sema::scoped`]), before the loader binds
+/// names. One that names what M does not define, or a right side the root does not define,
+/// is refused rather than guessed
+fn apply_scoped_replacements(
+    out: &mut [Module],
+    scopes: &Scopes<'_>,
+    cfg: &Config,
+    unscoped: &[&str],
+) -> L<()> {
+    let scoped: Vec<(&str, &str, &str)> = cfg
+        .constants
+        .iter()
+        .filter_map(|c| match c {
+            Constant::Replace {
+                name,
+                module: Some(m),
+                by,
+            } => Some((m.name.as_str(), name.name.as_str(), by.name.as_str())),
+            _ => None,
+        })
+        .collect();
+    if scoped.is_empty() {
+        return Ok(());
+    }
+    for &(m, x, y) in &scoped {
+        if scopes.node(m, x).is_none() {
+            return Err(unsupported(format!(
+                "the cfg entry {x} <-[{m}] {y}, where {m} defines no {x}"
+            )));
+        }
+        if scopes.root_node(y).is_none() {
+            return Err(unsupported(format!(
+                "the cfg entry {x} <-[{m}] {y}, where the root module defines no {y}"
+            )));
+        }
+    }
+    let lowered = warpspec_sema::cfg::from_config(cfg.clone())
+        .map_err(|e| unsupported(format!("the cfg's module-scoped replacements: {e}")))?;
+    let overrides =
+        warpspec_sema::scoped::ScopedOverrides::new(scopes, &lowered.base, &lowered.scoped_values)
+            .map_err(unsupported)?;
+    let unscoped: HashSet<String> = unscoped.iter().map(|n| n.to_string()).collect();
+    overrides
+        .apply_replacements(out, scopes, &unscoped)
+        .map_err(unsupported)
+}
+
 /// Points each INSTANCE copy's internal reference at the unscoped override TLC reads there,
 /// matching `gen/src/frontend.rs::follow_internal_refs`
 fn follow_internal_refs(
@@ -1897,10 +1946,14 @@ impl<'a> Loader<'a> {
             .collect();
         for c in &cfg.constants {
             let n = c.name().name.as_str();
-            // a value scoped to a module reaches every copy, as `scoped_defs` finds them
+            // a value scoped to a module reaches every copy, as `scoped_defs` finds them, and a
+            // scoped replacement every body sharing it (`apply_scoped_replacements`)
             if matches!(
                 c,
                 Constant::Value {
+                    module: Some(_),
+                    ..
+                } | Constant::Replace {
                     module: Some(_),
                     ..
                 }
@@ -2039,6 +2092,11 @@ impl<'a> Loader<'a> {
                     }
                     self.replace.insert(name.name.clone(), by.name.clone());
                 }
+                // installed in the bodies it reaches before names were bound
+                // (`apply_scoped_replacements`)
+                Constant::Replace {
+                    module: Some(_), ..
+                } => {}
                 _ => {
                     return Err(unsupported(format!(
                         "the cfg entry for {}, scoped to a module or at a point",
