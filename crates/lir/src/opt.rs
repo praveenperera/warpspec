@@ -28,7 +28,7 @@ use crate::analysis::index_in_bounds;
 use crate::interp::{self, Value};
 use crate::ir::{
     Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place,
-    SinkCall, Stmt, Ty, UnOp,
+    Stmt, Ty, UnOp,
 };
 
 pub use table::truth_tables;
@@ -360,11 +360,7 @@ impl Forward<'_> {
                     }
                 }
             }
-            ExprKind::Sink(s) => {
-                if let SinkCall::Emit(x) | SinkCall::Pruned(x) = s {
-                    self.expr(x);
-                }
-            }
+            ExprKind::Sink(s) => s.operands_mut().into_iter().for_each(|x| self.expr(x)),
             ExprKind::Block { body, .. } => self.block(body),
         }
         if let Some(v) = fold(e) {
@@ -665,7 +661,10 @@ fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
                 }
             }
         }
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => sweep_expr(x, info, reads),
+        ExprKind::Sink(s) => s
+            .operands_mut()
+            .into_iter()
+            .for_each(|x| sweep_expr(x, info, reads)),
         _ => {}
     }
 }
@@ -756,17 +755,12 @@ fn visit_place(p: &Place, v: &mut impl Visit) {
 fn visit_expr(e: &Expr, v: &mut impl Visit) {
     v.expr(e);
     match &e.kind {
-        ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Local(_)
-        | ExprKind::Const(_)
-        | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => {}
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
+        ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| visit_expr(x, v)),
         ExprKind::Block { body, .. } => visit_block(body, v),
-        ExprKind::Unary(_, x)
-        | ExprKind::Cast(x)
-        | ExprKind::Field(x, _)
-        | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => visit_expr(x, v),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            visit_expr(x, v)
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             visit_expr(a, v);
             visit_expr(b, v);

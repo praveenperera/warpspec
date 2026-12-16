@@ -769,10 +769,14 @@ WS_KERNEL ws_sym_commit(const ws_u64* cand, const ws_u64* cand_fp, const ws_u32*
 //
 //   template <typename F> ws_u32 traced_successors(const State& s, F& f);
 //
-// which calls f.emit(k, t) for each successor t slot k builds that the CONSTRAINT keeps, in
-// the order `successors` emits them, f.overflow(k, site) for each build of slot k that left
-// the encoding with the overflow site its failed check left, and f.pruned(k, code, from) for each build of a pruned successor that fails a
-// check with `code`, the slot's cursor at `from`. A run of states expands in two launches:
+// the model's trace walk, which warpspec-lir writes once for every backend. It calls
+// f.trace_kept(k, j, t) for each successor t slot k builds that the CONSTRAINT keeps, with the
+// j copies of it `successors` emits, in the order it emits them,
+// f.trace_overflow(k, site, check, from) for each build of slot k that stops the search at
+// the overflow site `site` (`check` when a check failed there, else a count past MULT_MAX),
+// and f.trace_pruned(k, code, from) for each build of a pruned successor that fails a check
+// with `code`, the slot's cursor at `from`; each returns whether to stop the walk, which
+// these never do. A run of states expands in two launches:
 // ws_tr_count counts each state's successors, the host turns the counts into offsets, and
 // ws_tr_emit writes them there, so they come back grouped by parent in the run's order and
 // in Next's order within a parent, whatever order threads run in
@@ -801,20 +805,21 @@ struct WsTrCount {
     ws_u32 trunc;
     ws_u32 pruned_n;
 
-    WS_FN void emit(ws_u32 k, const State& t) {
-        if (kids != WS_TR_SATURATED) {
-            kids += 1;
-        }
+    WS_FN bool trace_kept(ws_u32 k, ws_u32 j, const State& t) {
+        kids = j > WS_TR_SATURATED - kids ? WS_TR_SATURATED : kids + j;
+        return false;
     }
 
-    WS_FN void overflow(ws_u32 k, ws_u64 at) {
+    template <unsigned long long N>
+    WS_FN bool trace_overflow(ws_u32 k, ws_u64 at, bool check, const ws_array<ws_u64, N>& from) {
         if (over == WS_TR_NO_SLOT && trunc == WS_TR_NO_SLOT) {
             over = k;
             site = at;
         }
+        return false;
     }
 
-    template <unsigned long long N> WS_FN void pruned(ws_u32 k, ws_u32 code, const ws_array<ws_u64, N>& from) {
+    template <unsigned long long N> WS_FN bool trace_pruned(ws_u32 k, ws_u32 code, const ws_array<ws_u64, N>& from) {
         if (ws_tr_truncated(code)) {
             if (over == WS_TR_NO_SLOT && trunc == WS_TR_NO_SLOT) {
                 trunc = k;
@@ -822,6 +827,7 @@ struct WsTrCount {
         } else if (ws_tr_pruned_inv(code) && pruned_n != WS_TR_SATURATED) {
             pruned_n += 1;
         }
+        return false;
     }
 };
 
@@ -841,18 +847,26 @@ struct WsTrEmit {
     ws_u64* pit;
     ws_u64 pat;
 
-    WS_FN void emit(ws_u32 k, const State& t) {
-        ws_store(out + at * WS_W, t);
-        fp[at] = fingerprint(t);
-        code[at] = invariants_hold(t);
-        slot[at] = k;
-        at += 1;
+    WS_FN bool trace_kept(ws_u32 k, ws_u32 j, const State& t) {
+        ws_u64 h = fingerprint(t);
+        ws_u32 c = invariants_hold(t);
+        for (ws_u32 i = 0; i < j; i++) {
+            ws_store(out + at * WS_W, t);
+            fp[at] = h;
+            code[at] = c;
+            slot[at] = k;
+            at += 1;
+        }
+        return false;
     }
 
-    WS_FN void overflow(ws_u32 k, ws_u64 site) {}
+    template <unsigned long long N>
+    WS_FN bool trace_overflow(ws_u32 k, ws_u64 site, bool check, const ws_array<ws_u64, N>& from) {
+        return false;
+    }
 
     // the cursor's N words per record: FAM for a model with families, else 1
-    template <unsigned long long N> WS_FN void pruned(ws_u32 k, ws_u32 c, const ws_array<ws_u64, N>& from) {
+    template <unsigned long long N> WS_FN bool trace_pruned(ws_u32 k, ws_u32 c, const ws_array<ws_u64, N>& from) {
         if (ws_tr_pruned_inv(c)) {
             pcode[pat] = c;
             pslot[pat] = k;
@@ -862,6 +876,7 @@ struct WsTrEmit {
             }
             pat += 1;
         }
+        return false;
     }
 };
 

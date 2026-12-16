@@ -47,7 +47,7 @@ fn decode(name: &str, k: u32, i: usize) -> Vec<VisitOp> {
     let run = Module {
         funcs: m.funcs.iter().chain(&t.funcs).cloned().collect(),
         pruned_trace: None,
-        ..m.clone()
+        ..m.module().clone()
     };
     let words = m.meta.words as usize;
     let f = run.func("pruned_var").expect("pruned_var");
@@ -103,7 +103,11 @@ fn trace_pruned_decoders_run() {
 #[test]
 fn init_pruned_decoders_lower() {
     let m = model("trace_pruned_init");
-    let t = m.pruned_trace.expect("decoders").expect("decoders lower");
+    let t = m
+        .pruned_trace
+        .clone()
+        .expect("decoders")
+        .expect("decoders lower");
     assert_eq!(m.meta.init_pruned, [1]);
     assert_eq!(t.init, [((0, 0), vec![VisitOp::Int(3)])]);
 }

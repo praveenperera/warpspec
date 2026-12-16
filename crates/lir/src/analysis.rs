@@ -7,8 +7,7 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    Arg, BinOp, Block, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place, SinkCall,
-    Stmt, Ty,
+    Arg, BinOp, Block, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place, Stmt, Ty,
 };
 
 /// Scalar leaves in a value of type `t`
@@ -208,8 +207,7 @@ impl Analysis<'_, '_> {
                 self.expr(a);
                 self.expr(b);
             }
-            ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => self.expr(x),
-            ExprKind::Sink(_) => {}
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| self.expr(x)),
             ExprKind::Block { body, .. } => self.block(body),
             ExprKind::Call { func, args, .. } => {
                 let callee = self.funcs.get(func.as_str()).copied();

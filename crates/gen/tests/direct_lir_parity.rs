@@ -4,10 +4,24 @@ use std::{
 };
 use warpspec_gen::direct_lir::{self, lower, stage_model};
 use warpspec_lir::{
-    Dialect,
+    Dialect, GpuModule, VerifiedModule,
+    gpu::Kind,
     interp::{Interp, Sink, Value},
-    ir::{ArenaFn, HostFn, Int, Module},
+    ir::{ArenaFn, HostFn, Int},
+    opt::optimize,
+    verify,
 };
+
+/// The optimizer's output for `m`, verified in turn; the optimizer takes the raw module because
+/// a verified one carries the trace walks verification appends, which verifying again refuses
+fn optimized(m: &VerifiedModule) -> VerifiedModule {
+    verify(optimize(&m.clone().into_module())).expect("the optimized module verifies")
+}
+
+/// `m` as the GPU emitters take it
+fn gpu_module(m: &VerifiedModule) -> GpuModule<warpspec_lir::VerdictReady> {
+    GpuModule::try_from(m.clone()).expect("a GPU module")
+}
 
 #[derive(Debug, Default, PartialEq)]
 struct Events {
@@ -60,7 +74,7 @@ fn compare(body: &str, cfg: &str, flags: &[&str]) -> (usize, usize, usize) {
 }
 fn compare_staged(model: &warpspec_gen::Model) -> (usize, usize, usize) {
     let direct = lower(model).unwrap();
-    let optimized = warpspec_lir::opt::optimize(&direct);
+    let optimized = optimized(&direct);
     assert_eq!(direct.meta, optimized.meta);
     assert_eq!(direct.intern, optimized.intern);
     if !direct.meta.pruned_checks && direct.intern.is_none() {
@@ -75,7 +89,11 @@ fn compare_staged(model: &warpspec_gen::Model) -> (usize, usize, usize) {
     }
     walk(&direct, &optimized, model.slots.len())
 }
-fn walk(direct: &Module, optimized: &Module, slots: usize) -> (usize, usize, usize) {
+fn walk(
+    direct: &VerifiedModule,
+    optimized: &VerifiedModule,
+    slots: usize,
+) -> (usize, usize, usize) {
     let check_jit = (!direct.meta.pruned_checks).then(|| {
         let jit = warpspec_cranelift::CompiledModel::compile(direct).unwrap();
         let reference = warpspec_cranelift::CompiledModel::compile(optimized).unwrap();
@@ -341,12 +359,15 @@ OK == Value <= 2"
                     assert!(!gpu.code.is_empty());
                 }
                 assert!(
-                    !warpspec_ptx::emit(&module, warpspec_ptx::Target::new(89).unwrap())
-                        .unwrap()
-                        .is_empty()
+                    !warpspec_ptx::emit(
+                        &gpu_module(&module),
+                        warpspec_ptx::Target::new(89).unwrap()
+                    )
+                    .unwrap()
+                    .is_empty()
                 );
                 let init = vec![0; width];
-                for module in [&module, &warpspec_lir::opt::optimize(&module)] {
+                for module in [&module, &optimized(&module)] {
                     let jit = warpspec_cranelift::CompiledModel::compile(module).unwrap();
                     let traced = warpspec_cranelift::TracedModel::compile(module).unwrap();
                     let mut buf = warpspec_cranelift::StateBuf::new(width);
@@ -498,9 +519,9 @@ All == \A i \in x : i # 3
     )
     .unwrap();
     let direct = lower(&m).unwrap();
-    let optimized = warpspec_lir::opt::optimize(&direct);
+    let optimized = optimized(&direct);
     assert_eq!(direct.intern, optimized.intern);
-    let run = |module: &Module| {
+    let run = |module: &VerifiedModule| {
         let mut host = CorpusHost {
             arena: Some(Arena::new(module.intern.as_ref().unwrap())),
             events: Events::default(),
@@ -579,7 +600,7 @@ fn regression_specs() {
         ])
         .unwrap();
         let direct = lower(&m).unwrap_or_else(|e| panic!("{spec}: {e}"));
-        let optimized = warpspec_lir::opt::optimize(&direct);
+        let optimized = optimized(&direct);
         assert_eq!(direct.meta, optimized.meta);
         assert_eq!(walk(&direct, &optimized, m.slots.len()).0, count);
     }
@@ -596,7 +617,7 @@ Next == /\ PrintT(x) /\ x' = ~x",
         &[],
     );
     let d = lower(&m).unwrap();
-    let optimized = warpspec_lir::opt::optimize(&d);
+    let optimized = optimized(&d);
     assert!(d.meta.runtime && d.meta.prints);
     for module in [&d, &optimized] {
         let mut host = CorpusHost {
@@ -629,7 +650,7 @@ Next == /\ \E a \in s : a <= 2
         &[],
     );
     let direct = lower(&m).unwrap();
-    for module in [&direct, &warpspec_lir::opt::optimize(&direct)] {
+    for module in [&direct, &optimized(&direct)] {
         let it = Interp::new(module).unwrap();
         let mut ev = Events::default();
         let n = it
@@ -657,7 +678,7 @@ OK == x = 0";
     for (cfg, expected) in [("", 1), ("INVARIANT OK", 0)] {
         let (m, _) = stage(spec, cfg, &[]);
         let direct = lower(&m).unwrap();
-        let optimized = warpspec_lir::opt::optimize(&direct);
+        let optimized = optimized(&direct);
         for module in [&direct, &optimized] {
             let it = Interp::new(module).unwrap();
             let mut ev = Events::default();
@@ -779,7 +800,7 @@ Bound == Key > 0"
         use warpspec_lir::ir::InitStop;
         assert_eq!(direct.meta.init_stop, m.init_error);
         assert!(matches!(
-            (kind, direct.meta.init_stop),
+            (kind, direct.meta.init_stop.clone()),
             (0, Some(InitStop::View))
                 | (1, Some(InitStop::Constraint(_)))
                 | (2, Some(InitStop::Eval(_)))
@@ -830,7 +851,7 @@ fn compare_corpus() {
                 continue;
             }
         };
-        let optimized = warpspec_lir::opt::optimize(&direct);
+        let optimized = optimized(&direct);
         assert_eq!(direct.meta, optimized.meta, "{spec:?}");
         assert_eq!(direct.intern, optimized.intern, "{spec:?}");
         compare_hooks(&m, &direct, &optimized, spec);
@@ -886,8 +907,8 @@ impl Sink for CorpusHost {
 
 fn compare_hooks(
     m: &warpspec_gen::Model,
-    direct: &Module,
-    optimized: &Module,
+    direct: &VerifiedModule,
+    optimized: &VerifiedModule,
     spec: &std::path::Path,
 ) {
     match (&direct.live, &optimized.live) {
@@ -896,7 +917,7 @@ fn compare_hooks(
         }
         (a, b) => assert_eq!(a, b, "{spec:?}"),
     }
-    let run = |module: &Module| {
+    let run = |module: &VerifiedModule| {
         let it = Interp::new(module).unwrap().with_stack_budget(32 << 20);
         let mut host = CorpusHost {
             events: Events::default(),
@@ -1062,10 +1083,10 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
     }
 }
 
-fn compare_backends(name: &str, d: &Module, optimized: &Module) {
+fn compare_backends(name: &str, d: &VerifiedModule, optimized: &VerifiedModule) {
     use warpspec_cranelift::{CompiledModel, Hosts, LiveModel, StateBuf, TracedModel};
     for dialect in [Dialect::Cuda, Dialect::Msl] {
-        let emit = |m: &Module| {
+        let emit = |m: &VerifiedModule| {
             warpspec_lir::lower_module(m.clone(), name, dialect)
                 .map(|gpu| {
                     assert!(!gpu.code.is_empty());
@@ -1075,7 +1096,7 @@ fn compare_backends(name: &str, d: &Module, optimized: &Module) {
         };
         assert_eq!(emit(d), emit(optimized), "{name}");
     }
-    let run = |m: &Module| {
+    let run = |m: &VerifiedModule| {
         RUNTIME.with_borrow_mut(|rt| *rt = TestRuntime::default());
         let hosts = Hosts::new(m, m.meta.runtime.then(jit_runtime));
         let jit = CompiledModel::compile_in(m, &hosts).unwrap();
@@ -1185,7 +1206,7 @@ fn staged_backend_parity() {
                 ])
                 .unwrap();
                 let d = lower(&m).unwrap();
-                let optimized = warpspec_lir::opt::optimize(&d);
+                let optimized = optimized(&d);
                 assert_eq!(d.meta, optimized.meta, "{name}");
                 assert_eq!(d.intern, optimized.intern, "{name}");
                 if !m.init_pruned.is_empty() {
@@ -1258,7 +1279,7 @@ Con == Len(q) < 2"#,
         &[],
     );
     let raw = lower(&model).unwrap();
-    for module in [&raw, &warpspec_lir::opt::optimize(&raw)] {
+    for module in [&raw, &optimized(&raw)] {
         let jit = warpspec_cranelift::CompiledModel::compile(module).unwrap();
         let mut queue: VecDeque<_> = module
             .meta
@@ -1303,23 +1324,17 @@ fn check_set_trace(name: &str) {
     ])
     .unwrap();
     let raw = lower(&model).unwrap();
-    let optimized = warpspec_lir::opt::optimize(&raw);
+    let optimized = optimized(&raw);
     compare_backends(name, &raw, &optimized);
-    let run = |m: &Module| {
-        // arena handles require a host table on all three GPU paths
+    let run = |m: &VerifiedModule| {
+        // arena handles require a host table, which no GPU path has
         for dialect in [Dialect::Cuda, Dialect::Msl] {
             let blocker = warpspec_lir::lower_module(m.clone(), name, dialect).unwrap_err();
-            assert!(
-                blocker.reason.contains("interned-value arena"),
-                "{blocker:?}"
-            );
+            assert_eq!(blocker.kind, Kind::InternedHandle, "{blocker:?}");
         }
-        let target = warpspec_ptx::Target::new(89).unwrap();
-        let blocker = warpspec_ptx::emit(m, target).unwrap_err();
-        assert!(
-            blocker.reason.contains("interned-value arena"),
-            "{blocker:?}"
-        );
+        // the GPU module type refuses the arena before any emitter sees the module
+        let blocker = GpuModule::try_from(m.clone()).unwrap_err();
+        assert_eq!(blocker.kind, Kind::InternedHandle, "{blocker:?}");
         let it = Interp::new(m).unwrap();
         let mut host = CorpusHost {
             events: Events::default(),
@@ -1363,10 +1378,10 @@ fn packet_fields() {
         assert!(model.layout.vars[0].1.holds_sparse());
         assert_eq!(compare_staged(&model), (distinct, 0, slot_faults));
         let raw = lower(&model).unwrap();
-        for module in [&raw, &warpspec_lir::opt::optimize(&raw)] {
+        for module in [&raw, &optimized(&raw)] {
             assert!(module.intern.is_none());
             assert!(
-                !warpspec_ptx::emit(module, warpspec_ptx::Target::new(89).unwrap())
+                !warpspec_ptx::emit(&gpu_module(module), warpspec_ptx::Target::new(89).unwrap())
                     .unwrap()
                     .is_empty()
             );
@@ -1467,7 +1482,7 @@ fn interned_symmetry_build_and_fault_agree() {
     ] {
         let (m, _) = stage(&body, cfg, &[]);
         let module = lower(&m).unwrap();
-        for module in [&module, &warpspec_lir::opt::optimize(&module)] {
+        for module in [&module, &optimized(&module)] {
             let it = Interp::new(module).unwrap();
             let mut host = CorpusHost {
                 rt: TestRuntime::default(),
@@ -1587,7 +1602,7 @@ fn check_arena_copy(name: &str, operation: ArenaFn, handle: &str, body: &str) {
     )
     .unwrap();
     let direct = lower(&model).unwrap();
-    let optimized = warpspec_lir::opt::optimize(&direct);
+    let optimized = optimized(&direct);
     compare_backends(name, &direct, &optimized);
     for module in [&direct, &optimized] {
         let mut host = CorpusHost {

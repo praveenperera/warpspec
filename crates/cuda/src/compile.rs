@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_lir::gpu::Blocker;
+use warpspec_lir::{GpuModule, VerdictReady};
 use warpspec_ptx::Target;
 
 use crate::nvrtc::{Nvrtc, NvrtcError};
@@ -281,38 +282,33 @@ pub fn compile_program(
     })
 }
 
-/// Direct PTX compilation of [`Program::Search`] directly from an [`warpspec_lir::ir::Module`]
-/// without re-parsing Rust source.
+/// Direct PTX compilation of [`Program::Search`] from a verified [`warpspec_lir::GpuModule`]
+/// without re-parsing Rust source
 pub fn compile_direct(
     model: &Model,
-    lir: &warpspec_lir::ir::Module,
+    lir: &GpuModule<VerdictReady>,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     compile_direct_program(model, lir, Program::Search, arch, cache)
 }
 
-/// Direct PTX compilation of `program` from an already-constructed [`warpspec_lir::ir::Module`],
-/// keyed by the typed input rather than generated source. The cache is
-/// keyed on a deterministic digest of `lir` in a dedicated IR namespace after validating that
-/// `lir.meta` agrees with `model.meta`.
+/// Direct PTX compilation of `program` from a verified [`warpspec_lir::GpuModule`], keyed by
+/// the typed input rather than generated source. The cache is keyed on a deterministic digest
+/// of `lir` in a dedicated IR namespace after validating that `lir.meta` agrees with
+/// `model.meta`
 pub fn compile_direct_program(
     model: &Model,
-    lir: &warpspec_lir::ir::Module,
+    lir: &GpuModule<VerdictReady>,
     program: Program,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     let start = Instant::now();
     let target = target(arch)?;
-    // Validate the IR against the host metadata and pruned-check soundness rules before touching
-    // the cache so mismatched or unchecked modules can never receive cached kernels.
+    // validate the IR against the host metadata before touching the cache so a mismatched
+    // module never receives cached kernels; a verdict module kept its pruned checks
     agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
-    if lir.meta.pruned_checks && !lir.meta.pruned_lowered {
-        return Err(CompileError::Direct(Blocker::pruned_checks(
-            warpspec_ptx::BACKEND,
-        )));
-    }
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
     let agreed = format!(
@@ -726,7 +722,7 @@ mod tests {
     }
 
     /// VariantMsgs, whose 124-bit state variable the model holds in 128-bit integers
-    fn wide_model() -> (Model, warpspec_lir::ir::Module) {
+    fn wide_model() -> (Model, GpuModule<VerdictReady>) {
         let rs = warpspec_gen::fixtures::module("variant_msgs");
         let low =
             warpspec_lir::lower_module(rs.clone(), "variant_msgs", warpspec_lir::Dialect::Cuda)
@@ -735,6 +731,7 @@ mod tests {
             meta: low.meta,
             cu: low.code,
         };
+        let rs = GpuModule::try_from(rs).expect("a GPU module");
         (model, rs)
     }
 
@@ -770,6 +767,7 @@ mod tests {
             meta: low.meta,
             cu: low.code,
         };
+        let rs = GpuModule::try_from(rs).expect("a GPU module");
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let at = Some(&cache);
@@ -836,7 +834,7 @@ mod tests {
     }
 
     /// A VIEW model whose view fails on an initial state
-    fn view_model() -> (Model, warpspec_lir::ir::Module) {
+    fn view_model() -> (Model, GpuModule<VerdictReady>) {
         let rs = warpspec_gen::fixtures::module("view_init_error");
         let low =
             warpspec_lir::lower_module(rs.clone(), "view_init_error", warpspec_lir::Dialect::Cuda)
@@ -846,6 +844,7 @@ mod tests {
             meta: low.meta,
             cu: low.code,
         };
+        let rs = GpuModule::try_from(rs).expect("a GPU module");
         (model, rs)
     }
 
@@ -890,6 +889,7 @@ mod tests {
             meta: low.meta,
             cu: low.code,
         };
+        let rs = GpuModule::try_from(rs).expect("a GPU module");
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let narrow = |m: &Model| {
@@ -1018,7 +1018,8 @@ mod tests {
     fn direct_module_compile_rejects_mismatched_pruned_metadata() {
         let pruned_low =
             warpspec_gen::fixtures::gpu("trace_pruned", warpspec_lir::Dialect::Cuda).unwrap();
-        let ovf_ir = warpspec_gen::fixtures::module("trace_overflow");
+        let ovf_ir = GpuModule::try_from(warpspec_gen::fixtures::module("trace_overflow"))
+            .expect("a GPU module");
         let pruned_model = Model {
             meta: pruned_low.meta,
             cu: pruned_low.code,

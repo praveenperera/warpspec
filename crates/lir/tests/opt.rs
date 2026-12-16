@@ -29,7 +29,8 @@ fn models() -> Vec<(String, Module)> {
                 .expect("a name")
                 .to_string_lossy()
                 .into_owned();
-            let m = warpspec_gen::fixtures::probe(&name);
+            // its trace walks too, which the backends optimize with the rest
+            let m = warpspec_gen::fixtures::probe(&name).into_executable();
             (name, m)
         })
         .collect()

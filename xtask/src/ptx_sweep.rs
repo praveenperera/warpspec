@@ -103,6 +103,12 @@ fn sweep_one(opts: &PtxSweepOpts, model: &util::ManifestModel, k: usize) -> Resu
     }
     let module = warpspec_lir::wire::read_gpu(&rs).map_err(|e| eyre!("{e}"))?;
     let wide = module.widest_int() > 64;
+    // a model only the CPU runs (interned values, host calls) fails the sweep as the emitter
+    // would have refused it
+    let module = match warpspec_lir::GpuModule::try_from(module) {
+        Ok(m) => m,
+        Err(b) => return Ok(Outcome::Failed(b.to_string())),
+    };
     let mut bytes = 0;
     for arch in &opts.archs {
         let target = warpspec_ptx::Target::parse(arch)

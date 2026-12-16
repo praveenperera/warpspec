@@ -1,169 +1,679 @@
-//! `traced_successors`, which the counterexample kernels call (metal/msl/trace.metal, and
-//! cuda/cu/bfs.cuh's `ws_tr_*`): the model's successors with the slot that built each, in MSL
-//! or CUDA C++, over the slot functions every generated model has
+//! The trace walks: every build of a state's successors, in the order `successors` makes them,
+//! reported to a trace sink ([`TraceEvent`]) with the slot that made it
+//!
+//! Counterexample traces replay these walks to name each step's action and to find the build
+//! that stopped the search. They are written once here, as LIR functions over the slot
+//! functions every generated model has (`enabled`, `build`, and `cursor_done` and `pruned`
+//! when it has them), so every backend runs the same walk: the interpreter, Cranelift, the
+//! Rust, MSL and CUDA C++ emitters and the PTX kernels each translate these functions as they
+//! translate any other, and supply only the sink
+//!
+//! A walk takes the state and the trace sink and returns what `successors` returns: the copies
+//! TLC counts generated, saturating at `u32::MAX` (0 is a deadlock). For each build it reports,
+//! in this order and as far as its [`TraceWalk`] asks:
+//!
+//! - [`TraceEvent::Kept`] once per copy TLC counts of a successor the CONSTRAINT keeps
+//! - [`TraceEvent::Overflow`] for a build that stops the search: a failed check, or a count
+//!   past `MULT_MAX`, which `build` packs as 0 and which counts as one copy
+//! - [`TraceEvent::Pruned`] for a successor the CONSTRAINT or ACTION_CONSTRAINT pruned that
+//!   fails a check TLC still makes on it, in a model lowered with those checks
+//!
+//! A sink event is a bool: true stops the walk, which returns at once
 
-use crate::Blocker;
-use crate::c::Dialect;
-use crate::gpu::Kind;
-use crate::ir::{ConstVal, Module};
 use warpspec_abi::trace_recovery::TraceSlots;
 
-/// `traced_successors` around the build of one slot `k`, which `TRACED` or `TRACED_FAMILY`
-/// supply
-const TRACED_HEAD: &str = "
-template <typename F> @FN@ @U32@ traced_successors(@T@const State& s, @T@F& f) {
-    auto m = m_enabled(s);
-    @U32@ n = 0u;
-    for (@U64@ w = 0ul; w < m_MASK_WORDS; w++) {
-        @U64@ b = m[w];
-        while (b != 0ul) {
-            @U32@ k = @U32@(w) * 64u + ws_trailing_zeros(b);
-            b &= b - 1ul;
-";
-const TRACED_TAIL: &str = "        }
-    }
-    return n;
-}
-";
-/// One build of slot `k`, reported once per copy TLC counts, as `successors` emits them
-const TRACED: &str = "            @CURSOR@ from = ws_fill<@U64@, @FAMW@>(0ul);
-            State t = s;
-            @U32@ r = m_build(s, t, k);
-@BODY@";
-/// A family slot builds one successor per value its cursor walks, until the cursor is done;
-/// `from` is the value that built the successor, before the build moved the cursor on
-const TRACED_FAMILY: &str = "            @CURSOR@ it = ws_fill<@U64@, @FAMW@>(0ul);
-            while (true) {
-                @CURSOR@ from = it;
-                State t = s;
-                @U32@ r = m_build(s, t, k, it);
-@BODY@                if (m_cursor_done(it)) {
-                    break;
-                }
-            }
-";
-/// What one build reports: `f.emit(k, t)` per copy of a successor the CONSTRAINT keeps,
-/// `f.overflow(k, site)` for a build that left the encoding, with the overflow site its failed
-/// check left in the successor's first word, and `f.pruned(k, code, from)` for a pruned
-/// successor that fails a check TLC still makes on it (`@PRUNED@`). A count past `MULT_MAX`,
-/// which `build` packs as 0, is one copy and an overflow, as `successors` has it, at the
-/// host's FORK_SITE where no check failed, and `n` saturates as there
-const TRACED_BODY: &str = "            @U32@ j = r >> @COUNT_SHIFT@;
-            bool wide = (r & @OUTCOME_MASK@u) != m_DISABLED && j == 0u;
-            if (wide) {
-                j = 1u;
-            }
-            if ((r & @OUTCOME_MASK@u) != m_DISABLED) {
-                n = n > 0xffffffffu - j ? 0xffffffffu : n + j;
-            }
-            if ((r & @OUTCOME_MASK@u) == m_BUILT) {
-                for (; j > 0u; j--) {
-                    f.emit(k, t);
-                }
-            }
-            if ((r & @OUTCOME_MASK@u) == m_OVERFLOW || wide) {
-                f.overflow(k, (r & @OUTCOME_MASK@u) == m_OVERFLOW ? t[0] : @FORK_SITE@);
-            }
-@PRUNED@";
-const TRACED_PRUNED: &str = "            if ((r & @OUTCOME_MASK@u) == m_CONSTRAINED) {
-                @U32@ code = m_pruned(s, k, from);
-                if (code != 0u) {
-                    f.pruned(k, code, from);
-                }
-            }
-";
+use crate::ir::{
+    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Local, LocalDecl, Module,
+    Param, Pass, Place, SinkCall, Stmt, TraceEvent, Ty,
+};
+use crate::verify::{MODULE, VerifyError, malformed};
 
-/// The model's successors with the slot that built each, in the order `successors` emits
-/// them: `f.emit(k, t)` for each successor `t` slot `k` builds, `f.overflow(k, site)` for each
-/// build of slot `k` that left the encoding with the site its failed check left (the Rust
-/// `trace::overflows`), and, for a model lowered
-/// with its checks on pruned states, `f.pruned(k, code, from)` once for each build of a pruned
-/// successor that fails one with `code`, the cursor at `from`; returns what `successors`
-/// returns (0 is a deadlock). The kernels hold no copy of the Rust `trace` module, so this is
-/// written over the slot functions every generated model has, `enabled` and `build`
-/// The model's `FAM`, the words of its widest family cursor, at least 1
-fn fam(m: &Module) -> Option<usize> {
+/// Which builds' events a walk reports
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceWalk {
+    /// Kept successors, overflows, and the failed checks on pruned successors: `pruned` runs
+    /// on each pruned successor
+    Full,
+    /// Kept successors and overflows only: `pruned` never runs, so a walk that needs no
+    /// pruned successor evaluates nothing `successors`' slots would not
+    Builds,
+}
+
+impl TraceWalk {
+    /// Every walk, in the order [`walks`] gives them
+    pub const ALL: [TraceWalk; 2] = [TraceWalk::Full, TraceWalk::Builds];
+
+    /// The walk's function name, which no model function may take
+    pub const fn name(self) -> &'static str {
+        match self {
+            TraceWalk::Full => "traced_successors",
+            TraceWalk::Builds => "traced_builds",
+        }
+    }
+
+    /// The walk a function name names
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.name() == name)
+    }
+}
+
+/// A trace event as a sink receives it, its operands evaluated
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event<'a> {
+    /// A successor slot `slot` built and the CONSTRAINT keeps, with the copies of it TLC
+    /// counts, each of which `successors` emits
+    Kept {
+        slot: u32,
+        copies: u32,
+        state: &'a [u64],
+    },
+    /// A build of slot `slot` that stops the search: a failed check (`check`), which left
+    /// `site` in the successor's first word, else a count past `MULT_MAX` at `FORK_SITE`
+    Overflow {
+        slot: u32,
+        site: u64,
+        check: bool,
+        cursor: &'a [u64],
+    },
+    /// A pruned successor of slot `slot` that fails a check TLC still makes on it with `code`
+    Pruned {
+        slot: u32,
+        code: u32,
+        cursor: &'a [u64],
+    },
+}
+
+impl Event<'_> {
+    /// The slot whose build the event reports
+    pub fn slot(&self) -> u32 {
+        match *self {
+            Event::Kept { slot, .. }
+            | Event::Overflow { slot, .. }
+            | Event::Pruned { slot, .. } => slot,
+        }
+    }
+}
+
+/// How a model's slots build their successors, read from its slot functions' signatures
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotShape {
+    /// u64 words of a state
+    pub words: u64,
+    /// u64 words of `enabled`'s mask
+    pub mask_words: u64,
+    /// Words of the cursor each event carries: a family slot's cursor, `pruned`'s otherwise,
+    /// 1 when neither has one
+    pub famw: u64,
+    /// Whether the slots build one successor per value a cursor walks (`cursor_done`)
+    pub family: bool,
+    /// Whether the walk checks pruned successors (`pruned`)
+    pub pruned: bool,
+    /// The slots of a model that calls the checker's runtime, which builds every slot in order
+    /// rather than those `enabled` lists, so a slot's guard reads the registers the slots
+    /// before it wrote
+    pub every: Option<u64>,
+}
+
+/// The cursor words a trace event carries in `m`, `max(FAM, 1)` for a model with family
+/// slots, else 1, as [`SlotShape::of`] reads them
+pub(crate) fn cursor_words(m: &Module) -> usize {
+    SlotShape::of(m).map_or(1, |s| s.famw as usize)
+}
+
+fn u64_array(n: u64) -> Ty {
+    Ty::Array(Box::new(Ty::Int(Int::U64)), n)
+}
+
+fn int_const(m: &Module, name: &str) -> Option<i128> {
     m.consts
         .iter()
         .find_map(|c| match (c.name.as_str(), &c.value) {
-            ("FAM", ConstVal::Int(v)) => usize::try_from(*v).ok().map(|v| v.max(1)),
+            (n, ConstVal::Int(v)) if n == name => Some(*v),
             _ => None,
         })
 }
 
-/// The words of the cursor each pruned successor's trace record carries: `FAM` for a model
-/// with family slots, else 1. A family model without `FAM` has no traced successors at all
-/// (`traced_successors` refuses it), so its 1 is never read
-pub(crate) fn cursor_words(m: &Module) -> usize {
-    match m.func("cursor_done") {
-        Some(_) => fam(m).unwrap_or(1),
-        None => 1,
+/// A function's parameters as (pass, type)
+fn sig(f: &Func) -> Result<Vec<(Pass, Ty)>, VerifyError> {
+    f.params
+        .iter()
+        .map(|p| {
+            let d = f.locals.get(p.local.0 as usize).ok_or_else(|| {
+                malformed(&f.name)(format!("parameter local {} undeclared", p.local.0))
+            })?;
+            Ok((p.pass, d.ty.clone()))
+        })
+        .collect()
+}
+
+impl SlotShape {
+    /// The shape of `m`'s slot functions, or why a walk cannot be written over them: a model
+    /// without them, which no generator writes, refused under the function or constant at fault
+    pub fn of(m: &Module) -> Result<Self, VerifyError> {
+        let module = malformed(MODULE);
+        m.check_action_slots().map_err(&module)?;
+        // the walks rely on the packed build result being the ABI's
+        for (name, want) in [
+            ("BUILT", warpspec_abi::BUILT),
+            ("CONSTRAINED", warpspec_abi::CONSTRAINED),
+            ("DISABLED", warpspec_abi::DISABLED),
+            ("OVERFLOW", warpspec_abi::OVERFLOW),
+        ] {
+            if let Some(v) = int_const(m, name)
+                && v != i128::from(want)
+            {
+                return Err(malformed(name)(format!(
+                    "the model's {name} is {v}, not the ABI's {want}"
+                )));
+            }
+        }
+        let words = m.meta.words;
+        let state = u64_array(words);
+        let get = |name: &str| {
+            m.func(name)
+                .ok_or_else(|| module(format!("the model has no {name}")))
+        };
+        let enabled = get("enabled")?;
+        let mask_words = match &enabled.ret {
+            Ty::Array(e, n) if **e == Ty::Int(Int::U64) => *n,
+            t => {
+                return Err(malformed("enabled")(format!(
+                    "enabled returns {t:?}, not a mask"
+                )));
+            }
+        };
+        if sig(enabled)? != [(Pass::Ref, state.clone())] || enabled.sink {
+            return Err(malformed("enabled")(
+                "enabled is not enabled(s: &State) -> mask".into(),
+            ));
+        }
+        get("build")?;
+        let family = m.func("cursor_done").is_some();
+        let fam = int_const(m, "FAM");
+        let famw = if family {
+            let fam = fam.ok_or_else(|| module("the model has cursor_done but no FAM".into()))?;
+            u64::try_from(fam)
+                .map_err(|_| malformed("FAM")("FAM out of range".into()))?
+                .max(1)
+        } else {
+            1
+        };
+        let cursor = u64_array(famw);
+        let mut want = vec![
+            (Pass::Ref, state.clone()),
+            (Pass::RefMut, state.clone()),
+            (Pass::Value, Ty::Int(Int::U32)),
+        ];
+        if family {
+            want.push((Pass::RefMut, cursor.clone()));
+        }
+        for name in ["build", "fault"] {
+            let Some(f) = m.func(name) else { continue };
+            if sig(f)? != want || f.ret != Ty::Int(Int::U32) || f.sink {
+                return Err(malformed(name)(format!(
+                    "{name} is not {name}(s: &State, t: &mut State, k: u32{}) -> u32",
+                    if family { ", it: &mut Cursor" } else { "" }
+                )));
+            }
+        }
+        if family {
+            let d = get("cursor_done")?;
+            if sig(d)? != [(Pass::Ref, cursor.clone())] || d.ret != Ty::Bool || d.sink {
+                return Err(malformed("cursor_done")(
+                    "cursor_done is not cursor_done(it: &Cursor) -> bool".into(),
+                ));
+            }
+        }
+        let pruned = TraceSlots::from_model(
+            m.meta.pruned_checks,
+            m.meta.pruned_lowered,
+            m.func("pruned").is_some(),
+        )
+        .map_err(|e| module(e.into()))?
+            == TraceSlots::WithPruned;
+        if pruned {
+            let p = get("pruned")?;
+            let want = [
+                (Pass::Ref, state),
+                (Pass::Value, Ty::Int(Int::U32)),
+                (Pass::Ref, cursor),
+            ];
+            if sig(p)? != want || p.ret != Ty::Int(Int::U32) || p.sink {
+                return Err(malformed("pruned")(format!(
+                    "pruned is not pruned(s: &State, k: u32, it: &[u64; {famw}]) -> u32"
+                )));
+            }
+        }
+        let every = if m.meta.runtime {
+            let n = int_const(m, "SLOTS")
+                .ok_or_else(|| module("a runtime model without SLOTS".into()))?;
+            Some(u64::try_from(n).map_err(|_| malformed("SLOTS")("SLOTS out of range".into()))?)
+        } else {
+            None
+        };
+        Ok(SlotShape {
+            words,
+            mask_words,
+            famw,
+            family,
+            pruned,
+            every,
+        })
     }
 }
 
-pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocker> {
-    m.check_action_slots().map_err(unsupported)?;
-    for name in ["enabled", "build"] {
-        if m.func(name).is_none() {
-            return Err(unsupported(format!("the model has no {name}")));
+/// The trace walks of a model of slot shape `shape`, one per [`TraceWalk`], in
+/// [`TraceWalk::ALL`]'s order
+pub fn walks(shape: &SlotShape) -> Vec<Func> {
+    TraceWalk::ALL.into_iter().map(|w| walk(shape, w)).collect()
+}
+
+/// The locals of a walk, by role
+struct L {
+    s: Local,
+    n: Local,
+    k: Local,
+    t: Local,
+    from: Local,
+    it: Local,
+    r: Local,
+    c: Local,
+    j: Local,
+    wide: Local,
+    code: Local,
+    m: Local,
+    w: Local,
+    b: Local,
+}
+
+/// Expression constructors over one walk's locals
+struct W<'a> {
+    shape: &'a SlotShape,
+    locals: Vec<LocalDecl>,
+}
+
+fn e(kind: ExprKind, ty: Ty) -> Expr {
+    Expr { kind, ty }
+}
+
+fn u32_(v: u32) -> Expr {
+    e(ExprKind::Int(i128::from(v)), Ty::Int(Int::U32))
+}
+
+fn u64_(v: u64) -> Expr {
+    e(ExprKind::Int(i128::from(v)), Ty::Int(Int::U64))
+}
+
+fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
+    let ty = if op.is_cmp() || matches!(op, BinOp::And | BinOp::Or) {
+        Ty::Bool
+    } else {
+        a.ty.clone()
+    };
+    e(ExprKind::Binary(op, Box::new(a), Box::new(b)), ty)
+}
+
+fn place(l: Local) -> Place {
+    Place::Local(l)
+}
+
+impl W<'_> {
+    fn local(&mut self, name: &str, ty: Ty) -> Local {
+        self.locals.push(LocalDecl {
+            name: name.into(),
+            ty,
+        });
+        Local(self.locals.len() as u32 - 1)
+    }
+
+    fn get(&self, l: Local) -> Expr {
+        e(ExprKind::Local(l), self.locals[l.0 as usize].ty.clone())
+    }
+
+    fn call(&self, func: &str, args: Vec<Arg>, ret: Ty) -> Expr {
+        e(
+            ExprKind::Call {
+                func: func.into(),
+                args,
+                sink: false,
+            },
+            ret,
+        )
+    }
+
+    fn event(&self, ev: TraceEvent) -> Expr {
+        e(ExprKind::Sink(SinkCall::Trace(ev)), Ty::Bool)
+    }
+
+    /// `if <event> { return n; }`
+    fn report(&self, l: &L, ev: TraceEvent) -> Stmt {
+        Stmt::If {
+            cond: self.event(ev),
+            then: Block {
+                stmts: vec![Stmt::Return(Some(self.get(l.n)))],
+            },
+            els: None,
         }
     }
-    let family = m.func("cursor_done").is_some();
-    let famw = match (family, fam(m)) {
-        (true, Some(f)) => f,
-        (true, None) => return Err(unsupported("the model has cursor_done but no FAM".into())),
-        // `pruned` takes a one-word cursor in a model without families
-        (false, _) => 1,
-    };
-    let pruned = TraceSlots::from_model(
-        m.meta.pruned_checks,
-        m.meta.pruned_lowered,
-        m.func("pruned").is_some(),
-    )
-    .map_err(|why| unsupported(why.into()))?
-        == TraceSlots::WithPruned;
-    let body = TRACED_BODY.replace("@PRUNED@", if pruned { TRACED_PRUNED } else { "" });
-    let slot = if family { TRACED_FAMILY } else { TRACED };
-    let (t, f, u32_, u64_, cursor) = match d {
-        Dialect::Msl => (
-            "thread ",
-            "inline",
-            "uint",
-            "ulong",
-            format!("array<ulong, {famw}>"),
-        ),
-        Dialect::Cuda => (
-            "",
-            "WS_FN",
-            "ws_u32",
-            "ws_u64",
-            format!("ws_array<ws_u64, {famw}>"),
-        ),
-    };
-    let fork_site = match d {
-        Dialect::Msl => format!("{:#x}ul", TraceSlots::FORK_SITE),
-        Dialect::Cuda => format!("{:#x}ull", TraceSlots::FORK_SITE),
-    };
-    let (mask, shift) = TraceSlots::PACKING;
-    let text = TRACED_HEAD.to_string() + &slot.replace("@BODY@", &body) + TRACED_TAIL;
-    Ok(text
-        .replace("@CURSOR@", &cursor)
-        .replace("@FAMW@", &famw.to_string())
-        .replace("@FN@", f)
-        .replace("@T@", t)
-        .replace("@U32@", u32_)
-        .replace("@U64@", u64_)
-        .replace("@COUNT_SHIFT@", &shift.to_string())
-        .replace("@OUTCOME_MASK@", &mask.to_string())
-        .replace("@FORK_SITE@", &fork_site))
+
+    fn assign(&self, l: Local, value: Expr) -> Stmt {
+        Stmt::Assign {
+            place: place(l),
+            value,
+        }
+    }
+
+    /// What one build reports: `r` holds its packed result, `t` its successor and `from` the
+    /// cursor it started from
+    fn judge(&mut self, l: &L, walk: TraceWalk) -> Vec<Stmt> {
+        let (mask, shift) = TraceSlots::PACKING;
+        let is = |w: &Self, v: u32| bin(BinOp::Eq, w.get(l.c), u32_(v));
+        let mut out = vec![
+            Stmt::Let {
+                local: l.c,
+                init: bin(BinOp::BitAnd, self.get(l.r), u32_(mask)),
+            },
+            Stmt::Let {
+                local: l.j,
+                init: bin(BinOp::Shr, self.get(l.r), u32_(shift)),
+            },
+            // a count past MULT_MAX, which `build` packs as 0, is one copy and an overflow
+            Stmt::Let {
+                local: l.wide,
+                init: bin(
+                    BinOp::And,
+                    bin(BinOp::Ne, self.get(l.c), u32_(warpspec_abi::DISABLED)),
+                    bin(BinOp::Eq, self.get(l.j), u32_(0)),
+                ),
+            },
+            Stmt::If {
+                cond: self.get(l.wide),
+                then: Block {
+                    stmts: vec![self.assign(l.j, u32_(1))],
+                },
+                els: None,
+            },
+            // `successors` returns the copies counted, saturating so builds that together
+            // count past a u32 never wrap to a deadlock's 0
+            Stmt::If {
+                cond: bin(BinOp::Ne, self.get(l.c), u32_(warpspec_abi::DISABLED)),
+                then: Block {
+                    stmts: vec![self.assign(
+                        l.n,
+                        e(
+                            ExprKind::Select(
+                                Box::new(bin(
+                                    BinOp::Gt,
+                                    self.get(l.n),
+                                    bin(BinOp::Sub, u32_(u32::MAX), self.get(l.j)),
+                                )),
+                                Box::new(u32_(u32::MAX)),
+                                Box::new(bin(BinOp::Add, self.get(l.n), self.get(l.j))),
+                            ),
+                            Ty::Int(Int::U32),
+                        ),
+                    )],
+                },
+                els: None,
+            },
+        ];
+        // a kept successor with the copies TLC counts, in one event, so a sink that only
+        // counts them never loops over up to MULT_MAX copies
+        let kept = TraceEvent::Kept {
+            slot: Box::new(self.get(l.k)),
+            copies: Box::new(self.get(l.j)),
+            state: Box::new(self.get(l.t)),
+        };
+        out.push(Stmt::If {
+            cond: is(self, warpspec_abi::BUILT),
+            then: Block {
+                stmts: vec![self.report(l, kept)],
+            },
+            els: None,
+        });
+        // a failed check leaves its overflow site in the successor's first word; a count past
+        // MULT_MAX on a build no check of which failed leaves the successor there instead
+        let check = is(self, warpspec_abi::OVERFLOW);
+        let first = e(
+            ExprKind::Index(Box::new(self.get(l.t)), Box::new(u64_(0))),
+            Ty::Int(Int::U64),
+        );
+        let site = e(
+            ExprKind::Select(
+                Box::new(check.clone()),
+                Box::new(first),
+                Box::new(u64_(TraceSlots::FORK_SITE)),
+            ),
+            Ty::Int(Int::U64),
+        );
+        let overflow = TraceEvent::Overflow {
+            slot: Box::new(self.get(l.k)),
+            site: Box::new(site),
+            check: Box::new(check.clone()),
+            cursor: Box::new(self.get(l.from)),
+        };
+        out.push(Stmt::If {
+            cond: bin(BinOp::Or, check, self.get(l.wide)),
+            then: Block {
+                stmts: vec![self.report(l, overflow)],
+            },
+            els: None,
+        });
+        if walk == TraceWalk::Full && self.shape.pruned {
+            let code = self.call(
+                "pruned",
+                vec![
+                    Arg::Place(place(l.s)),
+                    Arg::Value(self.get(l.k)),
+                    Arg::Place(place(l.from)),
+                ],
+                Ty::Int(Int::U32),
+            );
+            let pruned = TraceEvent::Pruned {
+                slot: Box::new(self.get(l.k)),
+                code: Box::new(self.get(l.code)),
+                cursor: Box::new(self.get(l.from)),
+            };
+            out.push(Stmt::If {
+                cond: is(self, warpspec_abi::CONSTRAINED),
+                then: Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            local: l.code,
+                            init: code,
+                        },
+                        Stmt::If {
+                            cond: bin(BinOp::Ne, self.get(l.code), u32_(0)),
+                            then: Block {
+                                stmts: vec![self.report(l, pruned)],
+                            },
+                            els: None,
+                        },
+                    ],
+                },
+                els: None,
+            });
+        }
+        out
+    }
+
+    /// Every build of slot `k`: one, or one per value a family's cursor walks
+    fn slot(&mut self, l: &L, walk: TraceWalk) -> Vec<Stmt> {
+        let shape = *self.shape;
+        let zeros = || e(ExprKind::Fill(Box::new(u64_(0))), u64_array(shape.famw));
+        let mut args = vec![
+            Arg::Place(place(l.s)),
+            Arg::Place(place(l.t)),
+            Arg::Value(self.get(l.k)),
+        ];
+        if shape.family {
+            args.push(Arg::Place(place(l.it)));
+        }
+        let build = vec![
+            Stmt::Let {
+                local: l.t,
+                init: self.get(l.s),
+            },
+            Stmt::Let {
+                local: l.r,
+                init: self.call("build", args, Ty::Int(Int::U32)),
+            },
+        ];
+        let judge = self.judge(l, walk);
+        if !shape.family {
+            let mut out = vec![Stmt::Let {
+                local: l.from,
+                init: zeros(),
+            }];
+            out.extend(build);
+            out.extend(judge);
+            return out;
+        }
+        let done = self.call("cursor_done", vec![Arg::Place(place(l.it))], Ty::Bool);
+        let mut body = vec![Stmt::Let {
+            local: l.from,
+            init: self.get(l.it),
+        }];
+        body.extend(build);
+        body.extend(judge);
+        body.push(Stmt::If {
+            cond: done,
+            then: Block {
+                stmts: vec![Stmt::Break],
+            },
+            els: None,
+        });
+        vec![
+            Stmt::Let {
+                local: l.it,
+                init: zeros(),
+            },
+            Stmt::Loop {
+                body: Block { stmts: body },
+            },
+        ]
+    }
 }
 
-/// A generated model without the slot functions the trace kernels call, which no generator
-/// writes, so it is warpspec's bug rather than the spec's
-fn unsupported(why: String) -> Blocker {
-    Blocker::new(
-        Kind::UnsupportedConstruct,
-        format!("the counterexample kernels cannot be lowered: {why}"),
-        "none in the spec: report it with the spec",
-    )
+/// The walk `walk` over slots of shape `shape`
+fn walk(shape: &SlotShape, walk: TraceWalk) -> Func {
+    let (u32t, u64t, state) = (Ty::Int(Int::U32), Ty::Int(Int::U64), u64_array(shape.words));
+    let mut w = W {
+        shape,
+        locals: Vec::new(),
+    };
+    let l = L {
+        s: w.local("s", state.clone()),
+        n: w.local("n", u32t.clone()),
+        k: w.local("k", u32t.clone()),
+        t: w.local("t", state),
+        from: w.local("from", u64_array(shape.famw)),
+        it: w.local("it", u64_array(shape.famw)),
+        r: w.local("r", u32t.clone()),
+        c: w.local("c", u32t.clone()),
+        j: w.local("j", u32t.clone()),
+        wide: w.local("wide", Ty::Bool),
+        code: w.local("code", u32t.clone()),
+        m: w.local("m", u64_array(shape.mask_words)),
+        w: w.local("w", u64t.clone()),
+        b: w.local("b", u64t.clone()),
+    };
+    let slot = w.slot(&l, walk);
+    let mut stmts = vec![Stmt::Let {
+        local: l.n,
+        init: u32_(0),
+    }];
+    match shape.every {
+        Some(slots) => {
+            let slots = u32::try_from(slots).unwrap_or(u32::MAX);
+            let mut body = slot;
+            body.push(w.assign(l.k, bin(BinOp::Add, w.get(l.k), u32_(1))));
+            stmts.push(Stmt::Let {
+                local: l.k,
+                init: u32_(0),
+            });
+            stmts.push(Stmt::While {
+                cond: bin(BinOp::Lt, w.get(l.k), u32_(slots)),
+                body: Block { stmts: body },
+            });
+        }
+        None => {
+            let mask = w.call(
+                "enabled",
+                vec![Arg::Place(place(l.s))],
+                w.locals[l.m.0 as usize].ty.clone(),
+            );
+            // k = (w as u32) * 64 + b.trailing_zeros(); b &= b - 1
+            let k = bin(
+                BinOp::Add,
+                bin(
+                    BinOp::Mul,
+                    e(ExprKind::Cast(Box::new(w.get(l.w))), u32t.clone()),
+                    u32_(64),
+                ),
+                e(
+                    ExprKind::Intrinsic(Intrinsic::TrailingZeros, vec![w.get(l.b)]),
+                    u32t,
+                ),
+            );
+            let mut bits = vec![
+                Stmt::Let {
+                    local: l.k,
+                    init: k,
+                },
+                w.assign(
+                    l.b,
+                    bin(
+                        BinOp::BitAnd,
+                        w.get(l.b),
+                        bin(BinOp::Sub, w.get(l.b), u64_(1)),
+                    ),
+                ),
+            ];
+            bits.extend(slot);
+            let word = e(
+                ExprKind::Index(Box::new(w.get(l.m)), Box::new(w.get(l.w))),
+                u64t,
+            );
+            stmts.extend([
+                Stmt::Let {
+                    local: l.m,
+                    init: mask,
+                },
+                Stmt::Let {
+                    local: l.w,
+                    init: u64_(0),
+                },
+                Stmt::While {
+                    cond: bin(BinOp::Lt, w.get(l.w), u64_(shape.mask_words)),
+                    body: Block {
+                        stmts: vec![
+                            Stmt::Let {
+                                local: l.b,
+                                init: word,
+                            },
+                            Stmt::While {
+                                cond: bin(BinOp::Ne, w.get(l.b), u64_(0)),
+                                body: Block { stmts: bits },
+                            },
+                            w.assign(l.w, bin(BinOp::Add, w.get(l.w), u64_(1))),
+                        ],
+                    },
+                },
+            ]);
+        }
+    }
+    stmts.push(Stmt::Return(Some(w.get(l.n))));
+    Func {
+        name: walk.name().into(),
+        params: vec![Param {
+            local: l.s,
+            pass: Pass::Ref,
+        }],
+        sink: true,
+        ret: Ty::Int(Int::U32),
+        locals: w.locals,
+        labels: 0,
+        body: Block { stmts },
+    }
 }

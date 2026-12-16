@@ -4894,7 +4894,8 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
         assert!(!low.code.is_empty());
     }
     let target = warpspec_ptx::Target::new(80).unwrap();
-    assert!(!warpspec_ptx::emit(&module, target).unwrap().is_empty());
+    let gpu = warpspec_lir::GpuModule::try_from(module).expect("a GPU module");
+    assert!(!warpspec_ptx::emit(&gpu, target).unwrap().is_empty());
 }
 
 #[test]
@@ -5472,16 +5473,17 @@ Next == Step(1) \/ Step(2)",
         "INIT Init\nNEXT Next\n",
     )
     .unwrap();
-    for lower in [
-        crate::direct_lir::lower,
-        crate::direct_lir::lower_skipping_pruned_checks,
-    ] {
-        let module = lower(&model).unwrap();
-        assert_eq!(module.meta.tlc_action_ids, [0, 1]);
-        for dialect in [Dialect::Msl, Dialect::Cuda] {
-            let gpu = warpspec_lir::lower_module(module.clone(), "actions", dialect).unwrap();
-            assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
-        }
+    let verdict = crate::direct_lir::lower(&model).unwrap();
+    let probe = crate::direct_lir::lower_skipping_pruned_checks(&model).unwrap();
+    assert_eq!(verdict.meta.tlc_action_ids, [0, 1]);
+    assert_eq!(probe.meta.tlc_action_ids, [0, 1]);
+    for dialect in [Dialect::Msl, Dialect::Cuda] {
+        let gpu = warpspec_lir::lower_module(verdict.clone(), "actions", dialect).unwrap();
+        assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
+        let gpu =
+            warpspec_lir::lower_module_skipping_pruned_checks(probe.clone(), "actions", dialect)
+                .unwrap();
+        assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
     }
 }
 
@@ -5513,7 +5515,7 @@ C == PrintT(x')"
         assert!(runtime.prints);
         assert_eq!(runtime.recovery.through, expected);
         let module = crate::direct_lir::lower(&model).unwrap();
-        assert_eq!(module.meta.recovery.unwrap().through, expected);
+        assert_eq!(module.meta.recovery.clone().unwrap().through, expected);
     }
 }
 

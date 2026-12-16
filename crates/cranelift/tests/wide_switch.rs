@@ -183,7 +183,7 @@ fn wide_matches_agree_with_rustc_and_the_interpreter() {
             })
             .unwrap();
     }
-    let m = builder.finish().unwrap();
+    let m = warpspec_lir::verify_probe(builder.finish().unwrap()).expect("a well-formed module");
     // every probe must reach the backend as a switch on a 128-bit integer
     for name in NAMES {
         let f = m.func(name).expect("a probe");

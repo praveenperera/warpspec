@@ -4,30 +4,33 @@
 //! the interpreter stepping cu/sim.cuh's generator, and its fixed seeded counts
 
 use super::*;
-use crate::trace::{FORK_SITE, NO_SITE, TRUNCATED_SITE};
+use crate::trace::{NO_SITE, TRUNCATED_SITE};
+use warpspec_abi::trace_recovery::TraceSlots;
+use warpspec_lir::{VerifiedModule, VerifyError};
 
 /// The models whose lowering drops checks on pruned states, lowered with them: model/gen's,
 /// and ptx/fixtures/pruned_family.rs, whose family slot builds pruned successors from
 /// nonzero cursors
-fn models_checking_pruned() -> Vec<(String, Module)> {
+fn models_checking_pruned() -> Vec<(String, VerifiedModule)> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut out: Vec<(String, Module)> = [here.join("../../model/gen"), here.join("fixtures")]
-        .iter()
-        .flat_map(|dir| std::fs::read_dir(dir).expect("a model directory"))
-        .map(|e| e.expect("an entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .filter_map(|p| {
-            let name = p.file_stem()?.to_string_lossy().into_owned();
-            let m = model(&name);
-            m.meta.pruned_lowered.then_some((name, m))
-        })
-        .collect();
+    let mut out: Vec<(String, VerifiedModule)> =
+        [here.join("../../model/gen"), here.join("fixtures")]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(dir).expect("a model directory"))
+            .map(|e| e.expect("an entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .filter_map(|p| {
+                let name = p.file_stem()?.to_string_lossy().into_owned();
+                let m = model(&name);
+                m.meta.pruned_lowered.then_some((name, m))
+            })
+            .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
 /// model/gen's `name`, or ptx/fixtures' when model/gen has none
-fn model(name: &str) -> Module {
+fn model(name: &str) -> VerifiedModule {
     warpspec_gen::fixtures::module(name)
 }
 
@@ -44,19 +47,21 @@ fn u32s(mc: &Machine, a: u64, n: u64) -> Vec<u32> {
 // ---- pruned checks in the search
 
 /// trace_pruned's Inv fails only at x = 4, which CONSTRAINT x <= 3 prunes: the kernels of a
-/// module lowered with the checks stop on it as TLC does, those of one lowered without them
-/// are refused, and every model that checks pruned states searches as the interpreter does
+/// module lowered with the checks stop on it as TLC does, one lowered without them is no
+/// verdict module and emits only as a probe, and every model that checks pruned states
+/// searches as the interpreter does
 #[test]
 fn pruned_checks_fold_into_the_search() {
     let target = Target::new(89).expect("sm_89");
     let dropped = warpspec_gen::fixtures::probe("trace_pruned");
-    let b = crate::emit(&dropped, target).expect_err("a blocker");
-    assert_eq!(b.kind, warpspec_lir::gpu::Kind::PrunedChecks);
-    assert!(crate::emit_skipping_pruned_checks(&dropped, target).is_ok());
-    assert!(crate::emit_simulation(&dropped, target).is_err());
+    assert_eq!(
+        verify(dropped.clone().into_module()),
+        Err(VerifyError::DroppedPrunedChecks)
+    );
+    assert!(crate::emit_skipping_pruned_checks(&gpu(&dropped), target).is_ok());
 
     let m = model("trace_pruned");
-    assert!(m.meta.pruned_lowered && crate::emit(&m, target).is_ok());
+    assert!(m.meta.pruned_lowered && crate::emit(&gpu(&m), target).is_ok());
     let p = ptx(&m);
     let levels = ptx_search(&m, &p, 400, 0, u64::MAX);
     let (st, _) = levels.last().and_then(Clone::clone).expect("a last level");
@@ -376,7 +381,11 @@ fn trace_kernels_preserve_runtime_effect_order() {
 #[test]
 fn trace_kernels_match_the_slot_functions() {
     let mut all = models();
-    all.extend(models_checking_pruned());
+    all.extend(
+        models_checking_pruned()
+            .into_iter()
+            .map(|(n, m)| (n, m.into())),
+    );
     let (mut checked, mut with_pruned, mut families, mut cursors) = (0, 0, 0, 0);
     for (name, m) in all {
         let it = Interp::new(&m).expect("an interpreter");
@@ -632,7 +641,7 @@ fn trace_kernels_count_a_wide_fork_once_and_overflow() {
             "x = {at}"
         );
         // no check failed, so the successor's first word is no site
-        assert_eq!(got.site, FORK_SITE, "x = {at}");
+        assert_eq!(got.site, TraceSlots::FORK_SITE, "x = {at}");
         let mut rec = Rec::default();
         interp_call(&it, "successors", s, Some(&mut rec)).expect("successors runs");
         assert_eq!((rec.generated, rec.overflow), (1, pruned == 0), "x = {at}");
@@ -1246,7 +1255,10 @@ fn trace_kernels_keep_the_fork_site_beside_a_false_invariant() {
     let it = Interp::new(&m).expect("an interpreter");
     let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
     assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
-    assert_eq!((got.generated, got.over, got.site), (1, 0, FORK_SITE));
+    assert_eq!(
+        (got.generated, got.over, got.site),
+        (1, 0, TraceSlots::FORK_SITE)
+    );
     assert_eq!(got.kept.len(), 1);
     assert_ne!(got.kept[0].3, 0);
 }

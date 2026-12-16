@@ -16,6 +16,7 @@ use scalar::Values;
 use std::{ffi::OsString, fmt};
 use warpspec_abi as abi;
 use warpspec_lir::{
+    ProbeModule, VerifiedModule,
     build::{
         BlockBuilder, BuildError, BuildResult as R, ModuleBuilder, StagedArg as Arg, StagedLocal,
         StagedVal as Val, TypedVal, abi as packed, state,
@@ -57,13 +58,15 @@ pub fn stage_with_handles(
 }
 
 /// Build a non-verdict probe without discarded-state checks
-pub fn lower_skipping_pruned_checks(m: &Model) -> Result<Module, DirectLowerUnsupported> {
-    build(m, Pruned::Omit).map_err(|e| DirectLowerUnsupported(e.to_string()))
+pub fn lower_skipping_pruned_checks(m: &Model) -> Result<ProbeModule, DirectLowerUnsupported> {
+    let module = build(m, Pruned::Omit).map_err(|e| DirectLowerUnsupported(e.to_string()))?;
+    warpspec_lir::verify_probe(module).map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
 
 /// Build a verdict module with discarded-state checks and trace decoders
-pub fn lower(m: &Model) -> Result<Module, DirectLowerUnsupported> {
-    build(m, Pruned::Keep).map_err(|e| DirectLowerUnsupported(e.to_string()))
+pub fn lower(m: &Model) -> Result<VerifiedModule, DirectLowerUnsupported> {
+    let module = build(m, Pruned::Keep).map_err(|e| DirectLowerUnsupported(e.to_string()))?;
+    warpspec_lir::verify(module).map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Pruned {

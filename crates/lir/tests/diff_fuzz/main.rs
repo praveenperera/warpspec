@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use warpspec_lir::interp::{Interp, Sink, Value};
-use warpspec_lir::{Dialect, emit};
+use warpspec_lir::{Dialect, GpuModule, emit, verify_probe};
 
 use backends::{c_family, c_head, device_source, interp, rust_emit, rustc, sanitized, scratch};
 use case::Case;
@@ -49,7 +49,7 @@ fn differ(cases: &[Case], tag: &str) -> Vec<String> {
     let src = device_source(cases);
     let dir = scratch(&format!("diff-{tag}"));
     std::fs::write(dir.join("device.rs"), &src).unwrap();
-    let m = case::module(cases);
+    let m = verify_probe(case::module(cases)).unwrap_or_else(|e| panic!("{tag}: verify: {e}"));
     let (want, emitted_rs, cuda, msl, it) = std::thread::scope(|s| {
         let want = s.spawn(|| rustc(cases, &dir));
         let emitted_rs = s.spawn(|| rust_emit(&m, cases, &dir));
@@ -163,7 +163,7 @@ use warpspec_gen::fixtures::probe as model;
 /// sanitizers with tests/host/bfs.h
 fn sanitized_search(name: &str, d: Dialect, dir: &Path) -> String {
     let m = model(name);
-    let code = emit(&m, d).expect("emits");
+    let code = emit(&GpuModule::try_from(m.clone()).expect("a GPU module"), d).expect("emits");
     let words = m.meta.words;
     let init: Vec<String> = m.meta.init.iter().map(|w| format!("{w}ull")).collect();
     let tu = format!(
@@ -401,7 +401,7 @@ fn interpreter_reports_panics_fuel_and_malformed_ir() {
     let it = Interp::new(&bad).unwrap();
     let e = it.call("div", &mut [i32_(1), i32_(1)], None).unwrap_err();
     assert!(e.to_string().contains("innermost"), "{e}");
-    let err = emit(&bad, Dialect::Cuda).unwrap_err().reason;
+    let err = verify_probe(bad).unwrap_err().to_string();
     assert!(err.contains("innermost"), "{err}");
 }
 
@@ -423,7 +423,7 @@ fn every_model_compiles_as_host_cpp() {
                     s.spawn(move || {
                         let m=model(name);
                         // MSL refuses a model that needs 128-bit integers
-                        let code = emit(&m, d).ok()?;
+                        let code = emit(&GpuModule::try_from(m.clone()).ok()?, d).ok()?;
                         let tu = format!(
                             "{}{code}\ntemplate <typename T> struct ws_probe_sink {{ void generated() {{}} void overflow() {{}} void emit(const T&) {{}} }};\nint main() {{ State s{{}}; ws_probe_sink<State> k; return (int)(successors(s, k) + invariants_hold(s) + fingerprint(s) + CHECK_DEADLOCK); }}\n",
                             c_head(d, m.meta.words)

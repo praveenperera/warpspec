@@ -749,7 +749,7 @@ fn walk(e: &Expr, f: &mut impl FnMut(&Expr) -> bool) {
                 }
             }
         }
-        ExprKind::Sink(crate::ir::SinkCall::Emit(x) | crate::ir::SinkCall::Pruned(x)) => walk(x, f),
+        ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| walk(x, f)),
         _ => {}
     }
 }
@@ -889,9 +889,10 @@ fn collect_expr<'a>(
         | ExprKind::Tuple(xs)
         | ExprKind::Host(_, xs)
         | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| collect_expr(x, written, lets)),
-        ExprKind::Sink(crate::ir::SinkCall::Emit(x) | crate::ir::SinkCall::Pruned(x)) => {
-            collect_expr(x, written, lets)
-        }
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .for_each(|x| collect_expr(x, written, lets)),
         _ => {}
     }
 }

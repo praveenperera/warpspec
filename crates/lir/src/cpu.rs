@@ -9,6 +9,7 @@
 use crate::gpu::{Blocker, Kind};
 use crate::ir;
 use crate::meta::{self, ModelMeta};
+use crate::verify::VerifiedModule;
 
 /// The widest state, in 64-bit words, the model ABI's drivers run (`MAX_WORDS` there)
 pub const MAX_WORDS: usize = warpspec_abi::MAX_WORDS;
@@ -20,7 +21,8 @@ const INV_OVERFLOW: u32 = warpspec_abi::INV_OVERFLOW;
 /// A model lowered for the CPU host drivers
 #[derive(Clone, Debug)]
 pub struct CpuLowered {
-    /// The IR the JIT compiles, which `wire` writes for it
+    /// The IR the JIT compiles, before verification wrote its trace walks in, which `wire`
+    /// writes for the drivers that load and verify it again
     pub module: ir::Module,
     /// The metadata, liveness tables included when the PROPERTIES need the pass
     pub meta: ModelMeta,
@@ -38,12 +40,9 @@ pub fn check_width(words: usize) -> Result<(), Blocker> {
     Ok(())
 }
 
-/// Validates and packages an already-constructed [`ir::Module`] for the CPU host drivers
-/// without re-parsing Rust source.
-pub fn lower_cpu_module(module: ir::Module, name: &str) -> Result<CpuLowered, Blocker> {
-    if module.meta.pruned_checks && !module.meta.pruned_lowered {
-        return Err(Blocker::pruned_checks("CPU"));
-    }
+/// Packages a verified module for the CPU host drivers: a verdict module, so one that checks
+/// pruned states comes lowered with those checks
+pub fn lower_cpu_module(module: VerifiedModule, name: &str) -> Result<CpuLowered, Blocker> {
     let liveness = match &module.live {
         ir::Liveness::Off => None,
         ir::Liveness::Unsupported(why) => return Err(no_atoms(why)),
@@ -65,7 +64,10 @@ pub fn lower_cpu_module(module: ir::Module, name: &str) -> Result<CpuLowered, Bl
             "none in the spec: report it with the spec",
         ));
     }
-    Ok(CpuLowered { module, meta })
+    Ok(CpuLowered {
+        module: module.into_module(),
+        meta,
+    })
 }
 
 /// The blocker for liveness atoms the lowering cannot translate, for the reason given

@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace, Table};
+use crate::traced::TraceWalk;
+use crate::verify::VerifiedModule;
 
 /// Both the IR types and their serialized representation define compatibility
 const IR_SOURCE: &str = concat!(include_str!("ir.rs"), include_str!("wire.rs"));
@@ -33,7 +35,7 @@ struct Out<'a> {
     format: String,
     source: String,
     consts: &'a [Const],
-    funcs: &'a [Func],
+    funcs: Vec<&'a Func>,
     meta: &'a Meta,
     live: WireLive<LiveOut<'a>, &'a str>,
     pruned_trace: Option<&'a Result<PrunedTrace, String>>,
@@ -120,13 +122,18 @@ fn wire_live(module: &Module) -> WireLive<LiveOut<'_>, &str> {
     }
 }
 
-/// Serialize the typed module with its companion output identity
+/// Serialize the typed module with its companion output identity. A verified module's trace
+/// walks are left out: they are the verifier's, which writes them again as it reads the module
 pub fn to_string(module: &Module, src: &str) -> Result<String, serde_json::Error> {
     let out = Out {
         format: format(),
         source: source_digest(src),
         consts: &module.consts,
-        funcs: &module.funcs,
+        funcs: module
+            .funcs
+            .iter()
+            .filter(|f| TraceWalk::from_name(&f.name).is_none())
+            .collect(),
         meta: &module.meta,
         live: wire_live(module),
         pruned_trace: module.pruned_trace.as_ref(),
@@ -135,8 +142,9 @@ pub fn to_string(module: &Module, src: &str) -> Result<String, serde_json::Error
     serde_json::to_string(&out)
 }
 
-/// Decode a module only when its format and companion output match
-pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
+/// Decode a module only when its format and companion output match, verified as a verdict
+/// module: whatever wrote it, a reader gets one it may report a verdict on, or an error
+pub fn from_str(text: &str, src: &str) -> Result<VerifiedModule, String> {
     // a set copied member by member between two universes ORs up to 64 terms, which nest past
     // serde_json's default limit of 128 levels
     let mut de = serde_json::Deserializer::from_str(text);
@@ -156,7 +164,7 @@ pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
     }
     crate::build::validate_meta_consts(&wire.consts, &wire.meta)
         .map_err(|(name, _)| format!("inconsistent metadata constant {name}"))?;
-    Ok(Module {
+    let module = Module {
         consts: wire.consts,
         funcs: wire.funcs,
         meta: wire.meta,
@@ -172,11 +180,12 @@ pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
         },
         pruned_trace: wire.pruned_trace,
         intern: wire.intern,
-    })
+    };
+    crate::verify::verify(module).map_err(|e| format!("verify the lowered model: {e}"))
 }
 
-/// Read the GPU module next to the companion Rust file
-pub fn read_gpu(path: &std::path::Path) -> Result<Module, String> {
+/// Read the GPU module next to the companion Rust file, verified as [`from_str`] does
+pub fn read_gpu(path: &std::path::Path) -> Result<VerifiedModule, String> {
     let read = |p: &std::path::Path| {
         std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))
     };

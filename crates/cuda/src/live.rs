@@ -17,6 +17,7 @@ use warpspec_gpu::live::{
 };
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::meta::{AtomError, Check, LiveMeta};
+use warpspec_lir::{GpuModule, VerdictReady};
 use warpspec_ptx::live::{
     self as abi, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS,
     Sweep as PtxSweep,
@@ -106,12 +107,13 @@ pub struct LiveKernels {
     pub compile_s: f64,
 }
 
-/// The liveness kernels of `model` for `arch` compiled directly from a [`warpspec_lir::ir::Module`]
+/// The liveness kernels of `model` for `arch` compiled directly from a verified
+/// [`warpspec_lir::GpuModule`].
 /// Validates the IR against `model`'s metadata before checking
 /// the cache, which is keyed on a deterministic digest of `lir` in a dedicated IR namespace.
 pub fn compile_direct_live(
     model: &Model,
-    lir: &warpspec_lir::ir::Module,
+    lir: &GpuModule<VerdictReady>,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<LiveKernels, CompileError> {

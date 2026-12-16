@@ -340,11 +340,12 @@ fn pruned_state_checks_match_rustc() {
     assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
     let m = CompiledModel::compile(&model("trace_pruned_init")).expect("compiles");
     assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
+    // lowered without them, it is no verdict module, and compiles only as a probe
     let module = warpspec_gen::fixtures::probe("trace_pruned");
-    let err = CompiledModel::compile(&module)
-        .err()
-        .expect("pruned checks refused");
-    assert!(err.reason.contains("lowered without the checks"), "{err}");
+    assert_eq!(
+        warpspec_lir::verify(module.clone().into_module()).unwrap_err(),
+        warpspec_lir::VerifyError::DroppedPrunedChecks
+    );
     assert!(CompiledModel::compile_skipping_pruned_checks(&module).is_ok());
     assert!(CompiledModel::compile(&model("trace_diehard")).is_ok());
 }

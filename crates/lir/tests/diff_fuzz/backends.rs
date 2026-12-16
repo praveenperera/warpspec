@@ -10,7 +10,7 @@ use std::process::Command;
 
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Module};
-use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with};
+use warpspec_lir::{Dialect, GpuModule, ProbeModule, RustOptions, emit, emit_rust_with};
 
 use crate::case::{Case, PRELUDE, Ret, rust_name};
 
@@ -151,7 +151,7 @@ pub fn rustc(cases: &[Case], dir: &Path) -> Result<Results, String> {
 
 /// Emitted Rust results: `emit_rust_with` compiled under `-D warnings` with overflow checks ON
 /// so any accidental non-wrapping arithmetic or compiler warning fails the run immediately
-pub fn rust_emit(m: &Module, cases: &[Case], dir: &Path) -> Result<Results, String> {
+pub fn rust_emit(m: &ProbeModule, cases: &[Case], dir: &Path) -> Result<Results, String> {
     let emitted = emit_rust_with(
         m,
         &RustOptions {
@@ -368,8 +368,14 @@ pub fn sanitized(tu: &str, dir: &Path, name: &str) -> Result<String, String> {
 }
 
 /// A dialect's results: the emitted module and a driver, built and run under the sanitizers
-pub fn c_family(d: Dialect, m: &Module, cases: &[Case], dir: &Path) -> Result<Results, String> {
-    let code = emit(m, d).map_err(|e| format!("{d:?}: emit: {e}"))?;
+pub fn c_family(
+    d: Dialect,
+    m: &ProbeModule,
+    cases: &[Case],
+    dir: &Path,
+) -> Result<Results, String> {
+    let m = GpuModule::try_from(m.clone()).map_err(|e| format!("{d:?}: {e}"))?;
+    let code = emit(&m, d).map_err(|e| format!("{d:?}: emit: {e}"))?;
     let mut drv = String::from(
         "\nstatic unsigned __int128 ws_arg(unsigned long long hi, unsigned long long lo) {\n    return ((unsigned __int128)hi << 64) | lo;\n}\n\ntemplate <typename T> static void ws_put(unsigned c, unsigned k, T v) {\n    unsigned __int128 b = (T)-1 < (T)0 ? (unsigned __int128)(__int128)v : (unsigned __int128)v;\n    printf(\"%u %u %016llx%016llx\\n\", c, k, (unsigned long long)(b >> 64), (unsigned long long)b);\n}\n\nint main() {\n",
     );

@@ -20,7 +20,7 @@ use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, Typed
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Table, Ty};
 use warpspec_lir::opt::optimize;
-use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with};
+use warpspec_lir::{Dialect, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe};
 
 #[path = "support/build_harness.rs"]
 mod harness;
@@ -374,7 +374,7 @@ fn direct_built_model_matches_across_interp_c_and_rust_emit() {
 
     // 3. Emit & compile Rust via `rust_emit` (`-D warnings -C overflow-checks=on`) and verify BFS + liveness.
     let emitted = emit_rust_with(
-        &m,
+        &harness::probe(&m),
         &RustOptions {
             crate_attrs: false,
             emit_abi_helpers: true,
@@ -842,7 +842,7 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
     // Verify `rust_emit` matches every single line under `-D warnings -C overflow-checks=on`.
     let dir = scratch("ops-abi");
     let emitted = emit_rust_with(
-        &m,
+        &harness::probe(&m),
         &RustOptions {
             crate_attrs: false,
             ..RustOptions::default()
@@ -883,7 +883,7 @@ fn main() {{
     // Verify `lir::c` (CUDA C++ host build) also emits and matches every single line!
     #[cfg(unix)]
     {
-        let c_code = emit(&m, Dialect::Cuda).expect("emit CUDA C++");
+        let c_code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
             "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{c_code}\nint main() {{\n",
@@ -1312,7 +1312,7 @@ fn builder_rejects_all_malformed_constructs() {
     }
     assert!(Interp::new(&spliced_same).is_ok());
 
-    // Conflicting duplicate between `funcs` and `live.funcs` is rejected by both `Interp` and `emit_rust`.
+    // Conflicting duplicate between `funcs` and `live.funcs` is rejected by both `Interp` and the verifier.
     let mut dup_f = match &dup_raw.live {
         warpspec_lir::ir::Liveness::Lowered(l) => l.funcs[2].clone(),
         _ => unreachable!(),
@@ -1329,7 +1329,10 @@ fn builder_rejects_all_malformed_constructs() {
         Interp::new(&dup_raw),
         Err(interp::Error::Malformed(_))
     ));
-    assert!(emit_rust_with(&dup_raw, &RustOptions::default()).is_err());
+    assert!(matches!(
+        verify_probe(dup_raw),
+        Err(VerifyError::Malformed { item, .. }) if item == "live_dup_helper"
+    ));
 
     // `meta.init_pruned` without `pruned_checks && pruned_lowered` is rejected by `finish`.
     let mut mb_bad_pruned = ModuleBuilder::new();
@@ -1766,7 +1769,7 @@ fn abi_helpers_evaluate_effectful_operands_once() {
     // Confirm emitted Rust produces the exact same tuple under `-D warnings -C overflow-checks=on`.
     let dir = scratch("abi-once");
     let emitted = emit_rust_with(
-        &m,
+        &harness::probe(&m),
         &RustOptions {
             crate_attrs: false,
             ..RustOptions::default()
@@ -2003,7 +2006,7 @@ fn c_emitter_hoists_nested_blocks_without_lambdas_for_msl_and_cuda() {
 
     // Verify neither MSL nor CUDA C++ emits C++ lambdas, GNU statement expressions, or goto.
     for dialect in [Dialect::Msl, Dialect::Cuda] {
-        let code = emit(&m, dialect).expect("emit succeeds");
+        let code = emit(&harness::gpu(&m), dialect).expect("emit succeeds");
         assert!(
             !code.contains("[&]"),
             "{dialect:?} emitted a C++ lambda:\n{code}"
@@ -2048,7 +2051,7 @@ fn c_emitter_hoists_nested_blocks_without_lambdas_for_msl_and_cuda() {
     // Compare against emitted Rust compiled with rustc.
     let dir = scratch("hoisted-blocks");
     let emitted = emit_rust_with(
-        &m,
+        &harness::probe(&m),
         &RustOptions {
             crate_attrs: false,
             ..RustOptions::default()
@@ -2090,7 +2093,7 @@ fn main() {{
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        let msl = emit(&m, Dialect::Msl).unwrap();
+        let msl = emit(&harness::gpu(&m), Dialect::Msl).unwrap();
         let tu = format!(
             "#include <cstdio>\n#include \"{shim}\"\n#define WS_W 1\n{prelude}\n{msl}\n\
              int main() {{\n\
@@ -2183,7 +2186,7 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
     };
 
     // Valid module lowers directly to Metal, CUDA, and CPU without Rust re-parsing.
-    let ok_mod = build_base(false, false);
+    let ok_mod = verify(build_base(false, false)).expect("a verdict module");
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = lower_module(ok_mod.clone(), "direct_ok", d).expect("direct GPU lower");
         assert_eq!(low.meta.name, "direct_ok");
@@ -2193,23 +2196,23 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
     assert_eq!(cpu.meta.name, "direct_ok");
     assert_eq!(cpu.meta.words, 1);
 
-    // Soundness guard: direct GPU lowering must refuse omitted pruned checks.
+    // Soundness guard: a module that omits pruned checks never becomes a verdict module, the
+    // only kind the CPU and GPU lowerings take, and its blocker says why
     let skipped = build_base(true, false);
-    assert_eq!(
-        lower_cpu_module(skipped.clone(), "direct_skipped")
-            .unwrap_err()
-            .kind,
-        Kind::PrunedChecks
-    );
+    let err = verify(skipped.clone()).unwrap_err();
+    assert_eq!(err, VerifyError::DroppedPrunedChecks);
+    assert_eq!(warpspec_lir::Blocker::from(err).kind, Kind::PrunedChecks);
+    // a probe may omit them, and lowers for the GPU only through the probe entry point
+    let probe = verify_probe(skipped).expect("a probe module");
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let err = lower_module(skipped.clone(), "direct_skipped", d).unwrap_err();
-        assert_eq!(err.kind, Kind::PrunedChecks);
+        let low =
+            warpspec_lir::lower_module_skipping_pruned_checks(probe.clone(), "direct_skipped", d)
+                .expect("a probe lowering");
+        assert_eq!(low.meta.name, "direct_skipped");
     }
 
-    // Soundness guard: direct CPU lowering refuses states wider than MAX_WORDS.
-    let mut wide = build_base(false, false);
-    wide.meta.words = (warpspec_lir::cpu::MAX_WORDS as u64) + 1;
-    let err = lower_cpu_module(wide, "too_wide").unwrap_err();
+    // Soundness guard: the CPU lowering's width check refuses states wider than MAX_WORDS.
+    let err = warpspec_lir::cpu::check_width(warpspec_lir::cpu::MAX_WORDS + 1).unwrap_err();
     assert_eq!(err.kind, Kind::Capacity);
 }
 
@@ -2281,7 +2284,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
         Ok(Value::Int(Int::U64, 11))
     );
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let code = emit(&clash_mod, d).expect("ordered indices");
+        let code = emit(&harness::gpu(&clash_mod), d).expect("ordered indices");
         assert!(code.contains("m_GRID[ws_op"), "{d:?}: {code}");
     }
 
@@ -2361,13 +2364,16 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
         .unwrap();
     let acc_local =
         warpspec_lir::ir::Local(f.locals.iter().position(|l| l.name == "acc").unwrap() as u32);
+    // a hand-built label is declared like one the builder allocates, so the module verifies
+    let unit_label = Label(f.labels);
+    f.labels += 1;
     let unit_blk = Expr {
         ty: Ty::Unit,
         kind: ExprKind::Block {
-            label: Label(99),
+            label: unit_label,
             body: Block {
                 stmts: vec![Stmt::Exit {
-                    label: Label(99),
+                    label: unit_label,
                     value: Some(Expr {
                         ty: Ty::Unit,
                         kind: ExprKind::Call {
@@ -2389,10 +2395,12 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     // Also verify `return <unit ExprKind::Block>` emits cleanly in both MSL and CUDA C++.
     let bump_fn = ok_mod.funcs.iter_mut().find(|f| f.name == "bump").unwrap();
     let p_local = warpspec_lir::ir::Local(0);
+    let bump_label = Label(bump_fn.labels);
+    bump_fn.labels += 1;
     let bump_return_blk = Expr {
         ty: Ty::Unit,
         kind: ExprKind::Block {
-            label: Label(100),
+            label: bump_label,
             body: Block {
                 stmts: vec![
                     Stmt::Assign {
@@ -2413,7 +2421,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
                         },
                     },
                     Stmt::Exit {
-                        label: Label(100),
+                        label: bump_label,
                         value: Some(Expr {
                             ty: Ty::Unit,
                             kind: ExprKind::Tuple(vec![]),
@@ -2443,7 +2451,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
         assert_eq!(v, Value::Int(Int::U64, expected_cell + 1 + 5));
     }
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let code = emit(&ok_mod, d).expect("emit succeeds");
+        let code = emit(&harness::gpu(&ok_mod), d).expect("emit succeeds");
         assert!(!code.contains("[&]"), "{d:?} emitted lambda:\n{code}");
         assert!(
             code.contains("m_bump(acc);"),

@@ -12,7 +12,7 @@ use warpspec_lir::{
 
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::{Dialect, emit};
+use warpspec_lir::{Dialect, GpuModule, Probe, emit, verify_probe};
 use warpspec_metal::PRELUDE;
 use warpspec_metal::runtime::{Arg, Gpu};
 
@@ -335,8 +335,8 @@ fn wide_integers_match_rustc_and_the_interpreter_on_the_gpu() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-fn wide_module() -> warpspec_lir::ir::Module {
-    let mut m = warpspec_gen::fixtures::probe("ewd998_n3");
+fn wide_module() -> GpuModule<Probe> {
+    let mut m = warpspec_gen::fixtures::probe("ewd998_n3").into_module();
     let mut builder = ModuleBuilder::new();
     builder
         .add_const(
@@ -368,7 +368,8 @@ fn wide_module() -> warpspec_lir::ir::Module {
     let cases = builder.finish().unwrap();
     m.consts.extend(cases.consts);
     m.funcs.extend(cases.funcs);
-    m
+    let verified = verify_probe(m).expect("a verified module");
+    GpuModule::try_from(verified).expect("a GPU module")
 }
 
 fn build(block: &mut BlockBuilder<'_, '_>, name: &str, a: V, b: V) -> R<V> {

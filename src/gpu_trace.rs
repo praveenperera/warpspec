@@ -632,16 +632,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jit_trace_refuses_a_missing_pruned_callback() {
-        let mut model = warpspec_gen::fixtures::module("trace_pruned");
+    fn a_module_missing_its_pruned_callback_never_verifies_for_the_jit_trace() {
+        let mut model = warpspec_gen::fixtures::module("trace_pruned").into_module();
         model.funcs.retain(|f| f.name != "pruned");
-        let err = warpspec_cranelift::TracedModel::compile(&model)
-            .err()
-            .unwrap();
-        assert!(
-            err.reason.contains("missing pruned successor callback"),
-            "{err}"
-        );
+        // the verifier owns this refusal now, so no trace compiler ever sees the module
+        match warpspec_lir::verify(model) {
+            Err(warpspec_lir::VerifyError::Malformed { reason, .. }) => assert!(
+                reason.contains("missing pruned successor callback"),
+                "{reason}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

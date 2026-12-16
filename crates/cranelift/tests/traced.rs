@@ -43,7 +43,7 @@ fn compare(
     limit: usize,
     rust: impl Fn(&[u64]) -> (Edges, Option<(u32, u32, u64, Vec<u64>)>),
 ) -> usize {
-    let m = warpspec_gen::fixtures::probe(name);
+    let m = warpspec_gen::fixtures::module(name);
     let traced = TracedModel::compile(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut seen: HashSet<Vec<u64>> = init.iter().cloned().collect();
     let mut queue: VecDeque<Vec<u64>> = init.iter().cloned().collect();
@@ -220,7 +220,7 @@ fn pruning_fault_matches_rustc() {
 #[test]
 fn a_value_past_its_encoding_stops_before_pruning() {
     let init: Vec<Vec<u64>> = pruned_wrap::INIT.iter().map(|s| s.to_vec()).collect();
-    let m = warpspec_gen::fixtures::probe("pruned_wrap");
+    let m = warpspec_gen::fixtures::module("pruned_wrap");
     let traced = TracedModel::compile(&m).expect("compile");
     let want = FirstFailure::Overflow {
         slot: 0,

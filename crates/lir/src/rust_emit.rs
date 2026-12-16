@@ -1,4 +1,4 @@
-//! Rust source emitter from [`crate::ir::Module`], mirroring [`crate::c`].
+//! Rust source emitter from a verified [`crate::ir::Module`], mirroring [`crate::c`].
 //!
 //! Emits clean, warning-free Rust (`rustc --edition 2024 -D warnings`) whose integer
 //! operations always use explicit wrapping methods (`wrapping_add`, `wrapping_sub`,
@@ -20,8 +20,10 @@ use crate::build::{
 use crate::gpu::Blocker;
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
-    Live, Liveness, Local, Module, Pass, Place, PrunedTrace, SinkCall, Stmt, Ty, UnOp, VisitOp,
+    Live, Liveness, Local, Module, Pass, Place, PrunedTrace, SinkCall, SinkProtocol, Stmt, Ty,
+    UnOp, VisitOp,
 };
+use crate::verify::{Purpose, Verified};
 
 type R<T> = Result<T, String>;
 
@@ -47,10 +49,6 @@ pub struct RustOptions {
     /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
     /// `Some(Err(..))` unless disabled.
     pub emit_pruned_trace: bool,
-    /// Allow emitting a model whose `meta.pruned_checks` is true while `meta.pruned_lowered`
-    /// is false (i.e. pruned-state checks were skipped during lowering). Defaults to `false` so
-    /// a pruned-state invariant failure can never silently become a pass.
-    pub allow_skipped_pruned_checks: bool,
     /// Allow emitting a module carrying `Module::intern` seed/lazy/permutation data without
     /// serializing that arena initializer. Defaults to `false` so interned arena data is never
     /// silently dropped.
@@ -74,7 +72,6 @@ impl Default for RustOptions {
             emit_sink_trait: true,
             emit_live_module: true,
             emit_pruned_trace: true,
-            allow_skipped_pruned_checks: false,
             allow_omitted_intern: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
@@ -88,6 +85,8 @@ impl Default for RustOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmittedFeatures {
     pub uses_sink: bool,
+    /// Whether a function takes a trace walk's sink, the emitted `TraceSink`
+    pub uses_trace_sink: bool,
     pub uses_live: bool,
     pub uses_pruned_trace: bool,
     pub host_fns: BTreeSet<HostFn>,
@@ -103,14 +102,18 @@ pub struct EmittedRust {
     pub features: EmittedFeatures,
 }
 
-/// Emits `m` as standalone Rust source with default [`RustOptions`].
-pub fn emit_rust(m: &Module) -> Result<String, Blocker> {
+/// Emits `m` as standalone Rust source with default [`RustOptions`]: its trace walks too. A
+/// verdict module that checks pruned states comes lowered with those checks; a probe may not
+pub fn emit_rust<P: Purpose>(m: &Verified<P>) -> Result<String, Blocker> {
     emit_rust_with(m, &RustOptions::default()).map(|emitted| emitted.code)
 }
 
 /// Emits `m` as Rust source under `opts`, returning both the source and typed [`EmittedFeatures`].
-pub fn emit_rust_with(m: &Module, opts: &RustOptions) -> Result<EmittedRust, Blocker> {
-    emit_module(m, opts).map_err(|why| Blocker::construct("Rust", why))
+pub fn emit_rust_with<P: Purpose>(
+    m: &Verified<P>,
+    opts: &RustOptions,
+) -> Result<EmittedRust, Blocker> {
+    emit_module(m.module(), opts).map_err(|why| Blocker::construct("Rust", why))
 }
 
 /// Formats a Rust string literal safely (escaping quotes, backslashes, and control characters).
@@ -144,12 +147,6 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         return Err(format!("invalid visit_module path `{vm}`"));
     }
 
-    if m.meta.pruned_checks && !m.meta.pruned_lowered && !opts.allow_skipped_pruned_checks {
-        return Err(
-            "model has pruned-state checks that were not lowered (retain discarded-state checks or set allow_skipped_pruned_checks=true for non-verdict emission)"
-                .into(),
-        );
-    }
     if m.intern.is_some() && !opts.allow_omitted_intern {
         return Err(
             "module carries interned arena seed data (Module::intern) which rust_emit does not serialize (set allow_omitted_intern=true only when supplying an external gm module)"
@@ -319,13 +316,16 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         }
     }
 
-    // Emit top-level functions.
+    // Emit top-level functions; a trace walk takes the trace's sink, not the search's
+    let protocols = crate::verify::sink_protocols(m)?;
     let mut fns_out = String::new();
     let mut sink_state_words: Option<u64> = None;
     for f in &m.funcs {
-        if f.sink {
+        let trace_sink = protocols.get(f.name.as_str()) == Some(&SinkProtocol::Trace);
+        if f.sink && !trace_sink {
             features.uses_sink = true;
         }
+        features.uses_trace_sink |= trace_sink;
         if sink_state_words.is_none() {
             sink_state_words = find_sink_emit_words(&f.body);
         }
@@ -340,6 +340,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             opts,
             &mut features,
         )?;
+        fe.trace_sink = trace_sink;
         fe.emit(&mut fns_out)
             .map_err(|e| format!("{}: {e}", f.name))?;
         fns_out.push('\n');
@@ -440,6 +441,14 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             "\npub trait Sink {\n    const PRUNED: bool = true;\n    fn generated(&mut self);\n    fn emit(&mut self, s: &State);\n    fn overflow(&mut self);\n    fn pruned(&mut self, code: u32);\n}\n\n",
         );
     }
+    if opts.emit_sink_trait && features.uses_trace_sink {
+        if state_words.is_none() {
+            return Err("a trace walk takes a sink, but no State width is defined".into());
+        }
+        out.push_str(
+            "\npub trait TraceSink {\n    fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;\n    fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;\n    fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;\n}\n\n",
+        );
+    }
 
     if opts.emit_meta_consts && m.meta.words > 0 {
         emit_meta_consts(m, &const_names, &mut out)?;
@@ -495,11 +504,14 @@ fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
                 in_expr(s, expected)
             }
             ExprKind::Block { body, .. } => check_sink_emit_words(body, expected),
+            ExprKind::Sink(s) => s
+                .operands()
+                .into_iter()
+                .try_for_each(|x| in_expr(x, expected)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Pruned(x)) => in_expr(x, expected),
+            | ExprKind::Fill(x) => in_expr(x, expected),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 in_expr(a, expected)?;
                 in_expr(b, expected)
@@ -615,7 +627,7 @@ fn find_sink_emit_words_stmt(s: &Stmt) -> Option<u64> {
 fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
     match &e.kind {
         ExprKind::Sink(SinkCall::Emit(x)) => x.ty.array().map(|(_, n)| n),
-        ExprKind::Sink(SinkCall::Pruned(x)) => find_sink_emit_words_expr(x),
+        ExprKind::Sink(s) => s.operands().into_iter().find_map(find_sink_emit_words_expr),
         ExprKind::Block { body, .. } => find_sink_emit_words(body),
         ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             find_sink_emit_words_expr(x)
@@ -1384,6 +1396,8 @@ struct FnEmitter<'a> {
     out: String,
     ind: usize,
     temp_counter: u32,
+    /// Whether the function takes a trace walk's sink ([`SinkProtocol::Trace`])
+    trace_sink: bool,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1469,6 +1483,7 @@ impl<'a> FnEmitter<'a> {
             out: String::new(),
             ind: 1,
             temp_counter: 0,
+            trace_sink: false,
         })
     }
 
@@ -1505,7 +1520,12 @@ impl<'a> FnEmitter<'a> {
         let mut generic_params = Vec::new();
         if self.f.sink {
             params.push(format!("{}: &mut S", self.sink_param));
-            generic_params.push(format!("S: {}", self.scope.sink_trait()));
+            let bound = if self.trace_sink {
+                "TraceSink"
+            } else {
+                self.scope.sink_trait()
+            };
+            generic_params.push(format!("S: {bound}"));
         }
         if self.scope.is_trace() {
             params.push(format!("{}: &mut V", self.visit_param));
@@ -2007,6 +2027,23 @@ impl<'a> FnEmitter<'a> {
                                 "{{ let {t}: u32 = {c}; if S::PRUNED {{ {sp}.pruned({t}); }} }}"
                             )
                         }
+                    }
+                    // each operand into a temporary first, in the event's order; arrays go to
+                    // the sink by reference
+                    SinkCall::Trace(ev) => {
+                        let mut lets = String::new();
+                        let mut args = Vec::new();
+                        for x in ev.operands() {
+                            let c = self.expr(x)?;
+                            let t = self.fresh_temp("ev")?;
+                            write!(lets, "let {t}: {} = {c}; ", fmt_ty(&x.ty)).unwrap();
+                            args.push(if x.ty.array().is_some() {
+                                format!("&{t}")
+                            } else {
+                                t
+                            });
+                        }
+                        format!("{{ {lets}{sp}.{}({}) }}", ev.name(), args.join(", "))
                     }
                 };
                 (code, true)
@@ -2547,16 +2584,13 @@ fn expr_reads_conflicting_place(e: &Expr, borrowed: &Place, aliases: &HashMap<u3
             || place_indices_conflict(&p, borrowed, aliases);
     }
     match &e.kind {
-        ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Const(_)
-        | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => false,
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .any(|x| expr_reads_conflicting_place(x, borrowed, aliases)),
         ExprKind::Local(l) => places_conflict_in_rust(borrowed, &Place::Local(*l), aliases),
-        ExprKind::Unary(_, x)
-        | ExprKind::Cast(x)
-        | ExprKind::Field(x, _)
-        | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             expr_reads_conflicting_place(x, borrowed, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
@@ -2652,11 +2686,11 @@ fn expr_mutably_borrows_conflict(
         ExprKind::Block { body, .. } => {
             block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
         }
-        ExprKind::Unary(_, x)
-        | ExprKind::Cast(x)
-        | ExprKind::Field(x, _)
-        | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .any(|x| expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
@@ -2874,9 +2908,10 @@ fn collect_let_ref_expr(
             Arg::Value(x) => collect_let_ref_expr(x, kinds, aliases),
             Arg::Place(p) => collect_let_ref_place(p, kinds, aliases),
         }),
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-            collect_let_ref_expr(x, kinds, aliases)
-        }
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .try_for_each(|x| collect_let_ref_expr(x, kinds, aliases)),
         _ => Ok(()),
     }
 }
@@ -2981,8 +3016,10 @@ fn collect_mut_expr(e: &Expr, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &
                 collect_mut_expr(x, fn_passes, needs_mut);
             }
         }
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-            collect_mut_expr(x, fn_passes, needs_mut);
+        ExprKind::Sink(s) => {
+            for x in s.operands() {
+                collect_mut_expr(x, fn_passes, needs_mut);
+            }
         }
         _ => {}
     }
@@ -3054,7 +3091,10 @@ fn label_used_in_expr(label: Label, e: &Expr) -> bool {
             Arg::Value(x) => label_used_in_expr(label, x),
             Arg::Place(p) => label_used_in_place(label, p),
         }),
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => label_used_in_expr(label, x),
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .any(|x| label_used_in_expr(label, x)),
         _ => false,
     }
 }
@@ -3101,11 +3141,11 @@ fn widest_int_in_funcs(funcs: &[Func]) -> u32 {
     fn expr_bits(e: &Expr) -> u32 {
         let inner = match &e.kind {
             ExprKind::Block { body, .. } => block_bits(body),
+            ExprKind::Sink(s) => s.operands().into_iter().map(expr_bits).max().unwrap_or(0),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => expr_bits(x),
+            | ExprKind::Fill(x) => expr_bits(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_bits(a).max(expr_bits(b)),
             ExprKind::Select(c, a, b) => expr_bits(c).max(expr_bits(a)).max(expr_bits(b)),
             ExprKind::Intrinsic(_, xs)
@@ -3171,11 +3211,11 @@ fn func_uses_visit_handle(f: &Func) -> bool {
         match &e.kind {
             ExprKind::Host(HostFn::VisitHandle, _) => true,
             ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Sink(s) => s.operands().into_iter().any(in_expr),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => in_expr(x),
+            | ExprKind::Fill(x) => in_expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
             ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
             ExprKind::Intrinsic(_, xs)
@@ -3254,11 +3294,11 @@ pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
         match &e.kind {
             ExprKind::Sink(SinkCall::Pruned(_)) => true,
             ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Sink(s) => s.operands().into_iter().any(in_expr),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x)) => in_expr(x),
+            | ExprKind::Fill(x) => in_expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
             ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
             ExprKind::Intrinsic(_, xs)

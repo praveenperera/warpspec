@@ -1,7 +1,7 @@
 //! Shared backend test inputs, staged from their TLA+ specifications
 use crate::{catalog::GEN_MODELS, direct_lir};
 use std::env;
-use warpspec_lir::{Blocker, Dialect, Lowered, ir::Module};
+use warpspec_lir::{Blocker, Dialect, Lowered, ProbeModule, VerifiedModule, verify};
 
 fn stage(name: &str) -> crate::Model {
     // the test checkout supplies the specs, not the installed generator package
@@ -64,10 +64,10 @@ fn stage(name: &str) -> crate::Model {
         .0
 }
 
-fn build(
+fn build<M: Send>(
     name: &str,
-    lower: fn(&crate::Model) -> Result<Module, direct_lir::DirectLowerUnsupported>,
-) -> Module {
+    lower: fn(&crate::Model) -> Result<M, direct_lir::DirectLowerUnsupported>,
+) -> M {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(crate::GEN_STACK)
@@ -81,12 +81,12 @@ fn build(
 }
 
 /// Lower a fixture with the same checks as a verdict run
-pub fn module(name: &str) -> Module {
+pub fn module(name: &str) -> VerifiedModule {
     build(name, direct_lir::lower)
 }
 
 /// Lower a fixture for probes that omit discarded-state checks
-pub fn probe(name: &str) -> Module {
+pub fn probe(name: &str) -> ProbeModule {
     build(name, direct_lir::lower_skipping_pruned_checks)
 }
 
@@ -101,12 +101,12 @@ pub fn gpu_probe(name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
 }
 
 /// Exercise an unknown evaluation fault at the failing build of the ABI fixture
-pub fn unknown_fault() -> Module {
+pub fn unknown_fault() -> VerifiedModule {
     use warpspec_lir::{
         build::{ModuleBuilder, StagedVal},
         ir::{Int, Pass, Ty},
     };
-    let mut m = module("abi_faults");
+    let mut m = module("abi_faults").into_module();
     let mut b = ModuleBuilder::new();
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
     b.func("fault", Ty::Int(Int::U32), false, |f| {
@@ -119,11 +119,11 @@ pub fn unknown_fault() -> Module {
     })
     .unwrap();
     *m.funcs.iter_mut().find(|f| f.name == "fault").unwrap() = b.finish().unwrap().funcs.remove(0);
-    m
+    verify(m).unwrap()
 }
 
 /// Dead writes and short-circuited reads whose indices fold to constants
-pub fn traps() -> Module {
+pub fn traps() -> VerifiedModule {
     use warpspec_lir::{
         build::{ModuleBuilder, StagedVal as V},
         ir::{Int, Pass, Ty},
@@ -168,11 +168,11 @@ pub fn traps() -> Module {
         })
         .unwrap();
     }
-    m.finish().unwrap()
+    verify(m.finish().unwrap()).unwrap()
 }
 
 /// Construct a model with a runtime word index for each enabled slot
-pub fn width(w: u64) -> Module {
+pub fn width(w: u64) -> VerifiedModule {
     use warpspec_lir::{
         build::{ModuleBuilder, StagedVal as V, TypedVal},
         ir::{Int, Pass, Ty},
@@ -260,11 +260,11 @@ pub fn width(w: u64) -> Module {
         b.ret(h.get().bit_or(V::u64(1))?)
     })
     .unwrap();
-    m.finish().unwrap()
+    verify(m.finish().unwrap()).unwrap()
 }
 
 /// Generate a Rust reference and direct module from the same staged test model
-pub fn differential(args: Vec<std::path::PathBuf>, handles: &[&str]) -> (String, Module) {
+pub fn differential(args: Vec<std::path::PathBuf>, handles: &[&str]) -> (String, VerifiedModule) {
     let (model, report) = direct_lir::stage_with_handles(args, handles).unwrap();
     (
         crate::emit::file(&model, &report),

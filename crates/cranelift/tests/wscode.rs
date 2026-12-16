@@ -167,7 +167,7 @@ fn private_recursion_keeps_the_arena_and_sink_after_loading() {
         })
         .unwrap();
     }
-    let m = m.finish().unwrap();
+    let m = warpspec_lir::verify(m.finish().unwrap()).expect("a well-formed module");
     let a = Artifact {
         model: ModelImage::compile(&m, false).expect("compile"),
         live: None,

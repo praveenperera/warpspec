@@ -93,7 +93,7 @@ fn differ(cases: &[Case]) -> Vec<String> {
     for c in cases {
         wrapper(&mut builder, c);
     }
-    let m = builder.finish().unwrap();
+    let m = warpspec_lir::verify_probe(builder.finish().unwrap()).expect("a well-formed module");
     let it = Interp::new(&m).expect("the module's constants evaluate");
     let mut bad = Vec::new();
     let names = exports(cases);

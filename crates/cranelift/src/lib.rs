@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 use cranelift_codegen::ir::{AbiParam, Signature, types};
 use cranelift_codegen::isa::CallConv;
 use warpspec_lir::ir::{ConstVal, Func, HostFn, Int, Intern, Meta, Module, Pass, Ty};
+use warpspec_lir::{ProbeModule, Purpose, Verified, VerifiedModule};
 
 use crate::image::{Code, Export, Image, Loaded};
 
@@ -713,42 +714,34 @@ pub struct CompiledModel {
 }
 
 impl CompiledModel {
-    /// Compiles `m`'s entry points. A model that checks the states CONSTRAINT or
-    /// ACTION_CONSTRAINT prunes (`Meta::pruned_checks`) is refused unless it was lowered with
-    /// those checks (`Meta::pruned_lowered`): without them a search on the code would pass a
-    /// violation only a pruned state shows
-    pub fn compile(m: &Module) -> Result<Self, Error> {
+    /// Compiles `m`'s entry points for a search that reports a verdict: verification kept the
+    /// checks TLC makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, without which a
+    /// search on the code would pass a violation only a pruned state shows
+    pub fn compile(m: &VerifiedModule) -> Result<Self, Error> {
         Self::compile_with(m, None)
     }
 
     /// [`Self::compile`] against the checker's runtime, which a model that calls it needs, and
     /// a new arena for a model that calls one
-    pub fn compile_with(m: &Module, runtime: Option<Runtime>) -> Result<Self, Error> {
+    pub fn compile_with(m: &VerifiedModule, runtime: Option<Runtime>) -> Result<Self, Error> {
         Self::compile_in(m, &Hosts::new(m, runtime))
     }
 
     /// [`Self::compile`] against `hosts`
-    pub fn compile_in(m: &Module, hosts: &Hosts) -> Result<Self, Error> {
-        if m.meta.pruned_checks && !m.meta.pruned_lowered {
-            return Err(Error::new(
-                "module",
-                "the module was lowered without the checks TLC makes on the states CONSTRAINT or \
-                 ACTION_CONSTRAINT prunes; include the pruned checks",
-            ));
-        }
-        Self::compile_skipping_pruned_checks_with(m, hosts)
+    pub fn compile_in(m: &VerifiedModule, hosts: &Hosts) -> Result<Self, Error> {
+        Self::compile_module(m, hosts)
     }
 
     /// [`Self::compile`] for a model that may check pruned states, leaving those checks out: for
     /// a caller that counts kept states or compares entry points and reports no verdict
-    pub fn compile_skipping_pruned_checks(m: &Module) -> Result<Self, Error> {
-        Self::compile_skipping_pruned_checks_with(m, &Hosts::new(m, None))
+    pub fn compile_skipping_pruned_checks(m: &ProbeModule) -> Result<Self, Error> {
+        Self::compile_module(m, &Hosts::new(m, None))
     }
 
-    /// [`Self::compile_skipping_pruned_checks`] against the checker's runtime
-    fn compile_skipping_pruned_checks_with(m: &Module, hosts: &Hosts) -> Result<Self, Error> {
+    /// Compiles a verified module of either purpose against `hosts`
+    fn compile_module(m: &Module, hosts: &Hosts) -> Result<Self, Error> {
         let start = Instant::now();
-        let image = ModelImage::compile_skipping_pruned_checks(m, hosts.runtime.is_some())?;
+        let image = ModelImage::compile_module(m, hosts.runtime.is_some())?;
         let mut model = image.load_in(hosts)?;
         model.compile_time = start.elapsed();
         Ok(model)
@@ -844,19 +837,16 @@ pub struct ModelImage {
 impl ModelImage {
     /// [`CompiledModel::compile`]'s compilation, against the checker's runtime when `runtime`
     /// is set, which a model that calls it needs and must then be loaded with
-    pub fn compile(m: &Module, runtime: bool) -> Result<Self, Error> {
-        if m.meta.pruned_checks && !m.meta.pruned_lowered {
-            return Err(Error::new(
-                "module",
-                "the module was lowered without the checks TLC makes on the states CONSTRAINT or \
-                 ACTION_CONSTRAINT prunes; include the pruned checks",
-            ));
-        }
-        Self::compile_skipping_pruned_checks(m, runtime)
+    pub fn compile(m: &VerifiedModule, runtime: bool) -> Result<Self, Error> {
+        Self::compile_module(m, runtime)
     }
 
     /// [`CompiledModel::compile_skipping_pruned_checks`]'s compilation
-    pub fn compile_skipping_pruned_checks(m: &Module, runtime: bool) -> Result<Self, Error> {
+    pub fn compile_skipping_pruned_checks(m: &ProbeModule, runtime: bool) -> Result<Self, Error> {
+        Self::compile_module(m, runtime)
+    }
+
+    fn compile_module(m: &Module, runtime: bool) -> Result<Self, Error> {
         check_entry_points(m)?;
         let mut exports = vec![
             Export::plain("successors"),
@@ -1166,7 +1156,10 @@ pub(crate) fn write_const(v: &ConstVal, t: &Ty, out: &mut [u8], off: u32) -> Res
 #[doc(hidden)]
 /// Compiles `exports` of `m` as standalone functions and gives their addresses, for tests that
 /// compare single functions with rustc
-pub fn compile_functions(m: &Module, exports: &[&str]) -> Result<CompiledFunctions, Error> {
+pub fn compile_functions<P: Purpose>(
+    m: &Verified<P>,
+    exports: &[&str],
+) -> Result<CompiledFunctions, Error> {
     let (code, ptrs) = jit(
         &warpspec_lir::opt::optimize(m),
         exports,

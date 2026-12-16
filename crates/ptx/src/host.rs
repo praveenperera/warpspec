@@ -3,7 +3,7 @@
 //! of buffers that checks every access as the device would
 
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::ir::Module;
+use warpspec_lir::{GpuModule, VerdictReady};
 
 use crate::{BACKEND, Target, isa, live, test_support};
 
@@ -14,7 +14,7 @@ pub struct Program(isa::Module);
 
 impl Program {
     /// The liveness kernels of `m`, as [`crate::emit_live`] writes them
-    pub fn live(m: &Module, target: Target) -> Result<Self, Blocker> {
+    pub fn live(m: &GpuModule<VerdictReady>, target: Target) -> Result<Self, Blocker> {
         crate::emit_live(m, target)?;
         live::module(m, target)
             .map(Program)

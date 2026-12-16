@@ -278,9 +278,7 @@ impl Cx {
                     }
                 }
             }
-            ExprKind::Sink(crate::ir::SinkCall::Emit(x) | crate::ir::SinkCall::Pruned(x)) => {
-                self.expr(x)
-            }
+            ExprKind::Sink(s) => s.operands_mut().into_iter().for_each(|x| self.expr(x)),
             ExprKind::Block { body, .. } => self.block(body),
             _ => {}
         }

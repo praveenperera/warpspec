@@ -671,6 +671,7 @@ fn compile_ptx(
             .spawn_scoped(s, || {
                 let src = warpspec_lir::wire::read_gpu(rs)
                     .map_err(|e| CompileError::Direct(Blocker::construct("PTX", e)))?;
+                let src = warpspec_lir::GpuModule::try_from(src).map_err(CompileError::Direct)?;
                 let kernels = warpspec_cuda::compile_direct_program(
                     model,
                     &src,
@@ -2050,8 +2051,9 @@ mod tests {
     /// is no cache hit, and its build time counts both
     #[test]
     fn the_cache_hit_and_build_time_cover_the_liveness_kernels() {
-        let src = warpspec_gen::fixtures::module("live_weak");
-        let low = warpspec_lir::lower_module(src.clone(), "live_weak", warpspec_lir::Dialect::Cuda)
+        let verified = warpspec_gen::fixtures::module("live_weak");
+        let src = warpspec_lir::GpuModule::try_from(verified.clone()).expect("a GPU module");
+        let low = warpspec_lir::lower_module(verified, "live_weak", warpspec_lir::Dialect::Cuda)
             .expect("the lowering");
         let model = Model {
             meta: low.meta,

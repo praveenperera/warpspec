@@ -20,7 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count, pure_within};
 use warpspec_lir::ir::{
     Arg, Arm, BinOp, Block as LBlock, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Local,
-    Meta, Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
+    Meta, Module, Pass, Place, SinkCall, Stmt, TraceEvent, Ty, UnOp,
 };
 
 use crate::isa::{
@@ -301,6 +301,31 @@ pub(crate) trait Sink {
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes,
     /// with this nonzero u32 code ([`PrunedCodes`] reads it); once per generated copy
     fn pruned(&self, b: &mut Body, code: Reg);
+    /// A trace walk's event ([`warpspec_lir::traced`]), its operands in registers: the
+    /// predicate that stops the walk. The search's sinks take none
+    fn trace(&self, _b: &mut Body, ev: TraceArgs) -> R<Reg> {
+        Err(format!("{ev:?}: a trace event outside a trace walk"))
+    }
+}
+
+/// A trace event's operands, as [`Sink::trace`] takes them
+#[derive(Debug)]
+pub(crate) enum TraceArgs {
+    /// A kept successor `state` slot `slot` built, with the u32 count of its copies
+    Kept {
+        slot: Reg,
+        copies: Reg,
+        state: Vec<Reg>,
+    },
+    /// A build that stops the search, at the u64 `site`; which check failed there is the
+    /// host's to find, on the CPU
+    Overflow { slot: Reg, site: Reg },
+    /// A pruned successor that fails a check with the u32 `code`
+    Pruned {
+        slot: Reg,
+        code: Reg,
+        cursor: Vec<Reg>,
+    },
 }
 
 /// The codes that tell apart the failures of the checks on a pruned successor, as the
@@ -1537,6 +1562,7 @@ impl<'m> Tr<'_, 'm> {
                 self.cast_val(v, &x.ty, to)
             }
             ExprKind::Call { func, args, .. } => self.call(func, args),
+            ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
             ExprKind::Sink(s) => {
                 self.sink_call(s)?;
                 Ok(Val::Unit)
@@ -2170,9 +2196,46 @@ impl<'m> Tr<'_, 'm> {
         })
     }
 
+    /// A trace walk's event, its operands evaluated in order and handed to the sink
+    fn trace_event(&mut self, ev: &'m TraceEvent) -> R<Val> {
+        let sink = self.sink.ok_or("a sink call from a function without one")?;
+        let mut vals = Vec::new();
+        for x in ev.operands() {
+            let v = self.eval(x)?;
+            let mut regs = Vec::new();
+            v.leaves(&mut regs);
+            vals.push(regs);
+        }
+        let one = |rs: &[Reg]| -> R<Reg> {
+            match rs {
+                [r] => Ok(*r),
+                _ => Err(format!("{}: an operand that is not a scalar", ev.name())),
+            }
+        };
+        let args = match (ev, vals.as_slice()) {
+            (TraceEvent::Kept { .. }, [slot, copies, state]) => TraceArgs::Kept {
+                slot: one(slot)?,
+                copies: one(copies)?,
+                state: state.clone(),
+            },
+            (TraceEvent::Overflow { .. }, [slot, site, _, _]) => TraceArgs::Overflow {
+                slot: one(slot)?,
+                site: one(site)?,
+            },
+            (TraceEvent::Pruned { .. }, [slot, code, cursor]) => TraceArgs::Pruned {
+                slot: one(slot)?,
+                code: one(code)?,
+                cursor: cursor.clone(),
+            },
+            _ => return Err(format!("{}: operands of the wrong number", ev.name())),
+        };
+        Ok(Val::S(sink.trace(self.b, args)?))
+    }
+
     fn sink_call(&mut self, s: &'m SinkCall) -> R<()> {
         let sink = self.sink.ok_or("a sink call from a function without one")?;
         match s {
+            SinkCall::Trace(_) => return Err("a trace event is a value, not a statement".into()),
             SinkCall::Generated => sink.generated(self.b),
             SinkCall::Overflow => sink.overflow(self.b),
             SinkCall::Emit(x) => {

@@ -26,11 +26,12 @@ use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count, pure_within};
 use warpspec_lir::ir::{
     ArenaFn, Arg, BinOp, Block as LBlock, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int,
-    Intrinsic, Local, Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
+    Intrinsic, Local, Module, Pass, Place, SinkCall, Stmt, TraceEvent, Ty, UnOp,
 };
 
 use crate::image::{Import, Syms};
 use crate::sink_layout;
+use crate::traced::trace_layout;
 
 type R<T> = Result<T, String>;
 
@@ -1366,6 +1367,7 @@ impl<'a> Tr<'a, '_> {
             ExprKind::Call { func, args, .. } => self.call(func, args),
             ExprKind::Host(f, args) => self.host(*f, args),
             ExprKind::Arena(f, args) => self.arena(*f, args),
+            ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
             ExprKind::Sink(s) => {
                 self.sink_call(s)?;
                 Ok(Val::Unit)
@@ -1978,10 +1980,52 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
+    /// A trace walk's event: an indirect call of the trace sink's function for it, a state or
+    /// cursor operand spilled to the stack and passed by address; its u8 result is the bool
+    /// that stops the walk
+    fn trace_event(&mut self, ev: &'a TraceEvent) -> R<Val> {
+        let sink = self.sink.ok_or("a sink call from a function without one")?;
+        let mut sig = Signature::new(self.syms.call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        let mut vals = vec![sink];
+        for x in ev.operands() {
+            let v = self.eval(x)?;
+            match &x.ty {
+                Ty::Array(..) => {
+                    let m = self.slot(&x.ty)?;
+                    self.store(m, &x.ty, v)?;
+                    vals.push(self.addr(&m));
+                    sig.params.push(AbiParam::new(types::I64));
+                }
+                t => {
+                    let ct = scalar_type(t).ok_or("a trace event operand of no scalar type")?;
+                    // a bool or a narrow integer is extended to 32 bits, as C callers do
+                    let a = AbiParam::new(ct);
+                    sig.params.push(if ct.bits() < 32 { a.uext() } else { a });
+                    vals.push(v.s()?);
+                }
+            }
+        }
+        sig.returns.push(AbiParam::new(types::I8).uext());
+        if !self.live {
+            return Ok(Val::S(self.b.ins().iconst(types::I8, 0)));
+        }
+        let sr = self.b.import_signature(sig);
+        let f = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            sink,
+            trace_layout::offset(ev),
+        );
+        let call = self.b.ins().call_indirect(sr, f, &vals);
+        Ok(Val::S(self.b.inst_results(call)[0]))
+    }
+
     fn sink_call(&mut self, s: &'a SinkCall) -> R<()> {
         let sink = self.sink.ok_or("a sink call from a function without one")?;
         let fl = MemFlagsData::trusted();
         match s {
+            SinkCall::Trace(_) => return Err("a trace event is a value, not a statement".into()),
             SinkCall::Generated => {
                 if !self.live {
                     return Ok(());

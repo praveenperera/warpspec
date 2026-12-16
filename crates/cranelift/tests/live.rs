@@ -127,7 +127,7 @@ fn reachable(m: &CompiledModel, limit: usize) -> Vec<(Vec<u64>, Vec<Vec<u64>>)> 
 
 /// Compares the two builds on `name`; the states, steps and calls that set a bit compared
 fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
-    let module = warpspec_gen::fixtures::probe(name);
+    let module = warpspec_gen::fixtures::module(name);
     let m = CompiledModel::compile(&module).unwrap_or_else(|e| panic!("{name}: {e}"));
     let live = LiveModel::compile(&module)
         .unwrap_or_else(|e| panic!("{name}: {e}"))

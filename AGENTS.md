@@ -12,8 +12,9 @@ place left open somewhere else.
 - Anything that reads a value the generated model packs (`build`'s `(count << 2) | outcome`,
   fault codes, invariant codes) has a reader in each of `crates/gen/src/emit.rs` (`successors`,
   the inline ablation, the `trace` module), `crates/gen/src/direct_lir.rs` (slot builds, faults,
-  invariants and successors), `crates/cranelift/src/traced.rs`, `crates/lir/src/traced.rs`
-  and `crates/ptx/src/trace.rs`. Change all of them together, and add a fixture
+  invariants and successors) and `crates/lir/src/traced.rs` (the trace walk every backend
+  compiles; `crates/cranelift/src/traced.rs`, `crates/ptx/src/trace.rs` and the MSL and CUDA
+  trace functors only take its events). Change all of them together, and add a fixture
   (`crates/ptx/fixtures/`) so the trace-kernel parity test covers the new case.
 - `SYMMETRY` with an asymmetric invariant must agree under `--compact` and `--spill` too.
 
