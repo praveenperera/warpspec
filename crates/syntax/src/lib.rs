@@ -48,7 +48,8 @@ pub fn parse(module: &str, src: &str) -> Result<ast::Module, Diagnostic> {
 /// alike, in the order SANY parses the files; TLC loads `_TLCTrace` and the modules it extends
 /// with every spec, as though the root module extended it last. Then comes the name SANY
 /// gives a LAMBDA as its semantic pass starts, and then the string values of each file as
-/// that pass creates them, dependencies first and the root module last. Comments and text
+/// that pass creates them, dependencies first and the root module last. TLC's Java record
+/// keys follow, keeping any earlier ranks from the spec. Comments and text
 /// outside a file's modules are skipped, and a name is listed at each use; empty when the spec
 /// does not load
 pub fn tlc_interned_names(path: &Path, library: &Library) -> Vec<String> {
@@ -92,8 +93,80 @@ pub fn tlc_interned_names_with_spec_te(
                 .iter()
                 .flat_map(|(_, _, strings)| strings.iter().cloned()),
         )
+        .chain(
+            TLC_GET_SET
+                .iter()
+                .chain(RECORD_VALUE)
+                .map(|n| n.to_string()),
+        )
         .collect()
 }
+
+/// Unique strings interned by the checker's TLCGetSet class initializer
+const TLC_GET_SET: &[&str] = &[
+    "exit",
+    "pause",
+    "config",
+    "spec",
+    "coverage",
+    "action",
+    "install",
+    "id",
+    "behavior",
+    "all",
+    "all:named",
+    "mode",
+    "deadlock",
+    "seed",
+    "fingerprint",
+    "worker",
+    "traces",
+    "depth",
+    "aril",
+    "sched",
+    "revision",
+    "timestamp",
+    "date",
+    "count",
+    "tag",
+    "calver",
+    "impliedinits",
+    "impliedactions",
+    "invariants",
+    "impliedtemporals",
+    "temporals",
+    "actions",
+    "inits",
+    "variables",
+    "actionconstraints",
+    "constraints",
+    "level",
+    "stats",
+    "duration",
+    "generated",
+    "diameter",
+    "distinct",
+    "initial",
+    "queue",
+    "retries",
+    "distinctvalues",
+    "levelmean",
+    "levelvariance",
+];
+
+/// RecordValue interns these fields together, even for an unnamed action
+const RECORD_VALUE: &[&str] = &[
+    "beginLine",
+    "beginColumn",
+    "endLine",
+    "endColumn",
+    "module",
+    "name",
+    "location",
+    "context",
+    "parameters",
+    "_action",
+];
 
 /// SANY's built-in operators (`BuiltInOperators.Properties`), which it interns before any spec
 const SANY_BUILT_INS: &[&str] = &[

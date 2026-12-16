@@ -1712,26 +1712,19 @@ impl Builtins {
 
     /// Sets the finished run the POSTCONDITIONs read
     pub fn set_finished(&mut self, run: Finished) {
-        // TLC's Java builds CounterExample as [action |-> ..., state |-> ...], and each
-        // action's record and location with their fields by name
+        // ToString reads the Java constructors' field order. PrintT normalizes
+        // these records in the spec's order of interned names instead
         let ce = run.counter_example.clone();
         if let Ok(Value::Set(steps)) = ce.field("action") {
             for step in steps {
                 if let Value::Seq(t, _) = &step
                     && let [_, action, _] = &t[..]
                 {
-                    for r in [Ok(action.clone()), action.field("location")] {
-                        if let Ok(r) = r
-                            && let Value::Rec(fs, _) = &r
-                        {
-                            let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
-                            self.java_record(r.clone(), &names);
-                        }
-                    }
+                    self.java_action(action.clone());
                 }
             }
         }
-        self.java_record(ce, &["action", "state"]);
+        self.java_record(ce, &["action", "state", "console"]);
         // the search supersedes the numeric registers from replaying ASSUMEs
         // only subsequent POSTCONDITION writes may shadow its final values
         self.registers.retain(|k, _| !matches!(k, Value::Int(_)));
@@ -2257,9 +2250,6 @@ impl Builtins {
                 self.config()
             }
             ("TLCGet", [Value::Str(s)]) if s.starts_with("-D") => self.jvm_get(s),
-            ("TLCGet", [Value::Str(s)]) if s == "action" && self.in_assume() => {
-                Ok(unnamed_action(&self.order))
-            }
             // a key TLC refuses reads nothing the checker keeps, so it raises here as it does
             // in every phase
             ("TLCGet", [k]) if GetKey::of(k) == GetKey::Invalid => Err(invalid_get_key(k)),
@@ -2526,7 +2516,7 @@ impl Builtins {
     }
 
     fn tlc_get(&mut self, k: &Value) -> R<Value> {
-        match self.get_phase() {
+        let value = match self.get_phase() {
             GetPhase::Post => self.post_get(k),
             GetPhase::Parse => {
                 // an action argument keeps its value, but a definition that read
@@ -2539,7 +2529,27 @@ impl Builtins {
                 self.parse_time_get(k)
             }
             GetPhase::Run => self.run_get(k),
-        }
+        }?;
+        Ok(match GetKey::of(k) {
+            GetKey::Name("action") => self.java_action(value),
+            GetKey::Name("stats") => {
+                // AbstractChecker.getStatistics builds a fresh, unsorted record
+                self.volatile();
+                self.java_record(
+                    value,
+                    &[
+                        "queue",
+                        "distinct",
+                        "initial",
+                        "generated",
+                        "diameter",
+                        "duration",
+                        "worker",
+                    ],
+                )
+            }
+            _ => value,
+        })
     }
 
     /// `TLCGet(k)` in an ASSUME, a definition TLC computes before it, or a state's evaluation
@@ -2800,9 +2810,13 @@ impl Builtins {
     fn tlc_ext(&mut self, op: &str, args: &[Value]) -> Option<R<Value>> {
         // elsewhere, CounterExample and Trace are refused as the other Java overrides are
         Some(match (op, args) {
-            ("TLCExt!CounterExample", []) if self.in_post() => match &self.finished {
-                Some(run) => Ok(run.counter_example.clone()),
-                None => Err("CounterExample in a POSTCONDITION evaluated with no finished run".into()),
+            ("TLCExt!CounterExample", []) if self.in_post() => {
+                // a record the run supplies is never a normalized startup definition
+                self.volatile();
+                match &self.finished {
+                    Some(run) => Ok(run.counter_example.clone()),
+                    None => Err("CounterExample in a POSTCONDITION evaluated with no finished run".into()),
+                }
             },
             ("_Possible!_Counts", []) if self.in_post() => match &self.finished {
                 Some(run) => run.possible_counts(),
@@ -4193,6 +4207,17 @@ impl Builtins {
             ]),
             &["exitValue", "stdout", "stderr"],
         )
+    }
+
+    /// Remembers RecordValue's construction order for an action and its location
+    fn java_action(&mut self, action: Value) -> Value {
+        if let Ok(location) = action.field("location") {
+            self.java_record(
+                location,
+                &["beginLine", "beginColumn", "endLine", "endColumn", "module"],
+            );
+        }
+        self.java_record(action, &["name", "location"])
     }
 
     /// Notes that TLC's Java built record `v` with its fields in the order `fields`, which

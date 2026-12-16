@@ -10,7 +10,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value as Json, json};
-use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{
     CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
@@ -18,6 +17,7 @@ use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
 };
+use warpspec_abi::{RaisedKind, ViolationKind};
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_tableau::frontend::TableauError;
 
@@ -6580,14 +6580,18 @@ impl<'m, 'p> Search<'m, 'p> {
             .collect();
         let n = path.len();
         let (kind, name, mut text) = match head {
-            Head::Deadlock => ("deadlock", None, "Error: Deadlock reached.".to_string()),
+            Head::Deadlock => (
+                ViolationKind::Deadlock.as_wire(),
+                None,
+                "Error: Deadlock reached.".to_string(),
+            ),
             Head::Violated(x) => (
-                "invariant",
+                ViolationKind::Invariant.as_wire(),
                 Some(x),
                 format!("Error: Invariant {x} is violated"),
             ),
             Head::InvariantError(x) => (
-                "invariant evaluation error",
+                ViolationKind::InvariantEvaluation.as_wire(),
                 Some(x),
                 format!("Error: Evaluating invariant {x} failed"),
             ),
@@ -6602,7 +6606,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 format!("Error: Action property {x} is violated"),
             ),
             Head::ActionPropertyError(x) => (
-                "action property error",
+                ViolationKind::ActionError.as_wire(),
                 Some(x),
                 format!("Error: Evaluating action property {x} failed."),
             ),
@@ -6617,7 +6621,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 "Error: current state is not a legal state".to_string(),
             ),
             Head::Liveness(atom, assert) => (
-                "liveness atom error",
+                ViolationKind::AtomError.as_wire(),
                 Some(atom),
                 if assert {
                     format!(
@@ -6631,7 +6635,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let with = a.map(|a| format!(" with action {a}")).unwrap_or_default();
                 if cause.raised() == RaisedKind::Assert {
                     (
-                        "assert",
+                        ViolationKind::Assert.as_wire(),
                         a,
                         format!(
                             "Error: The first argument of Assert evaluated to FALSE computing a successor of state {n}{with}"

@@ -57,6 +57,35 @@ Inv == x = <<1>>
         &[],
         Verdict::Ok(1, 2),
     );
+
+    // the sequence length changes at runtime. Java compares only present
+    // elements, stopping at the first mismatch or the first hit
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences, SequencesExt
+VARIABLE x
+Init == x = <<>>
+Next == IF Len(x) < 3 THEN x' = Append(x, Len(x)+1) ELSE x' = x
+Inv == /\ IsPrefix(x,x)
+       /\ IsPrefix(<<1>>,x) = (Len(x)>0)
+       /\ IsStrictPrefix(x,<<1,2,3>>) = (Len(x)<3)
+       /\ IsSuffix(<<3>>,x) = (Len(x)=3)
+       /\ Contains(x,2) = (Len(x)>=2)
+       /\ <<>> \in Suffixes(x)
+       /\ x \in Suffixes(x)
+       /\ Len(RemoveFirst(x,1)) = (IF Len(x) = 0 THEN 0 ELSE Len(x) - 1)
+       /\ <<x>> \in AllSubSeqs(<<x,x>>)
+       /\ Contains(<<Len(x), "later">>, Len(x))
+       /\ ~IsPrefix(<<Len(x),1>>, <<5,"later">>)
+====
+"#;
+    assert_verdict("sequence predicates", spec, CFG, &[], Verdict::Ok(4, 5));
+
+    for call in ["IsPrefix(x, <<>>)", "IsPrefix(<<>>, x)", "Contains(x, 1)"] {
+        let spec = format!(
+            "---- MODULE M ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = [a |-> 1]\nNext == x' = x\nInv == {call}\n====\n"
+        );
+        assert_verdict(call, &spec, CFG, &[], Verdict::Error(75));
+    }
 }
 
 #[test]

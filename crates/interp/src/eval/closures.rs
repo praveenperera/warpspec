@@ -354,6 +354,9 @@ impl<'p> Machine<'p> {
                 match v {
                     StateResult::Value(v) => live.value(v)?,
                     StateResult::Filter(xs, _) => live.values(xs.iter())?,
+                    StateResult::Powerset { domain, passed } => {
+                        live.values(domain.iter().chain(passed.iter()))?
+                    }
                 }
             }
         }

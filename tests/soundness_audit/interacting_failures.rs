@@ -1154,15 +1154,28 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, TLCGet("stats").generated,
 /// runs
 #[test]
 fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
-    let post = "<<\"POST\", 2, 2, 0, 2, [state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, console |-> FALSE, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 5, endColumn |-> 27, endLine |-> 5, module |-> \"M\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>}]>>";
+    let post = r#"<<"POST", 2, 2, 0, 2, [state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, console |-> FALSE, action |-> {<<<<1, [x |-> 0]>>, [name |-> "Next", location |-> [beginLine |-> 5, beginColumn |-> 9, endLine |-> 5, endColumn |-> 27, module |-> "M"]], <<2, [x |-> 1]>>>>}]>>"#;
+    // even an unused definition can give these fields earlier ranks than RecordValue
+    let prior = RAISED_FIRST.replace(
+        "====",
+        "Prior == <<\"location\", \"beginColumn\", \"endColumn\">>\n====",
+    );
+    let reordered = r#"<<"POST", 2, 2, 0, 2, [state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, console |-> FALSE, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, endColumn |-> 27, beginLine |-> 5, endLine |-> 5, module |-> "M"], name |-> "Next"], <<2, [x |-> 1]>>>>}]>>"#;
     let cases = [
-        ("Next", "", [2, 2, 0], Some(post)),
-        ("Next", "CHECK_DEADLOCK FALSE\n", [2, 2, 0], None),
-        ("Spread", "", [3, 4, 1], None),
+        (RAISED_FIRST, "Next", "", [2, 2, 0], Some(post)),
+        (&prior, "Next", "", [2, 2, 0], Some(reordered)),
+        (
+            RAISED_FIRST,
+            "Next",
+            "CHECK_DEADLOCK FALSE\n",
+            [2, 2, 0],
+            None,
+        ),
+        (RAISED_FIRST, "Spread", "", [3, 4, 1], None),
     ];
-    for (next, extra, counts, printed) in cases {
+    for (spec, next, extra, counts, printed) in cases {
         let cfg = format!("INIT Init\nNEXT {next}\nPOSTCONDITION Post\n{extra}");
-        for (run, code, v) in check_every_run(RAISED_FIRST, &cfg, &[], &["--threads", "1"]) {
+        for (run, code, v) in check_every_run(spec, &cfg, &[], &["--threads", "1"]) {
             let at = format!("{next} {extra:?} on {run:?}: {v}");
             assert_eq!(code, Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");

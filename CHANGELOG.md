@@ -11,6 +11,8 @@
 
 ### Checks and counterexamples
 
+- JSON reports include `error.reason` to identify why a check stopped. JSON trace dumps preserve TLC's field order, including fields from `ALIAS`.
+- Checks detect conflicting output paths, including aliases through symbolic links. A failed check of the output paths prevents pending writes and process launches.
 - Rust and LIR now use the same model plan. All engines apply the same TLC liveness product rules and decode RFC 8949 CBOR in Java order for nested functions and large sets and maps. Checks distinguish quantifier errors, refused probes and stops during initialization from valid results.
 
 - Long interpreter searches now show progress, even with multiple threads or redirected output. On Unix, SIGTERM reports partial counts when possible and exits without a verdict.

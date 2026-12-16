@@ -1,5 +1,4 @@
-//! CommunityModules operators taking an operator that TLC computes with a Java method whose
-//! meaning their TLA+ definitions do not have
+//! CommunityModules operators whose Java methods differ from their TLA+ definitions
 //!
 //! TLC's `BagsExt.foldBag` walks the bag's domain in the order TLC holds it, applying
 //! `acc := op(acc, key)` once per copy of each key from `base`, and stops on a multiplicity
@@ -54,6 +53,12 @@ struct Copies {
     count: V,
 }
 
+/// Tuple slots and the length up to which the Java method can read them
+struct Sequence {
+    len: V,
+    slots: Vec<V>,
+}
+
 /// How `op`, an operator of two parameters, combines them, where its body is one of the
 /// commuting operations of its two parameters
 fn commuting(op: &Bind<'_>) -> Option<Commuting> {
@@ -77,6 +82,161 @@ fn commuting(op: &Bind<'_>) -> Option<Commuting> {
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
+    /// Only a packed sequence or a function on exactly 1..n can stand in for
+    /// Java's toTuple. In particular an arbitrary record is not an empty tuple
+    fn java_sequence(&self, cx: &mut Cx, s: &V) -> R<Sequence> {
+        if let V::Seq(t, c, _) = s {
+            cx.raise_cuts_read_by(c);
+            let len = self.seq_len(cx, t, c);
+            let slots = (1..=Self::seq_parts(t).2)
+                .map(|i| self.seq_at(cx, t, c, &V::C(Value::Int(i as i64))))
+                .collect::<R<_>>()?;
+            return Ok(Sequence { len, slots });
+        }
+        let g =
+            seq_graph(&self.order, s).ok_or("Java sequence method without a known tuple domain")?;
+        Ok(Sequence {
+            len: V::C(Value::Int(g.len() as i64)),
+            slots: g.into_iter().map(|(_, x)| x).collect(),
+        })
+    }
+
+    /// IsPrefix checks the lengths before comparing any pair of elements
+    pub(super) fn java_prefix(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        if let V::E(u, c) = a {
+            return self.per_member(cx, u, c, Raise::Core, |g, cx, x| {
+                g.java_prefix(cx, &V::C(x), b)
+            });
+        }
+        if let V::E(u, c) = b {
+            return self.per_member(cx, u, c, Raise::Core, |g, cx, x| {
+                g.java_prefix(cx, a, &V::C(x))
+            });
+        }
+        if let (V::C(p @ Value::Str(_)), V::C(s @ Value::Str(_))) = (a, b) {
+            return warpspec_value::stdlib::is_prefix(p, s, self.order.budget())
+                .map(|v| V::C(Value::Bool(v)));
+        }
+        // an opaque value could take the string overload instead of toTuple
+        if top(a).is_none() || top(b).is_none() {
+            return Err("IsPrefix with an unknown argument kind".into());
+        }
+        // a null tuple in IsPrefix raises a method error without formatting the argument
+        if self.invalid_tuple(a) || self.invalid_tuple(b) {
+            self.raise_if(cx, V::C(Value::Bool(true)), Kind::Error(Raise::Module))?;
+            return Ok(V::C(Value::Bool(false)));
+        }
+        let p = self.java_sequence(cx, a)?;
+        let s = self.java_sequence(cx, b)?;
+        let fits = self.arith(cx, "<=", p.len.clone(), s.len)?;
+        let tri = self.ordered_tri(
+            cx,
+            fits,
+            p.slots.len().min(s.slots.len()),
+            |cx, k| self.arith(cx, "<=", V::C(Value::Int(k as i64 + 1)), p.len.clone()),
+            |_, k| Ok((p.slots[k].clone(), s.slots[k].clone())),
+        )?;
+        self.raise_if(cx, tri.err, Kind::Error(Raise::Core))?;
+        Ok(tri.eq)
+    }
+
+    /// Contains calls element.equals(x) until the first hit, never on padding
+    pub(super) fn java_contains(&self, cx: &mut Cx, s: &V, x: &V) -> R<V> {
+        if let V::E(u, c) = s {
+            return self.per_member(cx, u, c, Raise::Core, |g, cx, v| {
+                g.java_contains(cx, &V::C(v), x)
+            });
+        }
+        if self.rejects_tuple(cx, s)? {
+            return Ok(V::C(Value::Bool(false)));
+        }
+        let s = self.java_sequence(cx, s)?;
+        let mut found = V::C(Value::Bool(false));
+        for (i, item) in s.slots.iter().enumerate() {
+            let inside = self.arith(cx, "<=", V::C(Value::Int(i as i64 + 1)), s.len.clone())?;
+            let next = self.not(cx, found.clone())?;
+            let reached = self.and(cx, inside, next)?;
+            let hit = self.and_eq(cx, reached, |cx| self.tlc_eq(cx, item, x))?;
+            found = self.or(cx, found, hit)?;
+        }
+        Ok(found)
+    }
+
+    /// RemoveFirst stops comparing after the first hit, even if a later
+    /// element would raise an error. The remaining slots stay in order
+    pub(super) fn java_remove_first(&self, cx: &mut Cx, s: &V, x: &V) -> R<V> {
+        if self.rejects_tuple(cx, s)? {
+            return Ok(V::Tup(Vec::new()));
+        }
+        let mut open = V::C(Value::Bool(true));
+        let mut keep = |cx: &mut Cx, item: &V| {
+            let hit = self.and_eq(cx, open.clone(), |cx| self.tlc_eq(cx, item, x))?;
+            let keep = self.not(cx, hit)?;
+            open = self.and(cx, open.clone(), keep.clone())?;
+            Ok(keep)
+        };
+        if let V::Seq(t, c, _) = s {
+            cx.raise_cuts_read_by(c);
+            return self.compact_seq(cx, t, c, &mut |cx, _, item| keep(cx, item));
+        }
+        let slots = self.java_sequence(cx, s)?.slots;
+        let mut result = V::Tup(slots.clone());
+        for (i, item) in slots.iter().enumerate() {
+            let stays = keep(cx, item)?;
+            if !matches!(stays, V::C(Value::Bool(true))) {
+                let mut shorter = slots.clone();
+                shorter.remove(i);
+                result = self.select(cx, &stays, result, V::Tup(shorter))?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// AllSubSeqs builds an unnormalized enumeration in mask order. A
+    /// changing length cannot be represented by padding that enumeration
+    pub(super) fn java_subsequences(&self, s: &V) -> R<V> {
+        let items = seq_graph(&self.order, s).ok_or("AllSubSeqs without a fixed tuple domain")?;
+        if items.len() > MAX_RUNTIME_STEPS.ilog2() as usize {
+            return Err("too many subsequences to stage".into());
+        }
+        Ok(V::Elems(
+            (0..1usize << items.len())
+                .map(|mask| {
+                    V::Tup(
+                        items
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| mask & (1 << i) != 0)
+                            .map(|(_, (_, x))| x.clone())
+                            .collect(),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    /// Java lists the suffixes in increasing length, including the empty tuple
+    pub(super) fn java_suffixes(&self, cx: &mut Cx, s: &V) -> R<V> {
+        let mut entries = vec![(V::Tup(Vec::new()), V::C(Value::Bool(true)))];
+        if let V::Seq(t, c, _) = s {
+            cx.raise_cuts_read_by(c);
+            let len = self.seq_len(cx, t, c);
+            for k in 1..=Self::seq_parts(t).2 {
+                let size = V::C(Value::Int(k as i64));
+                let present = self.arith(cx, "<=", size, len.clone())?;
+                let start = self.arith(cx, "-", len.clone(), V::C(Value::Int(k as i64 - 1)))?;
+                let first = self.select(cx, &present, start, V::C(Value::Int(1)))?;
+                entries.push((self.seq_subseq(cx, t, c, &first, &len)?, present));
+            }
+        } else {
+            let items = self.java_sequence(cx, s)?.slots;
+            for i in (0..items.len()).rev() {
+                entries.push((V::Tup(items[i..].to_vec()), V::C(Value::Bool(true))));
+            }
+        }
+        Ok(V::X(Box::new(SetX::Guarded(entries))))
+    }
+
     /// SequencesExt checks both endpoints before testing any element. The
     /// TLA+ definition can skip the index operation if the test ignores it
     pub(super) fn select_in_subseq(

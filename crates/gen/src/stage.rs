@@ -21589,13 +21589,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Whether TLC's tuple conversion is known to fail. A variable domain
     /// still needs the operator's runtime check
-    fn rejects_tuple(&self, cx: &mut Cx, v: &V) -> R<bool> {
-        let invalid = match v {
+    fn invalid_tuple(&self, v: &V) -> bool {
+        match v {
             V::C(Value::Seq(_, _)) => false,
             V::C(c) => !FcnDomain::of_cv(c).is_some_and(|dom| dom.tuple),
             V::Fun(_) | V::Rec(_) => seq_graph(&self.order, v).is_none(),
             _ => top(v).is_some_and(|t| t != Top::Fcn),
-        };
+        }
+    }
+
+    /// Methods that print the rejected argument can fail during formatting
+    fn rejects_tuple(&self, cx: &mut Cx, v: &V) -> R<bool> {
+        let invalid = self.invalid_tuple(v);
         if invalid {
             self.check_argument(cx, V::C(Value::Bool(false)), v)?;
         }
@@ -22260,21 +22265,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         _ => self.how_held(env, p),
                     })
                     .collect();
-                // SetToSeq of a set known only at run time: its members in TLC's order, which
-                // the Java sorts the set into
-                if let ("SequencesExt!SetToSeq", [s]) = (op, args.as_slice())
-                    && self.const_cv(s).is_none()
-                {
-                    return self.set_to_seq(cx, s);
-                }
-                // the Java's result on constant arguments, where the generator computes it
-                let mut vals = Vec::new();
-                for a in args {
-                    match self.const_cv(&a) {
-                        Some(c) => vals.push(c),
-                        None => return Err(crate::bundled::override_error(op).into()),
-                    }
-                }
+                // keep constant calls on the shared Java implementation
+                let Some(vals) = args
+                    .iter()
+                    .map(|v| self.const_cv(v))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return match (id, args.as_slice()) {
+                        (Some(JavaOverride::SetToSeq), [s]) => self.set_to_seq(cx, s),
+                        (Some(JavaOverride::IsPrefix), [a, b]) => self.java_prefix(cx, a, b),
+                        (Some(JavaOverride::Contains), [s, x]) => self.java_contains(cx, s, x),
+                        (Some(JavaOverride::RemoveFirst), [s, x]) => {
+                            self.java_remove_first(cx, s, x)
+                        }
+                        (Some(JavaOverride::AllSubSeqs), [s]) => self.java_subsequences(s),
+                        (Some(JavaOverride::Suffixes), [s]) => self.java_suffixes(cx, s),
+                        _ => Err(crate::bundled::override_error(op).into()),
+                    };
+                };
                 // staging can continue past a failing check to collect its diagnostics.
                 // Never write a file on a step whose evaluation stopped before the call
                 if id == Some(JavaOverride::Serialize)

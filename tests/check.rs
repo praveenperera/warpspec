@@ -14458,7 +14458,7 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];
     let (code, p, v) = printed("PostLasso", "PostLasso", &sim);
     assert_eq!(code, Some(13), "{v}");
-    let next = "[location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"]";
+    let next = "[name |-> \"Next\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 18, module |-> \"PostLasso\"]]";
     assert_eq!(
         p,
         serde_json::json!([
@@ -14473,7 +14473,7 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     assert_eq!(code, Some(13), "{v}");
     assert_eq!(
         p[0],
-        "[state |-> {<<1, [x |-> 0]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 0, beginLine |-> 0, endColumn |-> 0, endLine |-> 0, module |-> \"--TLA+ BUILTINS--\"], name |-> \"UnnamedAction\"], <<1, [x |-> 0]>>>>}]",
+        "[state |-> {<<1, [x |-> 0]>>}, action |-> {<<<<1, [x |-> 0]>>, [name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]], <<1, [x |-> 0]>>>>}]",
         "{v}"
     );
 

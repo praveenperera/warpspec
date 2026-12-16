@@ -22,7 +22,7 @@
 //! - `infinite-compare`: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC
 //!   fails on, beside comparisons TLC decides before reaching the infinite set
 //! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
-//!   outside the sequence, in `Init`, actions and invariants
+//!   outside the sequence, plus Java sequence predicates with state-dependent arguments
 //! - `temporal`: temporal properties (`SPECIFICATION`, `INVARIANT`, `PROPERTY`) covering
 //!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
@@ -1965,6 +1965,31 @@ fn subseq_bound(rng: &mut Rng) -> &'static str {
 fn subseq_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["subseq"]);
     if rng.chance(1, 6) {
+        features.insert("sequence_predicate");
+        let call = rng.pick(&[
+            "IsPrefix(<<1>>, x) = (Len(x) > 0)",
+            "Contains(x, 2) = (Len(x) >= 2)",
+            r#"Contains(<<Len(x), "later">>, Len(x))"#,
+            r#"~IsPrefix(<<Len(x), 1>>, <<5, "later">>)"#,
+            "IsPrefix([a |-> x], x)",
+            "Contains([a |-> x], 1)",
+        ]);
+        return TextSpec {
+            module: format!(
+                r"---- MODULE {MODULE} ----
+EXTENDS Naturals, Sequences, SequencesExt
+VARIABLE x
+Init == x = <<>>
+Next == IF Len(x) < 3 THEN x' = Append(x, Len(x)+1) ELSE x' = x
+Inv == {call}
+====
+"
+            ),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 6) {
         features.insert("subsequence_argument");
         let argument = rng.pick(&[
             "[a |-> 1]",
@@ -3377,6 +3402,7 @@ mod tests {
                     "subseq_inv",
                     "subseq_ne",
                     "empty_tuple_enum",
+                    "sequence_predicate",
                 ][..],
             ),
             (

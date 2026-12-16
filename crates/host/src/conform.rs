@@ -40,6 +40,7 @@ use std::time::Instant;
 
 use color_eyre::eyre::{Result, WrapErr, bail};
 use serde_json::{Value, json};
+use warpspec_abi::ViolationKind;
 
 use crate::generated::{GenArgs, InvFailure, OverflowAction, Spec, WithModel, parse_inv_failure, rt_begin, writes_registers};
 use crate::trace;
@@ -290,9 +291,9 @@ fn merge_failures(dst: &mut Vec<(&'static str, String)>, src: &[(&'static str, S
 
 fn inv_kind(f: InvFailure) -> (&'static str, &'static str) {
     match f {
-        InvFailure::Violated(n) => ("invariant", n),
-        InvFailure::EvalError(n) => ("invariant evaluation error", n),
-        InvFailure::Overflow(n) => ("invariant encoding overflow", n),
+        InvFailure::Violated(n) => (ViolationKind::Invariant.as_wire(), n),
+        InvFailure::EvalError(n) => (ViolationKind::InvariantEvaluation.as_wire(), n),
+        InvFailure::Overflow(n) => (ViolationKind::InvariantOverflow.as_wire(), n),
     }
 }
 

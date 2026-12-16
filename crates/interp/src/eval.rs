@@ -440,6 +440,12 @@ enum StateResult {
     // only the passing members are immutable. The base and the filter each
     // have a source and a listing lifetime belonging to one evaluation
     Filter(Items<Value>, value::Walk),
+    // SUBSET enumerates a normalized domain even when the expression that
+    // produced it contains a UNION whose own walk can change
+    Powerset {
+        domain: Items<Value>,
+        passed: Items<Value>,
+    },
 }
 
 impl std::fmt::Debug for StateMemo {
@@ -465,7 +471,7 @@ impl StateMemo {
                 St::Full(s) => s.get(v as usize)?,
                 St::Partial(s) => s.get(v as usize)?.as_ref()?,
             };
-            if !cur.identical(k) {
+            if !cur.identical(k) || !value::can_reuse(cur) {
                 return None;
             }
         }
@@ -473,34 +479,39 @@ impl StateMemo {
     }
 
     fn get<'p>(&self, m: &Machine<'p>, op: &'p OpDef, cx: &Ctx) -> R<Option<Value>> {
-        match self.lookup(cx) {
-            Some(StateResult::Value(v)) => Ok(Some(v)),
-            Some(StateResult::Filter(xs, walk)) => {
-                let Expr::SetFilter(b, _) = &op.body else {
-                    return Ok(None);
-                };
-                let base = m.eval(&b.set, &None, cx)?;
-                Ok(Some(Value::Lazy(LazySet::new(Lazy::Unreduced(
-                    xs,
-                    walk,
-                    Origin::Filter(base, Listed::default()),
-                )))))
-            }
-            None => Ok(None),
+        let cached = self.lookup(cx);
+        if let Some(StateResult::Value(v)) = cached {
+            return Ok(Some(v));
         }
+        let Expr::SetFilter(b, body) = &op.body else {
+            return Ok(None);
+        };
+        let _depth = m.enter()?;
+        let base = m.eval(&b.set, &None, cx)?;
+        if let Some(StateResult::Filter(xs, walk)) = cached
+            && value::can_reuse_filter(&base, &xs)
+        {
+            return Ok(Some(Value::Lazy(LazySet::new(Lazy::Unreduced(
+                xs,
+                walk,
+                Origin::Filter(base, Listed::default()),
+            )))));
+        }
+        let v = m.filter((b, body), base, &None, cx, Some(self))?;
+        // a lazy filter caches only its completed walk inside filter
+        if !matches!(v, Value::Lazy(_)) {
+            self.put(cx, &v);
+        }
+        Ok(Some(v))
     }
 
     fn put(&self, cx: &Ctx, val: &Value) {
-        let result = match val {
-            Value::Lazy(l)
-                if let Lazy::Unreduced(xs, walk, Origin::Filter(base, _)) = &**l
-                    && value::can_reuse_filter(base, xs) =>
-            {
-                StateResult::Filter(xs.clone(), *walk)
-            }
-            _ if !value::can_reuse(val) || val.needs_fingerprint_norm() => return,
-            _ => StateResult::Value(val.clone()),
-        };
+        if value::can_reuse(val) && !val.needs_fingerprint_norm() {
+            self.store(cx, StateResult::Value(val.clone()));
+        }
+    }
+
+    fn store(&self, cx: &Ctx, result: StateResult) {
         let mut keys = Vec::with_capacity(self.vars.len());
         for &v in &self.vars {
             let cur = match cx.cur {
@@ -1577,7 +1588,7 @@ impl<'p> Machine<'p> {
             }
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
-                self.filter((b, body), set, env, cx)
+                self.filter((b, body), set, env, cx, None)
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -1782,6 +1793,7 @@ impl<'p> Machine<'p> {
         set: Value,
         env: &Env<'p>,
         cx: &Ctx,
+        memo: Option<&StateMemo>,
     ) -> R<Value> {
         let budget = self.budget();
         // Exact set-theoretic equivalence for filters of a powerset by a pointwise universal
@@ -1882,6 +1894,28 @@ impl<'p> Machine<'p> {
                 r => r?,
             },
         };
+        // open the fresh domain before using a prior walk. Only immutable
+        // elements and passing subsets survive across evaluations
+        let powerset = match (&members, memo) {
+            (Members::Subset(domain, _), Some(memo)) if domain.iter().all(value::can_reuse) => {
+                Some((memo, domain))
+            }
+            _ => None,
+        };
+        if let Some((memo, domain)) = powerset
+            && let Some(StateResult::Powerset {
+                domain: old,
+                passed,
+            }) = memo.lookup(cx)
+            && domain.len() == old.len()
+            && domain.iter().zip(old.iter()).all(|(a, b)| a.identical(b))
+        {
+            return Ok(Value::unreduced_walk(
+                passed,
+                members.sorted(),
+                Origin::Filter(set, Listed::default()),
+            ));
+        }
         let mut out = Vec::new();
         // an outer label or build keeps its own, stricter mode
         let was = self.effects.get();
@@ -1908,7 +1942,26 @@ impl<'p> Machine<'p> {
         if reducible {
             return members.subset(out, budget);
         }
-        members.unreduced(out, Origin::Filter(set, Listed::default()), budget)
+        let result = members.unreduced(out, Origin::Filter(set, Listed::default()), budget)?;
+        if let Some(memo) = memo
+            && let Value::Lazy(l) = &result
+            && let Lazy::Unreduced(xs, walk, Origin::Filter(base, _)) = &**l
+        {
+            if let Some((_, domain)) = powerset {
+                if xs.iter().all(value::can_reuse) {
+                    memo.store(
+                        cx,
+                        StateResult::Powerset {
+                            domain: domain.clone(),
+                            passed: xs.clone(),
+                        },
+                    );
+                }
+            } else if value::can_reuse_filter(base, xs) {
+                memo.store(cx, StateResult::Filter(xs.clone(), *walk));
+            }
+        }
+        Ok(result)
     }
 
     /// Reduces `{E \in SUBSET S : \A e \in E : P(e)}` (and pure conjunctions of such
@@ -2088,7 +2141,7 @@ impl<'p> Machine<'p> {
         }
         let set = self.eval(&b.set, env, cx)?;
         if value::is_reducible(&set) {
-            let built = self.filter((b, body), set, env, cx)?;
+            let built = self.filter((b, body), set, env, cx, None)?;
             return value::member(x, &built, self.budget());
         }
         let budget = self.budget();
