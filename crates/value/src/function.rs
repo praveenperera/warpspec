@@ -16,6 +16,7 @@
 //! It is independent of the order, and [`FcnSpec`] pairs the two.
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 use crate::list::InsertionOrder;
 use crate::{
@@ -595,7 +596,7 @@ impl Value {
     /// the function: TLC tests a key of a function it holds unbuilt against the set it was
     /// built on, and of one it normalized against its keys, so an error there depends on
     /// which TLC holds
-    pub fn select_fault(&self, k: &Value, e: Fault) -> Fault {
+    pub fn select_fault(&self, k: &impl std::fmt::Display, e: Fault) -> Fault {
         match e {
             Fault::Eval(_)
             | Fault::Method(_)
@@ -658,6 +659,51 @@ impl Value {
                 LazySet::ptr_eq(a, b) || (a.source() == b.source() && **a == **b)
             }
             _ => false,
+        }
+    }
+
+    /// Hash the current runtime identity compared by [`Self::same_runtime_identity`]
+    ///
+    /// Normalization can change this identity, so it is only a key for a snapshot
+    pub fn hash_runtime_identity(&self, state: &mut impl Hasher) {
+        std::mem::discriminant(self).hash(state);
+        self.runtime_class().hash(state);
+        self.fcn_spec().hash(state);
+        self.domain_form().hash(state);
+        self.normalization().hash(state);
+        self.insertion_order().hash(state);
+        self.sort_fault().is_some().hash(state);
+        match self {
+            Self::Bool(x) => x.hash(state),
+            Self::Int(x) => x.hash(state),
+            Self::Str(x) | Self::Model(x) => x.hash(state),
+            Self::Set(xs) | Self::Seq(xs, _) => {
+                xs.len().hash(state);
+                for x in xs.snapshot_iter() {
+                    x.hash_runtime_identity(state);
+                }
+            }
+            Self::Rec(fs, form) => {
+                form.hash(state);
+                fs.len().hash(state);
+                for (name, x) in fs.snapshot_iter() {
+                    name.hash(state);
+                    x.hash_runtime_identity(state);
+                }
+            }
+            Self::Fun(kv, dom) => {
+                dom.hash(state);
+                kv.len().hash(state);
+                for (key, x) in kv.snapshot_iter() {
+                    key.hash_runtime_identity(state);
+                    x.hash_runtime_identity(state);
+                }
+            }
+            Self::LazyFun(id) => id.hash(state),
+            Self::Lazy(set) => {
+                set.source().hash(state);
+                (**set).hash(state);
+            }
         }
     }
 }

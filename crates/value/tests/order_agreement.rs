@@ -162,3 +162,54 @@ fn normalized_graph_finds_each_key_where_tlc_does() {
     .unwrap();
     assert!(graph.apply_const(&fun, B).unwrap_err().is_tlc_error());
 }
+
+#[test]
+fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
+    use std::hash::{DefaultHasher, Hasher};
+    use warpspec_value::{DomainOrder, RecordForm};
+    fn digest(x: &Value) -> u64 {
+        let mut h = DefaultHasher::new();
+        x.hash_runtime_identity(&mut h);
+        h.finish()
+    }
+    let apart = |x: &Value, y: &Value| {
+        assert_eq!(x, y);
+        assert!(!x.same_runtime_identity(y));
+        assert_ne!(digest(x), digest(y));
+        assert_ne!(
+            digest(&Value::tuple(Items::small(vec![x.clone()]))),
+            digest(&Value::tuple(Items::small(vec![y.clone()])))
+        );
+    };
+    let zero = Value::Int(0);
+    let fields = Items::small(vec![(Interner::default().atom("a"), zero.clone())]);
+    let record = Value::Rec(fields.clone(), RecordForm::Record);
+    apart(&record, &Value::Rec(fields, RecordForm::Function));
+    let seq = |d| Value::Seq(Items::small(vec![zero.clone(), zero.clone()]), d);
+    let tuple = seq(Dom::Tuple);
+    apart(&tuple, &seq(Dom::Interval));
+    apart(&tuple, &seq(Dom::Listed));
+    apart(&seq(Dom::Interval), &seq(Dom::Listed));
+    let entries = vec![(record, zero.clone()), (tuple, zero)];
+    let good = Value::Fun(
+        Items::normalized_graph(entries.clone(), B).unwrap(),
+        Dom::Listed,
+    );
+    let bad = Value::Fun(
+        Items::insertion_graph(entries.clone(), B).unwrap(),
+        Dom::Listed,
+    );
+    assert_eq!(bad.fcn_spec().unwrap().order, DomainOrder::Failed);
+    apart(&good, &bad);
+    let again = Value::Fun(Items::normalized_graph(entries, B).unwrap(), Dom::Listed);
+    assert!(good.same_runtime_identity(&again));
+    assert_eq!(digest(&good), digest(&again));
+    let snapshot = |keys: [i64; 2]| {
+        Value::Fun(
+            Items::insertion_graph(keys.map(|i| (Value::Int(i), Value::Bool(true))).to_vec(), B)
+                .unwrap(),
+            Dom::Listed,
+        )
+    };
+    apart(&snapshot([3, 4]), &snapshot([4, 3]));
+}

@@ -370,6 +370,11 @@ fn merge_keys_compare_in_tlcs_direction() {
             Outcome::StopsOnState,
         ),
         (
+            "KeyRecordTuple",
+            "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
             "KeyTupleRecord",
             "DOMAIN ((<<0, 0>> :> x) @@ ([a |-> 0] :> x)) # {}",
             Outcome::StopsOnState,
@@ -637,5 +642,159 @@ Inv == Len(q) = 2
             ],
             "{b}: {v}"
         );
+    }
+}
+
+/// Each compiled mode must keep the receiver and the point at which TLC sorts a domain
+#[test]
+fn runtime_function_forms_and_domain_errors() {
+    enum Expected {
+        Pass,
+        Error,
+        ArenaPass,
+        ArenaError,
+    }
+    use Expected::{ArenaError, ArenaPass, Error, Pass};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, defs, predicate, expected) in [
+        (
+            "SelectedTuple",
+            "",
+            "~((IF x = 0 THEN <<0>> ELSE <<1>>) = (m :> 0))",
+            Error,
+        ),
+        (
+            "SelectedInterval",
+            "",
+            r"~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE [i \in 2..2 |-> 1]) = (m :> 0))",
+            Error,
+        ),
+        (
+            "SelectedFields",
+            r#"F0 == CHOOSE f \in [{"a"} -> {0}] : TRUE
+F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
+            "~((IF x = 0 THEN F0 ELSE F1) = <<0, 1>>)",
+            Pass,
+        ),
+        (
+            "UnusedDomain",
+            "",
+            "Len(<< DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) >>) = 1",
+            Error,
+        ),
+        (
+            "UnusedLongDomain",
+            "",
+            "Len(<< DOMAIN (([a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x)) >>) = 1",
+            Error,
+        ),
+        (
+            "SelectedDomain",
+            "Bad == ([a |-> 0] :> 0) @@ (<<0, 0>> :> 0)",
+            "Len(<< DOMAIN (IF x = 0 THEN Bad ELSE <<1>>) >>) = 1",
+            Error,
+        ),
+        (
+            "ComparedDomain",
+            "",
+            "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
+            Error,
+        ),
+        (
+            "ArenaSet",
+            "",
+            r#"x = 1 \/ (LET s == IF x = 0 THEN {1, "a"} ELSE {2} IN LET t == {s, h} IN Len(<<t>>) = 1)"#,
+            ArenaPass,
+        ),
+        (
+            "ArenaInterval",
+            "",
+            r"x = 1 \/ (LET f == [i \in 2..2 |-> 0] IN ~((IF x = 0 THEN f ELSE h) = (m :> 0)))",
+            ArenaError,
+        ),
+        (
+            "ArenaEmpty",
+            "",
+            r"x = 1 \/ (LET f == [i \in 1..0 |-> i] IN ~([a |-> 0] = (IF x = 0 THEN f ELSE h)))",
+            ArenaError,
+        ),
+    ] {
+        let arena = matches!(expected, ArenaPass | ArenaError);
+        let state = if arena {
+            r"VARIABLE x, h
+Init == x \in {0, 1} /\ h = {}
+Next == x' = x /\ h' = IF h = {} THEN {h} ELSE h"
+        } else {
+            r"VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x"
+        };
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANT m\n{state}\n{defs}\nInv == {predicate}\n====\n"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "CONSTANT m = m\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for (backend, compact) in [
+            (AUTO_COLD, false),
+            ("interp", false),
+            ("jit", false),
+            ("jit", true),
+            ("rustc", false),
+            ("rustc", true),
+        ] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            if compact {
+                args.extend(["--compact", "1024"]);
+            }
+            let out = run(&args);
+            let v = json(&out);
+            let context = || format!("{name} {backend} compact={compact} {v}");
+            if arena && matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{}", context());
+                assert_eq!(v["result"], "stopped", "{}", context());
+                assert_eq!(v["error"]["kind"], "generation", "{}", context());
+                assert!(
+                    v["trace"].is_null() && v["stats"].is_null(),
+                    "{}",
+                    context()
+                );
+            } else if matches!(expected, Pass | ArenaPass) {
+                assert_eq!(out.status.code(), Some(0), "{}", context());
+                assert_eq!(v["result"], "ok", "{}", context());
+                assert_eq!(
+                    counts(&v),
+                    if arena { (4, 6, 2) } else { (2, 4, 1) },
+                    "{}",
+                    context()
+                );
+                assert!(v["trace"].is_null(), "{}", context());
+            } else {
+                assert_eq!(out.status.code(), Some(75), "{}", context());
+                assert_eq!(v["error"]["kind"], "evaluation", "{}", context());
+                assert_eq!(v["error"]["invariant"], "Inv", "{}", context());
+                assert_eq!(
+                    trace(&v),
+                    [if arena {
+                        json!({"x":0,"h":[]})
+                    } else {
+                        json!({"x":0})
+                    }],
+                    "{}",
+                    context()
+                );
+            }
+        }
     }
 }

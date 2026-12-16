@@ -7,8 +7,8 @@
 
 use crate::plan::{
     Block, Body, ENABLED_LETS, FaultStage, PlannedStop, Shape, SlotEnd, SlotStep, Step, check_site,
-    cv_tla, fault_cause, is_field, keys_of, listed, needed, needed_ix, push_node, slot_checks,
-    state_steps, step_order,
+    fault_cause, is_field, keys_of, listed, needed, needed_ix, push_node, slot_checks, state_steps,
+    step_order,
 };
 use crate::stage::temp::{self, Temp};
 use crate::stage::{Cond, Kind, Root, SparseHelpers, TlcOrder, V};
@@ -2092,43 +2092,42 @@ fn var_atoms(shapes: &[Value], l: usize, o: &mut String) {
 }
 
 fn cv_calls(c: &Value, o: &mut String) {
-    match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
-        Value::Bool(b) => write!(o, "v.boolean({b}); ").unwrap(),
-        Value::Int(i) => write!(o, "v.int({i}); ").unwrap(),
-        Value::Str(s) => write!(o, "v.string({}); ", text::str_lit(s)).unwrap(),
-        Value::Model(s) => write!(o, "v.model_value({}); ", text::str_lit(s)).unwrap(),
-        Value::Seq(xs, _) | Value::Set(xs) => {
-            let k = if matches!(c, Value::Seq(_, _)) {
-                "Seq"
-            } else {
-                "Set"
-            };
-            write!(o, "v.open(Kind::{k}); ").unwrap();
-            xs.iter().for_each(|x| cv_calls(x, o));
-            o.push_str("v.close(); ");
-        }
-        Value::Rec(_, _) | Value::Fun(_, _) => {
-            let kv = c.stage_graph().unwrap();
-            let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
-            let shape = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
-                Shape::Rec
-            } else {
-                Shape::of(&keys)
-            };
-            write!(o, "v.open(Kind::{}); ", shape.kind()).unwrap();
-            for (k, x) in &kv {
-                shape.key(k, o);
-                cv_calls(x, o);
+    use warpspec_trace::Val;
+    fn visit(c: &Val, o: &mut String) {
+        match c {
+            Val::Bool(b) => write!(o, "v.boolean({b}); ").unwrap(),
+            Val::Int(i) => write!(o, "v.int({i}); ").unwrap(),
+            Val::Str(s) => write!(o, "v.string({}); ", text::str_lit(s)).unwrap(),
+            Val::Model(s) => write!(o, "v.model_value({}); ", text::str_lit(s)).unwrap(),
+            Val::Seq(xs) | Val::Set(xs) => {
+                let k = if matches!(c, Val::Seq(_)) {
+                    "Seq"
+                } else {
+                    "Set"
+                };
+                write!(o, "v.open(Kind::{k}); ").unwrap();
+                xs.iter().for_each(|x| visit(x, o));
+                o.push_str("v.close(); ");
             }
-            o.push_str("v.close(); ");
+            Val::Rec(fs) => {
+                o.push_str("v.open(Kind::Rec); ");
+                for (name, x) in fs {
+                    write!(o, "v.field({}); ", text::str_lit(name)).unwrap();
+                    visit(x, o);
+                }
+                o.push_str("v.close(); ");
+            }
+            Val::Fun(kv) => {
+                o.push_str("v.open(Kind::Fun); ");
+                for (key, x) in kv {
+                    visit(key, o);
+                    visit(x, o);
+                }
+                o.push_str("v.close(); ");
+            }
         }
-        // a state can hold a described set, such as SUBSET {a}; TLC lists its members
-        Value::Lazy(_) => match listed(c) {
-            Some(xs) => cv_calls(&Value::set_entries(xs), o),
-            None => write!(o, "v.model_value({}); ", text::str_lit(&cv_tla(c))).unwrap(),
-        },
     }
+    visit(&crate::layout::value(c), o);
 }
 
 impl Shape {

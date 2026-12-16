@@ -1748,6 +1748,43 @@ const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[
 fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["lazy_function"]);
     if rng.chance(1, 12) {
+        features.insert("function_forms");
+        let (state, predicate) =
+            if rng.chance(1, 3) {
+                (r"VARIABLES x, h
+Init == x \in {0, 1} /\ h = {}
+Next == x' = x /\ h' = IF h = {} THEN {h} ELSE h",
+             rng.pick(&[
+                r#"x = 1 \/ (LET s == IF x = 0 THEN {1, "a"} ELSE {2} IN Len(<<{s, h}>>) = 1)"#,
+                r"x = 1 \/ ~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE h) = (m :> 0))",
+                r"x = 1 \/ ~([a |-> 0] = (IF x = 0 THEN [i \in 1..0 |-> i] ELSE h))",
+             ]))
+            } else {
+                (
+                    r#"VARIABLES x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+F(y) == CHOOSE f \in [{"a"} -> {y}] : TRUE
+Bad(y) == ([a |-> 0] :> y) @@ (<<0, 0>> :> y)"#,
+                    rng.pick(&[
+                        "~((IF x = 0 THEN <<0>> ELSE <<1>>) = (m :> 0))",
+                        r"~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE [i \in 2..2 |-> 1]) = (m :> 0))",
+                        "~((IF x = 0 THEN F(0) ELSE F(1)) = <<0, 1>>)",
+                        "Len(<< DOMAIN Bad(x) >>) = 1",
+                        "Len(<< DOMAIN (IF x = 0 THEN Bad(0) ELSE <<1>>) >>) = 1",
+                        "DOMAIN Bad(x) # {}",
+                    ]),
+                )
+            };
+        return TextSpec {
+            module: format!(
+                "---- MODULE {MODULE} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m\n{state}\nInv == {predicate}\n====\n"
+            ),
+            cfg: cfg(&["m = m".into()], &["Inv".into()], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 12) {
         features.insert("unlisted_membership");
         let predicate = rng.pick(&[
             r"\E S \in {{SUBSET Nat}} : m1 \in S",
@@ -3428,6 +3465,7 @@ mod tests {
                     "lambda_sort",
                     "asymmetric_literal",
                     "unlisted_membership",
+                    "function_forms",
                     "forced_late",
                     "guarded_div",
                     "domain",

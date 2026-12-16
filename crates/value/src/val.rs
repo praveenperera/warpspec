@@ -213,7 +213,7 @@ impl<'a> Budget<'a> {
 
     /// The members of the listed set `xs` in TLC's order, sorted as TLC normalizes it where
     /// the caller holds them by `Ord` (see `storage_set_order`)
-    fn normalized_set(self, xs: &Items<Value>) -> R<Items<Value>> {
+    pub fn normalized_set(self, xs: &Items<Value>) -> R<Items<Value>> {
         match self.listed {
             ListedSets::Tlc => Ok(xs.clone()),
             ListedSets::Storage => self.items(storage_set_order(xs, self)?),
@@ -494,8 +494,21 @@ impl<'a> Budget<'a> {
 /// [`crate::list`]). Made only empty or by a [`Budget`] (`items`, `items_of`, `items_from`),
 /// which admits them against the memory the check may hold, so no value's entries are
 /// allocated past the memory gate
-#[derive(Debug)]
 pub struct Items<T>(pub(crate) List<T>);
+
+impl<T: fmt::Debug> fmt::Debug for Items<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let compact = f.sign_minus();
+        let mut items = f.debug_tuple("Items");
+        if compact {
+            // staged recursion keys must distinguish two visits to the same graph
+            items
+                .field(&self.domain_order())
+                .field(&self.0.insertion_order());
+        }
+        items.field(&self.0).finish()
+    }
+}
 
 impl<T> Items<T> {
     /// Copy entries with an unchanged domain, keeping the domain and independent normalization state
@@ -636,7 +649,7 @@ fn no_values() -> Items<Value> {
 }
 
 /// TLC keeps the constructor for printing and serialization, outside value identity
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecordForm {
     /// A RecordValue prints its field names verbatim
     Record,
@@ -674,7 +687,7 @@ pub enum Value {
 /// `EXCEPT` keeps the form. Structural `PartialEq` and hashing ignore it, while TLC's
 /// `cmp` and `eq` enforce `IntervalValue`'s integer-key check when either side is
 /// [`Dom::Interval`] or [`Dom::Tuple`]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dom {
     /// A tuple, whose domain is an interval but whose empty value converts to a record
     Tuple,
@@ -1791,6 +1804,12 @@ impl fmt::Display for Value {
 
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.sign_minus() {
+            // ordinary TLC printing hides the receiver and domain order
+            let mut h = std::hash::DefaultHasher::new();
+            self.hash_runtime_identity(&mut h);
+            return write!(f, "Value#{:016x}", h.finish());
+        }
         fmt::Display::fmt(self, f)
     }
 }

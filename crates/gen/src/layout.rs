@@ -56,7 +56,7 @@ pub fn describe(m: &Model) -> Result<desc::Layout, String> {
     desc::Layout::new(m.layout.words, vars, slots, univs)
 }
 
-/// Constant `c` as the generated decoder rebuilds it (`emit.rs`, `cv_calls`)
+/// A trace constant in TLC snapshot order, shared by the descriptor and generated decoder
 pub(crate) fn value(c: &Value) -> Val {
     match c {
         warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
@@ -72,7 +72,10 @@ pub(crate) fn value(c: &Value) -> Val {
                 .collect(),
         ),
         Value::Fun(_, _) | Value::Rec(_, warpspec_value::RecordForm::Function) => {
-            let kv = c.stage_graph().unwrap_or_default();
+            let kv = c
+                .print_graph(warpspec_value::Budget::OUTSIDE_EVAL)
+                .expect("a materialized graph")
+                .expect("a function");
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {
                 Map::Seq(xs) => Val::Seq(xs),
                 Map::Rec(fs) => Val::Rec(fs),

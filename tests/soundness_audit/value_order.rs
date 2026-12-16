@@ -270,10 +270,9 @@ Inv == {inv}
 /// TLC sorts a set from the order it holds the members in, and a record only compares itself
 /// with a tuple as the receiver of a smaller one's comparison, so whether the sort stops
 /// depends on that order: `{[a |-> 0], <<0, 0>>}` passes and `{<<0, 0>>, [a |-> 0]}` raises,
-/// as does the domain of a merge that holds the record first. A literal keeps the order it is
-/// written in, so every engine gives TLC's verdict; the generator holds a set it builds at
-/// runtime in its own order, so it refuses one whose sort depends on that order, while the
-/// default check with tier 0 gives TLC's verdict
+/// as does the domain of a merge that holds the record first. A literal and a merged
+/// function keep their construction order. A runtime set can lose that order, so the
+/// generator refuses it when the order decides the result
 #[test]
 fn a_set_sort_follows_the_order_it_holds_members_in() {
     let module = |init: &str, inv: &str| {
@@ -294,14 +293,18 @@ fn a_set_sort_follows_the_order_it_holds_members_in() {
         ("{[a |-> x], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
         ("{<<x, 0>>, [a |-> x]} # {}", Verdict::Error(75)),
         ("{[a |-> 0], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
-        (
-            "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
-            Verdict::Error(75),
-        ),
     ] {
         let tla = module(r"x \in {0, 1}", inv);
         assert_verdict_past(inv, &tla, cfg, &[], Verdict::Refused, tier0);
     }
+    let inv = "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}";
+    assert_verdict(
+        inv,
+        &module(r"x \in {0, 1}", inv),
+        cfg,
+        &[],
+        Verdict::ErrorTrace(75, "x", &["0"]),
+    );
 }
 
 /// Two functions with the same graph that TLC holds apart, one whose lookup of `<<1>>` asks

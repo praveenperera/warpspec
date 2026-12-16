@@ -81,6 +81,30 @@ pub enum Repr {
 }
 
 impl Repr {
+    /// The empty function only when its receiver is fixed
+    pub(crate) fn empty_value(&self) -> Option<warpspec_value::Value> {
+        use warpspec_value::{Dom, Items, Value};
+        let dom = match self {
+            Self::Tuple => Dom::Tuple,
+            Self::Listed => Dom::Listed,
+            Self::Interval => Dom::Interval,
+            Self::Mixed(_) => return None,
+        };
+        Some(Value::Seq(Items::small(vec![]), dom))
+    }
+
+    /// The form a constant member of a function set can keep
+    pub(super) fn member_domain(&self) -> R<warpspec_value::Dom> {
+        use warpspec_value::Dom;
+        match self.interval() {
+            Intv::No => Ok(Dom::Listed),
+            Intv::Yes => Ok(Dom::Interval),
+            Intv::Unknown | Intv::Cond(_) => Err(warpspec_value::Fault::unsupported(
+                "enumerating a function set with a runtime domain form",
+            )),
+        }
+    }
+
     /// A function whose form the generator cannot tell
     pub fn unknown() -> Repr {
         Repr::Mixed(Box::new((Intv::Unknown, Intv::Unknown)))
@@ -295,6 +319,18 @@ mod tests {
         }
         let mixed = Forms::TUPLE.union(Forms::INTERVAL).repr();
         assert_eq!(mixed.interval(), Intv::Unknown);
+        assert!(matches!(
+            mixed.member_domain(),
+            Err(warpspec_value::Fault::Unsupported(_))
+        ));
+        assert_eq!(
+            Repr::Interval.member_domain().unwrap(),
+            warpspec_value::Dom::Interval
+        );
+        assert_eq!(
+            Repr::Listed.member_domain().unwrap(),
+            warpspec_value::Dom::Listed
+        );
         assert_eq!(mixed.listed(), Intv::No);
         let cond = Repr::of(Intv::Cond(crate::stage::temp::Temp(7).into()), Intv::No);
         assert_eq!(Forms::of(&cond), Forms::TUPLE.union(Forms::INTERVAL));

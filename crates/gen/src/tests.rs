@@ -4456,7 +4456,7 @@ EXTENDS Naturals
 Nodes == 1..5
 VARIABLES a, b
 Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes
-Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :
+Next == \\E f \\in {g \\in [{v \\in a : TRUE} -> b] : \\A v \\in a : g[v] \\in b} :
           \\/ (a' = a /\\ b' = {f[v] : v \\in a})
           \\/ (a' = b /\\ b' = a)
 TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes

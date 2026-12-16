@@ -6,8 +6,8 @@
 //! which keeps equal maps equal as words
 
 use super::{
-    Bind, Cx, Env, Gen, Intv, Kind, Repr, TlcOrder, Top, V, Why, bv, cv_tlc_eq, empty_fcn, graph,
-    map_dom, mask, possible, rec_fields, stops, top, top_cv, tops, unknown_form,
+    Bind, Cx, Env, Gen, Intv, Kind, Repr, TlcOrder, Top, V, Why, bv, cv_tlc_eq, graph, map_dom,
+    mask, possible, rec_fields, stops, top, top_cv, tops, unknown_form,
 };
 use crate::stage::BindTy;
 use crate::stage::Root;
@@ -1006,30 +1006,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         })
     }
 
-    /// The domain of a value held as one of a set of constant functions, such as a variable
-    /// typed by a small TypeOK set of functions on different domains: a set over every key
-    /// they have. A member that is no function, such as a model value standing for none, is
-    /// TLC's error where it is the one held. None when no member is a function
+    /// DOMAIN normalizes the selected receiver even if nobody enumerates the result
     pub(super) fn enum_domain(&self, cx: &mut Cx, v: &V) -> R<Option<V>> {
-        if let V::E(u, c) = v
-            && u.list.iter().any(|x| x.stage_graph().is_none())
-        {
-            let funs: Vec<_> = (0..u.list.len())
-                .filter(|&i| u.list[i].stage_graph().is_some())
-                .map(|i| (i, i))
-                .collect();
-            if funs.is_empty() {
-                return Ok(None);
+        if let V::E(u, c) = v {
+            let mut valid = Vec::new();
+            let mut keys = Vec::new();
+            for (i, x) in u.list.iter().enumerate() {
+                // testing a possible receiver must not normalize aliases on the other branches
+                match self.order.tlc(|b| b.isolated(|b| x.domain(b))) {
+                    Ok(domain) => {
+                        valid.push((i, i));
+                        keys.extend(domain.elems()?);
+                    }
+                    Err(e) if e.is_tlc_error() => {}
+                    Err(e) => return Err(e),
+                }
             }
-            let held = self.match_codes(cx, c, funs);
+            if valid.is_empty() {
+                return Err(eval_error("DOMAIN has no defined receiver".into()));
+            }
+            let keys = union(keys, vec![]);
+            let held = self.match_codes(cx, c, valid);
             self.check(cx, held.clone(), Kind::Error(crate::stage::Raise::Core));
-            let keys = u
-                .list
-                .iter()
-                .filter_map(Value::stage_graph)
-                .flatten()
-                .map(|(k, _)| k);
-            let keys = union(keys.collect(), vec![]);
             return Self::under(cx, &held, true, |cx| {
                 Ok(self
                     .as_map(cx, v, &keys)?
@@ -2000,13 +1998,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .values()
             .all(|(g, _)| matches!(g, V::C(Value::Bool(true))))
         {
-            if by_key.is_empty() {
-                return Ok(empty_fcn(repr));
-            }
-            return super::regraph(
-                &self.order,
-                &V::fun(vec![]),
+            return self.fixed_function(
+                cx,
                 by_key.into_iter().map(|(k, (_, v))| (k, v)).collect(),
+                repr,
             );
         }
         let keys = Rc::new(Univ::new(by_key.keys().cloned().collect()));

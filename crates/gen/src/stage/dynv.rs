@@ -17,6 +17,7 @@ use super::expr::Collection;
 use super::*;
 use crate::univ::Staged;
 use warpspec_lir::ir::LazySet;
+use warpspec_value::Items;
 
 fn lazy_code(s: &LazySet) -> String {
     let boxed = |x| format!("Box::new({})", lazy_code(x));
@@ -334,8 +335,91 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(Root::u32(self.h_seed(c)?))
     }
 
+    // the arena sorts eagerly, even if TLC never observes the order
+    fn arena_keeps_members(&self, xs: &Items<Value>) -> R<()> {
+        self.order
+            .tlc(|b| b.isolated(|b| b.normalized_set(xs)))
+            .map(|_| ())
+            .map_err(|e| {
+                Fault::unsupported(format!("interning a set the arena cannot safely sort: {e}"))
+            })
+    }
+
+    fn arena_keeps_graph<T>(&self, kv: &Items<(Value, T)>) -> R<()> {
+        match kv.domain_order() {
+            DomainOrder::Normalized | DomainOrder::Unchecked => {
+                let keys =
+                    Budget::OUTSIDE_EVAL.items(kv.iter().map(|(k, _)| k.clone()).collect())?;
+                self.arena_keeps_members(&keys)
+            }
+            DomainOrder::Insertion | DomainOrder::Failed => Err(Fault::unsupported(
+                "interning a function whose construction order the arena cannot keep",
+            )),
+        }
+    }
+
+    fn arena_keeps_value(&self, c: &Value) -> R<()> {
+        let lost = || {
+            Fault::unsupported(format!(
+                "interning {c}, whose function form the arena cannot keep"
+            ))
+        };
+        match c {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+            Value::Seq(_, Dom::Tuple) => Ok(()),
+            Value::Seq(_, Dom::Interval | Dom::Listed | Dom::Unbuilt) => Err(lost()),
+            Value::Rec(fs, RecordForm::Record) => match fs.domain_order() {
+                DomainOrder::Normalized | DomainOrder::Unchecked
+                    if fs.iter().all(|(n, _)| crate::univ::Record::accepts(n)) =>
+                {
+                    Ok(())
+                }
+                DomainOrder::Normalized
+                | DomainOrder::Unchecked
+                | DomainOrder::Insertion
+                | DomainOrder::Failed => Err(lost()),
+            },
+            Value::Rec(_, RecordForm::Function) => Err(lost()),
+            Value::Fun(kv, Dom::Listed) => self.arena_keeps_graph(kv),
+            Value::Fun(_, Dom::Interval | Dom::Tuple | Dom::Unbuilt) => Err(lost()),
+            Value::Set(xs) => self.arena_keeps_members(xs),
+            Value::Lazy(_) => {
+                let xs = c
+                    .elems()
+                    .map_err(|e| Fault::unsupported(format!("listing an interned set: {e}")))?;
+                if xs.len() > MAX_RANGE {
+                    return Err(Fault::unsupported(format!(
+                        "interning more than {MAX_RANGE} members"
+                    )));
+                }
+                self.arena_keeps_members(&Budget::OUTSIDE_EVAL.items(xs)?)
+            }
+            Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        }
+    }
+
+    fn arena_keeps_set(&self, cx: &mut Cx, v: &V) -> R<()> {
+        match self.sort_stop(cx, v) {
+            Ok(V::C(Value::Bool(false))) => Ok(()),
+            Err(e) if !e.is_tlc_error() => Err(e),
+            Ok(_) | Err(_) => Err(Fault::unsupported(
+                "interning a set whose eager sort may fail before TLC sorts it",
+            )),
+        }
+    }
+
+    fn arena_keeps_repr(repr: &Repr) -> R<()> {
+        match repr.interval() {
+            Intv::No => Ok(()),
+            Intv::Yes | Intv::Cond(_) | Intv::Unknown => Err(Fault::unsupported(
+                "interning a function that may have an interval domain",
+            )),
+        }
+    }
+
     /// The id of constant `c` in the seed, its parts seeded first
     pub(super) fn h_seed(&self, c: &Value) -> R<u32> {
+        self.arena_keeps_value(c)?;
         // the seed finds a constant by value, so one equal to it that TLC holds apart takes
         // its own handle nowhere and refuses instead
         if let Some((held, raw)) = self.seeds.borrow().vals.get_key_value(c) {
@@ -347,9 +431,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             return Ok(*raw);
         }
-        if let Some(spec) = c.fcn_spec() {
-            arena_keeps(spec.order, c)?;
-        }
         let list = |xs: &[Value]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
         let op = match c {
             warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
@@ -359,32 +440,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             ),
             Value::Str(x) => SeedOp::Str(x.to_string()),
             Value::Model(m) => SeedOp::Model(m.to_string()),
-            Value::Seq(xs, _) => SeedOp::Seq(list(xs)?),
-            Value::Rec(fs, _) if fs.iter().any(|(n, _)| !crate::univ::Record::accepts(n)) => {
-                return Err("cannot intern a record from a finished search".into());
+            Value::Seq(xs, Dom::Tuple) => SeedOp::Seq(list(xs)?),
+            Value::Seq(_, Dom::Listed | Dom::Interval | Dom::Unbuilt)
+            | Value::Rec(_, RecordForm::Function)
+            | Value::Fun(_, Dom::Interval | Dom::Tuple | Dom::Unbuilt) => {
+                unreachable!("arena eligibility")
             }
-            Value::Rec(fs, _) => SeedOp::Rec(
+            Value::Rec(fs, RecordForm::Record) => SeedOp::Rec(
                 fs.iter()
                     .map(|(n, x)| Ok((self.h_str(n)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
-            Value::Fun(kv, _) => SeedOp::Func(
+            Value::Fun(kv, Dom::Listed) => SeedOp::Func(
                 kv.iter()
                     .map(|(k, x)| Ok((self.h_seed(k)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
             Value::Set(xs) => SeedOp::Set(list(xs)?),
-            Value::Lazy(_) => {
-                // a set with no finite listing has no handle
-                let xs = c.elems()?;
-                if xs.len() > MAX_RANGE {
-                    return Err(format!(
-                        "interning a constant set of {} members, over the {MAX_RANGE} the generator lists",
-                        xs.len()
-                    ).into());
-                }
-                SeedOp::Set(list(&xs)?)
-            }
+            Value::Lazy(_) => SeedOp::Set(list(&c.elems()?)?),
         };
         let mut s = self.seeds.borrow_mut();
         let raw = s.run(op)?;
@@ -565,7 +638,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::Record(parts))
             }
             V::Fun(kv) => {
-                arena_keeps(kv.domain_order(), v)?;
+                self.arena_keeps_graph(kv)?;
                 let mut parts = Vec::new();
                 for (k, x) in kv {
                     parts.push((
@@ -575,7 +648,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 self.construct(cx, Collection::Function(parts))
             }
-            V::Seq(t, code, _) => {
+            V::Seq(t, code, repr) => {
+                Self::arena_keeps_repr(repr)?;
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
@@ -602,6 +676,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             V::Set(u, ws) => {
+                self.arena_keeps_set(cx, v)?;
                 let table = self.h_table(u)?;
                 let words = ws
                     .iter()
@@ -612,15 +687,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::PackedSet { table, words })
             }
             V::Elems(xs) => {
-                // the arena sorts a set as it builds it, where TLC sorts one only when it
-                // compares, lists or fingerprints it, so a set whose sort may stop TLC
-                // refuses rather than stop where TLC would not
-                if !matches!(self.sort_stop(cx, v)?, V::C(Value::Bool(false))) {
-                    return Err(format!(
-                        "interning the set {v:?}, whose sort may stop TLC, which sorts it later than the arena would"
-                    )
-                    .into());
-                }
+                self.arena_keeps_set(cx, v)?;
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
                 self.construct(
                     cx,
@@ -628,6 +695,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             V::X(sx) if let SetX::Guarded(ms) = &**sx => {
+                self.arena_keeps_set(cx, v)?;
                 let V::H(h) = self.h_guarded(cx, ms.clone())? else {
                     unreachable!()
                 };
@@ -635,6 +703,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             // a sparse set's used slots are its members
             V::Sparse(..) => {
+                self.arena_keeps_set(cx, v)?;
                 let ms = self.sp_members(cx, v)?;
                 let V::H(h) = self.h_guarded(cx, ms)? else {
                     unreachable!()
@@ -642,8 +711,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 h
             }
             V::RtFun(f) => {
+                let (domain, entries) = f.listed()?;
+                self.arena_keeps_set(cx, domain)?;
                 let mut pushes = Vec::new();
-                for (k, held, x) in f.listed()?.1 {
+                for (k, held, x) in entries {
                     let gc = match held {
                         V::C(Value::Bool(false)) => continue,
                         V::C(Value::Bool(true)) => Root::from(true),
@@ -669,8 +740,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.lift(cx, &m)?
             }
             V::Map {
-                keys, dom, vals, ..
+                keys,
+                dom,
+                vals,
+                repr,
             } => {
+                Self::arena_keeps_repr(repr)?;
+                self.arena_keeps_set(cx, &V::Set(keys.clone(), dom.clone()))?;
                 let mut pushes = Vec::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
                     let (code, may) = &dom[i / 64];
@@ -1688,18 +1764,5 @@ impl From<&Root> for ArenaArgs {
 impl<const N: usize> From<[Root; N]> for ArenaArgs {
     fn from(xs: [Root; N]) -> Self {
         Self(xs.map(StageExpr::from).into())
-    }
-}
-
-/// The arena holds a function by its keys alone, in its own order, so a function TLC still
-/// holds in construction order, or whose sort TLC defers an error from, refuses there
-fn arena_keeps(order: warpspec_value::DomainOrder, f: &impl std::fmt::Debug) -> R<()> {
-    use warpspec_value::DomainOrder;
-    match order {
-        DomainOrder::Normalized | DomainOrder::Unchecked => Ok(()),
-        DomainOrder::Insertion | DomainOrder::Failed => Err(format!(
-            "interning {f:?}, a function TLC holds in the order it was built, which the arena does not keep"
-        )
-        .into()),
     }
 }

@@ -28,7 +28,10 @@ use warpspec_lir::ir::ArenaFn;
 use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole, PathEl};
 use warpspec_value::integer::{Division, floor_quotient, power};
-use warpspec_value::{ArithmeticFault, DomainOrder, FcnDomain, FcnKind, FcnSpec, LookupStrategy};
+use warpspec_value::{
+    ArithmeticFault, Budget, Dom, DomainOrder, FcnDomain, FcnKind, FcnSpec, LookupStrategy,
+    RecordForm,
+};
 use warpspec_value::{Carried, DeferredFault, Fault, Obligation, ObligationSet, Site as ProofSite};
 
 mod cycle;
@@ -4220,10 +4223,7 @@ pub(crate) fn norm(order: &TlcOrder, v: V) -> V {
                     .collect(),
             ),
         ),
-        // keep constant `V::Fun` unfolded when `Value::stage_fun` would collapse it into `Value::Rec`
-        // (`FcnKind::Record`) or `Value::Tup` (`FcnKind::Tuple`): TLC's `FcnRcdValue` from
-        // `@@`, `:>` or a non-interval `[x \in S |-> e]` compares as `DomainFcn`, never as
-        // a record (`toRcd()`) or interval-domain tuple
+        // keep a listed graph available to staged operations even for tuple and field layouts
         V::Fun(kv) if kv.iter().all(|(_, v)| is_const(v)) => {
             let c = order.tracker.fold_graph(
                 &kv,
@@ -5158,7 +5158,7 @@ fn shape<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCor
                 .map(|(k, x)| Some((k.clone(), shape(g, x)?)))
                 .collect::<Option<_>>()?,
         ),
-        V::Map { keys, .. } if keys.is_empty() => Value::tuple_entries(vec![]),
+        V::Map { keys, repr, .. } if keys.is_empty() => repr.empty_value()?,
         // a runtime set by every member it may hold, so the type inferred from it holds them
         V::Set(u, _) => g.order.tracker.stage_set(u.list.clone()),
         V::Elems(xs) => g
@@ -5361,7 +5361,7 @@ fn possible<
                 })
                 .collect()
         }
-        V::Map { keys, .. } if keys.is_empty() => vec![Value::tuple_entries(vec![])],
+        V::Map { keys, repr, .. } if keys.is_empty() => vec![repr.empty_value()?],
         _ => return None,
     })
 }
@@ -5466,26 +5466,52 @@ fn select_slot(order: &TlcOrder, f: &V, p: &Value) -> R<Option<usize>> {
 /// and the runtime identity of each key in the order TLC keeps them. None for a value with no
 /// graph of its own
 fn runtime_shell(order: &TlcOrder, v: &V) -> Option<Value> {
-    let hole = || Value::Bool(false);
-    let b = warpspec_value::Budget::OUTSIDE_EVAL;
-    fn holes<T>(kv: &warpspec_value::Items<(Value, T)>) -> Vec<(Value, Value)> {
-        kv.iter()
-            .map(|(k, _)| (k.clone(), Value::Bool(false)))
-            .collect()
-    }
+    with_images(order, v, std::iter::repeat(Value::Bool(false)))
+}
+
+// the caller supplies at least one image per slot in storage order
+fn with_images(order: &TlcOrder, v: &V, images: impl Iterator<Item = Value>) -> Option<Value> {
+    let b = Budget::OUTSIDE_EVAL;
     Some(match v {
-        V::C(Value::Fun(kv, dom)) => Value::Fun(kv.updated(holes(kv), b).ok()?, *dom),
-        V::C(Value::Seq(xs, dom)) => Value::Seq(xs.updated(vec![hole(); xs.len()], b).ok()?, *dom),
+        V::C(Value::Fun(kv, dom)) => Value::Fun(
+            kv.updated(kv.iter().map(|(k, _)| k.clone()).zip(images).collect(), b)
+                .ok()?,
+            *dom,
+        ),
+        V::C(Value::Seq(xs, dom)) => {
+            Value::Seq(xs.updated(images.take(xs.len()).collect(), b).ok()?, *dom)
+        }
         V::C(Value::Rec(fs, form)) => Value::Rec(
-            fs.updated(fs.iter().map(|(n, _)| (n.clone(), hole())).collect(), b)
+            fs.updated(fs.iter().map(|(n, _)| n.clone()).zip(images).collect(), b)
                 .ok()?,
             *form,
         ),
-        // the constant each would fold into, were its images constant
-        V::Fun(kv) => order.tracker.fold_graph(kv, holes(kv)),
-        V::Rec(fs) => order.record(fs.iter().map(|(n, _)| (n.clone(), hole())).collect()),
-        V::Tup(xs) => Value::tuple_entries(vec![hole(); xs.len()]),
-        _ => return None,
+        V::Fun(kv) => order
+            .tracker
+            .fold_graph(kv, kv.iter().map(|(k, _)| k.clone()).zip(images).collect()),
+        V::Rec(fs) => order.record(fs.iter().map(|(n, _)| n.clone()).zip(images).collect()),
+        V::Tup(xs) => Value::tuple_entries(images.take(xs.len()).collect()),
+        V::C(
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Model(_)
+            | Value::Str(_)
+            | Value::Set(_)
+            | Value::Lazy(_)
+            | Value::LazyFun(_),
+        )
+        | V::I(_)
+        | V::B(_)
+        | V::E(..)
+        | V::Seq(..)
+        | V::Set(..)
+        | V::Elems(_)
+        | V::X(_)
+        | V::Var(..)
+        | V::Map { .. }
+        | V::H(_)
+        | V::Sparse(..)
+        | V::RtFun(_) => return None,
     })
 }
 
@@ -5550,49 +5576,100 @@ fn seq_graph(order: &TlcOrder, v: &V) -> Option<Vec<(Value, V)>> {
         .then_some(g)
 }
 
-/// A function-like value of the same kind as `like`, from a graph. A tuple stays one, as
-/// TLC keeps the interval a tuple's domain is, while a constant on 1..n becomes a function
-fn regraph(order: &TlcOrder, like: &V, g: Vec<(Value, V)>) -> R<V> {
-    let out = match like {
-        V::C(Value::Rec(fs, form))
-            if matches!(like, V::C(c) if c.insertion_order().is_some())
-                || fs.iter().any(|(n, _)| !crate::univ::Record::accepts(n)) =>
-        {
-            let fields = g
-                .into_iter()
-                .map(|(k, v)| {
-                    let (Value::Str(n), Some(x)) = (k, crate::alias::fold(order, v)) else {
-                        return Err("a replayed record needs constant fields".into());
-                    };
-                    Ok((n, x))
-                })
-                .collect::<R<_>>()?;
-            V::C(Value::Rec(
-                fs.updated(fields, warpspec_value::Budget::OUTSIDE_EVAL)?,
-                *form,
-            ))
+/// The layout that can carry a shell with runtime images
+enum ImageLayout<'a> {
+    Tuple,
+    Record,
+    ListedSeq(&'a warpspec_value::Items<Value>),
+    ListedFields(&'a warpspec_value::Items<(warpspec_value::Atom, Value)>),
+    ListedGraph(&'a warpspec_value::Items<(Value, Value)>),
+}
+
+impl<'a> ImageLayout<'a> {
+    fn of(order: &TlcOrder, shell: &'a Value) -> Option<Self> {
+        // a listed graph must fold back to exactly the same storage form and order evidence
+        let listed = |layout| {
+            let graph = shell.stage_graph()?;
+            let folded = match layout {
+                Self::ListedSeq(xs) => order.tracker.fold_graph(xs, graph),
+                Self::ListedFields(fs) => order.tracker.fold_graph(fs, graph),
+                Self::ListedGraph(kv) => order.tracker.fold_graph(kv, graph),
+                Self::Record | Self::Tuple => return None,
+            };
+            folded.same_runtime_identity(shell).then_some(layout)
+        };
+        match shell {
+            Value::Seq(_, Dom::Tuple) => Some(Self::Tuple),
+            Value::Seq(xs, Dom::Listed) => listed(Self::ListedSeq(xs)),
+            Value::Fun(kv, Dom::Listed) => listed(Self::ListedGraph(kv)),
+            Value::Rec(fs, form) => match form {
+                RecordForm::Record
+                    if shell.insertion_order().is_none()
+                        && fs.iter().all(|(n, _)| crate::univ::Record::accepts(n)) =>
+                {
+                    Some(Self::Record)
+                }
+                RecordForm::Function if shell.insertion_order().is_none() && !shell.unbuilt() => {
+                    listed(Self::ListedFields(fs))
+                }
+                RecordForm::Record | RecordForm::Function => None,
+            },
+            Value::Seq(_, Dom::Interval | Dom::Unbuilt)
+            | Value::Fun(_, Dom::Interval | Dom::Unbuilt | Dom::Tuple)
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Model(_)
+            | Value::Str(_)
+            | Value::Set(_)
+            | Value::Lazy(_)
+            | Value::LazyFun(_) => None,
         }
-        V::Rec(_) | V::C(Value::Rec(_, _)) => V::Rec(
-            g.into_iter()
-                .map(|(k, v)| {
-                    (
-                        if let Value::Str(s) = k {
-                            s.to_string()
-                        } else {
-                            unreachable!()
-                        },
-                        v,
-                    )
-                })
-                .collect(),
-        ),
-        // a constant on 1..n may be a function TLC built on a set rather than an interval
-        V::Tup(_) => V::Tup(g.into_iter().map(|(_, v)| v).collect()),
-        V::C(Value::Fun(kv, _)) if kv.len() == g.len() => V::updated(kv, g),
-        V::Fun(kv) if kv.len() == g.len() => V::updated(kv, g),
-        _ => V::fun(g),
+    }
+}
+
+/// Replace only images, retaining the original keys, snapshot and deferred errors
+fn regraph(order: &TlcOrder, like: &V, g: Vec<(Value, V)>) -> R<V> {
+    let lost = || {
+        Fault::unsupported("changing a function's receiver or domain while replacing its images")
     };
-    Ok(norm(order, out))
+    let shell = runtime_shell(order, like).ok_or_else(lost)?;
+    let keys = shell.stage_graph().ok_or_else(lost)?;
+    if keys.len() != g.len()
+        || !keys
+            .iter()
+            .zip(&g)
+            .all(|((k, _), (d, _))| k.same_runtime_identity(d))
+    {
+        return Err(lost());
+    }
+    let out = if matches!(like, V::C(_))
+        && let Some(images) = g
+            .iter()
+            .map(|(_, v)| crate::alias::fold(order, v.clone()))
+            .collect::<Option<Vec<_>>>()
+    {
+        V::C(with_images(order, like, images.into_iter()).ok_or_else(lost)?)
+    } else {
+        match ImageLayout::of(order, &shell).ok_or_else(lost)? {
+            ImageLayout::Tuple => V::Tup(g.into_iter().map(|(_, v)| v).collect()),
+            ImageLayout::Record => V::Rec(
+                g.into_iter()
+                    .map(|(k, v)| {
+                        let Value::Str(n) = k else { return Err(lost()) };
+                        Ok((n.to_string(), v))
+                    })
+                    .collect::<R<_>>()?,
+            ),
+            ImageLayout::ListedSeq(xs) => V::updated(xs, g),
+            ImageLayout::ListedFields(fs) => V::updated(fs, g),
+            ImageLayout::ListedGraph(kv) => V::updated(kv, g),
+        }
+    };
+    let out = norm(order, out);
+    if !runtime_shell(order, &out).is_some_and(|s| shell.same_runtime_identity(&s)) {
+        return Err(lost());
+    }
+    Ok(out)
 }
 
 impl Feedback {
@@ -8509,6 +8586,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// listed here
     pub(super) fn sort_stop(&self, cx: &mut Cx, x: &V) -> R<V> {
         let (all, ws) = match x {
+            V::Sparse(..) => {
+                return self
+                    .errors_apart(cx, |cx| self.sp_check_sort(cx, x))
+                    .map(|(_, stop)| stop);
+            }
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => {
+                return self
+                    .errors_apart(cx, |cx| self.guarded_norm(cx, ms, true))
+                    .map(|(_, stop)| stop);
+            }
             // a constant set no longer has the order TLC holds it in
             V::C(c) => match c.elems() {
                 Ok(xs) => {
@@ -9419,15 +9506,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => {
                 // entry by entry only between two values TLC holds alike apart from their
                 // images, so the result is whichever either arm gives
-                let same_shell = match (graph(&self.order, &a), graph(&self.order, &b)) {
-                    (Some(g), Some(h)) => {
-                        g.iter().map(|(k, _)| k).eq(h.iter().map(|(k, _)| k))
-                            && runtime_shell(&self.order, &a)
-                                .zip(runtime_shell(&self.order, &b))
-                                .is_some_and(|(p, q)| p.same_runtime_identity(&q))
-                    }
-                    _ => false,
-                };
+                let same_shell = runtime_shell(&self.order, &a)
+                    .filter(|shell| ImageLayout::of(&self.order, shell).is_some())
+                    .zip(runtime_shell(&self.order, &b))
+                    .is_some_and(|(p, q)| p.same_runtime_identity(&q));
                 if !same_shell {
                     // values of different kinds or shapes: an index into every value either
                     // side may take
@@ -9460,13 +9542,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 for ((k, x), (_, y)) in g.into_iter().zip(h) {
                     out.push((k, self.select(cx, c, x, y)?));
                 }
-                // both arms have one shell, so either rebuilds it; a staged tuple keeps it
-                // where a constant one would not
-                let like = match (&a, &b) {
-                    (_, V::Tup(_)) => b,
-                    _ => a,
-                };
-                regraph(&self.order, &like, out)?
+                regraph(&self.order, &a, out)?
             }
         })
     }
@@ -10846,18 +10922,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match v {
             V::C(c) => Some(c.clone()),
             V::Map { keys, repr, .. } if keys.is_empty() => {
-                let dom = match repr {
-                    Repr::Tuple => warpspec_value::Dom::Tuple,
-                    Repr::Interval => warpspec_value::Dom::Interval,
-                    Repr::Listed => warpspec_value::Dom::Listed,
-                    Repr::Mixed(_) => {
-                        // all empty graphs occupy one slot. Keep the full range
-                        // of forms for subsequent DOMAIN and record conversions
-                        self.lose_forms(v);
-                        warpspec_value::Dom::Tuple
-                    }
-                };
-                Some(Value::Seq(warpspec_value::Items::small(vec![]), dom))
+                Some(repr.empty_value().unwrap_or_else(|| {
+                    // one storage slot holds all forms, so keep the alternatives for conversion
+                    self.lose_forms(v);
+                    Value::tuple_entries(vec![])
+                }))
             }
             V::Rec(fs) => self
                 .order
@@ -16179,7 +16248,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .cloned()
                 .unwrap_or_else(|| self.untracked_repr()),
             V::C(Value::Seq(xs, _)) if xs.is_empty() => self.untracked_repr(),
-            V::Tup(_) | V::C(Value::Seq(_, _)) => Repr::Tuple,
+            V::Tup(_) | V::C(Value::Seq(_, Dom::Tuple)) => Repr::Tuple,
+            V::C(Value::Seq(_, Dom::Interval) | Value::Fun(_, Dom::Interval)) => Repr::Interval,
             _ => Repr::Listed,
         }
     }
@@ -23569,7 +23639,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .map(|(xs, g)| (Value::tuple_entries(xs), g))
                     .collect())
             }
-            SetX::FuncSet(d, c, _) => {
+            SetX::FuncSet(d, c, repr) => {
                 // a runtime domain is split into the few constant sets it can be, each
                 // function guarded by the domain being its own
                 let doms: Vec<(Value, V)> = match d {
@@ -23614,12 +23684,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     for (xs, g) in product(self, cx, parts)? {
                         let g = self.and(cx, hit.clone(), g)?;
                         if !matches!(g, V::C(Value::Bool(false))) {
-                            out.push((
-                                self.order
-                                    .tracker
-                                    .stage_fun(keys.iter().cloned().zip(xs).collect()),
-                                g,
-                            ));
+                            let graph = keys.iter().cloned().zip(xs).collect();
+                            let member = self
+                                .order
+                                .tracker
+                                .function_member(graph, repr.member_domain()?)?;
+                            out.push((member, g));
                             if out.len() > MAX_RANGE {
                                 return Err(format!(
                                     "ranging over a runtime set of over {MAX_RANGE} candidates"
@@ -24309,9 +24379,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // every key lies outside an empty domain, so applying one is TLC's error wherever it is
         // evaluated, raised by the branch or arm that reaches it
         if g.is_empty() {
-            return Err(crate::univ::eval_error(
-                "application of an empty function".into(),
-            ));
+            let error = Fault::eval("application of an empty function");
+            return Err(match f {
+                V::C(fc) => fc.select_fault(&format_args!("{k:?}"), error),
+                _ => error,
+            });
         }
         self.apply_runtime(cx, f, g, k)
     }
@@ -24326,7 +24398,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let shape = Shape::of_keys(&dom);
         // keys of one shape meet an argument of that shape without error, in any order and
         // by either search, and TLC finds exactly the key equal to it
-        if shape.is_some() && Shape::of(k) == shape {
+        // an unbuilt receiver needs proof of a hit, even for a homogeneous domain
+        if shape.is_some() && Shape::of(k) == shape && !matches!(f, V::C(fc) if fc.unbuilt()) {
             self.check_in_domain(cx, k, &dom)?;
             let hits = g.into_iter().map(|(d, v)| (V::C(d), v)).collect();
             return self.select_hits(cx, k, hits);
@@ -24335,15 +24408,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let mut reach = vec![false; g.len()];
             let mut bad = Vec::new();
             for p in ps {
-                match select_slot(&self.order, f, &p) {
+                let selected = select_slot(&self.order, f, &p)
+                    .and_then(|hit| hit.ok_or_else(|| Fault::eval("argument outside the domain")))
+                    .map_err(|e| match f {
+                        V::C(fc) => fc.select_fault(&p, e),
+                        _ => e,
+                    });
+                match selected {
                     // TLC's equality and the value's agree where TLC finds a key
-                    Ok(Some(i)) if g[i].0 == p => reach[i] = true,
-                    Ok(Some(_)) => {
+                    Ok(i) if g[i].0 == p => reach[i] = true,
+                    Ok(_) => {
                         return Err(crate::univ::Fault::unsupported(format!(
                             "TLC finds {p} at a key of {f:?} that differs from it as a value"
                         )));
                     }
-                    Ok(None) => bad.push(p),
                     Err(e) if e.is_tlc_error() => bad.push(p),
                     Err(e) => return Err(e),
                 }
@@ -24399,6 +24477,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let fails = self.or(cx, err, open)?;
         let ok = self.not(cx, fails)?;
         if !matches!(ok, V::C(Value::Bool(true))) {
+            if let V::C(fc) = f {
+                let fault = fc.select_fault(
+                    &format_args!("{k:?}"),
+                    Fault::eval("runtime selection failed"),
+                );
+                if !fault.is_tlc_error() {
+                    return Err(fault);
+                }
+            }
             self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
         }
         let hits = g
@@ -24675,7 +24762,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .enumerate()
                     .map(|(i, k)| (k.clone(), c_sorted[digits[i]].clone()))
                     .collect();
-                let f = self.order.tracker.stage_fun(kv);
+                let f = self.order.tracker.function_member(kv, Dom::of(d))?;
                 let mut body_probe = Cx {
                     when: cx_when,
                     level: cx_level,
@@ -27187,8 +27274,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn value_domain(&self, cx: &mut Cx, v: &V) -> R<V> {
         Ok(match v {
             V::H(h) => V::H(self.h_call(cx, ArenaFn::Domain, h)),
-            V::Map { keys, dom, .. } => map_dom(keys, dom),
-            V::RtFun(f) => f.listed()?.0.clone(),
+            V::Map { keys, dom, .. } => {
+                self.check_sortable(cx, keys, dom)?;
+                map_dom(keys, dom)
+            }
+            V::RtFun(f) => {
+                let (domain, _) = f.listed()?;
+                self.check_set_sort(cx, domain)?;
+                domain.clone()
+            }
             // a variant's tag identifies a field set, but is not itself a set for membership
             // or other set operations. An atom in place of a record raises TLC's error
             V::Var(u, c, _) => self.enum_as_set(cx, V::E(u.clone(), c.clone()))?,
@@ -27197,15 +27291,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.runtime_range(cx, &V::C(Value::Int(1)), &len)?
             }
             V::E(..) => self.enum_domain(cx, v)?.ok_or("DOMAIN of a non-function")?,
-            _ => V::C(
-                self.order.tracker.stage_set(
-                    graph(&self.order, v)
-                        .ok_or("DOMAIN of a non-function")?
-                        .into_iter()
-                        .map(|(k, _)| k)
-                        .collect(),
-                ),
-            ),
+            V::C(c) => V::C(self.order.tlc(|b| c.domain(b))?),
+            V::Fun(kv) => V::C(self.order.tlc(|b| kv.listed_domain(b))?),
+            V::Rec(_) | V::Tup(_) => {
+                let shell = runtime_shell(&self.order, v).expect("a record or tuple shell");
+                V::C(self.order.tlc(|b| shell.domain(b))?)
+            }
+            V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => {
+                return Err(eval_error("DOMAIN of a non-function".into()));
+            }
         })
     }
 
@@ -28473,26 +28567,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ok(())
         })?;
-        // the keys follow the order TLC gave the domain, which only its comparisons establish
-        let graph = if kv.is_empty() {
-            warpspec_value::Items::empty()
-        } else {
-            self.order
-                .tlc(|b| warpspec_value::Items::normalized_graph(kv, b))?
-        };
-        let kv = graph.to_vec();
-        // TLC keeps an interval domain, which decides how the function compares, so
-        // a function on a set that happens to be 1..n is no tuple
-        let like = if kv
-            .iter()
-            .enumerate()
-            .all(|(i, (k, _))| *k == Value::Int(i as i64 + 1))
-            && intv == Intv::Yes
-        {
-            V::Tup(vec![])
-        } else {
-            V::fun(vec![])
-        };
         cx.lazy_dom = if is_lazy {
             Some(LazyDom::Lambda {
                 parts: part_sets(),
@@ -28507,19 +28581,51 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             entries,
             ..Default::default()
         };
-        // the empty function keeps its form, which `DOMAIN` and `toRcd()` tell apart
+        self.fixed_function(cx, kv, repr)
+    }
+
+    /// A new function on a fixed domain, with the representation of the source set
+    fn fixed_function(&self, cx: &mut Cx, kv: Vec<(Value, V)>, repr: Repr) -> R<V> {
         if kv.is_empty() {
             return Ok(empty_fcn(repr));
         }
-        if matches!(like, V::Fun(_))
-            && one_group
-            && sets
-                .iter()
-                .all(|s| matches!(s, V::Elems(_) | V::C(Value::Set(_))))
-        {
-            return Ok(norm(&self.order, V::Fun(graph)));
+        let graph = self
+            .order
+            .tlc(|b| warpspec_value::Items::normalized_graph(kv, b))?;
+        match repr.interval() {
+            Intv::No => return Ok(norm(&self.order, V::Fun(graph))),
+            Intv::Yes => {
+                if let Some(entries) = graph
+                    .iter()
+                    .map(|(k, v)| Some((k.clone(), crate::alias::fold(&self.order, v.clone())?)))
+                    .collect::<Option<_>>()
+                {
+                    return Ok(V::C(warpspec_value::fun_sorted(
+                        entries,
+                        Dom::Interval,
+                        Budget::OUTSIDE_EVAL,
+                    )?));
+                }
+            }
+            Intv::Cond(_) | Intv::Unknown => {}
         }
-        regraph(&self.order, &like, kv)
+        // a map carries the interval flag even with runtime images
+        let keys = Rc::new(Univ::new(graph.iter().map(|(k, _)| k.clone()).collect()));
+        let mut vals = vec![V::C(Value::Bool(false)); keys.len()];
+        for (key, value) in &graph {
+            vals[keys.code(key)?] = value.clone();
+        }
+        let V::Set(_, dom) =
+            self.bits_to_set(cx, keys.clone(), vec![V::C(Value::Bool(true)); keys.len()])?
+        else {
+            unreachable!()
+        };
+        Ok(V::Map {
+            keys,
+            dom,
+            vals,
+            repr,
+        })
     }
 
     /// A function set `[S -> T]`

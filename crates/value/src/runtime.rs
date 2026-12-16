@@ -2,14 +2,14 @@
 use crate::{Budget, Dom, Fault, Lazy, Origin, R, RecordForm, Value, fun_sorted, try_sort_by};
 
 /// Source attachment on a TLC set object
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum SetSource {
     None,
     Expression,
 }
 
 /// The outer TLC class used for dispatch, including Java user sets
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum RuntimeClass {
     Bool,
     Int,
@@ -38,11 +38,36 @@ pub enum RuntimeClass {
 }
 
 /// Whether the current object exposes construction order, a lazy description or sorted entries
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Normalization {
     Insertion,
     Lazy,
     Normalized,
+}
+
+impl<T> crate::Items<(Value, T)> {
+    // comparing keys while sorting a domain also normalizes the keys themselves
+    fn normalize_keys(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
+        if let Some(f) = self.0.sort_fault() {
+            return Err(f.to_fault());
+        }
+        if self.len() > 1 && self.0.insertion_order().is_some() {
+            for (key, _) in self.snapshot_iter() {
+                key.normalize_order_in(log)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Normalize the listed domain of a graph with staged images as TLC's getDomain does
+    pub fn listed_domain(&self, b: Budget<'_>) -> R<Value> {
+        self.normalize_keys(b.order_log)?;
+        self.0.mark_normalized(b.order_log);
+        Ok(Value::set_sorted(b.items_from(
+            self.len(),
+            self.iter().map(|(k, _)| k.clone()),
+        )?))
+    }
 }
 
 impl Value {
@@ -204,6 +229,15 @@ impl Value {
         Ok(v)
     }
 
+    /// The graph in display order, including TLC's integer key sort during the tuple test
+    pub fn print_graph(&self, b: Budget<'_>) -> R<Option<Vec<(Self, Self)>>> {
+        match self {
+            Self::Fun(kv, _) => b.collect(self.print_entries(kv, false)?.cloned()).map(Some),
+            Self::Seq(..) => self.graph(b),
+            _ => self.snapshot(b),
+        }
+    }
+
     // the tuple test sorts a copy only after all keys pass its integer check
     pub(crate) fn print_entries<'a>(
         &'a self,
@@ -355,18 +389,9 @@ impl Value {
         Ok(())
     }
 
-    // comparing keys while sorting a domain also normalizes the keys themselves
     pub(crate) fn normalize_keys(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
-        if let Some(f) = self.sort_fault() {
-            return Err(f.to_fault());
-        }
-        if let Self::Fun(kv, _) = self
-            && kv.len() > 1
-            && kv.0.insertion_order().is_some()
-        {
-            for (key, _) in kv.snapshot_iter() {
-                key.normalize_order_in(log)?;
-            }
+        if let Self::Fun(kv, _) = self {
+            kv.normalize_keys(log)?;
         }
         Ok(())
     }

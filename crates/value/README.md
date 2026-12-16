@@ -21,7 +21,11 @@ update copies the current order and keeps its own normalization state.
   class and key-order evidence. `Value::select_slot` and `Value::select` are TLC's
   lookup for every engine. `Items::normalized_graph` and `tlc_order` lay out keys
   by TLC's comparisons, never by `Ord`. `Value::same_runtime_identity` tells
-  equal values TLC holds apart. `Budget::with_storage_sets` serves a caller that
+  equal values TLC holds apart. `Value::hash_runtime_identity` hashes the
+  same snapshot, including nested keys and images. Normalization can change
+  this hash. `Value::domain` and `Items::listed_domain` share the rule that
+  raises a pending sort error as soon as TLC reads the domain.
+  `Budget::with_storage_sets` serves a caller that
   holds sets sorted by `Ord`: set comparisons, including one against a described
   set, sort them as TLC does first. Set equality compares every pair of members
   it reaches, even of a set compared with itself.

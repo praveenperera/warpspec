@@ -51,7 +51,10 @@ impl Record {
                         .iter()
                         .map(|(key, image)| Ok((Value::Str(key.clone()), convert(image)?))),
                 )?;
-                Value::Fun(fields.updated(graph, b)?, Dom::Listed)
+                Value::Fun(
+                    fields.updated(graph, b)?,
+                    value.domain_form().expect("a field function"),
+                )
             }
             Value::Rec(fs, form) => {
                 let entries =
@@ -232,6 +235,7 @@ pub(crate) trait Staged {
     fn try_rec(fs: Vec<(Atom, Value)>) -> R<Value>;
     fn input_record(fs: Vec<(Atom, Value)>, mode: RecordMode<'_>) -> R<Value>;
     fn stage_rec(fs: Vec<(Atom, Value)>) -> Value;
+    /// Build a fresh listed function only. Existing functions must retain their order and form
     fn stage_fun(kv: Vec<(Value, Value)>) -> Value;
     fn sorted_graph(kv: Vec<(Value, Value)>) -> Value;
     fn numeric_record(&self) -> bool;
@@ -1224,13 +1228,19 @@ impl Staged for Value {
         // record's in the order of its sorted field names
         Ok(match &**s {
             Lazy::FunSet(d, c) => {
+                let dom = Dom::of(d);
                 let d = d.elems()?;
                 // [{} -> C] is {<<>>} whatever C is, an infinite C included
                 let c = if d.is_empty() { Vec::new() } else { c.elems()? };
-                Box::new(
-                    Choices::new(vec![c; d.len()])
-                        .map(move |vs| Value::stage_fun(d.iter().cloned().zip(vs).collect())),
-                )
+                Box::new(Choices::new(vec![c; d.len()]).map(move |vs| {
+                    let graph = d.iter().cloned().zip(vs).collect();
+                    if dom == Dom::Interval {
+                        warpspec_value::fun_sorted(graph, dom, Budget::OUTSIDE_EVAL)
+                            .expect("interval enumeration")
+                    } else {
+                        Value::stage_fun(graph)
+                    }
+                }))
             }
             Lazy::RecSet(fs) => {
                 let mut fs = fs.clone();
@@ -2208,26 +2218,57 @@ pub(crate) struct OrderTracker {
 impl OrderTracker {
     // changing a function's images does not rebuild or sort its domain
     pub(crate) fn fold_graph<T>(&self, original: &Items<T>, graph: Vec<(Value, Value)>) -> Value {
+        use crate::plan::Shape;
         use warpspec_value::DomainOrder;
-        // scalar enumerations still use the canonical tuple and named field layouts
-        if original.domain_order() == DomainOrder::Unchecked
-            || original.domain_order() == DomainOrder::Normalized
-                && (graph.iter().all(|(k, _)| matches!(k, Value::Int(_)))
-                    || graph.iter().all(|(k, _)| crate::plan::is_field(k)))
-        {
-            return self.stage_fun(graph);
+        let b = Budget::OUTSIDE_EVAL;
+        let shape = match original.domain_order() {
+            DomainOrder::Insertion | DomainOrder::Failed => Shape::Fun,
+            DomainOrder::Normalized | DomainOrder::Unchecked => {
+                Shape::of(&graph.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            }
+        };
+        match shape {
+            Shape::Seq => Value::Seq(
+                original
+                    .updated(graph.into_iter().map(|(_, v)| v).collect(), b)
+                    .expect("staged sequence"),
+                Dom::Listed,
+            ),
+            Shape::Rec => Value::Rec(
+                original
+                    .updated(
+                        graph
+                            .into_iter()
+                            .map(|(key, v)| {
+                                let Value::Str(name) = key else {
+                                    unreachable!("a field name")
+                                };
+                                (name, v)
+                            })
+                            .collect(),
+                        b,
+                    )
+                    .expect("staged field function"),
+                RecordForm::Function,
+            ),
+            Shape::Fun => Value::Fun(
+                original.updated(graph, b).expect("staged graph"),
+                Dom::Listed,
+            ),
         }
-        Value::Fun(
-            original
-                .updated(graph, Budget::OUTSIDE_EVAL)
-                .expect("staged function entries"),
-            Dom::Listed,
-        )
     }
 
-    /// A function TLC holds over keys of a domain it normalized, its keys in the order TLC's
-    /// comparisons give them, which is not the storage order where keys of several kinds
-    /// meet; a domain TLC cannot order refuses the generation at its end
+    /// Build an enumerated function on the domain the function set supplies
+    pub(crate) fn function_member(&self, graph: Vec<(Value, Value)>, dom: Dom) -> R<Value> {
+        match dom {
+            Dom::Listed => Ok(self.stage_fun(graph)),
+            Dom::Interval => warpspec_value::fun_sorted(graph, dom, Budget::OUTSIDE_EVAL),
+            Dom::Tuple | Dom::Unbuilt => Err(Fault::unsupported("an invalid function set domain")),
+        }
+    }
+
+    /// A fresh listed function only, never a replacement for an existing function's images
+    /// TLC's comparisons give the order when keys of several kinds meet
     pub(crate) fn stage_fun(&self, mut kv: Vec<(Value, Value)>) -> Value {
         self.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
         kv.dedup_by(|a, b| a.0 == b.0);
@@ -2560,8 +2601,6 @@ pub struct Univ {
     /// components such as graph node IDs), so `want_listed` does not mistake constant values
     /// for creeping arithmetic
     pub runtime_extents: Option<Vec<Option<(i64, i64)>>>,
-    /// a 128-bit digest of `list`, taken when first asked for
-    digest: std::cell::OnceCell<(u64, u64)>,
 }
 
 /// A compact cycle key for a value with repeated universes
@@ -2576,7 +2615,8 @@ impl<T: fmt::Debug + ?Sized> fmt::Display for DigestFmt<'_, T> {
 impl fmt::Debug for Univ {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if f.sign_minus() {
-            let (a, b) = self.digest.get_or_init(|| {
+            // a nested domain can normalize between two visits to this universe
+            let (a, b) = {
                 use std::hash::Hash;
                 // two hashers seeded apart
                 let mut h = [
@@ -2586,10 +2626,13 @@ impl fmt::Debug for Univ {
                 use std::hash::Hasher;
                 h[1].write_u8(1);
                 for h in &mut h {
-                    self.list.hash(h);
+                    self.list.len().hash(h);
+                    for x in &self.list {
+                        x.hash_runtime_identity(h);
+                    }
                 }
                 (h[0].finish(), h[1].finish())
-            });
+            };
             return write!(f, "Univ#{a:016x}{b:016x}{:?}{:?}", self.tag, self.room);
         }
         f.debug_struct("Univ")
@@ -2617,7 +2660,6 @@ impl Univ {
             tag: None,
             room: None,
             runtime_extents: None,
-            digest: Default::default(),
         }
     }
 
@@ -2794,6 +2836,48 @@ pub(crate) fn demote_all_err(fault: Fault) -> Fault {
 mod tests {
     use super::{Lazy, Staged, TlcOrder, Value, eq_stops};
     use warpspec_value::{DomainOrder, FcnDomain, FcnKind, FcnSpec};
+
+    #[test]
+    fn cycle_keys_follow_runtime_identity_and_normalization() {
+        use super::{DigestFmt, Univ};
+        use crate::stage::V;
+        use warpspec_value::{Budget, Dom, Items};
+        let b = Budget::OUTSIDE_EVAL;
+        let xs = Items::small(vec![Value::Int(0)]);
+        let tuple = Value::Seq(xs.clone(), Dom::Tuple);
+        let interval = Value::Seq(xs, Dom::Interval);
+        let key = |v| format!("{}", DigestFmt(&V::C(v)));
+        assert_ne!(key(tuple.clone()), key(interval.clone()));
+        assert_ne!(
+            format!("{}", DigestFmt(&Univ::new(vec![tuple]))),
+            format!("{}", DigestFmt(&Univ::new(vec![interval])))
+        );
+        let graph = Items::insertion_graph(
+            vec![
+                (Value::Int(3), V::C(Value::Int(0))),
+                (Value::Int(2), V::C(Value::Int(1))),
+            ],
+            b,
+        )
+        .unwrap();
+        let f = V::Fun(graph.clone());
+        let before = format!("{}", DigestFmt(&f));
+        graph.listed_domain(b).unwrap();
+        assert_ne!(before, format!("{}", DigestFmt(&f)));
+        let c = Value::insertion_function(
+            vec![
+                (Value::Int(3), Value::Int(0)),
+                (Value::Int(2), Value::Int(1)),
+            ],
+            b,
+        )
+        .unwrap();
+        let u = Univ::new(vec![c.clone()]);
+        let before = format!("{}", DigestFmt(&u));
+        c.domain(b).unwrap();
+        assert_ne!(before, format!("{}", DigestFmt(&u)));
+        assert_eq!(crate::layout::value(&c).to_tla(), "(2 :> 1 @@ 3 :> 0)");
+    }
 
     #[test]
     fn lazy_union_keeps_its_membership_and_size_rules() {

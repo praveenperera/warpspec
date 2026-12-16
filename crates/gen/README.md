@@ -21,14 +21,18 @@ might hold it in, refusing where that order decides. A universe never gives one
 code to two equal values that TLC holds apart: it hands out codes only through
 `Univ::code_of`, and two universes are the same only when each pair of members
 shares a runtime identity, so no bitset or enum moves between them unchecked.
-An `IF` between two functions joins them entry by entry only when both have
-one runtime shell (receiver class, domain order and key identities), and
-otherwise selects between every value either may be. Set equality compares
+An `IF` joins function images only when the generator can preserve both
+branches' receiver class, domain form, key identities and order. Otherwise
+it selects whole values. `EXCEPT` checks the same properties after replacing
+images. `DOMAIN` normalizes the selected function even if nothing reads
+the resulting set. A failed sort stops only the branch that selects it.
+Set equality compares
 each pair of members TLC pairs up, even a value with itself, and only when the
 sizes agree; placing members in a universe to compare them raises nothing. The
 interned arena holds a function by its keys and sorts a set as it builds it, so
-it refuses a function in construction order, an equal value TLC holds apart
-from one it holds, and a set whose sort may stop TLC.
+it refuses interval functions, functions in construction order, values
+equal to a stored value with a different runtime identity, and any set or
+function domain whose sort may stop TLC.
 Finite sets compare by size and then by their members, including when one
 set is stored as a description. If the generator cannot reproduce TLC’s order, it
 stops without a verdict.

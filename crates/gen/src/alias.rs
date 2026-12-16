@@ -860,7 +860,7 @@ pub fn fold(order: &crate::stage::TlcOrder, v: V) -> Option<Value> {
                 .map(|v| fold(order, v))
                 .collect::<Option<_>>()?,
         ),
-        V::Map { keys, .. } if keys.is_empty() => Value::tuple_entries(vec![]),
+        V::Map { keys, repr, .. } if keys.is_empty() => repr.empty_value()?,
         // a set read from a state variable is its members, as the trace prints it
         V::X(sx) => match *sx {
             SetX::Tagged { set, .. } => fold(order, *set)?,
@@ -1264,7 +1264,7 @@ impl Parser<'_> {
                     kv.push((k, p.value()?));
                     Ok(())
                 })?;
-                Ok(self.order.tracker.stage_fun(kv))
+                self.order.tlc(|b| Value::insertion_function(kv, b))
             }
             b'"' => self.string(),
             b'-' | b'0'..=b'9' => {
@@ -1439,6 +1439,8 @@ mod tests {
             "<<[ |-> 1], [a b |-> [a-b |-> 2]], [  λ  |-> 3]>>",
             r#"("node-1" :> 0 @@ "ok" :> -3)"#,
             "(p :> 1 @@ q :> {FALSE, TRUE})",
+            "(q :> 1 @@ p :> 2)",
+            "([a |-> 0] :> 0 @@ <<0, 0>> :> 0)",
             "{[a |-> {}], [a |-> {1}]}",
             "Nat",
         ];
