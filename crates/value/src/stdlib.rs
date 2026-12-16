@@ -867,7 +867,7 @@ pub fn range(f: &Value, b: Budget<'_>) -> R<Value> {
 
 /// AntiFunction chooses the first preimage in normalized domain order
 pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
-    f.normalize_order_in(b.order_log)?;
+    f.normalize_order_in(b)?;
     let entries = f
         .graph(b)?
         .ok_or_else(|| argument(Position::Only, "AntiFunction", "functions", f, b))?;

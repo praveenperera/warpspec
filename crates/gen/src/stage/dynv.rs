@@ -338,7 +338,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     // the arena sorts eagerly, even if TLC never observes the order
     fn arena_keeps_members(&self, xs: &Items<Value>) -> R<()> {
         self.order
-            .tlc(|b| b.isolated(|b| b.normalized_set(xs)))
+            .tlc(|b| b.normalized_set(xs))
             .map(|_| ())
             .map_err(|e| {
                 Fault::unsupported(format!("interning a set the arena cannot safely sort: {e}"))

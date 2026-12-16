@@ -29,6 +29,10 @@ impl InsertionOrder {
         }
         Ok(Self(slots))
     }
+
+    pub(crate) fn is_identity(&self) -> bool {
+        self.0.iter().enumerate().all(|(i, &slot)| i == slot)
+    }
 }
 
 /// What a part of a list contributes to the list's hash, model flag, and fingerprint flag.
@@ -537,10 +541,10 @@ impl Hasher for Prehashed {
 }
 /// The insertion orders modified by nested probes in one evaluation
 #[derive(Debug, Default)]
-pub struct OrderLog(std::cell::RefCell<Vec<Vec<std::rc::Weak<Cell<bool>>>>>);
+pub(crate) struct OrderLog(std::cell::RefCell<Vec<Vec<std::rc::Weak<Cell<bool>>>>>);
 impl OrderLog {
     /// Isolate normalization of shared insertion orders in a speculative evaluation
-    pub fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+    pub(crate) fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
         let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
         value
     }
@@ -599,7 +603,7 @@ impl<T> List<T> {
             Some(EntryOrder::Insertion { slots, normalized }) => {
                 target.retain_order(InsertionOrder(b.vec_of(slots)?));
                 if normalized.get() {
-                    target.mark_normalized(None);
+                    target.mark_normalized_unchecked();
                 }
             }
             Some(EntryOrder::Observed(slots)) => {
@@ -713,15 +717,32 @@ impl<T> List<T> {
         }
     }
 
-    pub(crate) fn mark_normalized(&self, log: Option<&OrderLog>) {
+    fn mark_normalized_unchecked(&self) {
         if let Some(EntryOrder::Insertion { normalized, .. }) =
             self.header().order.get().map(Box::as_ref)
-            && !normalized.replace(true)
-            && let Some(log) = log
-            && let Some(scope) = log.0.borrow_mut().last_mut()
         {
-            scope.push(std::rc::Rc::downgrade(normalized));
+            normalized.set(true);
         }
+    }
+
+    pub(crate) fn mark_normalized(&self, b: crate::Budget<'_>) -> crate::R<()> {
+        if let Some(EntryOrder::Insertion { normalized, .. }) =
+            self.header().order.get().map(Box::as_ref)
+            && !normalized.get()
+        {
+            if b.immutable_order {
+                return Err(crate::Fault::unsupported(
+                    "function or record normalization depends on evaluation order",
+                ));
+            }
+            normalized.set(true);
+            if let Some(log) = b.order_log
+                && let Some(scope) = log.0.borrow_mut().last_mut()
+            {
+                scope.push(std::rc::Rc::downgrade(normalized));
+            }
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

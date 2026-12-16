@@ -118,6 +118,7 @@ pub trait LazyEval {
 #[derive(Clone, Copy)]
 pub struct Budget<'a> {
     pub(crate) order_log: Option<&'a crate::list::OrderLog>,
+    pub(crate) immutable_order: bool,
     cutoff: Option<&'a Cutoff>,
     ticks: Option<&'a Cell<u32>>,
     expired: Option<&'a Cell<bool>>,
@@ -154,10 +155,23 @@ enum SizeCheck {
 
 impl<'a> Budget<'a> {
     /// Track insertion order changes in the current evaluation
-    pub fn with_order_log(mut self, log: &'a crate::list::OrderLog) -> Self {
+    pub(crate) fn with_order_log(mut self, log: &'a crate::list::OrderLog) -> Self {
         self.order_log = Some(log);
         self
     }
+
+    /// Refuse in-place normalization of any unnormalized insertion-order value whose order is
+    /// observable, keeping static staging pure and path-independent
+    pub fn immutable_order(mut self) -> Self {
+        self.immutable_order = true;
+        self
+    }
+
+    pub(crate) fn with_mutable_order(mut self) -> Self {
+        self.immutable_order = false;
+        self
+    }
+
     /// No deadline and the default set bound, for work outside evaluating the spec: printing
     /// a value in a message or trace, ordering values, and building the cfg's constants. The
     /// spec's evaluation always runs under its machine's budget, which carries the run's
@@ -172,6 +186,7 @@ impl<'a> Budget<'a> {
         max_set_size: DEFAULT_MAX_SET_SIZE,
         memory: None,
         order_log: None,
+        immutable_order: false,
         eval: None,
     };
 
@@ -192,6 +207,7 @@ impl<'a> Budget<'a> {
             listed: ListedSets::Tlc,
             memory: Some(memory),
             order_log: None,
+            immutable_order: false,
             eval: None,
         }
     }
@@ -222,7 +238,7 @@ impl<'a> Budget<'a> {
 
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
-            Comparison::Tlc => v.normalize_order_in(self.order_log),
+            Comparison::Tlc => v.normalize_order_in(self),
             Comparison::Storage => v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault())),
         }
     }
@@ -1805,10 +1821,14 @@ impl fmt::Display for Value {
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if f.sign_minus() {
-            // ordinary TLC printing hides the receiver and domain order
-            let mut h = std::hash::DefaultHasher::new();
-            self.hash_runtime_identity(&mut h);
-            return write!(f, "Value#{:016x}", h.finish());
+            // ordinary TLC printing hides the receiver and domain order; 128-bit digest
+            let mut h1 = std::hash::DefaultHasher::new();
+            let mut h2 = std::hash::DefaultHasher::new();
+            0u64.hash(&mut h1);
+            0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+            self.hash_runtime_identity(&mut h1);
+            self.hash_runtime_identity(&mut h2);
+            return write!(f, "Value#{:016x}{:016x}", h1.finish(), h2.finish());
         }
         fmt::Display::fmt(self, f)
     }
@@ -4227,7 +4247,7 @@ fn definitely_non_enumerable_union(s: &Value, budget: Budget<'_>) -> R<bool> {
 /// and materializes lazy functions, raising TLC's exact `Fault::Eval` errors when TLC's
 /// `fingerPrint()` fails (infinite/non-enumerable values, 32-bit powerset overflow, etc.)
 fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
-    v.normalize_order_in(budget.order_log)?;
+    v.normalize_order_in(budget)?;
     if !v.needs_fingerprint_norm() {
         return Ok(());
     }
@@ -4612,7 +4632,7 @@ fn mark_union_listed(v: &Value) {
 /// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
 /// set it lists, but not one a held set was built from, which TLC walks without listing
 pub fn fingerprinted(v: &Value) {
-    v.mark_normalized(None);
+    let _ = v.mark_normalized(Budget::OUTSIDE_EVAL);
     mark_union_listed(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}

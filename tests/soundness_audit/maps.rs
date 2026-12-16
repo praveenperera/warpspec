@@ -798,3 +798,495 @@ Next == UNCHANGED x"
         }
     }
 }
+
+/// Staging never mutates an insertion-order function whose normalization is observable: compiled
+/// backends refuse cleanly and cold auto falls back to the interpreter, while canonical small
+/// merges, mixed-form empty keys, and SelectSeq runtime classes match TLC on all six CPU modes
+#[test]
+fn insertion_order_immutability_and_runtime_class_parity() {
+    enum Expected {
+        Pass((u64, u64, u64)),
+        Error(&'static str),
+        CompiledRefuses {
+            tlc_code: i32,
+            counts: Option<(u64, u64, u64)>,
+            error_kind: Option<&'static str>,
+        },
+    }
+    use Expected::{CompiledRefuses, Error, Pass};
+    let refuse_pass = |counts: (u64, u64, u64)| CompiledRefuses {
+        tlc_code: 0,
+        counts: Some(counts),
+        error_kind: None,
+    };
+    let refuse_err = |kind: &'static str| CompiledRefuses {
+        tlc_code: 75,
+        counts: None,
+        error_kind: Some(kind),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let cfg_const_inv = "CONSTANT m = m\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let cfg_next = "INIT Init\nNEXT Next\n";
+    let inv_spec = |name: &str, init: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == {init}\nNext == x' = x\nInv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)\n       IN {inv}\n====\n"
+        )
+    };
+    let cases: Vec<(&str, String, &str, Expected)> = vec![
+        // small canonical-order merge stages cleanly on every backend with zero mutation
+        (
+            "CanonicalMergeInBranch",
+            r#"---- MODULE CanonicalMergeInBranch ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {1, 2}
+Next == UNCHANGED x
+Inv == LET f == (1 :> "a") @@ (2 :> "b")
+       IN IF x = 1 THEN DOMAIN f = {1, 2} ELSE f[2] = "b"
+====
+"#
+            .to_string(),
+            cfg_inv,
+            Pass((2, 4, 1)),
+        ),
+        // mixed-form empty function key: [i \in 1..0 |-> 0] vs <<>> in a runtime branch
+        (
+            "MixedEmptyMapKey",
+            r"---- MODULE MixedEmptyMapKey ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           k == IF x = 0 THEN [i \in 1..0 |-> 0] ELSE <<>>
+       IN f[k] = 2
+====
+"
+            .to_string(),
+            cfg_inv,
+            Error("evaluation"),
+        ),
+        // SelectSeq and operator call memoization must distinguish structurally equal values
+        // with different TLC runtime classes ([i \in {1} |-> 0] vs <<0>>)
+        (
+            "SelectSeqDistinctRuntimeClass",
+            r"---- MODULE SelectSeqDistinctRuntimeClass ----
+EXTENDS Integers, Sequences, TLC
+CONSTANT m
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Check(h) == (h = (m :> 0)) \/ (x = 0)
+Inv == SelectSeq(<< [i \in {1} |-> 0], <<0>> >>, Check)
+         = IF x = 0 THEN << [i \in {1} |-> 0], <<0>> >> ELSE <<>>
+====
+"
+            .to_string(),
+            cfg_const_inv,
+            Error("evaluation"),
+        ),
+        // runtime-image out-of-order merge compared for equality must refuse rather than skip norm
+        (
+            "RuntimeImageOutOfOrderEq",
+            r"---- MODULE RuntimeImageOutOfOrderEq ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {1, 2}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
+       IN (f = f) /\ f[[i \in 1..0 |-> 0]] = x
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "IfDomainThenApply",
+            inv_spec(
+                "IfDomainThenApply",
+                r"x \in {1, 2}",
+                r"IF x = 1 THEN DOMAIN f /= {} ELSE f[[i \in 1..0 |-> 0]] = 2",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "OrDomainThenApply",
+            inv_spec(
+                "OrDomainThenApply",
+                r"x \in {1, 2}",
+                r"(x = 1 /\ DOMAIN f /= {}) \/ (x = 2 /\ f[[i \in 1..0 |-> 0]] = 2)",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "IfEqThenApply",
+            inv_spec(
+                "IfEqThenApply",
+                r"x \in {1, 2}",
+                r"IF x = 1 THEN f = f ELSE f[[i \in 1..0 |-> 0]] = 2",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "SwappedIfApplyThenDomain",
+            inv_spec(
+                "SwappedIfApplyThenDomain",
+                r"x \in {1, 2}",
+                r"IF x = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE DOMAIN f /= {}",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "BothArmsNormalize",
+            inv_spec(
+                "BothArmsNormalize",
+                r"x \in {1, 2}",
+                r"(IF x = 1 THEN DOMAIN f /= {} ELSE DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2",
+            ),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "LetMemoAcrossBranches",
+            inv_spec(
+                "LetMemoAcrossBranches",
+                r"x \in {1, 2}",
+                r"LET g == DOMAIN f /= {} IN (IF x = 1 THEN g ELSE TRUE) /\ (IF x = 1 THEN TRUE ELSE f[[i \in 1..0 |-> 0]] = 2)",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "SeqConditionalNormPass",
+            inv_spec(
+                "SeqConditionalNormPass",
+                "x = 1",
+                r"(IF x = 1 THEN DOMAIN f /= {} ELSE TRUE) /\ f[[i \in 1..0 |-> 0]] = 2",
+            ),
+            cfg_inv,
+            refuse_pass((1, 2, 1)),
+        ),
+        (
+            "SeqConditionalNormError",
+            inv_spec(
+                "SeqConditionalNormError",
+                r"x \in {1, 2}",
+                r"(IF x = 1 THEN DOMAIN f /= {} ELSE TRUE) /\ f[[i \in 1..0 |-> 0]] = 2",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "RuntimeLoopConditionalNorm",
+            inv_spec(
+                "RuntimeLoopConditionalNorm",
+                r"x \in {0, 1}",
+                r"(\A y \in 1..x : DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2",
+            ),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "NextBranchNorm",
+            r"---- MODULE NextBranchNorm ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 1
+Next == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+        IN (x = 1 /\ DOMAIN f /= {} /\ x' = 2)
+        \/ (x = 2 /\ f[[i \in 1..0 |-> 0]] = 2 /\ x' = 1)
+====
+"
+            .to_string(),
+            cfg_next,
+            refuse_err("next_evaluation"),
+        ),
+        (
+            "MemoOrderReadAfterBranchNorm",
+            r"---- MODULE MemoOrderReadAfterBranchNorm ----
+EXTENDS Integers, TLC
+VARIABLE y
+Init == y \in {1, 2}
+Next == UNCHANGED y
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == f[[i \in 1..0 |-> 0]] = 2
+       IN (IF y = 1 THEN DOMAIN f /= {} /\ g ELSE TRUE)
+          /\ (IF y = 1 THEN TRUE ELSE g)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "MemoIdempotentNormAcrossBranches",
+            r"---- MODULE MemoIdempotentNormAcrossBranches ----
+EXTENDS Integers, TLC
+VARIABLE y
+Init == y \in {1, 2}
+Next == UNCHANGED y
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == DOMAIN f /= {}
+       IN (IF y = 1 THEN DOMAIN f /= {} /\ g ELSE TRUE)
+          /\ (IF y = 1 THEN TRUE ELSE g /\ f[[i \in 1..0 |-> 0]] = 2)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "MemoConditionalNormInBranch",
+            r"---- MODULE MemoConditionalNormInBranch ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x \in {1, 2} /\ y \in {1, 2}
+Next == UNCHANGED <<x, y>>
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == IF x = 1 THEN DOMAIN f /= {} ELSE TRUE
+       IN (IF y = 1 THEN g ELSE TRUE)
+          /\ (IF y = 1 THEN TRUE ELSE g /\ (IF x = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE TRUE))
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((4, 8, 1)),
+        ),
+        (
+            "QuantSetLoopNormProbe",
+            r"---- MODULE QuantSetLoopNormProbe ----
+EXTENDS Integers, TLC
+VARIABLE s
+Init == s \in {1..9, 2..9}
+Next == UNCHANGED s
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+       IN (\A y \in s : DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "RecStepLoopNormProbe",
+            r"---- MODULE RecStepLoopNormProbe ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {1, 2}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           RECURSIVE Count(_)
+           Count(n) == IF n = 0 THEN 0
+                       ELSE IF DOMAIN f /= {} THEN Count(n - 1) ELSE 1
+       IN Count(x) = 0 /\ f[[i \in 1..0 |-> 0]] = 2
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "SetStopsScopedNorm",
+            r"---- MODULE SetStopsScopedNorm ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           s == IF x = 0 THEN {f} ELSE {}
+       IN (s = {} \/ TRUE) /\ (IF x = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE TRUE)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "EnumConstEqScopedNorm",
+            r"---- MODULE EnumConstEqScopedNorm ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == IF x = 0 THEN f ELSE <<1>>
+       IN (g = <<1>> \/ TRUE) /\ (IF x = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE TRUE)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "EnumDomainScopedNorm",
+            r"---- MODULE EnumDomainScopedNorm ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == IF x = 0 THEN f ELSE (<<>> :> 3)
+       IN Len(<< DOMAIN g >>) = 1 /\ (IF x = 0 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE TRUE)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "ForceBranchAmbiguousRollback",
+            r"---- MODULE ForceBranchAmbiguousRollback ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x \in {1, 2} /\ y \in {1, 2}
+Next == TRUE /\ \E f \in { ([a |-> 1] :> 1) @@ (<<>> :> 2) } :
+          (x = 1 /\ x' = (IF (IF y = 1 THEN DOMAIN f /= {} ELSE TRUE) THEN 2 ELSE 2) /\ y' = y)
+       \/ (x = 2 /\ f[<<>>] = 2 /\ x' = 1 /\ y' = y)
+====
+"
+            .to_string(),
+            cfg_next,
+            refuse_pass((4, 8, 1)),
+        ),
+        (
+            "MemoForcesInsertionFunctionFirst",
+            r"---- MODULE MemoForcesInsertionFunctionFirst ----
+EXTENDS Integers, TLC
+VARIABLE y
+Init == y \in {1, 2}
+Next == UNCHANGED y
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == f[<<>>] = 2
+       IN (IF y = 1 THEN g ELSE TRUE)
+          /\ (IF y = 1 THEN TRUE ELSE DOMAIN f /= {} /\ g /\ f[[i \in 1..0 |-> 0]] = 2)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "OverlappingBranchOrderReadingLet",
+            r"---- MODULE OverlappingBranchOrderReadingLet ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x \in {1, 2} /\ y \in {1, 2}
+Next == UNCHANGED <<x, y>>
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           g == f[[i \in 1..0 |-> 0]] = 2
+       IN (IF y = 1 THEN DOMAIN f /= {} /\ g ELSE TRUE)
+          /\ (IF x = 1 THEN g ELSE TRUE)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "UncondNormAfterCondNorm",
+            r"---- MODULE UncondNormAfterCondNorm ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {1, 2}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+       IN (IF x = 1 THEN DOMAIN f /= {} ELSE TRUE)
+          /\ DOMAIN f /= {}
+          /\ (IF x = 2 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE TRUE)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "NestedDisjointBranchPromoteNorm",
+            r"---- MODULE NestedDisjointBranchPromoteNorm ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x \in {1, 2} /\ y \in {1, 2}
+Next == UNCHANGED <<x, y>>
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+       IN (IF x = 1 THEN DOMAIN f /= {} ELSE TRUE)
+          /\ (IF x = 2 THEN DOMAIN f /= {} /\ (IF y = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE TRUE) ELSE TRUE)
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((4, 8, 1)),
+        ),
+    ];
+    for (name, tla, cfg, expected) in cases {
+        let (spec, cfg_path) = write_spec(dir.path(), name, &tla, cfg);
+        for (backend, compact) in [
+            (AUTO_COLD, false),
+            ("interp", false),
+            ("jit", false),
+            ("jit", true),
+            ("rustc", false),
+            ("rustc", true),
+        ] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&cfg_path),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            if compact {
+                args.extend(["--compact", "1024"]);
+            }
+            let out = run(&args);
+            let v = json(&out);
+            let ctx = || format!("{name} {backend} compact={compact} {v}");
+            match expected {
+                Pass(want) => {
+                    assert_eq!(out.status.code(), Some(0), "{}", ctx());
+                    assert_eq!(v["result"], "ok", "{}", ctx());
+                    assert_eq!(counts(&v), want, "{}", ctx());
+                    assert!(v["trace"].is_null(), "{}", ctx());
+                }
+                Error(kind) => {
+                    assert_eq!(out.status.code(), Some(75), "{}", ctx());
+                    assert_eq!(v["result"], "error", "{}", ctx());
+                    assert_eq!(v["error"]["kind"], kind, "{}", ctx());
+                }
+                CompiledRefuses {
+                    tlc_code,
+                    counts: want_counts,
+                    error_kind,
+                } => {
+                    if matches!(backend, "jit" | "rustc") {
+                        assert_eq!(out.status.code(), Some(1), "{}", ctx());
+                        assert_eq!(v["result"], "stopped", "{}", ctx());
+                        assert_eq!(v["error"]["kind"], "generation", "{}", ctx());
+                        assert!(v["trace"].is_null() && v["stats"].is_null(), "{}", ctx());
+                    } else {
+                        assert_eq!(out.status.code(), Some(tlc_code), "{}", ctx());
+                        if let Some(want) = want_counts {
+                            assert_eq!(v["result"], "ok", "{}", ctx());
+                            assert_eq!(counts(&v), want, "{}", ctx());
+                            assert!(v["trace"].is_null(), "{}", ctx());
+                        } else {
+                            assert_eq!(v["result"], "error", "{}", ctx());
+                            assert_eq!(
+                                v["error"]["kind"],
+                                error_kind.expect("error kind"),
+                                "{}",
+                                ctx()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

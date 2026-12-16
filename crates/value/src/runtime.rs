@@ -47,13 +47,13 @@ pub enum Normalization {
 
 impl<T> crate::Items<(Value, T)> {
     // comparing keys while sorting a domain also normalizes the keys themselves
-    fn normalize_keys(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
+    fn normalize_keys(&self, b: Budget<'_>) -> R<()> {
         if let Some(f) = self.0.sort_fault() {
             return Err(f.to_fault());
         }
         if self.len() > 1 && self.0.insertion_order().is_some() {
             for (key, _) in self.snapshot_iter() {
-                key.normalize_order_in(log)?;
+                key.normalize_order_in(b)?;
             }
         }
         Ok(())
@@ -61,8 +61,8 @@ impl<T> crate::Items<(Value, T)> {
 
     /// Normalize the listed domain of a graph with staged images as TLC's getDomain does
     pub fn listed_domain(&self, b: Budget<'_>) -> R<Value> {
-        self.normalize_keys(b.order_log)?;
-        self.0.mark_normalized(b.order_log);
+        self.normalize_keys(b)?;
+        self.0.mark_normalized(b)?;
         Ok(Value::set_sorted(b.items_from(
             self.len(),
             self.iter().map(|(k, _)| k.clone()),
@@ -157,7 +157,13 @@ impl Value {
 
     /// Construct a RecordValue in file order, with canonical fields for lookup and hashing
     pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
-        Self::ordered_record(fields, b, crate::list::List::retain_order)
+        Self::ordered_record(fields, b, |list, order| {
+            if order.is_identity() {
+                list.retain_normalized_order();
+            } else {
+                list.retain_order(order);
+            }
+        })
     }
 
     /// Keep the field order recorded by a search whose interner is no longer available
@@ -219,12 +225,24 @@ impl Value {
             crate::function::PreparedGraph::Failed(kv) => return Ok(Self::Fun(kv, Dom::Listed)),
             crate::function::PreparedGraph::Sorted(kv, order) => (kv, order),
         };
+        let canonical = sorted.len() < crate::LINEAR_SEARCH_THRESHOLD
+            && order.is_identity()
+            && !sorted.iter().any(|(k, _)| k.contains_mutable_order());
         let v = fun_sorted(sorted, Dom::Listed, b)?;
-        match &v {
-            Self::Seq(xs, _) => xs.0.retain_order(order),
-            Self::Rec(xs, _) => xs.0.retain_order(order),
-            Self::Fun(xs, _) => xs.0.retain_order(order),
-            _ => unreachable!(),
+        if canonical {
+            match &v {
+                Self::Seq(xs, _) => xs.0.retain_normalized_order(),
+                Self::Rec(xs, _) => xs.0.retain_normalized_order(),
+                Self::Fun(xs, _) => xs.0.retain_normalized_order(),
+                _ => unreachable!(),
+            }
+        } else {
+            match &v {
+                Self::Seq(xs, _) => xs.0.retain_order(order),
+                Self::Rec(xs, _) => xs.0.retain_order(order),
+                Self::Fun(xs, _) => xs.0.retain_order(order),
+                _ => unreachable!(),
+            }
         }
         Ok(v)
     }
@@ -283,11 +301,76 @@ impl Value {
         }
     }
 
+    /// Whether this value or any nested part holds an unnormalized insertion-order container
+    pub fn contains_mutable_order(&self) -> bool {
+        if self.has_mutable_order() {
+            return true;
+        }
+        match self {
+            Self::Set(xs) | Self::Seq(xs, _) => xs.iter().any(Self::contains_mutable_order),
+            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.contains_mutable_order()),
+            Self::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, v)| k.contains_mutable_order() || v.contains_mutable_order()),
+            Self::Lazy(l) => match &**l {
+                Lazy::Perms(base) | Lazy::Subset(base) | Lazy::Union(base) | Lazy::Seq(base) => {
+                    base.contains_mutable_order()
+                }
+                Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                    a.contains_mutable_order() || b.contains_mutable_order()
+                }
+                Lazy::RecSet(fs) => fs.iter().any(|(_, v)| v.contains_mutable_order()),
+                Lazy::Product(xs) => xs.iter().any(Self::contains_mutable_order),
+                Lazy::Held(xs, base) => {
+                    xs.iter().any(Self::contains_mutable_order) || base.contains_mutable_order()
+                }
+                Lazy::Unreduced(xs, _, origin) => {
+                    xs.iter().any(Self::contains_mutable_order)
+                        || match origin {
+                            Origin::Filter(s, _) => s.contains_mutable_order(),
+                            Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                                a.contains_mutable_order() || b.contains_mutable_order()
+                            }
+                            Origin::Enum => false,
+                        }
+                }
+                Lazy::FailedFilter(base, xs, _) => {
+                    base.contains_mutable_order() || xs.iter().any(Self::contains_mutable_order)
+                }
+                Lazy::Any
+                | Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Interval(..)
+                | Lazy::Filter(_) => false,
+            },
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
+                false
+            }
+        }
+    }
+
+    /// Whether `print_copy` shares an unnormalized container with `self`, as TLC's
+    /// `SetEnumValue.deepCopy` (shared set) and `FcnRcdValue.deepCopy` (shared domain keys) do
+    fn has_shared_mutable_order(&self) -> bool {
+        match self {
+            Self::Set(_) | Self::Lazy(_) => self.contains_mutable_order(),
+            Self::Seq(xs, _) => xs.iter().any(Self::has_shared_mutable_order),
+            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.has_shared_mutable_order()),
+            Self::Fun(kv, _) => kv.iter().any(|(k, v)| {
+                (kv.len() > 1 && k.contains_mutable_order()) || v.has_shared_mutable_order()
+            }),
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
+                false
+            }
+        }
+    }
+
     /// Keep the original order at each use site if startup discards this definition
     pub fn normalize_constant(&self, b: Budget<'_>) -> R<()> {
         let local = crate::list::OrderLog::default();
         let log = b.order_log.unwrap_or(&local);
-        log.try_order(|| self.deep_normalize(b.with_order_log(log)))
+        log.try_order(|| self.deep_normalize(b.with_mutable_order().with_order_log(log)))
     }
 
     /// Render a normalized copy without publishing changes to the original function order
@@ -297,11 +380,15 @@ impl Value {
         render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
     ) -> R<T> {
         let log = crate::list::OrderLog::default();
-        let b = b.with_order_log(&log);
+        let copy_b = if self.has_shared_mutable_order() {
+            b.with_order_log(&log)
+        } else {
+            b.with_mutable_order().with_order_log(&log)
+        };
         log.isolated(|| {
-            let copy = self.print_copy(b)?;
-            copy.deep_normalize(b)?;
-            render(&copy, b)
+            let copy = self.print_copy(copy_b)?;
+            copy.deep_normalize(copy_b)?;
+            render(&copy, copy_b)
         })
     }
 
@@ -376,32 +463,31 @@ impl Value {
             Self::LazyFun(id) => visit(&b.lazy_eval()?.fun_domain(*id)?)?,
             Self::Bool(_) | Self::Int(_) | Self::Model(_) | Self::Str(_) => {}
         }
-        self.normalize_order_in(b.order_log)
+        self.normalize_order_in(b)
     }
 
     /// Normalize the shared function domain or raise its deferred comparison fault
     pub fn normalize_order(&self) -> R<()> {
-        self.normalize_order_in(None)
+        self.normalize_order_in(Budget::OUTSIDE_EVAL)
     }
-    pub(crate) fn normalize_order_in(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
-        self.normalize_keys(log)?;
-        self.mark_normalized(log);
-        Ok(())
+    pub(crate) fn normalize_order_in(&self, b: Budget<'_>) -> R<()> {
+        self.normalize_keys(b)?;
+        self.mark_normalized(b)
     }
 
-    pub(crate) fn normalize_keys(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
+    pub(crate) fn normalize_keys(&self, b: Budget<'_>) -> R<()> {
         if let Self::Fun(kv, _) = self {
-            kv.normalize_keys(log)?;
+            kv.normalize_keys(b)?;
         }
         Ok(())
     }
 
-    pub(crate) fn mark_normalized(&self, log: Option<&crate::list::OrderLog>) {
+    pub(crate) fn mark_normalized(&self, b: Budget<'_>) -> R<()> {
         match self {
-            Self::Seq(xs, _) => xs.0.mark_normalized(log),
-            Self::Rec(xs, _) => xs.0.mark_normalized(log),
-            Self::Fun(xs, _) => xs.0.mark_normalized(log),
-            _ => {}
+            Self::Seq(xs, _) => xs.0.mark_normalized(b),
+            Self::Rec(xs, _) => xs.0.mark_normalized(b),
+            Self::Fun(xs, _) => xs.0.mark_normalized(b),
+            _ => Ok(()),
         }
     }
 
@@ -410,7 +496,7 @@ impl Value {
         Ok(Some(match self {
             Self::LazyFun(id) => return b.lazy_eval()?.fun_materialize(*id)?.to_fcn_rcd(b),
             Self::Rec(fields, RecordForm::Record) => {
-                self.normalize_order_in(b.order_log)?;
+                self.normalize_order_in(b)?;
                 if fields.is_empty() {
                     Self::Seq(crate::Items::empty(), Dom::Listed)
                 } else {
@@ -456,7 +542,7 @@ impl Value {
             Self::Lazy(_) => self.members(b).map(Self::Set),
             Self::LazyFun(id) => b.lazy_eval()?.fun_materialize(*id),
             _ => {
-                self.normalize_order_in(b.order_log)?;
+                self.normalize_order_in(b)?;
                 Ok(self.clone())
             }
         }

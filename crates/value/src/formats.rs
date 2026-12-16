@@ -303,7 +303,7 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
 
 fn record_fields(v: &Value, b: Budget<'_>) -> R<Option<Items<(Atom, Value)>>> {
     if !matches!(v, Value::Rec(_, RecordForm::Record)) {
-        v.normalize_order_in(b.order_log)?;
+        v.normalize_order_in(b)?;
     }
     Ok(match v {
         Value::Rec(fs, _) => Some(fs.clone()),
@@ -703,7 +703,7 @@ pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<
                 .map_err(|fault| Method::ChiSquare.wrap(fault.wrapped()))?;
         }
         let f = materialized(f, budget)?;
-        f.normalize_order_in(budget.order_log)?;
+        f.normalize_order_in(budget)?;
         f.to_fcn_rcd(budget)?.ok_or_else(|| {
             Method::ChiSquare.null(&format!(
                 r#"Cannot invoke "tlc2.value.impl.Value.toString()" because "<local{slot}>" is null"#,

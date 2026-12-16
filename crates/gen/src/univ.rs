@@ -2209,7 +2209,6 @@ fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a Value, &'a Value)>, ord: &Tlc
 /// Names and unresolved comparisons shared by one generation
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OrderTracker {
-    pub(crate) normalizations: std::rc::Rc<warpspec_value::list::OrderLog>,
     pub(crate) domain: Option<std::rc::Rc<()>>,
     pub(crate) ranks: warpspec_sema::TlcNameOrder,
     pub(crate) pending: std::rc::Rc<RefCell<Option<String>>>,
@@ -2292,11 +2291,7 @@ impl OrderTracker {
     /// TLC sorts it
     pub(crate) fn tlc<T>(&self, run: impl FnOnce(Budget<'_>) -> R<T>) -> R<T> {
         self.ranks
-            .observe(|| {
-                run(Budget::OUTSIDE_EVAL
-                    .with_order_log(&self.normalizations)
-                    .with_storage_sets())
-            })
+            .observe(|| run(Budget::OUTSIDE_EVAL.immutable_order().with_storage_sets()))
             .map_err(Fault::unsupported)?
     }
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
@@ -2601,6 +2596,8 @@ pub struct Univ {
     /// components such as graph node IDs), so `want_listed` does not mistake constant values
     /// for creeping arithmetic
     pub runtime_extents: Option<Vec<Option<(i64, i64)>>>,
+    /// Cached 128-bit identity digest when no member carries mutable insertion order
+    digest: Option<std::sync::OnceLock<(u64, u64)>>,
 }
 
 /// A compact cycle key for a value with repeated universes
@@ -2615,15 +2612,13 @@ impl<T: fmt::Debug + ?Sized> fmt::Display for DigestFmt<'_, T> {
 impl fmt::Debug for Univ {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if f.sign_minus() {
-            // a nested domain can normalize between two visits to this universe
-            let (a, b) = {
-                use std::hash::Hash;
+            let compute = || {
+                use std::hash::{Hash, Hasher};
                 // two hashers seeded apart
                 let mut h = [
                     std::hash::DefaultHasher::new(),
                     std::hash::DefaultHasher::new(),
                 ];
-                use std::hash::Hasher;
                 h[1].write_u8(1);
                 for h in &mut h {
                     self.list.len().hash(h);
@@ -2632,6 +2627,10 @@ impl fmt::Debug for Univ {
                     }
                 }
                 (h[0].finish(), h[1].finish())
+            };
+            let (a, b) = match &self.digest {
+                Some(cell) => *cell.get_or_init(compute),
+                None => compute(),
             };
             return write!(f, "Univ#{a:016x}{b:016x}{:?}{:?}", self.tag, self.room);
         }
@@ -2654,12 +2653,15 @@ impl Univ {
             .enumerate()
             .map(|(i, v)| (v.clone(), i))
             .collect();
+        let digest =
+            (!list.iter().any(Value::contains_mutable_order)).then(std::sync::OnceLock::new);
         Univ {
             list,
             idx,
             tag: None,
             room: None,
             runtime_extents: None,
+            digest,
         }
     }
 

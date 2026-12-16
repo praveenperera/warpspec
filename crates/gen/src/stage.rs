@@ -3727,11 +3727,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 skipped_fn_record: Rc::default(),
                 _marker: std::marker::PhantomData,
             };
-            let result = core
-                .order
-                .tracker
-                .normalizations
-                .isolated(|| core.rt.probe(|| f(&pure_g)));
+            let result = core.rt.probe(|| f(&pure_g));
             if core.rt.probing() && pure_g.skipped_fn_record.get() {
                 self.skipped_fn_record.set(true);
             }
@@ -7938,11 +7934,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn enumeration_stops(&self, mut cs: Vec<Value>) -> R<bool> {
         // ValueVec compares each incoming element to the sorted prefix
         if cs.iter().any(Value::is_fcn) {
-            let log = warpspec_value::list::OrderLog::default();
-            let sorted = self.order.tlc(|b| {
-                let b = b.with_order_log(&log);
-                Ok(log.isolated(|| warpspec_value::sort_dedup_with(&mut cs, b)))
-            })?;
+            let sorted = self
+                .order
+                .tlc(|b| Ok(warpspec_value::sort_dedup_with(&mut cs, b)))?;
             return match sorted {
                 Ok(()) => Ok(false),
                 Err(f) if f.is_tlc_error() => Ok(true),
@@ -10921,13 +10915,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn const_cv(&self, v: &V) -> Option<Value> {
         match v {
             V::C(c) => Some(c.clone()),
-            V::Map { keys, repr, .. } if keys.is_empty() => {
-                Some(repr.empty_value().unwrap_or_else(|| {
-                    // one storage slot holds all forms, so keep the alternatives for conversion
-                    self.lose_forms(v);
-                    Value::tuple_entries(vec![])
-                }))
-            }
+            V::Map { keys, repr, .. } if keys.is_empty() => repr.empty_value(),
             V::Rec(fs) => self
                 .order
                 .try_record(
@@ -21191,9 +21179,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match args.iter().all(is_const) {
             true => {
                 let k = format!(
-                    "C{:x}.{}.{args:?}",
+                    "C{:x}.{}.{}",
                     *body as *const Ast as usize,
-                    op_scope_id(body, e)
+                    op_scope_id(body, e),
+                    crate::univ::DigestFmt(&args)
                 );
                 self.memo_ev(cx, k, |cx| self.call_body(cx, op, args))
             }
@@ -25941,28 +25930,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let V::Seq(t, c, _) = s else {
             let g = seq_graph(&self.order, s)
                 .ok_or_else(|| format!("SelectSeq of a non-sequence {s:?}"))?;
-            // staged on a copy, which is dropped if a test turns out to depend on the state
-            let mut probe = cx.clone();
-            let mut keep = Vec::new();
+            // evaluate the predicate once on each original element so runtime class and
+            // insertion order reach the operator intact (packing into an enum drops them)
+            let mut evaluated = Vec::with_capacity(g.len());
             let mut fixed = true;
             for (_, x) in &g {
-                match self.call_vals(&mut probe, op, vec![x.clone()])? {
-                    V::C(Value::Bool(true)) => keep.push(x.clone()),
-                    V::C(Value::Bool(false)) => {}
-                    _ => {
-                        fixed = false;
-                        break;
-                    }
+                let pred = self.call_vals(cx, op, vec![x.clone()])?;
+                let pred = self.expect_bool(cx, pred)?;
+                if !matches!(pred, V::C(Value::Bool(_))) {
+                    fixed = false;
                 }
+                evaluated.push((x.clone(), pred));
             }
             if fixed {
-                *cx = probe;
+                let keep = evaluated
+                    .into_iter()
+                    .filter_map(|(x, p)| matches!(p, V::C(Value::Bool(true))).then_some(x))
+                    .collect();
                 return Ok(norm(&self.order, V::Tup(keep)));
             }
             // a runtime test keeps a number of elements known only at run time, so the
-            // elements are packed into one sequence type, which the packed case filters
+            // potentially kept elements are compacted directly into one packed sequence
             let mut elem: Option<Ty> = None;
-            for (_, x) in &g {
+            let mut cap = 0usize;
+            for (x, p) in &evaluated {
+                if matches!(p, V::C(Value::Bool(false))) {
+                    continue;
+                }
+                cap += 1;
                 let xt = self.ty_of(x).ok_or_else(|| {
                     format!(
                         "SelectSeq with a runtime test of an element with no packed type: {x:?}"
@@ -25976,10 +25971,53 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 });
             }
             let Some(elem) = elem else {
-                unreachable!("an empty sequence passes no test")
+                unreachable!("a non-fixed sequence has at least one runtime-kept element")
             };
-            let (t, c) = self.as_packed(cx, s, &elem)?;
-            return self.select_seq(cx, &V::Seq(t, c, Repr::Tuple), op);
+            let t = Ty::Seq {
+                elem: Box::new(elem),
+                cap: Some(cap),
+                cap_c: false,
+            };
+            if t.width()? > 64 {
+                return Err(
+                    format!("a sequence literal of {cap} elements does not fit a word").into(),
+                );
+            }
+            let t = Rc::new(t);
+            let (lw, ew, _) = Self::seq_parts(&t);
+            let Ty::Seq { elem, .. } = &*t else {
+                unreachable!()
+            };
+            let w = Word::of(&self.round.words, &t);
+            let mut n = Root::u64(0);
+            let mut body = w.zero();
+            for (x, p) in evaluated {
+                if matches!(p, V::C(Value::Bool(false))) {
+                    continue;
+                }
+                let keep = bv(&p)?;
+                let raw = if let V::B(g) = &p {
+                    Self::under(cx, g, true, |cx| self.encode(cx, elem, &x))?
+                } else {
+                    self.encode(cx, elem, &x)?
+                };
+                let kept = w.guarded_element(&keep, &raw);
+                let at = Root::from(&lw)
+                    .binary(
+                        BinOp::Add,
+                        Root::from(&ew).binary(BinOp::Mul, Root::from(&n)),
+                    )
+                    .cast(Int::U32);
+                let term = w.shl_dyn(&kept, &at);
+                body = self.t(cx, w.ty(), w.or(&body, &term));
+                n = self.t(
+                    cx,
+                    BindTy::U64,
+                    Root::from(&n).binary(BinOp::Add, Root::from(&keep).cast(Int::U64)),
+                );
+            }
+            let acc = self.t(cx, w.ty(), w.or(&body, &w.up(&n)));
+            return Ok(V::Seq(t, acc, Repr::Tuple));
         };
         self.compact_seq(cx, t, c, &mut |cx, _, x| {
             self.call_vals(cx, op, vec![x.clone()])

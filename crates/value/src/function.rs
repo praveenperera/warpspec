@@ -228,7 +228,14 @@ impl<T: Clone> Items<(Value, T)> {
             PreparedGraph::Failed(kv) => Ok(kv),
             PreparedGraph::Sorted(kv, order) => {
                 let items = b.items(kv)?;
-                items.0.retain_order(order);
+                let canonical = items.len() < LINEAR_SEARCH_THRESHOLD
+                    && order.is_identity()
+                    && !items.iter().any(|(k, _)| k.contains_mutable_order());
+                if canonical {
+                    items.0.retain_normalized_order();
+                } else {
+                    items.0.retain_order(order);
+                }
                 Ok(items)
             }
         }
@@ -389,7 +396,15 @@ impl FcnSpec {
     pub fn sort_stops(self, keys: &[&Value], b: Budget<'_>) -> R<bool> {
         match self.order {
             DomainOrder::Failed => Ok(true),
-            DomainOrder::Normalized | DomainOrder::Insertion => Ok(false),
+            DomainOrder::Normalized => Ok(false),
+            DomainOrder::Insertion => {
+                if b.immutable_order {
+                    return Err(Fault::unsupported(
+                        "function or record normalization depends on evaluation order",
+                    ));
+                }
+                Ok(false)
+            }
             DomainOrder::Unchecked => layout_sort_stops(keys, b),
         }
     }
@@ -468,7 +483,7 @@ pub fn layout_sort_stops(keys: &[&Value], b: Budget<'_>) -> R<bool> {
 
 impl Budget<'_> {
     /// Run a speculative operation without publishing normalization to aliases
-    pub fn isolated<T>(self, f: impl FnOnce(Budget<'_>) -> T) -> T {
+    pub(crate) fn isolated<T>(self, f: impl FnOnce(Budget<'_>) -> T) -> T {
         let log = crate::list::OrderLog::default();
         log.isolated(|| f(self.with_order_log(&log)))
     }

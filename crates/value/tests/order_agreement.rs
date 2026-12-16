@@ -213,3 +213,104 @@ fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
     };
     apart(&snapshot([3, 4]), &snapshot([4, 3]));
 }
+
+/// Immutable-order budgets allow normalizing canonical small containers and refuse observable
+/// insertion-order mutations without modifying any container in place
+#[test]
+fn immutable_order_refuses_observable_normalization() {
+    use warpspec_value::{DomainOrder, LINEAR_SEARCH_THRESHOLD};
+    let imm = B.immutable_order();
+    let i = Interner::default();
+    let rec = Value::rec(vec![(i.atom("a"), Value::Int(1))], B).unwrap();
+    let empty_tup = Value::tuple(Items::small(vec![]));
+    let empty_int = Value::fun(vec![], Dom::Interval, B).unwrap();
+
+    // small functions and records already in canonical order stay normalized from construction
+    let canonical_fun = Value::Fun(
+        Items::insertion_graph(
+            vec![
+                (Value::Int(1), Value::Int(10)),
+                (Value::Int(2), Value::Int(20)),
+            ],
+            B,
+        )
+        .unwrap(),
+        Dom::Listed,
+    );
+    assert_eq!(
+        canonical_fun.fcn_spec().unwrap().order,
+        DomainOrder::Normalized
+    );
+    canonical_fun.domain(imm).unwrap();
+    let canonical_rec = Value::insertion_record(
+        vec![(i.atom("a"), Value::Int(1)), (i.atom("b"), Value::Int(2))],
+        B,
+    )
+    .unwrap();
+    canonical_rec.force(imm).unwrap();
+
+    // an out-of-order function can still be applied in insertion order, but refuses normalization
+    let f = Value::Fun(
+        Items::insertion_graph(
+            vec![(rec, Value::Int(1)), (empty_tup.clone(), Value::Int(2))],
+            B,
+        )
+        .unwrap(),
+        Dom::Listed,
+    );
+    assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
+    assert_eq!(f.select_slot(&empty_tup, imm).unwrap(), Some(0));
+    assert!(f.select_slot(&empty_int, imm).unwrap_err().is_tlc_error());
+    assert!(f.domain(imm).unwrap_err().is_refusal());
+    assert!(f.force(imm).unwrap_err().is_refusal());
+    assert!(
+        f.fcn_spec()
+            .unwrap()
+            .sort_stops(&[], imm)
+            .unwrap_err()
+            .is_refusal()
+    );
+    // refusing normalization leaves the function unnormalized for later reads
+    assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
+    assert!(f.select_slot(&empty_int, imm).unwrap_err().is_tlc_error());
+
+    // printing a plain copy deep-copies the function without mutating the original, whereas
+    // printing a set containing it refuses because SetEnumValue.deepCopy shares the set
+    f.with_print_copy(imm, |copy, _| {
+        assert_eq!(copy.fcn_spec().unwrap().order, DomainOrder::Normalized);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
+    let wrapped = Value::Set(Items::small(vec![f.clone()]));
+    assert!(
+        wrapped
+            .with_print_copy(imm, |_, _| Ok(()))
+            .unwrap_err()
+            .is_refusal()
+    );
+
+    // a canonical-order function at the binary-search threshold still changes lookup strategy
+    // on normalization, so immutable_order refuses it too
+    let wide = Value::Fun(
+        Items::insertion_graph(
+            (0..LINEAR_SEARCH_THRESHOLD as i64)
+                .map(|k| (Value::Int(k), Value::Int(k)))
+                .collect(),
+            B,
+        )
+        .unwrap(),
+        Dom::Listed,
+    );
+    assert_eq!(wide.fcn_spec().unwrap().order, DomainOrder::Insertion);
+    assert!(wide.domain(imm).unwrap_err().is_refusal());
+
+    // an out-of-order record refuses normalization under immutable_order without mutating
+    let r = Value::insertion_record(
+        vec![(i.atom("b"), Value::Int(1)), (i.atom("a"), Value::Int(2))],
+        B,
+    )
+    .unwrap();
+    assert!(r.force(imm).unwrap_err().is_refusal());
+    assert_eq!(r.to_tla_string(imm).unwrap(), "[b |-> 1, a |-> 2]");
+}

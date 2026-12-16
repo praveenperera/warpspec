@@ -1012,8 +1012,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let mut valid = Vec::new();
             let mut keys = Vec::new();
             for (i, x) in u.list.iter().enumerate() {
-                // testing a possible receiver must not normalize aliases on the other branches
-                match self.order.tlc(|b| b.isolated(|b| x.domain(b))) {
+                match self.order.tlc(|b| x.domain(b)) {
                     Ok(domain) => {
                         valid.push((i, i));
                         keys.extend(domain.elems()?);
