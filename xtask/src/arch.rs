@@ -32,10 +32,7 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
 use serde::Deserialize;
 use syn::punctuated::Punctuated;
-use syn::{
-    Attribute, Fields, FnArg, GenericArgument, ImplItem, Item, Meta, MetaList, PathArguments,
-    Token, Type, TypeParamBound,
-};
+use syn::{Attribute, Fields, ImplItem, Item, Meta, MetaList, Token, UseTree};
 
 use crate::util;
 
@@ -102,7 +99,7 @@ pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
     },
 ];
 
-/// A direct production dependency a crate must have
+/// A direct normal dependency a crate must have
 #[derive(Clone, Copy, Debug)]
 pub struct RequiredEdge {
     /// The crate that needs the dependency
@@ -247,7 +244,7 @@ pub enum RuleKind {
         /// The crate it must not reach
         to: &'static str,
     },
-    /// `from` has no direct production dependency on `to`
+    /// `from` has no direct normal dependency on `to`
     MissingDependency {
         /// The crate that needs the edge
         from: &'static str,
@@ -381,17 +378,17 @@ impl fmt::Display for ArchReport {
     }
 }
 
-/// Violations as they are found, one entry per rule and place
+/// Violations as they are found, one entry per rule and place, each occurrence with its
+/// own reason
 #[derive(Default)]
-struct Found(BTreeMap<(RuleKind, Location), (Vec<usize>, String)>);
+struct Found(BTreeMap<(RuleKind, Location), Vec<Hit>>);
+
+/// One occurrence: its line in a file, if any, and why it breaks the rule
+type Hit = (Option<usize>, String);
 
 impl Found {
     fn add(&mut self, rule: RuleKind, at: Location, line: Option<usize>, reason: String) {
-        let entry = self
-            .0
-            .entry((rule, at))
-            .or_insert_with(|| (Vec::new(), reason));
-        entry.0.extend(line);
+        self.0.entry((rule, at)).or_default().push((line, reason));
     }
 
     fn at_path(&mut self, rule: RuleKind, path: &Path, line: Option<usize>, reason: String) {
@@ -402,8 +399,11 @@ impl Found {
         let violations = self
             .0
             .into_iter()
-            .map(|((rule, at), (mut lines, reason))| {
-                lines.sort_unstable();
+            .map(|((rule, at), mut hits)| {
+                // the reason shown is the first line's, which the report prints beside it
+                hits.sort_by_key(|(line, _)| *line);
+                let reason = hits[0].1.clone();
+                let mut lines: Vec<usize> = hits.iter().filter_map(|(line, _)| *line).collect();
                 lines.dedup();
                 ArchViolation {
                     rule,
@@ -552,6 +552,13 @@ impl WorkspaceDeps {
         self.crates.contains_key(name)
     }
 
+    /// Whether `from` depends on `to` directly with `kind`
+    pub fn has_edge(&self, from: &str, to: &str, kind: DepKind) -> bool {
+        self.crates
+            .get(from)
+            .is_some_and(|edges| edges.contains(&(to.to_owned(), kind)))
+    }
+
     /// Whether `from` depends on `to` directly in its own build
     pub fn has_production_edge(&self, from: &str, to: &str) -> bool {
         self.crates
@@ -653,7 +660,8 @@ fn check_edges(deps: &WorkspaceDeps, found: &mut Found) {
         }
     }
     for rule in REQUIRED_EDGES {
-        if deps.contains(rule.from) && !deps.has_production_edge(rule.from, rule.to) {
+        // a build-dependency serves only the build script, never the crate's own code
+        if deps.contains(rule.from) && !deps.has_edge(rule.from, rule.to, DepKind::Normal) {
             found.add(
                 RuleKind::MissingDependency {
                     from: rule.from,
@@ -661,7 +669,7 @@ fn check_edges(deps: &WorkspaceDeps, found: &mut Found) {
                 },
                 Location::Crate(rule.from.to_owned()),
                 None,
-                format!("has no production dependency on {}: {}", rule.to, rule.why),
+                format!("has no normal dependency on {}: {}", rule.to, rule.why),
             );
         }
     }
@@ -731,7 +739,20 @@ fn check_retired(root: &Path, found: &mut Found) {
                 );
             }
         }
-        for crate_root in crate_roots(&src) {
+        let roots = crate_roots(&src);
+        if roots.is_empty() {
+            found.at_path(
+                RuleKind::MissingSource,
+                &rel(root, &src),
+                None,
+                format!(
+                    "has no lib.rs or main.rs, so the retired {} module rule reads nothing; \
+                     update RETIRED_MODULES in xtask/src/arch.rs if the crate moved",
+                    retired.module
+                ),
+            );
+        }
+        for crate_root in roots {
             let Some((_, file)) = parse(root, &crate_root, found) else {
                 continue;
             };
@@ -840,6 +861,10 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
+    fn push(&mut self, key: &Path, ts: TokenStream) {
+        self.out.entry(key.to_path_buf()).or_default().push(ts);
+    }
+
     fn file(&mut self, path: &Path, is_root: bool) {
         if !self.seen.insert(path.to_path_buf()) {
             return;
@@ -847,6 +872,9 @@ impl Walker<'_> {
         let Some((_, file)) = parse(self.root, path, self.found) else {
             return;
         };
+        if test_only(&file.attrs) {
+            return;
+        }
         let decl_dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
         let child_dir = child_dir_of(path, is_root);
         let key = rel(self.root, path);
@@ -871,13 +899,24 @@ impl Walker<'_> {
                         self.file(&file, false);
                     }
                 },
-                _ => self
-                    .out
-                    .entry(key.to_path_buf())
-                    .or_default()
-                    .push(item.to_token_stream()),
+                Item::Impl(imp) => {
+                    let mut imp = imp.clone();
+                    imp.items.retain(|i| !test_only(impl_item_attrs(i)));
+                    self.push(key, imp.to_token_stream());
+                }
+                _ => self.push(key, item.to_token_stream()),
             }
         }
+    }
+}
+
+fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+    match item {
+        ImplItem::Const(i) => &i.attrs,
+        ImplItem::Fn(i) => &i.attrs,
+        ImplItem::Type(i) => &i.attrs,
+        ImplItem::Macro(i) => &i.attrs,
+        _ => &[],
     }
 }
 
@@ -912,18 +951,32 @@ enum Tok {
     Close,
 }
 
-fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
-    for tt in ts {
-        match tt {
-            TokenTree::Ident(i) => out.push(Tok::Ident(i.to_string(), i.span().start().line)),
+/// Flattens `ts`; with `code_only`, leaves out attributes, doc comments included, whose
+/// literals are not code
+fn flatten(ts: TokenStream, out: &mut Vec<Tok>, code_only: bool) {
+    let trees: Vec<TokenTree> = ts.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if code_only && matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == '#') {
+            let inner = matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+            let at = i + 1 + usize::from(inner);
+            if matches!(trees.get(at), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket)
+            {
+                i = at + 1;
+                continue;
+            }
+        }
+        match &trees[i] {
+            TokenTree::Ident(id) => out.push(Tok::Ident(id.to_string(), id.span().start().line)),
             TokenTree::Punct(p) => out.push(Tok::Punct(p.as_char(), p.spacing())),
             TokenTree::Literal(l) => out.push(Tok::Lit(l.to_string(), l.span().start().line)),
             TokenTree::Group(g) => {
                 out.push(Tok::Open(g.delimiter()));
-                flatten(g.stream(), out);
+                flatten(g.stream(), out, code_only);
                 out.push(Tok::Close);
             }
         }
+        i += 1;
     }
 }
 
@@ -1000,7 +1053,7 @@ fn check_backends(root: &Path, found: &mut Found) {
         for (path, streams) in production_tokens(root, &src, found) {
             let mut toks = Vec::new();
             for ts in streams {
-                flatten(ts, &mut toks);
+                flatten(ts, &mut toks, true);
             }
             scan_backend(&path, &toks, found);
         }
@@ -1047,12 +1100,131 @@ fn scan_backend(path: &Path, toks: &[Tok], found: &mut Found) {
     }
 }
 
+/// A module of the generator crate, as its path from the crate root
+type ModPath = Vec<String>;
+
 /// A type the generator defines, for finding what a compiled model holds
 struct TypeDef {
-    path: PathBuf,
+    name: String,
+    module: ModPath,
+    file: PathBuf,
     line: usize,
-    /// Every name its fields' types mention
-    mentions: BTreeSet<String>,
+    /// Each type path its fields name, as written in `module`, generic arguments apart
+    mentions: Vec<Vec<String>>,
+}
+
+/// The names a module's `use` declarations bring in, as written there
+#[derive(Default)]
+struct Imports {
+    named: BTreeMap<String, Vec<String>>,
+    globs: Vec<Vec<String>>,
+}
+
+/// The generator's modules, type definitions and imports, for resolving the types a
+/// compiled model holds by module rather than by bare name
+#[derive(Default)]
+struct GenIndex {
+    defs: Vec<TypeDef>,
+    by_path: BTreeMap<(ModPath, String), Vec<usize>>,
+    by_name: BTreeMap<String, Vec<usize>>,
+    modules: BTreeSet<ModPath>,
+    imports: BTreeMap<ModPath, Imports>,
+}
+
+/// How deep a chain of imports and re-exports resolution follows
+const RESOLVE_DEPTH: usize = 16;
+
+impl GenIndex {
+    fn define(&mut self, def: TypeDef) {
+        let id = self.defs.len();
+        self.by_path
+            .entry((def.module.clone(), def.name.clone()))
+            .or_default()
+            .push(id);
+        self.by_name.entry(def.name.clone()).or_default().push(id);
+        self.defs.push(def);
+    }
+
+    /// `segs`, written in `module`, as a path from the crate root; None for a path into
+    /// another crate
+    fn absolute(&self, module: &[String], segs: &[String], depth: usize) -> Option<Vec<String>> {
+        let (first, rest) = segs.split_first()?;
+        match first.as_str() {
+            "crate" => Some(rest.to_vec()),
+            "self" => Some([module, rest].concat()),
+            "super" => {
+                let (_, parent) = module.split_last()?;
+                if rest.first().is_some_and(|r| r == "super") {
+                    self.absolute(parent, rest, depth)
+                } else {
+                    Some([parent, rest].concat())
+                }
+            }
+            _ => {
+                let child = [module, std::slice::from_ref(first)].concat();
+                if self.modules.contains(&child) {
+                    return Some([module, segs].concat());
+                }
+                if depth < RESOLVE_DEPTH
+                    && let Some(target) = self.imports.get(module).and_then(|i| i.named.get(first))
+                {
+                    return self.absolute(module, &[target.as_slice(), rest].concat(), depth + 1);
+                }
+                self.modules
+                    .contains(std::slice::from_ref(first))
+                    .then(|| segs.to_vec())
+            }
+        }
+    }
+
+    /// The definitions `segs`, written in `module`, names
+    fn resolve(&self, module: &[String], segs: &[String], depth: usize) -> Vec<usize> {
+        if depth >= RESOLVE_DEPTH {
+            return Vec::new();
+        }
+        let found = match segs {
+            [name] => self.lookup(module, name, depth),
+            _ => match self.absolute(module, segs, depth) {
+                Some(abs) => match abs.split_last() {
+                    Some((name, at)) => self.lookup(at, name, depth),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            },
+        };
+        if !found.is_empty() {
+            return found;
+        }
+        // a name the walk cannot place (a macro's import, a prelude the module builds) still
+        // resolves when the crate defines exactly one type of that name
+        match (segs, segs.last().and_then(|n| self.by_name.get(n))) {
+            ([_], Some(ids)) if ids.len() == 1 => ids.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The definitions of `name` in, or imported into, `module`
+    fn lookup(&self, module: &[String], name: &str, depth: usize) -> Vec<usize> {
+        if depth >= RESOLVE_DEPTH {
+            return Vec::new();
+        }
+        if let Some(ids) = self.by_path.get(&(module.to_vec(), name.to_owned())) {
+            return ids.clone();
+        }
+        let Some(imports) = self.imports.get(module) else {
+            return Vec::new();
+        };
+        if let Some(target) = imports.named.get(name) {
+            return self.resolve(module, target, depth + 1);
+        }
+        let mut out = Vec::new();
+        for glob in &imports.globs {
+            if let Some(at) = self.absolute(module, glob, depth + 1) {
+                out.extend(self.lookup(&at, name, depth + 1));
+            }
+        }
+        out
+    }
 }
 
 fn check_gen(root: &Path, found: &mut Found) {
@@ -1079,7 +1251,14 @@ fn check_gen(root: &Path, found: &mut Found) {
         return;
     }
     files.sort();
-    let mut types: BTreeMap<String, Vec<TypeDef>> = BTreeMap::new();
+    let mut index = GenIndex::default();
+    for path in &files {
+        let module = file_module(&src, path);
+        // every ancestor is a module too, whether or not it has a file of its own
+        for n in 0..=module.len() {
+            index.modules.insert(module[..n].to_vec());
+        }
+    }
     for path in files {
         let key = rel(root, &path);
         let Some((text, file)) = parse(root, &path, found) else {
@@ -1089,7 +1268,7 @@ fn check_gen(root: &Path, found: &mut Found) {
         match TokenStream::from_str(&text) {
             Ok(ts) => {
                 let mut toks = Vec::new();
-                flatten(ts, &mut toks);
+                flatten(ts, &mut toks, false);
                 scan_gen_tokens(&key, &toks, found);
             }
             Err(e) => found.at_path(
@@ -1099,10 +1278,10 @@ fn check_gen(root: &Path, found: &mut Found) {
                 format!("does not lex: {e}"),
             ),
         }
-        let in_temp = module_name(&path) == Some("temp");
-        scan_gen_items(&key, &file.items, in_temp, &mut types, found);
+        let module = file_module(&src, &path);
+        scan_gen_items(&key, &module, &file.items, &mut index, found);
     }
-    check_context_in_model(&types, found);
+    check_context_in_model(&index, found);
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -1117,12 +1296,22 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The module a file defines, by its name: `a/b.rs` and `a/b/mod.rs` both define `b`
-fn module_name(path: &Path) -> Option<&str> {
-    match path.file_stem()?.to_str()? {
-        "mod" => path.parent()?.file_name()?.to_str(),
-        stem => Some(stem),
+/// The module the file at `path` under `src` defines: `a/b.rs` and `a/b/mod.rs` are
+/// `a::b`, and the crate roots are the root
+fn file_module(src: &Path, path: &Path) -> ModPath {
+    let mut module: ModPath = path
+        .strip_prefix(src)
+        .unwrap_or(path)
+        .with_extension("")
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if module.last().is_some_and(|m| m == "mod")
+        || (module.len() == 1 && (module[0] == "lib" || module[0] == "main"))
+    {
+        module.pop();
     }
+    module
 }
 
 fn scan_gen_tokens(path: &Path, toks: &[Tok], found: &mut Found) {
@@ -1159,40 +1348,114 @@ fn scan_gen_tokens(path: &Path, toks: &[Tok], found: &mut Found) {
     }
 }
 
+/// The type paths in `ts`, each as its segment names, with generic arguments as paths of
+/// their own: `Vec<crate::stage::Slot>` is `Vec` and `crate::stage::Slot`
+fn type_paths(ts: TokenStream) -> Vec<Vec<String>> {
+    let mut toks = Vec::new();
+    flatten(ts, &mut toks, true);
+    let mut paths = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut joined = false;
+    let mut i = 0;
+    while i < toks.len() {
+        if let Tok::Ident(name, _) = &toks[i] {
+            if !joined && !cur.is_empty() {
+                paths.push(std::mem::take(&mut cur));
+            }
+            cur.push(name.clone());
+            joined = false;
+            i += 1;
+        } else if !cur.is_empty() && path_sep_at(&toks, i) {
+            joined = true;
+            i += 2;
+        } else {
+            if !cur.is_empty() {
+                paths.push(std::mem::take(&mut cur));
+            }
+            joined = false;
+            i += 1;
+        }
+    }
+    if !cur.is_empty() {
+        paths.push(cur);
+    }
+    paths
+}
+
+fn fields_paths(fields: &Fields) -> Vec<Vec<String>> {
+    fields
+        .iter()
+        .flat_map(|f| type_paths(f.ty.to_token_stream()))
+        .collect()
+}
+
+/// Records what `tree`, under the path `prefix`, brings into a module
+fn collect_use(tree: &UseTree, prefix: &mut Vec<String>, imports: &mut Imports) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use(&p.tree, prefix, imports);
+            prefix.pop();
+        }
+        UseTree::Name(n) if n.ident == "self" => {
+            if let Some(last) = prefix.last() {
+                imports.named.insert(last.clone(), prefix.clone());
+            }
+        }
+        UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            imports
+                .named
+                .insert(name.clone(), [prefix.as_slice(), &[name]].concat());
+        }
+        UseTree::Rename(r) => {
+            let target = if r.ident == "self" {
+                prefix.clone()
+            } else {
+                [prefix.as_slice(), &[r.ident.to_string()]].concat()
+            };
+            imports.named.insert(r.rename.to_string(), target);
+        }
+        UseTree::Glob(_) => imports.globs.push(prefix.clone()),
+        UseTree::Group(g) => g.items.iter().for_each(|t| collect_use(t, prefix, imports)),
+    }
+}
+
+/// Whether a signature takes text: a `str` or `String` anywhere in its inputs, generics or
+/// where clause, whatever the wrapper or bound
+fn takes_text(sig: &syn::Signature) -> bool {
+    let mut ts = sig.inputs.to_token_stream();
+    ts.extend(sig.generics.params.to_token_stream());
+    ts.extend(sig.generics.where_clause.to_token_stream());
+    type_paths(ts)
+        .iter()
+        .flatten()
+        .any(|seg| seg == "str" || seg == "String")
+}
+
 fn scan_gen_items(
     path: &Path,
+    module: &[String],
     items: &[Item],
-    in_temp: bool,
-    types: &mut BTreeMap<String, Vec<TypeDef>>,
+    index: &mut GenIndex,
     found: &mut Found,
 ) {
-    let define = |types: &mut BTreeMap<String, Vec<TypeDef>>,
-                  name: String,
-                  line: usize,
-                  mentions: BTreeSet<String>| {
-        types.entry(name).or_default().push(TypeDef {
-            path: path.to_path_buf(),
-            line,
-            mentions,
-        })
+    let in_temp = module.iter().any(|m| m == "temp");
+    let def = |name: &syn::Ident, mentions: Vec<Vec<String>>| TypeDef {
+        name: name.to_string(),
+        module: module.to_vec(),
+        file: path.to_path_buf(),
+        line: name.span().start().line,
+        mentions,
     };
     let mut text_fns = Vec::new();
     for item in items {
         match item {
-            Item::Struct(s) => {
-                let mut mentions = BTreeSet::new();
-                fields_mention(&s.fields, &mut mentions);
-                define(
-                    types,
-                    s.ident.to_string(),
-                    s.ident.span().start().line,
-                    mentions,
-                );
-            }
+            Item::Struct(s) => index.define(def(&s.ident, fields_paths(&s.fields))),
             Item::Enum(e) => {
-                let mut mentions = BTreeSet::new();
+                let mut mentions = Vec::new();
                 for v in &e.variants {
-                    fields_mention(&v.fields, &mut mentions);
+                    mentions.extend(fields_paths(&v.fields));
                     if e.ident == "ExprKind" && v.ident == "Runtime" {
                         found.at_path(
                             RuleKind::LegacyMechanism(Legacy::RuntimeRustText),
@@ -1205,23 +1468,14 @@ fn scan_gen_items(
                         );
                     }
                 }
-                define(
-                    types,
-                    e.ident.to_string(),
-                    e.ident.span().start().line,
-                    mentions,
-                );
+                index.define(def(&e.ident, mentions));
             }
-            Item::Type(t) => {
-                let mut mentions = BTreeSet::new();
-                type_mentions(&t.ty, &mut mentions);
-                define(
-                    types,
-                    t.ident.to_string(),
-                    t.ident.span().start().line,
-                    mentions,
-                );
-            }
+            Item::Type(t) => index.define(def(&t.ident, type_paths(t.ty.to_token_stream()))),
+            Item::Use(u) => collect_use(
+                &u.tree,
+                &mut Vec::new(),
+                index.imports.entry(module.to_vec()).or_default(),
+            ),
             Item::Fn(f) if in_temp => text_fns.push(&f.sig),
             Item::Impl(imp) if in_temp => {
                 text_fns.extend(imp.items.iter().filter_map(|i| match i {
@@ -1231,94 +1485,25 @@ fn scan_gen_items(
             }
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    scan_gen_items(path, inner, in_temp || m.ident == "temp", types, found);
+                    let inner_module = [module, &[m.ident.to_string()]].concat();
+                    index.modules.insert(inner_module.clone());
+                    scan_gen_items(path, &inner_module, inner, index, found);
                 }
             }
             _ => {}
         }
     }
-    for sig in text_fns {
-        let takes_text = sig.inputs.iter().any(|arg| match arg {
-            FnArg::Typed(t) => {
-                let mut mentions = BTreeSet::new();
-                type_mentions(&t.ty, &mut mentions);
-                mentions.contains("str") || mentions.contains("String")
-            }
-            FnArg::Receiver(_) => false,
-        });
-        if takes_text {
-            found.at_path(
-                RuleKind::LegacyMechanism(Legacy::CodeTextScan),
-                path,
-                Some(sig.ident.span().start().line),
-                format!(
-                    "`{}` in the temp module takes code text: {}",
-                    sig.ident,
-                    Legacy::CodeTextScan.why()
-                ),
-            );
-        }
-    }
-}
-
-fn fields_mention(fields: &Fields, out: &mut BTreeSet<String>) {
-    for f in fields {
-        type_mentions(&f.ty, out);
-    }
-}
-
-/// Every path segment name `ty` mentions, generic arguments included
-fn type_mentions(ty: &Type, out: &mut BTreeSet<String>) {
-    match ty {
-        Type::Path(p) => {
-            if let Some(q) = &p.qself {
-                type_mentions(&q.ty, out);
-            }
-            path_mentions(&p.path, out);
-        }
-        Type::Reference(r) => type_mentions(&r.elem, out),
-        Type::Ptr(p) => type_mentions(&p.elem, out),
-        Type::Slice(s) => type_mentions(&s.elem, out),
-        Type::Array(a) => type_mentions(&a.elem, out),
-        Type::Paren(p) => type_mentions(&p.elem, out),
-        Type::Group(g) => type_mentions(&g.elem, out),
-        Type::Tuple(t) => t.elems.iter().for_each(|e| type_mentions(e, out)),
-        Type::TraitObject(t) => bounds_mention(t.bounds.iter(), out),
-        Type::ImplTrait(t) => bounds_mention(t.bounds.iter(), out),
-        _ => {}
-    }
-}
-
-fn bounds_mention<'b>(
-    bounds: impl Iterator<Item = &'b TypeParamBound>,
-    out: &mut BTreeSet<String>,
-) {
-    for b in bounds {
-        if let TypeParamBound::Trait(t) = b {
-            path_mentions(&t.path, out);
-        }
-    }
-}
-
-fn path_mentions(path: &syn::Path, out: &mut BTreeSet<String>) {
-    for seg in &path.segments {
-        out.insert(seg.ident.to_string());
-        match &seg.arguments {
-            PathArguments::AngleBracketed(a) => {
-                for arg in &a.args {
-                    if let GenericArgument::Type(t) = arg {
-                        type_mentions(t, out);
-                    }
-                }
-            }
-            PathArguments::Parenthesized(p) => {
-                p.inputs.iter().for_each(|t| type_mentions(t, out));
-                if let syn::ReturnType::Type(_, t) = &p.output {
-                    type_mentions(t, out);
-                }
-            }
-            PathArguments::None => {}
-        }
+    for sig in text_fns.into_iter().filter(|s| takes_text(s)) {
+        found.at_path(
+            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
+            path,
+            Some(sig.ident.span().start().line),
+            format!(
+                "`{}` in the temp module takes code text: {}",
+                sig.ident,
+                Legacy::CodeTextScan.why()
+            ),
+        );
     }
 }
 
@@ -1332,52 +1517,55 @@ fn is_model(name: &str) -> bool {
     name.ends_with("Model") || name.ends_with("Slot")
 }
 
-fn check_context_in_model(types: &BTreeMap<String, Vec<TypeDef>>, found: &mut Found) {
-    for (name, defs) in types.iter().filter(|(n, _)| is_model(n)) {
-        for def in defs {
-            if let Some(chain) = context_chain(name, def, types) {
-                found.at_path(
-                    RuleKind::LegacyMechanism(Legacy::ContextInModel),
-                    &def.path,
-                    Some(def.line),
-                    format!(
-                        "`{name}` holds a staging context through {}: {}",
-                        chain.join(" -> "),
-                        Legacy::ContextInModel.why()
-                    ),
-                );
-            }
+fn check_context_in_model(index: &GenIndex, found: &mut Found) {
+    for (id, def) in index.defs.iter().enumerate() {
+        if !is_model(&def.name) {
+            continue;
+        }
+        if let Some(chain) = context_chain(id, index) {
+            found.at_path(
+                RuleKind::LegacyMechanism(Legacy::ContextInModel),
+                &def.file,
+                Some(def.line),
+                format!(
+                    "`{}` holds a staging context through {}: {}",
+                    def.name,
+                    chain.join(" -> "),
+                    Legacy::ContextInModel.why()
+                ),
+            );
         }
     }
 }
 
-/// The shortest chain of generator types from `def` to a context type it holds
-fn context_chain(
-    name: &str,
-    def: &TypeDef,
-    types: &BTreeMap<String, Vec<TypeDef>>,
-) -> Option<Vec<String>> {
-    let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut seen = BTreeSet::from([name]);
-    let mut queue: VecDeque<(&str, &BTreeSet<String>)> = VecDeque::from([(name, &def.mentions)]);
-    while let Some((at, mentions)) = queue.pop_front() {
-        for m in mentions {
-            if !seen.insert(m.as_str()) {
-                continue;
-            }
-            parent.insert(m, at);
-            if is_context(m) {
-                let mut chain = vec![m.clone()];
-                let mut cur = m.as_str();
-                while let Some(&p) = parent.get(cur) {
-                    chain.push(p.to_owned());
-                    cur = p;
-                }
-                chain.reverse();
+/// The shortest chain of generator types from the definition `start` to a context type it
+/// holds, each type resolved in the module that names it
+fn context_chain(start: usize, index: &GenIndex) -> Option<Vec<String>> {
+    let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut seen = BTreeSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    let chain_to = |mut at: usize, parent: &BTreeMap<usize, usize>| {
+        let mut chain = vec![index.defs[at].name.clone()];
+        while let Some(&p) = parent.get(&at) {
+            chain.push(index.defs[p].name.clone());
+            at = p;
+        }
+        chain.reverse();
+        chain
+    };
+    while let Some(at) = queue.pop_front() {
+        let def = &index.defs[at];
+        for mention in &def.mentions {
+            if let Some(last) = mention.last().filter(|n| is_context(n)) {
+                let mut chain = chain_to(at, &parent);
+                chain.push(last.clone());
                 return Some(chain);
             }
-            for d in types.get(m).into_iter().flatten() {
-                queue.push_back((m, &d.mentions));
+            for next in index.resolve(&def.module, mention, 0) {
+                if seen.insert(next) {
+                    parent.insert(next, at);
+                    queue.push_back(next);
+                }
             }
         }
     }
@@ -1622,7 +1810,10 @@ mod tests {
         // a dev-dependency does not make the arena use warpspec-value's values
         deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Dev);
         assert_eq!(f.check(&deps).kinds(), expected);
+        // nor does a build-dependency, which only the build script sees
         deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Build);
+        assert_eq!(f.check(&deps).kinds(), expected);
+        deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Normal);
         assert!(f.check(&deps).is_clean());
     }
 
@@ -1986,6 +2177,176 @@ mod tests {
         );
     }
 
+    #[test]
+    fn context_resolution_follows_modules_not_bare_names() {
+        // two `Walk`s: the model holds the fieldless one, another module's holds a context
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "use crate::stage::dynv;\n\
+             pub struct Slot { pub label: String, pub fold: dynv::Fold }\n\
+             pub struct Model { pub slots: Vec<Slot> }\n",
+        );
+        f.append("crates/gen/src/stage.rs", "pub mod dynv;\npub mod act;\n");
+        f.write(
+            "crates/gen/src/stage/dynv.rs",
+            "pub struct Fold { pub walk: Walk }\npub enum Walk { InOrder, Reverse }\n",
+        );
+        f.write(
+            "crates/gen/src/stage/act.rs",
+            "pub struct Walk<'a> { pub done: Vec<super::Cx>, pub at: &'a str }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+
+        // the same shape reaching the context-holding `Walk` through `super::`, a re-export
+        // and a glob import fails, with the chain it took
+        for (model, dynv) in [
+            (
+                "pub struct Slot { pub fold: crate::stage::dynv::Fold }\n",
+                "pub struct Fold { pub walk: super::act::Walk<'static> }\n",
+            ),
+            (
+                "use crate::stage::dynv::Fold;\npub struct Slot { pub fold: Fold }\n",
+                "pub use super::act::Walk;\npub struct Fold { pub walk: Walk<'static> }\n",
+            ),
+            (
+                "use crate::stage::dynv::*;\npub struct Slot { pub fold: Fold }\n",
+                "use super::act::*;\npub struct Fold { pub walk: Option<Box<Walk<'static>>> }\n",
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.write("crates/gen/src/model.rs", model);
+            f.append("crates/gen/src/stage.rs", "pub mod dynv;\npub mod act;\n");
+            f.write("crates/gen/src/stage/dynv.rs", dynv);
+            f.write(
+                "crates/gen/src/stage/act.rs",
+                "pub struct Walk<'a> { pub done: Vec<super::Cx>, pub at: &'a str }\n",
+            );
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                legacy(Legacy::ContextInModel),
+                "{model}{dynv}"
+            );
+            assert!(
+                report.violations()[0]
+                    .reason
+                    .contains("through Slot -> Fold -> Walk -> Cx:"),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_in_fn_pointers_and_associated_types_fails() {
+        for field in [
+            "pub run: fn(&mut crate::stage::Cx) -> u32",
+            "pub walks: Box<dyn Iterator<Item = crate::stage::Cx>>",
+            "pub table: Vec<(u32, [crate::stage::Cx; 2])>",
+        ] {
+            let f = Fixture::clean();
+            f.append(
+                "crates/gen/src/model.rs",
+                &format!("pub struct LiveSlot {{ {field} }}\n"),
+            );
+            assert_eq!(f.kinds(), legacy(Legacy::ContextInModel), "{field}");
+        }
+    }
+
+    #[test]
+    fn temp_submodules_and_text_bounds_fail() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/stage/temp.rs",
+            "pub mod scan;\npub struct Temp(pub usize);\n",
+        );
+        f.write(
+            "crates/gen/src/stage/temp/scan.rs",
+            "pub fn find(code: &str) -> usize { code.len() }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), legacy(Legacy::CodeTextScan));
+        assert_eq!(
+            report.violations()[0].at,
+            Location::Path(PathBuf::from("crates/gen/src/stage/temp/scan.rs"))
+        );
+
+        for helper in [
+            "pub fn refs<S: AsRef<str>>(code: S) -> usize { code.as_ref().len() }",
+            "pub fn refs<S>(code: S) -> usize where S: Into<String> { code.into().len() }",
+            "pub fn walk(f: fn(&str) -> usize) -> usize { f(\"\") }",
+        ] {
+            let f = Fixture::clean();
+            f.append("crates/gen/src/stage/temp.rs", helper);
+            assert_eq!(f.kinds(), legacy(Legacy::CodeTextScan), "{helper}");
+        }
+    }
+
+    #[test]
+    fn backend_test_methods_and_attributes_are_not_production_code() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/cranelift/src/run.rs",
+            r#"
+            /// build
+            #[doc = "enabled"]
+            #[cfg(feature = "fault")]
+            pub struct Kernel;
+            impl Kernel {
+                #[cfg(test)]
+                fn walk(m: &Module) { let _ = (m.func("build"), OUTCOME_MASK); }
+                pub fn run(&self) {}
+            }
+            "#,
+        );
+        f.write(
+            "crates/ptx/src/run.rs",
+            "#![cfg(test)]\nfn walk(m: &Module) { m.func(\"pruned\"); }\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
+
+        // the same method outside the test cfg is a walker
+        let f = Fixture::clean();
+        f.append(
+            "crates/cranelift/src/run.rs",
+            "pub struct Kernel;\nimpl Kernel {\n    fn walk(m: &Module) { m.func(\"build\"); }\n}\n",
+        );
+        assert_eq!(f.kinds(), only(RuleKind::BackendSlotWalk { slot: "build" }));
+    }
+
+    #[test]
+    fn retired_module_rule_fails_when_its_crate_is_gone() {
+        let f = Fixture::clean();
+        fs::remove_dir_all(f.root().join("crates/intern")).unwrap();
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), only(RuleKind::MissingSource));
+        assert_eq!(
+            report.violations()[0].at,
+            Location::Path(PathBuf::from("crates/intern/src"))
+        );
+    }
+
+    #[test]
+    fn each_line_keeps_its_own_reason() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/model.rs",
+            "pub struct Slot { pub cx: crate::stage::Cx }\n\
+             pub struct Model { pub slots: Vec<Slot> }\n",
+        );
+        let report = f.check(&clean_deps());
+        let v = &report.violations()[0];
+        assert_eq!(v.lines, vec![1, 2]);
+        // line 1 is the slot, so the reason shown with it is the slot's
+        assert!(
+            v.reason
+                .starts_with("`Slot` holds a staging context through Slot -> Cx:"),
+            "{v}"
+        );
+    }
+
     /// The checkout the compiler refactor starts from, with the legacy owners still in place
     const PRE_REFACTOR: &str = "4c13b671";
 
@@ -2099,13 +2460,11 @@ mod tests {
                 PathBuf::from("crates/ptx/src/trace.rs"),
             ])
         );
-        // `RtModel` reaches the context through `ExprKind::Runtime`'s operations
+        // `RtModel` names `operand::Node` and `dynv::Walk`, not the `expr::Node` and
+        // `act::Walk` that hold a context, so only the slot's own `cx` counts
         assert_eq!(
             places(RuleKind::LegacyMechanism(Legacy::ContextInModel)),
-            BTreeSet::from([
-                PathBuf::from("crates/gen/src/model.rs"),
-                PathBuf::from("crates/gen/src/rt.rs"),
-            ])
+            BTreeSet::from([PathBuf::from("crates/gen/src/model.rs")])
         );
     }
 }
