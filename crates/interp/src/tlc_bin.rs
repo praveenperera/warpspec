@@ -2,7 +2,7 @@
 //! plus pure-Rust RFC 1952 gzip (RFC 1951 deflate/inflate) for `IOUtils!IOSerialize` and
 //! `IOUtils!IODeserialize`.
 
-use warpspec_value::{LazySet, RecordForm};
+use warpspec_tlc_value::{LazySet, RecordForm};
 
 use crate::error::{Fault, R};
 use crate::value::{Budget, Dom, Interner, Lazy, Value};

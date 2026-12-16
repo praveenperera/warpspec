@@ -1,8 +1,9 @@
 //! Operator results that depend on the TLC class, order or forcing boundary
-use warpspec_value::{
-    Budget, Dom, Fault, Interner, Items, Lazy, Normalization, Origin, RuntimeClass as Class,
-    SetSource, Value, Value::Int, bags, cmp, eq, formats, member, module_argument, stdlib, tlc_ext,
+use warpspec_tlc_value::{
+    Budget, Dom, Interner, Items, Lazy, Normalization, Origin, RuntimeClass as Class, SetSource,
+    Value, Value::Int, bags, cmp, eq, formats, member, module_argument, stdlib, tlc_ext,
 };
+use warpspec_value::Fault;
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
 fn lazy(l: Lazy) -> Value {
@@ -479,8 +480,8 @@ fn subset_and_sequence_listings_preserve_order_and_remove_duplicates() {
         tlc_ext::to_trace(&states, B).unwrap(),
         tuple(vec![Int(12), Int(11)])
     );
-    assert!(warpspec_value::flat_comparable(&xs, &short));
-    assert!(!warpspec_value::flat_comparable(&Int(1), &Value::TRUE));
+    assert!(warpspec_tlc_value::flat_comparable(&xs, &short));
+    assert!(!warpspec_tlc_value::flat_comparable(&Int(1), &Value::TRUE));
 }
 
 #[test]
@@ -498,7 +499,7 @@ fn union_size_caches_a_listing_but_keeps_the_outer_class() {
 
 #[test]
 fn printing_sorts_integer_snapshots_and_equality_normalizes_aliases() {
-    use warpspec_value::flat_comparable;
+    use warpspec_tlc_value::flat_comparable;
     let f = graph(&[(3, 5), (1, 7)]);
     assert_eq!(f.to_tla_string(B).unwrap(), "(1 :> 7 @@ 3 :> 5)");
     assert_eq!(formats::to_json(&f, B).unwrap(), r#"{"1":7,"3":5}"#);
@@ -612,7 +613,7 @@ fn symbolic_membership_and_fingerprint_listing() {
         ]))
     );
     assert!(
-        warpspec_value::subseteq(
+        warpspec_tlc_value::subseteq(
             &lazy(Lazy::Interval(-100000000, 100000000)),
             &lazy(Lazy::Any),
             B
@@ -726,7 +727,8 @@ fn preallocated_results_and_enumerators_bypass_set_growth_limits() {
     );
 }
 
-use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
+use warpspec_tlc_value::{LazyEval, LazyFilterId, LazyFunId};
+use warpspec_value::R;
 struct Functions(Vec<Value>);
 impl LazyEval for Functions {
     fn fun_materialize(&self, id: LazyFunId) -> R<Value> {
@@ -737,7 +739,7 @@ impl LazyEval for Functions {
             ));
         }
         if id.0 == 4 {
-            warpspec_value::tlc_size(&self.fun_domain(id)?, B)?;
+            warpspec_tlc_value::tlc_size(&self.fun_domain(id)?, B)?;
         }
         self.0
             .get(id.0 as usize)
@@ -1057,7 +1059,7 @@ fn canonical_storage_never_publishes_comparison_side_effects() {
     assert!(!eq(&u, &model, B).unwrap());
     assert_eq!(u.normalization(), Normalization::Normalized);
     let held = Value::Lazy(Lazy::Held(Items::small(vec![Int(1)]), lhs.clone()).into());
-    warpspec_value::fingerprinted(&held);
+    warpspec_tlc_value::fingerprinted(&held);
     assert_eq!(lhs.normalization(), Normalization::Normalized);
     let invalid = lazy(Lazy::Union(set(vec![lazy(Lazy::Nat)])));
     assert!(matches!(invalid.to_tla_string(B), Err(Fault::Sourced(_))));
@@ -1070,7 +1072,7 @@ fn canonical_storage_never_publishes_comparison_side_effects() {
 
 #[test]
 fn json_obeys_the_value_memory_budget() {
-    use warpspec_value::{Gate, MemoryLimit};
+    use warpspec_tlc_value::{Gate, MemoryLimit};
     let i = Interner::default();
     let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
     let v = Value::Str(i.atom(&"x".repeat(128)));
@@ -1652,7 +1654,7 @@ fn csv_deep_normalizes_lambda_domains_and_permutation_bases() {
     let record = || formats::json_file_value(input, "input", &i, B).unwrap();
     let r = record();
     let subset = set(vec![r.clone()]);
-    let graph = warpspec_value::fun_sorted(
+    let graph = warpspec_tlc_value::fun_sorted(
         vec![(Value::empty_set(), Int(1)), (subset, Int(1))],
         Dom::Listed,
         B,
@@ -1851,7 +1853,7 @@ fn binary_union_copies_the_left_enumeration_before_listing_the_right() {
         let result = stdlib::cup(mixed.clone(), right, B).unwrap();
         assert!(member(&Int(1), &result, B).unwrap());
         assert_eq!(
-            warpspec_value::unsorted_enum(&result).unwrap().as_ref(),
+            warpspec_tlc_value::unsorted_enum(&result).unwrap().as_ref(),
             &[Int(1), Value::TRUE]
         );
     }
@@ -1931,7 +1933,7 @@ fn literal_membership_keeps_written_order_until_an_alias_forces_it() {
         );
         assert_eq!(stdlib::cardinality(&s, b).unwrap(), Int(3));
         assert_eq!(alias.normalization(), Normalization::Normalized);
-        assert_eq!(warpspec_value::set_enum_items(&alias).unwrap()[0], m1);
+        assert_eq!(warpspec_tlc_value::set_enum_items(&alias).unwrap()[0], m1);
         assert!(member(&m2, &alias, b).unwrap());
         assert!(member(&m1, &alias, b).unwrap());
         assert!(matches!(
@@ -1949,10 +1951,11 @@ fn literal_membership_keeps_written_order_until_an_alias_forces_it() {
 #[test]
 fn probing_a_set_does_not_publish_function_normalization() {
     let f = graph(&[(2, 2), (1, 1)]);
+    // a small graph built in its sorted order is normalized from the start
     let g = graph(&[(1, 1), (2, 2)]);
-    let s = set(vec![f.clone(), g.clone()]);
     assert_eq!(f.normalization(), Normalization::Insertion);
-    assert_eq!(g.normalization(), Normalization::Insertion);
+    assert_eq!(g.normalization(), Normalization::Normalized);
+    let s = set(vec![f.clone(), g.clone()]);
     assert_eq!(stdlib::cardinality(&s, B).unwrap(), Int(1));
 }
 
@@ -1971,13 +1974,18 @@ fn bag_to_set_checks_deferred_domain_faults_without_sorting_the_bag() {
     );
     let alpha = Value::Str(i.atom("alpha"));
     let zeta = Value::Str(i.atom("zeta"));
-    for (x, y) in [(alpha.clone(), zeta.clone()), (zeta.clone(), alpha.clone())] {
+    // keys built in their sorted order are normalized from the start, and the bag's
+    // conversion leaves keys built out of order as they were
+    for (x, y, built) in [
+        (alpha.clone(), zeta.clone(), Normalization::Normalized),
+        (zeta.clone(), alpha.clone(), Normalization::Insertion),
+    ] {
         let bag = combine(x.clone(), y.clone());
         assert_eq!(
             bags::bag_to_set(&bag, b).unwrap(),
             set(vec![alpha.clone(), zeta.clone()])
         );
-        assert_eq!(bag.normalization(), Normalization::Insertion);
+        assert_eq!(bag.normalization(), built);
         assert_eq!(keys(&bag), [x, y]);
     }
 }
@@ -2007,7 +2015,7 @@ fn membership_stops_before_normalizing_a_later_record() {
     let r1 = formats::json_file_value(r#"{"b":1,"a":2}"#, "r1", &i, B).unwrap();
     let r2 = formats::json_file_value(r#"{"b":9,"a":8}"#, "r2", &i, B).unwrap();
     let s = set(vec![r1.clone(), r2.clone()]);
-    assert!(warpspec_value::unsorted_error(&s, B).is_none());
+    assert!(warpspec_tlc_value::unsorted_error(&s, B).is_none());
     assert_eq!(s.normalization(), Normalization::Insertion);
     assert_eq!(r1.normalization(), Normalization::Insertion);
     for _ in 0..2 {
@@ -2097,7 +2105,7 @@ fn reverse_integer_sets_sort_and_deduplicate_at_scale() {
             .collect::<Vec<_>>()
     };
     let mut forced = descending();
-    warpspec_value::sort_dedup_with(&mut forced, B).unwrap();
+    warpspec_tlc_value::sort_dedup_with(&mut forced, B).unwrap();
     assert!(forced.iter().cloned().eq((0..n).map(Int)));
     let literal = Value::enumeration(descending(), B).unwrap();
     assert_eq!(literal.members(B).unwrap().as_ref(), forced.as_slice());
@@ -2118,7 +2126,7 @@ fn scalar_sort_respects_atom_order_and_model_types() {
     for other in [Value::Model(i.atom("Y_a")), lazy(Lazy::Any)] {
         let x = Value::Model(i.atom("X_z"));
         let mut xs = vec![x.clone(), other.clone()];
-        let result = warpspec_value::sort_dedup_with(&mut xs, B);
+        let result = warpspec_tlc_value::sort_dedup_with(&mut xs, B);
         if matches!(other, Value::Model(_)) {
             assert!(matches!(result, Err(Fault::Eval(_))));
         } else {
@@ -2178,7 +2186,7 @@ fn concrete_set_sort_keeps_the_first_domain_and_orders_compound_members() {
         tuple(vec![set(vec![f]).force(B).unwrap()])
     };
     let mut xs = (0..20000).rev().map(elem).collect::<Vec<_>>();
-    warpspec_value::sort_dedup_with(&mut xs, B).unwrap();
+    warpspec_tlc_value::sort_dedup_with(&mut xs, B).unwrap();
     assert!(xs.into_iter().eq((0..20000).map(elem)));
     let first = Value::Seq(Items::small(vec![Int(2)]), Dom::Listed);
     let s = set(vec![first, tuple(vec![Int(1)]), tuple(vec![Int(2)])]);
@@ -2310,7 +2318,7 @@ fn varying_shapes_sort_without_losing_clash_order() {
     let bad = Value::rec(vec![(i.atom("a"), Value::Str(i.atom("a")))], B).unwrap();
     let clash = set(vec![one.clone(), bad.clone()]);
     assert_eq!(
-        warpspec_value::unsorted_enum(&clash).unwrap().as_ref(),
+        warpspec_tlc_value::unsorted_enum(&clash).unwrap().as_ref(),
         &[one.clone(), bad.clone()]
     );
     assert_eq!(
@@ -2335,7 +2343,7 @@ fn singleton_model_updates_keep_written_order_until_fingerprinting() {
             written.push(b.clone());
         }
         assert_eq!(
-            warpspec_value::unsorted_enum(&union).unwrap().as_ref(),
+            warpspec_tlc_value::unsorted_enum(&union).unwrap().as_ref(),
             written
         );
         assert!(!member(&f, &union, budget).unwrap());

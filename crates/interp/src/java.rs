@@ -17,8 +17,8 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use warpspec_value::{RecordForm, draw::DrawCall};
-use warpspec_value::{bags, stdlib};
+use warpspec_tlc_value::{RecordForm, draw::DrawCall};
+use warpspec_tlc_value::{bags, stdlib};
 
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -32,8 +32,8 @@ use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
 use crate::{cbor, formats};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
-use warpspec_value::file::{self, FileWas, Update};
-use warpspec_value::memory::admit_hashmap_insert;
+use warpspec_tlc_value::file::{self, FileWas, Update};
+use warpspec_tlc_value::memory::admit_hashmap_insert;
 warpspec_abi::effect_io!();
 
 /// Whether a file operation still needs permission to change the world
@@ -668,7 +668,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Model(m.clone()))
             }
-            (Java::TlcModelValue, [v]) => Err(Fault::module_argument(
+            (Java::TlcModelValue, [v]) => Err(Value::module_fault(
                 v,
                 format!("TLCModelValue of a non-string {v}"),
             )),
@@ -703,7 +703,7 @@ impl<'p> Machine<'p> {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
                 }
-                let fp64 = warpspec_value::tlc_ext::ValueFp64::new(usize::from(
+                let fp64 = warpspec_tlc_value::tlc_ext::ValueFp64::new(usize::from(
                     self.prog.fp.unwrap_or(0),
                 ))?;
                 let fp = fp64.fingerprint(v, budget)?;
@@ -2358,7 +2358,7 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Fault::module_argument(
+        Err(Value::module_fault(
             &ce,
             format!("ToTrace: {ce} is not a TLC CounterExample"),
         ))
@@ -2377,8 +2377,10 @@ impl<'p> Machine<'p> {
 
     /// Randomization requires a finite EnumerableValue before it attempts a draw
     fn random_domain(&self, s: &Value) -> R<()> {
-        if !warpspec_value::tlc_enumerable(s) || !warpspec_value::finite_val(s, self.budget())? {
-            return Err(Fault::module_argument(
+        if !warpspec_tlc_value::tlc_enumerable(s)
+            || !warpspec_tlc_value::finite_val(s, self.budget())?
+        {
+            return Err(Value::module_fault(
                 s,
                 format!("Expected a finite enumerable set, got {s}"),
             ));
@@ -2392,7 +2394,7 @@ impl<'p> Machine<'p> {
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
-            return Err(Fault::module_argument(
+            return Err(Value::module_fault(
                 k,
                 format!("RandomSubset of {k}, which is no integer"),
             ));
@@ -2599,7 +2601,7 @@ impl<'p> Machine<'p> {
         // TLC checks both type and sign before moving to the next argument
         let natural = |arg: &Value| match arg {
             Value::Int(n @ 0..) => Ok(*n),
-            _ => Err(Fault::module_argument(
+            _ => Err(Value::module_fault(
                 arg,
                 format!("{op} expects a natural number, got {arg}"),
             )),
@@ -2642,7 +2644,7 @@ impl<'p> Machine<'p> {
         self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
-            return Err(Fault::module_argument(
+            return Err(Value::module_fault(
                 k,
                 format!("RandomSubsetSet of {k}, which is no integer"),
             ));
@@ -2651,7 +2653,7 @@ impl<'p> Machine<'p> {
             return Err(Fault::module(format!("RandomSubsetSet of {k} subsets")));
         }
         let Value::Str(ps) = p else {
-            return Err(Fault::module_argument(
+            return Err(Value::module_fault(
                 p,
                 format!("RandomSubsetSet probability {p} is not a string"),
             ));

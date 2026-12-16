@@ -59,21 +59,21 @@ pub fn describe(m: &Model) -> Result<desc::Layout, String> {
 /// A trace constant in TLC snapshot order, shared by the descriptor and generated decoder
 pub(crate) fn value(c: &Value) -> Val {
     match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Bool(b) => Val::Bool(*b),
         Value::Int(i) => Val::Int(*i),
         Value::Str(s) => Val::Str(s.to_string()),
         Value::Model(s) => Val::Model(s.to_string()),
         Value::Seq(xs, _) => Val::Seq(xs.iter().map(value).collect()),
         Value::Set(xs) => Val::Set(xs.iter().map(value).collect()),
-        Value::Rec(fs, warpspec_value::RecordForm::Record) => Val::Rec(
+        Value::Rec(fs, warpspec_tlc_value::RecordForm::Record) => Val::Rec(
             fs.snapshot_iter()
                 .map(|(n, x)| (n.to_string(), value(x)))
                 .collect(),
         ),
-        Value::Fun(_, _) | Value::Rec(_, warpspec_value::RecordForm::Function) => {
+        Value::Fun(_, _) | Value::Rec(_, warpspec_tlc_value::RecordForm::Function) => {
             let kv = c
-                .print_graph(warpspec_value::Budget::OUTSIDE_EVAL)
+                .print_graph(warpspec_tlc_value::Budget::OUTSIDE_EVAL)
                 .expect("a materialized graph")
                 .expect("a function");
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {

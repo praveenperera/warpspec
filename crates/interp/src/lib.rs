@@ -31,7 +31,7 @@ mod diag;
 mod early;
 mod error;
 mod eval;
-use warpspec_value::formats;
+use warpspec_tlc_value::formats;
 mod ir;
 mod java;
 mod level;
@@ -62,7 +62,7 @@ pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, 
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
-pub use warpspec_value::draw::DrawRecord;
+pub use warpspec_tlc_value::draw::DrawRecord;
 
 /// Values and name ranks a finalizer cannot infer from the specification
 #[derive(Clone, Debug, PartialEq, Eq)]

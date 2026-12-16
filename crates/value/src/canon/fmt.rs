@@ -4,31 +4,36 @@
 //! `[a |-> 1, b |-> 2]` for a record whose fields are all names ([`is_name`]), and
 //! `(k1 :> v1 @@ k2 :> v2)` for any other function, a record with a field such as `"node-1"`
 //! included. Members print in the store's order, which is TLC's
+//!
+//! A record prints as TLC prints the function on its field names (`FcnRcdValue`). TLC prints
+//! a `RecordValue` with a field that is no name, such as `node-1`, as `[node-1 |-> 1]`
+//! instead, so the boundary from TLC's object model admits a `RecordValue` only when every
+//! field is a name, where the two print alike
 
 use std::fmt::{self, Write};
 
-use super::{Node, Store};
+use super::{Node, Read};
 use crate::text::{is_name, write_str_lit};
 
 /// Whether a record of these fields prints with field names, as TLC prints a function on
 /// names
-pub fn prints_as_record<S: Store + ?Sized>(s: &S, fields: &[(S::Str, S::Child)]) -> bool {
+pub fn prints_as_record<S: Read + ?Sized>(s: &S, fields: &[(S::Str, S::Child)]) -> bool {
     fields.iter().all(|(n, _)| is_name(s.str_text(n)))
 }
 
 /// `v` as TLC prints it in a trace
-pub fn to_tlc_string<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> String {
+pub fn to_tlc_string<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> String {
     node_string(s, s.node(v))
 }
 
-pub(super) fn node_string<'s, S: Store + ?Sized>(s: &'s S, v: Node<'s, S>) -> String {
+pub(super) fn node_string<'s, S: Read + ?Sized>(s: &'s S, v: Node<'s, S>) -> String {
     let mut out = String::new();
     write_node(s, v, &mut out).expect("writing to a String never fails");
     out
 }
 
 /// Writes `v` as TLC prints it in a trace
-pub fn write_tlc<'s, S: Store + ?Sized>(
+pub fn write_tlc<'s, S: Read + ?Sized>(
     s: &'s S,
     v: S::Ref<'s>,
     out: &mut impl Write,
@@ -36,7 +41,7 @@ pub fn write_tlc<'s, S: Store + ?Sized>(
     write_node(s, s.node(v), out)
 }
 
-fn write_list<S: Store + ?Sized>(s: &S, xs: &[S::Child], out: &mut impl Write) -> fmt::Result {
+fn write_list<S: Read + ?Sized>(s: &S, xs: &[S::Child], out: &mut impl Write) -> fmt::Result {
     for (i, x) in xs.iter().enumerate() {
         if i > 0 {
             out.write_str(", ")?;
@@ -46,11 +51,7 @@ fn write_list<S: Store + ?Sized>(s: &S, xs: &[S::Child], out: &mut impl Write) -
     Ok(())
 }
 
-fn write_node<'s, S: Store + ?Sized>(
-    s: &'s S,
-    v: Node<'s, S>,
-    out: &mut impl Write,
-) -> fmt::Result {
+fn write_node<'s, S: Read + ?Sized>(s: &'s S, v: Node<'s, S>, out: &mut impl Write) -> fmt::Result {
     match v {
         Node::Bool(b) => out.write_str(if b { "TRUE" } else { "FALSE" }),
         Node::Int(i) => write!(out, "{i}"),

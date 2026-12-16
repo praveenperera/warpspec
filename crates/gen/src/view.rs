@@ -263,7 +263,7 @@ fn before<'s>(scope: &'s [Rc<Def>], n: &str) -> Option<(&'s Def, &'s [Rc<Def>])>
 fn normalized(v: &Value) -> Option<String> {
     fn ordered(v: &Value) -> bool {
         match v {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Rec(fs, _) => fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x)),
             Value::Seq(xs, _) | Value::Set(xs) => xs.iter().any(ordered),
             Value::Fun(kv, _) => kv.iter().any(|(k, x)| ordered(k) || ordered(x)),

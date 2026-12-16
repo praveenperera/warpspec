@@ -1,59 +1,13 @@
 [package]
 name = "warpspec-value"
-description = "Canonical TLC TLA+ value representation, ordering, equality, membership, lazy sets, and budgeted value construction"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
+description = "Canonical TLA+ values: checked construction, TLC's order on proven-comparable operands, operators and printing, with no dependencies"
+# spelled out rather than inherited from the workspace: `warpspec check` builds this crate
+# outside the workspace, under each runner's tree, from this very manifest
+version = "0.5.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/praveenperera/warpspec"
 # build.rs reports this package's source directory, from which the warpspec CLI's build script
 # embeds the canonical core that warpspec-intern, and so every runner, builds against
 links = "warpspec_value"
 build = "build.rs"
-
-[dependencies]
-serde = { version = "1", features = ["derive", "rc"], optional = true }
-warpspec-sema = { workspace = true, optional = true }
-warpspec-modules = { workspace = true, optional = true }
-serde_json = { version = "1", features = ["preserve_order"], optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[features]
-default = ["object-model"]
-# TLC's full runtime object model (`Value`, lazy sets, the standard modules, file and format
-# I/O) over the semantic front end. Without it the crate is only the canonical core
-# (`canon`, `error`, `integer`, `kind`, `text`), with no dependencies, which warpspec-intern
-# builds on inside each runner
-object-model = [
-    "dep:serde",
-    "dep:serde_json",
-    "dep:warpspec-sema",
-    "dep:warpspec-modules",
-    "dep:libc",
-]
-
-[dev-dependencies]
-tempfile = "3"
-
-# the integration tests drive the object model; the core alone builds and tests without them
-
-[[test]]
-name = "canon"
-required-features = ["object-model"]
-
-[[test]]
-name = "fault_provenance"
-required-features = ["object-model"]
-
-[[test]]
-name = "obligations"
-required-features = ["object-model"]
-
-[[test]]
-name = "order_agreement"
-required-features = ["object-model"]
-
-[[test]]
-name = "runtime"
-required-features = ["object-model"]

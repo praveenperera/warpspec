@@ -8,29 +8,40 @@
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
 
-use warpspec_value::canon::{self, Build, Node, ResourceStop, Store, ops};
+use warpspec_value::canon::{
+    self, Build, Node, Read, ResourceStop, Sealed, SortId, Sorts, Store, ops,
+};
 
-use crate::arena::InternArena;
+use crate::arena::{InternArena, Scalar};
 use crate::error::Rt;
 use crate::value::{ArenaVal, Handle, Key, ModelId, StrId};
 
-impl Store for InternArena {
+/// A node of the arena's form, as a [`Node`] of any store with the arena's parts: the arena
+/// itself, or a snapshot being restored
+pub(crate) fn node_of<'s, S>(v: &'s ArenaVal) -> Node<'s, S>
+where
+    S: Read<Child = Handle, Str = StrId, Model = ModelId> + ?Sized + 's,
+{
+    match v {
+        ArenaVal::Bool(b) => Node::Bool(*b),
+        ArenaVal::Int(i) => Node::Int(*i),
+        ArenaVal::Str(s) => Node::Str(s),
+        ArenaVal::Model(m) => Node::Model(m),
+        ArenaVal::Set(xs) => Node::Set(xs),
+        ArenaVal::Seq(xs) => Node::Seq(xs),
+        ArenaVal::Record(fs) => Node::Rec(fs),
+        ArenaVal::Func(kv) => Node::Fun(kv),
+    }
+}
+
+impl Read for InternArena {
     type Ref<'s> = Handle;
     type Child = Handle;
     type Str = StrId;
     type Model = ModelId;
 
     fn node(&self, v: Handle) -> Node<'_, Self> {
-        match self.get(v) {
-            ArenaVal::Bool(b) => Node::Bool(*b),
-            ArenaVal::Int(i) => Node::Int(*i),
-            ArenaVal::Str(s) => Node::Str(s),
-            ArenaVal::Model(m) => Node::Model(m),
-            ArenaVal::Set(xs) => Node::Set(xs),
-            ArenaVal::Seq(xs) => Node::Seq(xs),
-            ArenaVal::Record(fs) => Node::Rec(fs),
-            ArenaVal::Func(kv) => Node::Fun(kv),
-        }
+        node_of(self.get(v))
     }
 
     fn child(&self, c: &Handle) -> Handle {
@@ -58,16 +69,26 @@ impl Store for InternArena {
         InternArena::model_name(self, *m)
     }
 
-    fn str_cmp(&self, a: &StrId, b: &StrId) -> Ordering {
-        if a == b {
-            Ordering::Equal
-        } else {
-            self.str_rank(*a).cmp(&self.str_rank(*b))
-        }
+    fn str_rank(&self, s: &StrId) -> u32 {
+        InternArena::str_rank(self, *s)
     }
 
-    fn model_cmp(&self, a: &ModelId, b: &ModelId) -> Ordering {
-        self.model_rank(*a).cmp(&self.model_rank(*b))
+    fn model_rank(&self, m: &ModelId) -> u32 {
+        InternArena::model_rank(self, *m)
+    }
+}
+
+impl Store for InternArena {
+    fn sorts(&self) -> &Sorts {
+        &self.sorts
+    }
+
+    fn sort(&self, v: Handle) -> SortId {
+        self.node(v).sort
+    }
+
+    fn owns(&self, v: Handle) -> bool {
+        self.try_get(v).is_some()
     }
 }
 
@@ -81,33 +102,42 @@ impl Build for InternArena {
     }
 
     fn make_int(&self, i: i32) -> Result<Handle, ResourceStop> {
-        self.store_key(Key::Int(i))
+        self.store_atom(Scalar::Int(i))
     }
 
     fn make_str(&self, text: &str) -> Result<Handle, ResourceStop> {
         let id = self.store_str(text)?;
-        self.store_key(Key::Str(id))
+        self.store_atom(Scalar::Str(id))
     }
 
     fn make_field(&self, s: &StrId) -> Result<Handle, ResourceStop> {
-        self.store_key(Key::Str(*s))
+        self.store_atom(Scalar::Str(*s))
     }
 
-    fn make_set(&self, xs: &[Handle]) -> Result<Handle, ResourceStop> {
-        debug_assert!(canon::in_stored_order(self, xs.iter().copied()));
-        self.store_key(Key::Set(xs))
+    fn store_set(&self, xs: &[Handle], sort: SortId, _: Sealed) -> Result<Handle, ResourceStop> {
+        self.store_key(Key::Set(xs), sort)
     }
 
-    fn make_seq(&self, xs: &[Handle]) -> Result<Handle, ResourceStop> {
-        self.store_key(Key::Seq(xs))
+    fn store_seq(&self, xs: &[Handle], sort: SortId, _: Sealed) -> Result<Handle, ResourceStop> {
+        self.store_key(Key::Seq(xs), sort)
     }
 
-    fn make_rec(&self, fs: &[(StrId, Handle)]) -> Result<Handle, ResourceStop> {
-        self.store_key(Key::Record(fs))
+    fn store_rec(
+        &self,
+        fs: &[(StrId, Handle)],
+        sort: SortId,
+        _: Sealed,
+    ) -> Result<Handle, ResourceStop> {
+        self.store_key(Key::Record(fs), sort)
     }
 
-    fn make_fun(&self, kv: &[(Handle, Handle)]) -> Result<Handle, ResourceStop> {
-        self.store_key(Key::Func(kv))
+    fn store_fun(
+        &self,
+        kv: &[(Handle, Handle)],
+        sort: SortId,
+        _: Sealed,
+    ) -> Result<Handle, ResourceStop> {
+        self.store_key(Key::Func(kv), sort)
     }
 }
 
@@ -115,7 +145,7 @@ impl InternArena {
     /// The type of a typed model value: TLC types a name longer than two characters with `_`
     /// second, such as `a_1`, by its first character
     pub fn model_type(&self, m: ModelId) -> Option<char> {
-        Store::model_type(self, &m)
+        Read::model_type(self, &m)
     }
 
     /// TLC's order on two values (`compareTo`), which sorts sets and decides `CHOOSE`
@@ -222,7 +252,7 @@ impl InternArena {
 
     /// `x \in s`
     pub fn rt_mem(&self, x: Handle, s: Handle) -> Rt<bool> {
-        Ok(ops::mem(self, x, s)?)
+        ops::mem(self, x, s)
     }
 
     /// `a \cup b`
@@ -242,7 +272,7 @@ impl InternArena {
 
     /// `a \subseteq b`
     pub fn rt_is_subseteq(&self, a: Handle, b: Handle) -> Rt<bool> {
-        Ok(ops::is_subseteq(self, a, b)?)
+        ops::is_subseteq(self, a, b)
     }
 
     /// `Cardinality(s)`

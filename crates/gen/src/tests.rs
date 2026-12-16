@@ -1799,7 +1799,7 @@ fn assume_file_operators_write_once_and_read_their_writes() {
     let before = report.io.apply().unwrap();
     assert_eq!(
         before.files.get(&out),
-        Some(&warpspec_value::file::FileWas::Missing)
+        Some(&warpspec_tlc_value::file::FileWas::Missing)
     );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
     assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
@@ -2131,7 +2131,7 @@ fn draws_registers_and_paths_follow_tlc() {
     let before = report.io.apply().expect("the write goes ahead");
     assert_eq!(
         before.files.get(&bin),
-        Some(&warpspec_value::file::FileWas::Bytes(vec![0xff, 0xfe]))
+        Some(&warpspec_tlc_value::file::FileWas::Bytes(vec![0xff, 0xfe]))
     );
     assert_eq!(std::fs::read_to_string(&bin).unwrap(), "[1]");
     let _ = std::fs::remove_dir_all(&dir);

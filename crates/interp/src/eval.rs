@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use warpspec_sema::evaluation::DefinitionSlot;
-use warpspec_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
+use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 
 use crate::check::MemoryLimit;
 use crate::error::{Fault, R, TlcError};
@@ -2570,7 +2570,7 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
-        if single && warpspec_value::set_enum_items(&sets[0]).is_some() {
+        if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
             Value::fun(kv, dom, self.budget())
@@ -4711,7 +4711,7 @@ impl Members {
                     let v = s.get(si, budget)?.normalized(budget)?;
                     rec.push((a.clone(), v));
                 }
-                Value::Rec(budget.items(rec)?, warpspec_value::RecordForm::Record)
+                Value::Rec(budget.items(rec)?, warpspec_tlc_value::RecordForm::Record)
             }
             Self::Product { sets, .. } => {
                 let plen = sets.len();

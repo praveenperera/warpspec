@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-use warpspec_intern::{ArenaVal, InternArena, Perm, gm};
+use warpspec_intern::{ArenaVal, InternArena, Perm, Unanswered, gm};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet, Ty};
 
@@ -58,6 +58,12 @@ impl Arena {
     /// Restores a checkpoint's arena; fails once the model has used its own
     pub fn install(&self, bytes: &[u8]) -> Result<(), String> {
         self.model.install(bytes, |a| self.seed(a))
+    }
+
+    /// The first operation compiled code asked of the arena that got neither a value nor
+    /// TLC's error, which leaves the run with no verdict ([`gm::Model::unanswered`])
+    pub fn unanswered(&self) -> Option<&Unanswered> {
+        self.model.unanswered()
     }
 
     fn perms(&self) -> &[Perm] {

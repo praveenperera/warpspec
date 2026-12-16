@@ -1,6 +1,6 @@
 //! TLC's order, not storage order, lays out the graphs TLC searches
 use std::cmp::Ordering;
-use warpspec_value::{Budget, Dom, Interner, Items, LookupStrategy, Value, cmp, tlc_order};
+use warpspec_tlc_value::{Budget, Dom, Interner, Items, LookupStrategy, Value, cmp, tlc_order};
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
 
@@ -166,7 +166,7 @@ fn normalized_graph_finds_each_key_where_tlc_does() {
 #[test]
 fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
     use std::hash::{DefaultHasher, Hasher};
-    use warpspec_value::{DomainOrder, RecordForm};
+    use warpspec_tlc_value::{DomainOrder, RecordForm};
     fn digest(x: &Value) -> u64 {
         let mut h = DefaultHasher::new();
         x.hash_runtime_identity(&mut h);
@@ -218,7 +218,7 @@ fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
 /// insertion-order mutations without modifying any container in place
 #[test]
 fn immutable_order_refuses_observable_normalization() {
-    use warpspec_value::{DomainOrder, LINEAR_SEARCH_THRESHOLD};
+    use warpspec_tlc_value::{DomainOrder, LINEAR_SEARCH_THRESHOLD};
     let imm = B.immutable_order();
     let i = Interner::default();
     let rec = Value::rec(vec![(i.atom("a"), Value::Int(1))], B).unwrap();

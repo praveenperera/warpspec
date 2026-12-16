@@ -54,7 +54,10 @@
 //! `fingerprint_hi`, a second hash of the words `fingerprint` hashes, which `--fp128` pairs
 //! with it; an older model with its own `fingerprint` runs no `--fp128`. Version 18 appends
 //! `tlc_action_ids`, the ordered TLC action index for each generated slot. Version 19
-//! extends the runtime table with the effects TLC repeats during recovery
+//! extends the runtime table with the effects TLC repeats during recovery. Version 20 appends
+//! `unanswered` to the `intern` table, which says when an operation the model asked of its
+//! arena got neither a value nor TLC's error, so the runner gives no verdict for that run; a
+//! table of an older version with an `intern` table is refused
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
@@ -444,6 +447,12 @@ pub struct ModelIntern {
     /// Required: restores a snapshot `export` wrote, before the model first uses its arena;
     /// nonzero when it cannot, as once the model has used it
     pub install: Option<unsafe extern "C" fn(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32>,
+    /// Version 20, required: when an operation the model asked of its arena got neither a
+    /// value nor TLC's error, as when the arena could not prove TLC's answer or ran out of
+    /// room, writes why through `write` and returns 1; returns 0 when every operation was
+    /// answered. The model raised that failure as an error, so the runner reads this once the
+    /// search ends and gives no verdict when it returns 1
+    pub unanswered: Option<unsafe extern "C" fn(ctx: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32>,
 }
 
 /// The successors of one state, as `successors_batch` hands them over
@@ -636,23 +645,26 @@ fn current() -> &'static Loaded {
 struct InternFns {
     export: unsafe extern "C" fn(*mut c_void, WriteBytes, *mut c_void) -> u32,
     install: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> u32,
+    unanswered: unsafe extern "C" fn(*mut c_void, WriteBytes, *mut c_void) -> u32,
+}
+
+/// Collects what a `WriteBytes` callback writes into the `Vec<u8>` at `user`
+unsafe extern "C" fn write_vec(user: *mut c_void, bytes: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: `user` is the caller's Vec, and the ABI's write contract makes `bytes` `len`
+    // readable bytes
+    unsafe { (*user.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len)) };
 }
 
 /// `InternHooks::export` of an installed model whose states hold interned handles
 fn dynamic_export() -> Vec<u8> {
-    unsafe extern "C" fn write(user: *mut c_void, bytes: *const u8, len: usize) {
-        if len == 0 {
-            return;
-        }
-        // SAFETY: `user` is the Vec below, and the ABI's export contract makes `bytes` `len`
-        // readable bytes
-        unsafe { (*user.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len)) };
-    }
     let l = current();
     let i = l.intern.unwrap_or_else(|| fault(l, "a checkpoint asked for the arena of a model without one"));
     let mut out = Vec::new();
     // SAFETY: the ABI's export contract; `out` outlives the call
-    let status = unsafe { (i.export)(l.ctx, write, (&raw mut out).cast()) };
+    let status = unsafe { (i.export)(l.ctx, write_vec, (&raw mut out).cast()) };
     if status != 0 {
         fault(l, format_args!("intern.export failed with status {status}"));
     }
@@ -669,6 +681,24 @@ fn dynamic_install(bytes: &[u8]) -> std::result::Result<(), String> {
     match unsafe { (i.install)(l.ctx, bytes.as_ptr(), bytes.len()) } {
         0 => Ok(()),
         status => Err(format!("the model refused the checkpoint's interned values (status {status})")),
+    }
+}
+
+/// `InternHooks::unanswered` of an installed model whose states hold interned handles
+fn dynamic_unanswered() -> Option<String> {
+    unanswered_of(current())
+}
+
+/// Why an operation model `l` asked of its arena got neither a value nor TLC's error, as its
+/// `intern.unanswered` writes it
+fn unanswered_of(l: &Loaded) -> Option<String> {
+    let i = l.intern?;
+    let mut why = Vec::new();
+    // SAFETY: the ABI's unanswered contract; `why` outlives the call
+    match unsafe { (i.unanswered)(l.ctx, write_vec, (&raw mut why).cast()) } {
+        0 => None,
+        1 => Some(String::from_utf8_lossy(&why).into_owned()),
+        status => fault(l, format_args!("intern.unanswered returned {status}, which the ABI does not define")),
     }
 }
 
@@ -989,9 +1019,19 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         None
     } else {
         ensure!(vt.intern.is_aligned(), "the intern table's pointer is misaligned");
+        // the compiled code raises an operation its arena could not answer as an error, so
+        // a table that cannot say which ones were not TLC's errors has no verdict to give
+        ensure!(
+            version >= 20,
+            "a model built for ABI version {version} cannot say which operations its interned-value arena left unanswered; rebuild it for version 20"
+        );
         // SAFETY: the caller's contract
         let i = unsafe { *vt.intern };
-        Some(InternFns { export: i.export.ok_or_else(|| required("intern.export"))?, install: i.install.ok_or_else(|| required("intern.install"))? })
+        Some(InternFns {
+            export: i.export.ok_or_else(|| required("intern.export"))?,
+            install: i.install.ok_or_else(|| required("intern.install"))?,
+            unanswered: i.unanswered.ok_or_else(|| required("intern.unanswered"))?,
+        })
     };
     let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
     // SAFETY: the ABI's init contract; `init` outlives the call
@@ -1033,7 +1073,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         init_replay,
         pruned_checks: pruned.is_some(),
         live,
-        intern: intern.map(|_| crate::generated::InternHooks { export: dynamic_export, install: dynamic_install }),
+        intern: intern.map(|_| crate::generated::InternHooks { export: dynamic_export, install: dynamic_install, unanswered: dynamic_unanswered }),
         labels_each_copy: version >= 3,
     }));
 
@@ -2899,23 +2939,38 @@ mod tests {
         refuse(&|_, m| m.name = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "name is not UTF-8");
         assert!(unsafe { install(std::ptr::null(), None, ModelCode::Library(0)) }.is_err());
 
-        // version 7's intern table needs both callbacks, while a version 6 table's bytes end
-        // before it, so a stray pointer there is never read
-        let table = |export, install| &raw const *Box::leak(Box::new(ModelIntern { export, install }));
-        refuse(&|v, _| v.intern = table(None, Some(noop_install)), "the table has no intern.export callback");
-        refuse(&|v, _| v.intern = table(Some(noop_export), None), "the table has no intern.install callback");
-        let interned = |version: u32| {
+        // the intern table needs every callback, while a version 6 table's bytes end before
+        // it, so a stray pointer there is never read
+        let table = |export, install, unanswered| &raw const *Box::leak(Box::new(ModelIntern { export, install, unanswered }));
+        refuse(&|v, _| v.intern = table(None, Some(noop_install), Some(all_answered)), "the table has no intern.export callback");
+        refuse(&|v, _| v.intern = table(Some(noop_export), None, Some(all_answered)), "the table has no intern.install callback");
+        refuse(&|v, _| v.intern = table(Some(noop_export), Some(noop_install), None), "the table has no intern.unanswered callback");
+        // an older table with an arena cannot tell an unanswered operation from TLC's error
+        for version in [7, 19] {
+            refuse(
+                &|v, _| {
+                    v.abi_version = version;
+                    v.intern = table(Some(noop_export), Some(noop_install), Some(all_answered));
+                },
+                "cannot say which operations its interned-value arena left unanswered",
+            );
+        }
+        let interned = |version: u32, unanswered| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
             unsafe {
                 (*vt).abi_version = version;
-                (*vt).intern = if version < 7 { std::ptr::dangling() } else { table(Some(noop_export), Some(noop_install)) };
+                (*vt).intern = if version < 7 { std::ptr::dangling() } else { table(Some(noop_export), Some(noop_install), Some(unanswered)) };
             }
             // parsed, not installed, so no other test's model is replaced
             let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extras::default()) }.expect("a table");
-            (loaded.intern.is_some(), loaded.meta.intern.is_some())
+            (loaded.intern.is_some(), loaded.meta.intern.is_some(), unanswered_of(&loaded))
         };
-        assert_eq!(interned(6), (false, false));
-        assert_eq!(interned(7), (true, true));
+        assert_eq!(interned(6, all_answered), (false, false, None));
+        assert_eq!(interned(ABI_VERSION, all_answered), (true, true, None));
+        assert_eq!(
+            interned(ABI_VERSION, one_declined),
+            (true, true, Some("declined: x < y".to_string()))
+        );
 
         // version 11's table ends before `init_at`, so a stray slice there is never read, and
         // its start's effects all run before Init's first check; version 12 reads and
@@ -3009,6 +3064,17 @@ mod tests {
 
     unsafe extern "C" fn noop_install(_: *mut c_void, _: *const u8, _: usize) -> u32 {
         0
+    }
+
+    unsafe extern "C" fn all_answered(_: *mut c_void, _: WriteBytes, _: *mut c_void) -> u32 {
+        0
+    }
+
+    unsafe extern "C" fn one_declined(_: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32 {
+        let why = b"declined: x < y";
+        // SAFETY: the ABI's write contract: `why` is readable for the call
+        unsafe { write(user, why.as_ptr(), why.len()) };
+        1
     }
 
     unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {

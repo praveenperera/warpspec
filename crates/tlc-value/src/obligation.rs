@@ -20,9 +20,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{Fault, R, TlcError};
-use crate::kind::{Clash, Top, clash};
 use crate::val::{Budget, Value, finite_val, model_type, tlc_enumerable, tlc_is_empty};
+use warpspec_value::error::{Fault, R, TlcError};
+use warpspec_value::kind::{Clash, Top, clash};
 
 /// The next [`Site`] identity.
 static NEXT_SITE: AtomicU64 = AtomicU64::new(0);

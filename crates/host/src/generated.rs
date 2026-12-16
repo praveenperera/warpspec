@@ -825,6 +825,10 @@ pub struct InternHooks {
     pub export: fn() -> Vec<u8>,
     /// Restores a snapshot, which fails once the model has used its arena
     pub install: fn(&[u8]) -> Result<(), String>,
+    /// Why an operation the model asked of its arena got neither a value nor TLC's error.
+    /// The compiled code sees only that the operation failed and raises it as an error, so
+    /// a run that met one has no verdict of its own
+    pub unanswered: fn() -> Option<String>,
 }
 
 /// The code a model runs, as a checkpoint identifies it
@@ -1987,12 +1991,20 @@ macro_rules! dense_key_bits_of {
 macro_rules! intern_of {
     ($name:ident) => {{
         #[allow(dead_code)]
-        const INTERN_HOOKS: Option<(fn() -> Vec<u8>, fn(&[u8]) -> Result<(), String>)> = None;
+        const INTERN_HOOKS: Option<(
+            fn() -> Vec<u8>,
+            fn(&[u8]) -> Result<(), String>,
+            fn() -> Option<String>,
+        )> = None;
         {
             #[allow(unused_imports)]
             use $name::*;
             match INTERN_HOOKS {
-                Some((export, install)) => Some($crate::generated::InternHooks { export, install }),
+                Some((export, install, unanswered)) => Some($crate::generated::InternHooks {
+                    export,
+                    install,
+                    unanswered,
+                }),
                 None => None,
             }
         }
@@ -2530,9 +2542,42 @@ impl GenArgs {
     }
 }
 
+/// A driver's result, which a run whose arena left an operation unanswered gives up
+pub trait Answer {
+    /// The result of a run that met an operation its arena could neither answer nor raise
+    /// as TLC's error, `why`
+    fn unanswered(self, why: String) -> Self;
+}
+
+impl<T> Answer for Result<T> {
+    fn unanswered(self, why: String) -> Self {
+        // whatever the run found came after an operation whose failure the compiled code
+        // raised as an error TLC may not raise, so none of it is TLC's answer
+        Err(Report::new(crate::HostStop::unsettled(format!(
+            "the compiled model cannot settle TLC's answer: {why}"
+        ))))
+    }
+}
+
+/// `f`, given up once it ends if the model's arena left an operation unanswered
+/// ([`InternHooks::unanswered`])
+struct Settled<F>(F);
+
+impl<F: WithModel<Out: Answer>> WithModel for Settled<F> {
+    type Out = F::Out;
+
+    fn run<P: Spec>(self) -> F::Out {
+        let out = self.0.run::<P>();
+        match P::meta().intern.and_then(|intern| (intern.unanswered)()) {
+            Some(why) => out.unanswered(why),
+            None => out,
+        }
+    }
+}
+
 /// Runs `f` with the model `args` names, installing the model library first when it names
 /// one (`model_abi`)
-pub fn with_spec<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::Out> {
+pub fn with_spec<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
     #[cfg(feature = "dynamic")]
     if let Source::Library(path) = args.source() {
         crate::model_abi::load(path)?;
@@ -2543,10 +2588,11 @@ pub fn with_spec<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::O
 
 /// Runs `f` with the model `args` names on 64-bit fingerprints only, without compiling `f` for
 /// [`Wide`] (used by drivers like simulation and trace conformance that refuse `--fp128`)
-pub fn with_spec_64<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::Out> {
+pub fn with_spec_64<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
     if args.fp128 {
         return Err(fp128_refused("this command"));
     }
+    let f = Settled(f);
     #[cfg(feature = "dynamic")]
     if let Source::Library(path) = args.source() {
         crate::model_abi::load(path)?;
@@ -2576,7 +2622,8 @@ impl<F: WithModel> WithModel for Widened<F> {
 
 /// Runs `f` with the model `args` names: one `M` compiles in, or the installed model library
 /// at its width, keyed on 128-bit fingerprints under `--fp128`
-pub(crate) fn with_installed<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::Out> {
+pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
+    let f = Settled(f);
     match args.source() {
         Source::Compiled(m) if args.fp128 => M::with(m, Widened(f)),
         Source::Compiled(m) => M::with(m, f),

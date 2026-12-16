@@ -1,10 +1,11 @@
 //! File observations shared by the interpreter and generator replay
 
-use crate::{Fault, Gate, R};
+use crate::Gate;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use warpspec_value::{Fault, R};
 
 #[cfg(windows)]
 mod windows;

@@ -617,6 +617,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             Box::leak(Box::new(ModelIntern {
                 export: Some(intern_export),
                 install: Some(intern_install),
+                unanswered: Some(intern_unanswered),
             }))
         } else {
             std::ptr::null()
@@ -762,6 +763,20 @@ unsafe extern "C" fn intern_export(ctx: *mut c_void, write: WriteBytes, user: *m
     // SAFETY: the ABI's export contract; `bytes` outlives the call
     unsafe { write(user, bytes.as_ptr(), bytes.len()) };
     0
+}
+
+unsafe extern "C" fn intern_unanswered(
+    ctx: *mut c_void,
+    write: WriteBytes,
+    user: *mut c_void,
+) -> u32 {
+    let Some(why) = arena_of(ctx).unanswered() else {
+        return 0;
+    };
+    let why = why.to_string();
+    // SAFETY: the ABI's unanswered contract; `why` outlives the call
+    unsafe { write(user, why.as_ptr(), why.len()) };
+    1
 }
 
 unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32 {

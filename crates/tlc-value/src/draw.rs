@@ -1,9 +1,10 @@
 //! Startup random calls shared by the interpreter and replay evaluator
 
-use crate::{Budget, Fault, LISTED_SUBSET_BASE, Lazy, R, Value, is_unlisted, set_len};
+use crate::{Budget, Lazy, Value, is_unlisted, set_len};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use warpspec_value::{Fault, LISTED_SUBSET_BASE, R};
 
 /// A startup draw with its evaluated arguments and printed or parsed result
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

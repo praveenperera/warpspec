@@ -27,12 +27,13 @@ use std::rc::Rc;
 use warpspec_lir::ir::ArenaFn;
 use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole, PathEl};
-use warpspec_value::integer::{Division, floor_quotient, power};
-use warpspec_value::{
-    ArithmeticFault, Budget, Dom, DomainOrder, FcnDomain, FcnKind, FcnSpec, LookupStrategy,
-    RecordForm,
+use warpspec_tlc_value::{
+    Budget, Dom, DomainOrder, FcnDomain, FcnKind, FcnSpec, LookupStrategy, RecordForm,
 };
-use warpspec_value::{Carried, Fault, Obligation, ObligationSet, Site as ProofSite, TlcError};
+use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site as ProofSite};
+use warpspec_value::ArithmeticFault;
+use warpspec_value::integer::{Division, floor_quotient, power};
+use warpspec_value::{Fault, TlcError};
 
 mod cycle;
 pub mod dynv;
@@ -97,7 +98,7 @@ fn may_be_empty_set(v: &V) -> bool {
 /// Whether constant `c` is or holds the empty function, where `Gen::record_cv` records a form
 fn cv_holds_empty_fcn(c: &Value) -> bool {
     match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Seq(xs, _) if xs.is_empty() => true,
         Value::Seq(xs, _) | Value::Set(xs) => xs.iter().any(cv_holds_empty_fcn),
         Value::Fun(kv, _) => kv.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
@@ -160,7 +161,7 @@ pub enum V {
     /// u64 index into the universe
     E(Rc<Univ>, Root),
     Rec(Vec<(String, V)>),
-    Fun(warpspec_value::Items<(Value, V)>),
+    Fun(warpspec_tlc_value::Items<(Value, V)>),
     Tup(Vec<V>),
     /// packed sequence of type `Ty::Seq`, with the form TLC holds it in where it is empty
     Seq(Rc<Ty>, Root, Repr),
@@ -2642,7 +2643,7 @@ fn tracks_origins(e: &Ast) -> bool {
 /// Whether a constant value cannot contain any cached lazy function (`FcnLambdaValue`)
 fn cv_holds_no_fn(c: &Value) -> bool {
     match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) => xs.iter().all(cv_holds_no_fn),
         Value::Rec(fs, _) => fs.iter().all(|(_, v)| cv_holds_no_fn(v)),
@@ -3436,7 +3437,7 @@ pub struct GenCore<'a> {
     /// repeated forks over heavy branches cannot exhaust memory
     pub branch_work: Cell<usize>,
     /// Memory for live branches, independent of the work spent cloning them
-    pub branch_memory: warpspec_value::Gate,
+    pub branch_memory: warpspec_tlc_value::Gate,
     pub over_cap: Cell<bool>,
     /// AST addresses of quantifiers or memberships forced to unroll during the current
     /// conjunction retry because a later conjunct split their family loop across slots
@@ -5386,16 +5387,19 @@ fn guarded_members(v: &V) -> Option<Vec<(V, V)>> {
 impl V {
     fn fun(graph: Vec<(Value, V)>) -> Self {
         Self::Fun(
-            warpspec_value::Budget::OUTSIDE_EVAL
+            warpspec_tlc_value::Budget::OUTSIDE_EVAL
                 .items(graph)
                 .expect("staged function entries"),
         )
     }
 
-    pub(crate) fn updated<T>(source: &warpspec_value::Items<T>, graph: Vec<(Value, V)>) -> Self {
+    pub(crate) fn updated<T>(
+        source: &warpspec_tlc_value::Items<T>,
+        graph: Vec<(Value, V)>,
+    ) -> Self {
         Self::Fun(
             source
-                .updated(graph, warpspec_value::Budget::OUTSIDE_EVAL)
+                .updated(graph, warpspec_tlc_value::Budget::OUTSIDE_EVAL)
                 .expect("staged function entries"),
         )
     }
@@ -5576,9 +5580,9 @@ fn seq_graph(order: &TlcOrder, v: &V) -> Option<Vec<(Value, V)>> {
 enum ImageLayout<'a> {
     Tuple,
     Record,
-    ListedSeq(&'a warpspec_value::Items<Value>),
-    ListedFields(&'a warpspec_value::Items<(warpspec_value::Atom, Value)>),
-    ListedGraph(&'a warpspec_value::Items<(Value, Value)>),
+    ListedSeq(&'a warpspec_tlc_value::Items<Value>),
+    ListedFields(&'a warpspec_tlc_value::Items<(warpspec_tlc_value::Atom, Value)>),
+    ListedGraph(&'a warpspec_tlc_value::Items<(Value, Value)>),
 }
 
 impl<'a> ImageLayout<'a> {
@@ -5745,7 +5749,7 @@ fn rec_parts(order: &TlcOrder, v: &V) -> Option<(V, Vec<(String, V)>)> {
 /// value; none for an untyped model value, which TLC orders before any other value
 fn cv_kind(c: &Value) -> Option<u8> {
     match c {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Bool(_) => Some(0),
         Value::Int(_) => Some(1),
         Value::Str(_) => Some(2),
@@ -5959,7 +5963,7 @@ impl TlcOrder {
     /// Runs a `warpspec_value` comparison, equality, lookup or sort on staged values, the one
     /// way the generator asks TLC's semantics: a TLC error stays one, and comparing two names
     /// whose interning order is not known refuses rather than answer in their text order
-    pub(crate) fn tlc<T>(&self, run: impl FnOnce(warpspec_value::Budget<'_>) -> R<T>) -> R<T> {
+    pub(crate) fn tlc<T>(&self, run: impl FnOnce(warpspec_tlc_value::Budget<'_>) -> R<T>) -> R<T> {
         self.tracker.tlc(run)
     }
 
@@ -5969,7 +5973,7 @@ impl TlcOrder {
         if kv.is_empty() {
             return Ok(Value::sorted_graph(kv));
         }
-        let graph = self.tlc(|b| warpspec_value::Items::normalized_graph(kv, b))?;
+        let graph = self.tlc(|b| warpspec_tlc_value::Items::normalized_graph(kv, b))?;
         Ok(match Value::sorted_graph(graph.to_vec()) {
             Value::Fun(_, dom) => Value::Fun(graph, dom),
             v => v,
@@ -5978,7 +5982,10 @@ impl TlcOrder {
 
     /// Whether TLC stops, for a predicate that has no way to refuse: a refusal stops the
     /// generation at its end, and answers that TLC stops here so nothing relies on it
-    pub(crate) fn stops(&self, run: impl FnOnce(warpspec_value::Budget<'_>) -> R<bool>) -> bool {
+    pub(crate) fn stops(
+        &self,
+        run: impl FnOnce(warpspec_tlc_value::Budget<'_>) -> R<bool>,
+    ) -> bool {
         self.tlc(run).unwrap_or_else(|f| {
             self.tracker.refuse(f.message().to_string());
             true
@@ -5987,8 +5994,8 @@ impl TlcOrder {
     pub(crate) fn model(&self, text: String) -> Value {
         Value::Model(self.name(text))
     }
-    pub(crate) fn name(&self, text: String) -> warpspec_value::Atom {
-        warpspec_value::Atom::staged(
+    pub(crate) fn name(&self, text: String) -> warpspec_tlc_value::Atom {
+        warpspec_tlc_value::Atom::staged(
             &text,
             self.tracker.domain.clone(),
             self.tracker.ranks.clone(),
@@ -6151,8 +6158,8 @@ impl TlcOrder {
     /// hold, for `cmp` to compare their graphs
     fn cmp_same_fields(
         &self,
-        a: &[(warpspec_value::Atom, Value)],
-        b: &[(warpspec_value::Atom, Value)],
+        a: &[(warpspec_tlc_value::Atom, Value)],
+        b: &[(warpspec_tlc_value::Atom, Value)],
     ) -> Option<Option<Ordering>> {
         if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.0 != y.0) {
             return None;
@@ -6253,7 +6260,7 @@ impl TlcOrder {
 /// the values
 enum Graph<'x> {
     Tup(&'x [Value]),
-    Rec(&'x [(warpspec_value::Atom, Value)]),
+    Rec(&'x [(warpspec_tlc_value::Atom, Value)]),
     Fun(&'x [(Value, Value)]),
 }
 
@@ -6473,14 +6480,14 @@ fn unsortable(xs: &[Sig], ord: &TlcOrder) -> Stops {
 /// Where that order decides, as for a record and a tuple, the generation refuses (see
 /// `TlcOrder::stops`)
 pub(crate) fn sort_stops(xs: &[Value], ord: &TlcOrder) -> bool {
-    ord.stops(|b| warpspec_value::storage_sort_stops(xs, b))
+    ord.stops(|b| warpspec_tlc_value::storage_sort_stops(xs, b))
 }
 
 /// Whether TLC may stop sorting the set `xs` from some order it could hold the members in,
 /// for a caller that only takes another way where it might
 pub(crate) fn sort_may_stop(xs: &[Value], ord: &TlcOrder) -> bool {
     !matches!(
-        ord.tlc(|b| warpspec_value::storage_sort_stops(xs, b)),
+        ord.tlc(|b| warpspec_tlc_value::storage_sort_stops(xs, b)),
         Ok(false)
     )
 }
@@ -6668,7 +6675,7 @@ fn cv_tlc_eq(x: &Value, y: &Value, ord: &TlcOrder) -> R<bool> {
     if crate::univ::flat_comparable(x, y) {
         return Ok(x == y);
     }
-    ord.tlc(|b| warpspec_value::eq(x, y, b))
+    ord.tlc(|b| warpspec_tlc_value::eq(x, y, b))
 }
 
 /// A variant record from its field-set index into `u`; with one field set, a plain record
@@ -7936,7 +7943,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if cs.iter().any(Value::is_fcn) {
             let sorted = self
                 .order
-                .tlc(|b| Ok(warpspec_value::sort_dedup_with(&mut cs, b)))?;
+                .tlc(|b| Ok(warpspec_tlc_value::sort_dedup_with(&mut cs, b)))?;
             return match sorted {
                 Ok(()) => Ok(false),
                 Err(f) if f.is_tlc_error() => Ok(true),
@@ -8595,7 +8602,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(xs) => {
                     let stops = self
                         .order
-                        .tlc(|b| warpspec_value::storage_sort_stops(&xs, b))?;
+                        .tlc(|b| warpspec_tlc_value::storage_sort_stops(&xs, b))?;
                     return Ok(V::C(Value::Bool(stops)));
                 }
                 Err(_) => return Ok(V::C(Value::Bool(false))),
@@ -8605,7 +8612,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // direction alone, whose order the set does not keep, refuses first
                 if let Err(f) = self
                     .order
-                    .tlc(|b| warpspec_value::storage_sort_stops(&u.list, b))
+                    .tlc(|b| warpspec_tlc_value::storage_sort_stops(&u.list, b))
                     && !f.is_tlc_error()
                 {
                     return Err(f);
@@ -10784,7 +10791,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.order.require_order(&entries)?;
                     let n = self.order.tlc(|b| {
                         let set = Value::enumeration(entries, b)?;
-                        warpspec_value::stdlib::cardinality(&set, b)
+                        warpspec_tlc_value::stdlib::cardinality(&set, b)
                     })?;
                     return Ok(V::C(n));
                 }
@@ -11418,7 +11425,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         impl StrictShape {
             fn of(c: &Value) -> Self {
                 match c {
-                    warpspec_value::Value::LazyFun(_) => {
+                    warpspec_tlc_value::Value::LazyFun(_) => {
                         unreachable!("not constructed during staging")
                     }
                     Value::Bool(_) => Self::Bool,
@@ -14087,10 +14094,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return self.enum_mem(cx, x, &u.list, &s);
         }
         Ok(match sym {
-            warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Filter(_)
-            | warpspec_value::Lazy::FailedFilter(..)
-            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
             Lazy::Int | Lazy::Nat | Lazy::Strings | Lazy::Interval(..) => match (x, sym) {
                 (I(c), Lazy::Nat) => B(self.t(
                     cx,
@@ -14924,7 +14933,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// some pairs, so a set whose every failing pair TLC's sort skips is taken as failing too
     pub(crate) fn unnormalizable(c: &Value) -> bool {
         match c {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Seq(xs, _) => xs.iter().any(Self::unnormalizable),
             Value::Rec(fs, _) => fs.iter().any(|(_, x)| Self::unnormalizable(x)),
             Value::Fun(kv, _) => kv
@@ -14938,10 +14947,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }))
             }
             Value::Lazy(s) => match &**s {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Union(sets) => Self::unnormalizable(sets),
@@ -14998,7 +15007,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Whether TLC fingerprints the constant `c` without error
     pub(crate) fn printable(c: &Value) -> bool {
         match c {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Seq(xs, _) => xs.iter().all(Self::printable),
             Value::Rec(fs, _) => fs.iter().all(|(_, x)| Self::printable(x)),
             Value::Fun(kv, _) => kv
@@ -16438,7 +16447,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// at every place under it where it holds one
     fn record_cv(&self, p: &Place, c: &Value, top: Forms, rest: Forms) {
         match c {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Seq(xs, _) if xs.is_empty() => self.seen.borrow_mut().record(p.clone(), top),
             Value::Seq(xs, _) | Value::Set(xs) => {
                 for x in xs {
@@ -21570,7 +21579,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             let diff = self
                 .order
-                .tlc(|budget| warpspec_value::bags::bag_diff(&a, &b, budget))?;
+                .tlc(|budget| warpspec_tlc_value::bags::bag_diff(&a, &b, budget))?;
             return Ok(V::C(crate::univ::Record::for_layout(&diff, &self.order)?));
         }
         if incomparable {
@@ -23015,7 +23024,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     return self
                         .order
-                        .tlc(|b| warpspec_value::stdlib::is_injective(&c, b))
+                        .tlc(|b| warpspec_tlc_value::stdlib::is_injective(&c, b))
                         .map(|b| V::C(Value::Bool(b)));
                 }
                 // for a single scalar type, no comparison can fail or depend on traversal order
@@ -25686,7 +25695,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut acc = V::C(Value::Bool(true));
         match b {
             V::C(c) => {
-                let bag = self.order.tlc(|b| warpspec_value::bags::is_a_bag(c, b))?;
+                let bag = self
+                    .order
+                    .tlc(|b| warpspec_tlc_value::bags::is_a_bag(c, b))?;
                 return Ok(V::C(Value::Bool(bag)));
             }
             V::Map { dom, vals, .. } => {
@@ -28629,7 +28640,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         let graph = self
             .order
-            .tlc(|b| warpspec_value::Items::normalized_graph(kv, b))?;
+            .tlc(|b| warpspec_tlc_value::Items::normalized_graph(kv, b))?;
         match repr.interval() {
             Intv::No => return Ok(norm(&self.order, V::Fun(graph))),
             Intv::Yes => {
@@ -28638,7 +28649,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .map(|(k, v)| Some((k.clone(), crate::alias::fold(&self.order, v.clone())?)))
                     .collect::<Option<_>>()
                 {
-                    return Ok(V::C(warpspec_value::fun_sorted(
+                    return Ok(V::C(warpspec_tlc_value::fun_sorted(
                         entries,
                         Dom::Interval,
                         Budget::OUTSIDE_EVAL,
@@ -34033,7 +34044,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // TLC.CombineFcn: g's keys, then each of h's that equals none of them
                 let kv = self
                     .order
-                    .tlc(|b| warpspec_value::stdlib::override_entries(g, h, b))?;
+                    .tlc(|b| warpspec_tlc_value::stdlib::override_entries(g, h, b))?;
                 let mut entries = Vec::new();
                 let mut other = x_orig.other.clone();
                 merge_origins(&mut other, y_orig.other.clone());
@@ -34070,13 +34081,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         (Value::Fun(..), _)
                             | (_, Value::Fun(..))
                             | (
-                                Value::Rec(_, warpspec_value::RecordForm::Function),
-                                Value::Rec(_, warpspec_value::RecordForm::Function)
+                                Value::Rec(_, warpspec_tlc_value::RecordForm::Function),
+                                Value::Rec(_, warpspec_tlc_value::RecordForm::Function)
                             )
                     ) {
                     let combined = self
                         .order
-                        .tlc(|b| warpspec_value::stdlib::override_function(&f, &g, b))?;
+                        .tlc(|b| warpspec_tlc_value::stdlib::override_function(&f, &g, b))?;
                     Some(crate::univ::Record::for_layout(&combined, &self.order)?)
                 } else {
                     None
@@ -34094,7 +34105,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // TLC holds the result in construction order until it normalizes it
                     let graph = self
                         .order
-                        .tlc(|b| warpspec_value::Items::insertion_graph(kv, b))?;
+                        .tlc(|b| warpspec_tlc_value::Items::insertion_graph(kv, b))?;
                     Ok(norm(&self.order, V::Fun(graph)))
                 }
             }

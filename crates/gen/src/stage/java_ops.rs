@@ -116,7 +116,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if let (V::C(p @ Value::Str(_)), V::C(s @ Value::Str(_))) = (a, b) {
             return self
                 .order
-                .tlc(|b| warpspec_value::stdlib::is_prefix(p, s, b))
+                .tlc(|b| warpspec_tlc_value::stdlib::is_prefix(p, s, b))
                 .map(|v| V::C(Value::Bool(v)));
         }
         // an opaque value could take the string overload instead of toTuple

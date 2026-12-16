@@ -29,11 +29,11 @@ use serde_json::{Value as Json, json};
 use warpspec_sema::Atom;
 
 use crate::SetSource;
-use crate::error::{Fault, R, TlcError};
-use crate::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
 use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
-use crate::text::write_str_lit;
+use warpspec_value::error::{Fault, R, TlcError};
+use warpspec_value::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
+use warpspec_value::text::write_str_lit;
 
 /// Evaluation steps between deadline / cancellation clock checks.
 pub const TICKS_PER_CLOCK: u32 = 4096;
@@ -730,13 +730,15 @@ impl Dom {
     }
 }
 
-impl crate::kind::HasSetRep for Value {
-    fn set_rep(&self) -> crate::kind::SetRep {
+impl warpspec_value::kind::HasSetRep for Value {
+    fn set_rep(&self) -> warpspec_value::kind::SetRep {
         match self {
-            Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => crate::kind::SetRep::Interval,
-            Value::Lazy(l) if matches!(**l, Lazy::Perms(_)) => crate::kind::SetRep::Enum,
-            Value::Lazy(_) => crate::kind::SetRep::Lazy,
-            _ => crate::kind::SetRep::Enum,
+            Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => {
+                warpspec_value::kind::SetRep::Interval
+            }
+            Value::Lazy(l) if matches!(**l, Lazy::Perms(_)) => warpspec_value::kind::SetRep::Enum,
+            Value::Lazy(_) => warpspec_value::kind::SetRep::Lazy,
+            _ => warpspec_value::kind::SetRep::Enum,
         }
     }
 }
@@ -1625,7 +1627,9 @@ impl Value {
             Value::Seq(xs, _) => list(out, "<<", xs, ">>")?,
             Value::Rec(fs, form)
                 if *form == RecordForm::Record
-                    || fs.iter().all(|(n, _)| crate::text::is_name(n.as_str())) =>
+                    || fs
+                        .iter()
+                        .all(|(n, _)| warpspec_value::text::is_name(n.as_str())) =>
             {
                 out.push('[');
                 for (i, (n, v)) in fs.snapshot_iter().enumerate() {
@@ -1658,7 +1662,7 @@ impl Value {
                 // duplicate names can still print as a record before normalization fails
                 let record = self.sort_fault().is_some()
                     && kv.iter().all(
-                        |(k, _)| matches!(k, Value::Str(n) if crate::text::is_name(n.as_str())),
+                        |(k, _)| matches!(k, Value::Str(n) if warpspec_value::text::is_name(n.as_str())),
                     );
                 out.push(if record { '[' } else { '(' });
                 for (i, (k, v)) in self
@@ -4461,6 +4465,17 @@ pub fn holds_unlisted_union(v: &Value) -> bool {
     }
 }
 
+impl Value {
+    /// The module error TLC raises about this argument, or the error printing the argument
+    /// raises first, as Java prints the argument before it throws
+    pub fn module_fault(&self, message: impl Into<String>) -> Fault {
+        match check_diagnostic(self) {
+            Ok(()) => Fault::module(message),
+            Err(fault) => fault,
+        }
+    }
+}
+
 /// Checks the value a Java override prints before throwing a module exception.
 /// Binary set operations can fall back to printing their operands. UnionValue
 /// always lists and normalizes the result. Opaque closures need the evaluator,
@@ -5321,7 +5336,16 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             }
             // toFcnRcd normalizes even a record whose domain will fail the comparison
             budget.compare_function(x)?;
-            if !eq(&x.domain(budget)?, d, budget)? {
+            let dom = x.domain(budget)?;
+            // SetOfFcnsValue.member asks the function's interval whether it equals the
+            // required domain, but asks the required domain whether it equals a listed one, so
+            // `(F :> 1) \in [{R} -> {1}]` makes the record the receiver and fails where
+            // `(R :> 1) \in [{F} -> {1}]` is FALSE
+            let same = match x.domain_form() {
+                Some(Dom::Tuple | Dom::Interval) => eq(&dom, d, budget)?,
+                Some(Dom::Listed | Dom::Unbuilt) | None => eq(d, &dom, budget)?,
+            };
+            if !same {
                 return Ok(false);
             }
             for (_, v) in x.graph(budget)?.unwrap_or_default() {
@@ -6062,7 +6086,7 @@ mod tests {
         let outer = lazy(Lazy::cup(lazy(Lazy::Subset(a.clone())), singleton(b)));
         let union = lazy(Lazy::Union(outer));
         assert!(matches!(
-            Fault::module_argument(&union, "set"),
+            Value::module_fault(&union, "set"),
             Fault::Eval(_) | Fault::Method(_) | Fault::Sourced(_)
         ));
         let bad = Value::enumeration(vec![Value::Int(1), Value::Bool(true)], B).unwrap();
@@ -6072,7 +6096,7 @@ mod tests {
             Origin::Filter(bad, Listed::default()),
         );
         assert!(matches!(
-            Fault::module_argument(&filtered, "filter"),
+            Value::module_fault(&filtered, "filter"),
             Fault::Eval(_)
         ));
         for value in [
@@ -6080,7 +6104,7 @@ mod tests {
             lazy(Lazy::Filter(LazyFilterId(0))),
         ] {
             let tuple = Value::tuple(B.items(vec![value]).unwrap());
-            assert!(Fault::module_argument(&tuple, "sequence").is_refusal());
+            assert!(Value::module_fault(&tuple, "sequence").is_refusal());
         }
     }
 
@@ -6106,7 +6130,7 @@ mod tests {
         ] {
             let tuple = Value::tuple(B.items(vec![Value::Lazy(LazySet::new(set))]).unwrap());
             assert!(
-                matches!(Fault::module_argument(&tuple, "range"), Fault::Eval(_)),
+                matches!(Value::module_fault(&tuple, "range"), Fault::Eval(_)),
                 "{tuple}"
             );
         }
@@ -6116,7 +6140,7 @@ mod tests {
             TlcError::Module("division".into()),
         )));
         assert!(matches!(
-            Fault::module_argument(&filter, "range"),
+            Value::module_fault(&filter, "range"),
             Fault::Module(_)
         ));
     }
@@ -6140,7 +6164,10 @@ mod tests {
         }
         for key in ["", "$x", "___", "123", "WF_x", "SF_1", "a²", "𐐀", "a\n\""] {
             let f = function(key);
-            let want = format!("(\"a\" :> 1 @@ {} :> 2)", crate::text::str_lit(key));
+            let want = format!(
+                "(\"a\" :> 1 @@ {} :> 2)",
+                warpspec_value::text::str_lit(key)
+            );
             assert_eq!(f.to_string(), want);
             assert_eq!(f.to_tla_string(B).unwrap(), want);
         }
@@ -6166,7 +6193,10 @@ mod tests {
     #[test]
     fn union_operations_wrap_faults_but_enumeration_preserves_them() {
         let lazy = |l| Value::Lazy(LazySet::new(l));
-        let fault = TlcError::Arithmetic(crate::ArithmeticFault::DivisionByZero, "division".into());
+        let fault = TlcError::Arithmetic(
+            warpspec_value::ArithmeticFault::DivisionByZero,
+            "division".into(),
+        );
         let filter = lazy(Lazy::FailedFilter(
             interval(0, 1),
             Items::small(vec![]),

@@ -1,5 +1,6 @@
 //! TLC runtime identity and observable order, independent of the canonical graph
-use crate::{Budget, Dom, Fault, Lazy, Origin, R, RecordForm, Value, fun_sorted, try_sort_by};
+use crate::{Budget, Dom, Lazy, Origin, RecordForm, Value, fun_sorted, try_sort_by};
+use warpspec_value::{Fault, R};
 
 /// Source attachment on a TLC set object
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -293,7 +294,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn sort_fault(&self) -> Option<&crate::TlcError> {
+    pub(crate) fn sort_fault(&self) -> Option<&warpspec_value::TlcError> {
         if let Self::Fun(xs, _) = self {
             xs.0.sort_fault()
         } else {
@@ -562,7 +563,8 @@ pub fn module_argument(op: &str, expected: &str, value: &Value, b: Budget<'_>) -
 
 /// Whether structural equality can replace TLC equality in either direction without forcing
 pub fn flat_comparable(a: &Value, b: &Value) -> bool {
-    use crate::{Clash, Facts, clash};
+    use crate::Facts;
+    use warpspec_value::{Clash, clash};
     if let (Some(x), Some(y)) = (a.scalar_top(), b.scalar_top()) {
         return clash(x, y) != Some(Clash::Error);
     }

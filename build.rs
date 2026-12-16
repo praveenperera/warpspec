@@ -184,20 +184,9 @@ impl Runtime {
             }
             .entries(&[]),
         );
-        // only the canonical core, which needs neither the workspace nor the object model's
-        // dependencies
-        let manifest = out_dir.join("value.toml");
-        write_if_changed(&manifest, format!(
-            "[package]\nname = \"warpspec-value\"\nversion = \"{}\"\nedition = \"2024\"\n[features]\nobject-model = []\n",
-            env!("CARGO_PKG_VERSION")
-        )).expect("write the runtime value manifest");
-        files.extend(
-            Package {
-                manifest,
-                ..self.value.clone()
-            }
-            .entries(&[]),
-        );
+        // the canonical core builds from its own manifest: it has no dependencies, and the TLC
+        // object model is another package the runners never embed
+        files.extend(self.value.entries(&["build.rs"]));
         for rel in walk(&self.modules.root, "", false, "tla") {
             files.push(Entry {
                 rel: format!("{}/{}", self.modules.tree_dir, slashed(&rel)),

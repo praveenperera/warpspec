@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use crate::arena::{InternArena, NameOrder};
 use warpspec_value::canon::{OpFault, ResourceStop};
 
-use crate::error::{Rt, RtError};
+use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::Snapshot;
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle, ModelId, StrId};
@@ -219,6 +219,12 @@ impl Model {
         })
     }
 
+    /// The first operation the model asked of its arena that got neither a value nor TLC's
+    /// error ([`InternArena::unanswered`]); none when the arena was never reached
+    pub fn unanswered(&self) -> Option<&Unanswered> {
+        self.cell.get()?.unanswered()
+    }
+
     /// The arena's contents, for a checkpoint
     pub fn export(&self, seed: impl FnOnce(&InternArena)) -> Vec<u8> {
         self.get(seed).export_arena().to_bytes()
@@ -244,12 +250,17 @@ pub fn expect(got: Rt<u32>, want: u32) {
     }
 }
 
-/// The value as a pair with success, the placeholder `fail` on an error
+/// The value as a pair with success, the placeholder `fail` on an error. The pair cannot
+/// say whether the error is TLC's, so the arena keeps one that is not for the run to read
+/// ([`InternArena::unanswered`])
 #[inline]
-fn ok<T>(r: Rt<T>, fail: T) -> (T, bool) {
+fn ok<T>(a: &InternArena, r: Rt<T>, fail: T) -> (T, bool) {
     match r {
         Ok(v) => (v, true),
-        Err(_) => (fail, false),
+        Err(e) => {
+            a.note(&e);
+            (fail, false)
+        }
     }
 }
 
@@ -260,10 +271,8 @@ fn h(raw: u32) -> Handle {
 
 #[inline]
 fn hok(a: &InternArena, r: Rt<Handle>) -> (u32, bool) {
-    match r {
-        Ok(x) => (x.raw(), true),
-        Err(_) => (a.consts.fls.raw(), false),
-    }
+    let fls = a.consts.fls.raw();
+    ok(a, r.map(Handle::raw), fls)
 }
 
 /// Handles as raw ids; `Handle` is a transparent `u32`
@@ -317,13 +326,13 @@ pub fn interval(a: &InternArena, lo: i64, hi: i64) -> (u32, bool) {
 /// The integer a handle holds
 #[inline]
 pub fn get_int(a: &InternArena, x: u32) -> (i64, bool) {
-    ok(a.rt_int(h(x)).map(i64::from), 0)
+    ok(a, a.rt_int(h(x)).map(i64::from), 0)
 }
 
 /// The Boolean a handle holds
 #[inline]
 pub fn get_bool(a: &InternArena, x: u32) -> (bool, bool) {
-    ok(a.rt_bool(h(x)), false)
+    ok(a, a.rt_bool(h(x)), false)
 }
 
 /// `x = y`, raising TLC's error on values it cannot compare
@@ -332,7 +341,7 @@ pub fn eq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
     if x == y {
         return (true, true);
     }
-    ok(a.rt_eq(h(x), h(y)), false)
+    ok(a, a.rt_eq(h(x), h(y)), false)
 }
 
 /// The set of `xs`, sorted and deduplicated
@@ -363,10 +372,7 @@ pub fn fun_of(a: &InternArena, kv: &[(u32, u32)]) -> (u32, bool) {
 /// A set's members in TLC's order
 #[inline]
 pub fn members(a: &InternArena, s: u32) -> (&[u32], bool) {
-    match a.set_members(h(s), "\\in") {
-        Ok(xs) => (raws(xs), true),
-        Err(_) => (&[], false),
-    }
+    ok(a, a.set_members(h(s), "\\in").map(raws), &[])
 }
 
 /// The members `ms` of a set in the order TLC walks an action-level `\\A` over it before
@@ -380,16 +386,13 @@ pub fn forall_walk(ms: &[u32]) -> impl Iterator<Item = &u32> {
 /// A sequence's elements, head first
 #[inline]
 pub fn elems(a: &InternArena, s: u32) -> (&[u32], bool) {
-    match a.seq_elems(h(s), "a sequence operator") {
-        Ok(xs) => (raws(xs), true),
-        Err(_) => (&[], false),
-    }
+    ok(a, a.seq_elems(h(s), "a sequence operator").map(raws), &[])
 }
 
 /// `x \in s`
 #[inline]
 pub fn mem(a: &InternArena, x: u32, s: u32) -> (bool, bool) {
-    ok(a.rt_mem(h(x), h(s)), false)
+    ok(a, a.rt_mem(h(x), h(s)), false)
 }
 
 pub fn union(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
@@ -405,11 +408,11 @@ pub fn diff(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
 }
 
 pub fn subseteq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    ok(a.rt_is_subseteq(h(x), h(y)), false)
+    ok(a, a.rt_is_subseteq(h(x), h(y)), false)
 }
 
 pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
-    ok(a.rt_cardinality(h(s)).map(|n| n as i64), 0)
+    ok(a, a.rt_cardinality(h(s)).map(|n| n as i64), 0)
 }
 
 /// `UNION s`
@@ -423,7 +426,7 @@ pub fn powerset(a: &InternArena, s: u32) -> (u32, bool) {
 }
 
 pub fn len(a: &InternArena, s: u32) -> (i64, bool) {
-    ok(a.rt_len(h(s)).map(|n| n as i64), 0)
+    ok(a, a.rt_len(h(s)).map(|n| n as i64), 0)
 }
 
 pub fn head(a: &InternArena, s: u32) -> (u32, bool) {
@@ -801,7 +804,7 @@ fn product(
 
 /// `x \in L` for a set no model can list
 pub fn mem_lazy(a: &InternArena, x: u32, l: &Lazy) -> (bool, bool) {
-    ok(l.holds(a, h(x)), false)
+    ok(a, l.holds(a, h(x)), false)
 }
 
 /// `s \subseteq l`: every member of the set `s` is in `l`
@@ -814,7 +817,7 @@ pub fn subseteq_lazy(a: &InternArena, s: u32, l: &Lazy) -> (bool, bool) {
         }
         Ok(true)
     })();
-    ok(r, false)
+    ok(a, r, false)
 }
 
 /// The interned value a handle names, for a counterexample trace
@@ -865,9 +868,11 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
     }
 }
 
-/// Whether every pair of distinct images of this value compares in TLC, independent
-/// of the order in which TLC visits variables and group elements. The flags say
-/// whether comparisons succeeded and whether all required images could be built
+/// Whether every pair of distinct images of this value is proven comparable, independent of
+/// the order in which TLC visits variables and group elements. The flags say whether the
+/// images are proven comparable and whether all required images could be built. An image the
+/// value core declines, or two images it does not prove comparable, give neither: TLC may
+/// reject or accept them by which pairs it happens to compare, so the search must settle it
 pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     if !a.node(h(x)).has_model {
         return (true, true);
@@ -877,13 +882,16 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     for p in perms {
         let img = match a.rt_permute_handle(h(x), p) {
             Ok(img) => img,
-            // TLC can defer sorting a nested set until comparison reaches it
-            Err(RtError::Tlc(OpFault::Incomparable { .. })) => return (false, false),
-            Err(_) => return (true, false),
+            Err(RtError::Decline(_)) => return (false, false),
+            Err(e @ RtError::Stop(_)) => {
+                a.note(&e);
+                return (true, false);
+            }
+            Err(RtError::Tlc(_) | RtError::Callback(_)) => return (true, false),
         };
         if check_pairs && !images.contains(&img) {
             if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {
-                return (false, true);
+                return (false, false);
             }
             images.push(img);
         }

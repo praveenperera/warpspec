@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use warpspec_value::{ArithmeticFault, RecordForm};
+use warpspec_tlc_value::RecordForm;
+use warpspec_value::ArithmeticFault;
 
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
@@ -346,7 +347,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
-        Value::Fun(kv, _) if v.normalization() == warpspec_value::Normalization::Insertion => {
+        Value::Fun(kv, _) if v.normalization() == warpspec_tlc_value::Normalization::Insertion => {
             buf.push(TAG_ORDERED_FUNCTION);
             write_u32(buf, u32::try_from(kv.len()).expect("bounded function"));
             for (k, x) in kv.snapshot_iter() {
@@ -937,7 +938,7 @@ impl<'a> WireReader<'a> {
     ) -> Option<bool> {
         let tag = self.u8();
         if matches!(tag, TAG_ORDERED_FUNCTION | TAG_ORDERED_RECORD)
-            || (exact_dom && v.normalization() == warpspec_value::Normalization::Insertion)
+            || (exact_dom && v.normalization() == warpspec_tlc_value::Normalization::Insertion)
         {
             return None;
         }

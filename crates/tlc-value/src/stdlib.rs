@@ -1,6 +1,7 @@
 //! Pure standard operators with caller-supplied TLA+ operator arguments
 use crate::diagnostic::{Method, Position, argument};
-use crate::{Budget, Dom, Fault, Lazy, R, Value, eq, fun_sorted, member};
+use crate::{Budget, Dom, Lazy, Value, eq, fun_sorted, member};
+use warpspec_value::{Fault, R};
 
 /// All permutations of a finite set as sequences
 pub fn set_to_seqs(set: &Value, b: Budget<'_>) -> R<Value> {
@@ -15,7 +16,7 @@ pub(crate) fn permutations(set: &Value, sequences: bool, b: Budget<'_>) -> R<Val
     let n = xs.len();
     let count = (1..=n)
         .try_fold(1usize, usize::checked_mul)
-        .filter(|c| *c as u64 <= crate::LIST_LIMIT)
+        .filter(|c| *c as u64 <= warpspec_value::LIST_LIMIT)
         .ok_or_else(|| Fault::unsupported("too many permutations to list"))?;
     let mut out = b.vec(count)?;
     let mut p = b.collect(0..n)?;
@@ -829,7 +830,7 @@ pub fn all_sub_seqs(seq: &Value, b: Budget<'_>) -> R<Value> {
     let xs = seq
         .tuple_items(b)?
         .ok_or_else(|| argument(Position::Only, "AllSubSeqs", "sequence", seq, b))?;
-    if xs.len() > crate::MAX_SUBSET_BASE {
+    if xs.len() > warpspec_value::MAX_SUBSET_BASE {
         return Err(Fault::unsupported("too many subsequences to list"));
     }
     let mut out = Vec::new();
@@ -900,7 +901,7 @@ pub fn k_subset_members(k: i32, set: &Value, b: Budget<'_>) -> R<crate::Items<Va
     let mut out = Vec::new();
     loop {
         b.tick()?;
-        if out.len() as u64 >= crate::LIST_LIMIT {
+        if out.len() as u64 >= warpspec_value::LIST_LIMIT {
             return Err(Fault::unsupported("too many subsets to list"));
         }
         let subset = b.items_from(k, slots.iter().map(|&i| xs[i].clone()))?;

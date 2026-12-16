@@ -2,8 +2,8 @@
 use std::fmt::Write as _;
 
 use crate::diagnostic::{Method, Position, argument};
-use crate::error::{Fault, R};
 use crate::{Atom, Budget, Interner, Items, RecordForm, Value, unsorted_enum};
+use warpspec_value::error::{Fault, R};
 
 const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 

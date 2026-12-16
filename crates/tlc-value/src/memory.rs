@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 
-use crate::error::{Fault, R};
+use warpspec_value::error::{Fault, R};
 
 /// Inserts `(key, val)` into `map`, admitting worst-case hashbrown bucket-table resize growth
 /// through `memory` before calling fallible `try_reserve(1)`, and recording actual growth

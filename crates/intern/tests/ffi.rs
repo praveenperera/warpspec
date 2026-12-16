@@ -129,7 +129,7 @@ fn c_helpers_build_and_operate_on_values() {
         assert_eq!(ord, -1);
         assert_eq!(
             warpspec_rt_cmp(a, ints[0], key, &mut ord),
-            RtStatus::Incomparable as i32
+            RtStatus::Declined as i32
         );
 
         // overflow and a symmetry swap

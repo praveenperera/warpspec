@@ -1,0 +1,492 @@
+//! Sorts: what TLC's comparison of two canonical values may depend on, and the one rule for
+//! when two values are proven comparable
+//!
+//! Every canonical value has a sort, interned in its store's [`Sorts`] as a [`SortId`]. Two
+//! values are comparable when their sorts join ([`Sorts::join`]): then TLC's `compareTo` and
+//! `equals` give one answer whichever value is the receiver, with no error, and that answer is
+//! this crate's [`super::ComparablePair`]. A collection's members (or a function's keys) have
+//! the join of their sorts, so any two of them are comparable, not only neighbours.
+//!
+//! The rule is conservative, from what TLC's Java classes do with the class each canonical
+//! form stands for (`TupleValue`, `RecordValue`, `FcnRcdValue` on a listed domain and a
+//! normalized `SetEnumValue`):
+//!
+//! - Booleans, integers and strings compare only within their kind. A model value typed by a
+//!   letter (`a_1`) compares only with model values of its letter or untyped ones; an untyped
+//!   model value compares with every value, so its sort is [`Sort::Never`], the sort that
+//!   constrains nothing. It never erases a constraint: `{a_1, z, 1}` joins `a`-typed model
+//!   values with integers, which fails whatever `z` adds.
+//! - Two sets compare by size and then member by member, so their element sorts must join.
+//! - Tuples, records and other functions are kept apart: TLC's `RecordValue` converts the other
+//!   operand to a record before comparing sizes, failing on a nonempty tuple or a function
+//!   with a key that is no string, while the other operand as receiver compares sizes first,
+//!   so `[a |-> 1] = <<1, 2>>` fails where `<<1, 2>> = [a |-> 1]` is FALSE. A `TupleValue`
+//!   receiver converts a function on keys other than `1..n` into a function on an interval,
+//!   which fails on a key that is no integer. Only `<<>>` joins every function's sort: every
+//!   receiver compares it by size, which differs.
+//! - Within one class, values of different sizes compare by size alone, so tuples are kept
+//!   by length, records by their field names and other functions by domain size. Values of
+//!   one size compare position by position: each position's sorts must join, and a
+//!   function's keys share one sort.
+
+use std::collections::HashMap;
+use std::sync::{PoisonError, RwLock};
+
+/// A sort interned in a store's [`Sorts`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SortId(u32);
+
+impl SortId {
+    /// No constraint: the members of the empty set, and untyped model values
+    pub const NEVER: SortId = SortId(0);
+    /// `TRUE` and `FALSE`
+    pub const BOOL: SortId = SortId(1);
+    /// Integers
+    pub const INT: SortId = SortId(2);
+    /// Strings
+    pub const STR: SortId = SortId(3);
+    /// `<<>>`, the function on the empty set
+    pub const EMPTY_FCN: SortId = SortId(4);
+    /// `{}`
+    pub const EMPTY_SET: SortId = SortId(5);
+
+    /// The id's index in its table, for a store that keeps it beside each value
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// What TLC's comparison of values of this sort may depend on (see the module documentation)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Sort {
+    /// No constraint: an untyped model value, or no value at all
+    Never,
+    Bool,
+    Int,
+    Str,
+    /// A model value typed by this letter
+    Model(char),
+    /// Sets whose members have this sort
+    Set(SortId),
+    /// Functions: sequences, records and other functions
+    Fcn(FcnSort),
+}
+
+/// The sort of a collection of functions
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FcnSort {
+    /// Whether `<<>>` is among them
+    pub empty: bool,
+    /// The one class the nonempty ones are of
+    pub class: FcnClass,
+}
+
+/// The nonempty functions of a [`FcnSort`], of one class, by their size or field names
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FcnClass {
+    /// None: only `<<>>`
+    Empty,
+    /// Tuples by length, with each position's sort
+    Tuples(Box<[(u32, Row)]>),
+    /// Records by their field names (the store's keys for them, in TLC's order), with each
+    /// field's sort
+    Records(Box<[(Box<[u32]>, Row)]>),
+    /// Other functions by domain size, with their keys' sort and each position's value sort
+    Funs(Box<[(u32, SortId, Row)]>),
+}
+
+/// The sorts of a row of positions of a known length: `head[i]` at position `i`, and `rest`
+/// at every later one, so a long run of one sort takes no room
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Row {
+    head: Box<[SortId]>,
+    rest: SortId,
+}
+
+impl Row {
+    /// The row of these positions' sorts
+    pub fn of(sorts: &[SortId]) -> Row {
+        Row::canonical(sorts.to_vec(), None)
+    }
+
+    /// The sort at position `i`
+    pub fn at(&self, i: usize) -> SortId {
+        self.head.get(i).copied().unwrap_or(self.rest)
+    }
+
+    /// The row whose positions are `prefix` followed, when `tail` is given, by one or more
+    /// positions of that sort: the shortest head whose remaining positions share `rest`
+    fn canonical(mut prefix: Vec<SortId>, tail: Option<SortId>) -> Row {
+        let rest = tail
+            .or_else(|| prefix.last().copied())
+            .unwrap_or(SortId::NEVER);
+        while prefix.last() == Some(&rest) {
+            prefix.pop();
+        }
+        Row {
+            head: prefix.into(),
+            rest,
+        }
+    }
+}
+
+/// A store's sorts, interned so a value keeps only a [`SortId`], with their joins remembered.
+/// Shared by every thread that builds values in the store
+#[derive(Debug)]
+pub struct Sorts {
+    table: RwLock<Table>,
+}
+
+#[derive(Debug, Default)]
+struct Table {
+    sorts: Vec<Sort>,
+    ids: HashMap<Sort, SortId>,
+    /// The join of each pair asked for, the smaller id first
+    joins: HashMap<(SortId, SortId), Option<SortId>>,
+}
+
+impl Default for Sorts {
+    fn default() -> Self {
+        Sorts::new()
+    }
+}
+
+impl Sorts {
+    /// A table holding the sorts every store needs, at their fixed ids
+    pub fn new() -> Self {
+        let mut t = Table::default();
+        for (want, s) in [
+            (SortId::NEVER, Sort::Never),
+            (SortId::BOOL, Sort::Bool),
+            (SortId::INT, Sort::Int),
+            (SortId::STR, Sort::Str),
+            (
+                SortId::EMPTY_FCN,
+                Sort::Fcn(FcnSort {
+                    empty: true,
+                    class: FcnClass::Empty,
+                }),
+            ),
+            (SortId::EMPTY_SET, Sort::Set(SortId::NEVER)),
+        ] {
+            assert_eq!(t.intern(s), want, "the fixed sorts take their ids in order");
+        }
+        Sorts {
+            table: RwLock::new(t),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Table> {
+        self.table.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Table> {
+        self.table.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The sort an id names
+    ///
+    /// # Panics
+    ///
+    /// When the id is not one of this table's
+    pub fn get(&self, id: SortId) -> Sort {
+        self.read().sorts[id.0 as usize].clone()
+    }
+
+    /// How many sorts the table holds
+    pub fn len(&self) -> usize {
+        self.read().sorts.len()
+    }
+
+    /// Whether the table holds no sorts; never, as it starts with the fixed ones
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The id of `sort`, interning it
+    pub fn intern(&self, sort: Sort) -> SortId {
+        if let Some(&id) = self.read().ids.get(&sort) {
+            return id;
+        }
+        self.write().intern(sort)
+    }
+
+    /// The sort of a model value: typed by its letter, or [`SortId::NEVER`] when untyped
+    pub fn model(&self, typed: Option<char>) -> SortId {
+        match typed {
+            Some(c) => self.intern(Sort::Model(c)),
+            None => SortId::NEVER,
+        }
+    }
+
+    /// The sort of a set whose members join to `elem`
+    pub fn set(&self, elem: SortId) -> SortId {
+        match elem {
+            SortId::NEVER => SortId::EMPTY_SET,
+            _ => self.intern(Sort::Set(elem)),
+        }
+    }
+
+    /// The sort of a tuple whose elements have these sorts
+    pub fn tuple(&self, elems: &[SortId]) -> SortId {
+        if elems.is_empty() {
+            return SortId::EMPTY_FCN;
+        }
+        self.intern(Sort::Fcn(FcnSort {
+            empty: false,
+            class: FcnClass::Tuples(Box::new([(len(elems.len()), Row::of(elems))])),
+        }))
+    }
+
+    /// The sort of a record whose fields, keyed by the store's keys for their names in TLC's
+    /// order, have these sorts
+    pub fn record(&self, names: &[u32], vals: &[SortId]) -> SortId {
+        if names.is_empty() {
+            return SortId::EMPTY_FCN;
+        }
+        self.intern(Sort::Fcn(FcnSort {
+            empty: false,
+            class: FcnClass::Records(Box::new([(names.into(), Row::of(vals))])),
+        }))
+    }
+
+    /// The sort of a function, neither a tuple nor a record, whose keys join to `key` and whose
+    /// values have these sorts in key order
+    pub fn fun(&self, key: SortId, vals: &[SortId]) -> SortId {
+        if vals.is_empty() {
+            return SortId::EMPTY_FCN;
+        }
+        self.intern(Sort::Fcn(FcnSort {
+            empty: false,
+            class: FcnClass::Funs(Box::new([(len(vals.len()), key, Row::of(vals))])),
+        }))
+    }
+
+    /// The sort of the members of a set of sort `set`, or `None` when it is no set's sort
+    pub fn elem(&self, set: SortId) -> Option<SortId> {
+        match set {
+            SortId::EMPTY_SET => Some(SortId::NEVER),
+            _ => match &self.read().sorts[set.0 as usize] {
+                Sort::Set(e) => Some(*e),
+                _ => None,
+            },
+        }
+    }
+
+    /// The sort of the keys of one function of sort `fun` other than a tuple or record, or
+    /// `None` when it is no such sort
+    pub fn fun_key(&self, fun: SortId) -> Option<SortId> {
+        match &self.read().sorts[fun.0 as usize] {
+            Sort::Fcn(FcnSort {
+                class: FcnClass::Funs(by_size),
+                ..
+            }) if by_size.len() == 1 => Some(by_size[0].1),
+            _ => None,
+        }
+    }
+
+    /// The sort of every value of sort `a` or `b`, or `None` when TLC's comparison of one
+    /// value of each is not proven to agree in both directions without error
+    pub fn join(&self, a: SortId, b: SortId) -> Option<SortId> {
+        if a == b || b == SortId::NEVER {
+            return Some(a);
+        }
+        if a == SortId::NEVER {
+            return Some(b);
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&j) = self.read().joins.get(&key) {
+            return j;
+        }
+        self.write().join(a, b)
+    }
+
+    /// Whether values of sorts `a` and `b` are comparable
+    pub fn compatible(&self, a: SortId, b: SortId) -> bool {
+        self.join(a, b).is_some()
+    }
+
+    /// The join of every sort in `sorts`, or `None` when two of them do not join
+    pub fn join_all(&self, sorts: impl IntoIterator<Item = SortId>) -> Option<SortId> {
+        let mut acc = SortId::NEVER;
+        for s in sorts {
+            acc = self.join(acc, s)?;
+        }
+        Some(acc)
+    }
+}
+
+/// A size as a sort key, saturating: no collection a store holds reaches `u32::MAX`
+fn len(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+impl Table {
+    fn intern(&mut self, sort: Sort) -> SortId {
+        if let Some(&id) = self.ids.get(&sort) {
+            return id;
+        }
+        let id = SortId(u32::try_from(self.sorts.len()).expect("fewer than 2^32 sorts"));
+        self.sorts.push(sort.clone());
+        self.ids.insert(sort, id);
+        id
+    }
+
+    fn join(&mut self, a: SortId, b: SortId) -> Option<SortId> {
+        if a == b || b == SortId::NEVER {
+            return Some(a);
+        }
+        if a == SortId::NEVER {
+            return Some(b);
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&j) = self.joins.get(&key) {
+            return j;
+        }
+        let (x, y) = (
+            self.sorts[a.0 as usize].clone(),
+            self.sorts[b.0 as usize].clone(),
+        );
+        let joined = match (x, y) {
+            (Sort::Set(p), Sort::Set(q)) => self.join(p, q).map(|e| self.intern(Sort::Set(e))),
+            (Sort::Fcn(f), Sort::Fcn(g)) => self.join_fcn(f, g).map(|s| self.intern(Sort::Fcn(s))),
+            // equal scalar sorts have one id, so these differ
+            _ => None,
+        };
+        self.joins.insert(key, joined);
+        joined
+    }
+
+    fn join_fcn(&mut self, f: FcnSort, g: FcnSort) -> Option<FcnSort> {
+        let class = match (f.class, g.class) {
+            (FcnClass::Empty, c) | (c, FcnClass::Empty) => c,
+            (FcnClass::Tuples(x), FcnClass::Tuples(y)) => FcnClass::Tuples(self.merge(
+                &x,
+                &y,
+                |(n, _)| *n,
+                |t, (n, r), (_, q)| Some((*n, t.join_row(r, q, *n)?)),
+            )?),
+            (FcnClass::Records(x), FcnClass::Records(y)) => FcnClass::Records(self.merge(
+                &x,
+                &y,
+                |(names, _)| names.clone(),
+                |t, (names, r), (_, q)| Some((names.clone(), t.join_row(r, q, len(names.len()))?)),
+            )?),
+            (FcnClass::Funs(x), FcnClass::Funs(y)) => FcnClass::Funs(self.merge(
+                &x,
+                &y,
+                |(n, _, _)| *n,
+                |t, (n, k, r), (_, l, q)| Some((*n, t.join(*k, *l)?, t.join_row(r, q, *n)?)),
+            )?),
+            _ => return None,
+        };
+        Some(FcnSort {
+            empty: f.empty || g.empty,
+            class,
+        })
+    }
+
+    /// The entries of two key-sorted lists, those under one key joined by `both`
+    fn merge<E: Clone, K: Ord>(
+        &mut self,
+        x: &[E],
+        y: &[E],
+        key: impl Fn(&E) -> K,
+        both: impl Fn(&mut Self, &E, &E) -> Option<E>,
+    ) -> Option<Box<[E]>> {
+        let mut out = Vec::with_capacity(x.len() + y.len());
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() && j < y.len() {
+            match key(&x[i]).cmp(&key(&y[j])) {
+                std::cmp::Ordering::Less => {
+                    out.push(x[i].clone());
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(y[j].clone());
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push(both(self, &x[i], &y[j])?);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out.extend_from_slice(&x[i..]);
+        out.extend_from_slice(&y[j..]);
+        Some(out.into())
+    }
+
+    /// Two rows of length `n` joined position by position
+    fn join_row(&mut self, r: &Row, q: &Row, n: u32) -> Option<Row> {
+        let m = r.head.len().max(q.head.len());
+        let mut prefix = Vec::with_capacity(m);
+        for i in 0..m {
+            prefix.push(self.join(r.at(i), q.at(i))?);
+        }
+        // positions past both heads, when the row reaches them
+        let tail = match (m as u64) < u64::from(n) {
+            true => Some(self.join(r.rest, q.rest)?),
+            false => None,
+        };
+        Some(Row::canonical(prefix, tail))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untyped_model_values_never_erase_a_constraint() {
+        let s = Sorts::new();
+        let a = s.model(Some('a'));
+        let z = s.model(None);
+        // {a_1, z} joins, {a_1, z, 1} does not, in any order
+        assert_eq!(s.join(a, z), Some(a));
+        assert_eq!(s.join_all([z, a, SortId::INT]), None);
+        assert_eq!(s.join_all([SortId::INT, z, a]), None);
+        assert_eq!(s.join_all([z, z, SortId::INT]), Some(SortId::INT));
+    }
+
+    #[test]
+    fn function_classes_stay_apart_but_join_the_empty_function() {
+        let s = Sorts::new();
+        let tup = s.tuple(&[SortId::INT, SortId::INT]);
+        let rec = s.record(&[7], &[SortId::INT]);
+        let fun = s.fun(SortId::INT, &[SortId::INT, SortId::INT]);
+        for (x, y) in [(tup, rec), (rec, fun), (tup, fun)] {
+            assert_eq!(s.join(x, y), None);
+            assert_eq!(s.join(y, x), None);
+        }
+        for x in [tup, rec, fun] {
+            assert!(s.compatible(SortId::EMPTY_FCN, x));
+        }
+        // tuples of different lengths compare by length alone
+        let other = s.tuple(&[SortId::STR]);
+        assert!(s.compatible(tup, other));
+        // of one length, position by position
+        let mixed = s.tuple(&[SortId::INT, SortId::STR]);
+        assert_eq!(s.join(tup, mixed), None);
+    }
+
+    #[test]
+    fn long_rows_of_one_sort_stay_small() {
+        let s = Sorts::new();
+        let ints = vec![SortId::INT; 1000];
+        let Sort::Fcn(FcnSort {
+            class: FcnClass::Tuples(by_len),
+            ..
+        }) = s.get(s.tuple(&ints))
+        else {
+            panic!("a tuple's sort");
+        };
+        assert!(by_len[0].1.head.is_empty());
+        let mut lead = ints.clone();
+        lead[0] = SortId::STR;
+        let t = s.tuple(&lead);
+        assert!(s.compatible(t, t));
+        assert_eq!(s.join(t, s.tuple(&ints)), None);
+    }
+}

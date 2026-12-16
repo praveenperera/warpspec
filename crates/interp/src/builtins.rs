@@ -1,11 +1,11 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
 use warpspec_abi::effect_gate::EffectEvent;
-use warpspec_value::LazySet;
-use warpspec_value::bags;
-use warpspec_value::draw::DrawCall;
+use warpspec_tlc_value::LazySet;
+use warpspec_tlc_value::bags;
+use warpspec_tlc_value::draw::DrawCall;
+use warpspec_tlc_value::stdlib::ModelUpdate;
 use warpspec_value::integer::{Division, power};
-use warpspec_value::stdlib::ModelUpdate;
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
@@ -93,7 +93,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
-use warpspec_value::tlc_enumerable;
+use warpspec_tlc_value::tlc_enumerable;
 
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
@@ -355,9 +355,8 @@ impl<'p> Machine<'p> {
     fn bag_difference(&self, left: &Value, right: &Value, subset: bool) -> R<Value> {
         let budget = self.budget();
         let graph = |v: &Value| {
-            v.graph(budget)?.ok_or_else(|| {
-                Fault::module_argument(v, "Expected a function with a finite domain")
-            })
+            v.graph(budget)?
+                .ok_or_else(|| Value::module_fault(v, "Expected a function with a finite domain"))
         };
         let a = graph(left)?;
         let b = graph(right)?;
@@ -412,7 +411,7 @@ impl<'p> Machine<'p> {
         let mut entries: Vec<(Value, Value)> = Vec::new();
         for bag in bags {
             let graph = bag.graph(budget)?.ok_or_else(|| {
-                Fault::module_argument(bag, "Expected a function with a finite domain")
+                Value::module_fault(bag, "Expected a function with a finite domain")
             })?;
             if image.is_some() && graph.len() > 1 && !ordered_domain(bag) {
                 return Err(Fault::unsupported(
@@ -479,7 +478,7 @@ impl<'p> Machine<'p> {
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
             self.sequence_argument(v, op, || {
-                Fault::module_argument(
+                Value::module_fault(
                     v,
                     format!(
                         "Attempted to apply {op} to {} {v}, which is not a sequence",
@@ -533,7 +532,7 @@ impl<'p> Machine<'p> {
                     }
                     BagCheck::Function => {
                         if !values[0].is_fcn() {
-                            return Err(Fault::module_argument(
+                            return Err(Value::module_fault(
                                 &values[0],
                                 "Expected a function with a finite domain",
                             ));
@@ -542,7 +541,7 @@ impl<'p> Machine<'p> {
                     BagCheck::Set | BagCheck::Union => {
                         let set = &values[0];
                         if !tlc_enumerable(set) {
-                            return Err(Fault::module_argument(
+                            return Err(Value::module_fault(
                                 set,
                                 "Expected a finite enumerable set",
                             ));
@@ -633,7 +632,7 @@ impl<'p> Machine<'p> {
                 // sorts an unsorted enumeration and fails where its members do not compare, and
                 // otherwise keeps the enumeration's members in the order written
                 if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
-                    return warpspec_value::stdlib::cup(a, b, self.budget());
+                    return warpspec_tlc_value::stdlib::cup(a, b, self.budget());
                 }
                 // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
                 // IntervalValue): an empty Reducible returns the other operand untouched; two
@@ -779,7 +778,7 @@ impl<'p> Machine<'p> {
                     Chars::Seq(xs) => xs.len(),
                 };
                 let out_of = |which: &str, k: i64| {
-                    Fault::module_argument(
+                    Value::module_fault(
                         &v,
                         format!(
                             "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
@@ -820,9 +819,9 @@ impl<'p> Machine<'p> {
                 Ok(Value::tuple(budget.items(out)?))
             }
             Bi::IsFiniteSet => {
-                warpspec_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
+                warpspec_tlc_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
             }
-            Bi::Cardinality => warpspec_value::stdlib::cardinality(&ev(0)?, self.budget()),
+            Bi::Cardinality => warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget()),
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
                 self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
@@ -983,12 +982,12 @@ impl<'p> Machine<'p> {
             }
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
-                warpspec_value::stdlib::override_function(&f, &g, self.budget())
+                warpspec_tlc_value::stdlib::override_function(&f, &g, self.budget())
             }
             Bi::Permutations => {
                 let set = ev(0)?;
                 if !tlc_enumerable(&set) {
-                    return Err(Fault::module_argument(
+                    return Err(Value::module_fault(
                         &set,
                         "Permutations expects a finite set",
                     ));
@@ -1029,7 +1028,7 @@ impl<'p> Machine<'p> {
             }
             Bi::ToString => {
                 let v = ev(0)?;
-                if warpspec_value::val::has_unknown_record_order(&v) {
+                if warpspec_tlc_value::val::has_unknown_record_order(&v) {
                     return Err(Fault::unsupported(
                         "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
                     ));
@@ -1150,7 +1149,8 @@ impl<'p> Machine<'p> {
         if self.prog.fp.is_none() {
             self.record_choice(crate::eval::Draws::Other);
         }
-        let fp64 = warpspec_value::tlc_ext::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)))?;
+        let fp64 =
+            warpspec_tlc_value::tlc_ext::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)))?;
         let nodes = nodes_val.members(budget)?;
         let edges = edges_val.members(budget)?;
         let mut out = String::from("digraph MyGraph {");
@@ -1350,7 +1350,7 @@ impl<'p> Machine<'p> {
                 let len = xs.len() as i64;
                 for (which, k) in [("second", f), ("third", t)] {
                     if k < 1 || k > len {
-                        return Err(Fault::module_argument(
+                        return Err(Value::module_fault(
                             seq,
                             format!(
                                 "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
@@ -1395,7 +1395,7 @@ impl<'p> Machine<'p> {
                     let Value::Int(count @ 1..) = mult else {
                         // FoldBag prints the count, then the key and count together
                         value::check_diagnostic(&mult)?;
-                        return Err(Fault::module_argument(
+                        return Err(Value::module_fault(
                             &k,
                             format!(
                                 "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
@@ -1520,7 +1520,7 @@ impl<'p> Machine<'p> {
 
     /// `UNION s` on evaluated operand `s`
     pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
-        warpspec_value::stdlib::union(s, self.budget())
+        warpspec_tlc_value::stdlib::union(s, self.budget())
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -1664,14 +1664,14 @@ pub(crate) fn ordered_domain(bag: &Value) -> bool {
         bag,
         Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
         // RecordValue.toFcnRcd normalizes the fields before making the graph
-        | Value::Rec(_, warpspec_value::RecordForm::Record)
+        | Value::Rec(_, warpspec_tlc_value::RecordForm::Record)
     )
 }
 
 /// TLC's `EvalException` for an override's argument of the wrong kind
 /// (`EC.TLC_MODULE_ARGUMENT_ERROR`)
 fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
-    Fault::module_argument(
+    Value::module_fault(
         v,
         format!("The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"),
     )
@@ -1837,8 +1837,8 @@ mod tests {
         let union = |n| {
             let base = Value::Lazy(Lazy::Interval(1, n).into());
             let p = Value::Lazy(Lazy::Perms(base).into());
-            assert!(warpspec_value::is_set_enum(&p));
-            assert!(warpspec_value::set_enum_items(&p).is_none());
+            assert!(warpspec_tlc_value::is_set_enum(&p));
+            assert!(warpspec_tlc_value::set_enum_items(&p).is_none());
             m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
         };
         assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");

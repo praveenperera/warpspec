@@ -1,43 +1,57 @@
-//! TLC's semantics on canonical values, written once for every store that holds them
+//! Canonical values: immutable TLA+ values in their one normalized form, checked as they are
+//! built, compared only where the comparison is proven to be TLC's
 //!
-//! A canonical value is a TLA+ value in its one normalized form, with none of the history
-//! TLC's Java heap keeps beside it: sets are sorted in TLC's order without duplicates, a
-//! function on `1..n` (or on the empty set) is a sequence, one on a nonempty set of strings a
-//! record sorted by field name in TLC's order, and any other function a graph sorted by key in
-//! TLC's order. There are no lazy sets, no insertion orders waiting to be normalized, and no
-//! Java class beside the value, so two equal values have one form.
+//! A canonical value is a mathematical value with none of the history TLC's Java heap keeps
+//! beside it: sets are sorted in TLC's order without duplicates, a function on `1..n` (or on
+//! the empty set) is a sequence, one on a nonempty set of strings a record sorted by field
+//! name in TLC's order, and any other function a graph sorted by key in TLC's order. Two equal
+//! values have one form. It is not a promise to rebuild any Java object TLC held.
+//!
+//! Two invariants hold by construction:
+//!
+//! - A value proves its representation valid. Every compound value is built from a checked
+//!   collection ([`CheckedSet`], [`CheckedSeq`], [`CheckedFields`], [`CheckedGraph`]), whose
+//!   members or keys are strictly ordered, unique, and of one sort across the whole
+//!   collection ([`sort`]). A store's constructors for compound values take a token only this
+//!   module can make, so no other path builds one.
+//! - A comparison proves its operands comparable. TLC's order and equality are defined here
+//!   only on a [`ComparablePair`], whose sorts join, where they are total and agree with TLC's
+//!   `compareTo` and `equals` whichever operand is the receiver. Any other pair is declined
+//!   ([`Decline`]), never reported as TLC's error. Whether two values are one value
+//!   ([`Read::identical`]) is a separate question, for storage.
 //!
 //! [`Store`] is what holds canonical values: the hash-consed arena of `warpspec-intern`, whose
-//! values are 32-bit handles, or owned trees ([`CanonValue`]). Its order and equality
-//! ([`cmp`], [`eq`]), printing ([`write_tlc`]) and operators ([`ops`]) are TLC's, defined here
-//! once over any store, so the arena and the compiler cannot drift apart. Operators that build
-//! a value need a [`Build`] store; their errors are TLC's ([`OpFault`]) or the store's limits
-//! ([`ResourceStop`]).
-//!
-//! [`Value::to_canon`](crate::Value::to_canon) is the one boundary from TLC's full object
-//! model into canonical values: it refuses a value whose behavior depends on that history
-//! ([`CanonError::IdentitySensitive`]).
+//! values are 32-bit handles, or owned trees ([`CanonValue`] in a [`Tree`]). Order, printing
+//! ([`write_tlc`]) and operators ([`ops`]) are defined here once over any store, so the arena
+//! and the compiler cannot drift apart. Operators that build a value need a [`Build`] store;
+//! their errors are TLC's ([`OpFault`]), this core's declines ([`Decline`]) or the store's
+//! limits ([`ResourceStop`]).
 
+mod checked;
 mod fault;
 mod fmt;
+mod name;
 pub mod ops;
 mod order;
-#[cfg(feature = "object-model")]
+pub mod sort;
 mod tree;
 
 use std::cmp::Ordering;
 
-pub use fault::{OpError, OpFault};
+pub use checked::{
+    CheckError, CheckedFields, CheckedGraph, CheckedSeq, CheckedSet, Function, Sealed,
+};
+pub use fault::{AdmissionError, Decline, OpError, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
-pub use order::{Fcn, Key, cmp, eq, in_stored_order, search, sort_graph, sort_set, try_sort};
-#[cfg(feature = "object-model")]
-pub use tree::{CanonError, CanonValue, IdentitySensitive, NoNames, Tree};
+pub use name::{Name, NameTable, TableId};
+pub use order::{ComparablePair, Fcn, Key, cmp, eq};
+pub use sort::{Sort, SortId, Sorts};
+pub use tree::{CanonValue, Reader, Tree};
 
 pub use crate::error::ResourceStop;
 
-/// Holds canonical values: the arena of `warpspec-intern` (handles), or owned trees
-/// ([`Tree`]). Each value is a [`Node`] whose parts are [`Store::Child`]ren
-pub trait Store {
+/// Reads canonical values: their parts, names and printing, without their sorts
+pub trait Read {
     /// Names one value of the store for as long as the store is borrowed: a handle, or a
     /// borrowed tree
     type Ref<'s>: Copy
@@ -66,8 +80,8 @@ pub trait Store {
     fn same<'s>(&'s self, a: Self::Ref<'s>, b: Self::Ref<'s>) -> bool;
 
     /// Whether `a` and `b` name one value. Canonical forms are unique, so this is equality of
-    /// the values part by part, not TLC's `=`, which may fail where this is false. A
-    /// hash-consed store answers it with [`Store::same`]
+    /// the values part by part, defined on any pair, unlike TLC's `=`. A hash-consed store
+    /// answers it with [`Read::same`]
     fn identical<'s>(&'s self, a: Self::Ref<'s>, b: Self::Ref<'s>) -> bool {
         self.same(a, b) || order::identical_nodes(self, self.node(a), self.node(b))
     }
@@ -78,19 +92,45 @@ pub trait Store {
     /// The name of a model value
     fn model_name<'s>(&'s self, m: &'s Self::Model) -> &'s str;
 
-    /// TLC's order on two strings: by when TLC first interned each (`UniqueString`)
-    fn str_cmp(&self, a: &Self::Str, b: &Self::Str) -> Ordering;
+    /// The place of a string in TLC's order (`UniqueString`), unique to its text
+    fn str_rank(&self, s: &Self::Str) -> u32;
 
-    /// TLC's order on two model values, by their names as [`Store::str_cmp`] orders strings
-    fn model_cmp(&self, a: &Self::Model, b: &Self::Model) -> Ordering;
+    /// The place of a model value's name in TLC's order, unique to its name
+    fn model_rank(&self, m: &Self::Model) -> u32;
 
     /// The type of a model value ([`model_type`])
     fn model_type(&self, m: &Self::Model) -> Option<char> {
         model_type(self.model_name(m))
     }
+
+    /// TLC's order on two strings: by when TLC first interned each
+    fn str_cmp(&self, a: &Self::Str, b: &Self::Str) -> Ordering {
+        self.str_rank(a).cmp(&self.str_rank(b))
+    }
+
+    /// TLC's order on two model values, by their names as strings are ordered
+    fn model_cmp(&self, a: &Self::Model, b: &Self::Model) -> Ordering {
+        self.model_rank(a).cmp(&self.model_rank(b))
+    }
+}
+
+/// Holds canonical values with their sorts, so it can prove two of them comparable
+pub trait Store: Read {
+    /// The store's sorts
+    fn sorts(&self) -> &Sorts;
+
+    /// The sort of `v`, which the store keeps beside it
+    fn sort<'s>(&'s self, v: Self::Ref<'s>) -> SortId;
+
+    /// Whether `v` is a value of this store, as far as the store can tell: a value of another
+    /// store has sorts and names this one does not rank
+    fn owns<'s>(&'s self, v: Self::Ref<'s>) -> bool;
 }
 
 /// A [`Store`] that can hold new values, which TLC's operators build
+///
+/// A compound value is stored only from a checked collection, through `store_*` methods that
+/// take a [`Sealed`] token: a store implements them, and only this module calls them
 pub trait Build: Store {
     /// The part that names `v`, to hold in a value being built or return from an operator
     fn own<'s>(&'s self, v: Self::Ref<'s>) -> Self::Child;
@@ -101,28 +141,49 @@ pub trait Build: Store {
     /// An integer
     fn make_int(&self, i: i32) -> Result<Self::Child, ResourceStop>;
 
-    /// A string with this text
+    /// A string with this text, ranked after every name the store holds when it is new
     fn make_str(&self, text: &str) -> Result<Self::Child, ResourceStop>;
 
     /// The string a record field is named by
     fn make_field(&self, s: &Self::Str) -> Result<Self::Child, ResourceStop>;
 
-    /// The set of `xs`, which are sorted in TLC's order without duplicates
-    fn make_set(&self, xs: &[Self::Child]) -> Result<Self::Child, ResourceStop>;
+    /// Stores the set a [`CheckedSet`] checked: `members` strictly in TLC's order, of `sort`
+    fn store_set(
+        &self,
+        members: &[Self::Child],
+        sort: SortId,
+        _: Sealed,
+    ) -> Result<Self::Child, ResourceStop>;
 
-    /// The sequence of `xs`, which is also the function on `1..n`
-    fn make_seq(&self, xs: &[Self::Child]) -> Result<Self::Child, ResourceStop>;
+    /// Stores the sequence a [`CheckedSeq`] checked, of `sort`
+    fn store_seq(
+        &self,
+        elems: &[Self::Child],
+        sort: SortId,
+        _: Sealed,
+    ) -> Result<Self::Child, ResourceStop>;
 
-    /// The record of these fields, which are nonempty and sorted by name in TLC's order
-    fn make_rec(&self, fs: &[(Self::Str, Self::Child)]) -> Result<Self::Child, ResourceStop>;
+    /// Stores the record a [`CheckedFields`] checked: nonempty, fields strictly by name in
+    /// TLC's order, of `sort`
+    fn store_rec(
+        &self,
+        fields: &[(Self::Str, Self::Child)],
+        sort: SortId,
+        _: Sealed,
+    ) -> Result<Self::Child, ResourceStop>;
 
-    /// The function of this graph, sorted by key in TLC's order, whose domain is neither
-    /// `1..n` nor a nonempty set of strings
-    fn make_fun(&self, kv: &[(Self::Child, Self::Child)]) -> Result<Self::Child, ResourceStop>;
+    /// Stores the function a [`CheckedGraph`] checked: keys strictly in TLC's order, of one
+    /// sort, neither `1..n` nor all strings, of `sort`
+    fn store_fun(
+        &self,
+        graph: &[(Self::Child, Self::Child)],
+        sort: SortId,
+        _: Sealed,
+    ) -> Result<Self::Child, ResourceStop>;
 }
 
 /// One canonical value of store `S`, with its parts as the store holds them
-pub enum Node<'s, S: Store + ?Sized + 's> {
+pub enum Node<'s, S: Read + ?Sized + 's> {
     Bool(bool),
     Int(i32),
     Str(&'s S::Str),
@@ -137,15 +198,15 @@ pub enum Node<'s, S: Store + ?Sized + 's> {
     Fun(&'s [(S::Child, S::Child)]),
 }
 
-impl<'s, S: Store + ?Sized> Clone for Node<'s, S> {
+impl<'s, S: Read + ?Sized> Clone for Node<'s, S> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'s, S: Store + ?Sized> Copy for Node<'s, S> {}
+impl<'s, S: Read + ?Sized> Copy for Node<'s, S> {}
 
-impl<S: Store + ?Sized> Node<'_, S> {
+impl<S: Read + ?Sized> Node<'_, S> {
     /// What TLC calls a value of this kind in an error
     pub fn kind_name(&self) -> &'static str {
         match self {

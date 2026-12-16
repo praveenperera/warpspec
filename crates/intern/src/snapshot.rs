@@ -5,10 +5,12 @@
 //! [`StrId`] and [`ModelId`] are the ones the exporting arena gave it: state vectors saved
 //! with the snapshot stay valid. Every value's content hash is recomputed from its
 //! children and must place it in the shard it came from, and every set, record and
-//! function must be in the canonical form interning gives it, sorted without duplicates.
-//! The byte form ends in a checksum of everything before it, so a damaged snapshot is
-//! refused rather than misread, even when the damage leaves it well formed. Values are not
-//! re-sorted, so a snapshot must come from [`InternArena::export_arena`]
+//! function is checked by the value core's checked collections, as interning checks it:
+//! strictly in TLC's order, of one sort across the whole collection, and in its one canonical
+//! form. That also gives each value its sort. The byte form ends in a checksum of everything
+//! before it, so a damaged snapshot is refused rather than misread, even when the damage
+//! leaves it well formed. Values are not re-sorted, so a snapshot must come from
+//! [`InternArena::export_arena`]
 //!
 //! Each string and model value keeps its rank in TLC's order, so names first interned
 //! while checking keep the order they were interned in after a restore
@@ -17,12 +19,16 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::AtomicU32;
 
-use warpspec_value::canon::{self, Store};
+use warpspec_value::canon::{
+    CheckedFields, CheckedGraph, CheckedSeq, CheckedSet, Node, Read, SortId, Sorts, Store,
+    model_type,
+};
 
 use crate::arena::{
     ArenaConfig, InternArena, NameOrder, Named, STR_SHARD_BITS, hash_bytes, hash_str,
 };
-use crate::value::{ArenaVal, Handle, Key, ModelId, StrId};
+use crate::canon::node_of;
+use crate::value::{ArenaVal, Handle, ModelId, StrId};
 
 /// A consistent copy of an arena's contents
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,9 +81,26 @@ fn bad(m: impl Into<String>) -> SnapshotError {
     SnapshotError(m.into())
 }
 
-/// Each snapshot value's content hash and whether it holds a model value: `None` before it
-/// is visited, `Some(None)` while its children are
-type Hashes = Vec<Vec<Option<Option<(u64, bool)>>>>;
+/// What restoring a snapshot value finds from its children: its content hash, whether it
+/// holds a model value, and its sort
+#[derive(Clone, Copy)]
+struct Found {
+    hash: u64,
+    has_model: bool,
+    sort: SortId,
+}
+
+/// Where the walk over a snapshot value stands
+#[derive(Clone, Copy)]
+enum Visit {
+    Unseen,
+    /// Its children are being visited, so meeting it again is a cycle
+    Open,
+    Done(Found),
+}
+
+/// Each snapshot value's [`Visit`], shard by shard
+type Visits = Vec<Vec<Visit>>;
 
 const MAGIC: &[u8; 8] = b"WSARENA\0";
 const VERSION: u32 = 2;
@@ -172,33 +195,38 @@ impl InternArena {
             }
         }
         a.next_rank = AtomicU32::new(ranks.next);
-        let bits = snap.config.shard_bits;
-        let at = |h: Handle| -> Option<(usize, usize)> {
-            let (s, i) = a.vals.split(h.0);
-            snap.vals.get(s)?.get(i as usize)?;
-            Some((s, i as usize))
+        let walk = Walk {
+            arena: &a,
+            snap,
+            bits: snap.config.shard_bits,
         };
-        let mut done: Hashes = snap.vals.iter().map(|s| vec![None; s.len()]).collect();
+        let mut seen: Visits = snap
+            .vals
+            .iter()
+            .map(|s| vec![Visit::Unseen; s.len()])
+            .collect();
         for (s, shard) in snap.vals.iter().enumerate() {
             for i in 0..shard.len() {
-                let h = Handle(((i as u32) << bits) | s as u32);
-                hash_of(&a, snap, &at, &mut done, h)?;
+                walk.visit(&mut seen, walk.handle(s, i))?;
             }
         }
         for (s, shard) in snap.vals.iter().enumerate() {
             for (i, v) in shard.iter().enumerate() {
-                let (hash, has_model) = done[s][i].flatten().expect("hashed above");
+                let Visit::Done(found) = seen[s][i] else {
+                    unreachable!("every value was visited above")
+                };
                 let key = v.key();
                 let made = a.vals.intern(
-                    hash,
+                    found.hash,
                     &key,
                     |n, k| n.val.key() == *k,
                     || crate::arena::Node {
                         val: v.clone(),
-                        has_model,
+                        sort: found.sort,
+                        has_model: found.has_model,
                     },
                 );
-                let want = ((i as u32) << bits) | s as u32;
+                let want = walk.handle(s, i).0;
                 match made {
                     Ok((id, true)) if id == want => {}
                     Ok((_, false)) => return Err(bad(format!("value #{want} is listed twice"))),
@@ -207,52 +235,8 @@ impl InternArena {
                 }
             }
         }
-        // every value is held now, so each can be compared with its neighbours
-        for (s, shard) in snap.vals.iter().enumerate() {
-            for (i, v) in shard.iter().enumerate() {
-                if !a.is_canonical(v) {
-                    let h = Handle(((i as u32) << bits) | s as u32);
-                    return Err(bad(format!("{h} is not in canonical form")));
-                }
-            }
-        }
-        let c = |k: Key<'_>| a.intern_key(k).map_err(|e| bad(e.to_string()));
-        a.consts = crate::arena::Consts {
-            fls: c(Key::Bool(false))?,
-            tru: c(Key::Bool(true))?,
-            empty_seq: c(Key::Seq(&[]))?,
-            empty_set: c(Key::Set(&[]))?,
-        };
+        a.consts = a.store_consts().map_err(|e| bad(e.to_string()))?;
         Ok(a)
-    }
-
-    /// Whether a stored value is in the form the runtime gives it: a set's members and a
-    /// function's keys distinct and in stored order, a record's fields strictly increasing,
-    /// and a function neither a sequence nor a record in disguise
-    fn is_canonical(&self, v: &ArenaVal) -> bool {
-        match v {
-            ArenaVal::Set(xs) => canon::in_stored_order(self, xs.iter().copied()),
-            ArenaVal::Record(fs) => {
-                !fs.is_empty()
-                    && fs
-                        .windows(2)
-                        .all(|w| Store::str_cmp(self, &w[0].0, &w[1].0).is_lt())
-            }
-            ArenaVal::Func(kv) => {
-                let on_1_to_n = kv.iter().enumerate().all(|(i, &(k, _))| {
-                    matches!(self.get(k), ArenaVal::Int(n) if i64::from(*n) == i as i64 + 1)
-                });
-                let on_strings = kv
-                    .iter()
-                    .all(|&(k, _)| matches!(self.get(k), ArenaVal::Str(_)));
-                !kv.is_empty()
-                    && !on_1_to_n
-                    && !on_strings
-                    && canon::in_stored_order(self, kv.iter().map(|&(k, _)| k))
-            }
-            ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => true,
-            ArenaVal::Seq(_) => true,
-        }
     }
 }
 
@@ -290,56 +274,175 @@ impl<'o> Ranks<'o> {
     }
 }
 
-/// The content hash of snapshot value `h`, computing its children's first
-fn hash_of(
-    a: &InternArena,
-    snap: &Snapshot,
-    at: &dyn Fn(Handle) -> Option<(usize, usize)>,
-    done: &mut Hashes,
-    h: Handle,
-) -> Result<(u64, bool), SnapshotError> {
-    let (s, i) = at(h).ok_or_else(|| bad(format!("{h} refers to no value")))?;
-    match done[s][i] {
-        Some(Some(r)) => return Ok(r),
-        Some(None) => return Err(bad(format!("{h} contains itself"))),
-        None => {}
+/// A walk over a snapshot's values, each after its children, once its names are restored
+struct Walk<'a> {
+    arena: &'a InternArena,
+    snap: &'a Snapshot,
+    bits: u32,
+}
+
+impl Walk<'_> {
+    fn handle(&self, shard: usize, index: usize) -> Handle {
+        Handle(((index as u32) << self.bits) | shard as u32)
     }
-    done[s][i] = Some(None);
-    let v = &snap.vals[s][i];
-    let children: Vec<Handle> = match v {
-        ArenaVal::Set(xs) | ArenaVal::Seq(xs) => xs.to_vec(),
-        ArenaVal::Record(fs) => fs.iter().map(|&(_, x)| x).collect(),
-        ArenaVal::Func(kv) => kv.iter().flat_map(|&(k, x)| [k, x]).collect(),
-        _ => Vec::new(),
-    };
-    let names: Vec<StrId> = match v {
-        ArenaVal::Str(n) => vec![*n],
-        ArenaVal::Record(fs) => fs.iter().map(|&(n, _)| n).collect(),
-        _ => Vec::new(),
-    };
-    if names.iter().any(|n| a.strs.try_get(n.0).is_none()) {
-        return Err(bad(format!("{h} refers to a missing string")));
+
+    /// The shard and index of `h` in the snapshot, if it lists one there
+    fn at(&self, h: Handle) -> Option<(usize, usize)> {
+        let (s, i) = self.arena.vals.split(h.0);
+        self.snap.vals.get(s)?.get(i as usize)?;
+        Some((s, i as usize))
     }
-    if let ArenaVal::Model(m) = v
-        && a.try_model(ModelId(m.0)).is_none()
+
+    /// What value `h` holds, visiting its children first
+    fn visit(&self, seen: &mut Visits, h: Handle) -> Result<Found, SnapshotError> {
+        let (s, i) = self
+            .at(h)
+            .ok_or_else(|| bad(format!("{h} refers to no value")))?;
+        match seen[s][i] {
+            Visit::Done(found) => return Ok(found),
+            Visit::Open => return Err(bad(format!("{h} contains itself"))),
+            Visit::Unseen => {}
+        }
+        seen[s][i] = Visit::Open;
+        let v = &self.snap.vals[s][i];
+        let a = self.arena;
+        let names: Vec<StrId> = match v {
+            ArenaVal::Str(n) => vec![*n],
+            ArenaVal::Record(fs) => fs.iter().map(|&(n, _)| n).collect(),
+            _ => Vec::new(),
+        };
+        if names.iter().any(|n| a.strs.try_get(n.0).is_none()) {
+            return Err(bad(format!("{h} refers to a missing string")));
+        }
+        if let ArenaVal::Model(m) = v
+            && a.try_model(*m).is_none()
+        {
+            return Err(bad(format!("{h} refers to a missing model value")));
+        }
+        let children: Vec<Handle> = match v {
+            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => xs.to_vec(),
+            ArenaVal::Record(fs) => fs.iter().map(|&(_, x)| x).collect(),
+            ArenaVal::Func(kv) => kv.iter().flat_map(|&(k, x)| [k, x]).collect(),
+            _ => Vec::new(),
+        };
+        for &c in &children {
+            self.visit(seen, c)?;
+        }
+        let restored = Restored { walk: self, seen };
+        let not_canonical = |d: warpspec_value::canon::Decline| bad(format!("{h}: {d}"));
+        let sort = match v {
+            ArenaVal::Bool(_) => SortId::BOOL,
+            ArenaVal::Int(_) => SortId::INT,
+            ArenaVal::Str(_) => SortId::STR,
+            ArenaVal::Model(m) => a.sorts.model(model_type(a.model_name(*m))),
+            ArenaVal::Set(xs) => CheckedSet::sorted(&restored, xs.to_vec())
+                .map_err(not_canonical)?
+                .sort(),
+            ArenaVal::Seq(xs) => CheckedSeq::new(&restored, xs.to_vec())
+                .map_err(not_canonical)?
+                .sort(),
+            ArenaVal::Record(fs) => CheckedFields::sorted(&restored, fs.to_vec())
+                .map_err(not_canonical)?
+                .sort(),
+            ArenaVal::Func(kv) => CheckedGraph::sorted(&restored, kv.to_vec())
+                .map_err(not_canonical)?
+                .sort(),
+        };
+        let (hash, has_model) = a.hash_parts(v.key(), &mut |c: Handle| {
+            let found = restored.found(c).expect("visited above");
+            (found.hash, found.has_model)
+        });
+        if a.vals.shard_of(hash) != s {
+            return Err(bad(format!(
+                "{h} is not in the shard its content hashes to"
+            )));
+        }
+        let found = Found {
+            hash,
+            has_model,
+            sort,
+        };
+        seen[s][i] = Visit::Done(found);
+        Ok(found)
+    }
+}
+
+/// The snapshot's values a walk has finished, as a store the value core checks a collection
+/// of them against: it owns exactly those values, with the names and sorts of the arena being
+/// restored
+struct Restored<'w, 'a> {
+    walk: &'w Walk<'a>,
+    seen: &'w Visits,
+}
+
+impl Restored<'_, '_> {
+    fn found(&self, h: Handle) -> Option<Found> {
+        let (s, i) = self.walk.at(h)?;
+        match self.seen[s][i] {
+            Visit::Done(found) => Some(found),
+            Visit::Unseen | Visit::Open => None,
+        }
+    }
+}
+
+impl Read for Restored<'_, '_> {
+    type Ref<'s>
+        = Handle
+    where
+        Self: 's;
+    type Child = Handle;
+    type Str = StrId;
+    type Model = ModelId;
+
+    fn node(&self, v: Handle) -> Node<'_, Self> {
+        let (s, i) = self.walk.at(v).expect("a value the walk finished");
+        node_of(&self.walk.snap.vals[s][i])
+    }
+
+    fn child(&self, c: &Handle) -> Handle {
+        *c
+    }
+
+    fn shorten<'a: 'b, 'b>(v: Handle) -> Handle
+    where
+        Self: 'a,
     {
-        return Err(bad(format!("{h} refers to a missing model value")));
+        v
     }
-    for &c in &children {
-        hash_of(a, snap, at, done, c)?;
+
+    fn same(&self, a: Handle, b: Handle) -> bool {
+        a == b
     }
-    let mut child = |c: Handle| {
-        let (s, i) = at(c).expect("visited above");
-        done[s][i].flatten().expect("hashed above")
-    };
-    let r = a.hash_parts(v.key(), &mut child);
-    if a.vals.shard_of(r.0) != s {
-        return Err(bad(format!(
-            "{h} is not in the shard its content hashes to"
-        )));
+
+    fn str_text<'s>(&'s self, s: &'s StrId) -> &'s str {
+        self.walk.arena.str(*s)
     }
-    done[s][i] = Some(Some(r));
-    Ok(r)
+
+    fn model_name<'s>(&'s self, m: &'s ModelId) -> &'s str {
+        self.walk.arena.model_name(*m)
+    }
+
+    fn str_rank(&self, s: &StrId) -> u32 {
+        self.walk.arena.str_rank(*s)
+    }
+
+    fn model_rank(&self, m: &ModelId) -> u32 {
+        self.walk.arena.model_rank(*m)
+    }
+}
+
+impl Store for Restored<'_, '_> {
+    fn sorts(&self) -> &Sorts {
+        &self.walk.arena.sorts
+    }
+
+    fn sort(&self, v: Handle) -> SortId {
+        self.found(v).expect("a value the walk finished").sort
+    }
+
+    fn owns(&self, v: Handle) -> bool {
+        self.found(v).is_some()
+    }
 }
 
 struct Out(Vec<u8>);

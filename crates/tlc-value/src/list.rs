@@ -18,12 +18,14 @@ use std::ptr::NonNull;
 pub(crate) struct InsertionOrder(Vec<usize>);
 
 impl InsertionOrder {
-    pub(crate) fn invert(indices: &[usize], b: crate::Budget<'_>) -> crate::R<Self> {
+    pub(crate) fn invert(indices: &[usize], b: crate::Budget<'_>) -> warpspec_value::R<Self> {
         let mut slots = b.vec(indices.len())?;
         slots.resize(indices.len(), usize::MAX);
         for (slot, &index) in indices.iter().enumerate() {
             let Some(target) = slots.get_mut(index).filter(|p| **p == usize::MAX) else {
-                return Err(crate::Fault::unsupported("invalid insertion order"));
+                return Err(warpspec_value::Fault::unsupported(
+                    "invalid insertion order",
+                ));
             };
             *target = slot;
         }
@@ -590,7 +592,7 @@ enum EntryOrder {
     Normalized,
     // the trace supplies TLC's normalized order when storage only knows text order
     Observed(Vec<usize>),
-    Unsortable(crate::TlcError),
+    Unsortable(warpspec_value::TlcError),
     Insertion {
         slots: Vec<usize>,
         normalized: std::rc::Rc<Cell<bool>>,
@@ -598,7 +600,11 @@ enum EntryOrder {
 }
 
 impl<T> List<T> {
-    pub(crate) fn copy_order_to<U>(&self, target: &List<U>, b: crate::Budget<'_>) -> crate::R<()> {
+    pub(crate) fn copy_order_to<U>(
+        &self,
+        target: &List<U>,
+        b: crate::Budget<'_>,
+    ) -> warpspec_value::R<()> {
         match self.header().order.get().map(Box::as_ref) {
             Some(EntryOrder::Insertion { slots, normalized }) => {
                 target.retain_order(InsertionOrder(b.vec_of(slots)?));
@@ -617,7 +623,7 @@ impl<T> List<T> {
         Ok(())
     }
 
-    pub(crate) fn defer_sort(&self, fault: crate::TlcError) {
+    pub(crate) fn defer_sort(&self, fault: warpspec_value::TlcError) {
         assert_eq!(self.header().strong.get(), 1);
         assert!(
             self.header()
@@ -627,7 +633,7 @@ impl<T> List<T> {
         );
     }
 
-    pub(crate) fn sort_fault(&self) -> Option<&crate::TlcError> {
+    pub(crate) fn sort_fault(&self) -> Option<&warpspec_value::TlcError> {
         match self.header().order.get()?.as_ref() {
             EntryOrder::Unsortable(fault) => Some(fault),
             _ => None,
@@ -725,13 +731,13 @@ impl<T> List<T> {
         }
     }
 
-    pub(crate) fn mark_normalized(&self, b: crate::Budget<'_>) -> crate::R<()> {
+    pub(crate) fn mark_normalized(&self, b: crate::Budget<'_>) -> warpspec_value::R<()> {
         if let Some(EntryOrder::Insertion { normalized, .. }) =
             self.header().order.get().map(Box::as_ref)
             && !normalized.get()
         {
             if b.immutable_order {
-                return Err(crate::Fault::unsupported(
+                return Err(warpspec_value::Fault::unsupported(
                     "function or record normalization depends on evaluation order",
                 ));
             }

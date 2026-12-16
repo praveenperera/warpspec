@@ -1,7 +1,6 @@
 //! TLC Bags and BagsExt operations on function snapshots
-use crate::{
-    Budget, Dom, Fault, Normalization, R, Value, eq, fun_sorted, module_argument, tlc_enumerable,
-};
+use crate::{Budget, Dom, Normalization, Value, eq, fun_sorted, module_argument, tlc_enumerable};
+use warpspec_value::{Fault, R};
 
 use crate::diagnostic::{Method, Position, argument};
 

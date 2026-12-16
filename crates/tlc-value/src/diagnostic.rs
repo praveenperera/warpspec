@@ -1,5 +1,6 @@
 //! TLC Java override diagnostics and argument printing precedence
-use crate::{Budget, Fault, RuntimeClass, Value, formats::ppr};
+use crate::{Budget, RuntimeClass, Value, formats::ppr};
+use warpspec_value::Fault;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Position {

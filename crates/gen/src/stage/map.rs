@@ -1250,7 +1250,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         // a fixed operand can still carry the deferred sort failure of an override.
         // for a runtime domain only the keys present in this state participate
-        let sort_stops = |spec: warpspec_value::FcnSpec, keys: Vec<&Value>| {
+        let sort_stops = |spec: warpspec_tlc_value::FcnSpec, keys: Vec<&Value>| {
             self.order.stops(|b| spec.sort_stops(&keys, b))
         };
         let fixed_stops = |c: &Value| {
@@ -2196,10 +2196,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         d: &V,
         vals_in: impl Fn(&Value) -> Option<V>,
     ) -> R<V> {
-        // TLC compares the domains first, stopping on keys it cannot compare
+        // TLC compares the domains first, stopping on keys it cannot compare, which
+        // `domain_clash` raises with `d` as the receiver, so the comparison itself is quiet
         let clash = self.domain_clash(cx, keys, dom, d)?;
         self.raise_sure(cx, clash)?;
-        let same = self.eq(cx, &map_dom(keys, dom), d)?;
+        let same = self.same(cx, &map_dom(keys, dom), d)?;
         let mut acc = same;
         // TLC tests the values in its order of the keys once it normalizes the function
         let all: Vec<&Value> = keys.list.iter().collect();
@@ -2256,7 +2257,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.test_reached(cx, &reached, |cx| self.mem(cx, x, s))
     }
 
-    /// TLC's error comparing a map's domain with the set `d`, as `keys_clash` decides it
+    /// TLC's error comparing a map's domain with the set `d`, as `keys_clash` decides it.
+    /// `SetOfFcnsValue.member` asks `d` whether it equals the domain of a function it lists,
+    /// so `d` is the receiver: `{[a |-> 1]}` stops on the domain `{<<1, 2>>}`, while
+    /// `{<<1, 2>>}` is only unequal to `{[a |-> 1]}`. A function on an interval asks its
+    /// interval instead, but its integer keys stop on the same members either way
     fn domain_clash(&self, cx: &mut Cx, keys: &Rc<Univ>, dom: &[(Root, u64)], d: &V) -> R<(V, V)> {
         match d {
             V::C(c) => {
@@ -2265,18 +2270,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let da = self.as_map_dom(keys, dom, &all)?;
                 let ix = ds.iter().map(|x| all.code(x)).collect::<R<Vec<usize>>>()?;
                 let db = const_words(&all, ix);
-                self.keys_clash(cx, &all, &da, &db)
+                self.keys_clash(cx, &all, &db, &da)
             }
             V::Set(u, ws) => {
                 let all = union(keys.list.clone(), u.list.clone());
                 let da = self.as_map_dom(keys, dom, &all)?;
                 let db = self.as_map_dom(u, ws, &all)?;
-                self.keys_clash(cx, &all, &da, &db)
+                self.keys_clash(cx, &all, &db, &da)
             }
-            // elements of one class no key clashes with
-            _ if self
-                .elem_class(d)
-                .is_some_and(|c| key_classes(keys).keys().all(|&k| !stops(k, c))) =>
+            // elements of one class no key clashes with. Two functions or two sets share a
+            // class yet may still stop TLC, as a record asked about a tuple does, and which
+            // ones meet is known only at run time
+            _ if self.elem_class(d).is_some_and(|c| {
+                key_classes(keys)
+                    .keys()
+                    .all(|&k| !stops(k, c) && !(k == c && matches!(c, Top::Fcn | Top::Set)))
+            }) =>
             {
                 Ok((V::C(Value::Bool(false)), V::C(Value::Bool(false))))
             }
@@ -2345,10 +2354,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let intv = &repr.interval();
         let set = |c: &Value| V::C(c.clone());
         Ok(match sym {
-            warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Filter(_)
-            | warpspec_value::Lazy::FailedFilter(..)
-            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
             Lazy::FunSet(d, c) => self.demote_module(cx, |cx| {
                 self.map_in_fns(cx, keys, dom, vals, &V::C(d.clone()), |_| Some(set(c)))
             })?,

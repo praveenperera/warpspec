@@ -35,15 +35,15 @@ use warpspec_sema::jvm::JvmPropertyError;
 use warpspec_sema::model_type;
 use warpspec_sema::overrides::{EnvironmentInit, JavaOverride, OverrideEffect};
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
-use warpspec_trace::gen_meta::Effect;
-use warpspec_value::Budget;
-use warpspec_value::draw::{DrawCall, Input, StartupDraw};
-use warpspec_value::file::{self, FileWas, Update};
-use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
-use warpspec_value::{
+use warpspec_tlc_value::Budget;
+use warpspec_tlc_value::draw::{DrawCall, Input, StartupDraw};
+use warpspec_tlc_value::file::{self, FileWas, Update};
+use warpspec_tlc_value::val::TLC_LISTED_SUBSET_BASE;
+use warpspec_tlc_value::{
     formats::{self, OPEN_OPTIONS, java_format, java_lines, java_malformed_len, java_split},
     tlc_ext::ValueFp64,
 };
+use warpspec_trace::gen_meta::Effect;
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
@@ -1352,7 +1352,7 @@ impl Builtins {
             .into())
         };
         match v {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
             Value::Set(xs) => {
                 if xs.len() as u128 > bound {
@@ -1376,10 +1376,10 @@ impl Builtins {
             }),
             Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => Ok(()),
             Value::Lazy(sym) => match &**sym {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 // TLC never lists these, and lists an interval or `SUBSET S` with no
@@ -1424,7 +1424,7 @@ impl Builtins {
         self.order.tlc(|b| {
             v.with_print_copy(b, |v, _| {
                 self.require_print_order(v, HeldFields::NORMALIZED)?;
-                warpspec_value::check_diagnostic(v)?;
+                warpspec_tlc_value::check_diagnostic(v)?;
                 self.tlc_string_strict(v, HeldFields::NORMALIZED)
             })
             .map_err(crate::stage::as_core_error)
@@ -3320,9 +3320,11 @@ impl Builtins {
 
     fn community_method(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
         let method = JavaOverride::qualified(op)?;
-        let result = self
-            .order
-            .tlc(|b| Ok(warpspec_value::stdlib::community_method(method, args, b)));
+        let result = self.order.tlc(|b| {
+            Ok(warpspec_tlc_value::stdlib::community_method(
+                method, args, b,
+            ))
+        });
         match result {
             Ok(called) => called.map(|result| {
                 result.and_then(|value| crate::univ::Record::for_layout(&value, &self.order))
@@ -3335,7 +3337,7 @@ impl Builtins {
         self.order.tlc(|b| self.set_to_seq_in(s, b))
     }
 
-    fn set_to_seq_in(&self, s: &Value, b: warpspec_value::Budget<'_>) -> R<Value> {
+    fn set_to_seq_in(&self, s: &Value, b: warpspec_tlc_value::Budget<'_>) -> R<Value> {
         let listed;
         let xs = match s {
             Value::Set(xs) => &xs[..],
@@ -3343,7 +3345,7 @@ impl Builtins {
                 listed = s.elems()?;
                 listed.as_slice()
             }
-            _ => return warpspec_value::stdlib::set_to_seq(s, b),
+            _ => return warpspec_tlc_value::stdlib::set_to_seq(s, b),
         };
         if crate::stage::sort_stops(xs, &self.order) {
             return Err(eval_error(format!(
@@ -3354,7 +3356,7 @@ impl Builtins {
             .order
             .sort(xs)
             .ok_or_else(|| format!("SetToSeq of {s}, whose members the generator cannot order"))?;
-        warpspec_value::stdlib::set_to_seq(&Value::set_entries(members), b)
+        warpspec_tlc_value::stdlib::set_to_seq(&Value::set_entries(members), b)
     }
 
     /// `TLCFP(v)` as `TLCExt.tlcFingerprint` computes it: the low 32 bits of the fingerprint
@@ -3367,7 +3369,7 @@ impl Builtins {
         self.order.tlc(|budget| self.tlc_fp_in(v, budget))
     }
 
-    fn tlc_fp_in(&self, v: &Value, budget: warpspec_value::Budget<'_>) -> R<Value> {
+    fn tlc_fp_in(&self, v: &Value, budget: warpspec_tlc_value::Budget<'_>) -> R<Value> {
         let refuse = |why: &str| {
             warpspec_value::Fault::unsupported(crate::bundled::override_refusal(
                 "TLCExt!TLCFP",
@@ -4929,7 +4931,7 @@ fn ring_node(order: &TlcOrder, args: [&Value; 5]) -> R<Value> {
 
 /// TLC casts the argument before it can read any record fields
 fn svg_record(op: &str, value: &Value, class: Option<&HeldClass>) -> R<()> {
-    if !matches!(value, Value::Rec(_, warpspec_value::RecordForm::Record))
+    if !matches!(value, Value::Rec(_, warpspec_tlc_value::RecordForm::Record))
         || class == Some(&HeldClass::Function)
     {
         return Err(eval_error(format!("{op} expected a record, got {value}")));
@@ -5390,7 +5392,7 @@ fn check_strict_string(v: &Value) -> R<()> {
     };
     let sym = match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => return Ok(()),
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         // the generator lists SUBSET S for a small S, which TLC writes as SUBSET S from 7
         // members on
         Value::Set(_)
@@ -5426,10 +5428,10 @@ fn check_strict_string(v: &Value) -> R<()> {
     };
     match &**sym {
         // TLC's AnySet.toString writes "ANY" without enumerating, like Nat, Int and STRING
-        warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Filter(_)
-        | warpspec_value::Lazy::FailedFilter(..)
-        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any | Lazy::Interval(..) => Ok(()),
         Lazy::Seq(e) => check_strict_string(e),
         // TLC lists a union or difference to write it, which fails on an infinite side
@@ -5649,7 +5651,7 @@ impl Printer<'_> {
 
 fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields) {
     match v {
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Bool(b) => o.push_str(if *b { "TRUE" } else { "FALSE" }),
         Value::Int(i) => {
             let _ = write!(o, "{i}");
@@ -5694,7 +5696,7 @@ fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields
         }
         Value::Fun(kv, _) => {
             let member = held.member();
-            let kv = if v.normalization() == warpspec_value::Normalization::Insertion {
+            let kv = if v.normalization() == warpspec_tlc_value::Normalization::Insertion {
                 kv.snapshot_iter().cloned().collect()
             } else {
                 ord.and_then(|t| t.order.sort_graph(kv.to_vec()))
@@ -5723,7 +5725,7 @@ fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields
 /// or as held (by name) without a `Printer`
 fn record_in_order(
     v: &Value,
-    fs: &warpspec_value::Items<(warpspec_value::Atom, Value)>,
+    fs: &warpspec_tlc_value::Items<(warpspec_tlc_value::Atom, Value)>,
     ord: Option<&Printer>,
     held: &HeldFields,
 ) -> Vec<(String, Value)> {
@@ -5765,10 +5767,10 @@ fn write_sym(o: &mut String, s: &Lazy, ord: Option<&Printer>, held: &HeldFields)
         }
     };
     match s {
-        warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Filter(_)
-        | warpspec_value::Lazy::FailedFilter(..)
-        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
         Lazy::Nat => o.push_str("Nat"),
         Lazy::Any => o.push_str("ANY"),
         Lazy::Int => o.push_str("Int"),
@@ -5938,7 +5940,7 @@ fn json_object(v: &Value, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
 fn from_json(order: &TlcOrder, j: &serde_json::Value, mode: RecordMode<'_>) -> R<Value> {
     use serde_json::Value as J;
     // Json.getValue interns each key before reading its value, in file order
-    let string = |s: &str| -> R<warpspec_value::Atom> {
+    let string = |s: &str| -> R<warpspec_tlc_value::Atom> {
         if let RecordMode::Startup(_, order) = mode {
             order.intern(s, crate::univ::MadeAt::Startup)?;
         }
@@ -6289,12 +6291,12 @@ mod tests {
     fn replay_checks_subset_count_and_expected_size_even_for_the_same_domain() {
         let domain = Value::stage_listed(vec![Value::Int(1), Value::Int(2)]);
         let result = Value::stage_listed(vec![Value::stage_listed(vec![Value::Int(2)])]);
-        let key = |n| Input::new(&warpspec_value::Value::Int(n), Budget::OUTSIDE_EVAL).unwrap();
+        let key = |n| Input::new(&warpspec_tlc_value::Value::Int(n), Budget::OUTSIDE_EVAL).unwrap();
         let call = DrawCall::RandomSetOfSubsets(
             key(1),
             key(1),
             Input::new(
-                &warpspec_value::Value::Lazy(warpspec_value::Lazy::Interval(1, 2).into()),
+                &warpspec_tlc_value::Value::Lazy(warpspec_tlc_value::Lazy::Interval(1, 2).into()),
                 Budget::OUTSIDE_EVAL,
             )
             .unwrap(),
@@ -7035,7 +7037,7 @@ impl FinalizerWrites {
         let batch = gate.verify_writes(&self.0).map_err(|e| e.to_string())?;
         file::check_destinations(
             self.0.iter().map(|entry| entry.write.pending()),
-            &warpspec_value::Gate::new(warpspec_value::MemoryLimit::process()),
+            &warpspec_tlc_value::Gate::new(warpspec_tlc_value::MemoryLimit::process()),
             effect_io::probe_write,
         )
         .map_err(|e| e.to_string())?;

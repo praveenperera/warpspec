@@ -397,15 +397,6 @@ impl Refusal {
 pub type R<T> = Result<T, Fault>;
 
 impl Fault {
-    /// Account for errors while printing the argument before Java throws
-    #[cfg(feature = "object-model")]
-    pub fn module_argument(v: &crate::Value, message: impl Into<String>) -> Self {
-        match crate::check_diagnostic(v) {
-            Ok(()) => Self::module(message),
-            Err(fault) => fault,
-        }
-    }
-
     /// An error TLC's core evaluator raises, such as a function applied outside its domain.
     pub fn eval(m: impl Into<String>) -> Self {
         Fault::Eval(m.into())

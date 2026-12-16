@@ -17,10 +17,10 @@
 //! interpreter can refuse mixed function forms when its own ordering cannot represent
 //! a collection that TLC accepts
 
-use crate::{Fault, R};
 use std::cmp::Ordering;
 use std::fmt::Display;
 use warpspec_sema::model_type;
+use warpspec_value::{Fault, R};
 
 mod runtime;
 pub use runtime::decode_value;

@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use values::*;
 use warpspec_intern::gm::{self, Lazy};
 use warpspec_intern::{
-    ArenaVal, DynVal, Handle, InternArena, NameOrder, OpFault, ResourceStop, RtError, Snapshot,
+    ArenaVal, Decline, DynVal, Handle, InternArena, NameOrder, OpFault, ResourceStop, RtError,
+    Snapshot,
 };
 
 fn h(a: &InternArena, v: DynVal) -> Handle {
@@ -136,9 +137,18 @@ fn values_order_as_tlc_orders_them() {
         cmp(rec(vec![("a", int(2))]), rec(vec![("b", int(1))])),
         Ok(Ordering::Less)
     );
-    // a sequence and a function on integers compare as functions
-    assert_eq!(
+    // a tuple and another function on integers compare in TLC only by converting one to the
+    // other's class, which the receiver decides, so the core declines the pair
+    assert!(matches!(
         cmp(seq(ints(&[5])), func(vec![(int(2), int(0))])),
+        Err(RtError::Decline(Decline::Incomparable { .. }))
+    ));
+    // functions on other integers compare by domain size first
+    assert_eq!(
+        cmp(
+            func(vec![(int(2), int(0))]),
+            func(vec![(int(0), int(9)), (int(2), int(0))])
+        ),
         Ok(Ordering::Less)
     );
     assert_eq!(cmp(b(false), b(true)), Ok(Ordering::Less));
@@ -157,8 +167,9 @@ fn values_order_as_tlc_orders_them() {
     assert_eq!(chosen, h(&a, set(ints(&[2]))));
     assert_eq!(a.rt_fmt_tlc(sub), "{{}, {1}, {2}, {1, 2}}");
 
-    // TLC cannot compare an integer with a string, two kinds of function key, or typed
-    // model values of different types or with other values
+    // values whose sorts do not join are declined, never TLC's error: an integer and a
+    // string, a sequence and a record, typed model values of different types or with other
+    // values, and a set and a function
     for (x, y) in [
         (int(1), s("a")),
         (b(true), int(1)),
@@ -168,10 +179,7 @@ fn values_order_as_tlc_orders_them() {
         (set(vec![]), seq(vec![])),
     ] {
         assert!(
-            matches!(
-                cmp(x.clone(), y.clone()),
-                Err(RtError::Tlc(OpFault::Incomparable { .. }))
-            ),
+            matches!(cmp(x.clone(), y.clone()), Err(RtError::Decline(_))),
             "{x:?} {y:?}"
         );
     }
@@ -179,10 +187,10 @@ fn values_order_as_tlc_orders_them() {
     // a typed model value and an untyped one compare by when each name was first met
     assert_eq!(cmp(m("a_1"), m("n1")), Ok(Ordering::Greater));
     assert_eq!(cmp(m("a_1"), m("n9")), Ok(Ordering::Less));
-    // so a set of both is refused
+    // and a set of members whose sorts do not join is declined as a whole
     assert!(matches!(
         a.intern(&set(vec![int(1), s("a")])),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
+        Err(RtError::Decline(_))
     ));
 }
 
@@ -330,14 +338,20 @@ fn equality_follows_tlc() {
     // an untyped model value differs from everything else
     assert_eq!(eq(m("n1"), int(1)), Ok(false));
     assert_eq!(eq(m("a_1"), m("n1")), Ok(false));
-    // sizes that differ decide before members are compared
-    assert_eq!(eq(set(ints(&[1])), set(vec![s("a"), s("b")])), Ok(false));
-    assert_eq!(eq(seq(ints(&[1, 2])), rec(vec![("a", int(1))])), Ok(false));
-    // otherwise values TLC cannot compare are an error
+    // records on different fields are unequal before any value is compared
+    assert_eq!(
+        eq(rec(vec![("a", int(1))]), rec(vec![("b", s("x"))])),
+        Ok(false)
+    );
+    // any other pair whose sorts do not join is declined, even where TLC answers FALSE
+    // without comparing members, as for sets of different sizes: the core proves an answer
+    // only where it is TLC's whichever operand is the receiver, and leaves the rest to the
+    // reference evaluator
     for (x, y) in [
         (int(1), s("a")),
         (set(ints(&[1])), set(vec![s("a")])),
-        (seq(ints(&[1])), rec(vec![("a", int(1))])),
+        (set(ints(&[1])), set(vec![s("a"), s("b")])),
+        (seq(ints(&[1, 2])), rec(vec![("a", int(1))])),
         (seq(ints(&[1])), seq(vec![s("a")])),
         (m("a_1"), int(1)),
         (m("a_1"), m("b_1")),
@@ -346,7 +360,7 @@ fn equality_follows_tlc() {
         assert!(
             matches!(
                 eq(x.clone(), y.clone()),
-                Err(RtError::Tlc(OpFault::Incomparable { .. }))
+                Err(RtError::Decline(Decline::Incomparable { .. }))
             ),
             "{x:?} {y:?}"
         );
@@ -357,7 +371,8 @@ fn equality_follows_tlc() {
 fn functions_on_different_domains_are_unequal_before_values_are_compared() {
     let a = InternArena::new();
     let eq = |x: DynVal, y: DynVal| a.rt_eq(h(&a, x), h(&a, y));
-    // the values at "a" do not compare, but the domains differ first
+    // the values at "a" do not compare, but the domains differ first, so the records'
+    // sorts join and TLC's answer is proven
     assert_eq!(
         eq(
             rec(vec![("a", int(1)), ("b", int(0))]),
@@ -365,17 +380,19 @@ fn functions_on_different_domains_are_unequal_before_values_are_compared() {
         ),
         Ok(false)
     );
-    assert_eq!(
+    // a sequence and a function on other integers: TLC answers FALSE either way, but which
+    // object is the receiver can decide it for other keys, so the core declines the pair
+    assert!(matches!(
         eq(
             seq(vec![s("x"), int(3)]),
             func(vec![(int(1), int(1)), (int(3), int(3))])
         ),
-        Ok(false)
-    );
-    // on one domain, values that do not compare are still an error
+        Err(RtError::Decline(_))
+    ));
+    // on one domain, values whose sorts do not join are declined
     assert!(matches!(
         eq(rec(vec![("a", int(1))]), rec(vec![("a", s("bad"))])),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
+        Err(RtError::Decline(_))
     ));
 }
 
@@ -425,33 +442,38 @@ fn strings_are_sequences_to_len_tail_subseq_and_concat() {
 }
 
 #[test]
-fn members_are_found_among_values_that_do_not_all_compare() {
+fn a_collection_of_members_that_do_not_all_compare_is_declined() {
     let a = InternArena::new();
-    // the untyped z sorts before 1 and after a_2 by name, so the set is sorted though a_1
-    // and 1 do not compare
+    // the untyped z compares with every member, but a_1 and 1 do not compare, so no order of
+    // the set is proven TLC's: the set is declined rather than sorted by a search that might
+    // skip the pair TLC compares
     let mixed = vec![m("a_1"), m("a_2"), m("z"), int(1), int(2), int(3)];
-    let set_h = h(&a, set(mixed.clone()));
-    for x in &mixed {
-        assert_eq!(a.rt_mem(h(&a, x.clone()), set_h), Ok(true), "{x:?}");
-    }
     assert!(matches!(
-        a.rt_mem(h(&a, m("a_3")), set_h),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
+        a.intern(&set(mixed.clone())),
+        Err(RtError::Decline(Decline::Mixed { .. }))
     ));
-    let f = h(
-        &a,
-        func(
+    assert!(matches!(
+        a.intern(&func(
             mixed
                 .iter()
                 .cloned()
                 .zip(ints(&[10, 20, 30, 40, 50, 60]))
                 .collect(),
-        ),
-    );
-    assert_eq!(a.rt_apply(f, h(&a, m("a_1"))), a.intern_int(10));
-    assert_eq!(a.rt_apply(f, h(&a, int(3))), a.intern_int(60));
-    let sub = h(&a, set(vec![m("a_1"), m("z"), int(2)]));
-    assert_eq!(a.rt_is_subseteq(sub, set_h), Ok(true));
+        )),
+        Err(RtError::Decline(Decline::Mixed { .. }))
+    ));
+    // typed model values of one type with an untyped one join, so membership is proven
+    let models = h(&a, set(vec![m("a_1"), m("a_2"), m("z")]));
+    assert_eq!(a.rt_mem(h(&a, m("a_2")), models), Ok(true));
+    assert_eq!(a.rt_mem(h(&a, m("a_3")), models), Ok(false));
+    assert_eq!(a.rt_mem(h(&a, m("y")), models), Ok(false));
+    // an integer does not join a typed model value, so testing it is declined
+    assert!(matches!(
+        a.rt_mem(h(&a, int(1)), models),
+        Err(RtError::Decline(Decline::Incomparable { .. }))
+    ));
+    let sub = h(&a, set(vec![m("a_1"), m("z")]));
+    assert_eq!(a.rt_is_subseteq(sub, models), Ok(true));
 }
 
 #[test]
@@ -579,7 +601,7 @@ fn set_operators() {
     assert_eq!(a.rt_is_subseteq(a.empty_set(), x), Ok(true));
     assert!(matches!(
         a.rt_is_subseteq(x, h(&a, set(vec![s("a")]))),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
+        Err(RtError::Decline(_))
     ));
     let sub = a.rt_subset(x).unwrap();
     assert_eq!(a.rt_cardinality(sub), Ok(8));
@@ -614,12 +636,9 @@ fn set_operators() {
         a.rt_choose(x, |v| Ok(a.rt_int(v)? > 5)),
         Err(RtError::Tlc(OpFault::ChooseEmpty))
     );
-    // membership compares, so a string in a set of integers is an error, as in TLC
+    // a string in a set of integers is TLC's error, but one this core declines to raise
     let str_a = a.intern_str("a").unwrap();
-    assert!(matches!(
-        a.rt_mem(str_a, x),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
-    ));
+    assert!(matches!(a.rt_mem(str_a, x), Err(RtError::Decline(_))));
     // SUBSET of a set too large to list
     let big = a.intern_set((0..21).map(i).collect()).unwrap();
     assert!(matches!(
@@ -668,10 +687,7 @@ fn function_and_record_operators() {
         a.rt_apply(r, i(1)),
         Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
     ));
-    assert!(matches!(
-        a.rt_apply(f, st("a")),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
-    ));
+    assert!(matches!(a.rt_apply(f, st("a")), Err(RtError::Decline(_))));
     assert!(matches!(
         a.rt_apply(i(1), i(1)),
         Err(RtError::Tlc(OpFault::TypeMismatch { .. }))
@@ -712,11 +728,8 @@ fn function_and_record_operators() {
     assert_eq!(a.rt_func_merge(ra, rb), Ok(r));
     assert_eq!(a.rt_override(st("a"), i(1)), Ok(ra));
     assert_eq!(a.rt_func_merge(a.empty_seq(), f), Ok(f));
-    // a record and a function on integers cannot merge: their keys do not compare
-    assert!(matches!(
-        a.rt_func_merge(r, s3),
-        Err(RtError::Tlc(OpFault::Incomparable { .. }))
-    ));
+    // a record and a function on integers do not merge: their keys' sorts do not join
+    assert!(matches!(a.rt_func_merge(r, s3), Err(RtError::Decline(_))));
 }
 
 #[test]

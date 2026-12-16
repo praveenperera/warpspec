@@ -149,7 +149,7 @@ impl Record {
         Ok(Value::record_entries(fs))
     }
 }
-use warpspec_value::{
+use warpspec_tlc_value::{
     Atom, Budget, Dom, DomainOrder, FcnDomain, FcnKind, FcnSpec, Items, Origin, RecordForm,
 };
 
@@ -161,7 +161,7 @@ pub(crate) fn fcn_spec_of(c: &Value) -> FcnSpec {
         order: DomainOrder::Unchecked,
     })
 }
-pub use warpspec_value::{Lazy, Value, flat_comparable};
+pub use warpspec_tlc_value::{Lazy, Value, flat_comparable};
 fn entries<T>(xs: Vec<T>) -> Items<T> {
     Budget::OUTSIDE_EVAL
         .items(xs)
@@ -188,9 +188,9 @@ pub(crate) enum Formatting {
 impl Formatting {
     pub(crate) fn raises_core(self, v: &Value, ord: &TlcOrder) -> R<bool> {
         let result = match self {
-            Self::Diagnostic => warpspec_value::check_diagnostic(v),
+            Self::Diagnostic => warpspec_tlc_value::check_diagnostic(v),
             Self::Print => ord.tlc(|b| {
-                v.with_print_copy(b, |copy, _| warpspec_value::check_diagnostic(copy))
+                v.with_print_copy(b, |copy, _| warpspec_tlc_value::check_diagnostic(copy))
                     .map_err(Fault::wrapped)
             }),
         };
@@ -269,14 +269,14 @@ impl Staged for Value {
     }
     fn check_union_enumeration(&self) -> R<()> {
         if matches!(self, Value::Lazy(s) if matches!(**s, Lazy::Cup(..) | Lazy::Union(_)))
-            && warpspec_value::definitely_non_enumerable(self, Budget::OUTSIDE_EVAL)?
+            && warpspec_tlc_value::definitely_non_enumerable(self, Budget::OUTSIDE_EVAL)?
         {
             return Err(eval_error(format!("Attempted to enumerate {self}")));
         }
         Ok(())
     }
     fn argument_error(&self, message: String) -> Fault {
-        Fault::module_argument(self, message)
+        self.module_fault(message)
     }
     fn canonical_members(xs: Vec<Value>) -> Result<Vec<Value>, Vec<Value>> {
         let set = Self::stage_listed(xs);
@@ -312,7 +312,7 @@ impl Staged for Value {
                 .unwrap_or(Ok(()))
         };
         match self {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
             Value::Seq(xs, _) => each(&mut xs.iter()),
             Value::Set(_) => self.state_size(tlc_ints, ord).map(|_| ()),
@@ -359,10 +359,10 @@ impl Staged for Value {
                 Ok(xs.len() as u128)
             }
             Value::Lazy(s) => match &**s {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 // TLC's Any is a set it cannot enumerate, so it fingerprints it no more than
@@ -500,7 +500,7 @@ impl Staged for Value {
     /// sets as one kind, since TLC compares them by their members
     fn stage_kind(&self) -> u8 {
         match self {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Model(_) => 0,
             Value::Bool(_) => 1,
             Value::Int(_) => 2,
@@ -536,10 +536,10 @@ impl Staged for Value {
         match self {
             Value::Set(xs) => !xs.is_empty(),
             Value::Lazy(s) => match &**s {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Nat
@@ -638,10 +638,12 @@ impl Staged for Value {
             }
         };
         match &**sym {
-            warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Filter(_)
-            | warpspec_value::Lazy::FailedFilter(..)
-            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
             Lazy::Interval(lo, hi) => {
                 let n = self.count().expect("an interval has a count");
                 if n > MAX as u128 {
@@ -748,7 +750,7 @@ impl Staged for Value {
     /// which stops TLC wherever it sizes, lists or orders it
     fn holds_unsized_interval(&self) -> bool {
         match self {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
             Value::Seq(xs, _) | Value::Set(xs) => xs.iter().any(Value::holds_unsized_interval),
             Value::Rec(fs, _) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
@@ -756,10 +758,10 @@ impl Staged for Value {
                 .iter()
                 .any(|(k, v)| k.holds_unsized_interval() || v.holds_unsized_interval()),
             Value::Lazy(s) => match &**s {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Interval(..) => self.tlc_size().is_err(),
@@ -798,10 +800,12 @@ impl Staged for Value {
             }
         };
         match &**sym {
-            warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Filter(_)
-            | warpspec_value::Lazy::FailedFilter(..)
-            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
             Lazy::Interval(..) => Ok(self.tlc_size_in(ord)? == 0),
             // `Seq(S)` holds `<<>>`, and TLC's Sequences answers by its bound, which `Seq` sets
             // to 2^31 - 1, so never empty
@@ -953,7 +957,7 @@ impl Staged for Value {
         };
         match self {
             Value::Int(i) => Some((*i, *i)),
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Seq(xs, _) | Value::Set(xs) => xs.iter().map(Value::int_extent).fold(None, join),
             Value::Rec(fs, _) => fs.iter().map(|(_, x)| x.int_extent()).fold(None, join),
             Value::Fun(kv, _) => kv
@@ -1033,10 +1037,10 @@ impl Staged for Value {
             Value::Set(xs) => Ok(xs.to_vec()),
             Value::Lazy(s) => match &**s {
                 // listed one at a time by `members`, in value order
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::FunSet(..) | Lazy::RecSet(_) | Lazy::Product(_) => {
@@ -1104,7 +1108,7 @@ impl Staged for Value {
     fn tlc_enumerable_class(&self) -> TlcEnumerableClass {
         match self {
             Value::Set(_) => TlcEnumerableClass::Enumerable,
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Lazy(sym) => match &**sym {
                 Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Any => {
                     TlcEnumerableClass::NonEnumerable
@@ -1235,7 +1239,7 @@ impl Staged for Value {
                 Box::new(Choices::new(vec![c; d.len()]).map(move |vs| {
                     let graph = d.iter().cloned().zip(vs).collect();
                     if dom == Dom::Interval {
-                        warpspec_value::fun_sorted(graph, dom, Budget::OUTSIDE_EVAL)
+                        warpspec_tlc_value::fun_sorted(graph, dom, Budget::OUTSIDE_EVAL)
                             .expect("interval enumeration")
                     } else {
                         Value::stage_fun(graph)
@@ -1296,10 +1300,10 @@ impl Staged for Value {
             Value::Set(xs) => format!("{{{}}}", all(xs, ", ")),
             Value::Lazy(s) => match &**s {
                 Lazy::Nat => "Nat".into(),
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Int => "Int".into(),
@@ -1333,10 +1337,10 @@ impl Staged for Value {
             Value::Set(xs) => xs.is_empty(),
             Value::Lazy(s) => match &**s {
                 Lazy::Interval(lo, hi) => hi < lo,
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Product(ss) => ss.iter().any(Value::is_empty_set),
@@ -1366,10 +1370,10 @@ impl Staged for Value {
             Value::Set(_) => Some(true),
             Value::Lazy(sym) => match &**sym {
                 Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => Some(false),
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Interval(..) | Lazy::Held(_, _) | Lazy::Perms(_) => Some(true),
@@ -1472,10 +1476,10 @@ impl Staged for Value {
             Value::Set(_) => true,
             Value::Lazy(sym) => match &**sym {
                 Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => false,
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Interval(..) | Lazy::Held(_, _) => true,
@@ -1657,10 +1661,10 @@ impl Staged for Value {
                 ).into())
             }
             Value::Lazy(sym) => match &**sym {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Any => Ok(true),
@@ -1920,7 +1924,7 @@ const MAX_LISTED_BASE: u128 = 1 << 16;
 pub fn top_cv(c: &Value) -> Top {
     match c {
         Value::Int(_) => Top::Int,
-        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
         Value::Bool(_) => Top::Bool,
         Value::Str(_) => Top::Str,
         Value::Model(m) => Top::Model(model_type(m)),
@@ -2119,7 +2123,7 @@ impl SortShape {
             |dom: SortShape, kv: BTreeMap<Value, SortShape>| SortShape::Fun(Box::new(dom), kv);
         match c {
             Value::Bool(_) => SortShape::Bool,
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Int(_) => SortShape::Int,
             Value::Str(_) => SortShape::Str,
             Value::Model(m) => model_type(m).map_or(SortShape::Any, SortShape::Model),
@@ -2218,7 +2222,7 @@ impl OrderTracker {
     // changing a function's images does not rebuild or sort its domain
     pub(crate) fn fold_graph<T>(&self, original: &Items<T>, graph: Vec<(Value, Value)>) -> Value {
         use crate::plan::Shape;
-        use warpspec_value::DomainOrder;
+        use warpspec_tlc_value::DomainOrder;
         let b = Budget::OUTSIDE_EVAL;
         let shape = match original.domain_order() {
             DomainOrder::Insertion | DomainOrder::Failed => Shape::Fun,
@@ -2261,7 +2265,7 @@ impl OrderTracker {
     pub(crate) fn function_member(&self, graph: Vec<(Value, Value)>, dom: Dom) -> R<Value> {
         match dom {
             Dom::Listed => Ok(self.stage_fun(graph)),
-            Dom::Interval => warpspec_value::fun_sorted(graph, dom, Budget::OUTSIDE_EVAL),
+            Dom::Interval => warpspec_tlc_value::fun_sorted(graph, dom, Budget::OUTSIDE_EVAL),
             Dom::Tuple | Dom::Unbuilt => Err(Fault::unsupported("an invalid function set domain")),
         }
     }
@@ -2276,7 +2280,7 @@ impl OrderTracker {
             || kv.iter().all(|(k, _)| matches!(k, Value::Str(_)));
         if !scalar {
             let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
-            match self.tlc(|b| warpspec_value::tlc_order(&keys, b)) {
+            match self.tlc(|b| warpspec_tlc_value::tlc_order(&keys, b)) {
                 Ok(order) => kv = order.into_iter().map(|i| kv[i].clone()).collect(),
                 Err(f) => self.refuse(f.message().to_string()),
             }
@@ -2374,7 +2378,7 @@ impl OrderTracker {
         self.pending.borrow().is_some()
     }
     pub(crate) fn describe(&self, set: Lazy) -> Value {
-        Value::Lazy(warpspec_value::LazySet::staged(
+        Value::Lazy(warpspec_tlc_value::LazySet::staged(
             set,
             std::rc::Rc::new(self.clone()),
         ))
@@ -2394,7 +2398,7 @@ impl OrderTracker {
     }
 }
 
-impl warpspec_value::val::SetOrder for OrderTracker {
+impl warpspec_tlc_value::val::SetOrder for OrderTracker {
     /// Keep layout keys distinct until the generator can refuse an ambiguous representation
     fn compare(&self, a: &Value, b: &Value) -> Option<Ordering> {
         let size = match (a.count(), b.count()) {
@@ -2837,13 +2841,13 @@ pub(crate) fn demote_all_err(fault: Fault) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::{Lazy, Staged, TlcOrder, Value, eq_stops};
-    use warpspec_value::{DomainOrder, FcnDomain, FcnKind, FcnSpec};
+    use warpspec_tlc_value::{DomainOrder, FcnDomain, FcnKind, FcnSpec};
 
     #[test]
     fn cycle_keys_follow_runtime_identity_and_normalization() {
         use super::{DigestFmt, Univ};
         use crate::stage::V;
-        use warpspec_value::{Budget, Dom, Items};
+        use warpspec_tlc_value::{Budget, Dom, Items};
         let b = Budget::OUTSIDE_EVAL;
         let xs = Items::small(vec![Value::Int(0)]);
         let tuple = Value::Seq(xs.clone(), Dom::Tuple);
@@ -2922,7 +2926,7 @@ mod tests {
         ));
         let replay = Value::input_record(fields, super::RecordMode::Replay).unwrap();
         let function = Value::stage_fun(vec![(ord.string("0".into()), Value::Int(1))]);
-        let budget = warpspec_value::Budget::OUTSIDE_EVAL;
+        let budget = warpspec_tlc_value::Budget::OUTSIDE_EVAL;
         let graph = vec![(ord.string("0".into()), Value::Int(1))];
         assert_eq!(replay.graph(budget).unwrap().as_ref(), Some(&graph));
         assert_eq!(function.graph(budget).unwrap().as_ref(), Some(&graph));
@@ -2969,7 +2973,7 @@ mod tests {
             kind,
             order: DomainOrder::Normalized,
         };
-        let b = warpspec_value::Budget::OUTSIDE_EVAL;
+        let b = warpspec_tlc_value::Budget::OUTSIDE_EVAL;
         assert!(
             spec(FcnKind::Record)
                 .domains_stop(&[&a], spec(FcnKind::IntervalFcn), &[], b)

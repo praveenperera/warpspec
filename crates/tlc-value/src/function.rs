@@ -19,9 +19,8 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::list::InsertionOrder;
-use crate::{
-    Budget, Dom, Fault, Items, LazySet, R, RecordForm, Value, cmp, eq, model_type, try_sort_by,
-};
+use crate::{Budget, Dom, Items, LazySet, RecordForm, Value, cmp, eq, model_type, try_sort_by};
+use warpspec_value::{Fault, R};
 
 /// What is known about the order of a function graph's domain, independent of its layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -360,7 +359,9 @@ pub(crate) fn prepare_insertion<T: Clone>(
     };
     if let Err(fault) = sorted {
         // a snapshot can inspect the range without ever comparing the keys
-        let fault = fault.into_deferred().map_err(crate::Refusal::into_fault)?;
+        let fault = fault
+            .into_deferred()
+            .map_err(warpspec_value::Refusal::into_fault)?;
         // an incomparable pair may have stopped TLC sorting before a later duplicate
         try_sort_by(&mut indices, b, |&i, &j| {
             Ok(entries[i].0.cmp(&entries[j].0))

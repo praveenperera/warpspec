@@ -22,8 +22,10 @@ warpspec-syntax = { workspace = true }
 warpspec-sema = { workspace = true }
 # TLC's property and liveness front end, shared with tier 0
 warpspec-tableau = { workspace = true }
-# canonical TLC value representation, ordering, equality, membership, and lazy sets
+# the canonical value core: TLC's error taxonomy, integers and value-kind tables
 warpspec-value = { workspace = true }
+# TLC's object model: values, lazy sets, receiver-dependent order and the standard modules
+warpspec-tlc-value = { workspace = true }
 # the built-in modules, which the spec resolves through
 warpspec-modules = { workspace = true }
 color-eyre = "0.6"

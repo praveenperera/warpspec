@@ -1,10 +1,8 @@
 //! CBOR adapter for generator constants
 use crate::univ::Staged;
 use std::cmp::Ordering;
-use warpspec_value::{
-    R,
-    cbor::{self, Build, Expand},
-};
+use warpspec_tlc_value::cbor::{self, Build, Expand};
+use warpspec_value::R;
 
 use crate::stage::TlcOrder;
 use crate::univ::{Lazy, Value, module_error as eval_error};
@@ -125,14 +123,14 @@ impl Ranks<'_> {
 }
 
 impl Build<Value> for Ranks<'_> {
-    fn intern(&mut self, s: &str) -> R<warpspec_value::Atom> {
+    fn intern(&mut self, s: &str) -> R<warpspec_tlc_value::Atom> {
         self.meet(s)?;
         Ok(self.order.name(s.to_owned()))
     }
-    fn compare(&self, a: &warpspec_value::Atom, b: &warpspec_value::Atom) -> Ordering {
+    fn compare(&self, a: &warpspec_tlc_value::Atom, b: &warpspec_tlc_value::Atom) -> Ordering {
         self.cmp(a, b)
     }
-    fn model(&self, n: warpspec_value::Atom) -> Value {
+    fn model(&self, n: warpspec_tlc_value::Atom) -> Value {
         Value::Model(n)
     }
     fn boolean(&self, b: bool) -> Value {
@@ -147,7 +145,7 @@ impl Build<Value> for Ranks<'_> {
     fn set(&self, xs: Vec<Value>) -> R<Value> {
         Ok(self.order.tracker.stage_set(xs))
     }
-    fn record(&self, fields: Vec<(warpspec_value::Atom, Value)>) -> R<Value> {
+    fn record(&self, fields: Vec<(warpspec_tlc_value::Atom, Value)>) -> R<Value> {
         Value::input_record(fields, self.mode)
     }
     fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {

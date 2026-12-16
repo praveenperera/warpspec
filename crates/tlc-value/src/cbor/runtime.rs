@@ -1,9 +1,8 @@
 //! Budgeted interpreter values and TLC name interning
 use super::{Build, Data, Expand, View};
-use crate::{
-    Atom, Budget, Dom, Fault, Interner, Items, Lazy, R, Value, finite, fun_sorted, lazy_len,
-};
+use crate::{Atom, Budget, Dom, Interner, Items, Lazy, Value, finite, fun_sorted, lazy_len};
 use std::cmp::Ordering;
+use warpspec_value::{Fault, R};
 
 impl Data for Value {
     type Name = Atom;

@@ -4,12 +4,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use warpspec_value::LazySet;
+use warpspec_tlc_value::LazySet;
 
-use warpspec_value::{
-    Budget, Carried, Evidence, Fault, FaultClass, Interner, Lazy, Obligation, ObligationSet, Site,
-    TlcError, Value,
+use warpspec_tlc_value::{
+    Budget, Carried, Evidence, Interner, Lazy, Obligation, ObligationSet, Site, Value,
 };
+use warpspec_value::{Fault, FaultClass, TlcError};
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
 

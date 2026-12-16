@@ -42,13 +42,18 @@ fn orbit_comparison_distinguishes_positions_from_moving_keys() {
     let check = |v| orbit_ok(&a, a.intern(&v).unwrap().raw(), &group);
     let fixed = seq(vec![m("x"), int(0), b(false)]);
     assert_eq!(check(fixed), (true, true));
+    // a function whose keys move has images whose values at one key are of sorts that do not
+    // join, so no comparison of them is proven: the search must settle it
     let moved = func(vec![(m("x"), int(0)), (m("y"), b(false)), (m("z"), int(1))]);
-    assert_eq!(check(seq(vec![moved])), (false, true));
+    assert_eq!(check(seq(vec![moved])), (false, false));
+    // with values of one sort the images compare
+    let moved = func(vec![(m("x"), int(0)), (m("y"), int(2)), (m("z"), int(1))]);
+    assert_eq!(check(seq(vec![moved])), (true, true));
     // an untyped model compares with both typed images, which do not compare with each other
     let [u, v] = ["a_1", "b_1"].map(|n| a.model_id(n).unwrap());
     let rot = Perm::new(&[(x, u), (u, v), (v, x)]).unwrap();
     let h = a.intern(&seq(vec![m("x")])).unwrap();
-    assert_eq!(orbit_ok(&a, h.raw(), &[rot.inverse(), rot]), (false, true));
+    assert_eq!(orbit_ok(&a, h.raw(), &[rot.inverse(), rot]), (false, false));
 }
 
 #[test]
@@ -193,7 +198,7 @@ fn damaged_snapshots_that_stay_well_formed_are_refused() {
     let Err(err) = InternArena::import_arena(&dup, NameOrder::default()) else {
         panic!("a set holding one member twice was imported");
     };
-    assert!(err.0.contains("canonical form"), "{err}");
+    assert!(err.0.contains("not a canonical layout"), "{err}");
     // members out of order
     let mut unsorted = snap.clone();
     let ArenaVal::Set(xs) = a.get(pair) else {
@@ -225,13 +230,12 @@ fn damaged_snapshots_that_stay_well_formed_are_refused() {
 }
 
 #[test]
-fn sets_whose_neighbours_do_not_compare_survive_a_checkpoint() {
+fn a_restored_collection_is_checked_as_interning_checks_it() {
     let a = InternArena::new();
-    let all = a.intern(&set(vec![m("a_1"), m("z"), int(1)])).unwrap();
+    let all = a.intern(&set(vec![m("a_1"), m("z"), m("a_2")])).unwrap();
     let z = a.intern(&set(vec![m("z")])).unwrap();
-    // a_1 and 1 do not compare, but nothing the runtime makes is refused on import
     let apart = a.rt_diff(all, z).unwrap();
-    assert_eq!(a.rt_fmt_tlc(apart), "{a_1, 1}");
+    assert_eq!(a.rt_fmt_tlc(apart), "{a_1, a_2}");
     let f = a
         .rt_func_merge(
             a.intern(&func(vec![(m("a_1"), int(0))])).unwrap(),
@@ -244,21 +248,34 @@ fn sets_whose_neighbours_do_not_compare_survive_a_checkpoint() {
         NameOrder::default(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(b.rt_fmt_tlc(apart), "{a_1, 1}");
+    assert_eq!(b.rt_fmt_tlc(apart), "{a_1, a_2}");
     assert_eq!(b.decode(f), a.decode(f));
-    assert_eq!(b.rt_mem(b.intern_int(1).unwrap(), apart), Ok(true));
-    // a member repeated past a neighbour it does not compare with is still refused
+    assert_eq!(
+        b.rt_mem(b.intern_model_named("a_2").unwrap(), apart),
+        Ok(true)
+    );
+    // a restored set whose members do not join to one sort is refused, however it is
+    // ordered: an integer beside a typed model value
     let one = a.intern_int(1).unwrap();
     let a_1 = a.intern_model_named("a_1").unwrap();
-    let mut bad = a.export_arena();
-    let shard = bad
-        .vals
-        .iter_mut()
-        .find(|s| s.iter().any(|v| v == a.get(apart)))
-        .unwrap();
-    let at = shard.iter().position(|v| v == a.get(apart)).unwrap();
-    shard[at] = ArenaVal::Set(vec![one, a_1, one].into());
-    assert!(InternArena::import_arena(&bad, NameOrder::default()).is_err());
+    let at = |snap: &mut Snapshot| -> (usize, usize) {
+        let s = snap
+            .vals
+            .iter()
+            .position(|s| s.iter().any(|v| v == a.get(apart)))
+            .unwrap();
+        let i = snap.vals[s].iter().position(|v| v == a.get(apart)).unwrap();
+        (s, i)
+    };
+    for members in [vec![a_1, one], vec![one, a_1], vec![one, a_1, one]] {
+        let mut bad = a.export_arena();
+        let (s, i) = at(&mut bad);
+        bad.vals[s][i] = ArenaVal::Set(members.into());
+        let Err(err) = InternArena::import_arena(&bad, NameOrder::default()) else {
+            panic!("a set of members of sorts that do not join was restored");
+        };
+        assert!(err.0.contains("cannot build the set"), "{err}");
+    }
 }
 
 #[test]

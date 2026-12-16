@@ -4,8 +4,8 @@
 use warpspec_modules::fp64::Fp64;
 
 use crate::diagnostic::{Position, argument};
-use crate::error::{Fault, MessageProvenance, R};
 use crate::{Budget, Lazy, Value};
+use warpspec_value::error::{Fault, MessageProvenance, R};
 
 /// TLC's value fingerprints under the polynomial of one `-fp N`
 #[derive(Clone, Debug)]

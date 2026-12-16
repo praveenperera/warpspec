@@ -17,7 +17,7 @@ use super::expr::Collection;
 use super::*;
 use crate::univ::Staged;
 use warpspec_lir::ir::LazySet;
-use warpspec_value::Items;
+use warpspec_tlc_value::Items;
 
 fn lazy_code(s: &LazySet) -> String {
     let boxed = |x| format!("Box::new({})", lazy_code(x));
@@ -140,9 +140,13 @@ use ::warpspec_intern::gm;
 use ::warpspec_intern::InternArena;
 
 /// The state holds handles into the model's interned arena, so a checkpoint saves the arena
-/// (its snapshot, and how to restore one) along with the states
-pub const INTERN_HOOKS: Option<(fn() -> Vec<u8>, fn(&[u8]) -> Result<(), String>)> =
-    Some((intern_export, intern_install));
+/// (its snapshot, and how to restore one) along with the states, and a run reads what the
+/// arena could not answer once it ends
+pub const INTERN_HOOKS: Option<(
+    fn() -> Vec<u8>,
+    fn(&[u8]) -> Result<(), String>,
+    fn() -> Option<String>,
+)> = Some((intern_export, intern_install, intern_unanswered));
 
 static ARENA: gm::Model = gm::Model::new(&ORDER);
 
@@ -160,6 +164,12 @@ pub fn intern_export() -> Vec<u8> {
 /// Restores a checkpoint's arena before the model first uses its own
 pub fn intern_install(bytes: &[u8]) -> Result<(), String> {
     ARENA.install(bytes, seed)
+}
+
+/// The first operation the model asked of its arena that got neither a value nor TLC's
+/// error, which leaves the run with no verdict
+pub fn intern_unanswered() -> Option<String> {
+    ARENA.unanswered().map(|why| why.to_string())
 }
 
 /// Interns the constants the generator interned, in its order, so each gets the id the
@@ -433,7 +443,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let list = |xs: &[Value]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
         let op = match c {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Bool(b) => SeedOp::Bool(*b),
             Value::Int(i) => SeedOp::Int(
                 i32::try_from(*i).map_err(|_| format!("{i} is outside TLC's 32-bit integers"))?,
@@ -1133,10 +1143,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let b = |x| self.lazy_set(x).map(Box::new);
         Ok(match c {
             Value::Lazy(s) => match &**s {
-                warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Filter(_)
-                | warpspec_value::Lazy::FailedFilter(..)
-                | warpspec_value::Lazy::Unreduced(..) => {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::Nat => LazySet::Nat,
@@ -1361,10 +1371,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 fn lazy_mem_raise(c: &Value) -> Raise {
     match c {
         Value::Lazy(s) => match &**s {
-            warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Filter(_)
-            | warpspec_value::Lazy::FailedFilter(..)
-            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
             Lazy::Nat | Lazy::Int | Lazy::Strings => Raise::Module,
             Lazy::Seq(e) => match lazy_mem_raise(e) {
                 Raise::Module => Raise::Module,

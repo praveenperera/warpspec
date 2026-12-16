@@ -152,7 +152,7 @@ enum Shape {
 impl Shape {
     fn of(c: &Value) -> Option<Shape> {
         Some(match c {
-            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
             Value::Int(_) => Shape::Int,
             Value::Bool(_) => Shape::Bool,
             Value::Str(_) => Shape::Str,
@@ -291,9 +291,9 @@ impl<'c> Members<'c> {
     /// Test membership using the function domain retained on the constant
     pub(crate) fn test(&self, x: &Value, ord: &TlcOrder) -> R<Option<bool>> {
         match self.s {
-            Value::Set(_) if self.search == Search::Normalized => {
-                ord.tlc(|b| warpspec_value::member(x, self.s, b)).map(Some)
-            }
+            Value::Set(_) if self.search == Search::Normalized => ord
+                .tlc(|b| warpspec_tlc_value::member(x, self.s, b))
+                .map(Some),
             Value::Set(xs) => {
                 let shape = || {
                     self.shape
@@ -539,10 +539,10 @@ fn sym_mem(x: &Value, s: &Value, sym: &Lazy, ord: &TlcOrder) -> R<Option<bool>> 
         return x.member(s, ord).map(Some);
     }
     match sym {
-        warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Filter(_)
-        | warpspec_value::Lazy::FailedFilter(..)
-        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
         Lazy::Seq(e) => match tuple_items(x) {
             Some(items) => all_in_set(&items, e, ord),
             None => shapeless_module("non-sequence"),

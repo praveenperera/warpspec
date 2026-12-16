@@ -1250,6 +1250,36 @@ mod tests {
     use crate::cache::{Cache, Provenance};
 
     #[test]
+    fn runners_embed_the_value_core_alone_with_its_own_manifest() {
+        let embedded = |rel: &str| FILES.iter().find_map(|(r, c)| (*r == rel).then_some(*c));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let on_disk =
+            |rel: &str| std::fs::read_to_string(root.join(rel)).expect("a repository file");
+        // the manifest and build script as written, not one made up for the runner
+        assert_eq!(
+            embedded("value/Cargo.toml"),
+            Some(on_disk("crates/value/Cargo.toml").as_str())
+        );
+        assert_eq!(
+            embedded("value/build.rs"),
+            Some(on_disk("crates/value/build.rs").as_str())
+        );
+        assert!(embedded("value/src/canon.rs").is_some());
+        // the TLC object model is no part of any runner
+        let model: Vec<&str> = FILES
+            .iter()
+            .map(|(rel, _)| *rel)
+            .filter(|rel| rel.starts_with("tlc-value/") || rel.contains("tlc_value"))
+            .collect();
+        assert_eq!(model, Vec::<&str>::new());
+        assert!(
+            FILES.iter().all(
+                |(_, c)| !c.contains("warpspec_tlc_value") && !c.contains("warpspec-tlc-value")
+            )
+        );
+    }
+
+    #[test]
     fn the_bundled_run_is_exactly_the_bundled_files() {
         let filtered: Vec<_> = FILES.iter().filter(|(rel, _)| bundled_file(rel)).collect();
         let run: Vec<_> = BUNDLED_FILES.iter().collect();

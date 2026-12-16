@@ -1,27 +1,41 @@
 //! TLA+ operators on canonical values, with TLC's semantics and errors
 //!
-//! Every operator takes values of a [`Build`] store and returns one it built in canonical
-//! form, failing where TLC's evaluation fails: an operand of the wrong kind, `Head(<<>>)`, an
-//! index or `SubSeq` bound outside the sequence, a function applied outside its domain,
-//! `CHOOSE` over the empty set, integer overflow and values TLC cannot compare
-//! ([`OpFault`]). A store that cannot hold a result stops ([`ResourceStop`]). The error type is
-//! the caller's, so an operator taking a callback (a set filter's predicate) passes the
-//! callback's own errors on
+//! Every operator takes values of a [`Build`] store and returns one it built through a checked
+//! collection, failing where TLC's evaluation fails whatever form TLC holds the operands in: an
+//! operand of the wrong kind, `Head(<<>>)`, an index or `SubSeq` bound outside the sequence, a
+//! function applied outside its domain, `CHOOSE` over the empty set or integer overflow
+//! ([`OpFault`]). Every comparison an operator makes is of a pair proven comparable: a set
+//! operation, membership test, lookup or merge whose operands' sorts do not join is declined
+//! ([`Decline`]), never answered with TLC's error, which TLC may raise only for one receiver.
+//! A store that cannot hold a result stops ([`ResourceStop`]). The error type is the caller's,
+//! so an operator taking a callback (a set filter's predicate) passes the callback's own
+//! errors on
 
 use std::cmp::Ordering;
 
-use super::order::{Fcn, Key, cmp, cmp_key, search, sort_graph, sort_set};
-use super::{Build, Node, OpFault, Store, to_tlc_string};
+use super::checked::CheckError;
+use super::order::{Fcn, Key, Probe, cmp_key, cmp_proven};
+use super::{
+    Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpFault, Read, SortId,
+    Store, to_tlc_string,
+};
 use crate::error::ResourceStop;
 use crate::kind::MAX_SUBSET_BASE;
 use crate::text::str_lit;
 
-/// An error an operator may return: TLC's error or the store's stop
-pub trait OpErr: From<OpFault> + From<ResourceStop> {}
+/// An error an operator may return: TLC's error, this core's decline or the store's stop
+pub trait OpErr: From<OpFault> + From<Decline> + From<ResourceStop> {}
 
-impl<E: From<OpFault> + From<ResourceStop>> OpErr for E {}
+impl<E: From<OpFault> + From<Decline> + From<ResourceStop>> OpErr for E {}
 
-fn mismatch<'s, S: Store + ?Sized>(
+fn checked<E: OpErr>(e: CheckError) -> E {
+    match e {
+        CheckError::Tlc(f) => f.into(),
+        CheckError::Decline(d) => d.into(),
+    }
+}
+
+fn mismatch<'s, S: Read + ?Sized>(
     s: &'s S,
     op: &'static str,
     expected: &'static str,
@@ -35,7 +49,7 @@ fn mismatch<'s, S: Store + ?Sized>(
 }
 
 /// The members of a set
-pub fn set_members<'s, S: Store + ?Sized>(
+pub fn set_members<'s, S: Read + ?Sized>(
     s: &'s S,
     v: S::Ref<'s>,
     op: &'static str,
@@ -47,7 +61,7 @@ pub fn set_members<'s, S: Store + ?Sized>(
 }
 
 /// The elements of a sequence
-pub fn seq_elems<'s, S: Store + ?Sized>(
+pub fn seq_elems<'s, S: Read + ?Sized>(
     s: &'s S,
     v: S::Ref<'s>,
     op: &'static str,
@@ -59,7 +73,7 @@ pub fn seq_elems<'s, S: Store + ?Sized>(
 }
 
 /// The graph of a function: a sequence, a record or another function
-pub fn fcn<'s, S: Store + ?Sized>(
+pub fn fcn<'s, S: Read + ?Sized>(
     s: &'s S,
     v: S::Ref<'s>,
     op: &'static str,
@@ -68,7 +82,7 @@ pub fn fcn<'s, S: Store + ?Sized>(
 }
 
 /// The integer a value is
-pub fn as_int<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<i32, OpFault> {
+pub fn as_int<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<i32, OpFault> {
     match s.node(v) {
         Node::Int(i) => Ok(i),
         _ => Err(mismatch(s, "an integer operator", "an integer", v)),
@@ -76,7 +90,7 @@ pub fn as_int<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<i32, OpF
 }
 
 /// The Boolean a value is
-pub fn as_bool<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<bool, OpFault> {
+pub fn as_bool<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<bool, OpFault> {
     match s.node(v) {
         Node::Bool(b) => Ok(b),
         _ => Err(mismatch(s, "a Boolean operator", "a Boolean", v)),
@@ -85,10 +99,30 @@ pub fn as_bool<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<bool, O
 
 /// The string a value is, when it is one: TLC's `Len`, `Tail`, `SubSeq` and `\o` also take
 /// strings, as sequences of characters
-fn as_str<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Option<&'s str> {
+fn as_str<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Option<&'s str> {
     match s.node(v) {
         Node::Str(x) => Some(s.str_text(x)),
         _ => None,
+    }
+}
+
+/// The sort the members of set `v` join to
+fn elem_sort<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> SortId {
+    s.sorts()
+        .elem(s.sort(v))
+        .expect("a set's sort is a set sort")
+}
+
+/// The sort the keys of function `f` join to
+fn key_sort<'s, S: Store + ?Sized>(s: &'s S, f: S::Ref<'s>, g: Fcn<'s, S>) -> SortId {
+    match g {
+        _ if g.is_empty() => SortId::NEVER,
+        Fcn::Seq(_) => SortId::INT,
+        Fcn::Rec(_) => SortId::STR,
+        Fcn::Fun(_) => s
+            .sorts()
+            .fun_key(s.sort(f))
+            .expect("a graph's sort is a function sort"),
     }
 }
 
@@ -143,8 +177,13 @@ pub fn mul<'s, S: Build + ?Sized, E: OpErr>(
 
 // sequences
 
+/// The sequence of `xs`
+pub fn seq<S: Build + ?Sized, E: OpErr>(s: &S, xs: Vec<S::Child>) -> Result<S::Child, E> {
+    Ok(CheckedSeq::new(s, xs)?.build()?)
+}
+
 /// `Len(s)`, of a sequence or a string
-pub fn len<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFault> {
+pub fn len<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFault> {
     if let Some(text) = as_str(s, v) {
         return Ok(text.chars().count());
     }
@@ -170,7 +209,7 @@ pub fn tail<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Result<
     }
     match seq_elems(s, v, "Tail")? {
         [] => Err(OpFault::EmptySeq { op: "Tail" }.into()),
-        [_, rest @ ..] => Ok(s.make_seq(rest)?),
+        [_, rest @ ..] => seq(s, rest.to_vec()),
     }
 }
 
@@ -184,7 +223,7 @@ pub fn append<'s, S: Build + ?Sized, E: OpErr>(
     let mut out = Vec::with_capacity(xs.len() + 1);
     out.extend_from_slice(xs);
     out.push(s.own(x));
-    Ok(s.make_seq(&out)?)
+    seq(s, out)
 }
 
 /// `s \o t`, of two sequences or two strings
@@ -207,7 +246,7 @@ pub fn concat<'s, S: Build + ?Sized, E: OpErr>(
     let mut out = Vec::with_capacity(xs.len() + ys.len());
     out.extend_from_slice(xs);
     out.extend_from_slice(ys);
-    Ok(s.make_seq(&out)?)
+    seq(s, out)
 }
 
 fn check_bounds(m: i64, n: i64, len: usize) -> Result<(), OpFault> {
@@ -241,10 +280,10 @@ pub fn subseq<'s, S: Build + ?Sized, E: OpErr>(
     }
     let xs = seq_elems(s, v, "SubSeq")?;
     if m > n {
-        return Ok(s.make_seq(&[])?);
+        return seq(s, Vec::new());
     }
     check_bounds(m, n, xs.len())?;
-    Ok(s.make_seq(&xs[m as usize - 1..n as usize])?)
+    seq(s, xs[m as usize - 1..n as usize].to_vec())
 }
 
 /// `s[i]`, 1-based, an error outside `1..Len(s)`
@@ -280,19 +319,29 @@ pub fn select_seq<'s, S: Build + ?Sized, E: OpErr>(
     if out.len() == xs.len() {
         return Ok(s.own(v));
     }
-    Ok(s.make_seq(&out)?)
+    seq(s, out)
 }
 
 // sets
 
-/// `x \in s`
-pub fn mem<'s, S: Store + ?Sized>(
+/// The set of `xs`, sorted in TLC's order and deduplicated; declined when two members are not
+/// comparable
+pub fn set<S: Build + ?Sized, E: OpErr>(s: &S, xs: Vec<S::Child>) -> Result<S::Child, E> {
+    Ok(CheckedSet::new(s, xs)?.build()?)
+}
+
+/// `x \in s`; declined when `x` is not comparable with the members
+pub fn mem<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     s: &'s S,
     x: S::Ref<'s>,
     set: S::Ref<'s>,
-) -> Result<bool, OpFault> {
+) -> Result<bool, E> {
     let xs = set_members(s, set, "\\in")?;
-    Ok(search(s, xs.len(), |i| s.child(&xs[i]), x)?.is_ok())
+    if xs.is_empty() {
+        return Ok(false);
+    }
+    let probe = Probe::new(s, "test membership of", x, elem_sort(s, set), set)?;
+    Ok(probe.search(xs.len(), |i| s.child(&xs[i])).is_ok())
 }
 
 /// Which members a merge of two sorted sets keeps: those of only the first, of only the
@@ -311,12 +360,16 @@ fn merge<'s, S: Build + ?Sized, E: OpErr>(
     keep: Keep,
 ) -> Result<S::Child, E> {
     let (xs, ys) = (set_members(s, a, op)?, set_members(s, b, op)?);
+    if !xs.is_empty() && !ys.is_empty() {
+        // every member of one is compared with members of the other
+        super::ComparablePair::new(s, op, a, b)?;
+    }
     let mut out = Vec::with_capacity(xs.len() + ys.len());
     // whether the result is `a`: every member of `a` kept and none only of `b`
     let mut is_a = true;
     let (mut i, mut j) = (0, 0);
     while i < xs.len() && j < ys.len() {
-        match cmp(s, s.child(&xs[i]), s.child(&ys[j]))? {
+        match cmp_proven(s, s.child(&xs[i]), s.child(&ys[j])) {
             Ordering::Less => {
                 if keep.first {
                     out.push(xs[i].clone());
@@ -355,7 +408,7 @@ fn merge<'s, S: Build + ?Sized, E: OpErr>(
     if is_a {
         return Ok(s.own(a));
     }
-    Ok(s.make_set(&out)?)
+    Ok(CheckedSet::ordered(s, out)?.build()?)
 }
 
 /// `a \cup b`
@@ -401,11 +454,11 @@ pub fn diff<'s, S: Build + ?Sized, E: OpErr>(
 }
 
 /// `a \subseteq b`
-pub fn is_subseteq<'s, S: Store + ?Sized>(
+pub fn is_subseteq<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
-) -> Result<bool, OpFault> {
+) -> Result<bool, E> {
     let xs = set_members(s, a, "\\subseteq")?;
     // TLC's EnumerableValue.isSubsetEq and SubsetValue.member walk `a` first, so an empty `a`
     // succeeds vacuously without inspecting `b` (`{} \subseteq 1`, `{} \in SUBSET 1`)
@@ -413,10 +466,14 @@ pub fn is_subseteq<'s, S: Store + ?Sized>(
         return Ok(true);
     }
     let ys = set_members(s, b, "\\subseteq")?;
-    // member by member even when `a` is larger, as TLC tests it, so a member that does not
-    // compare with `b`'s is an error
+    if ys.is_empty() {
+        return Ok(false);
+    }
+    // member by member even when `a` is larger, as TLC tests it
+    super::ComparablePair::new(s, "test inclusion of", a, b)?;
     for x in xs {
-        if search(s, ys.len(), |i| s.child(&ys[i]), s.child(x))?.is_err() {
+        let probe = Probe::new(s, "\\subseteq", s.child(x), elem_sort(s, b), b)?;
+        if probe.search(ys.len(), |i| s.child(&ys[i])).is_err() {
             return Ok(false);
         }
     }
@@ -424,7 +481,7 @@ pub fn is_subseteq<'s, S: Store + ?Sized>(
 }
 
 /// `Cardinality(s)`
-pub fn cardinality<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFault> {
+pub fn cardinality<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFault> {
     Ok(set_members(s, v, "Cardinality")?.len())
 }
 
@@ -449,7 +506,7 @@ pub fn subset<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Resul
         loop {
             pick.clear();
             pick.extend(idx.iter().map(|&i| xs[i].clone()));
-            out.push(s.make_set(&pick)?);
+            out.push(CheckedSet::ordered(s, pick.clone())?.build()?);
             let Some(i) = (0..k).rev().find(|&i| idx[i] < n - k + i) else {
                 break;
             };
@@ -459,7 +516,7 @@ pub fn subset<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Resul
             }
         }
     }
-    Ok(s.make_set(&out)?)
+    Ok(CheckedSet::ordered(s, out)?.build()?)
 }
 
 /// `UNION s`, for a set of sets
@@ -487,7 +544,7 @@ pub fn filter<'s, S: Build + ?Sized, E: OpErr>(
     if out.len() == xs.len() {
         return Ok(s.own(v));
     }
-    Ok(s.make_set(&out)?)
+    Ok(CheckedSet::ordered(s, out)?.build()?)
 }
 
 /// `{f(x) : x \in s}`
@@ -544,22 +601,24 @@ pub fn domain<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, f: S::Ref<'s>) -> Resul
         .map(|i| key_child(s, g.key(s, i)))
         .collect::<Result<Vec<_>, _>>()?;
     // keys are kept in TLC's order
-    Ok(s.make_set(&keys)?)
+    Ok(CheckedSet::ordered(s, keys)?.build()?)
 }
 
-fn find_field<S: Store + ?Sized>(s: &S, fs: &[(S::Str, S::Child)], name: &S::Str) -> Option<usize> {
+fn find_field<S: Read + ?Sized>(s: &S, fs: &[(S::Str, S::Child)], name: &S::Str) -> Option<usize> {
     fs.binary_search_by(|(n, _)| s.str_cmp(n, name)).ok()
 }
 
 /// The position of key `x` in `f`'s graph, or none outside its domain. A sequence takes only
-/// an integer and a record only a string, as in TLC
-fn find<'s, S: Store + ?Sized>(
+/// an integer and a record only a string, as TLC's lookup on a tuple or record does and its
+/// lookup on a function of those keys fails on any other key too; any other function takes
+/// a key comparable with its own, and declines one that is not
+fn find<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     s: &'s S,
     f: S::Ref<'s>,
     g: Fcn<'s, S>,
     x: S::Ref<'s>,
     op: &'static str,
-) -> Result<Option<usize>, OpFault> {
+) -> Result<Option<usize>, E> {
     let wrong = |expected| OpFault::TypeMismatch {
         op,
         expected,
@@ -569,13 +628,16 @@ fn find<'s, S: Store + ?Sized>(
         Fcn::Seq(xs) => match s.node(x) {
             Node::Int(i) if i >= 1 && (i as usize) <= xs.len() => Ok(Some(i as usize - 1)),
             Node::Int(_) => Ok(None),
-            _ => Err(wrong("an integer argument for a sequence")),
+            _ => Err(wrong("an integer argument for a sequence").into()),
         },
         Fcn::Rec(fs) => match s.node(x) {
             Node::Str(name) => Ok(find_field(s, fs, name)),
-            _ => Err(wrong("a string argument for a record")),
+            _ => Err(wrong("a string argument for a record").into()),
         },
-        Fcn::Fun(kv) => Ok(search(s, kv.len(), |i| s.child(&kv[i].0), x)?.ok()),
+        Fcn::Fun(kv) => {
+            let probe = Probe::new(s, op, x, key_sort(s, f, g), f)?;
+            Ok(probe.search(kv.len(), |i| s.child(&kv[i].0)).ok())
+        }
     }
 }
 
@@ -586,7 +648,7 @@ pub fn apply<'s, S: Build + ?Sized, E: OpErr>(
     x: S::Ref<'s>,
 ) -> Result<S::Child, E> {
     let g = fcn(s, f, "function application")?;
-    match find(s, f, g, x, "function application")? {
+    match find::<S, E>(s, f, g, x, "function application")? {
         Some(i) => Ok(g.val_child(i).clone()),
         None => Err(OpFault::NotInDomain {
             arg: to_tlc_string(s, x),
@@ -636,7 +698,7 @@ pub fn except<'s, S: Build + ?Sized, E: OpErr>(
     v: S::Ref<'s>,
 ) -> Result<S::Child, E> {
     let g = fcn(s, f, "EXCEPT")?;
-    let Some(i) = find(s, f, g, x, "EXCEPT")? else {
+    let Some(i) = find::<S, E>(s, f, g, x, "EXCEPT")? else {
         return Ok(s.own(f));
     };
     if s.identical(g.val(s, i), v) {
@@ -646,22 +708,23 @@ pub fn except<'s, S: Build + ?Sized, E: OpErr>(
         Fcn::Seq(xs) => {
             let mut out = xs.to_vec();
             out[i] = s.own(v);
-            Ok(s.make_seq(&out)?)
+            seq(s, out)
         }
         Fcn::Rec(fs) => {
             let mut out = fs.to_vec();
             out[i].1 = s.own(v);
-            Ok(s.make_rec(&out)?)
+            Ok(CheckedFields::ordered(s, out)?.build()?)
         }
         Fcn::Fun(kv) => {
             let mut out = kv.to_vec();
             out[i].1 = s.own(v);
-            Ok(s.make_fun(&out)?)
+            Ok(Function::ordered(s, out, key_sort(s, f, g))?.build()?)
         }
     }
 }
 
-/// `f @@ g`: on `DOMAIN f \cup DOMAIN g`, `f`'s value where `f` is defined and `g`'s elsewhere
+/// `f @@ g`: on `DOMAIN f \cup DOMAIN g`, `f`'s value where `f` is defined and `g`'s elsewhere;
+/// declined when a key of one is not comparable with the other's
 pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
     s: &'s S,
     f: S::Ref<'s>,
@@ -674,10 +737,21 @@ pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
     if a.is_empty() {
         return Ok(s.own(g));
     }
+    let key = match s.sorts().join(key_sort(s, f, a), key_sort(s, g, b)) {
+        Some(k) => k,
+        None => {
+            return Err(Decline::Incomparable {
+                op: "merge the domains of",
+                a: to_tlc_string(s, f),
+                b: to_tlc_string(s, g),
+            }
+            .into());
+        }
+    };
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
-        match cmp_key(s, a.key(s, i), b.key(s, j))? {
+        match cmp_key(s, a.key(s, i), b.key(s, j)) {
             Ordering::Less => {
                 out.push((a.key(s, i), a.val_child(i)));
                 i += 1;
@@ -699,7 +773,7 @@ pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
         .into_iter()
         .map(|(k, v)| Ok((key_child(s, k)?, v.clone())))
         .collect::<Result<Vec<_>, ResourceStop>>()?;
-    sorted_graph(s, &kv)
+    Ok(Function::ordered(s, kv, key)?.build()?)
 }
 
 /// `x :> v`, the function on `{x}`
@@ -708,84 +782,30 @@ pub fn single<'s, S: Build + ?Sized, E: OpErr>(
     x: S::Ref<'s>,
     v: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    sorted_graph(s, &[(s.own(x), s.own(v))])
+    function(s, vec![(s.own(x), s.own(v))])
 }
 
 // construction
-
-/// The set of `xs`, sorted in TLC's order and deduplicated; fails as TLC does when two members
-/// cannot be compared
-pub fn set<S: Build + ?Sized, E: OpErr>(s: &S, mut xs: Vec<S::Child>) -> Result<S::Child, E> {
-    sort_set(s, &mut xs)?;
-    Ok(s.make_set(&xs)?)
-}
 
 /// The record with these fields, sorted by name; `[]` with no fields is the function on the
 /// empty set, `<<>>`
 pub fn record<S: Build + ?Sized, E: OpErr>(
     s: &S,
-    mut fs: Vec<(S::Str, S::Child)>,
+    fs: Vec<(S::Str, S::Child)>,
 ) -> Result<S::Child, E> {
-    fs.sort_by(|a, b| s.str_cmp(&a.0, &b.0));
-    if let Some(w) = fs.windows(2).find(|w| w[0].0 == w[1].0) {
-        return Err(OpFault::DuplicateKey {
-            key: format!("field {}", s.str_text(&w[0].0)),
-        }
-        .into());
-    }
     if fs.is_empty() {
-        return Ok(s.make_seq(&[])?);
+        return seq(s, Vec::new());
     }
-    Ok(s.make_rec(&fs)?)
+    Ok(CheckedFields::new(s, fs).map_err(checked::<E>)?.build()?)
 }
 
 /// The function with this graph, in canonical form: on `1..n` or the empty set a sequence, on
 /// a nonempty set of strings a record, otherwise sorted by key in TLC's order. A key given
-/// twice with one value counts once; with two it is refused
+/// twice with one value counts once; with two it is TLC's error. Declined when two keys are
+/// not comparable
 pub fn function<S: Build + ?Sized, E: OpErr>(
     s: &S,
-    mut kv: Vec<(S::Child, S::Child)>,
+    kv: Vec<(S::Child, S::Child)>,
 ) -> Result<S::Child, E> {
-    sort_graph(s, &mut kv)?;
-    let mut out: Vec<(S::Child, S::Child)> = Vec::with_capacity(kv.len());
-    for (k, v) in kv {
-        match out.last() {
-            Some((pk, pv)) if s.identical(s.child(pk), s.child(&k)) => {
-                if !s.identical(s.child(pv), s.child(&v)) {
-                    return Err(OpFault::DuplicateKey {
-                        key: format!("function key {}", to_tlc_string(s, s.child(&k))),
-                    }
-                    .into());
-                }
-            }
-            _ => out.push((k, v)),
-        }
-    }
-    sorted_graph(s, &out)
-}
-
-/// The function with this graph, sorted by key without duplicates, in canonical form
-pub fn sorted_graph<S: Build + ?Sized, E: OpErr>(
-    s: &S,
-    kv: &[(S::Child, S::Child)],
-) -> Result<S::Child, E> {
-    let is_seq = kv.iter().enumerate().all(
-        |(i, (k, _))| matches!(s.node(s.child(k)), Node::Int(n) if i64::from(n) == i as i64 + 1),
-    );
-    if is_seq {
-        let xs: Vec<S::Child> = kv.iter().map(|(_, v)| v.clone()).collect();
-        return Ok(s.make_seq(&xs)?);
-    }
-    let names: Option<Vec<(S::Str, S::Child)>> = kv
-        .iter()
-        .map(|(k, v)| match s.node(s.child(k)) {
-            Node::Str(n) => Some((n.clone(), v.clone())),
-            _ => None,
-        })
-        .collect();
-    if let Some(fs) = names {
-        // strings sort in TLC's name order, as record fields do
-        return Ok(s.make_rec(&fs)?);
-    }
-    Ok(s.make_fun(kv)?)
+    Ok(Function::new(s, kv).map_err(checked::<E>)?.build()?)
 }
