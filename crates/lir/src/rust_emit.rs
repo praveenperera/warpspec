@@ -317,11 +317,10 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     // Emit top-level functions; a trace walk takes the trace's sink, not the search's
-    let protocols = crate::verify::sink_protocols(m)?;
     let mut fns_out = String::new();
     let mut sink_state_words: Option<u64> = None;
     for f in &m.funcs {
-        let trace_sink = protocols.get(f.name.as_str()) == Some(&SinkProtocol::Trace);
+        let trace_sink = f.sink && crate::verify::sink_protocol(&f.name) == SinkProtocol::Trace;
         if f.sink && !trace_sink {
             features.uses_sink = true;
         }
@@ -428,7 +427,8 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     if let Some(w) = state_words
-        && (opts.emit_meta_consts || (opts.emit_sink_trait && features.uses_sink))
+        && (opts.emit_meta_consts
+            || (opts.emit_sink_trait && (features.uses_sink || features.uses_trace_sink)))
     {
         writeln!(out, "pub type State = [u64; {w}];").unwrap();
     }

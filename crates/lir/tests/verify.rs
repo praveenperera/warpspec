@@ -6,8 +6,11 @@
 use warpspec_gen::fixtures::{module, probe};
 use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::gpu::Kind;
-use warpspec_lir::ir::{Block, HostFn, Int, Label, Stmt, Ty};
+use warpspec_lir::ir::{
+    Arg, Block, Expr, ExprKind, Func, HostFn, Int, Label, Module, Place, Stmt, Ty,
+};
 use warpspec_lir::traced::TraceWalk;
+use warpspec_lir::verify::MODULE;
 use warpspec_lir::{GpuModule, VerifyError, verify, verify_probe};
 
 #[test]
@@ -142,4 +145,67 @@ fn a_gpu_module_calls_no_cpu_only_function() {
     let m = verify_probe(b.finish().unwrap()).expect("a well-formed module");
     let err = GpuModule::try_from(m).expect_err("a CPU-only call");
     assert_eq!(err.kind, Kind::CpuOnlyBuiltin);
+}
+
+/// Only the walks verification writes report trace events or take a trace sink, so no backend
+/// lowers a search function against the trace sink's layout, or a walk against the search's
+#[test]
+fn trace_events_belong_to_the_verifier_s_walks_alone() {
+    let verified = module("trace_hanoi");
+    let walk = verified.func(TraceWalk::Full.name()).unwrap().clone();
+    let raw = verified.into_module();
+    let refusal = |m: Module| match verify(m) {
+        Err(VerifyError::Malformed { item, reason }) => (item, reason),
+        other => panic!("{other:?}"),
+    };
+
+    // `successors` with a walk's body takes the search's sink but reports trace events
+    let mut m = raw.clone();
+    let succ = m.funcs.iter_mut().find(|f| f.name == "successors").unwrap();
+    assert_eq!((succ.sink, &succ.ret), (walk.sink, &walk.ret));
+    *succ = Func {
+        name: "successors".into(),
+        ..walk.clone()
+    };
+    assert_eq!(
+        refusal(m),
+        (
+            "successors".to_string(),
+            "a trace event outside the trace walks the verifier writes".to_string()
+        )
+    );
+
+    // a search function hands its sink to a walk
+    let mut m = raw.clone();
+    let succ = m.funcs.iter_mut().find(|f| f.name == "successors").unwrap();
+    let state = succ.params[0].local;
+    succ.body.stmts = vec![Stmt::Return(Some(Expr {
+        ty: Ty::Int(Int::U32),
+        kind: ExprKind::Call {
+            func: TraceWalk::Full.name().into(),
+            args: vec![Arg::Place(Place::Local(state))],
+            sink: true,
+        },
+    }))];
+    let (item, reason) = refusal(m);
+    assert_eq!(item, "successors");
+    assert_eq!(
+        reason,
+        format!(
+            "a call passing its sink to {}, which takes another protocol's",
+            TraceWalk::Full.name()
+        )
+    );
+
+    // a walk reads an overflow site from a successor's first word, so a model of states
+    // without words writes none
+    let mut m = raw;
+    m.meta.words = 0;
+    assert_eq!(
+        refusal(m),
+        (
+            MODULE.to_string(),
+            "slot functions over states of no words".to_string()
+        )
+    );
 }

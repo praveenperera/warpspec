@@ -422,60 +422,16 @@ fn visit_expr<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     }
 }
 
-/// The sink protocol each sink-taking function uses, its own calls' and its callees'; a
-/// function that uses both is malformed
-pub fn sink_protocols(m: &Module) -> R<HashMap<&str, SinkProtocol>> {
-    let mut own: HashMap<&str, (HashSet<SinkProtocol>, Vec<&str>)> = HashMap::new();
-    for f in m.all_funcs().filter(|f| f.sink) {
-        let mut ps = HashSet::new();
-        let mut callees = Vec::new();
-        visit_block(&f.body, &mut |e| match &e.kind {
-            ExprKind::Sink(s) => {
-                ps.insert(s.protocol());
-            }
-            ExprKind::Call {
-                func, sink: true, ..
-            } => callees.push(func.as_str()),
-            _ => {}
-        });
-        own.insert(f.name.as_str(), (ps, callees));
+/// The sink protocol of a sink-taking function named `name`: a trace walk's for the walks
+/// verification writes, which alone report trace events, else the search's. The verifier
+/// refuses a sink call or a sink passed across protocols, so a backend lowers each function
+/// against the one sink layout its protocol names
+pub fn sink_protocol(name: &str) -> SinkProtocol {
+    if TraceWalk::from_name(name).is_some() {
+        SinkProtocol::Trace
+    } else {
+        SinkProtocol::Search
     }
-    // propagate callees' protocols to a fixpoint
-    loop {
-        let mut changed = false;
-        let names: Vec<&str> = own.keys().copied().collect();
-        for n in names {
-            let callees = own[n].1.clone();
-            let mut add = HashSet::new();
-            for c in callees {
-                if let Some((ps, _)) = own.get(c) {
-                    add.extend(ps.iter().copied());
-                }
-            }
-            let ps = &mut own.get_mut(n).expect("a known function").0;
-            for p in add {
-                changed |= ps.insert(p);
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut out = HashMap::new();
-    for (n, (ps, _)) in own {
-        match ps.len() {
-            0 => {}
-            1 => {
-                out.insert(n, *ps.iter().next().expect("one protocol"));
-            }
-            _ => {
-                return Err(format!(
-                    "{n} reports to both the search's sink and a trace walk's"
-                ));
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// The typing rules every backend relies on, over every function
@@ -496,7 +452,6 @@ fn check_module(m: &Module, shape: Option<&SlotShape>) -> Result<(), VerifyError
             return Err(malformed(&f.name)("a function defined twice".into()));
         }
     }
-    sink_protocols(m).map_err(malformed(MODULE))?;
     let famw = shape.map_or(1, |s| s.famw);
     for f in all {
         Checker {
@@ -889,6 +844,11 @@ impl Checker<'_> {
                 if *sink && !self.f.sink {
                     return Err(format!("{func} takes a sink this function does not have"));
                 }
+                if *sink && sink_protocol(func) != sink_protocol(&self.f.name) {
+                    return Err(format!(
+                        "a call passing its sink to {func}, which takes another protocol's"
+                    ));
+                }
                 if args.len() != g.params.len() {
                     return Err(format!(
                         "a call of {func} with {} arguments, not {}",
@@ -927,6 +887,14 @@ impl Checker<'_> {
             ExprKind::Sink(s) => {
                 if !self.f.sink {
                     return Err("a sink call from a function without one".into());
+                }
+                if s.protocol() != sink_protocol(&self.f.name) {
+                    return Err(match s.protocol() {
+                        SinkProtocol::Trace => {
+                            "a trace event outside the trace walks the verifier writes".into()
+                        }
+                        SinkProtocol::Search => "a search sink call in a trace walk".into(),
+                    });
                 }
                 let (operands, ret) = match s {
                     SinkCall::Generated | SinkCall::Overflow => (vec![], Ty::Unit),

@@ -111,7 +111,7 @@ pub struct SlotShape {
     /// The slots of a model that calls the checker's runtime, which builds every slot in order
     /// rather than those `enabled` lists, so a slot's guard reads the registers the slots
     /// before it wrote
-    pub every: Option<u64>,
+    pub every: Option<u32>,
 }
 
 /// The cursor words a trace event carries in `m`, `max(FAM, 1)` for a model with family
@@ -168,6 +168,10 @@ impl SlotShape {
             }
         }
         let words = m.meta.words;
+        if words == 0 {
+            // a walk reads an overflow site from a successor's first word
+            return Err(module("slot functions over states of no words".into()));
+        }
         let state = u64_array(words);
         let get = |name: &str| {
             m.func(name)
@@ -182,6 +186,12 @@ impl SlotShape {
                 )));
             }
         };
+        // a slot is a u32 `w * 64 + bit` over the mask's words
+        if mask_words > u64::from(u32::MAX) / 64 + 1 {
+            return Err(malformed("enabled")(format!(
+                "a mask of {mask_words} words, past u32 slots"
+            )));
+        }
         if sig(enabled)? != [(Pass::Ref, state.clone())] || enabled.sink {
             return Err(malformed("enabled")(
                 "enabled is not enabled(s: &State) -> mask".into(),
@@ -247,7 +257,7 @@ impl SlotShape {
         let every = if m.meta.runtime {
             let n = int_const(m, "SLOTS")
                 .ok_or_else(|| module("a runtime model without SLOTS".into()))?;
-            Some(u64::try_from(n).map_err(|_| malformed("SLOTS")("SLOTS out of range".into()))?)
+            Some(u32::try_from(n).map_err(|_| malformed("SLOTS")("SLOTS out of range".into()))?)
         } else {
             None
         };
@@ -585,7 +595,6 @@ fn walk(shape: &SlotShape, walk: TraceWalk) -> Func {
     }];
     match shape.every {
         Some(slots) => {
-            let slots = u32::try_from(slots).unwrap_or(u32::MAX);
             let mut body = slot;
             body.push(w.assign(l.k, bin(BinOp::Add, w.get(l.k), u32_(1))));
             stmts.push(Stmt::Let {
