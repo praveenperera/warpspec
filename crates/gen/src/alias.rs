@@ -843,8 +843,10 @@ pub fn fold(order: &crate::stage::TlcOrder, v: V) -> Option<Value> {
                     .collect::<Option<_>>()?,
             )
             .ok()?,
-        V::Fun(kv) => order.tracker.stage_fun(
-            kv.into_iter()
+        V::Fun(kv) => order.tracker.fold_graph(
+            &kv,
+            kv.iter()
+                .cloned()
                 .map(|(k, v)| Some((k, fold(order, v)?)))
                 .collect::<Option<_>>()?,
         ),

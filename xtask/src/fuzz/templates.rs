@@ -461,15 +461,22 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("sub/a.json", <<{n}>>) /\ CSVRec
             );
         }
         7 => {
-            // both graphs share an asymmetric domain already normalized by the decoder
+            // the decoder normalizes the domain, EXCEPT keeps it, and @@ builds a new one
             let value = rng.range(1, 23);
+            let comparison = match rng.range(0, 4) {
+                0 => format!(r"FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{}}"),
+                1 => format!("FromCBOR(F({value}))[<<1>>] = {value}"),
+                2 => "([FromCBOR(F(0)) EXCEPT ![<<1>>] = x] @@ <<>>) = <<>>".into(),
+                3 => "(([a |-> 1, b |-> 2] :> x @@ <<1>> :> 0) @@ <<>>) # <<>>".into(),
+                _ => r"[k \in {[a |-> 1, b |-> 2], <<1>>} |-> x] = <<>>".into(),
+            };
             return small_case(
                 ", CBOR, Sequences",
                 format!(
                     r"Init == x = 0
 Next == UNCHANGED x
 F(i) == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,i>>
-Inv == x # 0 \/ FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{{{}}}}"
+Inv == x # 0 \/ {comparison}"
                 ),
                 "INVARIANT Inv\n",
                 false,

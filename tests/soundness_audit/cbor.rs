@@ -1,5 +1,7 @@
 //! CommunityModules CBOR decoding across CPU engines and storage modes
-use crate::support::{BACKENDS, Verdict, assert_verdict, tlc, write_spec};
+use crate::support::{
+    BACKENDS, Verdict, assert_verdict, check_all_modes_printing, tlc, write_spec,
+};
 
 /// TLC rejects the first incomparable pair while checking the initial invariant
 #[test]
@@ -49,6 +51,22 @@ Inv == Cardinality(FromCBOR(<<217,1,2,139,0,1,2,3,4,5,6,7,8,9,10>>)) = x + 11
 /// against the tuple again would turn an invariant violation into an evaluation error
 #[test]
 fn nested_functions_keep_the_normalized_domain() {
+    let module = |comparison: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, CBOR, Sequences, TLC
+VARIABLE x
+Init == x \in {{0, 1}}
+Next == UNCHANGED x
+Bad == [a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0
+F(i) == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,i>>
+R(i) == <<217,128,232,130,130,129,1,i,130,162,97,97,1,97,98,2,0>>
+Inv == x # 0 \/ {comparison}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for (case, comparison, verdict) in [
         (
             "nested functions",
@@ -70,6 +88,62 @@ fn nested_functions_keep_the_normalized_domain() {
             "FromCBOR(F(0)) # FromCBOR(F(0))",
             Verdict::Violated(12, "Inv"),
         ),
+        (
+            "lookup",
+            "FromCBOR(F(0))[<<1>>] = 1",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "updated domain",
+            r"[FromCBOR(F(0)) EXCEPT ![<<1>>] = x] = [i \in {1} |-> 0]",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "override",
+            r"(FromCBOR(F(0)) @@ (<<1>> :> 1)) = [i \in {1} |-> 0]",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "override after update",
+            "([FromCBOR(F(0)) EXCEPT ![<<1>>] = x] @@ <<>>) = <<>>",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "empty override",
+            r"(FromCBOR(F(0)) @@ <<>>) = [i \in {1} |-> 0]",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "enumerated keys",
+            r"[k \in {[a |-> 1, b |-> 2], <<1>>} |-> 0] = [i \in {1} |-> 0]",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "reversed enumeration",
+            r"[k \in {<<1>>, [a |-> 1, b |-> 2]} |-> 0] = [i \in {1} |-> 0]",
+            Verdict::Error(75),
+        ),
+        // these overrides put the record first, so their normalization must fail
+        (
+            "unsorted override",
+            "(Bad @@ <<>>) # <<>>",
+            Verdict::Error(75),
+        ),
+        (
+            "unsorted update",
+            "[Bad EXCEPT ![<<1>>] = 1] # <<>>",
+            Verdict::Error(75),
+        ),
+        (
+            "unsorted runtime domain",
+            r"(Bad @@ <<>>) = [i \in {j \in {1,2} : j <= x} |-> 0]",
+            Verdict::Error(75),
+        ),
+        (
+            "selected domain",
+            r"(IF x = 0 THEN Bad @@ <<>> ELSE [i \in {1} |-> 0]) = [i \in {j \in {1,2} : j <= x} |-> 0]",
+            Verdict::Error(75),
+        ),
         // the opposite byte order makes the decoder itself compare the record with the tuple
         (
             "reversed keys",
@@ -77,24 +151,21 @@ fn nested_functions_keep_the_normalized_domain() {
             Verdict::Error(75),
         ),
     ] {
-        let tla = format!(
-            r"---- MODULE M ----
-EXTENDS Naturals, CBOR, Sequences
-VARIABLE x
-Init == x = 0
-Next == UNCHANGED x
-F(i) == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,i>>
-R(i) == <<217,128,232,130,130,129,1,i,130,162,97,97,1,97,98,2,0>>
-Inv == x # 0 \/ {comparison}
-====
-"
-        );
-        assert_verdict(
-            case,
-            &tla,
-            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-            &[],
-            verdict,
-        );
+        assert_verdict(case, &module(comparison), cfg, &[], verdict);
+    }
+    for (arg, status, prints) in [
+        ("Bad @@ <<>>", 75, serde_json::json!([])),
+        (
+            "[FromCBOR(F(0)) EXCEPT ![<<1>>] = x]",
+            12,
+            serde_json::json!(["(<<1>> :> 0 @@ [a |-> 1, b |-> 2] :> 0)"]),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tla = module(&format!(r"(PrintT({arg}) /\ FALSE)"));
+        check_all_modes_printing(dir.path(), "M", &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(status), "{arg} {at}: {v}");
+            assert_eq!(v["prints"], prints, "{arg} {at}: {v}");
+        });
     }
 }

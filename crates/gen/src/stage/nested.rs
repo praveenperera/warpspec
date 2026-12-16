@@ -335,8 +335,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         .map(|(i, x)| self.tag_nested(var, x, reps.at(&Value::Int(i))))
                         .collect::<R<_>>()?,
                 )),
-                V::Fun(kv) => Ok(V::Fun(
-                    kv.into_iter()
+                V::Fun(kv) => Ok(V::updated(
+                    &kv,
+                    kv.iter()
+                        .cloned()
                         .map(|(k, x)| {
                             let x = self.tag_nested(var, x, reps.at(&k))?;
                             Ok((k, x))
@@ -372,7 +374,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         ),
                         Value::Seq(xs, _) => V::Tup(xs.into_iter().map(V::C).collect()),
                         Value::Fun(kv, _) => {
-                            V::Fun(kv.into_iter().map(|(k, x)| (k, V::C(x))).collect())
+                            V::updated(&kv, kv.iter().cloned().map(|(k, x)| (k, V::C(x))).collect())
                         }
                         _ => unreachable!(),
                     };

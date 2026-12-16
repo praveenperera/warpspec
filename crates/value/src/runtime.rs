@@ -45,6 +45,87 @@ pub enum Normalization {
     Normalized,
 }
 
+enum PreparedGraph<T> {
+    Sorted(Vec<(Value, T)>, crate::list::InsertionOrder),
+    Failed(crate::Items<(Value, T)>),
+}
+
+impl<T: Clone> PreparedGraph<T> {
+    fn new(entries: Vec<(Value, T)>, b: Budget<'_>) -> R<Self> {
+        // storage order must not publish the effects of TLC comparisons
+        let b = b.for_storage();
+        let mut indices = b.collect(0..entries.len())?;
+        let compare = |&i: &usize, &j: &usize| {
+            b.tick()?;
+            let (x, y) = (&entries[i].0, &entries[j].0);
+            let order = cmp(x, y, b)?;
+            if i != j && order.is_eq() {
+                return Err(Fault::unsupported("duplicate keys in a function snapshot"));
+            }
+            Ok(order)
+        };
+        let sorted = if entries
+            .iter()
+            .all(|(k, _)| matches!(k, Value::Int(_) | Value::Str(_) | Value::Bool(_)))
+        {
+            try_sort_by(&mut indices, b, compare)
+        } else {
+            // FcnRcdValue.normalize first moves the minimum to slot zero,
+            // then inserts each remaining key. Record and tuple comparisons
+            // can fail in only one direction, so the receiver matters
+            (|| {
+                for i in 1..indices.len() {
+                    if compare(&indices[0], &indices[i])?.is_gt() {
+                        indices.swap(0, i);
+                    }
+                }
+                for i in 2..indices.len() {
+                    let mut j = i;
+                    while j > 0 && compare(&indices[j], &indices[j - 1])?.is_lt() {
+                        indices.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+                Ok(())
+            })()
+        };
+        if let Err(fault) = sorted {
+            // a snapshot can inspect the range without ever comparing the keys
+            let fault = fault.into_deferred().map_err(crate::Refusal::into_fault)?;
+            // an incomparable pair may have stopped TLC sorting before a later duplicate
+            try_sort_by(&mut indices, b, |&i, &j| {
+                Ok(entries[i].0.cmp(&entries[j].0))
+            })?;
+            if indices
+                .windows(2)
+                .any(|w| entries[w[0]].0 == entries[w[1]].0)
+            {
+                return Err(Fault::unsupported("duplicate keys in a function snapshot"));
+            }
+            let kv = b.items(entries)?;
+            kv.0.defer_sort(fault);
+            return Ok(Self::Failed(kv));
+        }
+        let order = crate::list::InsertionOrder::invert(&indices, b)?;
+        let sorted = b.collect(indices.into_iter().map(|i| entries[i].clone()))?;
+        Ok(Self::Sorted(sorted, order))
+    }
+}
+
+impl<T: Clone> crate::Items<(Value, T)> {
+    /// Preserve TLC's original key order and any deferred fault for a staged function
+    pub fn insertion_graph(entries: Vec<(Value, T)>, b: Budget<'_>) -> R<Self> {
+        match PreparedGraph::new(entries, b)? {
+            PreparedGraph::Failed(kv) => Ok(kv),
+            PreparedGraph::Sorted(kv, order) => {
+                let items = b.items(kv)?;
+                items.0.retain_order(order);
+                Ok(items)
+            }
+        }
+    }
+}
+
 impl Value {
     /// Class of the original TLC object even when a listing is cached
     pub fn runtime_class(&self) -> RuntimeClass {
@@ -190,38 +271,10 @@ impl Value {
         if entries.len() <= 1 {
             return fun_sorted(entries, Dom::Listed, b);
         }
-        // storage order must not publish the effects of TLC comparisons
-        let b = b.for_storage();
-        let mut indices = b.collect(0..entries.len())?;
-        if let Err(fault) = try_sort_by(&mut indices, b, |&i, &j| {
-            let (x, y) = (&entries[i].0, &entries[j].0);
-            let order = cmp(x, y, b)?;
-            if cmp(y, x, b)? != order.reverse() {
-                return Err(Fault::unsupported("inconsistent function key order"));
-            }
-            if i != j && order.is_eq() {
-                return Err(Fault::unsupported("duplicate keys in a function snapshot"));
-            }
-            Ok(order)
-        }) {
-            // a snapshot can inspect the range without ever comparing the keys
-            let fault = fault.into_deferred().map_err(crate::Refusal::into_fault)?;
-            // an incomparable pair may have stopped TLC sorting before a later duplicate
-            try_sort_by(&mut indices, b, |&i, &j| {
-                Ok(entries[i].0.cmp(&entries[j].0))
-            })?;
-            if indices
-                .windows(2)
-                .any(|w| entries[w[0]].0 == entries[w[1]].0)
-            {
-                return Err(Fault::unsupported("duplicate keys in a function snapshot"));
-            }
-            let kv = b.items(entries)?;
-            kv.0.defer_sort(fault);
-            return Ok(Self::Fun(kv, Dom::Listed));
-        }
-        let order = crate::list::InsertionOrder::invert(&indices, b)?;
-        let sorted = b.collect(indices.into_iter().map(|i| entries[i].clone()))?;
+        let (sorted, order) = match PreparedGraph::new(entries, b)? {
+            PreparedGraph::Failed(kv) => return Ok(Self::Fun(kv, Dom::Listed)),
+            PreparedGraph::Sorted(kv, order) => (kv, order),
+        };
         let v = fun_sorted(sorted, Dom::Listed, b)?;
         match &v {
             Self::Seq(xs, _) => xs.0.retain_order(order),

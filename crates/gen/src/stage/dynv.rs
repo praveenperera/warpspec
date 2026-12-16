@@ -780,7 +780,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let x = self.h_call(cx, ArenaFn::Apply, [h.clone(), kh.clone()]);
                     out.push((k.clone(), self.unlift(cx, ft, &x)?));
                 }
-                V::Fun(out)
+                V::fun(out)
             }
             Ty::Seq { elem, cap, .. } => {
                 let cap = cap.unwrap_or(0);

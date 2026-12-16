@@ -2011,7 +2011,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             return super::regraph(
                 &self.order,
-                &V::Fun(vec![]),
+                &V::fun(vec![]),
                 by_key.into_iter().map(|(k, (_, v))| (k, v)).collect(),
             );
         }
@@ -3112,7 +3112,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 .collect(),
             )
         } else {
-            V::Fun(kv.collect())
+            V::fun(kv.collect())
         }))
     }
 }

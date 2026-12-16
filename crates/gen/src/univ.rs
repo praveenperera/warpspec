@@ -1940,15 +1940,16 @@ pub enum Unfingerprintable {
 ///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
 ///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
 ///   keys are `1..n` (including empty)
-/// - `NormalizedFcn`: the same explicit domain after TLC has established its order.
-///   Sorting it again can compare two keys in a direction TLC never used
+/// - `CheckedFcn`: the domain was normalized or has a verified insertion permutation
+/// - `FailedFcn`: the original insertion order caused a deferred comparison error
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FcnRepr {
     Tuple,
     Record,
     IntervalFcn,
     DomainFcn,
-    NormalizedFcn,
+    CheckedFcn,
+    FailedFcn,
 }
 
 impl FcnRepr {
@@ -1957,14 +1958,18 @@ impl FcnRepr {
             Value::Rec(_, RecordForm::Record) => Some(Self::Record),
             Value::Seq(_, Dom::Tuple) | Value::Fun(_, Dom::Tuple) => Some(Self::Tuple),
             Value::Seq(_, Dom::Interval) | Value::Fun(_, Dom::Interval) => Some(Self::IntervalFcn),
-            Value::Rec(_, RecordForm::Function) | Value::Seq(..) | Value::Fun(..) => {
-                Some(match c.normalization() {
-                    warpspec_value::Normalization::Normalized => Self::NormalizedFcn,
-                    warpspec_value::Normalization::Insertion
-                    | warpspec_value::Normalization::Lazy => Self::DomainFcn,
-                })
-            }
+            Value::Fun(kv, _) => Some(Self::listed(kv.domain_order())),
+            Value::Rec(_, RecordForm::Function) | Value::Seq(..) => Some(Self::DomainFcn),
             _ => None,
+        }
+    }
+
+    pub(crate) fn listed(order: warpspec_value::DomainOrder) -> Self {
+        use warpspec_value::DomainOrder;
+        match order {
+            DomainOrder::Normalized | DomainOrder::Insertion => Self::CheckedFcn,
+            DomainOrder::Unknown => Self::DomainFcn,
+            DomainOrder::Failed => Self::FailedFcn,
         }
     }
 
@@ -2019,8 +2024,11 @@ impl FcnDomain {
 }
 
 impl FcnRepr {
-    /// FcnRcdValue.normalize skips the sort when isNorm is already set
+    /// Use the result of sorting the original domain, never a second sort of its storage order
     pub(crate) fn domain_sort_stops(self, keys: &[&Value], ord: &TlcOrder) -> bool {
+        if self == Self::FailedFcn {
+            return true;
+        }
         if self != Self::DomainFcn
             || keys.len() < 2
             || keys.iter().all(|k| matches!(k, Value::Int(_)))
@@ -2028,7 +2036,19 @@ impl FcnRepr {
         {
             return false;
         }
-        crate::stage::sort_stops(&keys.iter().copied().cloned().collect::<Vec<_>>(), ord)
+        // a layout alone cannot tell which direction TLC compared asymmetric keys
+        if !crate::stage::sort_stops(&keys.iter().copied().cloned().collect::<Vec<_>>(), ord) {
+            return false;
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            for &other in &keys[..i] {
+                if stops_eq(k, other, ord) != stops_eq(other, k, ord) {
+                    ord.tracker.record(k, other);
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -2325,6 +2345,25 @@ pub(crate) struct OrderTracker {
 }
 
 impl OrderTracker {
+    // changing a function's images does not rebuild or sort its domain
+    pub(crate) fn fold_graph<T>(&self, original: &Items<T>, graph: Vec<(Value, Value)>) -> Value {
+        use warpspec_value::DomainOrder;
+        // scalar enumerations still use the canonical tuple and named field layouts
+        if original.domain_order() == DomainOrder::Unknown
+            || original.domain_order() == DomainOrder::Normalized
+                && (graph.iter().all(|(k, _)| matches!(k, Value::Int(_)))
+                    || graph.iter().all(|(k, _)| crate::plan::is_field(k)))
+        {
+            return self.stage_fun(graph);
+        }
+        Value::Fun(
+            original
+                .updated(graph, Budget::OUTSIDE_EVAL)
+                .expect("staged function entries"),
+            Dom::Listed,
+        )
+    }
+
     pub(crate) fn stage_fun(&self, mut kv: Vec<(Value, Value)>) -> Value {
         self.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
         Value::sorted_graph(kv)

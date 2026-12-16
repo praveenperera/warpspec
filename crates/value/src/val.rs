@@ -465,9 +465,42 @@ impl<'a> Budget<'a> {
 /// [`crate::list`]). Made only empty or by a [`Budget`] (`items`, `items_of`, `items_from`),
 /// which admits them against the memory the check may hold, so no value's entries are
 /// allocated past the memory gate
+#[derive(Debug)]
 pub struct Items<T>(pub(crate) List<T>);
 
+/// Evidence carried by a function graph independently of its storage layout
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainOrder {
+    /// The graph was built for storage without a TLC sort
+    Unknown,
+    /// TLC already sorted the domain
+    Normalized,
+    /// TLC still sees insertion order, but sorting the keys succeeds
+    Insertion,
+    /// Sorting the keys raises a deferred comparison error
+    Failed,
+}
+
 impl<T> Items<T> {
+    /// Entries supplied in the order established by TLC's domain enumerator
+    pub fn normalized_domain(entries: Vec<T>, b: Budget<'_>) -> R<Self> {
+        let items = b.items(entries)?;
+        items.0.retain_normalized_order();
+        Ok(items)
+    }
+
+    /// A canonical storage index alone says nothing about TLC's comparisons
+    pub fn domain_order(&self) -> DomainOrder {
+        if self.0.sort_fault().is_some() {
+            DomainOrder::Failed
+        } else if self.0.insertion_order().is_some() {
+            DomainOrder::Insertion
+        } else if self.0.tracks_order() {
+            DomainOrder::Normalized
+        } else {
+            DomainOrder::Unknown
+        }
+    }
     /// Copy entries with an unchanged domain, keeping the domain and independent normalization state
     pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
         assert_eq!(self.len(), entries.len());
@@ -1215,6 +1248,19 @@ impl Value {
         Ok(Value::tuple(budget.items(xs)?))
     }
 
+    /// Build over an already normalized set enumeration without comparing its keys again
+    pub fn on_normalized_domain(
+        mut kv: Vec<(Value, Value)>,
+        dom: Dom,
+        budget: Budget<'_>,
+    ) -> R<Value> {
+        for (k, v) in &mut kv {
+            normalize_in_place(k, budget)?;
+            normalize_in_place(v, budget)?;
+        }
+        fun_sorted(kv, dom, budget)
+    }
+
     /// A function from its graph, keys in any order and distinct, in its canonical form, its
     /// domain in form `dom`
     pub fn fun(mut kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Value> {
@@ -1481,8 +1527,12 @@ impl Value {
     /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
     /// with the domain's members
     pub fn apply(&self, k: &Value, budget: Budget<'_>) -> R<Option<Value>> {
+        // FcnRcdValue.selectBinarySearch delegates to selectLinearSearch for
+        // small domains and for any domain TLC has not normalized
+        const LINEAR_SEARCH_THRESHOLD: usize = 32;
         if let Value::Fun(kv, _) = self
-            && self.normalization() == crate::Normalization::Insertion
+            && (kv.len() < LINEAR_SEARCH_THRESHOLD
+                || self.normalization() == crate::Normalization::Insertion)
         {
             for (key, value) in kv.snapshot_iter() {
                 budget.tick()?;
@@ -1520,12 +1570,15 @@ impl Value {
                 let mut lo = 0;
                 let mut hi = kv.len();
                 while lo < hi {
-                    let mid = (lo + hi) / 2;
+                    // Arrays.binarySearch uses an inclusive upper bound
+                    let mid = lo + (hi - lo - 1) / 2;
                     budget.tick()?;
                     match cmp(&kv[mid].0, k, budget)? {
                         Ordering::Less => lo = mid + 1,
                         Ordering::Greater => hi = mid,
-                        Ordering::Equal => return Ok(Some(kv[mid].1.clone())),
+                        Ordering::Equal => {
+                            return Ok(eq(&kv[mid].0, k, budget)?.then(|| kv[mid].1.clone()));
+                        }
                     }
                 }
                 Ok(None)

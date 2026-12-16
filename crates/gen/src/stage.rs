@@ -158,7 +158,7 @@ pub enum V {
     /// u64 index into the universe
     E(Rc<Univ>, Root),
     Rec(Vec<(String, V)>),
-    Fun(Vec<(Value, V)>),
+    Fun(warpspec_value::Items<(Value, V)>),
     Tup(Vec<V>),
     /// packed sequence of type `Ty::Seq`, with the form TLC holds it in where it is empty
     Seq(Rc<Ty>, Root, Repr),
@@ -4226,7 +4226,8 @@ pub(crate) fn norm(order: &TlcOrder, v: V) -> V {
         // `@@`, `:>` or a non-interval `[x \in S |-> e]` compares as `DomainFcn`, never as
         // a record (`toRcd()`) or interval-domain tuple
         V::Fun(kv) if kv.iter().all(|(_, v)| is_const(v)) => {
-            let c = order.tracker.stage_fun(
+            let c = order.tracker.fold_graph(
+                &kv,
                 kv.iter()
                     .map(|(k, v)| {
                         if let V::C(c) = v {
@@ -5154,7 +5155,8 @@ fn shape<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCor
                 .collect::<Option<_>>()?,
         ),
         V::Tup(xs) => Value::tuple_entries(xs.iter().map(|x| shape(g, x)).collect::<Option<_>>()?),
-        V::Fun(kv) => g.order.tracker.stage_fun(
+        V::Fun(kv) => g.order.tracker.fold_graph(
+            kv,
             kv.iter()
                 .map(|(k, x)| Some((k.clone(), shape(g, x)?)))
                 .collect::<Option<_>>()?,
@@ -5377,13 +5379,31 @@ fn guarded_members(v: &V) -> Option<Vec<(V, V)>> {
     }
 }
 
+impl V {
+    fn fun(graph: Vec<(Value, V)>) -> Self {
+        Self::Fun(
+            warpspec_value::Budget::OUTSIDE_EVAL
+                .items(graph)
+                .expect("staged function entries"),
+        )
+    }
+
+    pub(crate) fn updated<T>(source: &warpspec_value::Items<T>, graph: Vec<(Value, V)>) -> Self {
+        Self::Fun(
+            source
+                .updated(graph, warpspec_value::Budget::OUTSIDE_EVAL)
+                .expect("staged function entries"),
+        )
+    }
+}
+
 /// The graph of a function-like value, constants lifted
 fn graph(order: &TlcOrder, v: &V) -> Option<Vec<(Value, V)>> {
     match v {
         V::C(c) => c
             .stage_graph()
             .map(|g| g.into_iter().map(|(k, v)| (k, V::C(v))).collect()),
-        V::Fun(kv) => Some(kv.clone()),
+        V::Fun(kv) => Some(kv.to_vec()),
         V::Rec(fs) => Some(
             fs.iter()
                 .map(|(k, v)| (order.string(k.clone()), v.clone()))
@@ -5483,7 +5503,9 @@ fn regraph(order: &TlcOrder, like: &V, g: Vec<(Value, V)>) -> R<V> {
         ),
         // a constant on 1..n may be a function TLC built on a set rather than an interval
         V::Tup(_) => V::Tup(g.into_iter().map(|(_, v)| v).collect()),
-        _ => V::Fun(g),
+        V::C(Value::Fun(kv, _)) if kv.len() == g.len() => V::updated(kv, g),
+        V::Fun(kv) if kv.len() == g.len() => V::updated(kv, g),
+        _ => V::fun(g),
     };
     Ok(norm(order, out))
 }
@@ -6228,6 +6250,7 @@ fn repr_of(v: &V) -> FcnRepr {
         V::Seq(_, _, r) if r.interval() == Intv::Yes => FcnRepr::IntervalFcn,
         V::Seq(..) => FcnRepr::Tuple,
         V::Map { repr, .. } if repr.interval() == Intv::Yes => FcnRepr::IntervalFcn,
+        V::Fun(kv) => FcnRepr::listed(kv.domain_order()),
         V::C(c) => FcnRepr::of_cv(c).unwrap_or(FcnRepr::DomainFcn),
         _ => FcnRepr::DomainFcn,
     }
@@ -7955,8 +7978,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Whether `v` is a set literal of constant members TLC cannot sort, such as
     /// `{Nat, {}}`: TLC normalizes a set it compares with another, so comparing it stops TLC
     /// whatever the other set holds
-    fn literal_sort_stops(&self, v: &V) -> bool {
-        let V::Elems(xs) = v else { return false };
+    fn literal_sort_stops(&self, v: &V) -> R<bool> {
+        let V::Elems(xs) = v else { return Ok(false) };
         let Some(cs) = xs
             .iter()
             .map(|x| match x {
@@ -7965,9 +7988,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             })
             .collect::<Option<Vec<Value>>>()
         else {
-            return false;
+            return Ok(false);
         };
-        sort_stops(&cs, &self.order)
+        self.enumeration_stops(cs)
+    }
+
+    fn enumeration_stops(&self, mut cs: Vec<Value>) -> R<bool> {
+        // ValueVec compares each incoming element to the sorted prefix
+        if cs.iter().any(Value::is_fcn) {
+            let log = warpspec_value::list::OrderLog::default();
+            let budget = self.order.budget().with_order_log(&log);
+            return match log.isolated(|| warpspec_value::sort_dedup_with(&mut cs, budget)) {
+                Ok(()) => Ok(false),
+                Err(f) if f.is_tlc_error() => Ok(true),
+                Err(f) => Err(f),
+            };
+        }
+        Ok(sort_stops(&cs, &self.order))
     }
 
     /// TLA+'s `a = b` as TLC evaluates it, as whether TLC stops on it and otherwise its value,
@@ -7987,7 +8024,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Clash::Unequal => Tri::val(no()),
             });
         }
-        if java_set_clash(a, b) || [a, b].iter().any(|v| self.literal_sort_stops(v)) {
+        if java_set_clash(a, b) || self.literal_sort_stops(a)? || self.literal_sort_stops(b)? {
             return Ok(Tri::stop());
         }
         // a map raises TLC's errors where it is compared, which `tri` is staged under
@@ -9469,7 +9506,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // a tuple only where both are, as either may be what TLC holds
                 let like = match (&a, &b) {
                     (V::Tup(_), V::Tup(_)) => a,
-                    (V::Tup(_), _) | (_, V::Tup(_)) => V::Fun(vec![]),
+                    (V::Tup(_), _) | (_, V::Tup(_)) => V::fun(vec![]),
                     _ => a,
                 };
                 regraph(&self.order, &like, out)?
@@ -10873,7 +10910,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 )
                 .ok(),
             V::Fun(kv) => Some(
-                self.order.tracker.stage_fun(
+                self.order.tracker.fold_graph(
+                    kv,
                     kv.iter()
                         .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
                         .collect::<Option<_>>()?,
@@ -14302,7 +14340,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         for k in ks {
             kv.push((k.clone(), self.seq_at(cx, t, c, &V::C(k.clone()))?));
         }
-        Ok(Some(norm(&self.order, V::Fun(kv))))
+        Ok(Some(norm(&self.order, V::fun(kv))))
     }
 
     /// s[i] as TLA+ reads it: an index outside 1..Len(s) is TLC's error, raised as `raise`
@@ -15398,7 +15436,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     out.push((k.clone(), self.decode(cx, ft, &sub)?));
                     off += fw;
                 }
-                norm(&self.order, V::Fun(out))
+                norm(&self.order, V::fun(out))
             }
             Ty::Var { shapes, fields } => {
                 let sw = clog2(shapes.len() as u128);
@@ -15488,7 +15526,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .collect(),
                     V::Rec(vec![]),
                 ),
-                Ty::Fun(kv) => (kv.iter().map(|(k, _)| k.clone()).collect(), V::Fun(vec![])),
+                Ty::Fun(kv) => (kv.iter().map(|(k, _)| k.clone()).collect(), V::fun(vec![])),
                 _ => unreachable!(),
             };
             let g = self.rtfun_on(cx, v, &keys, &like)?;
@@ -16443,8 +16481,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .map(|x| self.tag_at(&p.member(), x))
                     .collect(),
             ),
-            V::Fun(kv) => V::Fun(
-                kv.into_iter()
+            V::Fun(kv) => V::updated(
+                &kv,
+                kv.iter()
+                    .cloned()
                     .map(|(k, x)| (k, self.tag_at(&p.member(), x)))
                     .collect(),
             ),
@@ -18016,7 +18056,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ),
             Lay::Fun(kv) => norm(
                 &self.order,
-                V::Fun(
+                V::fun(
                     kv.iter()
                         .map(|(k, l)| Ok((k.clone(), self.read_lay(cx, src, l)?)))
                         .collect::<R<_>>()?,
@@ -18263,7 +18303,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let like = if matches!(lay, Lay::Rec(_)) {
                         V::Rec(vec![])
                     } else {
-                        V::Fun(vec![])
+                        V::fun(vec![])
                     };
                     on = self.rtfun_on(cx, v, &keys, &like)?;
                     &on
@@ -21936,7 +21976,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return Err("copying a bag count that fails during fingerprinting".into());
             }
         }
-        let result = V::Fun(self.tlc_sorted(entries)?);
+        let result = V::fun(self.tlc_sorted(entries)?);
         Ok(self.const_cv(&result).map_or(result, V::C))
     }
 
@@ -25210,10 +25250,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             V::Fun(kv) => {
                 let mut out = Vec::with_capacity(kv.len());
-                for (k, x) in kv {
+                for (k, x) in kv.iter().cloned() {
                     out.push((k, self.materialize_deferred(cx, x)?));
                 }
-                Ok(norm(&self.order, V::Fun(out)))
+                Ok(norm(&self.order, V::updated(&kv, out)))
             }
             V::Tup(xs) => {
                 let mut out = Vec::with_capacity(xs.len());
@@ -26293,7 +26333,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .collect(),
             )
         } else {
-            V::Fun(fs)
+            V::fun(fs)
         })
     }
 
@@ -28209,7 +28249,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let is_lazy = eagerness == DomEagerness::Lazy;
         // Tool.eval sorts reducible domains when converting to FcnRcdValue.
         // A failing conversion cannot populate the cache probed by lazy_fn
-        if usage != ConstructorUse::AtKey && sets.iter().any(|s| self.literal_sort_stops(s)) {
+        if usage != ConstructorUse::AtKey
+            && sets.iter().try_fold(false, |bad, s| -> R<bool> {
+                Ok(bad || self.literal_sort_stops(s)?)
+            })?
+        {
             if cx.keep_lazy
                 && usage == ConstructorUse::Value
                 && let ([bound], [dom @ V::Elems(xs)]) = (bounds, sets.as_slice())
@@ -28346,7 +28390,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             V::Tup(vec![])
         } else {
-            V::Fun(vec![])
+            V::fun(vec![])
         };
         cx.lazy_dom = if is_lazy {
             Some(LazyDom::Lambda {
@@ -28365,6 +28409,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // the empty function keeps its form, which `DOMAIN` and `toRcd()` tell apart
         if kv.is_empty() {
             return Ok(empty_fcn(repr));
+        }
+        if matches!(like, V::Fun(_))
+            && one_group
+            && sets
+                .iter()
+                .all(|s| matches!(s, V::Elems(_) | V::C(Value::Set(_))))
+        {
+            return Ok(norm(
+                &self.order,
+                V::Fun(warpspec_value::Items::normalized_domain(
+                    kv,
+                    self.order.budget(),
+                )?),
+            ));
         }
         regraph(&self.order, &like, kv)
     }
@@ -32402,7 +32460,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
         }
-        self.domain_sort_check(cx, &vs);
+        self.domain_sort_check(cx, &vs)?;
         Ok((s, written))
     }
 
@@ -32412,7 +32470,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// {{0, TRUE}, {0, TRUE}}` stops though `{0, TRUE}` alone would only be scanned. Where
     /// some member is known only at run time, a member set TLC cannot sort stops the run
     /// once the domain has two members, which TLC's sort compares it with
-    fn domain_sort_check(&self, cx: &mut Cx, vs: &[V]) {
+    fn domain_sort_check(&self, cx: &mut Cx, vs: &[V]) -> R<()> {
         // a literal of constants listed as written (`norm`) is the constant set it holds
         let as_const = |v: &V| match v {
             V::C(c) => Some(c.clone()),
@@ -32428,10 +32486,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let consts: Option<Vec<Value>> = vs.iter().map(as_const).collect();
         match consts {
-            Some(cs) if sort_stops(&cs, &self.order) => {
-                self.check(cx, false.into(), Kind::Error(Raise::Core));
+            Some(cs) => {
+                if self.enumeration_stops(cs)? {
+                    self.check(cx, false.into(), Kind::Error(Raise::Core));
+                }
             }
-            Some(_) => {}
             None if vs.len() >= 2
                 && vs
                     .iter()
@@ -32441,6 +32500,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             None => {}
         }
+        Ok(())
     }
 
     /// `a \in s` read through the syntax of `s` where its value would be a runtime set that
@@ -33679,7 +33739,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             orig.entries.push((k.clone(), y_orig));
                         }
                         merge_origins(&mut orig.other, x_orig.flatten_conditional());
-                        (norm(&self.order, V::Fun(vec![(k, y)])), orig)
+                        (norm(&self.order, V::fun(vec![(k, y)])), orig)
                     }
                     k => {
                         let out = self.map_single(cx, &k, y)?.ok_or_else(|| {
@@ -33709,7 +33769,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         None => break,
                     }
                 }
-                let (Some(g), Some(h)) = (graph(&self.order, &x), graph(&self.order, &y)) else {
+                let snapshot = |v: &V| match v {
+                    V::C(Value::Fun(kv, _)) => Some(
+                        kv.snapshot_iter()
+                            .map(|(k, x)| (k.clone(), V::C(x.clone())))
+                            .collect(),
+                    ),
+                    V::Fun(kv) => Some(kv.snapshot_iter().cloned().collect()),
+                    _ => graph(&self.order, v),
+                };
+                let (Some(g), Some(h)) = (snapshot(&x), snapshot(&y)) else {
                     let out = self
                         .map_merge(cx, &x, &y)?
                         .ok_or_else(|| "@@ of non-functions".to_string())?;
@@ -33770,7 +33839,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     (self.const_cv_ref(&x), self.const_cv_ref(&y))
                     && matches!(
                         (&*f, &*g),
-                        (Value::Fun(..), Value::Fun(..))
+                        (Value::Fun(..), _)
+                            | (_, Value::Fun(..))
                             | (
                                 Value::Rec(_, warpspec_value::RecordForm::Function),
                                 Value::Rec(_, warpspec_value::RecordForm::Function)
@@ -33784,10 +33854,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     None
                 };
-                self.order
-                    .tracker
-                    .ranks
-                    .sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
                     entries,
                     other,
@@ -33797,8 +33863,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(V::C(c))
                 } else if kv.is_empty() {
                     Ok(empty_fcn(Repr::Listed))
+                } else if kv
+                    .iter()
+                    .any(|(k, _)| k.is_fcn() || matches!(k, Value::Set(_)))
+                {
+                    self.order.require_order(&keys(&kv))?;
+                    let graph = warpspec_value::Items::insertion_graph(kv, self.order.budget())?;
+                    Ok(norm(&self.order, V::Fun(graph)))
                 } else {
-                    Ok(norm(&self.order, V::Fun(kv)))
+                    self.order
+                        .tracker
+                        .ranks
+                        .sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
+                    Ok(norm(&self.order, V::fun(kv)))
                 }
             }
             _ => Err(format!("unsupported operator {op}").into()),

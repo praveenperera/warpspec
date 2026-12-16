@@ -2570,7 +2570,11 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
-        Value::fun(kv, dom, self.budget())
+        if single && warpspec_value::set_enum_items(&sets[0]).is_some() {
+            Value::on_normalized_domain(kv, dom, self.budget())
+        } else {
+            Value::fun(kv, dom, self.budget())
+        }
     }
 
     fn enter_lazy(&self) -> LazyScope<'_, 'p> {

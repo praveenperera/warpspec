@@ -124,6 +124,9 @@ const FAMILY_CONST_MIN: usize = 64;
 /// (returns false for complex wrappers so callers fall back to `select`)
 fn same_staged(a: &V, b: &V) -> bool {
     match (a, b) {
+        (V::C(x @ Value::Fun(xs, _)), V::C(y @ Value::Fun(ys, _))) => {
+            xs.domain_order() == ys.domain_order() && x.identical(y)
+        }
         (V::C(x), V::C(y)) => x == y,
         (V::I(x), V::I(y)) | (V::B(x), V::B(y)) | (V::H(x), V::H(y)) => x == y,
         (V::E(ux, x), V::E(uy, y)) => Rc::ptr_eq(ux, uy) && x == y,
@@ -144,9 +147,10 @@ fn same_staged(a: &V, b: &V) -> bool {
         }
         (V::Fun(xs), V::Fun(ys)) => {
             xs.len() == ys.len()
+                && xs.domain_order() == ys.domain_order()
                 && xs
-                    .iter()
-                    .zip(ys)
+                    .snapshot_iter()
+                    .zip(ys.snapshot_iter())
                     .all(|((kx, vx), (ky, vy))| kx == ky && same_staged(vx, vy))
         }
         (V::Var(ux, ix, xs), V::Var(uy, iy, ys)) => {

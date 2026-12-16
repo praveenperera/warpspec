@@ -3271,7 +3271,8 @@ fn show(g: &Gen, cx: &mut Cx, v: &V) -> univ::R<V> {
                 .map(|(n, x)| Ok((n.clone(), show(g, cx, x)?)))
                 .collect::<univ::R<_>>()?,
         ),
-        V::Fun(kv) => V::Fun(
+        V::Fun(kv) => V::updated(
+            kv,
             kv.iter()
                 .map(|(k, x)| Ok((k.clone(), show(g, cx, x)?)))
                 .collect::<univ::R<_>>()?,
