@@ -154,6 +154,13 @@ pub fn locate(module: &ast::Module, def_name: &str, body: &Ast, target: &Ast) ->
     Some(format!("{range} of module {}", module.name.name))
 }
 
+/// Where the right-hand side of definition `def_name` of the parsed `module` is written, as
+/// TLC names a POSTCONDITION by: `line a, col b to line c, col d of module M`
+pub fn body_location(module: &ast::Module, def_name: &str) -> Option<String> {
+    let body = find_def_body(module, def_name)?;
+    Some(format!("{} of module {}", body.range, module.name.name))
+}
+
 fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast::Expr> {
     // match the last definition of `def_name`, matching how the generator indexes module defs
     let mut found = None;

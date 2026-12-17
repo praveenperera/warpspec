@@ -75,7 +75,9 @@ pub use diag::{
     DumpOption, DumpReport,
 };
 pub use eval::Draws;
-pub use finalize::{DisplayRow, Finalized, PostconditionOutcome, Postconditions};
+pub use finalize::{
+    DisplayRow, Finalized, PostconditionHeld, PostconditionOutcome, Postconditions, WitnessOutcome,
+};
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
 pub use render::ShownState;

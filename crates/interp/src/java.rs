@@ -25,11 +25,11 @@ use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
     let_frame, lookup, push,
 };
-use crate::execution::{Context, Counterexample, Final};
+use crate::execution::{Context, Counterexample, Final, TraceBinding};
 use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
+use crate::value::{Atom, Budget, Dom, Items, Value, fun_sorted};
 use crate::{cbor, formats};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSlot, PathEl};
 
@@ -433,16 +433,20 @@ impl<'p> Machine<'p> {
             }
             (JavaNative::Trace, []) => {
                 match &*self.context() {
-                    // `Tool.evalAlias` binds `Trace` to the printed trace's prefix
-                    Context::DisplayAlias(frame) => {
-                        return Ok(Value::tuple(budget.items(frame.prefix.clone())?));
-                    }
-                    // the worker's pass evaluates the ALIAS without that binding, so TLCExt's
-                    // own `Trace` reads the worker's state, which is unconfirmed here
-                    Context::WitnessAlias(_) => {
-                        return Err(Fault::unsupported(
-                            "TLCExt!Trace in the ALIAS over a POSTCONDITION's counterexample",
-                        ));
+                    // the printer binds `Trace` to the trace it prints, and the worker's pass
+                    // reads TLC's own lookup of the state
+                    Context::Alias(frame) => {
+                        let records = match &frame.trace {
+                            TraceBinding::Supplied(records) => records.clone(),
+                            TraceBinding::Lookup(Ok(records)) => records.clone(),
+                            TraceBinding::Lookup(Err(why)) => {
+                                frame.lookup_raised.set(true);
+                                return Err(Fault::unsupported(format!(
+                                    "TLCExt!Trace in the worker's ALIAS on {why}"
+                                )));
+                            }
+                        };
+                        return Ok(Value::tuple(budget.items(records)?));
                     }
                     Context::Postcondition(_) => {
                         return Err(Fault::unsupported(
@@ -492,16 +496,35 @@ impl<'p> Machine<'p> {
                     ],
                     budget,
                 ),
+                // one state has no step, so its record has no action to name
                 Context::Postcondition(Final {
-                    counterexample: Counterexample::States(_),
+                    counterexample: Counterexample::States(states),
+                    ..
+                }) if states.len() == 1 => {
+                    let state = Value::tuple(budget.items(vec![Value::Int(1), states[0].clone()])?);
+                    Value::rec(
+                        vec![
+                            (
+                                i.atom("state"),
+                                Value::set_sorted(Items::small(vec![state])),
+                            ),
+                            (i.atom("action"), Value::empty_set()),
+                        ],
+                        budget,
+                    )
+                }
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::States(_) | Counterexample::Lasso,
                     ..
                 }) => Err(Fault::unsupported(
-                    "TLCExt!CounterExample's action records outside ToTrace, which the \
-                     interpreter does not build",
+                    "TLCExt!CounterExample's action records, which name each action's source \
+                     location the interpreter does not keep",
                 )),
-                Context::DisplayAlias(_) | Context::WitnessAlias(_) => {
-                    Err(Fault::unsupported("TLCExt!CounterExample in an ALIAS"))
-                }
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Unreadable,
+                    ..
+                }) => Err(Fault::unsupported(UNREADABLE)),
+                Context::Alias(_) => Err(Fault::unsupported("TLCExt!CounterExample in an ALIAS")),
             },
             (JavaNative::ToTrace, _) => unreachable!("handled above"),
             (JavaNative::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
@@ -2100,13 +2123,8 @@ impl<'p> Machine<'p> {
         for v in &next_vals {
             crate::value::fingerprinted(v);
         }
-        // an ALIAS pairs a trace state with another of the trace, which TLC's search put in
-        // its fingerprint set
-        let in_trace = match &*self.context() {
-            Context::DisplayAlias(_) | Context::WitnessAlias(_) => true,
-            Context::Running | Context::Postcondition(_) => false,
-        };
-        if in_trace || self.seen_states.borrow().contains(&next_vals) {
+        // an ALIAS reads the fingerprint set the search left, where a pruned successor is not
+        if self.seen_states.borrow().contains(&next_vals) {
             return Ok(Value::TRUE);
         }
         let guard = self.bool(&args[0], env, cx)?;
@@ -2138,7 +2156,17 @@ impl<'p> Machine<'p> {
                     counterexample: Counterexample::States(states),
                     ..
                 }) => Ok(Value::tuple(self.budget().items(states.clone())?)),
-                Context::DisplayAlias(_) | Context::WitnessAlias(_) => Err(Fault::unsupported(
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Lasso,
+                    ..
+                }) => Err(Fault::unsupported(
+                    "TLCExt!ToTrace of a temporal property's lasso",
+                )),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Unreadable,
+                    ..
+                }) => Err(Fault::unsupported(UNREADABLE)),
+                Context::Alias(_) => Err(Fault::unsupported(
                     "TLCExt!ToTrace(CounterExample) in an ALIAS",
                 )),
             };
@@ -2986,3 +3014,7 @@ impl PendingWrites {
         })
     }
 }
+
+/// Why a counterexample whose ALIAS raised is refused
+const UNREADABLE: &str = "a counterexample on whose state the worker's ALIAS raised, which TLC \
+                          keeps as an _ALIASEvalError record";

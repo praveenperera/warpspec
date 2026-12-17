@@ -28,11 +28,12 @@ use crate::action::Label;
 use crate::check::Lasso;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::finalize::Behavior;
+use crate::finalize::LassoStates;
 use crate::list::List;
 use crate::memory::{BudgetedVec, Gate};
 use crate::render::show_state;
 use crate::value::Value;
+use warpspec_abi::finalization::LassoClose;
 
 use formula::Check;
 pub(crate) use formula::{Plan, PlanError, ResolvedProps, resolve_props};
@@ -72,7 +73,7 @@ pub(crate) fn check<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
     replay: Option<&dyn Replay>,
-) -> R<Option<(String, Lasso, Behavior)>> {
+) -> R<Option<(String, Lasso, LassoStates)>> {
     let plan = &g.plan;
     for c in &plan.checks {
         let property = &c.property;
@@ -109,7 +110,7 @@ fn replay_views(
     rp: &dyn Replay,
     c: &Check,
     out: product::Outcome,
-) -> R<(Lasso, Behavior)> {
+) -> R<(Lasso, LassoStates)> {
     let property = &c.property;
     let r = Replayed {
         g,
@@ -436,7 +437,7 @@ fn render<'p>(
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
     replay: Option<&dyn Replay>,
-) -> R<(Lasso, Behavior)> {
+) -> R<(Lasso, LassoStates)> {
     cycle.dedup();
     while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
         cycle.pop();
@@ -526,7 +527,7 @@ fn render_views(
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
-) -> R<(Lasso, Behavior)> {
+) -> R<(Lasso, LassoStates)> {
     cycle.dedup();
     while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
         cycle.pop();
@@ -614,11 +615,15 @@ fn render_views(
 
 /// The states of a lasso of `stem` states into a cycle of `cycle`, its last state stepping
 /// back to the cycle's first, or to itself in a one-state cycle TLC shows as stuttering
-fn lasso_behavior(states: Vec<List<Value>>, stem: usize, cycle: usize) -> Behavior {
-    let back_to = if cycle == 1 {
-        states.len().saturating_sub(1)
+fn lasso_behavior(states: Vec<List<Value>>, stem: usize, cycle: usize) -> LassoStates {
+    let close = if cycle == 1 {
+        LassoClose::Stutter
     } else {
-        stem
+        LassoClose::BackTo(stem)
     };
-    Behavior::Lasso { states, back_to }
+    LassoStates {
+        states,
+        stem,
+        close,
+    }
 }

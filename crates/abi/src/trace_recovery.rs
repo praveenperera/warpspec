@@ -664,7 +664,7 @@ pub const fn plan_trace_recovery(context: &RecoveryContext) -> RecoveryPlan {
 
 /// How Worker.doPostCondition reconstructs the counterexample after printing it,
 /// even when the configuration names no postcondition
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CounterexampleRecovery {
     /// The worker recovers the prefix by fingerprint and rebuilds the final successor
     KeptSuccessor,

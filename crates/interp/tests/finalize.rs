@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use warpspec_abi::RaisedKind;
 use warpspec_interp::{
-    FinalReport, Limits, Options, PostconditionOutcome, Postconditions, Recorded, StartupOutcome,
-    Stop, Verdict, startup,
+    FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
+    Recorded, StartupOutcome, Stop, Verdict, startup,
 };
 
 /// A directory of its own for the spec, removed when the test ends
@@ -70,15 +70,19 @@ fn prints(r: &FinalReport) -> Vec<String> {
     r.report.prints.iter().map(|p| p.join("  ")).collect()
 }
 
-fn held(names: &[&str]) -> Postconditions {
-    Postconditions::Ran(
-        names
-            .iter()
-            .map(|n| PostconditionOutcome::Held {
-                name: n.to_string(),
-            })
-            .collect(),
-    )
+/// Each POSTCONDITION TLC evaluated, by name, with what it came to
+fn ran(r: &FinalReport) -> Vec<(&str, &PostconditionHeld)> {
+    match &r.finalized.postconditions {
+        Postconditions::Ran(out) => out.iter().map(|o| (o.name.as_str(), &o.held)).collect(),
+        other => panic!("no POSTCONDITION ran: {other:?}"),
+    }
+}
+
+fn held<'a>(names: &[&'a str]) -> Vec<(&'a str, &'static PostconditionHeld)> {
+    names
+        .iter()
+        .map(|n| (*n, &PostconditionHeld::True))
+        .collect()
 }
 
 const INV_ALIAS_POST: &str =
@@ -114,7 +118,7 @@ fn the_display_alias_reads_the_registers_recovery_left_at_each_state() {
         prints(&r),
         ["<<[n |-> 0, r |-> 2], [n |-> 1, r |-> 2], [n |-> 2, r |-> 2]>>"]
     );
-    assert_eq!(r.finalized.postconditions, held(&["Post"]));
+    assert_eq!(ran(&r), held(&["Post"]));
 }
 
 #[test]
@@ -175,7 +179,7 @@ fn a_postcondition_reads_the_final_registers_and_totals_at_level_zero() {
     .expect("a report");
     assert_eq!(r.report.verdict, Verdict::Passed);
     assert_eq!(prints(&r), ["<<2, 1, 3, 4, 3, 0, 0, <<>>>>"]);
-    assert_eq!(r.finalized.postconditions, held(&["Post"]));
+    assert_eq!(ran(&r), held(&["Post"]));
     assert_eq!(r.finalized.alias, None);
 }
 
@@ -237,7 +241,7 @@ fn pick_successor_in_an_alias_holds_without_its_guard() {
         rows(&r),
         ["/\\ n = 0\n/\\ ok = TRUE", "/\\ n = 1\n/\\ ok = TRUE"]
     );
-    assert!(prints(&r).is_empty());
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
 }
 
 #[test]
@@ -250,10 +254,13 @@ fn a_false_postcondition_stops_the_chain() {
     )
     .expect("a report");
     assert_eq!(prints(&r), ["<<\"post\", 0>>"]);
+    // TLC names it by where its definition's right-hand side is written
     assert_eq!(
         r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome::False {
-            name: "Post".into()
+        Postconditions::Ran(vec![PostconditionOutcome {
+            name: "Post".into(),
+            at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
+            held: PostconditionHeld::False,
         }])
     );
 }
@@ -267,12 +274,14 @@ fn a_postcondition_that_raises_reports_tlcs_error() {
     )
     .expect("a report");
     assert_eq!(
-        r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome::Failed {
-            name: "Post".into(),
-            message: "TLCGet(10) was undefined.".into(),
-            raised: RaisedKind::Core,
-        }])
+        ran(&r),
+        [(
+            "Post",
+            &PostconditionHeld::Failed {
+                message: "TLCGet(10) was undefined.".into(),
+                raised: RaisedKind::Core,
+            }
+        )]
     );
 }
 
@@ -284,12 +293,7 @@ fn a_constant_postcondition_is_refused_as_tlc_refuses_it() {
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .expect("a report");
-    assert_eq!(
-        r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome::Constant {
-            name: "Post".into()
-        }])
-    );
+    assert_eq!(ran(&r), [("Post", &PostconditionHeld::Constant)]);
 }
 
 #[test]
@@ -301,5 +305,5 @@ fn registers_carry_from_one_postcondition_to_the_next() {
     )
     .expect("a report");
     assert_eq!(prints(&r), ["22"]);
-    assert_eq!(r.finalized.postconditions, held(&["Post", "Second"]));
+    assert_eq!(ran(&r), held(&["Post", "Second"]));
 }

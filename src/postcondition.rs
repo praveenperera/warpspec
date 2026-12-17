@@ -23,7 +23,8 @@
 //! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else
 
 use serde_json::{Value, json};
-use warpspec_abi::check_order::{self, CheckEnd, CheckMode};
+use warpspec_abi::check_order::CheckMode;
+use warpspec_abi::finalization::{self, CheckEnd};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
@@ -434,7 +435,7 @@ impl AfterSearch {
 
 /// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`,
 /// after which `then_deadlocked` says TLC checked the state whose expansion raised for a
-/// deadlock too. The rule is [`check_order::finalizers_follow`]'s; this only classifies the
+/// deadlock too. The rule is [`finalization::finalizers_follow`]'s; this only classifies the
 /// verdict
 pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bool {
     let check_mode = match mode {
@@ -469,7 +470,7 @@ pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: 
         | Verdict::Built
         | Verdict::Paused { .. } => CheckEnd::Unanswered,
     };
-    check_order::finalizers_follow(check_mode, end)
+    finalization::finalizers_follow(check_mode, end)
 }
 
 /// Which search-time `_POSSIBLE` prefix TLC evaluated before `verdict`, when the cfg names

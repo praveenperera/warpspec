@@ -833,7 +833,9 @@ impl<'p> Machine<'p> {
             BuiltinId::IsFiniteSet => {
                 warpspec_tlc_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
             }
-            BuiltinId::Cardinality => warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget()),
+            BuiltinId::Cardinality => {
+                warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget())
+            }
             BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
                 self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
@@ -891,10 +893,8 @@ impl<'p> Machine<'p> {
                     let level = match &*self.context() {
                         Context::Running if cx.primed => self.next_state_level(),
                         Context::Running => self.level.get(),
-                        Context::DisplayAlias(f) | Context::WitnessAlias(f) if cx.primed => {
-                            f.successor_level
-                        }
-                        Context::DisplayAlias(f) | Context::WitnessAlias(f) => f.level,
+                        Context::Alias(f) if cx.primed => f.successor_level,
+                        Context::Alias(f) => f.level,
                         Context::Postcondition(_) => 0,
                     };
                     int(i64::try_from(level).unwrap_or(i64::MAX), || {
@@ -913,11 +913,18 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
-                // once the search is done, a POSTCONDITION reads its totals
+                // once the search is done, a POSTCONDITION reads its totals, where the search
+                // has TLC's
                 Value::Str(s)
                     if let Context::Postcondition(f) = &*self.context()
                         && let Some(n) = f.total(s.as_str()) =>
                 {
+                    let n = n.map_err(|why| {
+                        Fault::unsupported(format!(
+                            "TLCGet({s}) in a POSTCONDITION after a search without TLC's totals \
+                             ({why:?})"
+                        ))
+                    })?;
                     int(i64::try_from(n).unwrap_or(i64::MAX), || {
                         format!("the value of TLCGet({s})")
                     })

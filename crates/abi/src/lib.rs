@@ -16,6 +16,7 @@ pub mod check_order;
 pub mod codegen;
 pub mod effect_gate;
 pub mod fault;
+pub mod finalization;
 pub mod hash;
 pub mod packed;
 pub mod stop;

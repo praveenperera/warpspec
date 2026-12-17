@@ -187,6 +187,9 @@ pub struct FrozenProgram {
     /// Source locations of heap-allocated `And` conjuncts and `\A` bodies reachable from
     /// `PropPart::Opaque`, keyed by the node's [`ExprId`]
     pub(crate) prop_locs: HashMap<ExprId, String>,
+    /// Where each POSTCONDITION's definition is written, in the cfg's order, as TLC names it in
+    /// its errors; none where the cfg names no definition
+    pub(crate) postcondition_locations: Vec<Option<String>>,
     /// Source names of `CallLocal` / `Local` sites reachable from `PropPart::Opaque` (operator
     /// parameter names as TLC's `processConfigProps` threads them), keyed by the node's [`ExprId`]
     pub(crate) prop_call_names: HashMap<ExprId, String>,
@@ -3842,7 +3845,20 @@ impl<'a> Loader<'a> {
                 .map(|(id, _)| id),
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
-        let postconditions = cfg.postconditions.iter().map(cfg_op).collect();
+        let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
+        let postcondition_locations = postconditions
+            .iter()
+            .map(|c| {
+                let (m, n) = self.origins.get(c.op?.index())?;
+                lower::body_location(self.parsed.get(m)?, n)
+            })
+            .collect();
+        // the definitions TLC's finalizers evaluate, which reach whatever they call
+        let finalizer_roots: Vec<OpId> = alias
+            .iter()
+            .chain(&postconditions)
+            .filter_map(|c| c.op)
+            .collect();
         if init.as_ref().is_some_and(|i| level(i) > Level::State) {
             return Err(unsupported(
                 "an initial predicate that is not a state predicate",
@@ -4097,7 +4113,9 @@ impl<'a> Loader<'a> {
                 LoadMode::Bfs | LoadMode::Simulate { .. } | LoadMode::Conform => {
                     opts.counterexample
                 }
-                LoadMode::Finalized => !cfg.postconditions.is_empty(),
+                // the worker evaluates the ALIAS on its counterexample even with no
+                // POSTCONDITION
+                LoadMode::Finalized => !finalizer_roots.is_empty(),
             };
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
@@ -4151,6 +4169,8 @@ impl<'a> Loader<'a> {
                 .chain(&view)
                 .chain(&fairness)
                 .any(|e| expr_reaches(e, &hit, leaf))
+                // the ALIAS and POSTCONDITIONs read the fingerprint set the search left
+                || finalizer_roots.iter().any(|op| hit[op.index()])
         };
         let uses_random_search = {
             let leaf = |bi: &BuiltinId| {
@@ -4219,6 +4239,7 @@ impl<'a> Loader<'a> {
             constant_checks,
             prop_parts,
             prop_locs,
+            postcondition_locations,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
             conjuncts,
