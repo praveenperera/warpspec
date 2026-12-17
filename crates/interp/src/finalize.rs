@@ -12,10 +12,10 @@ use std::num::NonZeroU32;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
-    self as fin, AliasNext, AliasRow, CheckEnd, CounterexampleKind, Display, DisplayEnd,
-    DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose, LassoNext,
-    Lookup, NoValues, PendingRecovery, PostNext, ResolutionFailure, RowSink, SearchCounts,
-    ShowRequest, TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
+    self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
+    DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
+    LassoNext, Lookup, NoValues, PendingRecovery, PostNext, ResolutionFailure, RowSink,
+    SearchCounts, ShowRequest, TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::OpId;
@@ -74,9 +74,11 @@ impl RowSink for Values {
     }
 }
 
-/// How one POSTCONDITION ended
+/// How one POSTCONDITION, or one `_POSSIBLE` check, ended
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostconditionOutcome {
+    /// Which list of the cfg names it
+    pub kind: CheckKind,
     /// The name the cfg gives
     pub name: String,
     /// Where its definition is written, as TLC names it: `line a, col b to line c, col d of
@@ -275,30 +277,31 @@ mod fold {
 
 pub use fold::{FinalizerDef, FoldEvidence};
 
-/// The cfg's ALIAS and POSTCONDITIONs by name: none is looked up before TLC uses it
+/// The cfg's ALIAS and POSTCONDITIONs by name, none looked up before TLC uses it, and the
+/// `_POSSIBLE` checks startup resolved
 pub(crate) struct Finalizers {
     alias: Option<CfgOp>,
+    /// Whether the cfg names a `_POSSIBLE` predicate ([`Program::possible_checks`])
+    possible: bool,
     postconditions: Vec<CfgOp>,
     folds: fold::Folds,
 }
 
 impl Finalizers {
-    /// The cfg's finalizers, none where it names neither an ALIAS nor a POSTCONDITION
+    /// The cfg's finalizers, where the check runs them itself ([`Program::finalizes`])
     pub(crate) fn of(prog: &Program) -> Option<Self> {
-        let plan = &prog.plan;
-        if plan.alias.is_none() && plan.postconditions.is_empty() {
-            return None;
-        }
-        Some(Finalizers {
-            alias: plan.alias.clone(),
-            postconditions: plan.postconditions.clone(),
+        prog.finalizes.then(|| Finalizers {
+            alias: prog.plan.alias.clone(),
+            possible: prog.possible_checks.is_some(),
+            postconditions: prog.plan.postconditions.clone(),
             folds: fold::Folds::default(),
         })
     }
 
-    /// Whether the cfg names any POSTCONDITION
-    pub(crate) fn has_postconditions(&self) -> bool {
-        !self.postconditions.is_empty()
+    /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate or a
+    /// POSTCONDITION
+    pub(crate) fn has_checks(&self) -> bool {
+        self.possible || !self.postconditions.is_empty()
     }
 
     /// The ALIAS on `request` over `states`, resolved as TLC resolves it at each use
@@ -395,7 +398,9 @@ impl Finalizers {
             }
             Ok(def.failure())
         };
-        let mut evaluating = match post.resolve(count, resolve)? {
+        let checks = m.prog.possible_checks.as_ref();
+        let possible = checks.map_or(&[][..], |p| &p.preds[..]);
+        let mut evaluating = match post.resolve(possible.len(), count, resolve)? {
             fin::Resolved::Evaluating(e) => e,
             fin::Resolved::Unresolved(unresolved) => {
                 return Ok(Postconditions::Unresolved {
@@ -406,16 +411,38 @@ impl Finalizers {
             }
         };
         let last = Final::new(counterexample, totals, slots);
-        let mut out = Vec::with_capacity(count);
-        while let Some(k) = evaluating.current() {
-            let (name, op, at) = &ops[k];
+        let mut out = Vec::with_capacity(possible.len() + count);
+        while let Some(check) = evaluating.current() {
+            // `_CheckName("P")` for a `_POSSIBLE` P, the definition for a POSTCONDITION
+            let (name, op, args, at) = match (check, checks) {
+                (Check::Possible(i), Some(p)) => {
+                    let pred = &p.preds[i];
+                    let at = pred.at.clone().ok_or_else(|| {
+                        Fault::unsupported(format!(
+                            "a _POSSIBLE {} whose definition has no source location",
+                            pred.name
+                        ))
+                    })?;
+                    (&pred.name, p.check, std::slice::from_ref(&pred.literal), at)
+                }
+                (Check::Possible(_), None) => {
+                    return Err(Fault::unsupported(
+                        "a _POSSIBLE check the cfg names none of",
+                    ));
+                }
+                (Check::Postcondition(k), _) => {
+                    let (name, op, at) = &ops[k];
+                    (name, *op, &[][..], at.clone())
+                }
+            };
             let outcome = |held| PostconditionOutcome {
+                kind: check.kind(),
                 name: name.clone(),
                 at: at.clone(),
                 held,
             };
             let context = Context::Postcondition(last.clone());
-            let r = m.in_context(context, || m.call_global(*op, &[], &None, &Ctx::CONSTANT));
+            let r = m.in_context(context, || m.call_global(op, args, &None, &Ctx::CONSTANT));
             let held = match r {
                 Ok(Value::Bool(true)) => {
                     out.push(outcome(PostconditionHeld::True));
@@ -427,7 +454,11 @@ impl Finalizers {
                 }
                 Ok(_) => {
                     return Err(Fault::unsupported(format!(
-                        "a POSTCONDITION {name} whose value is not a Boolean"
+                        "a {} {name} whose value is not a Boolean",
+                        match check.kind() {
+                            CheckKind::Possible => "_POSSIBLE check",
+                            CheckKind::Postcondition => "POSTCONDITION",
+                        }
                     )));
                 }
                 Err(f) if f.is_refusal() => return Err(f),
@@ -581,7 +612,7 @@ impl Finalizers {
 
     /// What the POSTCONDITIONs did where TLC runs none: nothing, or nothing for a cfg naming any
     pub(crate) fn not_run(&self) -> Postconditions {
-        if self.has_postconditions() {
+        if self.has_checks() {
             Postconditions::NotRun
         } else {
             Postconditions::None
@@ -620,7 +651,7 @@ impl Finalizers {
                     CounterexampleKind::Empty => Counterexample::Empty,
                 };
                 let post = match ce.postconditions(tlc_workers(m), counts) {
-                    Some(post) if self.has_postconditions() => {
+                    Some(post) if self.has_checks() => {
                         self.postconditions(m, post, counterexample)?
                     }
                     _ => none(),
@@ -865,8 +896,7 @@ pub(crate) fn finish_search(
         Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
     })?;
     let counts = search_counts(m, stats);
-    let follow =
-        |end| finalizers.has_postconditions() && fin::finalizers_follow(CheckMode::Bfs, end);
+    let follow = |end| finalizers.has_checks() && fin::finalizers_follow(CheckMode::Bfs, end);
     match ending {
         Ending::Failure(finalized) => Ok(finalized),
         Ending::Lasso(LassoStates {

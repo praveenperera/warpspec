@@ -20,7 +20,9 @@
 //! checks them: the runner's labeled search writes what TLC evaluates them on, up to where
 //! one-worker TLC stops, to a witness log, and the generator counts each over it
 //! (gen/src/possible.rs). One that never held prints the counts and is TLC's error `The
-//! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else
+//! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else.
+//! Where the interpreter searched and finalizes itself, it checks them on its own machine in
+//! the same schedule as the POSTCONDITIONs, and [`apply_interpreted`] renders its outcomes
 
 use serde_json::{Value, json};
 use warpspec_abi::check_order::CheckMode;
@@ -1172,7 +1174,7 @@ pub(crate) fn apply_interpreted(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
-    use warpspec_abi::finalization::{Disposition, FinalizerField};
+    use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
     use warpspec_interp::{PostconditionHeld, Postconditions};
     let checked: Vec<Checked> = match post {
         // TLC ran none
@@ -1203,7 +1205,10 @@ pub(crate) fn apply_interpreted(
         Postconditions::Ran { outcomes, .. } => outcomes
             .iter()
             .map(|o| Checked {
-                kind: AfterKind::Postcondition,
+                kind: match o.kind {
+                    CheckKind::Possible => AfterKind::Possible,
+                    CheckKind::Postcondition => AfterKind::Postcondition,
+                },
                 name: o.name.clone(),
                 location: o.at.clone(),
                 holds: match &o.held {

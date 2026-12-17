@@ -199,8 +199,8 @@ impl Replays {
         }
     }
 
-    /// What is left once the check ran the ALIAS and POSTCONDITIONs itself, which it does
-    /// only with no VIEW printed and no `_POSSIBLE` predicate
+    /// What is left once the check ran the ALIAS, the `_POSSIBLE` checks and the
+    /// POSTCONDITIONs itself, which it does only with no VIEW printed
     fn interpreted(self) -> Self {
         Self {
             trace: false,

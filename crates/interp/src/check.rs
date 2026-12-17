@@ -5901,7 +5901,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .as_ref()
             .filter(|f| f.done.borrow().is_none());
         let fin = finalizing.map(|f| &f.finalizers);
-        let follow = fin.is_some_and(Finalizers::has_postconditions)
+        let follow = fin.is_some_and(Finalizers::has_checks)
             && finalization::finalizers_follow(CheckMode::Bfs, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
         let initial = matches!(

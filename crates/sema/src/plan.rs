@@ -75,6 +75,21 @@ pub struct CheckPlan {
     pub postconditions: Vec<CfgOp>,
 }
 
+impl CheckPlan {
+    /// What trace recovery evaluates as it rebuilds a trace by fingerprint before TLC's
+    /// finalizers read it: Init and Next for the states, the constraints that keep them, and
+    /// the VIEW and SYMMETRY their fingerprints come from
+    pub fn recovery_reads(&self) -> impl Iterator<Item = &Expr> {
+        self.init
+            .iter()
+            .chain([&self.next])
+            .chain(&self.constraints)
+            .chain(&self.action_constraints)
+            .chain(&self.view)
+            .chain(&self.symmetry)
+    }
+}
+
 /// A definition the cfg names that TLC looks up only when it evaluates it, so a name
 /// nothing defines is no error until then
 #[derive(Clone, Debug, PartialEq, Eq)]

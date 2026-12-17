@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use warpspec_abi::RaisedKind;
-use warpspec_abi::finalization::{Disposition, ResolutionFailure};
+use warpspec_abi::finalization::{CheckKind, Disposition, ResolutionFailure};
 use warpspec_interp::{
     FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
     Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -273,6 +273,7 @@ fn a_false_postcondition_stops_the_chain() {
         r.finalized.postconditions,
         Postconditions::Ran {
             outcomes: vec![PostconditionOutcome {
+                kind: CheckKind::Postcondition,
                 name: "Post".into(),
                 at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
                 held: PostconditionHeld::False,
