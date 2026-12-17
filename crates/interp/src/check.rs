@@ -1054,7 +1054,13 @@ pub(crate) fn conclude<T>(
     }
     let ((verdict, stats, trace, under_symmetry, coverage, dump), after) =
         r.map_err(|e| settle(m, limits, e))?;
-    if !m.pending_writes.borrow().is_empty() && !matches!(verdict, Verdict::Passed) {
+    // the finalizers' writes follow the trace TLC printed, once each
+    let searched = m
+        .pending_writes
+        .borrow()
+        .iter()
+        .any(crate::java::PendingWrite::from_search);
+    if searched && !matches!(verdict, Verdict::Passed) {
         return Err(Stop::Unsupported(
             "runtime file writes with a trace that TLC may reconstruct".into(),
         ));

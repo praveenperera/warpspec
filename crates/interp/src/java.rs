@@ -20,7 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use warpspec_tlc_value::{RecordForm, draw::DrawCall};
 use warpspec_tlc_value::{bags, stdlib};
 
-use crate::capability::WriteGrant;
+use crate::capability::{HeldBy, WriteGrant};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
@@ -49,14 +49,9 @@ pub enum StartupWrite {
 
 /// The caller that owns the run and decides whether a startup operation can proceed
 pub trait EffectObserver: std::fmt::Debug + Send + Sync {
-    /// Execute one write, at startup or in an ALIAS pass as `grant` says, while the owner
-    /// holds its permit
-    fn write(
-        &self,
-        path: &Path,
-        grant: WriteGrant,
-        apply: &mut dyn FnMut(WorldWritePermit<'_>),
-    ) -> Result<(), String>;
+    /// Execute one startup write while the owner holds its permit
+    fn write(&self, path: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>))
+    -> Result<(), String>;
 
     /// Launch one startup command while the owner holds its permit
     fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String>;
@@ -125,25 +120,38 @@ impl PendingWrite {
         file::Write {
             path: &self.path,
             data: &self.data,
-            update: if self.appends() {
-                Update::Append
-            } else {
-                Update::ReplaceWithParents
+            update: match (self.mode, self.create_parents) {
+                (WriteMode::Append, _) => Update::Append,
+                (WriteMode::Replace, true) => Update::ReplaceWithParents,
+                (WriteMode::Replace, false) => Update::Replace,
             },
         }
     }
 
     fn appends(&self) -> bool {
-        matches!(self.op, JavaNative::CsvWrite | JavaNative::CsvWriteRecord)
+        self.mode == WriteMode::Append
+    }
+
+    /// Whether the search made it, which TLC repeats when it rebuilds a trace
+    pub(crate) fn from_search(&self) -> bool {
+        self.by == HeldBy::Search
     }
 }
 
-/// One ordered write whose multiplicity depends on whether TLC recovers a trace
+/// Whether `op` adds its bytes to the end of the file rather than replacing it
+fn appends(op: JavaNative) -> bool {
+    matches!(op, JavaNative::CsvWrite | JavaNative::CsvWriteRecord)
+}
+
+/// One write the check holds until it publishes its verdict: an ordered search's, whose
+/// multiplicity depends on whether TLC recovers a trace, or a finalizer's
 #[derive(Debug, PartialEq)]
 pub(crate) struct PendingWrite {
-    op: JavaNative,
     path: PathBuf,
     data: Vec<u8>,
+    mode: WriteMode,
+    create_parents: bool,
+    by: HeldBy,
 }
 
 /// The refusal of what an argument's error becomes in an operator that turns any exception
@@ -657,14 +665,16 @@ impl<'p> Machine<'p> {
         self.host(&op.name(), what)
     }
 
-    /// The grant for a file write of `op`: startup's, which runs once, or an ALIAS's in one
-    /// of TLC's passes over a counterexample; never one for each state, in a POSTCONDITION or
-    /// in a run the caller may discard
+    /// The grant for a file write of `op`: startup's, which runs once, or a hold on the write
+    /// of an ALIAS in one of TLC's passes over a counterexample or of a POSTCONDITION; never
+    /// one for each state, nor in a run the caller may discard
     fn write_grant(&self, op: JavaNative, what: &str) -> R<(&'p HostServices, WriteGrant)> {
         let grant = match &*self.context() {
-            Context::Alias(frame) => Some(WriteGrant::Alias(frame.pass)),
+            Context::Alias(_) | Context::Postcondition(_) => {
+                Some(WriteGrant::Held(HeldBy::Finalizer))
+            }
             Context::Running if self.stage.get() == Stage::Startup => Some(WriteGrant::Startup),
-            Context::Running | Context::Postcondition(_) => None,
+            Context::Running => None,
         };
         match grant {
             Some(grant) if !self.cancellable() => Ok((self.host(&op.name(), what)?, grant)),
@@ -683,13 +693,44 @@ impl<'p> Machine<'p> {
         mut apply: impl FnMut(GrantedWrite<'_>) -> R<T>,
     ) -> R<T> {
         let (host, grant) = self.write_grant(op, &format!("writes {shown}"))?;
-        let mut result = None;
-        host.write(path, grant, &mut |granted| {
-            self.changed_world.set(true);
-            result = Some(apply(granted));
-        })
-        .map_err(|why| Fault::unsupported(format!("{} writes {shown}, {why}", op.name())))?;
-        result.ok_or_else(|| Fault::unsupported("missing write permit"))?
+        let by = match grant {
+            WriteGrant::Startup => {
+                let mut result = None;
+                host.write(path, &mut |granted| {
+                    self.changed_world.set(true);
+                    result = Some(apply(granted));
+                })
+                .map_err(|why| {
+                    Fault::unsupported(format!("{} writes {shown}, {why}", op.name()))
+                })?;
+                return result.ok_or_else(|| Fault::unsupported("missing startup write permit"))?;
+            }
+            WriteGrant::Held(by) => by,
+        };
+        // what the operator reads of the disk before writing misses the directories a held
+        // write creates, so it would fail where TLC, which wrote them already, succeeds
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+            && !host.reads().is_dir(dir)
+            && self.pending_directory(host.reads(), dir)?
+        {
+            return Err(Fault::unsupported(format!(
+                "{} writes {shown}, in a directory a write the check holds creates",
+                op.name()
+            )));
+        }
+        let mut slot = None;
+        let result = apply(GrantedWrite::held(host, &mut slot))?;
+        if let Some(held) = slot {
+            self.hold(PendingWrite {
+                path: held.path,
+                data: held.data,
+                mode: held.mode,
+                create_parents: held.create_parents,
+                by,
+            })?;
+        }
+        Ok(result)
     }
 
     /// The value of the environment variable `name` as the run reads the host; IOUtils interned
@@ -1141,18 +1182,32 @@ impl<'p> Machine<'p> {
                 return Err(Fault::unsupported("runtime write without an ordered check"));
             }
             let path = self.path(path.as_str(), &op.name())?;
-            let bytes = data.capacity().saturating_add(path.capacity()) as u64;
-            let label = || "pending runtime file writes".to_string();
-            self.memory.admit_value_growth(bytes, label)?;
-            self.pending_writes.borrow_mut().push(
-                PendingWrite { op, path, data },
-                Some(&self.memory),
-                label,
-            )?;
-            self.memory.record_growth(bytes);
-            return Ok(());
+            let append = appends(op);
+            return self.hold(PendingWrite {
+                path,
+                data,
+                mode: if append {
+                    WriteMode::Append
+                } else {
+                    WriteMode::Replace
+                },
+                create_parents: !append,
+                by: HeldBy::Search,
+            });
         }
         self.write_now(op, path.as_str(), &data)
+    }
+
+    /// Holds `w` until the check publishes its verdict, within the search's memory budget
+    fn hold(&self, w: PendingWrite) -> R<()> {
+        let bytes = w.data.capacity().saturating_add(w.path.capacity()) as u64;
+        let label = || "pending runtime file writes".to_string();
+        self.memory.admit_value_growth(bytes, label)?;
+        self.pending_writes
+            .borrow_mut()
+            .push(w, Some(&self.memory), label)?;
+        self.memory.record_growth(bytes);
+        Ok(())
     }
 
     /// Checks the destinations while the search memory budget still applies

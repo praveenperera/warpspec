@@ -756,7 +756,10 @@ Post == TLCGet("distinct") = 2 /\ TLCGet("unknown") = 0
                 &format!("INIT Init NEXT Next INVARIANT Inv ALIAS Show {post}"),
             );
             let (code, v) = check_in(d, "TraceFile", backend, &[]);
-            if revoke || append {
+            // TLC appends in both of its passes over the counterexample, which the interpreter,
+            // and so tier 0 in a cold default check, reproduces and a compiled check refuses
+            let twice = append && (backend == "interp" || backend == crate::harness::AUTO_COLD);
+            if revoke || (append && !twice) {
                 assert_eq!(code, Some(1), "{backend}: {v}");
                 assert_eq!(v["result"], "stopped");
                 assert!(v["trace"].is_null());
@@ -770,9 +773,12 @@ Post == TLCGet("distinct") = 2 /\ TLCGet("unknown") = 0
                         serde_json::json!({"x":x,"ok":0}),
                         "{v}"
                     );
+                    let once = x.to_string();
+                    let written = if twice { once.repeat(2) } else { once };
                     assert_eq!(
                         std::fs::read(d.join(format!("frame{x}"))).unwrap(),
-                        x.to_string().as_bytes()
+                        written.as_bytes(),
+                        "{backend}: {v}"
                     );
                 }
             }
@@ -1203,7 +1209,9 @@ Post == TLCGet("level") >= 0 /\ JsonSerialize("frame0/sub", <<2>>)"#;
             );
             if conflict {
                 stopped(code, &v);
-                assert_eq!(v["error"]["kind"], "runner");
+                // the interpreter checks where its held writes land before it hands them on, so
+                // it refuses the clash itself
+                assert_eq!(v["error"]["kind"], "generation", "{v}");
                 assert!(!d.join("frame0").exists() && !d.join("frame1").exists());
             } else {
                 assert_eq!(code, Some(12), "{v}");

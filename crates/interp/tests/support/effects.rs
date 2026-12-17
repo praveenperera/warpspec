@@ -17,7 +17,6 @@ impl EffectObserver for Startup {
     fn write(
         &self,
         _: &std::path::Path,
-        _: warpspec_interp::WriteGrant,
         apply: &mut dyn FnMut(WorldWritePermit<'_>),
     ) -> Result<(), String> {
         let (gate, start) = &mut *self.state.lock().unwrap();

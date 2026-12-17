@@ -613,7 +613,6 @@ fn alias_on(
     };
     let frame = Frame {
         trace,
-        pass: request.pass(),
         lookup_raised: Cell::new(false),
     };
     // the state's level, and that of the state TLC pairs it with as its successor

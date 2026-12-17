@@ -19,7 +19,6 @@ use std::sync::Arc;
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_tlc_value::file::{FileWas, Identity};
 
-use crate::capability::WriteGrant;
 use crate::java::{EffectObserver, StartupWrite};
 
 warpspec_abi::effect_io!();
@@ -46,14 +45,38 @@ pub(crate) struct ProcessOutput {
     pub(crate) stderr: Vec<u8>,
 }
 
-/// One write the gate granted: the host it happens on and the permit for it, which writing
+/// One write the run allowed: the host it happens on and where its bytes go, which writing
 /// consumes, so a grant writes once
 pub(crate) struct GrantedWrite<'w> {
     host: &'w HostServices,
-    permit: WorldWritePermit<'w>,
+    sink: Sink<'w>,
+}
+
+/// Where a granted write's bytes go
+enum Sink<'w> {
+    /// To disk now, under the gate's permit
+    Now(WorldWritePermit<'w>),
+    /// Into the slot the check takes them from, to publish with its verdict
+    Held(&'w mut Option<HeldBytes>),
+}
+
+/// The bytes of a write the check holds until it publishes its verdict
+pub(crate) struct HeldBytes {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) data: Vec<u8>,
+    pub(crate) mode: WriteMode,
+    pub(crate) create_parents: bool,
 }
 
 impl<'w> GrantedWrite<'w> {
+    /// A write whose bytes go into `slot` rather than to disk
+    pub(crate) fn held(host: &'w HostServices, slot: &'w mut Option<HeldBytes>) -> Self {
+        GrantedWrite {
+            host,
+            sink: Sink::Held(slot),
+        }
+    }
+
     /// The host the write happens on, for what it reads before writing
     pub(crate) fn host(&self) -> &'w HostServices {
         self.host
@@ -67,7 +90,20 @@ impl<'w> GrantedWrite<'w> {
         mode: WriteMode,
         create_parents: bool,
     ) -> std::io::Result<()> {
-        effect_io::write_with_options(self.permit, p, data, mode, create_parents)
+        match self.sink {
+            Sink::Now(permit) => {
+                effect_io::write_with_options(permit, p, data, mode, create_parents)
+            }
+            Sink::Held(slot) => {
+                *slot = Some(HeldBytes {
+                    path: p.to_path_buf(),
+                    data: data.to_vec(),
+                    mode,
+                    create_parents,
+                });
+                Ok(())
+            }
+        }
     }
 }
 
@@ -111,16 +147,17 @@ impl HostServices {
         self.owner.startup_write(p)
     }
 
-    /// Runs `apply` with the gate's grant to write `p` under `grant`, which the write itself
-    /// consumes
+    /// Runs `apply` with the gate's grant to write `p`, which the write itself consumes
     pub(crate) fn write(
         &self,
         p: &Path,
-        grant: WriteGrant,
         apply: &mut dyn FnMut(GrantedWrite<'_>),
     ) -> Result<(), String> {
-        self.owner.write(p, grant, &mut |permit| {
-            apply(GrantedWrite { host: self, permit })
+        self.owner.write(p, &mut |permit| {
+            apply(GrantedWrite {
+                host: self,
+                sink: Sink::Now(permit),
+            })
         })
     }
 

@@ -64,7 +64,7 @@ use std::path::Path;
 use config::AdmittedStack;
 
 pub use capability::{
-    Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant, WriteGrant,
+    Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,

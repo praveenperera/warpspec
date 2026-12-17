@@ -28,21 +28,30 @@ use std::sync::Arc;
 
 use warpspec_abi::SpeculativeLedger;
 use warpspec_abi::effect_gate::{AfterSearch, EffectEvent, EffectGate, SpeculativeRun};
-use warpspec_abi::finalization::AliasPass;
 
 use crate::host::{HostReads, HostServices, OutputPermit};
 use crate::java::EffectObserver;
 
-/// When a spec's file write happens, which decides what may grant it: startup, whose
-/// effects happen once per check, or an ALIAS on a counterexample's state in one of TLC's
-/// passes over it. No other evaluation writes a file at once: an ordered check holds its
-/// writes until it publishes its verdict
+/// When a spec's file write happens, which decides where it goes: startup's effects happen
+/// once per check, so its writes reach disk at once, while every later write the check holds
+/// until it publishes its verdict, so a check that stops writes none of them
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteGrant {
+pub(crate) enum WriteGrant {
     /// The constant definitions, constant checks and ASSUMEs
     Startup,
-    /// An ALIAS, in the pass the finalizer schedule stamped on its request
-    Alias(AliasPass),
+    /// A write the check holds, made by `HeldBy`
+    Held(HeldBy),
+}
+
+/// What made a write the check holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldBy {
+    /// The ordered search, whose writes TLC repeats when it rebuilds a trace, so only a
+    /// passing check may publish them
+    Search,
+    /// An ALIAS in one of TLC's passes over a counterexample, or a POSTCONDITION, which TLC
+    /// evaluates once each, in the order the check made them
+    Finalizer,
 }
 
 /// A machine's authority over effects, as one of the [`Capability`] types grants it

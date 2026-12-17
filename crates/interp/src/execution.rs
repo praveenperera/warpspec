@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use warpspec_abi::finalization::{AliasPass, Slots, Totals, TotalsUnavailable};
+use warpspec_abi::finalization::{Slots, Totals, TotalsUnavailable};
 
 use crate::eval::Register;
 use crate::value::Value;
@@ -41,8 +41,6 @@ pub(crate) enum TraceBinding {
 pub(crate) struct Frame {
     /// What `Trace` reads
     pub(crate) trace: TraceBinding,
-    /// The pass of TLC's that evaluates it, which grants its file writes
-    pub(crate) pass: AliasPass,
     /// Whether TLC's own lookup for `Trace` raised, an error TLC's ALIAS evaluation catches
     pub(crate) lookup_raised: Cell<bool>,
 }
