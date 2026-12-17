@@ -3456,6 +3456,9 @@ pub struct GenCore<'a> {
     pub vars: Vec<String>,
     pub consts: HashMap<String, Value>,
     pub subst: HashMap<String, String>,
+    /// The root definitions whose body a module-scoped `<-` binds to another definition, by
+    /// that definition's name
+    pub scoped_replaced: HashMap<String, String>,
     /// The operators the cfg names for TLC to evaluate (`cfg::Base::named`), which read the
     /// definitions they name as the spec's own definitions do
     pub cfg_named: HashSet<String>,

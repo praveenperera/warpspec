@@ -2474,6 +2474,24 @@ impl<'a> Loader<'a> {
                         .filter(|&b| self.defs[b.index()].params.is_empty()),
                     None => Some(OpId::from_index(id)),
                 };
+                // TLC keeps a replacement's value on the replacing definition alone, so each
+                // use of the replaced name computes that definition's written body anew,
+                // printing again, where the interpreter keeps one value for both
+                let replaced_by = match effective {
+                    Some(e) if e.index() != id => Some(e),
+                    _ if self.scoped_bodies.contains(&OpId::from_index(id)) => {
+                        Some(OpId::from_index(id))
+                    }
+                    _ => None,
+                };
+                if let Some(e) = replaced_by.filter(|&e| shows(e)) {
+                    return Err(unsupported(format!(
+                        "the cfg replaces {} by a definition that prints, sets TLC's registers or makes strings ({}), which TLC computes anew at each use of {} while it keeps its first value",
+                        d.name,
+                        ops[e.index()].name,
+                        d.name
+                    )));
+                }
                 if let Some(e) = effective.filter(|&e| {
                     ops[e.index()].startup.keeps_value() || ops[e.index()].startup.keeps_domain()
                 }) {

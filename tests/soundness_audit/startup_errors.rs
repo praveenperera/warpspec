@@ -1,7 +1,7 @@
 //! The cfg errors TLC stops with before the search (exit 151): a PROPERTY, CONSTRAINT or
 //! ACTION_CONSTRAINT that is the constant FALSE (as a definition or a cfg value), whether or not
 //! Init has a state, and a `<-` replacement by an operator of another arity, whether or not the
-//! replaced name is used and for a constant too (TLC 2026.11.28)
+//! replaced name is used and for a constant too, scoped to a module or not (TLC 2026.11.28)
 
 use serde_json::json;
 
@@ -19,6 +19,10 @@ fn every_backend_stops_where_tlc_does_before_the_search() {
         ("ArityOverride", arity("F with G")),
         ("ArityUnused", arity("F with G")),
         ("ArityConst", arity("C with G")),
+        // a module-scoped replacement is checked whether or not the spec reads it, the last
+        // entry for the name winning, and one of a Java method's body too
+        ("ScopedArity", arity("F with G")),
+        ("ScopedJavaArity", arity("Len with G")),
     ];
     for (module, message) in &cases {
         for backend in ["auto", "interp", "jit"] {

@@ -25,6 +25,9 @@ use warpspec_trace::gen_meta::GenHint;
 #[derive(Default)]
 pub(crate) struct Uses {
     meta: Rc<meta::MetaSink>,
+    /// The root definitions whose body a module-scoped `<-` binds to another definition, by
+    /// that definition's name: TLC keeps the replacement's value on it alone
+    pub(crate) scoped_replaced: HashMap<String, String>,
     let_overrides: warpspec_sema::let_instance::LetOverrides,
     /// the definition `I!__sub_x` of each variable x an INSTANCE substitutes
     pub(crate) abstract_vars: HashSet<String>,
@@ -1944,6 +1947,19 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
     // a symbol the spec defines goes by its lowered name, and a built-in right side by the
     // definition installed for it
     let winners = scoped_override_winners(&plan, &scopes, &cfg);
+    uses.scoped_replaced = root_overridden
+        .iter()
+        .filter_map(|n| {
+            let layers = scopes.body_layers(&name, n);
+            let (_, e) = layers
+                .iter()
+                .find_map(|l| winners.iter().find(|(w, _)| w == l))?;
+            match &e.kind {
+                OverrideKind::Replace(by) => Some((n.clone(), by.clone())),
+                OverrideKind::Value(_) => None,
+            }
+        })
+        .collect();
     // TLC evaluates a `-postCondition` M!OP's body as M wrote it, past a module-scoped
     // override of OP itself, while every other override reaches the names it reads, so where
     // the cfg overrides OP a copy of the modules takes every override but that one

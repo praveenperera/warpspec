@@ -1176,6 +1176,20 @@ fn startup_plan<'g>(
                     ));
                 }
             }
+            // the same holds for a body a module-scoped `<-` binds to another definition
+            if let Some(by) = g.scoped_replaced.get(&d.name)
+                && name == d.name
+                && !state
+                && reaches_act(by, g, &mut io, repeated_io)
+            {
+                let used = used.get_or_insert_with(|| names_read(g, modules));
+                if used.contains(d.name.as_str()) {
+                    return Err(format!(
+                        "the cfg replaces {} by {by} in a module, which prints, writes a file or reads one the spec may change, and TLC computes {by} anew at each use of {} while it keeps {by}'s first value",
+                        d.name, d.name
+                    ));
+                }
+            }
             // installing the override does not invoke it. A user definition that
             // reads IOEnv, including a bare alias, does initialize the Java class
             let installing_env = g.java_defs.contains(name) && g.io_env_body(&d.body);
@@ -2049,6 +2063,7 @@ pub(crate) fn new_gen<'a>(
                 .chain(tables.iter().cloned())
                 .collect(),
             subst: cfg.substitutions.iter().cloned().collect(),
+            scoped_replaced: std::mem::take(&mut uses.scoped_replaced),
             cfg_named: cfg.named().map(String::from).collect(),
             java_methods,
             skipped_defs,
@@ -2297,6 +2312,7 @@ pub(crate) fn new_option_gen<'a>(
             vars,
             consts,
             subst,
+            scoped_replaced: opt.uses.scoped_replaced.clone(),
             cfg_named: cfg.named().map(String::from).collect(),
             abstract_vars: opt.uses.abstract_vars.clone(),
             substituted_copies,
