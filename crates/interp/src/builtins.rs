@@ -15,6 +15,7 @@ use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
+use warpspec_abi::finalization::Slots;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
 
 /// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
@@ -270,13 +271,21 @@ impl Machine<'_> {
         }
     }
 
-    /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on every
-    /// worker, and one the search makes once Init's states were checked lands only on the
-    /// worker that took the step
+    /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on the
+    /// copies its thread writes, and one the search makes once Init's states were checked
+    /// lands only on the worker that took the step
     fn note_named_write(&self, r: &Register, name: &Atom, v: &Value) {
         match &*self.context() {
-            Context::Postcondition(_) => {
+            Context::Postcondition(last) => {
                 self.post_named.borrow_mut().insert(r.clone(), v.clone());
+                match last.slots {
+                    Slots::All => {
+                        last.caller_only.borrow_mut().remove(r);
+                    }
+                    Slots::CallerOnly => {
+                        last.caller_only.borrow_mut().insert(r.clone());
+                    }
+                }
             }
             Context::Running
                 if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER =>
@@ -288,8 +297,8 @@ impl Machine<'_> {
     }
 
     /// `TLCGet("all:named")` in a POSTCONDITION: each named register, a tuple of its value on
-    /// each of TLC's workers. The ASSUMEs, Init and a POSTCONDITION set them on every worker,
-    /// and `_POSSIBLE`'s counts are told in the schedule where the first worker took every
+    /// each of TLC's workers. The ASSUMEs, Init and a POSTCONDITION the main thread runs set
+    /// them on every worker, one the failing worker runs sets only that worker's, and `_POSSIBLE`'s counts are told in the schedule where the first worker took every
     /// step, one TLC's workers may run, as the generator reads them. With one worker the
     /// search's own registers are TLC's; with more, any other register the search writes
     /// depends on which worker took the step, so it is refused
@@ -334,8 +343,20 @@ impl Machine<'_> {
                 named.len()
             )));
         }
+        let caller_only = match &*self.context() {
+            Context::Postcondition(last) => last.caller_only.borrow().clone(),
+            Context::Running | Context::Alias(_) => std::collections::HashSet::new(),
+        };
         let mut entries = Vec::with_capacity(named.len());
         for (r, name, explorer) in named {
+            // the failing worker's thread wrote only its own copy, and which of TLC's
+            // workers failed is the race's to decide
+            if workers > 1 && caller_only.contains(r) {
+                return Err(unknown(&format!(
+                    "the POSTCONDITION wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
+                    name = name.as_str()
+                )));
+            }
             let mut values = Vec::with_capacity(workers as usize);
             match post.get(r) {
                 Some(v) => values.extend(std::iter::repeat_n(v.clone(), workers as usize)),

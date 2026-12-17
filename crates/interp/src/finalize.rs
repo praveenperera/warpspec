@@ -8,13 +8,14 @@
 //! recovers to the printer's cursor, which then asks for the rows due at that point
 
 use std::cell::Cell;
+use std::num::NonZeroU32;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, CheckEnd, CounterexampleKind, Display, DisplayEnd,
-    DisplayNext, Disposition, ExactTotals, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
-    LassoNext, Lookup, NoValues, PendingRecovery, PostNext, ResolutionFailure, RowSink,
-    ShowRequest, Totals, TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
+    DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose, LassoNext,
+    Lookup, NoValues, PendingRecovery, PostNext, ResolutionFailure, RowSink, SearchCounts,
+    ShowRequest, TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::OpId;
@@ -375,6 +376,7 @@ impl Finalizers {
     ) -> R<Postconditions> {
         let count = self.postconditions.len();
         let totals = post.totals();
+        let slots = post.executor().register_slots();
         let before = m.prints.borrow().len();
         // TLC looks each name up as it collects them, refusing one startup replaced by its
         // value (one that failed to fold stays a definition)
@@ -403,10 +405,7 @@ impl Finalizers {
                 });
             }
         };
-        let last = Final {
-            counterexample,
-            totals,
-        };
+        let last = Final::new(counterexample, totals, slots);
         let mut out = Vec::with_capacity(count);
         while let Some(k) = evaluating.current() {
             let (name, op, at) = &ops[k];
@@ -594,14 +593,14 @@ impl Finalizers {
 
     /// What TLC's finalizers did on a failure: the printed rows where an ALIAS shows them, the
     /// worker's walk as `witness` ended, and the POSTCONDITIONs on its counterexample over
-    /// `states` with `totals`
+    /// `states` with the search's `counts`
     pub(crate) fn after_witness<'p, C: CounterexampleValues>(
         &self,
         m: &Machine<'_>,
         rows: Option<Rows>,
         witness: WitnessEnd<'p, C>,
         states: &[List<Value>],
-        totals: Totals,
+        counts: SearchCounts,
     ) -> R<Finalized> {
         let alias = rows.filter(|_| self.has_alias()).map(|r| r.0);
         let none = || self.not_run();
@@ -618,7 +617,7 @@ impl Finalizers {
                     CounterexampleKind::Lasso { .. } => Counterexample::Lasso,
                     CounterexampleKind::Empty => Counterexample::Empty,
                 };
-                let post = match ce.postconditions(totals) {
+                let post = match ce.postconditions(tlc_workers(m), counts) {
                     Some(post) if self.has_postconditions() => {
                         self.postconditions(m, post, counterexample)?
                     }
@@ -643,7 +642,7 @@ impl Finalizers {
         m: &Machine<'_>,
         failure: InitialFailure<'p>,
         state: &List<Value>,
-        totals: Totals,
+        counts: SearchCounts,
     ) -> R<Finalized> {
         let show = failure.show();
         let states = std::slice::from_ref(state);
@@ -652,7 +651,7 @@ impl Finalizers {
             None => raw_row(m, state)?,
         };
         let (row, witness) = show.shown(row);
-        self.after_witness(m, Some(Rows(vec![row])), witness, states, totals)
+        self.after_witness(m, Some(Rows(vec![row])), witness, states, counts)
     }
 
     /// TLC's liveness printer over `lasso`, then the POSTCONDITIONs on its raw states
@@ -661,7 +660,7 @@ impl Finalizers {
         m: &Machine<'_>,
         lasso: Lasso<'p>,
         states: &[List<Value>],
-        totals: Totals,
+        counts: SearchCounts,
     ) -> R<Finalized> {
         let mut display = lasso.display(Rows::default());
         loop {
@@ -671,7 +670,7 @@ impl Finalizers {
                     display = pending.shown(row);
                 }
                 LassoNext::Done(rows, witness) => {
-                    return self.after_witness(m, Some(rows), witness, states, totals);
+                    return self.after_witness(m, Some(rows), witness, states, counts);
                 }
             }
         }
@@ -863,12 +862,7 @@ pub(crate) fn finish_search(
     let finalizers = Finalizers::of(m.prog).ok_or_else(|| {
         Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
     })?;
-    let totals = Totals::Exact(ExactTotals::verified(
-        stats.generated,
-        stats.distinct,
-        stats.queue,
-        reporting_diameter(m.diameter.get().unwrap_or(1)),
-    ));
+    let counts = search_counts(m, stats);
     let follow =
         |end| finalizers.has_postconditions() && fin::finalizers_follow(CheckMode::Bfs, end);
     match ending {
@@ -887,11 +881,11 @@ pub(crate) fn finish_search(
             .ok_or_else(|| {
                 Stop::Unsupported("a lasso TLC's liveness printer cannot show".into())
             })?;
-            finalizers.lasso(m, lasso, &states, totals).map_err(stop)
+            finalizers.lasso(m, lasso, &states, counts).map_err(stop)
         }
         Ending::NoTrace => match verdict {
             Verdict::Passed if follow(CheckEnd::Answered) => {
-                let post = fin::Postconditions::after_success(totals);
+                let post = fin::Postconditions::after_success(tlc_workers(m), counts);
                 let postconditions = finalizers
                     .postconditions(m, post, Counterexample::Empty)
                     .map_err(stop)?;
@@ -903,6 +897,21 @@ pub(crate) fn finish_search(
             _ => Ok(Finalized::nothing(finalizers.not_run())),
         },
     }
+}
+
+/// What `m`'s search counted where it stopped, as `stats` gives it
+pub(crate) fn search_counts(m: &Machine<'_>, stats: &Stats) -> SearchCounts {
+    SearchCounts {
+        generated: stats.generated,
+        distinct: stats.distinct,
+        queue: stats.queue,
+        diameter: reporting_diameter(m.diameter.get().unwrap_or(1)),
+    }
+}
+
+/// How many workers TLC runs the check on
+fn tlc_workers(m: &Machine<'_>) -> NonZeroU32 {
+    NonZeroU32::new(m.prog.workers).unwrap_or(NonZeroU32::MIN)
 }
 
 /// How the interpreter's search ended, as TLC's finalizer rule reads it

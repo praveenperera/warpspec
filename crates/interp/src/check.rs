@@ -14,8 +14,8 @@ use warpspec_abi::check_order::{
     CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
 use warpspec_abi::finalization::{
-    self, CheckEnd, ExactTotals, FiniteEnd, FiniteTrace, InitialFailure, Totals, WalkEnd, Witness,
-    WitnessPlan, WorkerFailure, reporting_diameter,
+    self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, SearchCounts, WalkEnd, Witness,
+    WitnessPlan, WorkerFailure,
 };
 use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
@@ -5880,14 +5880,9 @@ impl<'m, 'p> Search<'m, 'p> {
         self.recover_path(path, failure, None, end)
     }
 
-    /// The search's totals as TLC's POSTCONDITIONs read them once it stopped here
-    fn totals(&self) -> Totals {
-        Totals::Exact(ExactTotals::verified(
-            self.stats.generated,
-            self.stats.distinct,
-            self.stats.queue,
-            reporting_diameter(self.m.diameter.get().unwrap_or(1)),
-        ))
+    /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
+    fn stop_counts(&self) -> SearchCounts {
+        crate::finalize::search_counts(self.m, &self.stats)
     }
 
     /// TLC's recovery of the trace `path` to `failure`, a check that ends at `end`. On the
@@ -6066,10 +6061,10 @@ impl<'m, 'p> Search<'m, 'p> {
                                 )));
                             }
                         };
-                        fin.after_witness(m, rows, end, &states, self.totals())?
+                        fin.after_witness(m, rows, end, &states, self.stop_counts())?
                     }
                     Witness::NotScheduled(end) => {
-                        fin.after_witness(m, rows, end, &states, self.totals())?
+                        fin.after_witness(m, rows, end, &states, self.stop_counts())?
                     }
                 };
                 *finalizing.done.borrow_mut() = Some(finalized);
@@ -6079,7 +6074,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let fin = &finalizing.finalizers;
                 let finalized = if initial {
                     let failure = InitialFailure::new(fin.has_alias(), follow);
-                    fin.initial(m, failure, &states[0], self.totals())?
+                    fin.initial(m, failure, &states[0], self.stop_counts())?
                 } else {
                     // an incomplete successor, which TLC's finalizers read nothing of here
                     if let Some(walk) = walk {

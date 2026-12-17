@@ -7,10 +7,13 @@
 //! made only by [`crate::finalize`], from a request of the schedule
 //! [`warpspec_abi::finalization`] owns, for one evaluation at a time
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
 
-use warpspec_abi::finalization::{Totals, TotalsUnavailable};
+use warpspec_abi::finalization::{Slots, Totals, TotalsUnavailable};
 
+use crate::eval::Register;
 use crate::value::Value;
 
 /// The dynamic context of the evaluation in progress, apart from its lexical bindings
@@ -50,9 +53,25 @@ pub(crate) struct Frame {
 pub(crate) struct Final {
     pub(crate) counterexample: Counterexample,
     pub(crate) totals: Totals,
+    /// Which of TLC's per-worker register copies a `TLCSet` in the POSTCONDITION writes,
+    /// as the thread that runs it decides
+    pub(crate) slots: Slots,
+    /// The named registers a POSTCONDITION wrote on only the copy of the worker that
+    /// failed, shared by every POSTCONDITION of the schedule
+    pub(crate) caller_only: Rc<RefCell<HashSet<Register>>>,
 }
 
 impl Final {
+    /// The context of a POSTCONDITION run by the thread that `slots` names
+    pub(crate) fn new(counterexample: Counterexample, totals: Totals, slots: Slots) -> Self {
+        Self {
+            counterexample,
+            totals,
+            slots,
+            caller_only: Rc::default(),
+        }
+    }
+
     /// The total `TLCGet(key)` reads: none for a key that names no total, `Err` where the
     /// search has no totals TLC would read
     pub(crate) fn total(&self, key: &str) -> Option<Result<u64, TotalsUnavailable>> {

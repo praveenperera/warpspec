@@ -23,6 +23,11 @@ impl Drop for Dir {
 /// The module `name` with `body` after its one variable `x`, checked under `cfg` through the
 /// typed run, recorded, to its final report
 fn check(name: &str, body: &str, cfg: &str) -> Result<FinalReport, Stop> {
+    check_on(name, body, cfg, 1)
+}
+
+/// [`check`] on `workers` of TLC's workers
+fn check_on(name: &str, body: &str, cfg: &str, workers: u32) -> Result<FinalReport, Stop> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_interp_finalize_{}_{name}",
         std::process::id()
@@ -45,7 +50,10 @@ fn check(name: &str, body: &str, cfg: &str) -> Result<FinalReport, Stop> {
         RunConfig {
             grant: Recorded::default(),
             limits: Limits::default(),
-            options: Options::default(),
+            options: Options {
+                workers,
+                ..Options::default()
+            },
         },
         |outcome| match outcome {
             StartupOutcome::Ready(run) => {
@@ -565,4 +573,58 @@ fn a_next_error_swallows_a_missing_postcondition() {
             disposition: Disposition::Swallow,
         }
     );
+}
+
+/// A POSTCONDITION's `TLCSet` writes the copies of the thread that runs it: every worker's
+/// from the main thread after an initial failure (TLC's `PostNamedInit2`, two workers:
+/// `<<20, 20>>`), only the failing worker's from that worker (TLC's `PostNamedAssume`, two
+/// workers: `<<20, 10>>`, which worker failed being the race's to decide)
+#[test]
+fn a_postconditions_register_write_lands_where_its_thread_writes() {
+    let post = "Post == TLCSet(\"s:a\", 20) /\\ PrintT(TLCGet(\"all:named\")) /\\ \
+                TLCGet(\"all:named\")[\"s:a\"] = <<20, 20>>";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
+    let init = format!(
+        "Init == x = 0 /\\ TLCSet(\"s:a\", 10)\nNext == x = 0 /\\ x' = 1\nInv == x = 1\n{post}"
+    );
+    let r = check_on("PostNamedInit2", &init, cfg, 2).expect("a report");
+    assert_eq!(
+        r.report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(prints(&r), [r#"("s:a" :> <<20, 20>>)"#]);
+    assert_eq!(ran(&r), held(&["Post"]));
+    let assume = format!(
+        "ASSUME TLCSet(\"s:a\", 10)\nInit == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 0\n{post}"
+    );
+    // on one worker the failing worker's copy is the only one
+    let r = check_on("PostNamedAssume1", &assume, cfg, 1).expect("a report");
+    assert_eq!(prints(&r), [r#"("s:a" :> <<20>>)"#]);
+    match check_on("PostNamedAssume", &assume, cfg, 2) {
+        Err(Stop::Unsupported(m)) => assert!(
+            m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION: the POSTCONDITION wrote s:a"),
+            "{m}"
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// The totals a worker's POSTCONDITION reads are TLC's only on one worker: on more, the
+/// other workers race on (TLC's `ParStopStats`: `<<"STATS", 5100, 4900>>` on one worker,
+/// 6174 and 8033 generated on four)
+#[test]
+fn a_workers_postcondition_reads_totals_only_on_one_worker() {
+    let body = "Init == x \\in 1..5000\n\
+                Next == x' = IF x = 100 THEN 9999 ELSE x + 1\n\
+                Inv == x # 9999\n\
+                Post == PrintT(<<\"STATS\", TLCGet(\"stats\").generated, TLCGet(\"stats\").queue>>)";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
+    let r = check_on("ParStopStats", body, cfg, 1).expect("a report");
+    assert_eq!(prints(&r), [r#"<<"STATS", 5100, 4900>>"#]);
+    match check_on("ParStopStats4", body, cfg, 4) {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("TLCGet(\"stats\").generated"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }

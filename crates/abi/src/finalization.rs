@@ -30,6 +30,7 @@
 //!    to the first that does not hold
 
 use core::marker::PhantomData;
+use core::num::NonZeroU32;
 
 use crate::check_order::CheckMode;
 use crate::trace_recovery::{CounterexampleRecovery, RecoveryFailureKind, TlcRecoveryEffect};
@@ -49,7 +50,7 @@ pub trait RowSink {
 // totals
 
 /// TLC's totals once its search is done, as `TLCGet` reads them in a POSTCONDITION and TLC
-/// reports them. Made only from counts a search verified are TLC's
+/// reports them. Only [`Totals::of_stop`] makes them, where the search's counts are TLC's
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExactTotals {
     generated: u64,
@@ -58,18 +59,17 @@ pub struct ExactTotals {
     diameter: u64,
 }
 
-impl ExactTotals {
-    /// Totals a search verified are TLC's, its reporting diameter from
-    /// [`reporting_diameter`], which is not the depth TLC reports
-    pub const fn verified(generated: u64, distinct: u64, queue: u64, diameter: u64) -> Self {
-        ExactTotals {
-            generated,
-            distinct,
-            queue,
-            diameter,
-        }
-    }
+/// What a search counted where it stopped: the states generated, the distinct states found,
+/// the states left on the queue, and TLC's reporting diameter ([`reporting_diameter`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SearchCounts {
+    pub generated: u64,
+    pub distinct: u64,
+    pub queue: u64,
+    pub diameter: u64,
+}
 
+impl ExactTotals {
     /// The states generated
     pub const fn generated(&self) -> u64 {
         self.generated
@@ -101,6 +101,22 @@ pub enum TotalsUnavailable {
 }
 
 /// A search's totals: TLC's, or why there are none to read
+///
+/// Exact totals come only from [`Totals::of_stop`], which knows where TLC's counts depend
+/// on its schedule:
+///
+/// ```compile_fail
+/// use warpspec_abi::finalization::{ExactTotals, Totals};
+/// let _ = Totals::Exact(ExactTotals { generated: 1, distinct: 1, queue: 0, diameter: 1 });
+/// ```
+///
+/// ```
+/// use core::num::NonZeroU32;
+/// use warpspec_abi::finalization::{Executor, MainEnd, SearchCounts, Totals};
+/// let counts = SearchCounts { generated: 2, distinct: 1, queue: 0, diameter: 1 };
+/// let one = NonZeroU32::new(1).unwrap();
+/// assert!(Totals::of_stop(one, Executor::Worker, counts).exact().is_ok());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Totals {
     Exact(ExactTotals),
@@ -108,6 +124,27 @@ pub enum Totals {
 }
 
 impl Totals {
+    /// The totals TLC's finalizers read once the search stopped where `executor` runs them,
+    /// with `tlc_workers` of TLC's workers: the search's `counts`, where they are TLC's. With
+    /// several workers, a failure a worker met, or a lasso a liveness check found while they
+    /// ran, stops them at counts their schedule decides; Init and a finished search are
+    /// counted alike on any schedule
+    pub fn of_stop(tlc_workers: NonZeroU32, executor: Executor, counts: SearchCounts) -> Totals {
+        let determinate = match executor {
+            Executor::Main(MainEnd::Finished | MainEnd::InitialFailure) => true,
+            Executor::Worker | Executor::Liveness => tlc_workers.get() == 1,
+        };
+        match determinate {
+            true => Totals::Exact(ExactTotals {
+                generated: counts.generated,
+                distinct: counts.distinct,
+                queue: counts.queue,
+                diameter: counts.diameter,
+            }),
+            false => Totals::Unavailable(TotalsUnavailable::ParallelStop),
+        }
+    }
+
     /// The totals, `Err` with why where a read of them must be refused
     pub const fn exact(&self) -> Result<&ExactTotals, TotalsUnavailable> {
         match self {
@@ -1176,8 +1213,14 @@ impl<'r, C> Counterexample<'r, C> {
         self.executor
     }
 
-    /// The POSTCONDITIONs that read it, where TLC evaluates them after this end
-    pub fn postconditions(self, totals: Totals) -> Option<Postconditions<'r, C>> {
+    /// The POSTCONDITIONs that read it, where TLC evaluates them after this end, reading the
+    /// totals of a search that counted `counts` on `tlc_workers` of TLC's workers
+    pub fn postconditions(
+        self,
+        tlc_workers: NonZeroU32,
+        counts: SearchCounts,
+    ) -> Option<Postconditions<'r, C>> {
+        let totals = Totals::of_stop(tlc_workers, self.executor, counts);
         self.postconditions.then_some(Postconditions {
             counterexample: self,
             totals,
@@ -1349,14 +1392,16 @@ pub struct Postconditions<'r, C> {
 
 impl<'r> Postconditions<'r, NoValues> {
     /// The POSTCONDITIONs after a search that found no failure, which read an empty
-    /// counterexample and `totals`, on the main thread
-    pub fn after_success(totals: Totals) -> Self {
+    /// counterexample and its `counts`, on the main thread
+    pub fn after_success(tlc_workers: NonZeroU32, counts: SearchCounts) -> Self {
+        let executor = Executor::Main(MainEnd::Finished);
+        let totals = Totals::of_stop(tlc_workers, executor, counts);
         Postconditions {
             counterexample: Counterexample {
                 kind: CounterexampleKind::Empty,
                 values: NoValues,
                 postconditions: true,
-                executor: Executor::Main(MainEnd::Finished),
+                executor,
                 brand: PhantomData,
             },
             totals,
@@ -1696,14 +1741,20 @@ mod tests {
     /// that make the end's executor
     #[test]
     fn a_resolution_failure_follows_the_executor_of_each_end() {
-        let totals = Totals::Exact(ExactTotals::verified(2, 1, 0, 1));
+        let one = NonZeroU32::new(1).unwrap();
+        let counts = SearchCounts {
+            generated: 2,
+            distinct: 1,
+            queue: 0,
+            diameter: 1,
+        };
         let constant_at_one = |k| Ok::<_, ()>((k == 1).then_some(ResolutionFailure::Constant));
         let disposition = |post: Postconditions<'_, _>| match post.resolve(2, constant_at_one) {
             Ok(Resolved::Unresolved(u)) => Some((u.index(), u.failure(), u.disposition())),
             Ok(Resolved::Evaluating(_)) | Err(()) => None,
         };
         assert_eq!(
-            disposition(Postconditions::after_success(totals)),
+            disposition(Postconditions::after_success(one, counts)),
             Some((1, ResolutionFailure::Constant, Disposition::Exit255))
         );
         // an initial state's failure, on the main thread
@@ -1713,7 +1764,10 @@ mod tests {
         };
         assert_eq!(cx.executor(), Executor::Main(MainEnd::InitialFailure));
         assert_eq!(
-            disposition(cx.postconditions(totals).expect("postconditions follow")),
+            disposition(
+                cx.postconditions(one, counts)
+                    .expect("postconditions follow")
+            ),
             Some((1, ResolutionFailure::Constant, Disposition::Exit151))
         );
         // a lasso, on a liveness thread
@@ -1728,7 +1782,10 @@ mod tests {
             }
         };
         assert_eq!(
-            disposition(cx.postconditions(totals).expect("postconditions follow")),
+            disposition(
+                cx.postconditions(one, counts)
+                    .expect("postconditions follow")
+            ),
             Some((1, ResolutionFailure::Constant, Disposition::Exit1))
         );
         // a worker's failure
@@ -1744,17 +1801,57 @@ mod tests {
         };
         assert_eq!(cx.executor().register_slots(), Slots::CallerOnly);
         assert_eq!(
-            disposition(cx.postconditions(totals).expect("postconditions follow")),
+            disposition(
+                cx.postconditions(one, counts)
+                    .expect("postconditions follow")
+            ),
             Some((1, ResolutionFailure::Constant, Disposition::Swallow))
         );
         assert_eq!(Executor::Liveness.register_slots(), Slots::All);
     }
 
+    /// A worker's or liveness thread's stop has TLC's totals only with one worker
+    #[test]
+    fn totals_are_exact_only_where_no_schedule_decides_them() {
+        let counts = SearchCounts {
+            generated: 5100,
+            distinct: 5001,
+            queue: 4900,
+            diameter: 2,
+        };
+        let [one, four] = [1, 4].map(|n| NonZeroU32::new(n).unwrap());
+        for executor in [Executor::Worker, Executor::Liveness] {
+            assert_eq!(
+                Totals::of_stop(one, executor, counts)
+                    .exact()
+                    .map(|t| (t.generated(), t.queue())),
+                Ok((5100, 4900))
+            );
+            assert_eq!(
+                Totals::of_stop(four, executor, counts).exact().err(),
+                Some(TotalsUnavailable::ParallelStop)
+            );
+        }
+        for end in [MainEnd::Finished, MainEnd::InitialFailure] {
+            assert!(
+                Totals::of_stop(four, Executor::Main(end), counts)
+                    .exact()
+                    .is_ok()
+            );
+        }
+    }
+
     #[test]
     fn postconditions_stop_at_the_first_that_does_not_hold() {
-        let totals = Totals::Unavailable(TotalsUnavailable::ParallelStop);
+        let four = NonZeroU32::new(4).unwrap();
+        let counts = SearchCounts {
+            generated: 2,
+            distinct: 1,
+            queue: 0,
+            diameter: 1,
+        };
         let Ok(Resolved::Evaluating(e)) =
-            Postconditions::after_success(totals).resolve(3, |_| Ok::<_, ()>(None))
+            Postconditions::after_success(four, counts).resolve(3, |_| Ok::<_, ()>(None))
         else {
             panic!("definitions")
         };
@@ -1763,7 +1860,6 @@ mod tests {
             panic!("a second")
         };
         assert!(matches!(e.evaluated(Held::False), PostNext::Done(Some(1))));
-        assert_eq!(totals.exact().err(), Some(TotalsUnavailable::ParallelStop));
     }
 
     #[test]
