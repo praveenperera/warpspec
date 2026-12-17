@@ -1,0 +1,20 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Next line 5, col 9 to line 5, col 18 of module R>
+x = 1
+
+State 3: <Next line 5, col 9 to line 5, col 18 of module R>
+x = 2
+
+Error: Evaluating postcondition Post at line 7, col 9 to line 7, col 20 of module R failed.
+The second argument of \div is 0.
+3 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 00s at (DATE)
+Trace exploration spec path: ./R_TTrace_1797490994.tla

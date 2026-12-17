@@ -1,7 +1,7 @@
-//! TLC's single-worker output for one finalization fixture (`tests/fixtures/finalize`), read
-//! into what a test compares: the print lines in order, each printed state's variable lines,
-//! the error lines and the closing counts. The same reader reads `warpspec tlc`'s output, so a
-//! test compares like with like
+//! TLC's output for one finalization fixture (`tests/fixtures/finalize`), read into what a
+//! test compares: the print lines in order, each printed state's variable lines, the error
+//! lines and the closing counts, or the whole output. The same readers read `warpspec tlc`'s
+//! output, so a test compares like with like
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -116,4 +116,95 @@ fn counts(line: &str) -> Option<(u64, u64, u64)> {
         ] => Some((g.parse().ok()?, d.parse().ok()?, q.parse().ok()?)),
         _ => None,
     }
+}
+
+/// TLC's whole output and exit code for the fixture `name` checked with `workers` workers:
+/// `tlc.w<workers>.out` where TLC printed otherwise with that many, else the single worker's,
+/// which TLC printed with 2 and 4 workers too
+pub fn tlc_whole(name: &str, workers: u32) -> (String, i32) {
+    let dir = fixture(name);
+    let (out, exit) = match dir.join(format!("tlc.w{workers}.out")) {
+        own if own.is_file() => (own, dir.join(format!("tlc.w{workers}.exit"))),
+        _ => (dir.join("tlc.out"), dir.join("tlc.exit")),
+    };
+    let text = std::fs::read_to_string(out).expect("TLC's output");
+    let exit = std::fs::read_to_string(exit).expect("TLC's exit code");
+    (text, exit.trim().parse().expect("an exit code"))
+}
+
+/// Lines `warpspec tlc` does not print as TLC does, none of them finalization's, which a
+/// comparison of whole outputs leaves out of both sides: the trace-exploration spec TLC
+/// writes and warpspec does not, the fingerprint-collision estimate and outdegree warpspec
+/// does not compute, the progress and liveness phase lines, and the initial-states line,
+/// which TLC prints before the first Next evaluation's prints and warpspec after them
+const UNCOMPARED: &[&str] = &[
+    "Trace exploration spec path: ",
+    "  Estimates of the probability that TLC did not check all reachable states",
+    "  because two distinct states had the same fingerprint:",
+    "  calculated (optimistic):",
+    "The average outdegree of the complete state graph",
+    "Progress(",
+    "Implied-temporal checking--",
+    "Checking temporal properties for ",
+    "Finished checking temporal properties ",
+    "Finished computing initial states: ",
+];
+
+/// `text` as a comparison of whole outputs reads it: its lines from `Starting...` on, with
+/// dates and the time taken made alike, each action label without its location (warpspec
+/// names the action alone), and without the [`UNCOMPARED`] lines
+pub fn whole(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|l| !l.starts_with("Starting..."))
+        .filter(|l| !UNCOMPARED.iter().any(|u| l.starts_with(u)))
+        .map(|l| {
+            let l = undated(l);
+            let l = match l.strip_prefix("Finished in ") {
+                Some(rest) => match rest.split_once(" at ") {
+                    Some((_, at)) => format!("Finished in T at {at}"),
+                    None => l,
+                },
+                None => l,
+            };
+            unlocated(&l)
+        })
+        .collect()
+}
+
+/// `line` with each `YYYY-MM-DD HH:MM:SS` replaced by `DATE`, as the stored outputs have it
+fn undated(line: &str) -> String {
+    const SHAPE: &[u8] = b"dddd-dd-dd dd:dd:dd";
+    let bytes = line.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let fits = bytes.len() - i >= SHAPE.len()
+            && SHAPE.iter().zip(&bytes[i..]).all(|(s, b)| match s {
+                b'd' => b.is_ascii_digit(),
+                s => s == b,
+            });
+        if fits {
+            out.push_str("DATE");
+            i += SHAPE.len();
+        } else {
+            let c = line[i..].chars().next().expect("a char boundary");
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// A state's header with its action label's location left out: `State 2: <Next line 5, col 9
+/// to line 5, col 18 of module R>` as `State 2: <Next>`
+fn unlocated(line: &str) -> String {
+    if let Some((head, label)) = line.split_once(": <")
+        && head.starts_with("State ")
+        && let Some((name, _)) = label.split_once(" line ")
+        && label.ends_with('>')
+        && label.contains(" of module ")
+    {
+        return format!("{head}: <{name}>");
+    }
+    line.to_string()
 }
