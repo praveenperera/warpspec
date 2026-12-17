@@ -195,6 +195,13 @@ pub(crate) fn kept_tuple(state: &List<Value>, budget: Budget<'_>) -> R<Value> {
         .map(Settled::into_value)
 }
 
+/// Deep-normalizes a reported non-empty `CounterExample` record as TLC's SpecTE does before
+/// POSTCONDITION runs, sorting its top-level fields by intern order and normalizing inner
+/// aliased records
+pub(crate) fn settle_counterexample(rec: Value, budget: Budget<'_>) -> R<Value> {
+    order::settle(rec, budget).map(Settled::into_value)
+}
+
 /// The VIEW's value as TLC fingerprints it
 fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
     let key = order::settle_listed(v, budget)?;

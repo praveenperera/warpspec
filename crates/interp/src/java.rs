@@ -709,7 +709,7 @@ impl<'p> Machine<'p> {
         }
         let rec = Value::insertion_record(fields, budget)?;
         if self.prog.generate_spec_te {
-            Ok(warpspec_tlc_value::order::settle(rec, budget)?.into_value())
+            crate::fingerprint::settle_counterexample(rec, budget)
         } else {
             Ok(rec)
         }
