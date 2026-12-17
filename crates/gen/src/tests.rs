@@ -1238,7 +1238,7 @@ fn substitutions_follow_tlcs_cfg_rules() {
         let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
         compile_model("subst", &[("Main", main), ("Param", param)], &cfg).map(|_| ())
     };
-    let both = "appears on the right-hand side of a <- after already appearing";
+    let both = "appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one";
     let cases = [
         (
             "CONSTANT C = 1\nCONSTANT A <- B\nCONSTANT B <- Pass\nVIEW A\n",
@@ -1598,7 +1598,7 @@ fn unsound_instances_and_assumes_are_refused() {
             "unassigned",
             &[("Main", "CONSTANT Unused\nASSUME TRUE")],
             "",
-            "constant Unused",
+            "The constant parameter Unused is not assigned a value by the configuration file",
         ),
         // TLC: N's C has nothing to be substituted by
         (
@@ -2344,18 +2344,6 @@ fn stateful_instances_and_scoped_values_it_cannot_model_are_refused() {
             "under ENABLED of a parameterized instance is not supported",
         ),
         (
-            "nodef",
-            &[
-                (
-                    "Main",
-                    "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
-                ),
-                ("N", "Get == 1"),
-            ],
-            "CONSTANT Nope = [N]v\nINIT Init\nNEXT Next\n",
-            "no loaded module N defines Nope",
-        ),
-        (
             "args",
             &[
                 (
@@ -2594,6 +2582,20 @@ fn stateful_instances_and_scoped_values_it_cannot_model_are_refused() {
             .unwrap_or_else(|| panic!("{case} must be refused"));
         assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
     }
+    // TLC binds a scoped value only to a definition its module has, so one N lacks binds
+    // nothing and the check runs
+    compile_main(
+        "nodef",
+        &[
+            (
+                "Main",
+                "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
+            ),
+            ("N", "Get == 1"),
+        ],
+        "CONSTANT Nope = [N]v\nINIT Init\nNEXT Next\n",
+    )
+    .expect("a scoped value N lacks binds nothing");
 }
 
 /// A union of record sets types its members as one variant record, while any other union
