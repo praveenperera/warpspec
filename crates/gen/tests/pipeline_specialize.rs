@@ -1724,3 +1724,33 @@ fn bounds_over_sets_known_at_run_time_vary_the_first_fastest() {
     );
     assert_eq!(both(&ran).stop.as_deref(), Some("invariant 1"));
 }
+
+const FORMAL_EFFECT: &str = r#"---- MODULE FormalEffect ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Show(v) == PrintT(v)
+Twice(F(_)) == LET once == F(x) IN once /\ once
+Init == x = 0
+Next == /\ Twice(Show) = TRUE
+        /\ x' = 1 \div x
+====
+"#;
+
+#[test]
+fn a_global_operator_with_effects_passed_through_a_formal_declines() {
+    // as a value, TLC evaluates the LET definition once, printing once, then fails on the
+    // division; a specializer that took the passed operator for pure would print twice
+    let ran = run(
+        "formal_effect",
+        FORMAL_EFFECT,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(matches!(
+        reference(&ran).report.verdict,
+        Verdict::NextError { .. }
+    ));
+    assert_eq!(reference(&ran).report.prints, vec![vec!["0".to_owned()]]);
+    assert_eq!(ran.core.as_ref().err(), Some(&Declined::Effect));
+}

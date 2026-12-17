@@ -368,49 +368,68 @@ impl<'a> Spec<'a> {
     /// once where a call-by-name specialization could run it again
     pub(super) fn has_effects(&self, e: &Expr, env: &Env<'a>) -> bool {
         let mut hit = false;
-        self.scan_effects(e, env, &mut hit, 0);
+        self.scan_effects(e, env, Frames::Known, &mut hit, 0);
         hit
     }
 
-    fn scan_effects(&self, e: &Expr, env: &Env<'a>, hit: &mut bool, depth: u32) {
+    /// Sets `hit` where `e` may perform an effect. A name is resolved in `env` only where no
+    /// binder inside the scanned expression opens a frame around it ([`Frames`]); a name that
+    /// cannot be resolved, or stands for an operator whose effects are unknown, counts as one
+    fn scan_effects(&self, e: &Expr, env: &Env<'a>, frames: Frames, hit: &mut bool, depth: u32) {
         if *hit || depth > MAX_UNFOLD {
             *hit = true;
             return;
         }
         match &e.kind {
             ExprKind::Builtin(b, _) if b.impure() || b.effect_source().is_some() => *hit = true,
-            ExprKind::Call(op, _) => {
-                let effects = self
-                    .analysis_effects(*op)
-                    .unwrap_or_else(|| self.scan_op(*op, depth));
-                *hit |= effects;
-            }
-            ExprKind::CallLocal(slot, _) => {
-                // a LET definition's body is scanned where it is; an operator argument whose
-                // body is not known here counts as effectful
-                if let Some((Bound::Let(def), at)) = lookup(env, *slot) {
-                    self.scan_effects(&def.body, &at, hit, depth + 1);
-                } else if !matches!(
-                    lookup(env, *slot),
-                    Some((Bound::Op(Callable::Global(_)), _))
-                ) {
-                    *hit = true;
+            ExprKind::Call(op, _) => *hit |= self.op_effects(*op, depth),
+            ExprKind::CallLocal(..) if frames == Frames::Opened => *hit = true,
+            ExprKind::CallLocal(slot, _) => match lookup(env, *slot) {
+                Some((Bound::Let(def), at)) => {
+                    // a definition taking arguments reads frames its call opens
+                    let inner = if def.params.is_empty() {
+                        Frames::Known
+                    } else {
+                        Frames::Opened
+                    };
+                    self.scan_effects(&def.body, &at, inner, hit, depth + 1);
                 }
-            }
+                // a global operator passed through a parameter does what its body does
+                Some((Bound::Op(Callable::Global(op)), _)) => *hit |= self.op_effects(op, depth),
+                Some((Bound::Op(Callable::Let(def, at)), _)) => {
+                    self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1);
+                }
+                Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
+                    self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1);
+                }
+                Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => *hit = true,
+            },
             _ => {}
         }
         if !*hit {
-            e.each_child(&mut |c| self.scan_effects(c, env, hit, depth + 1));
+            let inner = if opens_frame(&e.kind) {
+                Frames::Opened
+            } else {
+                frames
+            };
+            e.each_child(&mut |c| self.scan_effects(c, env, inner, hit, depth + 1));
         }
     }
 
-    fn analysis_effects(&self, op: warpspec_sema::hir::OpId) -> Option<bool> {
-        self.analysis.op_effects.get(op.index()).map(|s| s.any())
+    /// Whether global operator `op` may perform an effect: analysis's summary where it has
+    /// one, else a scan of its body, whose parameters' frame the scan does not hold
+    fn op_effects(&self, op: warpspec_sema::hir::OpId, depth: u32) -> bool {
+        self.analysis
+            .op_effects
+            .get(op.index())
+            .map(|s| s.any())
+            .unwrap_or_else(|| self.scan_op(op, depth))
     }
 
     fn scan_op(&self, op: warpspec_sema::hir::OpId, depth: u32) -> bool {
         let mut hit = false;
-        self.scan_effects(&self.input.program.ops[op].body, &None, &mut hit, depth + 1);
+        let body = &self.input.program.ops[op].body;
+        self.scan_effects(body, &None, Frames::Opened, &mut hit, depth + 1);
         hit
     }
 
@@ -1703,4 +1722,29 @@ pub(super) fn nest_loops(
                 body,
             }]
         })
+}
+
+/// Whether an effect scan knows the frames around the expression it is at: the scan pushes
+/// none for the binders it passes, so past one a local name may name a frame the scan lacks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frames {
+    /// Every frame is in the scan's environment
+    Known,
+    /// A binder inside the scanned expression, or a call the scan entered, opened a frame
+    Opened,
+}
+
+/// Whether a node of `kind` opens a frame for some of its children
+fn opens_frame(kind: &ExprKind) -> bool {
+    matches!(
+        kind,
+        ExprKind::Lambda(_)
+            | ExprKind::Let(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::Except(..)
+    )
 }
