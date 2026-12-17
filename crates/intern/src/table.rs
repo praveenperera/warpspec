@@ -418,4 +418,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_full_last_shard_never_hands_out_the_failed_id() {
+        // the last shard's last index would be u32::MAX, the arena's failed handle; a shard
+        // holds one entry fewer than its ids can name, so the table is full before it
+        let t: Table<u64> = Table::new(16, u32::MAX);
+        let last = u64::from(u16::MAX) << 48;
+        let mut top = 0;
+        for v in 0..u64::from(u16::MAX) {
+            let (id, new) = t.intern(last | v, &v, |a, b| a == b, || v).unwrap();
+            assert!(new);
+            top = top.max(id);
+        }
+        assert_eq!(top, u32::MAX - (1 << 16));
+        assert_eq!(t.intern(last | 1 << 40, &0, |a, b| a == b, || 0), Err(Full));
+        assert_eq!(crate::value::Handle::FAILED.raw(), u32::MAX);
+    }
 }

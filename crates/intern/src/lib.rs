@@ -23,10 +23,12 @@
 //! equality, printing and operators for both its owned trees and this arena. The operators
 //! (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]), and have
 //! C counterparts in [`ffi`] for models compiled to C or by Cranelift. [`gm`] is the runtime
-//! that models `warpspec-gen` generates call for state variables holding interned values
+//! that models `warpspec-gen` generates call for state variables holding interned values, and
+//! [`compiled::CompiledArena`] the arena every compiled backend's arena calls reach
 
 mod arena;
 mod canon;
+pub mod compiled;
 mod error;
 pub mod ffi;
 pub mod gm;

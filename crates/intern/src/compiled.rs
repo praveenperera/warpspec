@@ -1,0 +1,528 @@
+//! The arena a compiled model calls: one owner of the protocol `warpspec_lir`'s arena calls
+//! (`ArenaFn`) follow, which Cranelift's trampolines and the Rust `warpspec_lir::rust_emit`
+//! writes both reach
+//!
+//! A [`CompiledArena`] holds the model's [`gm::Model`] with the seed it replays, the sets it
+//! tests lazily and its SYMMETRY's permutations. Each operation has the signature the
+//! compiled call has: a handle is a `u32`, an integer an `i64` that must be one of TLC's
+//! 32-bit integers, a fallible result a pair with its success flag, and the members of a set
+//! or the elements of a sequence a slice named by the value's handle and its length, which
+//! [`CompiledArena::at`] reads. A set, sequence, record or function literal is built in a
+//! buffer the calling thread owns, named by a token from [`CompiledArena::vec_new`] until a
+//! `*_of_vec` call consumes it
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+use crate::arena::InternArena;
+use crate::error::Unanswered;
+use crate::gm::{self, FAILED, Lazy};
+use crate::symmetry::Perm;
+use crate::value::{ArenaVal, Handle};
+
+/// What a compiled model's arena starts from, as the generator seeded its own: every handle
+/// the code names as a constant is one this seed gives
+#[derive(Clone, Debug, Default)]
+pub struct Seed {
+    /// The names TLC interns, in its order, which orders strings and model values
+    pub order: Vec<String>,
+    /// The seed's steps ([`gm::encode_seed`])
+    pub steps: Vec<u32>,
+    /// The strings the seed's steps name by index
+    pub strs: Vec<String>,
+    /// The sets [`CompiledArena::mem_lazy`] and [`CompiledArena::subseteq_lazy`] test, by index
+    pub lazies: Vec<Lazy>,
+    /// The SYMMETRY group's elements [`CompiledArena::permute`] applies, by index, each as the
+    /// model values it maps to others
+    pub perms: Vec<Vec<(String, String)>>,
+}
+
+/// A compiled model's interned-value arena, seeded on first use
+pub struct CompiledArena {
+    model: gm::Model,
+    seed: Seed,
+    perms: OnceLock<Vec<Perm>>,
+}
+
+/// Receives an interned value a handle names, depth first, as a counterexample trace decodes
+/// it ([`CompiledArena::visit`])
+pub trait Visit<'a> {
+    fn int(&mut self, v: i64);
+    fn boolean(&mut self, v: bool);
+    fn string(&mut self, s: &'a str);
+    fn model_value(&mut self, name: &'a str);
+    /// Starts a compound value; a function's members follow as key, then value
+    fn open(&mut self, k: Kind);
+    /// Names the record field whose value follows
+    fn field(&mut self, name: &'a str);
+    /// Ends the innermost compound value
+    fn close(&mut self);
+}
+
+/// The kind of a compound value [`Visit::open`] starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Set,
+    Seq,
+    Rec,
+    Fun,
+}
+
+impl CompiledArena {
+    /// The arena `seed` describes, seeded the first time it is reached
+    pub fn new(seed: Seed) -> CompiledArena {
+        CompiledArena {
+            model: gm::Model::with_order(seed.order.clone()),
+            seed,
+            perms: OnceLock::new(),
+        }
+    }
+
+    fn replay(&self, a: &InternArena) {
+        let strs: Vec<&str> = self.seed.strs.iter().map(String::as_str).collect();
+        gm::seed_stream(a, &self.seed.steps, &strs);
+    }
+
+    /// The arena, seeded the first time it is reached
+    #[inline]
+    pub fn get(&self) -> &InternArena {
+        self.model.get(|a| self.replay(a))
+    }
+
+    /// The arena's contents, for a checkpoint
+    pub fn export(&self) -> Vec<u8> {
+        self.model.export(|a| self.replay(a))
+    }
+
+    /// Restores a checkpoint's arena; fails once the model has used its own
+    pub fn install(&self, bytes: &[u8]) -> Result<(), String> {
+        self.model.install(bytes, |a| self.replay(a))
+    }
+
+    /// The first operation the model asked of the arena that got neither a value nor TLC's
+    /// error, which leaves the run with no verdict ([`gm::Model::unanswered`])
+    pub fn unanswered(&self) -> Option<&Unanswered> {
+        self.model.unanswered()
+    }
+
+    fn perms(&self) -> &[Perm] {
+        self.perms.get_or_init(|| {
+            let a = self.get();
+            self.seed
+                .perms
+                .iter()
+                .map(|p| {
+                    let pairs: Vec<(&str, &str)> =
+                        p.iter().map(|(x, y)| (x.as_str(), y.as_str())).collect();
+                    gm::perm_named(a, &pairs)
+                })
+                .collect()
+        })
+    }
+
+    /// The lazily tested set `k`
+    ///
+    /// # Panics
+    ///
+    /// When the seed has no set `k`, which the code the generator wrote never names
+    fn lazy(&self, k: u32) -> &Lazy {
+        &self.seed.lazies[k as usize]
+    }
+
+    pub fn boolean(&self, b: bool) -> u32 {
+        gm::boolean(self.get(), b)
+    }
+
+    pub fn int(&self, i: i64) -> (u32, bool) {
+        gm::int(self.get(), i)
+    }
+
+    pub fn interval(&self, lo: i64, hi: i64) -> (u32, bool) {
+        gm::interval(self.get(), lo, hi)
+    }
+
+    pub fn get_int(&self, x: u32) -> (i64, bool) {
+        tlc_int(gm::get_int(self.get(), x))
+    }
+
+    pub fn get_bool(&self, x: u32) -> (bool, bool) {
+        gm::get_bool(self.get(), x)
+    }
+
+    pub fn eq(&self, x: u32, y: u32) -> (bool, bool) {
+        gm::eq(self.get(), x, y)
+    }
+
+    pub fn mem(&self, x: u32, s: u32) -> (bool, bool) {
+        gm::mem(self.get(), x, s)
+    }
+
+    pub fn union(&self, x: u32, y: u32) -> (u32, bool) {
+        gm::union(self.get(), x, y)
+    }
+
+    pub fn inter(&self, x: u32, y: u32) -> (u32, bool) {
+        gm::inter(self.get(), x, y)
+    }
+
+    pub fn diff(&self, x: u32, y: u32) -> (u32, bool) {
+        gm::diff(self.get(), x, y)
+    }
+
+    pub fn subseteq(&self, x: u32, y: u32) -> (bool, bool) {
+        gm::subseteq(self.get(), x, y)
+    }
+
+    pub fn card(&self, s: u32) -> (i64, bool) {
+        tlc_int(gm::card(self.get(), s))
+    }
+
+    pub fn big_union(&self, s: u32) -> (u32, bool) {
+        gm::big_union(self.get(), s)
+    }
+
+    pub fn powerset(&self, s: u32) -> (u32, bool) {
+        gm::powerset(self.get(), s)
+    }
+
+    pub fn len(&self, s: u32) -> (i64, bool) {
+        tlc_int(gm::len(self.get(), s))
+    }
+
+    pub fn head(&self, s: u32) -> (u32, bool) {
+        gm::head(self.get(), s)
+    }
+
+    pub fn tail(&self, s: u32) -> (u32, bool) {
+        gm::tail(self.get(), s)
+    }
+
+    pub fn append(&self, s: u32, x: u32) -> (u32, bool) {
+        gm::append(self.get(), s, x)
+    }
+
+    pub fn concat(&self, s: u32, t: u32) -> (u32, bool) {
+        gm::concat(self.get(), s, t)
+    }
+
+    pub fn subseq(&self, s: u32, m: i64, n: i64) -> (u32, bool) {
+        gm::subseq(self.get(), s, m, n)
+    }
+
+    /// Whether `x` is a tuple of exactly `n` elements; a length past `usize` is none
+    pub fn is_tuple(&self, x: u32, n: u64) -> bool {
+        usize::try_from(n).is_ok_and(|n| gm::is_tuple(self.get(), x, n))
+    }
+
+    pub fn apply(&self, f: u32, x: u32) -> (u32, bool) {
+        gm::apply(self.get(), f, x)
+    }
+
+    pub fn field(&self, r: u32, name: u32) -> (u32, bool) {
+        gm::field(self.get(), r, name)
+    }
+
+    pub fn except(&self, f: u32, x: u32, v: u32) -> (u32, bool) {
+        gm::except(self.get(), f, x, v)
+    }
+
+    pub fn range(&self, f: u32) -> (u32, bool) {
+        gm::range(self.get(), f)
+    }
+
+    pub fn domain(&self, f: u32) -> (u32, bool) {
+        gm::domain(self.get(), f)
+    }
+
+    pub fn func_merge(&self, f: u32, g: u32) -> (u32, bool) {
+        gm::func_merge(self.get(), f, g)
+    }
+
+    pub fn single(&self, x: u32, v: u32) -> (u32, bool) {
+        gm::single(self.get(), x, v)
+    }
+
+    /// `x \in L` for the lazily tested set `k`
+    pub fn mem_lazy(&self, x: u32, k: u32) -> (bool, bool) {
+        gm::mem_lazy(self.get(), x, self.lazy(k))
+    }
+
+    /// `s \subseteq L` for the lazily tested set `k`
+    pub fn subseteq_lazy(&self, s: u32, k: u32) -> (bool, bool) {
+        gm::subseteq_lazy(self.get(), s, self.lazy(k))
+    }
+
+    /// `x` under permutation `k` of the SYMMETRY group
+    pub fn permute(&self, x: u32, k: u32) -> u32 {
+        gm::permute(self.get(), x, &self.perms()[k as usize])
+    }
+
+    /// Whether every image of `x` under the SYMMETRY group compares ([`gm::orbit_ok`])
+    pub fn orbit_ok(&self, x: u32) -> (bool, bool) {
+        gm::orbit_ok(self.get(), x, self.perms())
+    }
+
+    pub fn sym_less(&self, x: u32, y: u32) -> bool {
+        gm::sym_less(self.get(), x, y)
+    }
+
+    /// A set's members in TLC's order, as the slice `(s, len)`
+    pub fn members(&self, s: u32) -> ((u32, u64), bool) {
+        slice(s, gm::members(self.get(), s))
+    }
+
+    /// A sequence's elements, head first, as the slice `(s, len)`
+    pub fn elems(&self, s: u32) -> ((u32, u64), bool) {
+        slice(s, gm::elems(self.get(), s))
+    }
+
+    /// Member or element `i` of the set or sequence `s` a slice names, [`FAILED`] past its
+    /// end or for a value of another kind, neither of which a loop over the slice reaches
+    pub fn at(&self, s: u32, i: u64) -> u32 {
+        if s == FAILED {
+            return FAILED;
+        }
+        let xs = match gm::get(self.get(), s) {
+            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => xs,
+            _ => return FAILED,
+        };
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| xs.get(i))
+            .map_or(FAILED, |x| x.raw())
+    }
+
+    /// A new buffer for a literal's parts, named by a token the calling thread owns until a
+    /// `*_of_vec` call consumes it
+    pub fn vec_new(&self) -> u64 {
+        Bufs::with(Bufs::new_buf)
+    }
+
+    /// Adds a handle to buffer `v`
+    pub fn vec_push(&self, v: u64, x: u32) {
+        Bufs::with(|b| b.buf(v).one.push(x));
+    }
+
+    /// Adds a pair to buffer `v`, for a record's (field id, value) or a function's (key, value)
+    pub fn vec_push2(&self, v: u64, x: u32, y: u32) {
+        Bufs::with(|b| b.buf(v).two.push((x, y)));
+    }
+
+    /// The set of buffer `v`'s handles, consuming it
+    pub fn set_of_vec(&self, v: u64) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::set_of(self.get(), &b.one))
+    }
+
+    /// The sequence of buffer `v`'s handles, consuming it
+    pub fn seq_of_vec(&self, v: u64) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::seq_of(self.get(), &b.one))
+    }
+
+    /// The record of buffer `v`'s (field id, value) pairs, consuming it
+    pub fn rec_of_vec(&self, v: u64) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::rec_of(self.get(), &b.two))
+    }
+
+    /// The function of buffer `v`'s (key, value) pairs, consuming it
+    pub fn fun_of_vec(&self, v: u64) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::fun_of(self.get(), &b.two))
+    }
+
+    /// Visits the value a handle a state holds names, as a counterexample prints it
+    ///
+    /// # Panics
+    ///
+    /// On [`FAILED`], which no state holds
+    pub fn visit<'a>(&'a self, x: u32, v: &mut impl Visit<'a>) {
+        let a = self.get();
+        match gm::get(a, x) {
+            ArenaVal::Bool(b) => v.boolean(*b),
+            ArenaVal::Int(i) => v.int(i64::from(*i)),
+            ArenaVal::Str(s) => v.string(gm::str_of(a, *s)),
+            ArenaVal::Model(m) => v.model_value(gm::model_name(a, *m)),
+            ArenaVal::Set(xs) => self.visit_all(Kind::Set, xs, v),
+            ArenaVal::Seq(xs) => self.visit_all(Kind::Seq, xs, v),
+            ArenaVal::Record(fs) => {
+                let record = a.prints_as_record(fs);
+                v.open(if record { Kind::Rec } else { Kind::Fun });
+                for (n, x) in fs.iter() {
+                    let key = gm::str_of(a, *n);
+                    if record {
+                        v.field(key);
+                    } else {
+                        v.string(key);
+                    }
+                    self.visit(x.raw(), v);
+                }
+                v.close();
+            }
+            ArenaVal::Func(kv) => {
+                v.open(Kind::Fun);
+                for (k, x) in kv.iter() {
+                    self.visit(k.raw(), v);
+                    self.visit(x.raw(), v);
+                }
+                v.close();
+            }
+        }
+    }
+
+    fn visit_all<'a>(&'a self, k: Kind, xs: &[Handle], v: &mut impl Visit<'a>) {
+        v.open(k);
+        for x in xs {
+            self.visit(x.raw(), v);
+        }
+        v.close();
+    }
+}
+
+/// An integer result as one of TLC's 32-bit integers: a count past them (a set of 2^31
+/// members, which no arena holds) fails
+fn tlc_int((v, ok): (i64, bool)) -> (i64, bool) {
+    match i32::try_from(v) {
+        Ok(_) => (v, ok),
+        Err(_) => (0, false),
+    }
+}
+
+/// A slice of value `s` with its length, failing for a length past `u32`, which no arena holds
+fn slice(s: u32, (xs, ok): (&[u32], bool)) -> ((u32, u64), bool) {
+    match u32::try_from(xs.len()) {
+        Ok(n) => ((s, u64::from(n)), ok),
+        Err(_) => ((s, 0), false),
+    }
+}
+
+/// One literal's handles, or its pairs for a record or function
+#[derive(Default)]
+struct Buf {
+    one: Vec<u32>,
+    two: Vec<(u32, u32)>,
+}
+
+/// The calling thread's buffers, by token, and the tokens free for reuse
+#[derive(Default)]
+struct Bufs {
+    bufs: Vec<Buf>,
+    free: Vec<usize>,
+}
+
+thread_local! {
+    static BUFS: RefCell<Bufs> = RefCell::new(Bufs::default());
+}
+
+impl Bufs {
+    fn with<T>(f: impl FnOnce(&mut Bufs) -> T) -> T {
+        BUFS.with(|b| f(&mut b.borrow_mut()))
+    }
+
+    /// Buffer `v`
+    ///
+    /// # Panics
+    ///
+    /// On a token this thread's `vec_new` never gave, which compiled code never passes
+    fn buf(&mut self, v: u64) -> &mut Buf {
+        &mut self.bufs[v as usize]
+    }
+
+    fn new_buf(&mut self) -> u64 {
+        let k = match self.free.pop() {
+            Some(k) => k,
+            None => {
+                self.bufs.push(Buf::default());
+                self.bufs.len() - 1
+            }
+        };
+        k as u64
+    }
+
+    /// Builds a value from buffer `k` and frees it, keeping its storage for the next literal;
+    /// the arena call runs with the buffers released, so it may not reenter them
+    fn consume<T>(k: u64, f: impl FnOnce(&Buf) -> T) -> T {
+        let k = k as usize;
+        let buf = Bufs::with(|b| std::mem::take(&mut b.bufs[k]));
+        let r = f(&buf);
+        let Buf { mut one, mut two } = buf;
+        one.clear();
+        two.clear();
+        Bufs::with(|b| {
+            b.bufs[k] = Buf { one, two };
+            b.free.push(k);
+        });
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Text(String);
+
+    impl Visit<'_> for Text {
+        fn int(&mut self, v: i64) {
+            self.0 += &format!("{v} ");
+        }
+        fn boolean(&mut self, v: bool) {
+            self.0 += &format!("{v} ");
+        }
+        fn string(&mut self, s: &str) {
+            self.0 += &format!("{s:?} ");
+        }
+        fn model_value(&mut self, name: &str) {
+            self.0 += &format!("{name} ");
+        }
+        fn open(&mut self, k: Kind) {
+            self.0 += &format!("{k:?}( ");
+        }
+        fn field(&mut self, name: &str) {
+            self.0 += &format!("{name}= ");
+        }
+        fn close(&mut self) {
+            self.0 += ") ";
+        }
+    }
+
+    #[test]
+    fn literals_slices_and_failures_follow_the_compiled_protocol() {
+        let a = CompiledArena::new(Seed::default());
+        let one = a.int(1).0;
+        let two = a.int(2).0;
+        let v = a.vec_new();
+        a.vec_push(v, two);
+        a.vec_push(v, one);
+        a.vec_push(v, two);
+        let (s, ok) = a.set_of_vec(v);
+        assert!(ok);
+        assert_eq!(a.members(s), ((s, 2), true));
+        assert_eq!([a.at(s, 0), a.at(s, 1), a.at(s, 2)], [one, two, FAILED]);
+        assert_eq!(a.card(s), (2, true));
+        // the buffer's token is free again, and the next literal starts empty
+        let w = a.vec_new();
+        assert_eq!(w, v);
+        let (empty, ok) = a.seq_of_vec(w);
+        assert!(ok);
+        assert_eq!(a.len(empty), (0, true));
+
+        // a failed operation gives the failed handle, never FALSE, and its slice is empty
+        let (failed, ok) = a.head(empty);
+        assert_eq!((failed, ok), (FAILED, false));
+        assert_ne!(failed, a.boolean(false));
+        assert_eq!(a.members(failed), ((FAILED, 0), false));
+        assert_eq!(a.at(failed, 0), FAILED);
+        assert_eq!(a.get_bool(failed), (false, false));
+        assert!(!a.is_tuple(failed, 0));
+        assert!(a.unanswered().is_none());
+
+        let mut t = Text::default();
+        a.visit(s, &mut t);
+        assert_eq!(t.0, "Set( 1 2 ) ");
+    }
+
+    #[test]
+    fn a_count_past_tlcs_integers_fails() {
+        assert_eq!(tlc_int((i64::from(i32::MAX) + 1, true)), (0, false));
+        assert_eq!(tlc_int((-5, true)), (-5, true));
+    }
+}

@@ -1,6 +1,9 @@
 //! Arena construction, ordered folds and effect identities
 use super::super::{U32, U64};
-use super::{BlockBuilder, ExprKind, Int, Intrinsic, R, StageExpr, Ty, Val, Values, unsupported};
+use super::{
+    BlockBuilder, ExprKind, Int, Intrinsic, R, StageExpr, Ty, Val, Values, failed_handle,
+    unsupported,
+};
 use crate::stage::{
     dynv::{Fold, Walk},
     expr::{Collection, RuntimeOp},
@@ -112,13 +115,8 @@ impl Values {
                         A::RecOfVec.sig().1,
                         index.lt(Val::u64(arms.len() as u64))?,
                         |_| Val::arena(A::RecOfVec, vec![buf.get()]),
-                        // a failed operation leaves FALSE, as `gm` does
-                        |_| {
-                            Ok(Val::tuple(vec![
-                                Val::arena(A::Boolean, vec![Val::bool(false)])?,
-                                Val::bool(false),
-                            ]))
-                        },
+                        // no arm leaves the failed handle, as a failed `gm` operation does
+                        |_| Ok(Val::tuple(vec![failed_handle(), Val::bool(false)])),
                     );
                 }
                 Collection::Record(xs) | Collection::Function(xs) => {
@@ -138,11 +136,9 @@ impl Values {
             Val::arena(ctor, vec![buf.get()])
         };
         if let Some(g) = guard {
+            // a literal its guard skips builds nothing, which no operation may read as a value
             b.if_val(A::SetOfVec.sig().1, self.operand(g, Ty::Bool)?, run, |_| {
-                Ok(Val::tuple(vec![
-                    Val::arena(A::Boolean, vec![Val::bool(false)])?,
-                    Val::bool(true),
-                ]))
+                Ok(Val::tuple(vec![failed_handle(), Val::bool(true)]))
             })
         } else {
             run(b)
@@ -182,7 +178,7 @@ impl Values {
         let len = slice.clone().field(1)?;
         let init = match fold {
             Fold::All | Fold::Any => Val::bool(*fold == Fold::All),
-            Fold::Choose => Val::u32(u32::MAX),
+            Fold::Choose => failed_handle(),
             Fold::Sum => Val::i64(0),
             Fold::Prod(_) => Val::i64(1),
             _ => Val::arena(A::VecNew, vec![])?,
@@ -270,10 +266,8 @@ impl Values {
         })?;
         let (result, ok) = match fold {
             Fold::Choose => {
-                let ok = acc.get().ne(Val::u32(u32::MAX))?;
-                // no witness leaves FALSE, the placeholder every failed operation leaves
-                let fls = Val::arena(A::Boolean, vec![Val::bool(false)])?;
-                (Val::select(ok.clone(), acc.get(), fls)?, ok)
+                // no witness leaves the failed handle the accumulator starts from
+                (acc.get(), acc.get().ne(failed_handle())?)
             }
             Fold::Filter | Fold::Map | Fold::Fun | Fold::Select => {
                 let op = match fold {

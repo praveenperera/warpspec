@@ -487,8 +487,9 @@ impl HostFn {
 /// A call into the model's interned-value arena (`warpspec_intern::gm`), which a model whose
 /// values have no packed shape makes (`gm::name(arena(), ..)` in the generated model); only
 /// the CPU JIT provides it. Every operation is total: one that can fail gives its value with
-/// whether it succeeded, a placeholder value on failure, and the model raises TLC's error
-/// where its evaluation reaches the failure. A handle is a `u32`
+/// whether it succeeded, on failure `gm::FAILED` (no value's handle), 0 or false, and the
+/// model raises TLC's error where its evaluation reaches the failure. An operation given
+/// `gm::FAILED` fails in turn. A handle is a `u32`
 ///
 /// Compiled code calls each through one native signature,
 /// `extern "C" fn(ctx: *const c_void, a: u64, b: u64, c: u64) -> u64`, its arguments in
@@ -557,7 +558,7 @@ pub enum ArenaFn {
     /// `elems(s: u32) -> ((u32, u64), bool)`: a sequence's elements as a slice
     Elems,
     /// `at(s: u32, i: u64) -> u32`: element `i` of a set's members or a sequence's elements
-    /// in a slice `Members` or `Elems` gave, 0 past its end
+    /// in a slice `Members` or `Elems` gave, `gm::FAILED` past its end
     At,
     /// `vec_new() -> u64`: a new buffer of handles, named by a token the calling thread
     /// owns until one of the `*_of_vec` calls consumes it

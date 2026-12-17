@@ -25,6 +25,13 @@ fn unsupported(s: &str) -> BuildError {
     BuildError::UnsupportedExpression(format!("{s:.160}"))
 }
 
+/// The handle an arena operation that failed, or a guarded one that did not run, leaves in
+/// place of a value (`gm::FAILED`): an id no value has, which any operation on it fails, so it
+/// never passes for FALSE
+fn failed_handle() -> Val {
+    Val::u32(warpspec_intern::gm::FAILED)
+}
+
 impl Values {
     pub(super) fn shared(
         &mut self,
@@ -520,9 +527,7 @@ impl Values {
                 let unused = match output.tuple().and_then(|xs| xs.first()) {
                     Some(Ty::Bool) => Val::bool(false),
                     Some(Ty::Int(Int::I64)) => Val::i64(0),
-                    Some(Ty::Int(Int::U32)) => {
-                        Val::arena(ArenaFn::Boolean, vec![Val::bool(false)])?
-                    }
+                    Some(Ty::Int(Int::U32)) => failed_handle(),
                     _ => return Err(unsupported("arena guard result")),
                 };
                 b.if_val(
