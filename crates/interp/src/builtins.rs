@@ -15,7 +15,7 @@ use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
-use warpspec_abi::finalization::Slots;
+use warpspec_abi::finalization::SlotWriter;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
 
 /// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
@@ -290,11 +290,11 @@ impl Machine<'_> {
         match &*self.context() {
             Context::Postcondition(last) => {
                 self.post_named.borrow_mut().insert(r.clone(), v.clone());
-                match last.slots {
-                    Slots::All => {
+                match last.slots.writer() {
+                    SlotWriter::All => {
                         last.caller_only.borrow_mut().remove(r);
                     }
-                    Slots::CallerOnly => {
+                    SlotWriter::CallerOnly => {
                         last.caller_only.borrow_mut().insert(r.clone());
                     }
                 }

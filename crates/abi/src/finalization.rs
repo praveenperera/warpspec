@@ -1291,9 +1291,31 @@ pub enum MainEnd {
     InitialFailure,
 }
 
-/// Which workers' slots a named register write lands in (`TLCGetSet.TLCSet`)
+/// Which workers' slots a named register write in a finalizer lands in, which only the
+/// finalizer's [`Executor`] decides:
+///
+/// ```compile_fail
+/// use warpspec_abi::finalization::{SlotWriter, Slots};
+/// let _ = Slots(SlotWriter::All);
+/// ```
+///
+/// ```
+/// use warpspec_abi::finalization::{Executor, SlotWriter};
+/// assert_eq!(Executor::Worker.register_slots().writer(), SlotWriter::CallerOnly);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Slots {
+pub struct Slots(SlotWriter);
+
+impl Slots {
+    /// Whose slots the write lands in
+    pub const fn writer(self) -> SlotWriter {
+        self.0
+    }
+}
+
+/// Whose slots a named register write lands in (`TLCGetSet.TLCSet`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotWriter {
     /// Every worker's: the writer is no worker (`AbstractChecker.setAllNamedValues`)
     All,
     /// The writing worker's own (`IdThread.setNamedRegister`), which with several workers
@@ -1387,9 +1409,9 @@ impl Executor {
     pub const fn register_slots(self) -> Slots {
         match self {
             Executor::Main(MainEnd::Finished | MainEnd::InitialFailure) | Executor::Liveness => {
-                Slots::All
+                Slots(SlotWriter::All)
             }
-            Executor::Worker => Slots::CallerOnly,
+            Executor::Worker => Slots(SlotWriter::CallerOnly),
         }
     }
 }
@@ -1892,7 +1914,10 @@ mod tests {
         let WalkEnd::Done(WitnessEnd::Ready(cx)) = walk.recovered(NoValues) else {
             panic!("a raw counterexample")
         };
-        assert_eq!(cx.executor().register_slots(), Slots::CallerOnly);
+        assert_eq!(
+            cx.executor().register_slots().writer(),
+            SlotWriter::CallerOnly
+        );
         assert_eq!(
             disposition(
                 cx.postconditions(one, counts)
@@ -1900,7 +1925,10 @@ mod tests {
             ),
             Some((1, ResolutionFailure::Constant, Disposition::Swallow))
         );
-        assert_eq!(Executor::Liveness.register_slots(), Slots::All);
+        assert_eq!(
+            Executor::Liveness.register_slots().writer(),
+            SlotWriter::All
+        );
     }
 
     /// A worker's or liveness thread's stop has TLC's totals only with one worker
