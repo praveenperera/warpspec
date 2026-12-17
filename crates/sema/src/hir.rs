@@ -458,6 +458,7 @@ implemented! {
     Trace,
     CounterExample,
     ToTrace,
+    Counts,
     IoSerialize,
     IoDeserialize,
     RandomSubset,

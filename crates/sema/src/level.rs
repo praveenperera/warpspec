@@ -64,10 +64,10 @@ pub const MAX_SPLIT_DEPTH: u32 = 64;
 /// definition of the spec's own
 pub fn java_min_level(name: &str) -> Option<Level> {
     match name {
-        // tla2tools' `TLCGetSet.TLCGet`, `TLCExt.Trace` and `TLCExt.CounterExample`, and
-        // CommunityModules' `IOUtils` operators that start a process
-        "TLCGet" | "Trace" | "CounterExample" | "IOExec" | "IOEnvExec" | "IOExecTemplate"
-        | "IOEnvExecTemplate" => Some(Level::State),
+        // tla2tools' `TLCGetSet.TLCGet`, `TLCExt.Trace`, `TLCExt.CounterExample`,
+        // `_Possible.counts` (`_Counts`), and CommunityModules' `IOUtils` operators that start a process
+        "TLCGet" | "Trace" | "CounterExample" | "_Counts" | "IOExec" | "IOEnvExec"
+        | "IOExecTemplate" | "IOEnvExecTemplate" => Some(Level::State),
         // `TLCExt.PickSuccessor`
         "PickSuccessor" => Some(Level::Action),
         _ => None,
@@ -77,8 +77,13 @@ pub fn java_min_level(name: &str) -> Option<Level> {
 /// [`java_min_level`] of the operator `name` of the module `module`, where that is one of
 /// the modules TLC implements such operators of in Java
 pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
-    match module {
-        "TLC" | "TLCExt" | "IOUtils" => java_min_level(name),
+    match (module, name) {
+        ("TLC", "TLCGet")
+        | ("TLCExt", "Trace" | "CounterExample" | "PickSuccessor")
+        | ("_Possible", "_Counts")
+        | ("IOUtils", "IOExec" | "IOEnvExec" | "IOExecTemplate" | "IOEnvExecTemplate") => {
+            java_min_level(name)
+        }
         _ => None,
     }
 }

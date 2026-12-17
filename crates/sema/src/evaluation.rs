@@ -64,6 +64,7 @@ impl JavaOverride {
             Self::TlcGet
                 | Self::Trace
                 | Self::CounterExample
+                | Self::Counts
                 | Self::TlcCache
                 | Self::PickSuccessor
         )

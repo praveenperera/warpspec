@@ -557,6 +557,7 @@ impl<'p> Machine<'p> {
                 Context::Alias(_) => Err(Fault::unsupported("TLCExt!CounterExample in an ALIAS")),
             },
             (JavaNative::ToTrace, _) => unreachable!("handled above"),
+            (JavaNative::Counts, []) => self.possible_counts(),
             (JavaNative::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
                 let mv_idx = |name: &str| self.model_index(name);
                 let bytes = crate::tlc_bin::encode(val, &mv_idx, *compress, budget)?;
@@ -2349,6 +2350,82 @@ impl<'p> Machine<'p> {
         Err(Fault::unsupported(
             "PickSuccessor with a FALSE guard requires interactive successor selection",
         ))
+    }
+
+    /// `_Possible!_Counts`: mirrors `tlc2.module._Possible.counts`, normalizing each worker's
+    /// `"s:_possible"` `FcnRcdValue` register and summing its integer entries across workers,
+    /// stopping on non-integer entries, interval-backed functions, or 32-bit integer overflow
+    fn possible_counts(&self) -> R<Value> {
+        let budget = self.budget();
+        if self.stage.get() == Stage::Startup {
+            return Value::fun(Vec::new(), Dom::Listed, budget);
+        }
+        let workers = self.prog.workers.max(1);
+        if matches!(&*self.context(), crate::execution::Context::Running) && workers > 1 {
+            return Err(Fault::unsupported(
+                "_Possible!_Counts during search with multiple workers",
+            ));
+        }
+        let atom = self.prog.interner.atom(crate::check::POSSIBLE_REGISTER);
+        let key = Register::Named(atom.clone());
+        let sources = self.named_register_copies(&key, &atom, false, "_Possible!_Counts")?;
+        let mut totals: Vec<(Value, i32)> = Vec::new();
+        let mut add = |k: Value, v: &Value, mult: u32| -> R<()> {
+            let Value::Int(n) = v else {
+                return Err(Fault::unsupported(
+                    "_Possible!_Counts: non-integer entry in \"s:_possible\"",
+                ));
+            };
+            let n32 = i32::try_from(*n)
+                .ok()
+                .and_then(|v| i32::try_from(mult).ok().and_then(|m| v.checked_mul(m)))
+                .ok_or_else(|| Fault::unsupported("_Possible!_Counts integer overflow"))?;
+            if let Some((_, entry)) = totals.iter_mut().find(|(existing, _)| existing == &k) {
+                *entry = entry
+                    .checked_add(n32)
+                    .ok_or_else(|| Fault::unsupported("_Possible!_Counts integer overflow"))?;
+            } else {
+                totals.push((k, n32));
+            }
+            Ok(())
+        };
+        for (val, mult) in sources {
+            match &val {
+                Value::Fun(kv, _) => {
+                    val.normalize_order_in(budget)?;
+                    for (k, v) in kv.iter() {
+                        add(k.clone(), v, mult)?;
+                    }
+                }
+                Value::Rec(fs, RecordForm::Function) => {
+                    val.normalize_order_in(budget)?;
+                    for (k, v) in fs.iter() {
+                        add(Value::Str(k.clone()), v, mult)?;
+                    }
+                }
+                Value::Seq(xs, Dom::Listed) => {
+                    val.normalize_order_in(budget)?;
+                    for (idx, v) in xs.iter().enumerate() {
+                        add(Value::Int(idx as i64 + 1), v, mult)?;
+                    }
+                }
+                Value::Seq(_, Dom::Interval) => {
+                    // `FcnRcdValue` with `intv != null` has `domain == null` in TLC's Java
+                    return Err(Fault::unsupported(
+                        "_Possible!_Counts: interval-backed function in \"s:_possible\"",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if totals.is_empty() {
+            return Value::fun(Vec::new(), Dom::Listed, budget);
+        }
+        let entries: Vec<(Value, Value)> = totals
+            .into_iter()
+            .map(|(k, n)| (k, Value::Int(i64::from(n))))
+            .collect();
+        Value::fun(entries, Dom::Listed, budget)
     }
 
     /// `TLCExt!ToTrace(CE)`: TLC accepts only a native `CounterExample` value (returning `<<>>`

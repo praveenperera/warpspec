@@ -256,6 +256,75 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
     }
 
+    fn value_has_model(v: &Value) -> bool {
+        match v {
+            Value::Model(_) => true,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::LazyFun(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Self::value_has_model),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| Self::value_has_model(x)),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, x)| Self::value_has_model(k) || Self::value_has_model(x)),
+            Value::Lazy(_) => v
+                .elems()
+                .map_or(true, |xs| xs.iter().any(Self::value_has_model)),
+        }
+    }
+
+    pub(super) fn has_model_values(&self) -> bool {
+        self.consts.values().any(Self::value_has_model)
+    }
+
+    fn value_has_record(v: &Value) -> bool {
+        match v {
+            Value::Rec(_, RecordForm::Record) => true,
+            Value::Rec(fs, RecordForm::Function) => {
+                fs.iter().any(|(_, x)| Self::value_has_record(x))
+            }
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Model(_)
+            | Value::LazyFun(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Self::value_has_record),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, x)| Self::value_has_record(k) || Self::value_has_record(x)),
+            Value::Lazy(_) => v
+                .elems()
+                .map_or(true, |xs| xs.iter().any(Self::value_has_record)),
+        }
+    }
+
+    fn ast_has_record(ast: &Ast) -> bool {
+        matches!(ast, Ast::Record(_) | Ast::RecordSet(_))
+            || warpspec_syntax::lower::children(ast)
+                .into_iter()
+                .any(Self::ast_has_record)
+    }
+
+    pub(super) fn spec_has_records(&self) -> bool {
+        self.consts.values().any(Self::value_has_record)
+            || self.defs.values().any(|d| Self::ast_has_record(&d.body))
+    }
+
+    fn arena_keeps_repr(&self, repr: &Repr, may_be_empty: bool) -> R<()> {
+        match repr.interval() {
+            Intv::No => Ok(()),
+            Intv::Yes | Intv::Cond(_) | Intv::Unknown => {
+                // TLC's interval-domain functions enforce integer-key checks against model
+                // values and fail RecordValue conversions when empty, unlike canonical graphs
+                if self.has_model_values() || (may_be_empty && self.spec_has_records()) {
+                    Err(Fault::unsupported(
+                        "interning a function that may have an interval domain",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     fn arena_keeps_value(&self, c: &Value) -> R<()> {
         let lost = || {
             Fault::unsupported(format!(
@@ -265,6 +334,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         match c {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
             Value::Seq(_, Dom::Tuple) => Ok(()),
+            Value::Seq(xs, Dom::Interval) if !xs.is_empty() => Ok(()),
+            Value::Seq(_, Dom::Listed) if !self.has_model_values() => Ok(()),
             Value::Seq(_, Dom::Interval | Dom::Listed | Dom::Unbuilt) => Err(lost()),
             Value::Rec(fs, RecordForm::Record) => match fs.domain_order() {
                 DomainOrder::Normalized | DomainOrder::Unchecked
@@ -279,6 +350,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             },
             Value::Rec(_, RecordForm::Function) => Err(lost()),
             Value::Fun(kv, Dom::Listed) => self.arena_keeps_graph(kv),
+            Value::Fun(kv, Dom::Interval) if !kv.is_empty() && !self.has_model_values() => {
+                self.arena_keeps_graph(kv)
+            }
             Value::Fun(_, Dom::Interval | Dom::Tuple | Dom::Unbuilt) => Err(lost()),
             Value::Set(xs) => self.arena_keeps_members(xs),
             Value::Lazy(_) => {
@@ -306,15 +380,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
     }
 
-    fn arena_keeps_repr(repr: &Repr) -> R<()> {
-        match repr.interval() {
-            Intv::No => Ok(()),
-            Intv::Yes | Intv::Cond(_) | Intv::Unknown => Err(Fault::unsupported(
-                "interning a function that may have an interval domain",
-            )),
-        }
-    }
-
     /// The id of constant `c` in the seed, its parts seeded first
     pub(super) fn h_seed(&self, c: &Value) -> R<u32> {
         self.arena_keeps_value(c)?;
@@ -338,10 +403,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             ),
             Value::Str(x) => SeedOp::Str(x.to_string()),
             Value::Model(m) => SeedOp::Model(m.to_string()),
-            Value::Seq(xs, Dom::Tuple) => SeedOp::Seq(list(xs)?),
-            Value::Seq(_, Dom::Listed | Dom::Interval | Dom::Unbuilt)
+            Value::Seq(xs, Dom::Tuple | Dom::Interval | Dom::Listed) => SeedOp::Seq(list(xs)?),
+            Value::Seq(_, Dom::Unbuilt)
             | Value::Rec(_, RecordForm::Function)
-            | Value::Fun(_, Dom::Interval | Dom::Tuple | Dom::Unbuilt) => {
+            | Value::Fun(_, Dom::Tuple | Dom::Unbuilt) => {
                 unreachable!("arena eligibility")
             }
             Value::Rec(fs, RecordForm::Record) => SeedOp::Rec(
@@ -349,7 +414,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     .map(|(n, x)| Ok((self.h_str(n)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
-            Value::Fun(kv, Dom::Listed) => SeedOp::Func(
+            Value::Fun(kv, Dom::Listed | Dom::Interval) => SeedOp::Func(
                 kv.iter()
                     .map(|(k, x)| Ok((self.h_seed(k)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
@@ -547,7 +612,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::Function(parts))
             }
             V::Seq(t, code, repr) => {
-                Self::arena_keeps_repr(repr)?;
+                self.arena_keeps_repr(repr, true)?;
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
@@ -643,7 +708,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 vals,
                 repr,
             } => {
-                Self::arena_keeps_repr(repr)?;
+                let non_empty = dom
+                    .iter()
+                    .any(|(code, _)| code.constant_word().is_some_and(|w| w != 0));
+                self.arena_keeps_repr(repr, !non_empty)?;
                 self.arena_keeps_set(cx, &V::Set(keys.clone(), dom.clone()))?;
                 let mut pushes = Vec::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {

@@ -673,3 +673,67 @@ fn string_ops_follow_tlc_utf16_units() {
         Err(OpError::Tlc(OpFault::IndexOutOfBounds { index: 3, len: 2 }))
     ));
 }
+
+/// Same-class collections of equal size whose first differing element, key, or value clashes
+/// raise TLC's KindClash in either receiver order; collections of different sizes or whose
+/// first differing position does not clash stay declined rather than falsely faulting
+#[test]
+fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
+    let t = tree();
+    let v = V(&t);
+
+    let s_int = v.set(vec![v.int(1)]);
+    let s_str = v.set(vec![v.str("a")]);
+    let s_two = v.set(vec![v.int(1), v.int(2)]);
+    for (x, y) in [(&s_int, &s_str), (&s_str, &s_int)] {
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+        assert!(matches!(
+            t.cmp(x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+    }
+    for (x, y) in [(&s_two, &s_str), (&s_str, &s_two)] {
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Decline(Decline::Incomparable { .. }))
+        ));
+        assert!(matches!(
+            t.cmp(x, y),
+            Err(CheckError::Decline(Decline::Incomparable { .. }))
+        ));
+    }
+
+    let f_a = v.fun(vec![
+        (v.model("m1"), v.int(0)),
+        (v.model("m2"), t.bool(false)),
+    ]);
+    let f_b = v.fun(vec![
+        (v.model("m1"), t.bool(false)),
+        (v.model("m2"), v.int(0)),
+    ]);
+    let seq_a = v.seq(vec![f_a]);
+    let seq_b = v.seq(vec![f_b]);
+    for (x, y) in [(&seq_a, &seq_b), (&seq_b, &seq_a)] {
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+        assert!(matches!(
+            t.cmp(x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+    }
+
+    // TLC stops at index 0 (1 != 2) and never compares index 1 ("a" vs 0)
+    let t_a = v.seq(vec![v.int(1), v.str("a")]);
+    let t_b = v.seq(vec![v.int(2), v.int(0)]);
+    for (x, y) in [(&t_a, &t_b), (&t_b, &t_a)] {
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Decline(Decline::Incomparable { .. }))
+        ));
+    }
+}

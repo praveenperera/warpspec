@@ -165,21 +165,87 @@ impl<'s, S: Store + ?Sized> ComparablePair<'s, S> {
 }
 
 /// Why two values whose sorts do not join have no comparison: TLC's error when their kinds
-/// clash, so TLC fails whichever is the receiver, and a decline otherwise
+/// clash (at top level or at the first differing position of two same-class collections of
+/// equal size), so TLC fails whichever is the receiver, and a decline otherwise
 fn unjoined<'s, S: Store + ?Sized>(
     store: &'s S,
     op: &'static str,
     (sa, a): (SortId, S::Ref<'s>),
     (sb, b): (SortId, S::Ref<'s>),
 ) -> CheckError {
+    let clashes = structural_clash(store, (sa, a), (sb, b));
     let (a, b) = (
         node_string(store, store.node(a)),
         node_string(store, store.node(b)),
     );
-    if store.sorts().clash(sa, sb) {
+    if clashes {
         CheckError::Tlc(OpFault::KindClash { op, a, b })
     } else {
         CheckError::Decline(Decline::Incomparable { op, a, b })
+    }
+}
+
+/// Whether both TLC's `compareTo` and `equals` fail on `(a, b)` in either receiver order:
+/// at top level via [`super::Sorts::clash`], or at the first non-identical element, key, or
+/// value of two same-class collections of equal length (matching `SetEnumValue`, `TupleValue`,
+/// `RecordValue`, and listed `FcnRcdValue` walk order)
+fn structural_clash<'s, S: Store + ?Sized>(
+    store: &'s S,
+    (sa, a): (SortId, S::Ref<'s>),
+    (sb, b): (SortId, S::Ref<'s>),
+) -> bool {
+    if store.sorts().clash(sa, sb) {
+        return true;
+    }
+    let child_clash = |x: &S::Child, y: &S::Child| -> Option<bool> {
+        let (rx, ry) = (store.child(x), store.child(y));
+        if store.identical(rx, ry) {
+            None
+        } else {
+            Some(structural_clash(
+                store,
+                (store.sort(rx), rx),
+                (store.sort(ry), ry),
+            ))
+        }
+    };
+    match (store.node(a), store.node(b)) {
+        (Node::Set(xs), Node::Set(ys)) | (Node::Seq(xs), Node::Seq(ys)) if xs.len() == ys.len() => {
+            for (x, y) in xs.iter().zip(ys) {
+                if let Some(hit) = child_clash(x, y) {
+                    return hit;
+                }
+            }
+            false
+        }
+        (Node::Rec(xs), Node::Rec(ys))
+            if xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((kx, _), (ky, _))| store.str_cmp(kx, ky).is_eq()) =>
+        {
+            for ((_, vx), (_, vy)) in xs.iter().zip(ys) {
+                if let Some(hit) = child_clash(vx, vy) {
+                    return hit;
+                }
+            }
+            false
+        }
+        (Node::Fun(xs), Node::Fun(ys)) if xs.len() == ys.len() => {
+            for ((kx, _), (ky, _)) in xs.iter().zip(ys) {
+                if let Some(hit) = child_clash(kx, ky) {
+                    return hit;
+                }
+            }
+            for ((_, vx), (_, vy)) in xs.iter().zip(ys) {
+                if let Some(hit) = child_clash(vx, vy) {
+                    return hit;
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 

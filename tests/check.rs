@@ -4547,19 +4547,23 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // a layout the trace decoder refuses costs only the GPU trace, so Metal still searches
+    // a layout the single trace decoder refuses stops generation instead of emitting an
+    // untraceable model
     let specs = tempfile::tempdir().expect("temp dir");
     let long = long_seq_spec(specs.path());
     let long = long.to_str().expect("utf-8 temp dir");
-    let v = generate(long, &long.replace(".tla", ".cfg"), &["--emit-msl", msl]);
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-    let m: Value =
-        serde_json::from_str(&std::fs::read_to_string(&meta).expect("metadata")).expect("JSON");
-    assert!(Path::new(msl).exists() && m["layout"].is_null(), "{m}");
-    assert_eq!(
-        m["layout_error"],
-        "variable x: a sequence of up to 65538 elements, past the 65536 a state can hold",
-        "{m}"
+    let out = gen_cmd()
+        .arg(long)
+        .arg(long.replace(".tla", ".cfg"))
+        .arg(dir.path().join("model.rs"))
+        .args(["--emit-msl", msl])
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("a sequence of up to 65538 elements, past the 65536 a state can hold"),
+        "{err}"
     );
 
     // the CUDA lowering holds 128 bits too, so nothing keeps it off cuda-oxide either
@@ -12244,25 +12248,26 @@ fn checks_run_without_cargo_on_path() {
     assert_eq!(v["violation"]["property"], "StaysLow", "{v}");
     assert!(v["lasso_trace"]["cycle"].is_array(), "{v}");
 
-    // auto never reaches for rustc: with tier 0 off, a model only the rustc runner runs
-    // stops with why and how to ask for it
+    // both compiled CPU backends share the 512-word packed LIR state ABI, so a wider model
+    // stops cleanly during generation when tier 0 is off
     let out = check(&WIDTH);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(
-        msg.contains("past the 512"),
-        "says why the JIT refused it: {v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("--cpu-backend rustc")),
-        "{v}"
+        msg.contains("512"),
+        "says why the compiled layout refused it: {v}"
     );
     // asked for, the rustc runner needs cargo
-    let out = check(&[&WIDTH[..], &["--cpu-backend", "rustc"]].concat());
+    let out = check(&[
+        "check",
+        "specs/regress/ChooseOrderVar.tla",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+    ]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
@@ -12381,35 +12386,23 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
 
     let wide = WIDTH;
-    let out = run(&wide);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert!(
-        v["error"]["message"].to_string().contains("zero-rustc"),
-        "{v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .to_string()
-            .contains("--cpu-backend rustc"),
-        "{v}"
-    );
+    // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
+    // model stops cleanly with tier 0 off and falls back to the interpreter with tier 0 on
+    for extra in [
+        &[][..],
+        &["--cpu-backend", "rustc"],
+        &["--cpu-backend", "jit"],
+    ] {
+        let out = run(&[&wide[..], extra].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {v}");
+        assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{extra:?}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
+    }
     let v = json(&tier0(&wide).output().expect("run warpspec"));
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["result"], "ok", "{v}");
-    let v = json(&run(&[&wide[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
-
-    let out = run(&[&wide[..], &["--cpu-backend", "jit"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "usage", "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(msg.contains("--cpu-backend jit"), "{v}");
-    let hint = v["error"]["hint"].as_str().expect("a hint");
-    assert!(hint.contains("--int-bits"), "{v}");
 
     // the C model library backend is gone: the flag names the backends left, and so does
     // the variable
@@ -12787,9 +12780,9 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     }
 }
 
-/// A model wider than the 512 words the model ABI's drivers take goes to the tier-0
-/// interpreter under `auto`, never to rustc, which only `--cpu-backend rustc` runs; an
-/// explicit `--cpu-backend jit` refuses it before compiling anything
+/// A model wider than the 512 words the single LIR ABI takes goes to the tier-0
+/// interpreter under `auto`; explicit `--cpu-backend jit` and `--cpu-backend rustc`
+/// both refuse it before compiling anything
 #[test]
 fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     let args = WIDTH;
@@ -12802,19 +12795,14 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
-    assert!(v["notes"].to_string().contains("past the 512"), "{v}");
-    let v = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("past the 512")),
-        "{v}"
-    );
+    for backend in ["jit", "rustc"] {
+        let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+    }
 }
 
 /// The cache regenerates corrupt files, but a runner takes only the exact typed module
@@ -12928,30 +12916,23 @@ fn copy_checkpoint(from: &Path, to: &Path) {
     }
 }
 
-/// Checkpoints saved by master (6c8d40c5) before Init's order was recorded (`INIT_AT`) and
-/// before the manifest counted the initial states resume here to TLC's counts, under each CPU
-/// backend. `RecoverLine`'s model gained only an empty `INIT_AT`, and `GapLine`'s only places
-/// that skip the initial state its CONSTRAINT prunes, which fails nothing: its identity leaves
-/// out both
+/// Checkpoints saved by the retired pre-LIR emitter (master 6c8d40c5) are refused cleanly
+/// as a model identity mismatch instead of corruptly resumed; current checkpoints resume
+/// across every CPU backend (`checkpoints_resume_under_every_cpu_backend`)
 #[test]
 fn a_checkpoint_master_saved_resumes() {
     let dir = fresh_dir("checkpoint-master");
     std::fs::create_dir_all(&dir).expect("dir");
-    // the spec, the saved source hash, and TLC's (distinct, generated, depth)
     let cases = [
-        ("RecoverLine", "c48517939f1742c6", (21, 22, 21)),
-        ("GapLine", "b7f478664f091d22", (20, 22, 20)),
+        ("RecoverLine", "c48517939f1742c6"),
+        ("GapLine", "b7f478664f091d22"),
     ];
-    for (name, hash, want) in cases {
+    for (name, hash) in cases {
         let saved = repo().join("tests/specs/master-checkpoint").join(name);
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
                 .expect("manifest json");
         assert_eq!(manifest["identity"]["source_hash"], hash, "{name}");
-        assert!(
-            manifest["totals"].get("init").is_none(),
-            "{name}: {manifest}"
-        );
         let (spec, cfg) = (
             format!("tests/specs/{name}.tla"),
             format!("tests/specs/{name}.cfg"),
@@ -12975,12 +12956,16 @@ fn a_checkpoint_master_saved_resumes() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
-            assert_eq!(counts(&v), want, "{name} {backend}: {v}");
-            assert_eq!(
-                v["checkpoint"]["recovered_depth"], 5,
+            assert_eq!(out.status.code(), Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "runner", "{name} {backend}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("different model")),
                 "{name} {backend}: {v}"
             );
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
         }
     }
 }
@@ -13055,9 +13040,8 @@ fn checkpoints_resume_under_every_cpu_backend() {
     }
 }
 
-/// A checkpoint the previous generator saved (origin/master at 3b56af78, generator contract 7,
-/// before the standard-module flag of the `fault` code) resumes under this one, whose model
-/// differs from it only in that flag, to the uninterrupted run's counts on every CPU backend
+/// A checkpoint saved by the retired pre-LIR emitter (3b56af78) is refused cleanly as a
+/// model identity mismatch on every CPU backend
 #[test]
 fn a_checkpoint_from_before_the_fault_flags_resumes() {
     let dir = fresh_dir("checkpoint-v021");
@@ -13083,9 +13067,16 @@ fn a_checkpoint_from_before_the_fault_flags_resumes() {
         .output()
         .expect("run warpspec");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (27, 55, 7), "{backend}: {v}");
-        assert_eq!(v["checkpoint"]["recovered_depth"], 3, "{backend}: {v}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("different model")),
+            "{backend}: {v}"
+        );
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
     }
 }
 
@@ -14454,17 +14445,34 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(p[0], "<<\"bfs\", 2, FALSE>>", "{v}");
 
-    // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
+    // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering,
+    // pretty-printed across lines as TLC's PrintT prints it
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];
     let (code, p, v) = printed("PostLasso", "PostLasso", &sim);
     assert_eq!(code, Some(13), "{v}");
-    let next = "[name |-> \"Next\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 18, module |-> \"PostLasso\"]]";
     assert_eq!(
         p,
         serde_json::json!([
-            format!(
-                "[state |-> {{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}}, action |-> {{<<<<1, [x |-> 0]>>, {next}, <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, {next}, <<1, [x |-> 0]>>>>}}]"
-            ),
+            "[ state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>},",
+            "  action |->",
+            "      { << <<1, [x |-> 0]>>,",
+            "           [ name |-> \"Next\",",
+            "             location |->",
+            "                 [ beginLine |-> 8,",
+            "                   beginColumn |-> 9,",
+            "                   endLine |-> 8,",
+            "                   endColumn |-> 18,",
+            "                   module |-> \"PostLasso\" ] ],",
+            "           <<2, [x |-> 1]>> >>,",
+            "        << <<2, [x |-> 1]>>,",
+            "           [ name |-> \"Next\",",
+            "             location |->",
+            "                 [ beginLine |-> 8,",
+            "                   beginColumn |-> 9,",
+            "                   endLine |-> 8,",
+            "                   endColumn |-> 18,",
+            "                   module |-> \"PostLasso\" ] ],",
+            "           <<1, [x |-> 0]>> >> } ]",
             "<<[x |-> 0], [x |-> 1]>>",
         ]),
         "{v}"
@@ -14472,8 +14480,21 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     let (code, p, v) = printed("PostLasso", "PostLassoUnfair", &sim);
     assert_eq!(code, Some(13), "{v}");
     assert_eq!(
-        p[0],
-        "[state |-> {<<1, [x |-> 0]>>}, action |-> {<<<<1, [x |-> 0]>>, [name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]], <<1, [x |-> 0]>>>>}]",
+        p,
+        serde_json::json!([
+            "[ state |-> {<<1, [x |-> 0]>>},",
+            "  action |->",
+            "      { << <<1, [x |-> 0]>>,",
+            "           [ name |-> \"UnnamedAction\",",
+            "             location |->",
+            "                 [ beginLine |-> 0,",
+            "                   beginColumn |-> 0,",
+            "                   endLine |-> 0,",
+            "                   endColumn |-> 0,",
+            "                   module |-> \"--TLA+ BUILTINS--\" ] ],",
+            "           <<1, [x |-> 0]>> >> } ]",
+            "<<[x |-> 0]>>",
+        ]),
         "{v}"
     );
 

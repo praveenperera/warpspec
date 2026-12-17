@@ -353,8 +353,14 @@ fn equality_follows_tlc() {
         eq(rec(vec![("a", int(1))]), rec(vec![("b", s("x"))])),
         Ok(false)
     );
-    // a scalar and a value of another kind are TLC's error whichever is the receiver
-    for (x, y) in [(int(1), s("a")), (set(vec![]), int(0))] {
+    // a scalar and a value of another kind, or same-class equal-size collections whose first
+    // differing position clashes, are TLC's error whichever is the receiver
+    for (x, y) in [
+        (int(1), s("a")),
+        (set(vec![]), int(0)),
+        (set(ints(&[1])), set(vec![s("a")])),
+        (seq(ints(&[1])), seq(vec![s("a")])),
+    ] {
         assert!(
             matches!(
                 eq(x.clone(), y.clone()),
@@ -368,10 +374,8 @@ fn equality_follows_tlc() {
     // only where it is TLC's whichever operand is the receiver, and leaves the rest to the
     // reference evaluator
     for (x, y) in [
-        (set(ints(&[1])), set(vec![s("a")])),
         (set(ints(&[1])), set(vec![s("a"), s("b")])),
         (seq(ints(&[1, 2])), rec(vec![("a", int(1))])),
-        (seq(ints(&[1])), seq(vec![s("a")])),
         (m("a_1"), int(1)),
         (m("a_1"), m("b_1")),
     ] {
@@ -407,10 +411,10 @@ fn functions_on_different_domains_are_unequal_before_values_are_compared() {
         ),
         Err(RtError::Decline(_))
     ));
-    // on one domain, values whose sorts do not join are declined
+    // on one domain, values whose kinds clash raise TLC's error whichever is the receiver
     assert!(matches!(
         eq(rec(vec![("a", int(1))]), rec(vec![("a", s("bad"))])),
-        Err(RtError::Decline(_))
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
     ));
 }
 

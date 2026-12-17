@@ -255,7 +255,10 @@ pub fn java_def_body(
         _ if inline_nullary
             && matches!(
                 JavaNative::of(om, on),
-                Some((JavaNative::Trace | JavaNative::CounterExample, 0))
+                Some((
+                    JavaNative::Trace | JavaNative::CounterExample | JavaNative::Counts,
+                    0
+                ))
             )
             && params.is_empty() =>
         {

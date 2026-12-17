@@ -13516,7 +13516,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .into_iter()
             .map(|(v, g)| {
                 if !is_const(&v)
-                    && let Some(c) = self.const_cv(&v)
+                    && let Some(c) = self.const_cv(&v).or_else(|| match &v {
+                        V::Map { keys, .. }
+                            if keys.is_empty()
+                                && !self.has_model_values()
+                                && !self.spec_has_records() =>
+                        {
+                            self.lose_forms(&v);
+                            Some(Value::tuple_entries(vec![]))
+                        }
+                        _ => None,
+                    })
                 {
                     (C(c), g)
                 } else {
@@ -23589,8 +23599,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             SetX::Guarded(ms) => {
                 let mut out: Vec<(Value, V)> = Vec::new();
                 for (m, g) in ms {
+                    if matches!(g, V::C(Value::Bool(false))) {
+                        continue;
+                    }
                     // an empty function in some form is `<<>>`, its form noted as dropped
-                    let Some(c) = self.const_cv(m) else {
+                    let Some(c) = self.const_cv(m).or_else(|| match m {
+                        V::Map { keys, .. } if keys.is_empty() => {
+                            self.lose_forms(m);
+                            Some(Value::tuple_entries(vec![]))
+                        }
+                        _ => None,
+                    }) else {
                         return Err(format!(
                             "ranging over a set of runtime values with no listing, such as functions whose domain varies, outside \\A and \\E: {m:?}"
                         ).into());
@@ -23664,10 +23683,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         let g = self.and(cx, hit.clone(), g)?;
                         if !matches!(g, V::C(Value::Bool(false))) {
                             let graph = keys.iter().cloned().zip(xs).collect();
-                            let member = self
-                                .order
-                                .tracker
-                                .function_member(graph, repr.member_domain()?)?;
+                            let dom = match repr.member_domain() {
+                                Ok(dom) => dom,
+                                Err(_) => {
+                                    self.seen.borrow_mut().lose(Forms::of(repr));
+                                    if matches!(&dk, Value::Lazy(s) if matches!(**s, Lazy::Interval(..)))
+                                    {
+                                        Dom::Interval
+                                    } else {
+                                        Dom::Listed
+                                    }
+                                }
+                            };
+                            let member = self.order.tracker.function_member(graph, dom)?;
                             out.push((member, g));
                             if out.len() > MAX_RANGE {
                                 return Err(format!(
@@ -27321,16 +27349,40 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.runtime_range(cx, &V::C(Value::Int(1)), &len)?
             }
             V::E(..) => self.enum_domain(cx, v)?.ok_or("DOMAIN of a non-function")?,
-            V::C(c) => V::C(self.order.tlc(|b| c.domain(b))?),
+            V::C(c) => {
+                let d = self.order.tlc(|b| c.domain(b))?;
+                V::C(self.materialize_small_interval(d))
+            }
             V::Fun(kv) => V::C(self.order.tlc(|b| kv.listed_domain(b))?),
             V::Rec(_) | V::Tup(_) => {
                 let shell = runtime_shell(&self.order, v).expect("a record or tuple shell");
-                V::C(self.order.tlc(|b| shell.domain(b))?)
+                let d = self.order.tlc(|b| shell.domain(b))?;
+                V::C(self.materialize_small_interval(d))
             }
             V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => {
                 return Err(eval_error("DOMAIN of a non-function".into()));
             }
         })
+    }
+
+    /// Materializes a small `Lazy::Interval` returned by `Value::domain` into a listed set,
+    /// leaving intervals past `-maxSetSize` described so staging's interval-set paths see only
+    /// oversized intervals
+    fn materialize_small_interval(&self, v: Value) -> Value {
+        if let Value::Lazy(ref s) = v
+            && let Lazy::Interval(lo, hi) = **s
+        {
+            if hi < lo {
+                return Value::set_entries(Vec::new());
+            }
+            if (i128::from(hi) - i128::from(lo) + 1) <= self.value_vec_bound() as i128 {
+                return self
+                    .order
+                    .tracker
+                    .stage_set((lo..=hi).map(Value::Int).collect());
+            }
+        }
+        v
     }
 
     /// `SUBSET`, `UNION` or `DOMAIN` of `x`; apart from `ev_node` so its frame stays small for

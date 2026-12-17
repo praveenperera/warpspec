@@ -2155,6 +2155,7 @@ fn storage_set_order(xs: &[Value], b: Budget<'_>) -> R<Vec<Value>> {
             None => groups.push((sig, vec![x])),
         }
     }
+    let cmp_b = b.for_storage();
     let mut clash = None;
     for (i, (s, xs)) in groups.iter().enumerate() {
         for (t, ys) in &groups[i + 1..] {
@@ -2166,7 +2167,7 @@ fn storage_set_order(xs: &[Value], b: Budget<'_>) -> R<Vec<Value>> {
             for x in xs {
                 for y in ys {
                     b.tick()?;
-                    match (settle(cmp(x, y, b))?, settle(cmp(y, x, b))?) {
+                    match (settle(cmp(x, y, cmp_b))?, settle(cmp(y, x, cmp_b))?) {
                         (Some(o), Some(r)) if o == r.reverse() => {}
                         (None, None) => {
                             clash.get_or_insert((*x, *y));
@@ -2182,11 +2183,11 @@ fn storage_set_order(xs: &[Value], b: Budget<'_>) -> R<Vec<Value>> {
             return Err(depends());
         }
         // the pair raises TLC's own error, which neither direction escapes
-        return Err(cmp(x, y, b).err().unwrap_or_else(depends));
+        return Err(cmp(x, y, cmp_b).err().unwrap_or_else(depends));
     }
     let mut members = b.collect(xs.iter().cloned())?;
-    try_sort_by(&mut members, b, |x, y| cmp(x, y, b))?;
-    members.dedup_by(|x, y| matches!(cmp(x, y, b), Ok(Ordering::Equal)));
+    try_sort_by(&mut members, b, |x, y| cmp(x, y, cmp_b))?;
+    members.dedup_by(|x, y| matches!(cmp(x, y, cmp_b), Ok(Ordering::Equal)));
     Ok(members)
 }
 
@@ -2866,8 +2867,22 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             (Lazy::Nat, Lazy::Int) | (Lazy::Int, Lazy::Nat) => Ok(false),
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
+            (Lazy::Any, Lazy::Any) => Err(Fault::module(format!(
+                "Attempted to compare {a} with the value\n{}",
+                crate::formats::ppr(&b.to_tla_string(budget)?)
+            ))),
             _ => Err(unlisted_eq(a, b)),
         },
+        (Value::Set(_), Value::Lazy(y)) | (Value::Lazy(y), Value::Set(_))
+            if matches!(
+                &**y,
+                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+            ) =>
+        {
+            Err(Fault::eval(format!(
+                "Attempted to check equality of {a} with {b}"
+            )))
+        }
         _ if cannot_list => Err(unlisted_eq(a, b)),
         _ => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);

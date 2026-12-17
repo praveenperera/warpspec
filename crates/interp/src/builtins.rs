@@ -314,6 +314,56 @@ impl Machine<'_> {
         }
     }
 
+    /// Worker copies of one named register `r` (`name`), shared by `TLCGet("all:named")` and
+    /// `_Possible!_Counts`: a main-thread finalizer write lands on every worker; a failing
+    /// worker's finalizer write is racy with multiple workers; otherwise worker 0 holds `regs`
+    /// and the other `workers - 1` workers hold `idle` (`init_regs`, or `regs` when the search
+    /// stopped before finishing Init)
+    pub(crate) fn named_register_copies(
+        &self,
+        r: &Register,
+        name: &Atom,
+        require_idle: bool,
+        context_label: &str,
+    ) -> R<Vec<(Value, u32)>> {
+        let workers = self.prog.workers.max(1);
+        let caller_only = self.post_caller_only.borrow();
+        // the failing worker's thread wrote only its own copy, and which of TLC's
+        // workers failed is the race's to decide
+        if workers > 1
+            && let Some(role) = caller_only.get(r)
+        {
+            return Err(Fault::unsupported(format!(
+                "{context_label}: {writer} wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
+                writer = role.writer(),
+                name = name.as_str()
+            )));
+        }
+        let post = self.post_named.borrow();
+        if let Some(v) = post.get(r) {
+            return Ok(vec![(v.clone(), workers)]);
+        }
+        let regs = self.regs.borrow();
+        let Some(explorer) = regs.get(r) else {
+            return Ok(Vec::new());
+        };
+        let mut out = vec![(explorer.clone(), 1)];
+        if workers > 1 {
+            let init = self.init_regs.borrow();
+            // a search that stopped before Init's states were all checked took no step
+            let idle = init.as_ref().unwrap_or(&*regs);
+            if let Some(other) = idle.get(r) {
+                out.push((other.clone(), workers - 1));
+            } else if require_idle {
+                return Err(Fault::unsupported(format!(
+                    "{context_label}: {name} is set only after Init's states, so it is unset on those of TLC's {workers} workers that took no step, which TLC's tuple holds no value for",
+                    name = name.as_str()
+                )));
+            }
+        }
+        Ok(out)
+    }
+
     /// `TLCGet("all:named")` in a finalizer (ALIAS or POSTCONDITION): each named register, a
     /// tuple of its value on each of TLC's workers. The ASSUMEs, Init and a finalizer the main
     /// thread runs set them on every worker, one the failing worker runs sets only that worker's,
@@ -322,9 +372,8 @@ impl Machine<'_> {
     /// registers are TLC's; with more, any other register the search writes depends on which
     /// worker took the step, so it is refused
     fn all_named(&self, role: crate::execution::FinalizerRole) -> R<Value> {
-        let unknown = |why: &str| {
-            Fault::unsupported(format!("TLCGet(\"all:named\") in {}: {why}", role.label()))
-        };
+        let context_label = format!("TLCGet(\"all:named\") in {}", role.label());
+        let unknown = |why: &str| Fault::unsupported(format!("{context_label}: {why}"));
         let workers = self.prog.workers.max(1);
         if workers > 1 && self.named_after_init.get() {
             return Err(unknown(&format!(
@@ -332,24 +381,23 @@ impl Machine<'_> {
             )));
         }
         let budget = self.budget();
-        let regs = self.regs.borrow();
-        let init = self.init_regs.borrow();
-        // a search that stopped before Init's states were all checked took no step
-        let idle = init.as_ref().unwrap_or(&*regs);
-        let post = self.post_named.borrow();
-        let named: Vec<(&Register, &Atom, &Value)> = regs
-            .iter()
-            .filter_map(|(r, v)| match r {
-                Register::Named(name) => Some((r, name, v)),
-                Register::Index(_) => None,
-            })
-            // `_Possible` holds no counts until a predicate was evaluated
-            .filter(|(r, name, v)| {
-                name.as_str() != POSSIBLE_REGISTER
-                    || post.contains_key(*r)
-                    || !matches!(v, Value::Seq(xs, _) if xs.is_empty())
-            })
-            .collect();
+        let named: Vec<(Register, Atom)> = {
+            let regs = self.regs.borrow();
+            let post = self.post_named.borrow();
+            regs.iter()
+                .filter_map(|(r, v)| match r {
+                    Register::Named(name) => Some((r, name, v)),
+                    Register::Index(_) => None,
+                })
+                // `_Possible` holds no counts until a predicate was evaluated
+                .filter(|(r, name, v)| {
+                    name.as_str() != POSSIBLE_REGISTER
+                        || post.contains_key(*r)
+                        || !matches!(v, Value::Seq(xs, _) if xs.is_empty())
+                })
+                .map(|(r, name, _)| (r.clone(), name.clone()))
+                .collect()
+        };
         // a copy of each register for each worker, which a run with TLC's largest worker
         // counts cannot hold, where TLC runs out of memory too
         let copies = u64::try_from(named.len())
@@ -362,40 +410,14 @@ impl Machine<'_> {
                 named.len()
             )));
         }
-        let caller_only = self.post_caller_only.borrow();
         let mut entries = Vec::with_capacity(named.len());
-        for (r, name, explorer) in named {
-            // the failing worker's thread wrote only its own copy, and which of TLC's
-            // workers failed is the race's to decide
-            if workers > 1
-                && let Some(role) = caller_only.get(r)
-            {
-                return Err(unknown(&format!(
-                    "{writer} wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
-                    writer = role.writer(),
-                    name = name.as_str()
-                )));
-            }
+        for (r, name) in named {
+            let worker_copies = self.named_register_copies(&r, &name, true, &context_label)?;
             let mut values = Vec::with_capacity(workers as usize);
-            match post.get(r) {
-                Some(v) => values.extend(std::iter::repeat_n(v.clone(), workers as usize)),
-                None => {
-                    values.push(explorer.clone());
-                    if workers > 1 {
-                        let Some(other) = idle.get(r) else {
-                            return Err(unknown(&format!(
-                                "{name} is set only after Init's states, so it is unset on those of TLC's {workers} workers that took no step, which TLC's tuple holds no value for",
-                                name = name.as_str()
-                            )));
-                        };
-                        values.extend(std::iter::repeat_n(other.clone(), workers as usize - 1));
-                    }
-                }
+            for (v, count) in worker_copies {
+                values.extend(std::iter::repeat_n(v, count as usize));
             }
-            entries.push((
-                Value::Str(name.clone()),
-                Value::tuple(budget.items(values)?),
-            ));
+            entries.push((Value::Str(name), Value::tuple(budget.items(values)?)));
         }
         if entries.is_empty() {
             return Ok(Value::empty_seq());

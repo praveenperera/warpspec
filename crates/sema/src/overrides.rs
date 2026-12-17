@@ -327,7 +327,7 @@ catalog! {
     }
     "VectorClocks" { CausalOrder: "CausalOrder", 4, Pure, Operator; }
     "_JsonTrace" { JsonState: "_TLCState", 1, State, Evaluation; }
-    "_Possible" { Counts: "_Counts", 0, State, Operator; }
+    "_Possible" { Counts: "_Counts", 0, Registers, Operator; }
     "_TLCTrace" {
         TraceSerialize: "_TLCTraceSerialize", 2, Write, Operator;
         TraceDeserialize: "_TLCTraceDeserialize", 1, Read, Operator;

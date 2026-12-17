@@ -2290,6 +2290,94 @@ fn possible_reads_as_tlcs() {
     );
 }
 
+/// `_Possible!_Counts` never drops non-integer entries in `"s:_possible"` (TLC throws
+/// `ClassCastException`, exit 10) and sums main-thread finalizer writes across all workers
+/// (TLC prints `10`, exit 0 with `-workers 2`)
+#[test]
+fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // TLC (tools/tla2tools.jar): exit 10 (BoolValue cannot be cast to IntValue)
+    let bad_tla = dir.path().join("BadCounts.tla");
+    let bad_cfg = dir.path().join("BadCounts.cfg");
+    std::fs::write(
+        &bad_tla,
+        "---- MODULE BadCounts ----\n\
+         EXTENDS TLC, _Possible\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 0\n\
+         Post == TLCSet(\"s:_possible\", \"P\" :> (TLCGet(\"distinct\") = 1)) /\\ DOMAIN _Counts = {}\n\
+         ====\n",
+    )
+    .expect("write BadCounts.tla");
+    std::fs::write(&bad_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
+        .expect("write BadCounts.cfg");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            "1",
+            "--json",
+            bad_tla.to_str().unwrap(),
+            bad_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run BadCounts");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("BadCounts json");
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert_eq!(
+        v["postcondition"]["checked"][0]["outcome"], "refused",
+        "{v}"
+    );
+
+    // TLC (tools/tla2tools.jar, -workers 2): prints 10, exit 0, 2 generated / 1 distinct
+    let two_tla = dir.path().join("TwoWorkersCounts.tla");
+    let two_cfg = dir.path().join("TwoWorkersCounts.cfg");
+    std::fs::write(
+        &two_tla,
+        "---- MODULE TwoWorkersCounts ----\n\
+         EXTENDS Naturals, TLC, _Possible\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 0\n\
+         Post == TLCSet(\"s:_possible\", \"P\" :> 5) /\\ PrintT(_Counts[\"P\"]) /\\ _Counts[\"P\"] = 10\n\
+         ====\n",
+    )
+    .expect("write TwoWorkersCounts.tla");
+    std::fs::write(&two_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
+        .expect("write TwoWorkersCounts.cfg");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            "2",
+            "--json",
+            two_tla.to_str().unwrap(),
+            two_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run TwoWorkersCounts");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("TwoWorkersCounts json");
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["stats"]["generated"], 2, "{v}");
+    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+    assert_eq!(
+        v["postcondition"]["printed"],
+        serde_json::json!(["10"]),
+        "{v}"
+    );
+}
+
 /// `-tool` frames the unwitnessed predicate, an undefined name and a name given twice under
 /// TLC's codes, with TLC's text
 #[test]

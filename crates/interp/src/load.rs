@@ -1015,7 +1015,7 @@ fn load_inner(
             .filter(|n| {
                 !STANDARD.contains(&n.as_str())
                     && !PROOF.contains(&n.as_str())
-                    && bundled::source(n).is_some()
+                    && (bundled::source(n).is_some() || n == POSSIBLE_MODULE)
             })
             .collect(),
     };

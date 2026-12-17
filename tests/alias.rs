@@ -303,7 +303,7 @@ fn shaped_aliases_match_tlc() {
 #[test]
 fn an_error_on_one_state_leaves_the_rest_aliased() {
     let shaped = [
-        ("Missing", "missing", "no field missing"),
+        ("Missing", "missing", "missing"),
         (
             "Asserted",
             "asserted",

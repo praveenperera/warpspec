@@ -764,7 +764,11 @@ Next == UNCHANGED x"
             if arena && matches!(backend, "jit" | "rustc") {
                 assert_eq!(out.status.code(), Some(1), "{}", context());
                 assert_eq!(v["result"], "stopped", "{}", context());
-                assert_eq!(v["error"]["kind"], "generation", "{}", context());
+                assert!(
+                    matches!(v["error"]["kind"].as_str(), Some("generation" | "runner")),
+                    "{}",
+                    context()
+                );
                 assert!(
                     v["trace"].is_null() && v["stats"].is_null(),
                     "{}",

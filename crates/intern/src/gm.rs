@@ -947,7 +947,10 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     for p in perms {
         let img = match a.rt_permute_handle(x, p) {
             Ok(img) => img,
-            Err(RtError::Decline(_)) => return (false, false),
+            Err(e @ RtError::Decline(_)) => {
+                a.note(&e);
+                return (false, false);
+            }
             Err(e @ RtError::Stop(_)) => {
                 a.note(&e);
                 return (true, false);
@@ -955,8 +958,18 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
             Err(RtError::Tlc(_) | RtError::Callback(_)) => return (true, false),
         };
         if check_pairs && !images.contains(&img) {
-            if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {
-                return (false, false);
+            for &v in &images {
+                match a.rt_cmp(img, v) {
+                    Ok(_) => {}
+                    // a two-element orbit compares its only pair in every visit order, so a
+                    // proven TLC clash always faults; larger orbits may skip a clashing pair
+                    // when a smaller image is visited first
+                    Err(RtError::Tlc(_)) if perms.len() == 1 => return (false, true),
+                    Err(e) => {
+                        a.note(&e);
+                        return (false, false);
+                    }
+                }
             }
             images.push(img);
         }

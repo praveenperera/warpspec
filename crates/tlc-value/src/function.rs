@@ -634,7 +634,7 @@ impl Value {
     /// mathematical equality ignores
     pub fn same_runtime_identity(&self, other: &Value) -> bool {
         if self.runtime_class() != other.runtime_class()
-            || self.fcn_spec() != other.fcn_spec()
+            || self.fcn_spec().map(|s| s.kind) != other.fcn_spec().map(|s| s.kind)
             || self.domain_form() != other.domain_form()
             || self.normalization() != other.normalization()
             || self.insertion_order() != other.insertion_order()
@@ -681,7 +681,7 @@ impl Value {
     pub fn hash_runtime_identity(&self, state: &mut impl Hasher) {
         std::mem::discriminant(self).hash(state);
         self.runtime_class().hash(state);
-        self.fcn_spec().hash(state);
+        self.fcn_spec().map(|s| s.kind).hash(state);
         self.domain_form().hash(state);
         self.normalization().hash(state);
         self.insertion_order().hash(state);
