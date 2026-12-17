@@ -106,7 +106,6 @@ fn scoped_factorial_value_survives_the_unary_java_method() {
         module: Some("Combinatorics".into()),
         name: "factorial".into(),
         kind: OverrideKind::Value(Value::Int(7)),
-        order: 0,
     };
     let target = declaration("Combinatorics", "factorial");
     let apply = |arity| resolve_override(&target, arity, (&entry).into(), OverrideClasses::BuiltIn);
@@ -166,7 +165,6 @@ fn config_replacements_win_but_java_overwrites_scoped_values() {
         module: None,
         name: target.name.clone(),
         kind: OverrideKind::Replace("Other".into()),
-        order: 0,
     };
     let apply = |entry: &OverrideEntry, arity| {
         resolve_override(&target, arity, entry.into(), OverrideClasses::BuiltIn)

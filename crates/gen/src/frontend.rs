@@ -11,7 +11,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use univ::Value;
 use warpspec_modules::Standard;
-use warpspec_sema::{JAVA_STANDARD, OverrideEntry, OverrideKind, STANDARD, SpecProcessor};
+use warpspec_sema::{
+    BindingPlan, JAVA_STANDARD, OverrideEntry, OverrideKind, PlanError, STANDARD, SanyTables,
+    SpecProcessor,
+};
 use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module, pinst, rename};
 use warpspec_syntax::resolved::Level;
@@ -132,6 +135,8 @@ pub(crate) struct Sources {
     /// The parsed syntax trees of the loaded non-standard modules (and nested inner modules),
     /// kept so tableau diagnostics can report SANY's exact source spans on demand
     pub(crate) parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// SANY's module table, in its order, which the cfg is bound against
+    pub(crate) sany: SanyTables,
 }
 
 /// Inserts `m` and any nested `Unit::Module`s into `out` by module name
@@ -406,6 +411,10 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         all_params,
         standard: HashMap::new(),
         parsed: HashMap::new(),
+        sany: checked
+            .spec()
+            .map(|s| SanyTables::of(&s))
+            .unwrap_or_default(),
     };
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
@@ -1788,7 +1797,11 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
     let mut option_scopes = load_option_scopes(args, &sources, &modules, &uses)?;
     check_symbol_spellings(&cfg)?;
     let scopes = subst::Scopes::new(&sources.modules, &sources.standard, &name);
-    scopes.check(&cfg).map_err(config_error)?;
+    let plan =
+        SpecProcessor::plan(&scopes, &sources.sany, &cfg, &scoped_values).map_err(|e| match e {
+            PlanError::Config(m) => config_error(m),
+            PlanError::Refusal(m) => eyre!(m),
+        })?;
     if let Some((what, n)) = scopes.hidden(&cfg) {
         return Err(config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
@@ -1802,7 +1815,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
         .map(|(x, _)| x.clone())
         .chain(cfg.constants.iter().map(|(x, _)| x.clone()))
         .collect();
-    let reached = scoped_override_winners(&scopes, &cfg, &scoped_values)?;
+    let reached = plan.scoped_winners();
     // the names of the root's scope whose definition a module-scoped override reaches, through
     // any body it reads, and no unscoped one sets, which TLC checks on states rather than at
     // startup
@@ -1930,7 +1943,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
     // above left them: a standard operator's is applied by `resolve_standard_substitutions`,
     // a symbol the spec defines goes by its lowered name, and a built-in right side by the
     // definition installed for it
-    let winners = scoped_override_winners(&scopes, &cfg, &scoped_values)?;
+    let winners = scoped_override_winners(&plan, &scopes, &cfg);
     // TLC evaluates a `-postCondition` M!OP's body as M wrote it, past a module-scoped
     // override of OP itself, while every other override reaches the names it reads, so where
     // the cfg overrides OP a copy of the modules takes every override but that one
@@ -2698,21 +2711,28 @@ fn refuse_cfg_overridden_let_instances(
     }
 }
 
-/// The winning module-scoped override per body via [`warpspec_sema::SpecProcessor`], ordered
-/// deterministically by `.cfg` entry order.
+/// The module-scoped override `plan` binds each body to, a replacement by the right side the
+/// passes before left in `cfg`: a built-in by the definition installed for it, a symbol by
+/// its lowered name. One those passes moved to the unscoped replacements, a standard
+/// operator's, is applied there
 fn scoped_override_winners(
+    plan: &BindingPlan,
     scopes: &subst::Scopes,
     cfg: &cfg::Base,
-    scoped_values: &[cfg::ScopedValue],
-) -> Result<Vec<(subst::DeclId, OverrideEntry)>> {
-    let processor = SpecProcessor::new(scopes, cfg, scoped_values).map_err(|m| eyre!(m))?;
-    let mut winners: Vec<(subst::DeclId, OverrideEntry)> = processor
-        .scoped_body_winners()
-        .iter()
-        .map(|(decl, entry)| (decl.clone(), entry.clone()))
-        .collect();
-    winners.sort_by_key(|(_, entry)| entry.order);
-    Ok(winners)
+) -> Vec<(subst::DeclId, OverrideEntry)> {
+    plan.scoped_winners()
+        .into_iter()
+        .filter_map(|(body, mut entry)| {
+            if let OverrideKind::Replace(by) = &mut entry.kind {
+                let (_, _, y) = cfg.scoped_substitutions.iter().find(|(m, x, _)| {
+                    entry.module.as_deref() == Some(m.as_str())
+                        && (*x == entry.name || scopes.body(m, x).as_ref() == Some(&body))
+                })?;
+                *by = y.clone();
+            }
+            Some((body, entry))
+        })
+        .collect()
 }
 
 /// The bodies the definition `d` of module `md` reads, outermost first: one a substituting

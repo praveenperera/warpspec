@@ -1,7 +1,7 @@
 //! The cfg's module-scoped replacements (`X <-[M] Y`) applied once to the lowered modules, as
 //! TLC's `SpecProcessor.processModuleOverrides` installs them
 //!
-//! [`SpecProcessor`] picks the winning override of each body. A definition reads the override of
+//! [`BindingPlan`] picks the override of each body. A definition reads the override of
 //! the outermost body it reads that holds one, so one scoped to a module reaches every module
 //! and INSTANCE copy sharing that body, a named instance's `I!Op` included. A body no loaded
 //! definition holds, such as a standard operator's, is read as the replacement wherever a
@@ -15,31 +15,21 @@ use warpspec_syntax::lower::{
     Ast, Def, InstanceRole, Module, children, map_children, rename, spelling,
 };
 
-use crate::cfg::{CfgBase, ScopedValue};
+use crate::binding::{BindingPlan, OverrideEntry, OverrideKind};
+use crate::cfg::CfgBase;
 use crate::scopes::{DeclId, Node, Scopes};
-use crate::spec_processor::{OverrideEntry, OverrideKind, SpecProcessor};
 
-/// The winning module-scoped override of each body, in cfg order
+/// The module-scoped override each body reads, in the order TLC first set the body
 pub struct ScopedOverrides {
     winners: Vec<(DeclId, OverrideEntry)>,
 }
 
 impl ScopedOverrides {
-    /// The module-scoped overrides `cfg` and `scoped_values` give, each body's winner picked by
-    /// TLC's precedence; `Err` where TLC's choice depends on SANY's module-list order
-    pub fn new(
-        scopes: &Scopes<'_>,
-        cfg: &CfgBase,
-        scoped_values: &[ScopedValue],
-    ) -> Result<Self, String> {
-        let processor = SpecProcessor::new(scopes, cfg, scoped_values)?;
-        let mut winners: Vec<(DeclId, OverrideEntry)> = processor
-            .scoped_body_winners()
-            .iter()
-            .map(|(decl, entry)| (decl.clone(), entry.clone()))
-            .collect();
-        winners.sort_by_key(|(_, entry)| entry.order);
-        Ok(ScopedOverrides { winners })
+    /// The module-scoped entry each body reads, as `plan` bound it
+    pub fn new(plan: &BindingPlan) -> Self {
+        ScopedOverrides {
+            winners: plan.scoped_winners(),
+        }
     }
 
     /// Whether the cfg scopes no override to a module

@@ -833,7 +833,9 @@ impl<'p> Machine<'p> {
             BuiltinId::IsFiniteSet => {
                 warpspec_tlc_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
             }
-            BuiltinId::Cardinality => warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget()),
+            BuiltinId::Cardinality => {
+                warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget())
+            }
             BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
                 self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;

@@ -30,6 +30,7 @@ use warpspec_sema::scopes::{
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
 };
+use warpspec_sema::{BindingPlan, PlanError, SanyTables, SpecProcessor};
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::{self, Ast, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -882,6 +883,24 @@ fn load_inner(
     let instance_params = scope.instance_params;
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // internal reference reads the override exactly when it stands for the root's declaration
+    // TLC checks the cfg against the spec once, in its own order, before anything reads it
+    let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
+        warpspec_sema::CfgError::Config(m) => config(m),
+        warpspec_sema::CfgError::TooBig(n) => too_big(&n),
+        warpspec_sema::CfgError::Unsupported(m) => unsupported(m),
+    })?;
+    let plan = {
+        let sany = checked
+            .spec()
+            .map(|s| SanyTables::of(&s))
+            .unwrap_or_default();
+        SpecProcessor::plan(&scopes, &sany, &lowered.base, &lowered.scoped_values).map_err(|e| {
+            match e {
+                PlanError::Config(m) => config(m),
+                PlanError::Refusal(m) => unsupported(m),
+            }
+        })?
+    };
     let installed = {
         let declared: HashSet<&str> = out
             .iter()
@@ -902,7 +921,15 @@ fn load_inner(
             })
             .collect();
         follow_internal_refs(&mut out, &scopes, &unscoped, &instance_params)?;
-        apply_scoped_replacements(&mut out, &scopes, checked.root(), &cfg, &unscoped)?
+        apply_scoped_replacements(
+            &mut out,
+            &scopes,
+            checked.root(),
+            &cfg,
+            &lowered.base,
+            &plan,
+            &unscoped,
+        )?
     };
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
@@ -1484,30 +1511,19 @@ struct ScopedInstalled {
 }
 
 /// Installs the cfg's module-scoped replacements `X <-[M] Y` in the loaded modules, through
-/// the one owner every engine shares ([`warpspec_sema::scoped`]), before the loader binds
-/// names. One that names what M does not define, or a right side the root does not define,
-/// is refused rather than guessed, as is any read TLC makes past a scoped value or
-/// replacement by a definition's written body, which the one body per definition here
-/// cannot hold beside the override
+/// the one owner every engine shares ([`warpspec_sema::scoped`]), as `plan` bound them, before
+/// the loader binds names. A read TLC makes past a scoped value or replacement, by a
+/// definition's written body, is refused: the one body per definition here cannot hold it
+/// beside the override
 fn apply_scoped_replacements(
     out: &mut [Module],
     scopes: &Scopes<'_>,
     root: &str,
     cfg: &Config,
+    lowered: &warpspec_sema::CfgBase,
+    plan: &BindingPlan,
     unscoped: &[&str],
 ) -> L<ScopedInstalled> {
-    let scoped: Vec<(&str, &str, &str)> = cfg
-        .constants
-        .iter()
-        .filter_map(|c| match c {
-            Constant::Replace {
-                name,
-                module: Some(m),
-                by,
-            } => Some((m.name.as_str(), name.name.as_str(), by.name.as_str())),
-            _ => None,
-        })
-        .collect();
     let any_scoped = cfg.constants.iter().any(|c| {
         matches!(
             c,
@@ -1523,24 +1539,9 @@ fn apply_scoped_replacements(
     if !any_scoped {
         return Ok(ScopedInstalled::default());
     }
-    for &(m, x, y) in &scoped {
-        if scopes.node(m, x).is_none() {
-            return Err(unsupported(format!(
-                "the cfg entry {x} <-[{m}] {y}, where {m} defines no {x}"
-            )));
-        }
-        if scopes.root_node(y).is_none() {
-            return Err(unsupported(format!(
-                "the cfg entry {x} <-[{m}] {y}, where the root module defines no {y}"
-            )));
-        }
-    }
-    let lowered = warpspec_sema::cfg::from_config(cfg.clone())
-        .map_err(|e| unsupported(format!("the cfg's module-scoped overrides: {e}")))?;
-    let overrides =
-        ScopedOverrides::new(scopes, &lowered.base, &lowered.scoped_values).map_err(unsupported)?;
+    let overrides = ScopedOverrides::new(plan);
     overrides
-        .refuse_written_reads(scopes, root, &lowered.base)
+        .refuse_written_reads(scopes, root, lowered)
         .map_err(unsupported)?;
     let unscoped: HashSet<String> = unscoped.iter().map(|n| n.to_string()).collect();
     let replaced = overrides
@@ -2125,38 +2126,21 @@ impl<'a> Loader<'a> {
                         && !declared
                         && literal(&by.name).is_none()
                     {
-                        // an operator symbol the spec does not define may be a standard
-                        // module's, such as `+`, which TLC takes and the interpreter does not
-                        // replace
-                        if is_symbol(&by.name) {
-                            return Err(unsupported(format!(
-                                "the cfg replaces {name} by the operator {by}"
-                            )));
-                        }
-                        return Err(config(format!(
-                            "the cfg replaces {name} by {by}, which the spec does not define"
+                        // the binding plan found it, a standard module's operator such as `+` or a
+                        // Java method, which the interpreter does not replace by
+                        return Err(unsupported(format!(
+                            "the cfg replaces {name} by {by}, which the interpreter does not bind"
                         )));
                     }
-                    // TLC refuses a replacement that takes another number of arguments than
-                    // what it replaces, whether or not the spec applies it, except by a
-                    // standard operator, which it holds as a Java method, or by a name the cfg
-                    // gives a value, which it holds as that value: it checks neither's arity
-                    // and the interpreter has no rule for applying them
+                    // the binding plan refused another arity where TLC does: what is left, a
+                    // standard operator TLC holds as a Java method or a name the cfg gives a
+                    // value, TLC holds without checking its arity, and the interpreter has no
+                    // rule for applying it
                     if let (Some(a), Some(b)) = (self.arity(&name.name), self.arity(&by.name))
                         && a != b
                     {
-                        let valued = cfg.constants.iter().any(
-                            |c| matches!(c, Constant::Value { name: v, .. } if v.name == by.name),
-                        );
-                        if valued
-                            || (!self.index.contains_key(&by.name) && is_standard_op(&by.name))
-                        {
-                            return Err(unsupported(format!(
-                                "the cfg replaces {name} by {by}, which takes another number of arguments and which TLC holds without checking that"
-                            )));
-                        }
-                        return Err(config(format!(
-                            "The configuration file substitutes for {name} with {by} of different number of arguments."
+                        return Err(unsupported(format!(
+                            "the cfg replaces {name} by {by}, which takes another number of arguments and which TLC holds without checking that"
                         )));
                     }
                     self.replace.insert(name.name.clone(), by.name.clone());
@@ -2173,16 +2157,6 @@ impl<'a> Loader<'a> {
                     )));
                 }
             }
-        }
-        // a name replaced by another that is itself replaced is TLC's error
-        if let Some(by) = self
-            .replace
-            .values()
-            .find(|b| self.replace.contains_key(*b))
-        {
-            return Err(config(format!(
-                "In the configuration file, the identifier {by} appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one."
-            )));
         }
         // a replacement outranks a value for the same constant, in either order; a constant
         // replaced by another constant takes that one's value
@@ -2202,8 +2176,8 @@ impl<'a> Loader<'a> {
                 self.replaced_consts.insert(n.clone());
                 self.consts.insert(n, v);
             } else if !self.index.contains_key(&by) && !is_standard_op(&by) {
-                return Err(config(format!(
-                    "the constant {by}, which the cfg gives no value"
+                return Err(unsupported(format!(
+                    "the cfg replaces {n} by the constant {by}, which the interpreter holds no value of"
                 )));
             }
         }
@@ -2240,8 +2214,8 @@ impl<'a> Loader<'a> {
                 continue;
             }
             if !declared && !self.index.contains_key(n) {
-                return Err(config(format!(
-                    "In the configuration file, the identifier {n} does not appear in the specification"
+                return Err(unsupported(format!(
+                    "the cfg replaces {n}, which the interpreter loads no declaration of"
                 )));
             }
         }

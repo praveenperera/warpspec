@@ -45,9 +45,9 @@ use std::sync::Arc;
 
 use warpspec_syntax::lower::{Ast, Bound, Def, UNBOUNDED};
 
+use crate::binding::{OverrideKind, ResolvedOverride};
 use crate::level::{Level, MAX_SPLIT_DEPTH};
 use crate::scopes::SymKind;
-use crate::spec_processor::{OverrideKind, ResolvedOverride};
 
 /// What an engine tells the shared split about its own scopes and values
 pub trait ActionHost<'a> {

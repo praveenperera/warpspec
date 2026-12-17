@@ -1253,7 +1253,10 @@ fn substitutions_follow_tlcs_cfg_rules() {
             both,
         ),
         ("CONSTANT C = 1\nCONSTANT A <- A\n", both),
-        ("CONSTANT C <- x\nINVARIANT Uses\n", "the variable x"),
+        (
+            "CONSTANT C <- x\nINVARIANT Uses\n",
+            "substitutes for C with the undefined identifier x",
+        ),
         ("CONSTANT C <- Pass\nVIEW C\n", "non-constant Pass"),
         ("CONSTANT C <- Pass\nINVARIANT Uses\n", "non-constant Pass"),
         ("CONSTANT C <- IfX\nINVARIANT Uses\n", "non-constant IfX"),
