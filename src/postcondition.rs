@@ -1171,32 +1171,49 @@ pub(crate) fn apply_interpreted(
     printed: Vec<String>,
     draft: &mut Draft,
     verdict: &mut Verdict,
-) {
+) -> Result<(), Stop> {
+    use warpspec_abi::finalization::{Disposition, FinalizerField};
     use warpspec_interp::{PostconditionHeld, Postconditions};
-    let outcomes = match post {
-        // TLC ran none, or swallowed a constant one after a failure, printing nothing
-        Postconditions::None | Postconditions::NotRun | Postconditions::Swallowed { .. } => {
-            return;
-        }
-        Postconditions::Ran { outcomes, .. } => outcomes,
+    let checked: Vec<Checked> = match post {
+        // TLC ran none
+        Postconditions::None | Postconditions::NotRun => return Ok(()),
+        Postconditions::Unresolved {
+            name,
+            failure,
+            disposition,
+        } => match disposition {
+            // the failing worker's handler catches the error and prints nothing
+            Disposition::Swallow => return Ok(()),
+            Disposition::Exit255 => {
+                let (before, after) = failure.message_parts(FinalizerField::Postcondition);
+                vec![Checked {
+                    kind: AfterKind::Postcondition,
+                    name: name.clone(),
+                    location: String::new(),
+                    holds: Holds::Constant(format!("{before}{name}{after}")),
+                }]
+            }
+            Disposition::Exit151 | Disposition::Exit1 => {
+                return Err(Stop::unsupported(format!(
+                    "a POSTCONDITION {name} TLC cannot resolve ({failure:?}), which ends TLC's \
+                     check as {disposition:?}"
+                )));
+            }
+        },
+        Postconditions::Ran { outcomes, .. } => outcomes
+            .iter()
+            .map(|o| Checked {
+                kind: AfterKind::Postcondition,
+                name: o.name.clone(),
+                location: o.at.clone(),
+                holds: match &o.held {
+                    PostconditionHeld::True => Holds::True,
+                    PostconditionHeld::False => Holds::False,
+                    PostconditionHeld::Failed { message, .. } => Holds::Failed(message.clone()),
+                },
+            })
+            .collect(),
     };
-    let checked: Vec<Checked> = outcomes
-        .iter()
-        .map(|o| Checked {
-            kind: AfterKind::Postcondition,
-            name: o.name.clone(),
-            location: o.at.clone(),
-            holds: match &o.held {
-                PostconditionHeld::True => Holds::True,
-                PostconditionHeld::False => Holds::False,
-                PostconditionHeld::Failed { message, .. } => Holds::Failed(message.clone()),
-                PostconditionHeld::Constant => Holds::Constant(format!(
-                    "The post condition {} cannot be a constant.",
-                    o.name
-                )),
-            },
-        })
-        .collect();
     let report = PostconditionReport {
         checked,
         printed,
@@ -1226,6 +1243,7 @@ pub(crate) fn apply_interpreted(
         }
     }
     draft.postcondition = Some(report);
+    Ok(())
 }
 
 #[cfg(test)]

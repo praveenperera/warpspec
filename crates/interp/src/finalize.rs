@@ -11,10 +11,10 @@ use std::cell::Cell;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
-    self as fin, AliasNext, CheckEnd, ConstantPostcondition, CounterexampleKind, Display,
-    DisplayEnd, DisplayNext, ExactTotals, Held, InitialFailure, Lasso, LassoClose, LassoNext,
-    Lookup, NoValues, PendingRecovery, PostNext, Resolved, RowSink, ShowRequest, Totals,
-    TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
+    self as fin, AliasNext, CheckEnd, CounterexampleKind, Display, DisplayEnd, DisplayNext,
+    Disposition, ExactTotals, Held, InitialFailure, Lasso, LassoClose, LassoNext, Lookup, NoValues,
+    PendingRecovery, PostNext, ResolutionFailure, RowSink, ShowRequest, Totals, TraceSource,
+    WitnessAliases, WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::OpId;
@@ -92,9 +92,6 @@ pub enum PostconditionHeld {
         message: String,
         raised: RaisedKind,
     },
-    /// Startup kept its definition as a value, which TLC refuses before evaluating any:
-    /// `The post condition P cannot be a constant.`
-    Constant,
 }
 
 /// Whether and how TLC ran the POSTCONDITIONs
@@ -110,9 +107,13 @@ pub enum Postconditions {
         outcomes: Vec<PostconditionOutcome>,
         prints: usize,
     },
-    /// One of them is constant, which TLC's worker resolving them after a failure catches and
-    /// reports nothing of, so none is evaluated and the check keeps its verdict
-    Swallowed { constant: String },
+    /// TLC could not resolve the one named `name` before evaluating any, which the thread
+    /// running them handles as `disposition` says
+    Unresolved {
+        name: String,
+        failure: ResolutionFailure,
+        disposition: Disposition,
+    },
 }
 
 /// How TLC's worker walk of the counterexample ended
@@ -256,34 +257,21 @@ impl Finalizers {
         counterexample: Counterexample,
     ) -> R<Postconditions> {
         let count = self.postconditions.len();
-        // TLC refuses a definition startup replaced by its value as it collects them (one
-        // that failed to fold stays a definition)
-        let resolved = match self
-            .postconditions
-            .iter()
-            .position(|(_, op, _)| m.kept(*op))
-        {
-            Some(k) => Resolved::Constant(k),
-            None => Resolved::Definitions,
-        };
         let totals = post.totals();
         let before = m.prints.borrow().len();
-        let mut evaluating = match post.resolve(count, resolved) {
+        // TLC refuses a definition startup replaced by its value as it collects them (one
+        // that failed to fold stays a definition)
+        let resolve = |k: usize| {
+            m.kept(self.postconditions[k].1)
+                .then_some(ResolutionFailure::Constant)
+        };
+        let mut evaluating = match post.resolve(count, resolve) {
             Ok(e) => e,
-            Err(ConstantPostcondition::Raised(k)) => {
-                let (name, _, at) = &self.postconditions[k];
-                return Ok(Postconditions::Ran {
-                    outcomes: vec![PostconditionOutcome {
-                        name: name.clone(),
-                        at: at.clone(),
-                        held: PostconditionHeld::Constant,
-                    }],
-                    prints: 0,
-                });
-            }
-            Err(ConstantPostcondition::Swallowed(k)) => {
-                return Ok(Postconditions::Swallowed {
-                    constant: self.postconditions[k].0.clone(),
+            Err(unresolved) => {
+                return Ok(Postconditions::Unresolved {
+                    name: self.postconditions[unresolved.index()].0.clone(),
+                    failure: unresolved.failure(),
+                    disposition: unresolved.disposition(),
                 });
             }
         };

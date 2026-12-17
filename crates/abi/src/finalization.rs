@@ -414,6 +414,7 @@ impl<'r> InitialShow<'r> {
                 kind: CounterexampleKind::RawStates(1),
                 values: NoValues,
                 postconditions: self.postconditions,
+                executor: Executor::Main(MainEnd::InitialFailure),
                 brand: PhantomData,
             }),
         )
@@ -896,6 +897,7 @@ impl<'r, B: RowSink> LassoDisplay<'r, B> {
                 },
                 values: NoValues,
                 postconditions: l.postconditions,
+                executor: Executor::Liveness,
                 brand: PhantomData,
             });
             return LassoNext::Done(self.rows, witness);
@@ -1006,6 +1008,7 @@ impl<'r> PendingWalk<'r> {
                 kind: CounterexampleKind::RawStates(self.trace.states),
                 values,
                 postconditions: self.postconditions,
+                executor: Executor::Worker,
                 brand: PhantomData,
             }));
         }
@@ -1063,6 +1066,7 @@ impl<'r, C: RowSink> WitnessAliases<'r, C> {
                 kind: CounterexampleKind::Aliased(self.trace.states),
                 values: self.values,
                 postconditions: self.postconditions,
+                executor: Executor::Worker,
                 brand: PhantomData,
             }));
         }
@@ -1152,6 +1156,7 @@ pub struct Counterexample<'r, C> {
     kind: CounterexampleKind,
     values: C,
     postconditions: bool,
+    executor: Executor,
     brand: Brand<'r>,
 }
 
@@ -1166,12 +1171,16 @@ impl<'r, C> Counterexample<'r, C> {
         &self.values
     }
 
+    /// The thread that runs the finalizers over it
+    pub const fn executor(&self) -> Executor {
+        self.executor
+    }
+
     /// The POSTCONDITIONs that read it, where TLC evaluates them after this end
     pub fn postconditions(self, totals: Totals) -> Option<Postconditions<'r, C>> {
         self.postconditions.then_some(Postconditions {
             counterexample: self,
             totals,
-            after: After::Failure,
         })
     }
 }
@@ -1187,57 +1196,185 @@ pub enum WitnessEnd<'r, C> {
 }
 
 // ------------------------------------------------------------------------------------------
-// the POSTCONDITIONs
+// who runs the finalizers
 
-/// Whether the POSTCONDITIONs follow a finished search or a failure, which decides what a
-/// constant one does
+/// The thread TLC runs a check's finalizers on, which decides what an error resolving a cfg
+/// name does ([`Executor::on_resolution_failure`]) and which workers' registers a
+/// POSTCONDITION's `TLCSet` writes ([`Executor::register_slots`]). Only [`SearchEnd`]'s
+/// constructors and [`Postconditions::after_success`] make one
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum After {
-    Success,
-    Failure,
+pub enum Executor {
+    /// The model checker's main thread (`ModelChecker.doInit`, `ModelChecker.modelCheck`)
+    Main(MainEnd),
+    /// The worker that met the failure (`Worker.doPostCondition`), inside `Worker.run`'s
+    /// handler, which swallows an error once the failure is recorded
+    Worker,
+    /// A liveness checker's thread (`LiveWorker.printTrace`), which is no worker of the
+    /// search
+    Liveness,
 }
+
+/// Where the main thread runs the finalizers
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MainEnd {
+    /// The search finished with no failure
+    Finished,
+    /// An initial state failed (`ModelChecker.doInit`)
+    InitialFailure,
+}
+
+/// Which workers' slots a named register write lands in (`TLCGetSet.TLCSet`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slots {
+    /// Every worker's: the writer is no worker (`AbstractChecker.setAllNamedValues`)
+    All,
+    /// The writing worker's own (`IdThread.setNamedRegister`), which with several workers
+    /// is the one the schedule had meet the failure
+    CallerOnly,
+}
+
+/// Why TLC could not resolve a cfg finalizer name as it uses it (`Spec.getPostConditionSpecs`,
+/// `Spec.getAliasSpec`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResolutionFailure {
+    /// The spec defines no such name (TLC's 2229)
+    Undefined,
+    /// Startup replaced the definition by the value it folded to (TLC's 2233)
+    Constant,
+    /// The definition takes arguments (TLC's 2228)
+    Arity,
+}
+
+/// Which cfg field a name is resolved for, which TLC's messages name
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FinalizerField {
+    Postcondition,
+    Alias,
+}
+
+impl ResolutionFailure {
+    /// TLC's error code for it
+    pub const fn code(self) -> u16 {
+        match self {
+            ResolutionFailure::Undefined => 2229,
+            ResolutionFailure::Constant => 2233,
+            ResolutionFailure::Arity => 2228,
+        }
+    }
+
+    /// TLC's message for a name of `field`, as the text before and after the name
+    pub const fn message_parts(self, field: FinalizerField) -> (&'static str, &'static str) {
+        const NOT_DEFINED: &str =
+            " specified in the configuration file\nis not defined in the specification.";
+        match (self, field) {
+            (ResolutionFailure::Undefined, FinalizerField::Postcondition) => {
+                ("The post condition ", NOT_DEFINED)
+            }
+            (ResolutionFailure::Undefined, FinalizerField::Alias) => ("The alias ", NOT_DEFINED),
+            (ResolutionFailure::Constant, FinalizerField::Postcondition) => {
+                ("The post condition ", " cannot be a constant.")
+            }
+            (ResolutionFailure::Constant, FinalizerField::Alias) => {
+                ("The alias ", " cannot be a constant.")
+            }
+            (ResolutionFailure::Arity, FinalizerField::Postcondition) => (
+                "TLC requires post condition not to take any argument, but one was given: ",
+                "",
+            ),
+            (ResolutionFailure::Arity, FinalizerField::Alias) => (
+                "TLC requires alias not to take any argument, but one was given: ",
+                "",
+            ),
+        }
+    }
+}
+
+/// What TLC does once resolving a POSTCONDITION fails, which only the executor decides
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Disposition {
+    /// The worker's handler catches it and reports nothing: the check keeps its verdict and
+    /// no POSTCONDITION is evaluated
+    Swallow,
+    /// `ModelChecker.doInit` reports it while working on the initial state, and TLC exits 151
+    Exit151,
+    /// The liveness checker reports it as an unexpected exception, and TLC exits 1 with no
+    /// totals
+    Exit1,
+    /// The main thread reports it as an unexpected exception, and TLC exits 255
+    Exit255,
+}
+
+impl Executor {
+    /// What an error resolving a cfg finalizer name does on this thread
+    pub const fn on_resolution_failure(self) -> Disposition {
+        match self {
+            Executor::Main(MainEnd::Finished) => Disposition::Exit255,
+            Executor::Main(MainEnd::InitialFailure) => Disposition::Exit151,
+            Executor::Worker => Disposition::Swallow,
+            Executor::Liveness => Disposition::Exit1,
+        }
+    }
+
+    /// Which workers' slots a named register write in a finalizer lands in
+    pub const fn register_slots(self) -> Slots {
+        match self {
+            Executor::Main(MainEnd::Finished | MainEnd::InitialFailure) | Executor::Liveness => {
+                Slots::All
+            }
+            Executor::Worker => Slots::CallerOnly,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// the POSTCONDITIONs
 
 /// The POSTCONDITIONs once the search ended, with what they read
 pub struct Postconditions<'r, C> {
     counterexample: Counterexample<'r, C>,
     totals: Totals,
-    after: After,
 }
 
 impl<'r> Postconditions<'r, NoValues> {
     /// The POSTCONDITIONs after a search that found no failure, which read an empty
-    /// counterexample and `totals`
+    /// counterexample and `totals`, on the main thread
     pub fn after_success(totals: Totals) -> Self {
         Postconditions {
             counterexample: Counterexample {
                 kind: CounterexampleKind::Empty,
                 values: NoValues,
                 postconditions: true,
+                executor: Executor::Main(MainEnd::Finished),
                 brand: PhantomData,
             },
             totals,
-            after: After::Success,
         }
     }
 }
 
-/// How resolving the cfg's POSTCONDITIONs ended
+/// A POSTCONDITION TLC could not resolve, and what its executor does about it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Resolved {
-    /// Each names a definition TLC evaluates
-    Definitions,
-    /// The one at this index is a constant, which TLC refuses before evaluating any
-    Constant(usize),
+pub struct Unresolved {
+    index: usize,
+    failure: ResolutionFailure,
+    disposition: Disposition,
 }
 
-/// What a constant POSTCONDITION does
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ConstantPostcondition {
-    /// TLC reports the error and exits 255 (`The post condition P cannot be a constant.`)
-    Raised(usize),
-    /// The worker that resolves it catches the error and reports nothing, so the check keeps
-    /// its verdict and no POSTCONDITION is evaluated
-    Swallowed(usize),
+impl Unresolved {
+    /// The index of the POSTCONDITION in the cfg's order
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Why it was not resolved
+    pub const fn failure(&self) -> ResolutionFailure {
+        self.failure
+    }
+
+    /// What TLC does about it
+    pub const fn disposition(&self) -> Disposition {
+        self.disposition
+    }
 }
 
 /// The POSTCONDITIONs ready to evaluate, in the cfg's order
@@ -1276,23 +1413,34 @@ impl<'r, C> Postconditions<'r, C> {
         self.totals
     }
 
-    /// TLC resolves the whole list before evaluating any (`Tool.getPostConditionSpecs`): of
-    /// `count`, as `resolved` says
+    /// The thread that runs them
+    pub fn executor(&self) -> Executor {
+        self.counterexample.executor
+    }
+
+    /// TLC resolves the whole list of `count` before evaluating any
+    /// (`Tool.getPostConditionSpecs`), each name as it reaches it: `resolve(k)` resolves the
+    /// one at `k`, and the first that fails ends the resolution as its executor decides
     pub fn resolve(
         self,
         count: usize,
-        resolved: Resolved,
-    ) -> Result<Evaluating<'r, C>, ConstantPostcondition> {
-        match (resolved, self.after) {
-            (Resolved::Definitions, _) => Ok(Evaluating {
-                counterexample: self.counterexample,
-                totals: self.totals,
-                next: 0,
-                count,
-            }),
-            (Resolved::Constant(k), After::Success) => Err(ConstantPostcondition::Raised(k)),
-            (Resolved::Constant(k), After::Failure) => Err(ConstantPostcondition::Swallowed(k)),
+        mut resolve: impl FnMut(usize) -> Option<ResolutionFailure>,
+    ) -> Result<Evaluating<'r, C>, Unresolved> {
+        for index in 0..count {
+            if let Some(failure) = resolve(index) {
+                return Err(Unresolved {
+                    index,
+                    failure,
+                    disposition: self.counterexample.executor.on_resolution_failure(),
+                });
+            }
         }
+        Ok(Evaluating {
+            counterexample: self.counterexample,
+            totals: self.totals,
+            next: 0,
+            count,
+        })
     }
 }
 
@@ -1523,31 +1671,69 @@ mod tests {
         assert_eq!(rows.0, [(0, 1, Some(1)), (1, 0, Some(2))]);
     }
 
+    /// The disposition of a resolution failure on each search end, through the constructors
+    /// that make the end's executor
     #[test]
-    fn a_constant_postcondition_is_refused_before_any_is_evaluated() {
+    fn a_resolution_failure_follows_the_executor_of_each_end() {
         let totals = Totals::Exact(ExactTotals::verified(2, 1, 0, 1));
-        let after = Postconditions::after_success(totals);
+        let constant_at_one = |k| (k == 1).then_some(ResolutionFailure::Constant);
+        let disposition = |post: Postconditions<'_, _>| {
+            post.resolve(2, constant_at_one)
+                .err()
+                .map(|u| (u.index(), u.failure(), u.disposition()))
+        };
         assert_eq!(
-            after.resolve(2, Resolved::Constant(1)).err(),
-            Some(ConstantPostcondition::Raised(1))
+            disposition(Postconditions::after_success(totals)),
+            Some((1, ResolutionFailure::Constant, Disposition::Exit255))
         );
-        let cx = Counterexample::<NoValues> {
-            kind: CounterexampleKind::RawStates(1),
-            values: NoValues,
+        // an initial state's failure, on the main thread
+        let (_, end) = InitialFailure::new(false, true).show().shown(());
+        let WitnessEnd::Ready(cx) = end else {
+            panic!("a counterexample")
+        };
+        assert_eq!(cx.executor(), Executor::Main(MainEnd::InitialFailure));
+        assert_eq!(
+            disposition(cx.postconditions(totals).expect("postconditions follow")),
+            Some((1, ResolutionFailure::Constant, Disposition::Exit151))
+        );
+        // a lasso, on a liveness thread
+        let mut d = Lasso::new(0, 1, LassoClose::Stutter, true)
+            .unwrap()
+            .display(Rows::default());
+        let cx = loop {
+            match d.next() {
+                LassoNext::Show(s) => d = s.shown((0, 0, None)),
+                LassoNext::Done(_, WitnessEnd::Ready(cx)) => break cx,
+                LassoNext::Done(..) => panic!("a counterexample"),
+            }
+        };
+        assert_eq!(
+            disposition(cx.postconditions(totals).expect("postconditions follow")),
+            Some((1, ResolutionFailure::Constant, Disposition::Exit1))
+        );
+        // a worker's failure
+        let walk = PendingWalk {
+            trace: FiniteTrace::new(2, FiniteEnd::Stored).unwrap(),
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias: false,
             postconditions: true,
             brand: PhantomData,
         };
-        let post = cx.postconditions(totals).expect("postconditions follow");
+        let WalkEnd::Done(WitnessEnd::Ready(cx)) = walk.recovered(NoValues) else {
+            panic!("a raw counterexample")
+        };
+        assert_eq!(cx.executor().register_slots(), Slots::CallerOnly);
         assert_eq!(
-            post.resolve(2, Resolved::Constant(1)).err(),
-            Some(ConstantPostcondition::Swallowed(1))
+            disposition(cx.postconditions(totals).expect("postconditions follow")),
+            Some((1, ResolutionFailure::Constant, Disposition::Swallow))
         );
+        assert_eq!(Executor::Liveness.register_slots(), Slots::All);
     }
 
     #[test]
     fn postconditions_stop_at_the_first_that_does_not_hold() {
         let totals = Totals::Unavailable(TotalsUnavailable::ParallelStop);
-        let Ok(e) = Postconditions::after_success(totals).resolve(3, Resolved::Definitions) else {
+        let Ok(e) = Postconditions::after_success(totals).resolve(3, |_| None) else {
             panic!("definitions")
         };
         assert_eq!(e.current(), Some(0));

@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use warpspec_abi::RaisedKind;
+use warpspec_abi::finalization::{Disposition, ResolutionFailure};
 use warpspec_interp::{
     FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
     Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -301,7 +302,14 @@ fn a_constant_postcondition_is_refused_as_tlc_refuses_it() {
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .expect("a report");
-    assert_eq!(ran(&r), [("Post", &PostconditionHeld::Constant)]);
+    assert_eq!(
+        r.finalized.postconditions,
+        Postconditions::Unresolved {
+            name: "Post".into(),
+            failure: ResolutionFailure::Constant,
+            disposition: Disposition::Exit255,
+        }
+    );
 }
 
 #[test]

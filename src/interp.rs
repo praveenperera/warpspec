@@ -2399,8 +2399,7 @@ fn apply_finalized(
         }
         _ => Vec::new(),
     };
-    crate::postcondition::apply_interpreted(&finalized.postconditions, printed, report, v);
-    Ok(())
+    crate::postcondition::apply_interpreted(&finalized.postconditions, printed, report, v)
 }
 
 #[cfg(test)]
