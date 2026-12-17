@@ -628,3 +628,27 @@ fn a_workers_postcondition_reads_totals_only_on_one_worker() {
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
+
+/// Inside ENABLED an ALIAS reads the next state's level as 1, as the search does (TLC's
+/// `AliasEnabledLevel`: `en = TRUE`, `en2 = FALSE` on every state)
+#[test]
+fn enabled_in_an_alias_reads_the_next_level_as_one() {
+    let r = check(
+        "AliasEnabledLevel",
+        "Init == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 2\n\
+         A == [x |-> x, lvl |-> TLCGet(\"level\"), \
+         en |-> ENABLED (Next /\\ TLCGet(\"level\")' = 1), \
+         en2 |-> ENABLED (Next /\\ TLCGet(\"level\")' = TLCGet(\"level\") + 1)]",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        rows(&r),
+        (1..=3)
+            .map(|k| format!(
+                "/\\ x = {}\n/\\ lvl = {k}\n/\\ en = TRUE\n/\\ en2 = FALSE",
+                k - 1
+            ))
+            .collect::<Vec<_>>()
+    );
+}

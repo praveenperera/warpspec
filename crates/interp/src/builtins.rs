@@ -271,6 +271,18 @@ impl Machine<'_> {
         }
     }
 
+    /// The level `TLCGet("level")` reads: the state's, primed the next state's, which
+    /// defaults to `level + 1` and which ENABLED (1) and action composition override. An
+    /// ALIAS runs at the levels of the trace state it shows, and a POSTCONDITION, evaluated
+    /// on no state, reads 0
+    fn frame_level(&self, cx: &Ctx) -> u64 {
+        match &*self.context() {
+            Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
+            Context::Running | Context::Alias(_) => self.level.get(),
+            Context::Postcondition(_) => 0,
+        }
+    }
+
     /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on the
     /// copies its thread writes, and one the search makes once Init's states were checked
     /// lands only on the worker that took the step
@@ -1024,18 +1036,8 @@ impl<'p> Machine<'p> {
                         Fault::eval(format!("TLCGet({name}) was undefined."))
                     })
                 }
-                // primed, it is the level of the next state (`s1`), which defaults to `level + 1`
-                // and is overridden inside ENABLED (1) and action composition (`\cdot`)
-                // an ALIAS reads the levels of the trace state it shows, and a POSTCONDITION,
-                // evaluated on no state, reads 0
                 Value::Str(s) if s.as_str() == "level" => {
-                    let level = match &*self.context() {
-                        Context::Running if cx.primed => self.next_state_level(),
-                        Context::Running => self.level.get(),
-                        Context::Alias(f) if cx.primed => f.successor_level,
-                        Context::Alias(f) => f.level,
-                        Context::Postcondition(_) => 0,
-                    };
+                    let level = self.frame_level(cx);
                     int(i64::try_from(level).unwrap_or(i64::MAX), || {
                         "the value of TLCGet(\"level\")".to_string()
                     })

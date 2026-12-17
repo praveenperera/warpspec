@@ -522,20 +522,22 @@ fn alias_on(
     };
     let frame = Frame {
         trace,
-        level: k as u64 + 1,
-        successor_level: paired as u64 + 1,
         lookup_raised: Cell::new(false),
     };
+    // the state's level, and that of the state TLC pairs it with as its successor
+    let (level, successor) = (k as u64 + 1, paired as u64 + 1);
     let cx = Ctx {
         cur: St::Full(state),
         next: St::Full(next),
         primed: false,
         enabled: false,
     };
-    let (r, lookup_raised) = m.in_context(Context::Alias(frame), || {
-        let r = m.call_global(op, &[], &None, &cx);
-        let raised = matches!(&*m.context(), Context::Alias(f) if f.lookup_raised.get());
-        (r, raised)
+    let (r, lookup_raised) = m.with_levels(level, Some(successor), || {
+        m.in_context(Context::Alias(frame), || {
+            let r = m.call_global(op, &[], &None, &cx);
+            let raised = matches!(&*m.context(), Context::Alias(f) if f.lookup_raised.get());
+            (r, raised)
+        })
     });
     match r {
         Ok(v) => Ok(AliasValue::Value(v)),

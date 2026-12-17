@@ -35,15 +35,12 @@ pub(crate) enum TraceBinding {
     Lookup(Result<Vec<Value>, &'static str>),
 }
 
-/// The state an ALIAS is evaluated on, within the trace TLC shows
+/// The state an ALIAS is evaluated on, within the trace TLC shows. Its level and its
+/// successor's are the machine's own levels while the ALIAS runs, so ENABLED and action
+/// composition override them there as they do in the search
 pub(crate) struct Frame {
     /// What `Trace` reads
     pub(crate) trace: TraceBinding,
-    /// The state's level, which `TLCGet("level")` reads
-    pub(crate) level: u64,
-    /// The level of the state TLC pairs it with as its successor, which `TLCGet("level")'`
-    /// reads
-    pub(crate) successor_level: u64,
     /// Whether TLC's own lookup for `Trace` raised, an error TLC's ALIAS evaluation catches
     pub(crate) lookup_raised: Cell<bool>,
 }
