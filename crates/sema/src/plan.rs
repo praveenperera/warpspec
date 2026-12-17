@@ -81,9 +81,34 @@ pub struct CheckPlan {
 pub struct CfgOp {
     /// The name the cfg gives
     pub name: String,
-    /// The parameterless definition it names, through the cfg's replacements; none where
-    /// nothing defines it so
-    pub op: Option<OpId>,
+    /// What the name stands for, through the cfg's replacements
+    pub target: CfgTarget,
+}
+
+impl CfgOp {
+    /// The parameterless definition the name stands for, none where it stands for no such
+    /// definition
+    pub fn op(&self) -> Option<OpId> {
+        match self.target {
+            CfgTarget::Definition(id) => Some(id),
+            CfgTarget::Undefined | CfgTarget::Parameterized | CfgTarget::Unclassified => None,
+        }
+    }
+}
+
+/// What a name the cfg gives a finalizer stands for, as TLC's lookup of it finds it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfgTarget {
+    /// A definition without parameters
+    Definition(OpId),
+    /// Nothing the spec declares or defines
+    Undefined,
+    /// A definition that takes arguments
+    Parameterized,
+    /// A declared constant or variable, a name two modules define, one hidden from the spec or
+    /// one the cfg replaces by what defines nothing, which TLC looks up in ways the loader does
+    /// not model
+    Unclassified,
 }
 
 /// TLC's startup (`SpecProcessor.processConstantDefns`) as an engine follows it. TLC walks

@@ -1327,6 +1327,18 @@ impl Executor {
 }
 
 // ------------------------------------------------------------------------------------------
+// the ALIAS
+
+/// What an ALIAS gave on one state (`Tool.evalAlias`): its value, or the message of the error
+/// TLC caught evaluating or resolving it, which TLC shows and keeps in an `_ALIASEvalError`
+/// field beside the state's variables rather than stopping
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AliasRow<V, M> {
+    Shown(V),
+    EvalError(M),
+}
+
+// ------------------------------------------------------------------------------------------
 // the POSTCONDITIONs
 
 /// The POSTCONDITIONs once the search ended, with what they read
@@ -1420,28 +1432,37 @@ impl<'r, C> Postconditions<'r, C> {
 
     /// TLC resolves the whole list of `count` before evaluating any
     /// (`Tool.getPostConditionSpecs`), each name as it reaches it: `resolve(k)` resolves the
-    /// one at `k`, and the first that fails ends the resolution as its executor decides
-    pub fn resolve(
+    /// one at `k`, and the first that fails ends the resolution as its executor decides. An
+    /// `Err` from `resolve` is the engine's own, which ends it with nothing resolved
+    pub fn resolve<E>(
         self,
         count: usize,
-        mut resolve: impl FnMut(usize) -> Option<ResolutionFailure>,
-    ) -> Result<Evaluating<'r, C>, Unresolved> {
+        mut resolve: impl FnMut(usize) -> Result<Option<ResolutionFailure>, E>,
+    ) -> Result<Resolved<'r, C>, E> {
         for index in 0..count {
-            if let Some(failure) = resolve(index) {
-                return Err(Unresolved {
+            if let Some(failure) = resolve(index)? {
+                return Ok(Resolved::Unresolved(Unresolved {
                     index,
                     failure,
                     disposition: self.counterexample.executor.on_resolution_failure(),
-                });
+                }));
             }
         }
-        Ok(Evaluating {
+        Ok(Resolved::Evaluating(Evaluating {
             counterexample: self.counterexample,
             totals: self.totals,
             next: 0,
             count,
-        })
+        }))
     }
+}
+
+/// How resolving the cfg's POSTCONDITIONs ended
+pub enum Resolved<'r, C> {
+    /// Every name stands for a definition, evaluated next in the cfg's order
+    Evaluating(Evaluating<'r, C>),
+    /// One did not resolve, and none is evaluated
+    Unresolved(Unresolved),
 }
 
 impl<'r, C> Evaluating<'r, C> {
@@ -1676,11 +1697,10 @@ mod tests {
     #[test]
     fn a_resolution_failure_follows_the_executor_of_each_end() {
         let totals = Totals::Exact(ExactTotals::verified(2, 1, 0, 1));
-        let constant_at_one = |k| (k == 1).then_some(ResolutionFailure::Constant);
-        let disposition = |post: Postconditions<'_, _>| {
-            post.resolve(2, constant_at_one)
-                .err()
-                .map(|u| (u.index(), u.failure(), u.disposition()))
+        let constant_at_one = |k| Ok::<_, ()>((k == 1).then_some(ResolutionFailure::Constant));
+        let disposition = |post: Postconditions<'_, _>| match post.resolve(2, constant_at_one) {
+            Ok(Resolved::Unresolved(u)) => Some((u.index(), u.failure(), u.disposition())),
+            Ok(Resolved::Evaluating(_)) | Err(()) => None,
         };
         assert_eq!(
             disposition(Postconditions::after_success(totals)),
@@ -1733,7 +1753,9 @@ mod tests {
     #[test]
     fn postconditions_stop_at_the_first_that_does_not_hold() {
         let totals = Totals::Unavailable(TotalsUnavailable::ParallelStop);
-        let Ok(e) = Postconditions::after_success(totals).resolve(3, |_| None) else {
+        let Ok(Resolved::Evaluating(e)) =
+            Postconditions::after_success(totals).resolve(3, |_| Ok::<_, ()>(None))
+        else {
             panic!("definitions")
         };
         assert_eq!(e.current(), Some(0));

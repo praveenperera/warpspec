@@ -430,7 +430,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let mut roots = Vec::new();
         for root in plan.alias.iter().chain(&plan.postconditions) {
             // a name the cfg gives that defines nothing proves nothing
-            roots.push(&prog.hir.ops[root.op?].body);
+            roots.push(&prog.hir.ops[root.op()?].body);
         }
         roots.extend(plan.init.iter());
         roots.push(&plan.next);
@@ -453,7 +453,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         }
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
-        let finalizing = Finalizers::of(&self.m)?.map(Finalizing::new);
+        let finalizing = Finalizers::of(prog).map(Finalizing::new);
         let r = search_started(
             &self.m,
             prog,

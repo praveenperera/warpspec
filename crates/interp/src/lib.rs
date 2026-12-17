@@ -80,7 +80,8 @@ pub use diag::{
 };
 pub use eval::Draws;
 pub use finalize::{
-    DisplayRow, Finalized, PostconditionHeld, PostconditionOutcome, Postconditions, WitnessOutcome,
+    DisplayRow, Finalized, FinalizerDef, FoldEvidence, PostconditionHeld, PostconditionOutcome,
+    Postconditions, WitnessOutcome,
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{

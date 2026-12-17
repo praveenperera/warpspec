@@ -45,7 +45,8 @@ use warpspec_sema::hir::{
     Ops, VarId,
 };
 use warpspec_sema::plan::{
-    CfgOp, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep, SubstituteFailure,
+    CfgOp, CfgTarget, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep,
+    SubstituteFailure,
 };
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
@@ -2286,6 +2287,25 @@ impl<'a> Loader<'a> {
     }
 
     /// The definition the cfg names `n`, which is never another module's LOCAL one
+    /// What the name `n` a cfg finalizer field gives stands for, as TLC's lookup finds it
+    fn cfg_target(&self, n: &str) -> CfgTarget {
+        if let Some((id, d)) = self.cfg_def(n) {
+            return match d.params.is_empty() {
+                true => CfgTarget::Definition(id),
+                false => CfgTarget::Parameterized,
+            };
+        }
+        let known = self.hidden.contains(n)
+            || self.consts.contains_key(n)
+            || self.ambiguous.contains_key(n)
+            || self.replace.contains_key(n)
+            || self.var_names.iter().any(|v| v == n);
+        match known {
+            true => CfgTarget::Unclassified,
+            false => CfgTarget::Undefined,
+        }
+    }
+
     fn cfg_def(&self, n: &str) -> Option<(OpId, &Arc<Def>)> {
         if self.hidden.contains(n) {
             return None;
@@ -3830,17 +3850,14 @@ impl<'a> Loader<'a> {
         // reports the alias error in `_ALIASEvalError` on each state (handled by the ALIAS pass).
         let cfg_op = |n: &cfg::Name| CfgOp {
             name: n.as_str().to_string(),
-            op: self
-                .cfg_def(n.as_str())
-                .filter(|(_, d)| d.params.is_empty())
-                .map(|(id, _)| id),
+            target: self.cfg_target(n.as_str()),
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
         let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
         let postcondition_locations = postconditions
             .iter()
             .map(|c| {
-                let (m, n) = self.origins.get(c.op?.index())?;
+                let (m, n) = self.origins.get(c.op()?.index())?;
                 lower::body_location(self.parsed.get(m)?, n)
             })
             .collect();
@@ -3848,7 +3865,7 @@ impl<'a> Loader<'a> {
         let finalizer_roots: Vec<OpId> = alias
             .iter()
             .chain(&postconditions)
-            .filter_map(|c| c.op)
+            .filter_map(CfgOp::op)
             .collect();
         if init.as_ref().is_some_and(|i| level(i) > Level::State) {
             return Err(unsupported(
@@ -4094,7 +4111,8 @@ impl<'a> Loader<'a> {
                 .any(calls_runtime);
         // the check runs the cfg's ALIAS and POSTCONDITIONs itself, in TLC's order, where its
         // caller leaves them to it and its search stops at its first failure
-        let finalizes = !finalizer_roots.is_empty()
+        // a name that defines nothing is still TLC's to look up, as it uses it
+        let finalizes = (alias.is_some() || !postconditions.is_empty())
             && !opts.continue_search
             // TLC checks the `_POSSIBLE` predicates before the POSTCONDITIONs, in the caller's
             // finalizer

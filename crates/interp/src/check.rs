@@ -1188,7 +1188,7 @@ fn run_with<'a, F: FnMut(Progress)>(
 ) -> Result<(Found, Option<Finalized>), Stop> {
     let start = Instant::now();
     let finalizers = match prog.finalizes {
-        true => Finalizers::of(m)?,
+        true => Finalizers::of(prog),
         false => None,
     };
     let failed = |verdict, under_symmetry| {

@@ -380,3 +380,189 @@ fn all_named_reads_each_workers_register_as_tlc_does() {
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
+
+/// A passing check never looks its ALIAS up, so a name that defines nothing or a definition
+/// with parameters passes (TLC's `PassMissingAlias` and `PassParamAlias`: exit 0)
+#[test]
+fn a_passing_check_never_looks_its_alias_up() {
+    for (name, cfg) in [
+        ("PassMissingAlias", "INIT Init\nNEXT Next\nALIAS Missing\n"),
+        ("PassParamAlias", "INIT Init\nNEXT Next\nALIAS A\n"),
+    ] {
+        let r = check(
+            name,
+            "Init == x = 0\nNext == UNCHANGED x\nA(p) == [x |-> x]",
+            cfg,
+        )
+        .expect("a report");
+        assert_eq!(r.report.verdict, Verdict::Passed, "{name}");
+        assert_eq!(r.finalized.alias, None, "{name}");
+    }
+}
+
+/// A constant-level POSTCONDITION whose fold at startup raised stays a definition, which TLC
+/// evaluates and reports failing (`FailingConstPost`: exit 10), even after a worker's failure
+/// (`FailingConstPostW`: the error, then exit 12)
+#[test]
+fn a_postcondition_whose_fold_raised_is_evaluated() {
+    let failed = PostconditionHeld::Failed {
+        message: "The second argument of \\div is 0.".into(),
+        raised: RaisedKind::Module,
+    };
+    let r = check(
+        "FailingConstPost",
+        "Init == x = 0\nNext == UNCHANGED x\nPost == 1 \\div 0 = 0",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(r.report.verdict, Verdict::Passed);
+    assert_eq!(ran(&r), [("Post", &failed)]);
+    let r = check(
+        "FailingConstPostW",
+        "Init == x = 0\nNext == x' = x + 1\nInv == x < 2\nPost == 1 \\div 0 = 0",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        r.report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(ran(&r), [("Post", &failed)]);
+}
+
+/// An ALIAS TLC cannot resolve or evaluate on a state shows the state with the error in an
+/// `_ALIASEvalError` field, and the counterexample keeps that record (`ConstAlias`,
+/// `FailMissingAlias`, `FailingConstAlias`)
+#[test]
+fn an_alias_that_fails_shows_its_error_beside_the_state() {
+    const BODY: &str = "Init == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 0";
+    let cfg = |alias: &str| format!("INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS {alias}\n");
+    let shown = |error: &str| {
+        [0, 1]
+            .map(|x| format!("/\\ x = {x}\n/\\ _ALIASEvalError = \"{error}\""))
+            .to_vec()
+    };
+    let r = check(
+        "ConstAlias",
+        &format!(
+            "{BODY}\nA == [z |-> 1, a |-> 2]\n\
+             Post == ToTrace(CounterExample)[1] = [z |-> 1, a |-> 2]"
+        ),
+        &format!("{}POSTCONDITION Post\n", cfg("A")),
+    )
+    .expect("a report");
+    assert_eq!(rows(&r), shown("The alias A cannot be a constant."));
+    assert_eq!(ran(&r), [("Post", &PostconditionHeld::False)]);
+    let r = check("FailMissingAlias", BODY, &cfg("Missing")).expect("a report");
+    assert_eq!(
+        rows(&r),
+        shown(
+            "The alias Missing specified in the configuration file\\nis not defined in the \
+             specification."
+        )
+    );
+    let r = check(
+        "FailingConstAlias",
+        &format!("{BODY}\nA == [z |-> 1 \\div 0]"),
+        &cfg("A"),
+    )
+    .expect("a report");
+    assert_eq!(rows(&r), shown("The second argument of \\\\div is 0."));
+}
+
+/// A POSTCONDITION TLC cannot resolve ends the check as the thread running it decides: the
+/// main thread after a clean finish exits 255 (`PassMissingPost`), after an initial state's
+/// failure 151 (`InitConstPost`), a liveness thread exits 1 (`LassoConstPost`), and a
+/// failing worker swallows it (`WorkerConstPost`, `DeadConstPost`)
+#[test]
+fn an_unresolved_postcondition_ends_as_its_thread_decides() {
+    let unresolved = |r: &FinalReport| match &r.finalized.postconditions {
+        Postconditions::Unresolved {
+            failure,
+            disposition,
+            ..
+        } => (*failure, *disposition),
+        other => panic!("an unresolved POSTCONDITION, not {other:?}"),
+    };
+    let r = check(
+        "PassMissingPost",
+        "Init == x = 0\nNext == UNCHANGED x",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Missing\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        unresolved(&r),
+        (ResolutionFailure::Undefined, Disposition::Exit255)
+    );
+    let r = check(
+        "InitConstPost",
+        "Init == x = 0\nNext == x' = x\nInv == x # 0\nPost == TRUE",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        unresolved(&r),
+        (ResolutionFailure::Constant, Disposition::Exit151)
+    );
+    let r = check(
+        "LassoConstPost",
+        "Init == x = 0\nNext == x' = x\nLive == <>(x = 1)\nPost == TRUE",
+        "INIT Init\nNEXT Next\nPROPERTY Live\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        unresolved(&r),
+        (ResolutionFailure::Constant, Disposition::Exit1)
+    );
+    for (name, cfg) in [
+        (
+            "WorkerConstPost",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+        ),
+        (
+            "DeadConstPost",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        ),
+    ] {
+        let r = check(
+            name,
+            "Init == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == x < 2\nPost == TRUE",
+            cfg,
+        )
+        .expect("a report");
+        assert_eq!(
+            unresolved(&r),
+            (ResolutionFailure::Constant, Disposition::Swallow),
+            "{name}"
+        );
+    }
+}
+
+/// A Next error on a state that generated no successor yet is checked for a deadlock too, and
+/// the failing worker runs the POSTCONDITIONs (`NextErrDeadPost` prints from one), so it looks
+/// a missing one up and swallows the error, printing nothing (`NextErrMissingPost`: exit 255
+/// for the Next error alone)
+#[test]
+fn a_next_error_swallows_a_missing_postcondition() {
+    let r = check(
+        "NextErrMissingPost",
+        "Init == x = 0\nNext == x' = 1 \\div x\nA == [x |-> x]",
+        "INIT Init\nNEXT Next\nALIAS A\nPOSTCONDITION Missing\n",
+    )
+    .expect("a report");
+    assert!(
+        matches!(r.report.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.report.verdict
+    );
+    assert_eq!(
+        r.finalized.postconditions,
+        Postconditions::Unresolved {
+            name: "Missing".into(),
+            failure: ResolutionFailure::Undefined,
+            disposition: Disposition::Swallow,
+        }
+    );
+}
