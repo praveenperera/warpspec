@@ -784,6 +784,28 @@ impl RecoveryPlan {
         }
     }
 
+    /// The failure TLC's printer meets on a pass with `evidence`: the first step that fails
+    /// like TLC, where a successor no action gives again is the null successor TLC's printer
+    /// raises on for an initial parent rather than the exit it takes otherwise
+    pub const fn printer_failure(&self, evidence: PassEvidence) -> Option<RecoveryFailureKind> {
+        let steps = [
+            (RecoveryPhase::PrefixRecovery, evidence.prefix),
+            (RecoveryPhase::LastStateRecovery, evidence.last_state),
+            (RecoveryPhase::FinalActionRebuild, evidence.final_step),
+        ];
+        let mut i = 0;
+        while i < steps.len() {
+            if let (phase, StepEvidence::FailsLikeTlc(kind)) = steps[i] {
+                return Some(match kind {
+                    RecoveryFailureKind::NoMatchingTransition => self.exhausted_actions(phase),
+                    other => other,
+                });
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Whether `kind` can happen in `phase` under this plan: a pruned twin only where TLC
     /// matches by fingerprint, under the feature that aliases fingerprints, with a constraint
     /// that prunes, and a miss on the initial state only where TLC recovers it

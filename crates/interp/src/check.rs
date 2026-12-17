@@ -5985,7 +5985,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut made = (0, 0);
         let printed = match printer {
             Some(mut printer) => {
-                if let Some(kind) = fails_like_tlc(&first) {
+                if let Some(kind) = plan.printer_failure(first) {
                     printer.failed(kind)?;
                 }
                 made = printer.made();
@@ -6041,9 +6041,13 @@ impl<'m, 'p> Search<'m, 'p> {
                                 }
                                 WalkEnd::Done(end) => end,
                             },
-                            Some(kind @ tr::RecoveryFailureKind::EvalFault(_)) => {
-                                pending.failed(kind)
-                            }
+                            // the walk's own error, or a step no action gives again, leaves
+                            // the worker with no counterexample, as TLC's does
+                            Some(
+                                kind @ (tr::RecoveryFailureKind::EvalFault(_)
+                                | tr::RecoveryFailureKind::NoMatchingTransition
+                                | tr::RecoveryFailureKind::NullSuccessor),
+                            ) => pending.failed(kind),
                             Some(kind) => {
                                 return Err(recovery(&format!(
                                     "a worker's walk of the counterexample that fails ({kind:?})"

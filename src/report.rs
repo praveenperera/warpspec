@@ -134,7 +134,7 @@ impl Rebuild {
             crate::outcome::TraceRebuild::NullSuccessor
             | crate::outcome::TraceRebuild::RecoveredNull => (
                 "java.lang.NullPointerException",
-                r#"Cannot read field "state" because "currentStateInfo" is null"#,
+                r#"Cannot read field "state" because "current" is null"#,
             ),
             crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Assert) => (
                 "tlc2.tool.EvalException",
