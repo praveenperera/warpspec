@@ -746,6 +746,8 @@ impl Finalizers {
             None => raw_row(m, state)?,
         };
         let (row, witness) = show.shown(row);
+        // TLC shows the state inside its error, after the ALIAS printed
+        self.emit(m, OutputEvent::Header);
         self.emit(m, OutputEvent::Row);
         self.after_witness(m, Some(Rows(vec![row])), witness, states, counts)
     }
@@ -765,9 +767,13 @@ impl Finalizers {
                 LassoNext::Show(pending) => {
                     let row = self.row(m, pending.request(), states)?;
                     display = pending.shown(row);
-                    self.emit(m, OutputEvent::Row);
                 }
+                // TLC's liveness printer evaluates every row before it prints its error
                 LassoNext::Done(rows, witness) => {
+                    self.emit(m, OutputEvent::Header);
+                    for _ in &rows.0 {
+                        self.emit(m, OutputEvent::Row);
+                    }
                     return self.after_witness(m, Some(rows), witness, states, counts);
                 }
             }
@@ -854,6 +860,8 @@ impl<'f, 'p> Printer<'f, 'p> {
         display: Display<'p, Rows>,
     ) -> R<Self> {
         finalizers.begin(m);
+        // a worker prints its error before it recovers the trace
+        finalizers.emit(m, OutputEvent::Header);
         let mut printer = Printer {
             finalizers,
             states,

@@ -167,10 +167,12 @@ impl Rebuild {
 }
 
 /// What the interpreter's finalizers printed, read off their transcript in TLC's order: the
-/// lines before each state the printer showed, before the printer's error, after the trace
-/// before the checks, and those the checks printed
+/// lines before the error header, before each state the printer showed, before the printer's
+/// error, after the trace before the checks, and those the checks printed
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FinalOutput {
+    /// The lines printed before TLC's error header: an initial state's or a lasso's ALIAS
+    pub(crate) before_header: Vec<String>,
     /// The lines printed before each state of the trace, the state's ALIAS's last
     pub(crate) rows: Vec<Vec<String>>,
     /// The lines printed after the last state shown, before the printer's error
@@ -198,6 +200,7 @@ impl FinalOutput {
                         false => pending.extend(lines),
                     }
                 }
+                OutputEvent::Header => out.before_header = std::mem::take(&mut pending),
                 OutputEvent::Row => out.rows.push(std::mem::take(&mut pending)),
                 OutputEvent::Interrupted => {
                     out.interrupted = std::mem::take(&mut pending);
@@ -212,9 +215,9 @@ impl FinalOutput {
 
     /// The lines printed before any check, in order
     pub(crate) fn before_checks(&self) -> impl Iterator<Item = &String> {
-        self.rows
+        self.before_header
             .iter()
-            .flatten()
+            .chain(self.rows.iter().flatten())
             .chain(&self.interrupted)
             .chain(&self.walk)
     }

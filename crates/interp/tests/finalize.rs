@@ -85,7 +85,8 @@ fn prints(r: &FinalReport) -> Vec<String> {
         .iter()
         .filter_map(|e| match e {
             OutputEvent::Print(p) => Some(p),
-            OutputEvent::Row
+            OutputEvent::Header
+            | OutputEvent::Row
             | OutputEvent::Interrupted
             | OutputEvent::Checking
             | OutputEvent::Checked => None,
@@ -106,6 +107,7 @@ fn transcript(r: &FinalReport) -> Vec<String> {
         .iter()
         .map(|e| match e {
             OutputEvent::Print(p) => format!("P:{}", p.join("  ")),
+            OutputEvent::Header => "Header".into(),
             OutputEvent::Row => "Row".into(),
             OutputEvent::Interrupted => "Interrupted".into(),
             OutputEvent::Checking => "Checking".into(),
@@ -267,6 +269,7 @@ fn the_witness_pass_evaluates_the_alias_again_after_the_display() {
     assert_eq!(
         transcript(&r),
         [
+            "Header",
             "P:\"A\"  0",
             "Row",
             "P:\"A\"  1",
@@ -399,7 +402,8 @@ fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
         .flat_map(|f| f.transcript.events())
         .filter_map(|e| match e {
             OutputEvent::Print(p) => Some(p),
-            OutputEvent::Row
+            OutputEvent::Header
+            | OutputEvent::Row
             | OutputEvent::Interrupted
             | OutputEvent::Checking
             | OutputEvent::Checked => None,
@@ -706,5 +710,38 @@ fn enabled_in_an_alias_reads_the_next_level_as_one() {
                 k - 1
             ))
             .collect::<Vec<_>>()
+    );
+}
+
+/// TLC's liveness printer evaluates the ALIAS on every state of the lasso, printing what it
+/// prints, before its error and the states
+#[test]
+fn a_lasso_evaluates_every_alias_before_its_error() {
+    let r = check(
+        "LassoAliasPrint",
+        "Init == x = 0\nNext == x' = (x + 1) % 3\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+         Prop == <>(x = 9)\nShow == [x |-> x, p |-> Print(<<\"alias\", x>>, TRUE)]",
+        "SPECIFICATION Spec\nALIAS Show\nPROPERTY Prop\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        transcript(&r),
+        [
+            "P:<<\"alias\", 0>>  TRUE",
+            "P:<<\"alias\", 1>>  TRUE",
+            "P:<<\"alias\", 2>>  TRUE",
+            "Header",
+            "Row",
+            "Row",
+            "Row"
+        ]
+    );
+    assert_eq!(
+        rows(&r),
+        [
+            "/\\ x = 0\n/\\ p = TRUE",
+            "/\\ x = 1\n/\\ p = TRUE",
+            "/\\ x = 2\n/\\ p = TRUE"
+        ]
     );
 }

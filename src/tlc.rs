@@ -2494,6 +2494,11 @@ fn failure(
         error_state_only,
         finalized,
     } = trace;
+    // what the finalizers printed before TLC's error header
+    if let Some(f) = finalized {
+        out.0
+            .extend(f.before_header.iter().cloned().map(Line::Output));
+    }
     // what the finalizers printed before each state the printer showed, in its order
     let mut before_rows = finalized
         .map(|f| f.rows.as_slice())
@@ -2531,8 +2536,6 @@ fn failure(
             _ => None,
         }) {
             Some(vars) => {
-                // its ALIAS printed as TLC showed the state, inside the message
-                printed_before_row(out);
                 out.push(error(
                     2107,
                     format!("Invariant {property} is violated by the initial state:\n{vars}{end}"),
@@ -2560,7 +2563,6 @@ fn failure(
             }
         }
         Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => {
-            printed_before_row(out);
             out.push(error(
                 2108,
                 match initial {

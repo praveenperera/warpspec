@@ -1396,6 +1396,10 @@ pub enum AliasRow<V, M> {
 pub enum OutputEvent<P> {
     /// One `Print` or `PrintT`, from the recovery, an ALIAS or a check
     Print(P),
+    /// TLC printed the failure's error header. Its worker prints it before the trace's first
+    /// recovery, while an initial state's failure and a liveness counterexample evaluate the
+    /// ALIAS on every state they show before it
+    Header,
     /// The printer showed the next state of the trace, after the prints its ALIAS made
     Row,
     /// The printer stopped on the error it prints there, before the worker's walk

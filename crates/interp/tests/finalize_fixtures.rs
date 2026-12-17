@@ -41,7 +41,10 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
         match e {
             OutputEvent::Print(p) => order.push(format!("P:{}", first(p))),
             OutputEvent::Row => order.push("S".into()),
-            OutputEvent::Interrupted | OutputEvent::Checking | OutputEvent::Checked => {}
+            OutputEvent::Header
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => {}
         }
     }
     let prints = order
