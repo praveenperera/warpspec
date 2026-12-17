@@ -1787,6 +1787,15 @@ fn run(
                 ),
             );
         }
+        // the stop keeps what startup printed, as TLC printed it before any search
+        (Err(warpspec_interp::Stop::UnsupportedAfterStartup { why, startup }), Use::Only) => {
+            startup_first(report, &startup, startup.len());
+            return Err(
+                Stop::unsupported(format!("unsupported by the interpreter: {why}")).with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ),
+            );
+        }
         (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
     };
     // what the check's own ALIAS and POSTCONDITIONs did, which nothing after it runs again

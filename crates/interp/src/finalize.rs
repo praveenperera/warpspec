@@ -29,7 +29,7 @@ use warpspec_value::TlcException;
 
 use warpspec_abi::check_order::CheckMode;
 
-use crate::check::{Ending, Raised, Stats, Stop, Verdict, stop};
+use crate::check::{Ending, Raised, Stats, Stop, Verdict, after_startup, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Context, Counterexample, Final, Frame, TraceBinding};
@@ -101,6 +101,9 @@ pub enum PostconditionHeld {
         message: String,
         raised: RaisedKind,
     },
+    /// The interpreter cannot evaluate it as TLC does, for this reason, so the check has no
+    /// answer and evaluates none after it
+    Refused(String),
 }
 
 /// Whether and how TLC ran the POSTCONDITIONs
@@ -526,7 +529,12 @@ impl Finalizers {
                         }
                     )));
                 }
-                Err(f) if f.is_refusal() => return Err(f),
+                // what follows is TLC's only if this one held, which is not known; a deadline
+                // that passed stops the check for its limit instead
+                Err(f) if f.is_refusal() && !m.expired() => {
+                    out.push(outcome(PostconditionHeld::Refused(f.message().to_string())));
+                    break;
+                }
                 Err(f) => {
                     let Some(raised) = Raised::of(&f).and_then(Raised::kind) else {
                         return Err(f);
@@ -967,8 +975,18 @@ impl<'f, 'p> Printer<'f, 'p> {
 
 /// TLC's finalizers that follow the search's end: the ALIAS on a temporal property's lasso
 /// and the POSTCONDITIONs after it, or after a search that found no failure, reading the
-/// search's totals. A failure's finalizers already ran where its trace was printed
+/// search's totals. A failure's finalizers already ran where its trace was printed, and a
+/// refusal of any of them keeps what startup printed
 pub(crate) fn finish_search(
+    m: &Machine<'_>,
+    verdict: &Verdict,
+    stats: &Stats,
+    ending: Ending,
+) -> Result<Finalized, Stop> {
+    finalize_ending(m, verdict, stats, ending).map_err(|e| after_startup(m, e))
+}
+
+fn finalize_ending(
     m: &Machine<'_>,
     verdict: &Verdict,
     stats: &Stats,

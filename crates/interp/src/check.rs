@@ -635,6 +635,13 @@ pub enum Stop {
     MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
+    /// The search, its finalizers or their writes need what the interpreter does not
+    /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
+    /// printed it
+    UnsupportedAfterStartup {
+        why: String,
+        startup: Vec<Vec<String>>,
+    },
     /// SANY rejects the spec, with its messages
     Spec(String),
     /// The cfg does not parse, or names what the spec does not define
@@ -667,6 +674,7 @@ impl Stop {
             | Stop::Spec(m)
             | Stop::Config(m)
             | Stop::Memory(m) => m,
+            Stop::UnsupportedAfterStartup { why, .. } => why,
             Stop::TableFull(_) => "table full",
         }
     }
@@ -1012,8 +1020,9 @@ pub(crate) fn conclude<T>(
         .iter()
         .any(crate::java::PendingWrite::from_search);
     if searched && !matches!(verdict, Verdict::Passed) {
-        return Err(Stop::Unsupported(
-            "runtime file writes with a trace that TLC may reconstruct".into(),
+        return Err(after_startup(
+            m,
+            Stop::Unsupported("runtime file writes with a trace that TLC may reconstruct".into()),
         ));
     }
     let regs = m
@@ -1032,7 +1041,7 @@ pub(crate) fn conclude<T>(
     let report = Report {
         pending_writes: m
             .prepare_writes()
-            .map_err(|f| Stop::Unsupported(f.message().into()))?,
+            .map_err(|f| after_startup(m, Stop::Unsupported(f.message().into())))?,
         verdict,
         stats,
         trace,
@@ -1054,6 +1063,21 @@ pub(crate) fn conclude<T>(
     Ok((report, after))
 }
 
+/// The stop for `e`, met once `m`'s startup was done, where a refusal keeps what startup
+/// printed
+pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
+    match e {
+        Stop::Unsupported(why) => {
+            let startup = m.startup_prints();
+            Stop::UnsupportedAfterStartup {
+                why,
+                startup: m.prints.borrow()[..startup].to_vec(),
+            }
+        }
+        e => e,
+    }
+}
+
 /// The stop a check on `m` under `limits` reports for `e`, whatever caught it
 pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
@@ -1067,7 +1091,11 @@ pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
     // an unseeded RandomElement draw can steer execution onto a branch the compiled pipeline's
     // own independent draw does not take, so do not record a cross-backend dispute there
     match e {
-        Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
+        Stop::Unsupported(_) | Stop::MaybeEval(_) | Stop::UnsupportedAfterStartup { .. }
+            if m.expired() =>
+        {
+            Stop::Limit(limits.passed())
+        }
         Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
         e => e,
     }
@@ -1180,7 +1208,8 @@ fn run_with<'a, F: FnMut(Progress)>(
         } => return failed(verdict, under_symmetry),
     };
     let finalizing = finalizers.map(Finalizing::new);
-    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)?;
+    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)
+        .map_err(|e| after_startup(m, e))?;
     let finalized = ending
         .map(|ending| finish_search(m, &found.0, &found.1, ending))
         .transpose()?;

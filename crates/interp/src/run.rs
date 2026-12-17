@@ -95,8 +95,8 @@ use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, conclude,
-    search_started, settle,
+    Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, after_startup,
+    conclude, search_started, settle,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -459,7 +459,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             |_, _| |_| {},
             finalizing,
         );
-        let (found, ending) = r.map_err(|e| settle(&self.m, &self.limits, e))?;
+        let (found, ending) =
+            r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
