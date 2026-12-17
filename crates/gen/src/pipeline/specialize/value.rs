@@ -16,7 +16,7 @@ use super::{
     Halt, MAX_UNFOLD, MAX_UNROLL, Mode, R, Spec, St, admission, decline, sorts, unsupported,
 };
 use crate::pipeline::types::{
-    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, Sort,
+    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, Sort, TempId,
 };
 
 /// The members of a static set, or none for a value that is no set
@@ -1236,8 +1236,7 @@ impl<'a> Spec<'a> {
         Ok(acc)
     }
 
-    /// A quantifier over sets known only at run time: one loop per bound, the last outermost
-    /// so the first varies fastest, folding into a Boolean accumulator that guards each body
+    /// A quantifier over sets known only at run time: one loop per bound ([`nest_loops`]), folding into a Boolean accumulator that guards each body
     fn quant_loop(
         &mut self,
         forall: bool,
@@ -1290,16 +1289,8 @@ impl<'a> Spec<'a> {
                 return Err(h);
             }
         }
-        let mut stmts = self.b.close();
-        for ((t, s), set) in elems.into_iter().zip(sets).rev() {
-            stmts = vec![CoreStmt::Loop {
-                elem: t,
-                elem_sort: s,
-                domain: set,
-                body: stmts,
-            }];
-        }
-        for s in stmts {
+        let stmts = self.b.close();
+        for s in nest_loops(elems, sets, stmts) {
             self.b.push(s);
         }
         Ok(accv)
@@ -1692,4 +1683,24 @@ fn uses_at(x: &Expr) -> bool {
         hit
     }
     walk(x, 0)
+}
+
+/// One loop per bound around `body`, the first bound innermost so it varies fastest, as TLC's
+/// `ContextEnumerator` enumerates a bound list and as [`Spec::bindings`] unrolls one
+pub(super) fn nest_loops(
+    elems: Vec<(TempId, Sort)>,
+    sets: Vec<CoreVal>,
+    body: Vec<CoreStmt>,
+) -> Vec<CoreStmt> {
+    elems
+        .into_iter()
+        .zip(sets)
+        .fold(body, |body, ((elem, elem_sort), domain)| {
+            vec![CoreStmt::Loop {
+                elem,
+                elem_sort,
+                domain,
+                body,
+            }]
+        })
 }

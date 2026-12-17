@@ -5,9 +5,13 @@
 //! The walk follows TLC's `getInitStates` and `getNextStates`: conjuncts left to right,
 //! disjuncts as the branches of a [`CoreStmt::Fork`] in order, an existential over a set known
 //! at compile time as one branch per binding in `ContextEnumerator` order (the first bound
-//! varying fastest), and over a set known only at run time as a [`CoreStmt::Loop`]. A path that
-//! reaches the end checks that it assigned every variable, prunes its successor by each
-//! CONSTRAINT and then ACTION_CONSTRAINT in order, and emits it
+//! varying fastest), and over a set known only at run time as nested [`CoreStmt::Loop`]s in the
+//! same order. A path that reaches the end checks that it assigned every variable, prunes its
+//! successor by each CONSTRAINT and then ACTION_CONSTRAINT in order, and emits it
+//!
+//! Each walk says how its paths end ([`Ended`]). A failing check under a condition known only
+//! at run time ends only the paths that take it, so a later disjunct is still walked; only a
+//! check that fails on every path stops the branches after it. A decline ends the whole walk
 
 use std::rc::Rc;
 
@@ -15,9 +19,71 @@ use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::hir::{Expr, ExprKind, VarId};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
-use super::value::members;
-use super::{Halt, Mode, R, Spec, St, sorts, unsupported};
-use crate::pipeline::types::{CoreExpr, CoreStmt, CoreVal};
+use super::value::{members, nest_loops};
+use super::{Halt, Mode, R, Spec, St, sorts};
+use crate::pipeline::types::{CoreExpr, CoreStmt, CoreVal, DeclineReason};
+
+/// How the paths of a walk from one point end
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// No path stops at a failing check
+    Complete,
+    /// Some path may stop at a failing check, under a condition known only at run time; where
+    /// it does not, the walk goes on to later branches
+    ConditionalFault,
+    /// Every path stops at a failing check, so no later branch runs
+    UnconditionalFault,
+}
+
+impl Ended {
+    /// The ends of a choice known only at run time between two walks
+    fn either(self, other: Ended) -> Ended {
+        match (self, other) {
+            (Ended::UnconditionalFault, Ended::UnconditionalFault) => Ended::UnconditionalFault,
+            (Ended::Complete, Ended::Complete) => Ended::Complete,
+            _ => Ended::ConditionalFault,
+        }
+    }
+
+    /// The ends of a walk run only where a condition known only at run time holds, or once
+    /// per member of a set that may be empty
+    fn guarded(self) -> Ended {
+        match self {
+            Ended::Complete => Ended::Complete,
+            Ended::ConditionalFault | Ended::UnconditionalFault => Ended::ConditionalFault,
+        }
+    }
+
+    /// The ends of two walks run one after the other, the second only where the first goes on
+    fn then(self, next: Ended) -> Ended {
+        match self {
+            Ended::UnconditionalFault => Ended::UnconditionalFault,
+            Ended::ConditionalFault => match next {
+                Ended::UnconditionalFault => Ended::UnconditionalFault,
+                _ => Ended::ConditionalFault,
+            },
+            Ended::Complete => next,
+        }
+    }
+}
+
+/// The outcome of walking an action: how its paths end, or why the check is declined
+type A = Result<Ended, DeclineReason>;
+
+/// The value a value walk gives, or the end of the path where that walk certainly faults
+macro_rules! value {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(Halt::Fault) => return Ok(Ended::UnconditionalFault),
+            Err(Halt::Decline(d)) => return Err(d),
+        }
+    };
+}
+
+fn unsupported(why: &str) -> A {
+    Err(DeclineReason::UnsupportedFeature { why: why.into() })
+}
 
 /// The conjuncts a path still has to evaluate, innermost first
 enum Cont<'a> {
@@ -28,26 +94,28 @@ enum Cont<'a> {
 impl<'a> Spec<'a> {
     /// Walks the action `e` from the root of a part of the model, its statements left in the
     /// builder's root scope
-    pub(super) fn action_root(
-        &mut self,
-        e: &'a Expr,
-        st: St,
-    ) -> Result<(), crate::pipeline::types::DeclineReason> {
-        match self.act(e, &None, Rc::new(Cont::Done), st) {
-            Ok(()) | Err(Halt::Fault) => Ok(()),
-            Err(Halt::Decline(d)) => Err(d),
-        }
+    pub(super) fn action_root(&mut self, e: &'a Expr, st: St) -> Result<(), DeclineReason> {
+        self.act(e, &None, Rc::new(Cont::Done), st).map(|_| ())
     }
 
-    fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> R<()> {
+    fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> A {
         match &*k {
             Cont::Done => self.finish_path(st),
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
         }
     }
 
+    /// An operator call's body walked as an action, one unfolding deeper
+    fn unfold_act(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+        match self.unfold(|s| f(s).map_err(Halt::Decline)) {
+            Ok(e) => Ok(e),
+            Err(Halt::Decline(d)) => Err(d),
+            Err(Halt::Fault) => Ok(Ended::UnconditionalFault),
+        }
+    }
+
     /// Specializes the action `e` in `env`, then the conjuncts of `k`, on the path `st`
-    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> R<()> {
+    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
         let id = Some(e.id());
         match &e.kind {
             ExprKind::And(xs) => {
@@ -67,21 +135,23 @@ impl<'a> Spec<'a> {
                 self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {
-                let c = self.value(c, env, &st)?;
-                let c = self.boolean(c, "an IF condition", id)?;
+                let c = value!(self.value(c, env, &st));
+                let c = value!(self.boolean(c, "an IF condition", id));
                 match self.static_bool(&c) {
                     Some(true) => self.act(a, env, k, st),
                     Some(false) => self.act(b, env, k, st),
                     None => {
                         let (then_branch, x) =
                             self.scoped(|s| s.act(a, env, k.clone(), st.clone()));
+                        let x = x?;
                         let (else_branch, y) = self.scoped(|s| s.act(b, env, k, st));
+                        let y = y?;
                         self.b.push(CoreStmt::If {
                             cond: c,
                             then_branch,
                             else_branch,
                         });
-                        both(x, y)
+                        Ok(x.either(y))
                     }
                 }
             }
@@ -91,13 +161,13 @@ impl<'a> Spec<'a> {
                 for b in binds {
                     let v = match vals.last() {
                         Some(prev) if b.shares_set => prev.clone(),
-                        _ => self.value(&b.set, env, &st)?,
+                        _ => value!(self.value(&b.set, env, &st)),
                     };
                     vals.push(v);
                 }
                 match super::value::all_static(&vals) {
                     Some(statics) => {
-                        let options = self.bindings(binds, &statics, id)?;
+                        let options = value!(self.bindings(binds, &statics, id));
                         let branches = options
                             .into_iter()
                             .map(|frames| {
@@ -115,12 +185,12 @@ impl<'a> Spec<'a> {
             ExprKind::Quant(true, binds, body) => {
                 let mut vals = Vec::with_capacity(binds.len());
                 for b in binds {
-                    vals.push(self.value(&b.set, env, &st)?);
+                    vals.push(value!(self.value(&b.set, env, &st)));
                 }
                 let Some(statics) = super::value::all_static(&vals) else {
                     return unsupported("a universal action over a set known only at run time");
                 };
-                let options = self.bindings(binds, &statics, id)?;
+                let options = value!(self.bindings(binds, &statics, id));
                 let k = options.into_iter().rev().fold(k, |k, frames| {
                     let benv = frames.into_iter().fold(env.clone(), |en, f| push(&en, f));
                     Rc::new(Cont::Then(body, benv, k))
@@ -135,20 +205,20 @@ impl<'a> Spec<'a> {
                     // the body
                     return self.guard_value(e, env, k, st);
                 }
-                let (body, fenv) = self.call_frame(&Callable::Global(*op), args, env)?;
-                self.unfold(|s| s.act(body, &fenv, k, st))
+                let (body, fenv) = value!(self.call_frame(&Callable::Global(*op), args, env));
+                self.unfold_act(|s| s.act(body, &fenv, k, st))
             }
             ExprKind::CallLocal(slot, args) => match lookup(env, *slot) {
                 Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                    self.unfold(|s| s.act(&def.body, &at, k, st))
+                    self.unfold_act(|s| s.act(&def.body, &at, k, st))
                 }
                 Some((Bound::Let(def), at)) => {
-                    let (body, fenv) = self.call_frame(&Callable::Let(def, at), args, env)?;
-                    self.unfold(|s| s.act(body, &fenv, k, st))
+                    let (body, fenv) = value!(self.call_frame(&Callable::Let(def, at), args, env));
+                    self.unfold_act(|s| s.act(body, &fenv, k, st))
                 }
                 Some((Bound::Op(c), _)) => {
-                    let (body, fenv) = self.call_frame(&c, args, env)?;
-                    self.unfold(|s| s.act(body, &fenv, k, st))
+                    let (body, fenv) = value!(self.call_frame(&c, args, env));
+                    self.unfold_act(|s| s.act(body, &fenv, k, st))
                 }
                 Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => self.act(x, &xenv, k, st),
                 _ => self.guard_value(e, env, k, st),
@@ -156,40 +226,45 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.unfold(|s| s.act(&def.body, &at, k, st))
+                    self.unfold_act(|s| s.act(&def.body, &at, k, st))
                 }
                 _ => self.guard_value(e, env, k, st),
             },
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, &st) {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let x = self.value(rhs, env, &st)?;
+                    let x = value!(self.value(rhs, env, &st));
                     self.assign(v, x, k, st)
                 }
                 _ => self.guard_value(e, env, k, st),
             },
             ExprKind::In(lhs, set) => match self.target(lhs, &st) {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let s = self.value(set, env, &st)?;
+                    let s = value!(self.value(set, env, &st));
                     self.assign_in(v, s, k, st, e)
                 }
                 _ => self.guard_value(e, env, k, st),
             },
             ExprKind::Unchanged(x) => {
-                let vars = self.unchanged_vars(x, env)?;
+                let vars = value!(self.unchanged_vars(x, env));
                 self.unchanged(vars, k, st, e)
             }
             ExprKind::SquareAct(a, v) => {
                 // `[A]_v` is `A \/ UNCHANGED v`
-                let vars = self.unchanged_vars(v, env)?;
+                let vars = value!(self.unchanged_vars(v, env));
                 let (first, x) = self.scoped(|s| s.act(a, env, k.clone(), st.clone()));
-                if matches!(x, Err(Halt::Decline(_))) {
-                    return x;
+                let x = x?;
+                if x == Ended::UnconditionalFault {
+                    self.b.push(CoreStmt::Fork {
+                        branches: vec![first],
+                    });
+                    return Ok(x);
                 }
                 let (second, y) = self.scoped(|s| s.unchanged(vars, k, st, e));
+                let y = y?;
                 self.b.push(CoreStmt::Fork {
                     branches: vec![first, second],
                 });
-                both(x, y)
+                Ok(x.then(y))
             }
             ExprKind::Temporal(..)
             | ExprKind::Enabled(_)
@@ -209,30 +284,26 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// One branch per `(action, env)`, each continuing with `k`, in order
-    fn fork(&mut self, branches: Vec<(&'a Expr, Env<'a>)>, k: Rc<Cont<'a>>, st: St) -> R<()> {
+    /// One branch per `(action, env)`, each continuing with `k`, in order; a branch whose
+    /// every path faults is the last, as TLC stops there
+    fn fork(&mut self, branches: Vec<(&'a Expr, Env<'a>)>, k: Rc<Cont<'a>>, st: St) -> A {
         if let [(x, env)] = branches.as_slice() {
             return self.act(x, env, k, st);
         }
         let mut out = Vec::with_capacity(branches.len());
-        let mut halted = false;
+        let mut ended = Ended::Complete;
         for (x, env) in branches {
             let (stmts, r) = self.scoped(|s| s.act(x, &env, k.clone(), st.clone()));
             out.push(stmts);
-            match r {
-                Ok(()) => {}
-                Err(Halt::Fault) => {
-                    // the branch's last check certainly fails, so no later branch runs
-                    halted = true;
-                    break;
-                }
-                Err(h) => return Err(h),
+            ended = ended.then(r?);
+            if ended == Ended::UnconditionalFault {
+                break;
             }
         }
         if !out.is_empty() {
             self.b.push(CoreStmt::Fork { branches: out });
         }
-        if halted { Err(Halt::Fault) } else { Ok(()) }
+        Ok(ended)
     }
 
     fn act_case(
@@ -243,55 +314,67 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St,
         e: &'a Expr,
-    ) -> R<()> {
+    ) -> A {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
                 Some(o) => self.act(o, env, k, st),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to evaluate a CASE with no conditions true".into(),
-                    Some(e.id()),
-                ),
+                None => {
+                    let r: R<()> = self.fail(
+                        FaultCause::EvalError,
+                        "Attempted to evaluate a CASE with no conditions true".into(),
+                        Some(e.id()),
+                    );
+                    value!(r);
+                    Ok(Ended::UnconditionalFault)
+                }
             };
         };
-        let c = self.value(p, env, &st)?;
-        let c = self.boolean(c, "a CASE guard", Some(p.id()))?;
+        let c = value!(self.value(p, env, &st));
+        let c = value!(self.boolean(c, "a CASE guard", Some(p.id())));
         match self.static_bool(&c) {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
             None => {
                 let (then_branch, a) = self.scoped(|s| s.act(x, env, k.clone(), st.clone()));
+                let a = a?;
                 let (else_branch, b) = self.scoped(|s| s.act_case(rest, other, env, k, st, e));
+                let b = b?;
                 self.b.push(CoreStmt::If {
                     cond: c,
                     then_branch,
                     else_branch,
                 });
-                both(a, b)
+                Ok(a.either(b))
+            }
+        }
+    }
+
+    /// The rest of the path, run only where `ok` holds
+    fn guarded(&mut self, ok: CoreVal, k: Rc<Cont<'a>>, st: St) -> A {
+        match self.static_bool(&ok) {
+            Some(true) => self.next_conj(k, st),
+            Some(false) => Ok(Ended::Complete),
+            None => {
+                let (then_branch, r) = self.scoped(|s| s.next_conj(k, st));
+                let r = r?;
+                self.b.push(CoreStmt::If {
+                    cond: ok,
+                    then_branch,
+                    else_branch: Vec::new(),
+                });
+                Ok(r.guarded())
             }
         }
     }
 
     /// An action that is a value: its Boolean guards the rest of the path
-    fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> R<()> {
-        let v = self.value(e, env, &st)?;
-        let v = self.boolean(v, "an action", Some(e.id()))?;
-        match self.static_bool(&v) {
-            Some(true) => self.next_conj(k, st),
-            Some(false) => Ok(()),
-            None => {
-                let (then_branch, r) = self.scoped(|s| s.next_conj(k, st));
-                self.b.push(CoreStmt::If {
-                    cond: v,
-                    then_branch,
-                    else_branch: Vec::new(),
-                });
-                r
-            }
-        }
+    fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
+        let v = value!(self.value(e, env, &st));
+        let v = value!(self.boolean(v, "an action", Some(e.id())));
+        self.guarded(v, k, st)
     }
 
-    fn assign(&mut self, v: VarId, x: CoreVal, k: Rc<Cont<'a>>, mut st: St) -> R<()> {
+    fn assign(&mut self, v: VarId, x: CoreVal, k: Rc<Cont<'a>>, mut st: St) -> A {
         self.b.push(CoreStmt::AssignVar {
             var: v,
             value: x.clone(),
@@ -301,59 +384,56 @@ impl<'a> Spec<'a> {
     }
 
     /// `x' \in S` for an unassigned `x'`: one branch per member, in TLC's order
-    fn assign_in(&mut self, v: VarId, s: CoreVal, k: Rc<Cont<'a>>, st: St, e: &'a Expr) -> R<()> {
+    fn assign_in(&mut self, v: VarId, s: CoreVal, k: Rc<Cont<'a>>, st: St, e: &'a Expr) -> A {
         match &s {
             CoreVal::Static(set) => {
                 let Some(ms) = members(set) else {
-                    return self.fail(
+                    let r: R<()> = self.fail(
                         FaultCause::EvalError,
                         format!("{set} is not a set"),
                         Some(e.id()),
                     );
+                    value!(r);
+                    return Ok(Ended::UnconditionalFault);
                 };
                 if ms.len() == 1 {
                     return self.assign(v, CoreVal::Static(ms[0].clone()), k, st);
                 }
                 let mut out = Vec::with_capacity(ms.len());
+                let mut ended = Ended::Complete;
                 for m in ms {
                     let (stmts, r) =
                         self.scoped(|sp| sp.assign(v, CoreVal::Static(m), k.clone(), st.clone()));
                     out.push(stmts);
-                    match r {
-                        Ok(()) => {}
-                        Err(Halt::Fault) => {
-                            self.b.push(CoreStmt::Fork { branches: out });
-                            return Err(Halt::Fault);
-                        }
-                        Err(h) => return Err(h),
+                    ended = ended.then(r?);
+                    if ended == Ended::UnconditionalFault {
+                        break;
                     }
                 }
                 if !out.is_empty() {
                     self.b.push(CoreStmt::Fork { branches: out });
                 }
-                Ok(())
+                Ok(ended)
             }
             CoreVal::Dynamic(_, sort) => {
                 let elem = self.b.fresh_temp();
                 let es = sorts::elem(sort);
                 let x = CoreVal::Dynamic(elem, es.clone());
                 let (body, r) = self.scoped(|sp| sp.assign(v, x, k, st));
+                let r = r?;
                 self.b.push(CoreStmt::Loop {
                     elem,
                     elem_sort: es,
                     domain: s,
                     body,
                 });
-                match r {
-                    Err(Halt::Decline(d)) => Err(Halt::Decline(d)),
-                    _ => Ok(()),
-                }
+                Ok(r.guarded())
             }
         }
     }
 
-    /// `\E` over sets known only at run time: one loop per bound, the last outermost so the
-    /// first varies fastest
+    /// `\E` over sets known only at run time: one loop per bound, the first innermost so it
+    /// varies fastest
     fn exists_loop(
         &mut self,
         binds: &'a [warpspec_sema::hir::Bind],
@@ -362,7 +442,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
         st: St,
-    ) -> R<()> {
+    ) -> A {
         if binds.iter().any(|b| b.tuple) {
             return unsupported("a tuple bound over a set known only at run time");
         }
@@ -373,22 +453,12 @@ impl<'a> Spec<'a> {
         let benv = elems.iter().fold(env.clone(), |en, (t, s)| {
             push(&en, vec![Bound::Val(CoreVal::Dynamic(*t, s.clone()))])
         });
-        let (mut stmts, r) = self.scoped(|sp| sp.act(body, &benv, k, st));
-        if let Err(Halt::Decline(d)) = r {
-            return Err(Halt::Decline(d));
-        }
-        for ((t, s), set) in elems.into_iter().zip(sets).rev() {
-            stmts = vec![CoreStmt::Loop {
-                elem: t,
-                elem_sort: s,
-                domain: set,
-                body: stmts,
-            }];
-        }
-        for s in stmts {
+        let (stmts, r) = self.scoped(|sp| sp.act(body, &benv, k, st));
+        let r = r?;
+        for s in nest_loops(elems, sets, stmts) {
             self.b.push(s);
         }
-        Ok(())
+        Ok(r.guarded())
     }
 
     /// The variables `UNCHANGED x` names, through tuples and the definitions that name them
@@ -412,14 +482,14 @@ impl<'a> Spec<'a> {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.unfold(|s| s.unchanged_vars(&def.body, &at))
                 }
-                _ => unsupported("UNCHANGED of an expression that is no tuple of variables"),
+                _ => super::unsupported("UNCHANGED of an expression that is no tuple of variables"),
             },
-            _ => unsupported("UNCHANGED of an expression that is no tuple of variables"),
+            _ => super::unsupported("UNCHANGED of an expression that is no tuple of variables"),
         }
     }
 
     /// `UNCHANGED <<v, ...>>`: each `v' = v` in order
-    fn unchanged(&mut self, vars: Vec<VarId>, k: Rc<Cont<'a>>, mut st: St, e: &'a Expr) -> R<()> {
+    fn unchanged(&mut self, vars: Vec<VarId>, k: Rc<Cont<'a>>, mut st: St, e: &'a Expr) -> A {
         if st.mode != Mode::Next {
             return unsupported("UNCHANGED outside Next");
         }
@@ -443,27 +513,15 @@ impl<'a> Spec<'a> {
         for (v, x) in pending {
             let sort = self.var_sort(v);
             let cur = self.b.bind(CoreExpr::ReadVar(v), sort);
-            let eq = self.eq(x, cur, Some(e.id()))?;
+            let eq = value!(self.eq(x, cur, Some(e.id())));
             ok = self.connect(true, ok, eq);
         }
-        match self.static_bool(&ok) {
-            Some(true) => self.next_conj(k, st),
-            Some(false) => Ok(()),
-            None => {
-                let (then_branch, r) = self.scoped(|s| s.next_conj(k, st));
-                self.b.push(CoreStmt::If {
-                    cond: ok,
-                    then_branch,
-                    else_branch: Vec::new(),
-                });
-                r
-            }
-        }
+        self.guarded(ok, k, st)
     }
 
     /// The end of a path: every variable assigned, then CONSTRAINT and ACTION_CONSTRAINT in
     /// order, then the successor
-    fn finish_path(&mut self, st: St) -> R<()> {
+    fn finish_path(&mut self, st: St) -> A {
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
             let what = match st.mode {
@@ -474,7 +532,9 @@ impl<'a> Spec<'a> {
                     "Successor state is not completely specified by the next-state action: {name} is unassigned"
                 ),
             };
-            return self.fail(FaultCause::EvalError, what, None);
+            let r: R<()> = self.fail(FaultCause::EvalError, what, None);
+            value!(r);
+            return Ok(Ended::UnconditionalFault);
         }
         let plan = self.input.plan;
         let successor = St {
@@ -482,7 +542,7 @@ impl<'a> Spec<'a> {
             primed: st.primed.clone(),
         };
         for c in &plan.constraints {
-            self.prune(c, &successor, FaultStage::Constraint)?;
+            value!(self.prune(c, &successor, FaultStage::Constraint));
         }
         if st.mode == Mode::Next {
             let step = St {
@@ -490,11 +550,11 @@ impl<'a> Spec<'a> {
                 primed: st.primed.clone(),
             };
             for c in &plan.action_constraints {
-                self.prune(c, &step, FaultStage::ActionConstraint)?;
+                value!(self.prune(c, &step, FaultStage::ActionConstraint));
             }
         }
         self.b.push(CoreStmt::Emit { copies: None });
-        Ok(())
+        Ok(Ended::Complete)
     }
 
     /// One constraint on the successor: a `Prune` the path's emission follows
@@ -507,15 +567,5 @@ impl<'a> Spec<'a> {
         let v = r?;
         self.b.push(CoreStmt::Prune { cond: v });
         Ok(())
-    }
-}
-
-/// The outcome of two branches walked one after the other: a decline wins, and the path halts
-/// only where both do
-fn both(x: R<()>, y: R<()>) -> R<()> {
-    match (x, y) {
-        (Err(Halt::Decline(d)), _) | (_, Err(Halt::Decline(d))) => Err(Halt::Decline(d)),
-        (Err(Halt::Fault), Err(Halt::Fault)) => Err(Halt::Fault),
-        _ => Ok(()),
     }
 }

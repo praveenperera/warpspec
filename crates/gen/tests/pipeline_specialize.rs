@@ -279,9 +279,15 @@ struct Found {
 #[derive(Default)]
 struct Collect {
     generated: u64,
-    states: Vec<Vec<u64>>,
-    overflow: bool,
-    pruned: Option<u32>,
+    /// What the expansion handed the sink, in order: TLC checks each as it is generated
+    events: Vec<Event>,
+}
+
+/// One thing an expansion hands the sink
+enum Event {
+    State(Vec<u64>),
+    Overflow,
+    Pruned(u32),
 }
 
 impl Sink for Collect {
@@ -292,13 +298,13 @@ impl Sink for Collect {
         Ok(RT.with_borrow_mut(|rt| rt.call(f, args)))
     }
     fn overflow(&mut self) {
-        self.overflow = true;
+        self.events.push(Event::Overflow);
     }
     fn emit(&mut self, state: Value) {
-        self.states.push(words(&state));
+        self.events.push(Event::State(words(&state)));
     }
     fn pruned(&mut self, code: u32) {
-        self.pruned.get_or_insert(code);
+        self.events.push(Event::Pruned(code));
     }
 }
 
@@ -550,19 +556,21 @@ fn interp_search(m: &Module) -> Found {
             it.call("successors", &mut [state(s)], Some(&mut sink))
                 .expect("successors");
             generated += sink.generated;
-            if sink.overflow {
-                return found(&seen, generated, Some("fault".into()));
-            }
-            if let Some(code) = sink.pruned {
-                return found(&seen, generated, Some(format!("pruned {code}")));
-            }
-            for t in sink.states {
-                if seen.insert(key(&t)) {
-                    let code = inv(&t);
-                    if code != 0 {
-                        return found(&seen, generated, Some(format!("invariant {code}")));
+            for ev in sink.events {
+                match ev {
+                    Event::Overflow => return found(&seen, generated, Some("fault".into())),
+                    Event::Pruned(code) => {
+                        return found(&seen, generated, Some(format!("pruned {code}")));
                     }
-                    next.push(t);
+                    Event::State(t) => {
+                        if seen.insert(key(&t)) {
+                            let code = inv(&t);
+                            if code != 0 {
+                                return found(&seen, generated, Some(format!("invariant {code}")));
+                            }
+                            next.push(t);
+                        }
+                    }
                 }
             }
             if m.meta.check_deadlock && sink.generated == 0 {
@@ -1608,4 +1616,111 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
     assert_eq!(m.meta.init_pruned, vec![1]);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
     assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
+}
+
+const GUARD_FAULT: &str = r#"---- MODULE GuardFault ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = FALSE
+Next == \/ x /\ x' = (1 \div 0 = 0)
+        \/ x' = TRUE
+Inv == ~x
+====
+"#;
+
+#[test]
+fn a_fault_under_a_guard_leaves_later_disjuncts_to_run() {
+    let bool_var = |_: &Tree| vec![(Sort::Bool, VarRepr::Bool)];
+    let cases = [
+        // the guard is false on the initial state: the second disjunct reaches TRUE
+        ("guard_false", GUARD_FAULT.to_owned(), "invariant 1"),
+        // the guard is true: the division fails before the second disjunct runs
+        (
+            "guard_true",
+            GUARD_FAULT
+                .replace("Init == x = FALSE", "Init == x = TRUE")
+                .replace("Inv == ~x", "Inv == TRUE"),
+            "fault",
+        ),
+        // the same guarded fault inside each branch of an enumerated existential
+        (
+            "enumerated",
+            GUARD_FAULT.replace(
+                "\\/ x /\\ x' = (1 \\div 0 = 0)",
+                "\\/ \\E k \\in {1, 2} : x /\\ x' = (k \\div 0 = 0)",
+            ),
+            "invariant 1",
+        ),
+    ];
+    for (name, spec, stop) in cases {
+        let ran = run(
+            &format!("guard_fault_{name}"),
+            &spec,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            bool_var,
+            ModelPurpose::VerdictReady,
+        );
+        let verdict = &reference(&ran).report.verdict;
+        match stop {
+            "fault" => assert!(
+                matches!(verdict, Verdict::NextError { .. }),
+                "{name}: {verdict:?}"
+            ),
+            _ => assert_eq!(
+                verdict,
+                &Verdict::Violated {
+                    invariant: "Inv".into()
+                },
+                "{name}"
+            ),
+        }
+        assert_eq!(both(&ran).stop.as_deref(), Some(stop), "{name}");
+    }
+}
+
+const BOUNDS: &str = r#"---- MODULE Bounds ----
+EXTENDS Naturals
+VARIABLES x, y, d
+Init == x = 0 /\ y = 0 /\ d = {0, 1}
+Witness == \E i \in d, j \in d :
+             IF i = 0 /\ j = 1 THEN 1 \div 0 = 0 ELSE i = 1 /\ j = 0
+Next == /\ Witness = TRUE
+        /\ \E i \in d, j \in d : x' = i /\ y' = j /\ d' = d
+NotTen == ~(x = 1 /\ y = 0)
+NotOne == ~(x = 0 /\ y = 1)
+====
+"#;
+
+fn bounds_vars(tree: &Tree) -> Vec<(Sort, VarRepr)> {
+    vec![
+        (Sort::Int, int(0, 1)),
+        (Sort::Int, int(0, 1)),
+        (
+            Sort::Set(Box::new(Sort::Int)),
+            VarRepr::BitSet {
+                universe: ints(tree, 0..=1),
+                bits: Width::new(2),
+            },
+        ),
+    ]
+}
+
+#[test]
+fn bounds_over_sets_known_at_run_time_vary_the_first_fastest() {
+    let ran = run(
+        "bounds",
+        BOUNDS,
+        "INIT Init\nNEXT Next\nINVARIANT NotTen\nINVARIANT NotOne\n",
+        bounds_vars,
+        ModelPurpose::VerdictReady,
+    );
+    // the witness, a value rather than an action, is found at (1, 0) before the division at
+    // (0, 1), and the successor (1, 0) is generated, so checked, before (0, 1)
+    assert_eq!(
+        reference(&ran).report.verdict,
+        Verdict::Violated {
+            invariant: "NotTen".into()
+        }
+    );
+    assert_eq!(both(&ran).stop.as_deref(), Some("invariant 1"));
 }
