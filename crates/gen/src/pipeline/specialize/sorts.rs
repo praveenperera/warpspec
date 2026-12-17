@@ -94,3 +94,16 @@ pub fn elem(s: &Sort) -> Sort {
         _ => Sort::Dynamic,
     }
 }
+
+/// Whether a sort holds values of varying shape anywhere, which TLC compares by receiver and
+/// no layout places
+pub fn has_dynamic(s: &Sort) -> bool {
+    match s {
+        Sort::Dynamic => true,
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
+        Sort::Set(e) | Sort::Seq(e) => has_dynamic(e),
+        Sort::Tuple(xs) => xs.iter().any(has_dynamic),
+        Sort::Record(fs) => fs.values().any(has_dynamic),
+        Sort::Function { dom, range } => has_dynamic(dom) || has_dynamic(range),
+    }
+}

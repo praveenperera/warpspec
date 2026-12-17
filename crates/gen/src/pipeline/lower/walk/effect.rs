@@ -1,16 +1,18 @@
 //! TLC's runtime operators in a slot walk: `Print`, `PrintT`, `TLCSet` and `TLCGet` of an
 //! integer register, as calls of the checker's runtime ([`HostFn`])
 //!
-//! Each effect carries its number in walk order across the slots, the same in every walk of
-//! its slot (`Ctx::numbering`): the runtime does a numbered print or write once per state
-//! expanded, and reads a numbered register once, so `build` and `fault` replaying the walk
-//! `successors` made repeat nothing, and a trace replayed to rebuild a step does what TLC did
-//! there. An effect inside a loop over a set known only at run time has no number, as each
-//! iteration would need its own, and is declined
+//! Each effect carries the number Core gave it in walk order across the slots
+//! ([`EffectSite`]), the same in every walk of its slot: the runtime does a numbered print or
+//! write once per state expanded, and reads a numbered register once, so `build` and `fault`
+//! replaying the walk `successors` made repeat nothing, and a trace replayed to rebuild a step
+//! does what TLC did there. An effect without a number (inside a loop over a set known only at
+//! run time, or one TLC does per evaluation of an invariant or the VIEW) is declined
 //!
 //! A print passes TLC's one-line form of each value: text known at compile time as bytes, and
 //! the parts known only at run time (a Boolean, an integer, a set's members) piece by piece in
 //! the order TLC writes them
+
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_lir::ir::HostFn;
@@ -19,9 +21,9 @@ use warpspec_value::canon::{Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Lowering, Role, u64v};
+use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite};
 use crate::pipeline::lower::rep::Rep;
 use crate::pipeline::lower::stop::{LR, carry};
-use crate::pipeline::types::{CoreEffect, CoreVal};
 
 /// A print being written: its token and the text not yet passed to the runtime, which goes
 /// before any piece known only at run time so the pieces stay in order
@@ -76,21 +78,34 @@ impl Lowering<'_> {
 }
 
 impl Ctx<'_> {
-    /// Lowers effect `e` where TLC evaluates it
-    pub(super) fn effect(&mut self, b: &mut BlockBuilder<'_, '_>, e: &CoreEffect) -> LR<()> {
-        if !matches!(self.role, Role::Search | Role::Build | Role::Fault) || self.generated {
-            return self.l.no_effect(
-                "a print or register access outside Next, which TLC evaluates per check",
-            );
-        }
-        let Some(fx) = self.next_effect() else {
-            return self.l.no_effect(
+    /// The number the runtime knows effect `site` by, where a slot walk does it
+    fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
+        let in_slot = matches!(self.role, Role::Search | Role::Build | Role::Fault);
+        match (site.phase, site.number) {
+            (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
+            (EffectPhase::Successor, None) => self.l.no_effect(
                 "a print or register access inside a loop over a set known only at run time",
-            );
-        };
-        let fx = u64v(fx);
+            ),
+            (
+                EffectPhase::Successor | EffectPhase::Init | EffectPhase::InitCheck,
+                Some(_) | None,
+            )
+            | (EffectPhase::State, Some(_) | None) => self.l.no_effect(
+                "a print or register access outside Next, which TLC evaluates per check",
+            ),
+        }
+    }
+
+    /// Lowers effect `e` where TLC evaluates it
+    pub(super) fn effect(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        e: &Effect,
+        site: &EffectSite,
+    ) -> LR<()> {
+        let fx = self.effect_number(site)?;
         match e {
-            CoreEffect::WriteRegister { key, value } => {
+            Effect::WriteRegister { key, value } => {
                 let i = self.l.register(key)?;
                 let v = self.operand(value, &Rep::Int)?;
                 Ok(b.host_stmt(
@@ -98,28 +113,31 @@ impl Ctx<'_> {
                     vec![StagedVal::bool(true), fx, StagedVal::i64(i), v],
                 )?)
             }
-            CoreEffect::ReadRegister {
-                dst,
-                key,
-                default: None,
-            } => {
-                // the specializer reads only a register Init leaves holding an integer, which
-                // stays set, and Next writes only integers
-                let i = self.l.register(key)?;
-                let v = StagedVal::host(HostFn::RegGet, vec![fx, StagedVal::i64(i)])?;
-                let local = b.let_val(&format!("v{}", dst.0), v)?;
-                self.temps.insert(*dst, (local, Rep::Int));
-                Ok(())
-            }
-            CoreEffect::ReadRegister {
-                default: Some(_), ..
-            } => self.l.no_effect("a register read with a default"),
-            CoreEffect::Print { value, label } => self.print(b, fx, &[label, value]),
-            CoreEffect::PrintT { value } => self.print(b, fx, &[value]),
-            CoreEffect::RandomElement { .. } => self
-                .l
-                .no_effect("RandomElement, which the checker's runtime does not draw"),
+            Effect::Print { value, label } => self.print(b, fx, &[label, value]),
+            Effect::PrintT { value } => self.print(b, fx, &[value]),
         }
+    }
+
+    /// `TLCGet(key)` of an integer register, bound like any other value: the specializer
+    /// reads only a register Init leaves holding an integer, which stays set, and Next writes
+    /// only integers
+    pub(super) fn read_register(
+        &self,
+        key: &StartupRegister,
+        site: &EffectSite,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        if *rep != Rep::Int {
+            return self
+                .l
+                .no_effect("a register read of another form than an integer");
+        }
+        let fx = self.effect_number(site)?;
+        let i = self.l.register(key)?;
+        Ok(StagedVal::host(
+            HostFn::RegGet,
+            vec![fx, StagedVal::i64(i)],
+        )?)
     }
 
     /// A print of `vals`, `Print`'s two or `PrintT`'s one
@@ -228,9 +246,7 @@ impl Ctx<'_> {
                 Ok(())
             }
             Rep::Record(fs) => {
-                let Some(order) = self.l.record_order(fs) else {
-                    return self.l.no_effect("a record whose fields TLC cannot order");
-                };
+                let order = self.l.record_order(fs)?;
                 let names = fs.iter().all(|(n, _)| is_name(n));
                 out.text.push(if names { '[' } else { '(' });
                 for (i, &j) in order.iter().enumerate() {

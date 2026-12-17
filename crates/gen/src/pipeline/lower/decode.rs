@@ -10,7 +10,8 @@
 
 use std::collections::HashMap;
 
-use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal};
+use warpspec_lir::build::abi::build_outcome;
+use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{HostFn, Int, Pass, PrunedTrace, Ty, VisitOp};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 
@@ -18,7 +19,7 @@ use super::rep::{Kind, Rep};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, Role, u64v};
 use super::{U32, slot_fn, words_ty};
-use crate::pipeline::types::CoreModel;
+use crate::pipeline::core_ir::CoreProgram;
 
 /// The strings the visitor calls name, by index
 #[derive(Default)]
@@ -59,7 +60,7 @@ fn atom_text(v: &CanonValue) -> String {
 /// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
     l: &Lowering<'_>,
-    model: &CoreModel,
+    program: &CoreProgram,
     words: u64,
     runtime: bool,
     init: &[&[CanonValue]],
@@ -82,7 +83,7 @@ pub fn pruned_trace(
     }
     let mut out = ModuleBuilder::new();
     out.meta_mut().words = words;
-    slot_fn(&mut out, l, model, words, Role::Build, "pruned_build")?;
+    slot_fn(&mut out, l, program, words, Role::Build, "pruned_build")?;
     let visit = Visit {
         l,
         strings: &strings,
@@ -96,23 +97,30 @@ pub fn pruned_trace(
             let mut b = f.body();
             let t = b.let_val("t", s.get())?;
             let cur = b.let_val("cur", it.get())?;
-            b.let_val(
-                "built",
-                b.call(
-                    "pruned_build",
-                    vec![
-                        StagedArg::local_ref(&s),
-                        StagedArg::local_ref(&t),
-                        StagedArg::value(k.get()),
-                        StagedArg::local_ref(&cur),
-                    ],
-                )?,
+            let built = b.call(
+                "pruned_build",
+                vec![
+                    StagedArg::local_ref(&s),
+                    StagedArg::local_ref(&t),
+                    StagedArg::value(k.get()),
+                    StagedArg::local_ref(&cur),
+                ],
+            )?;
+            // a rebuild that is not the pruned successor decodes to no value: the visitor
+            // call names a string past the table, which the decoder refuses as an error
+            let outcome = build_outcome(TypedVal::from_val(built)?).into_val();
+            b.guard(
+                outcome.eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
+                |b| {
+                    b.host_stmt(HostFn::VisitString, vec![StagedVal::u32(u32::MAX)])?;
+                    b.ret_unit()
+                },
             )?;
             b.switch(i.get(), |vars| {
                 for (j, (field, rep)) in l.fields.iter().zip(l.var_reps).enumerate() {
                     let t = t.clone();
                     vars.arm(&[j as i128], |b| {
-                        let x = field.read(&t.get(), rep, l.u)?;
+                        let x = held.hold(field.read(&t.get(), rep, l.u))?;
                         let x = b.let_val("shown", x)?;
                         held.hold(visit.rep(b, x.get(), rep))?;
                         b.ret_unit()
@@ -278,9 +286,7 @@ impl Visit<'_> {
                 Self::close(b)
             }
             Rep::Record(fs) => {
-                let Some(order) = self.l.record_order(fs) else {
-                    return bug("a record whose fields TLC cannot order");
-                };
+                let order = self.l.record_order(fs)?;
                 Self::open(b, warpspec_abi::KIND_REC)?;
                 for j in order {
                     let (n, r) = &fs[j];

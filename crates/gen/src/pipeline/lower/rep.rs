@@ -12,6 +12,8 @@
 //! be no member of a represented set, and building a set or function from one stops the
 //! search with an encoding error, never a wrong answer
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -19,10 +21,11 @@ use warpspec_lir::build::{BuildResult, StagedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
-use crate::pipeline::types::{
-    CoreEffect, CoreExpr, CoreModel, CoreStmt, CoreUnOp, CoreVal, DeclineReason, LayoutPlan, Sort,
-    VarRepr,
+use crate::pipeline::core_ir::{
+    Action, Block, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, Generated, IterPlan,
+    Judge, Sort, Stmt,
 };
+use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The most members a represented set or function domain may have: one mask word
 pub const MAX_UNIVERSE: usize = 64;
@@ -44,7 +47,13 @@ impl Kind {
             Sort::Int => Some(Kind::Int),
             Sort::Str => Some(Kind::Str),
             Sort::Model => Some(Kind::Model),
-            _ => None,
+            Sort::Bottom
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => None,
         }
     }
 
@@ -55,7 +64,7 @@ impl Kind {
             Node::Int(_) => Some(Kind::Int),
             Node::Str(_) => Some(Kind::Str),
             Node::Model(_) => Some(Kind::Model),
-            _ => None,
+            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
         }
     }
 }
@@ -78,7 +87,7 @@ impl Universes {
     /// a membership test, a function key), and a layout's finite domains; with the positions
     /// `1..cap` of a sequence whose domain the model takes
     pub fn collect(
-        model: &CoreModel,
+        program: &CoreProgram,
         layout: &LayoutPlan,
         tree: &Tree,
     ) -> Result<Self, DeclineReason> {
@@ -94,7 +103,7 @@ impl Universes {
             cap = cap.max(repr_seq_cap(&var.repr));
         }
         let mut seq_domains = false;
-        visit_model(model, &mut |seen_now| match seen_now {
+        visit_program(program, &mut |seen_now| match seen_now {
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
                     cap = cap.max(value_seq_cap(c));
@@ -166,7 +175,13 @@ impl Universes {
             .iter()
             .filter_map(|v| match v.node() {
                 Node::Int(i) => Some(i64::from(i)),
-                _ => None,
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
             })
             .collect()
     }
@@ -266,69 +281,115 @@ pub enum Seen<'a> {
     Val(&'a CoreVal, bool),
 }
 
-/// Calls `f` on every bound expression and every operand of every statement of `model`, with
-/// whether an operand stands where a set member or function key does
-pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(Seen<'_>)) {
-    // the results the lists end in are Booleans, never keys or atoms a statement does not
-    // name too; a VIEW value is stored, so a constant one needs its atoms
-    visit_stmts(&model.init, f);
-    for s in &model.slots {
-        visit_stmts(&s.guard, f);
-        visit_stmts(&s.body, f);
+/// Calls `f` on every bound expression and every operand of `p`, with whether an operand
+/// stands where a set member or function key does
+pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
+    visit_action(&p.init, f);
+    for s in &p.next {
+        visit_action(&s.body, f);
     }
-    for (_, stmts, _) in &model.invariants {
-        visit_stmts(stmts, f);
+    for inv in &p.invariants {
+        visit_block(&inv.body, f);
     }
-    for (stmts, _) in model.constraints.iter().chain(&model.action_constraints) {
-        visit_stmts(stmts, f);
-    }
-    if let Some((stmts, values)) = &model.view {
-        visit_stmts(stmts, f);
-        values.iter().for_each(|v| f(Seen::Val(v, false)));
+    // a VIEW value is stored, so a constant one needs its atoms
+    if let Some(v) = &p.view {
+        visit_block(v, f);
     }
 }
 
-fn visit_stmts(stmts: &[CoreStmt], f: &mut impl FnMut(Seen<'_>)) {
+fn visit_plan(plan: &IterPlan, f: &mut impl FnMut(Seen<'_>)) {
+    plan.bounds
+        .iter()
+        .for_each(|b| f(Seen::Val(&b.domain, false)));
+}
+
+fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
+    match a {
+        Action::Disabled | Action::Raise(_) => {}
+        Action::Do(stmts, rest) => {
+            visit_stmts(stmts, f);
+            visit_action(rest, f);
+        }
+        Action::Choose(xs) => xs.iter().for_each(|x| visit_action(x, f)),
+        Action::If { cond, then, els } => {
+            f(Seen::Val(cond, false));
+            visit_action(then, f);
+            visit_action(els, f);
+        }
+        Action::ForEach { plan, body } => {
+            visit_plan(plan, f);
+            visit_action(body, f);
+        }
+        Action::Generate(Generated::Incomplete { assigned, .. }) => assigned
+            .iter()
+            .flatten()
+            .for_each(|v| f(Seen::Val(v, false))),
+        Action::Generate(Generated::Complete { state, judge }) => {
+            state.iter().for_each(|v| f(Seen::Val(v, false)));
+            visit_judge(judge, f);
+        }
+    }
+}
+
+fn visit_judge(j: &Judge, f: &mut impl FnMut(Seen<'_>)) {
+    match j {
+        Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
+        Judge::Do(stmts, rest) => {
+            visit_stmts(stmts, f);
+            visit_judge(rest, f);
+        }
+        Judge::If { cond, then, els } => {
+            f(Seen::Val(cond, false));
+            visit_judge(then, f);
+            visit_judge(els, f);
+        }
+    }
+}
+
+fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
+    visit_stmts(&b.stmts, f);
+    match &b.end {
+        End::Yield(v) => f(Seen::Val(v, false)),
+        End::Raise(_) => {}
+        End::If { cond, then, els } => {
+            f(Seen::Val(cond, false));
+            visit_block(then, f);
+            visit_block(els, f);
+        }
+    }
+}
+
+fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
     for s in stmts {
         match s {
-            CoreStmt::Let { expr, .. } => {
-                f(Seen::Expr(expr));
-                visit_expr(expr, f);
-            }
-            CoreStmt::Check { cond, .. } | CoreStmt::Prune { cond } => f(Seen::Val(cond, false)),
-            CoreStmt::Effect(e) => match e {
-                CoreEffect::Print { value, label } => {
+            Stmt::Let { def, .. } => match def {
+                Def::Expr(expr) => {
+                    f(Seen::Expr(expr));
+                    visit_expr(expr, f);
+                }
+                Def::ReadRegister { .. } => {}
+            },
+            Stmt::Check { cond, .. } => f(Seen::Val(cond, false)),
+            Stmt::Effect { effect, .. } => match effect {
+                Effect::Print { value, label } => {
                     f(Seen::Val(value, false));
                     f(Seen::Val(label, false));
                 }
-                CoreEffect::PrintT { value } => f(Seen::Val(value, false)),
-                CoreEffect::ReadRegister { default, .. } => {
-                    default.iter().for_each(|v| f(Seen::Val(v, false)))
+                Effect::PrintT { value } | Effect::WriteRegister { value, .. } => {
+                    f(Seen::Val(value, false));
                 }
-                CoreEffect::WriteRegister { value, .. } => f(Seen::Val(value, false)),
-                CoreEffect::RandomElement { set, .. } => f(Seen::Val(set, false)),
             },
-            CoreStmt::If {
-                cond,
-                then_branch,
-                else_branch,
+            Stmt::If {
+                cond, then, els, ..
             } => {
                 f(Seen::Val(cond, false));
-                visit_stmts(then_branch, f);
-                visit_stmts(else_branch, f);
+                visit_block(then, f);
+                visit_block(els, f);
             }
-            CoreStmt::Fork { branches } => branches.iter().for_each(|b| visit_stmts(b, f)),
-            CoreStmt::Loop { domain, body, .. } => {
-                f(Seen::Val(domain, false));
-                visit_stmts(body, f);
+            Stmt::Fold { plan, body, .. } => {
+                visit_plan(plan, f);
+                visit_block(body, f);
             }
-            CoreStmt::Thunk { body, result, .. } => {
-                visit_stmts(body, f);
-                f(Seen::Val(result, false));
-            }
-            CoreStmt::Force { .. } => {}
-            CoreStmt::AssignVar { value, .. } => f(Seen::Val(value, false)),
-            CoreStmt::Emit { copies } => copies.iter().for_each(|v| f(Seen::Val(v, false))),
         }
     }
 }
@@ -420,7 +481,12 @@ impl Rep {
                 Rep::Fun(k, Box::new(Rep::of(range, u)?))
             }
             Sort::Seq(e) => Rep::Seq(Box::new(Rep::of(e, u)?), u.seq_cap),
-            other => return Err(unsupported(format!("a value of sort {other:?}"))),
+            other @ Sort::Bottom
+            | other @ Sort::Tuple(_)
+            | other @ Sort::Record(_)
+            | other @ Sort::Dynamic => {
+                return Err(unsupported(format!("a value of sort {other:?}")));
+            }
         })
     }
 
@@ -603,7 +669,7 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
                 })
                 .collect()
         }
-        _ => None,
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
     }
 }
 

@@ -1,6 +1,6 @@
-//! Single lowering pass from `CoreModel` and `LayoutPlan` to verified `warpspec-lir`
+//! Single lowering pass from verified Core and `LayoutPlan` to verified `warpspec-lir`
 //!
-//! The ordered ANF model lowers once into an LIR module with the slot protocol every backend
+//! A [`VerifiedCore`] lowers once into an LIR module with the slot protocol every backend
 //! runs: Init's states enumerated at compile time ([`init`]), one `build` per slot whose
 //! cursor names the emission it returns at ([`walk`]), `fault` over the same walk,
 //! `invariants_hold`, `pruned` for a verdict model that drops states a CONSTRAINT prunes, and
@@ -8,15 +8,18 @@
 //! counterexample prints ([`decode`]). The module is then verified for its purpose: a verdict
 //! module must keep the pruned checks, a probe may leave them out
 //!
-//! Values live in registers in the forms [`rep`] gives each sort, and state variables in
-//! the bits their layout gives ([`state`]). A VIEW keys each state the search keeps through its
-//! own packed key. Print, PrintT and integer registers call the checker's runtime: Next's
-//! effects where the walk meets them, each numbered so the runtime does it once per state
+//! The layout plan is checked, never revised: every variable inside the state and apart from
+//! every other, every enumeration nonempty and without repeats, every record field ranked in
+//! the startup name table, which the lowering only reads. Values live in registers in the
+//! forms [`rep`] gives each sort, and state variables in the bits their layout gives
+//! ([`state`]). A VIEW keys each state the search keeps through its own packed key. Print,
+//! PrintT and integer registers call the checker's runtime: Next's effects where the walk
+//! meets them, each by the number Core gave it, so the runtime does it once per state
 //! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
-//! these forms cannot hold (symmetry, liveness, interned values, a random draw) is declined,
-//! for the interpreter to check; a broken invariant of the lowering, a plan that breaks the
-//! layout contract or a module the builder refuses is a defect ([`LowerError::Internal`]),
-//! never a decline
+//! these forms cannot hold (symmetry, liveness, interned values) is declined, for the
+//! interpreter to check; a broken invariant of the lowering, a plan that breaks the layout
+//! contract or a module the builder refuses is a defect ([`LowerError::Internal`]), never a
+//! decline
 
 mod decode;
 mod init;
@@ -35,16 +38,17 @@ use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{HostFn, Int, Pass, RecoveryEffects, Ty};
 use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
-use super::core_ir::{needs_runtime, walk_stmts};
+use super::core_ir::{
+    CoreProgram, Effect, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
+};
 use super::types::{
-    CompileOptions, CompiledArtifact, CoreEffect, CoreModel, CoreStmt, DeclineReason, LayoutPlan,
-    ModelPurpose,
+    CompileOptions, CompiledArtifact, DeclineReason, LayoutPlan, ModelPurpose, StateSchema, VarRepr,
 };
 
 fn unsupported(why: impl Into<String>) -> DeclineReason {
@@ -57,14 +61,20 @@ fn words_ty(n: u64) -> Ty {
 
 const U32: Ty = Ty::Int(Int::U32);
 
-/// Lowers `model` into a verified LIR module for `opts.purpose`, declines it, or reports a
+/// The code `pruned` answers when rebuilding a pruned successor gives another outcome: both
+/// error flags and no invariant, which no invariant's code is, so the rebuilt event is never
+/// read as a pass
+const WRONG_REBUILD: u32 = warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW;
+
+/// Lowers `core` into a verified LIR module for `opts.purpose`, declines it, or reports a
 /// defect in the compiler
 pub fn lower(
-    model: &CoreModel,
+    core: &VerifiedCore,
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     opts: &CompileOptions,
 ) -> Result<CompiledArtifact, LowerError> {
+    let program = core.program();
     if layout.has_symmetry || input.plan.symmetry.is_some() {
         return Err(unsupported("SYMMETRY").into());
     }
@@ -83,13 +93,24 @@ pub fn lower(
     if layout.schema.vars.is_empty() {
         return Err(unsupported("a state of no variables").into());
     }
-    let u = Universes::collect(model, layout, &input.startup.tree)?;
+    if layout.schema.vars.len() != program.vars {
+        return Err(LowerError::Internal(format!(
+            "a layout of {} variables for a program of {}",
+            layout.schema.vars.len(),
+            program.vars
+        )));
+    }
+    check_schema(&layout.schema, &input.startup.tree)?;
+    if let Some(v) = &layout.view {
+        check_schema(v, &input.startup.tree)?;
+    }
+    let u = Universes::collect(program, layout, &input.startup.tree)?;
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
         let f = Field::of(v, words)?;
         let r = Rep::of(&v.sort, &u)?;
-        if !f.fits_rep(&r, &u) {
+        if !f.fits_rep(&r, &u)? {
             return Err(DeclineReason::LayoutLimit {
                 var: Some(v.var),
                 why: format!(
@@ -102,8 +123,8 @@ pub fn lower(
         fields.push(f);
         var_reps.push(r);
     }
-    let view = view_key(model, input, layout, &u)?;
-    let init = init::states(&model.init, &fields, &u, words as usize)?;
+    let view = view_key(program, input, layout, &u)?;
+    let init = init::states(&program.init, &fields, &u, words as usize)?;
     if init.writes_registers
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
     {
@@ -113,22 +134,16 @@ pub fn lower(
         }
         .into());
     }
-    let through = effect_cuts(model);
-    let rt = runtime_plan(model, input, &init, &through)?;
-    let any_pruned = !init.pruned.is_empty()
-        || model
-            .slots
-            .iter()
-            .any(|s| prunes(&s.guard) || prunes(&s.body));
-    let unchecked = model.invariants.is_empty() || !any_pruned;
+    let rt = runtime_plan(program, input, &init, core.effect_cuts())?;
+    let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
+    let unchecked = program.invariants.is_empty() || !any_pruned;
     let l = Lowering {
         u: &u,
         fields: &fields,
         var_reps: &var_reps,
-        sites: &model.fault_sites,
+        sites: &program.sites,
         tree: &input.startup.tree,
         view,
-        effect_cuts: through.clone(),
     };
     if l.view.is_some() {
         initial_views(&l, &init, words)?;
@@ -137,12 +152,12 @@ pub fn lower(
         PrunedChecks::None
     } else if opts.purpose == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
-            init: initial_pruned(&l, model, &init, words)?,
+            init: initial_pruned(&l, program, &init, words)?,
         }
     } else {
         PrunedChecks::Dropped
     };
-    let m = module(&l, model, input, layout, &init, rt.as_ref(), &pruned)?;
+    let m = module(&l, program, input, layout, &init, rt.as_ref(), &pruned)?;
     let malformed = |e: warpspec_lir::VerifyError| {
         LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };
@@ -152,48 +167,93 @@ pub fn lower(
     })
 }
 
-/// The VIEW's key: one packed field per value of the model's VIEW, as the layout's view schema
-/// places them, or none without a VIEW
+/// Checks the layout contract on `schema`: every variable inside the state and apart from
+/// every other, and every record field it names ranked in the startup name table. The rest
+/// (enumerations, widths) [`Field::of`] checks as it places each part
+fn check_schema(schema: &StateSchema, tree: &Tree) -> Result<(), LowerError> {
+    let mut spans: Vec<(u64, u64, &str)> = Vec::with_capacity(schema.vars.len());
+    let bits = schema.state_words.saturating_mul(64);
+    for v in &schema.vars {
+        let at = u64::from(v.bit_offset.bits());
+        let end = at + u64::from(v.bit_width.bits());
+        if end > bits {
+            return Err(LowerError::Internal(format!(
+                "the layout places {} at bits {at}..{end}, past the state's {bits}",
+                v.name
+            )));
+        }
+        if let Some((_, _, other)) = spans.iter().find(|(a, e, _)| at < *e && *a < end) {
+            return Err(LowerError::Internal(format!(
+                "the layout places {} over {other}",
+                v.name
+            )));
+        }
+        spans.push((at, end, &v.name));
+        ranked(&v.repr, tree)?;
+    }
+    Ok(())
+}
+
+/// Checks that every record field `r` names has a rank in the startup name table
+fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
+    match r {
+        VarRepr::Bool
+        | VarRepr::Int { .. }
+        | VarRepr::Enum { .. }
+        | VarRepr::BitSet { .. }
+        | VarRepr::Interned => Ok(()),
+        VarRepr::Tuple(xs) => xs.iter().try_for_each(|x| ranked(x, tree)),
+        VarRepr::Record(fs) => fs.iter().try_for_each(|(n, x)| {
+            if tree.names().get(n).is_none() {
+                return Err(LowerError::Internal(format!(
+                    "the layout names the record field {n:?}, which has no rank in the name table"
+                )));
+            }
+            ranked(x, tree)
+        }),
+        VarRepr::Function { range, .. } => ranked(range, tree),
+        VarRepr::Seq { elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
+    }
+}
+
+/// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
+/// schema gives it, or none without a VIEW
 fn view_key<'m>(
-    model: &'m CoreModel,
+    program: &'m CoreProgram,
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     u: &Universes,
 ) -> Result<Option<ViewKey<'m>>, LowerError> {
-    let (Some((stmts, values)), Some(schema)) = (&model.view, &layout.view) else {
-        return match (&model.view, &layout.view, &input.plan.view) {
+    let (Some(body), Some(schema)) = (&program.view, &layout.view) else {
+        return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
-            _ => Err(unsupported("a VIEW the model and the layout do not both give").into()),
+            _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
         };
     };
-    if values.len() != schema.vars.len() || schema.state_words == 0 {
+    let [v] = schema.vars.as_slice() else {
         return Err(LowerError::Internal(
-            "a view layout that does not place the VIEW's values one each".into(),
+            "a view layout that does not place the VIEW's value in one field".into(),
         ));
+    };
+    if schema.state_words == 0 {
+        return Err(LowerError::Internal("a view layout of no words".into()));
     }
-    let mut fields = Vec::with_capacity(values.len());
-    let mut reps = Vec::with_capacity(values.len());
-    for v in &schema.vars {
-        let f = Field::of(v, schema.state_words)?;
-        let r = Rep::of(&v.sort, u)?;
-        if !f.fits_rep(&r, u) {
-            return Err(DeclineReason::LayoutLimit {
-                var: None,
-                why: format!(
-                    "the view layout of {} does not hold its sort {:?}",
-                    v.name, v.sort
-                ),
-            }
-            .into());
+    let field = Field::of(v, schema.state_words)?;
+    let rep = Rep::of(&v.sort, u)?;
+    if !field.fits_rep(&rep, u)? {
+        return Err(DeclineReason::LayoutLimit {
+            var: None,
+            why: format!(
+                "the view layout of {} does not hold its sort {:?}",
+                v.name, v.sort
+            ),
         }
-        fields.push(f);
-        reps.push(r);
+        .into());
     }
     Ok(Some(ViewKey {
-        stmts,
-        values,
-        fields,
-        reps,
+        body,
+        field,
+        rep,
         words: schema.state_words,
     }))
 }
@@ -261,11 +321,12 @@ struct FailingInit {
     pruned: usize,
 }
 
-/// Each initial state the CONSTRAINT prunes that fails an invariant, which TLC still checks there, evaluated on the LIR interpreter through the
-/// `invariants_hold` the search runs. A pruned state the layout cannot hold is declined
+/// Each initial state the CONSTRAINT prunes that fails an invariant, which TLC still checks
+/// there, evaluated on the LIR interpreter through the `invariants_hold` the search runs. A
+/// pruned state the layout cannot hold is declined
 fn initial_pruned(
     l: &Lowering<'_>,
-    model: &CoreModel,
+    program: &CoreProgram,
     init: &init::InitStates,
     words: u64,
 ) -> Result<Vec<FailingInit>, LowerError> {
@@ -273,7 +334,7 @@ fn initial_pruned(
         return Ok(Vec::new());
     }
     let mut out = ModuleBuilder::new();
-    invariants_fn(&mut out, l, model, words)?;
+    invariants_fn(&mut out, l, program, words)?;
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the invariants", e))?;
     let mut failing = Vec::new();
@@ -304,24 +365,9 @@ fn initial_pruned(
     Ok(failing)
 }
 
-/// Whether `stmts` prune a successor anywhere
-fn prunes(stmts: &[CoreStmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        CoreStmt::Prune { .. } => true,
-        CoreStmt::If {
-            then_branch,
-            else_branch,
-            ..
-        } => prunes(then_branch) || prunes(else_branch),
-        CoreStmt::Fork { branches } => branches.iter().any(|b| prunes(b)),
-        CoreStmt::Loop { body, .. } | CoreStmt::Thunk { body, .. } => prunes(body),
-        _ => false,
-    })
-}
-
 fn module(
     l: &Lowering<'_>,
-    model: &CoreModel,
+    program: &CoreProgram,
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     init: &init::InitStates,
@@ -331,18 +377,18 @@ fn module(
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
-    let Ok(slots) = u32::try_from(model.slots.len()) else {
+    let Ok(slots) = u32::try_from(program.next.len()) else {
         return l.no("more actions than a slot number holds");
     };
     if slots == 0 {
-        return l.no("a model with no action");
+        return l.no("a program with no action");
     }
     let masks = u64::from(slots.div_ceil(64));
     let mut out = ModuleBuilder::new();
     out.set_init(words, init.words.clone(), init.generated)
         .set_check_deadlock(input.config.check_deadlock)
         .set_invariants(
-            model.invariants.iter().map(|(n, _, _)| n.clone()).collect(),
+            program.invariants.iter().map(|i| i.name.clone()).collect(),
             false,
         );
     {
@@ -384,7 +430,13 @@ fn module(
                 || bug("a failing pruned initial state past the pruned ones"),
                 Ok,
             )?;
-        out.set_pruned_trace(decode::pruned_trace(l, model, words, rt.is_some(), &vals)?);
+        out.set_pruned_trace(decode::pruned_trace(
+            l,
+            program,
+            words,
+            rt.is_some(),
+            &vals,
+        )?);
     }
     out.add_abi_model_consts()?;
     out.add_u64_const("W", words)?;
@@ -401,7 +453,7 @@ fn module(
         rt_start(&mut out, rt)?;
     }
 
-    invariants_fn(&mut out, l, model, words)?;
+    invariants_fn(&mut out, l, program, words)?;
     out.func("enabled", words_ty(masks), false, |f| {
         f.param("s", words_ty(words), Pass::Ref)?;
         let mut b = f.body();
@@ -422,14 +474,8 @@ fn module(
         f.body()
             .ret(it.get().index(StagedVal::u64(0))?.eq(StagedVal::u64(0))?)
     })?;
-    for role in [Role::Build, Role::Fault] {
-        let name = if role == Role::Build {
-            "build"
-        } else {
-            "fault"
-        };
-        slot_fn(&mut out, l, model, words, role, name)?;
-    }
+    slot_fn(&mut out, l, program, words, Role::Build, "build")?;
+    slot_fn(&mut out, l, program, words, Role::Fault, "fault")?;
     if checking {
         out.func("pruned", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -437,7 +483,7 @@ fn module(
             let from = f.param("it", words_ty(1), Pass::Ref)?;
             let mut b = f.body();
             // the pruned successor is rebuilt from the cursor it was built at, and TLC still
-            // checks the invariants on it
+            // checks the invariants on it; a rebuild that prunes nothing is no pass
             let t = b.let_val("t", s.get())?;
             let it = b.let_val("cur", from.get())?;
             let r = b.call(
@@ -452,13 +498,13 @@ fn module(
             let outcome = build_outcome(TypedVal::from_val(r)?).into_val();
             b.guard(
                 outcome.eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
-                |b| b.ret(StagedVal::u32(0)),
+                |b| b.ret(StagedVal::u32(WRONG_REBUILD)),
             )?;
             let code = b.call("invariants_hold", vec![StagedArg::local_ref(&t)])?;
             b.ret(code)
         })?;
     }
-    successors_fn(&mut out, l, model, words, checking, rt.is_some())?;
+    successors_fn(&mut out, l, program, words, checking, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
     Ok(out.finish()?)
 }
@@ -468,7 +514,7 @@ fn module(
 fn slot_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
-    model: &CoreModel,
+    program: &CoreProgram,
     words: u64,
     role: Role,
     name: &str,
@@ -480,7 +526,7 @@ fn slot_fn(
             let k = f.param("k", U32, Pass::Value)?;
             let it = f.param("it", words_ty(1), Pass::RefMut)?;
             f.body().switch(k.get(), |sw| {
-                for (i, slot) in model.slots.iter().enumerate() {
+                for (i, slot) in program.next.iter().enumerate() {
                     let (s, t, it) = (s.clone(), t.clone(), it.clone());
                     sw.arm(&[i as i128], |b| {
                         let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
@@ -490,11 +536,9 @@ fn slot_fn(
                             want,
                             at,
                         };
-                        let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor)).numbering(i);
-                        held.hold(cx.stmts(b, &slot.guard))?;
-                        let ok = held.hold(cx.guard_value(&slot.guard_val))?;
-                        b.if_then(ok, |b| held.hold(cx.stmts(b, &slot.body)))?;
-                        held.hold(cx.numbered(i))?;
+                        let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor));
+                        held.hold(cx.action(b, &slot.body))?;
+                        // no emission left at the cursor
                         if role == Role::Build {
                             b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
                             b.ret(StagedVal::u32(warpspec_abi::DISABLED))
@@ -518,15 +562,18 @@ fn slot_fn(
 fn invariants_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
-    model: &CoreModel,
+    program: &CoreProgram,
     words: u64,
 ) -> LR<()> {
-    let mut codes = Vec::with_capacity(model.invariants.len());
-    for i in 1..=model.invariants.len() {
-        match u32::try_from(i)
-            .ok()
-            .filter(|c| c & (warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW) == 0)
-        {
+    let mut codes = Vec::with_capacity(program.invariants.len());
+    for i in 1..=program.invariants.len() {
+        match u32::try_from(i).ok().filter(|c| {
+            c & (warpspec_abi::INV_EVAL_ERROR
+                | warpspec_abi::INV_OVERFLOW
+                | warpspec_abi::PRUNED_PROPERTY
+                | warpspec_abi::PRUNED_TRUNCATED)
+                == 0
+        }) {
             Some(code) => codes.push(code),
             None => return l.no("more invariants than an invariant code holds"),
         }
@@ -535,13 +582,11 @@ fn invariants_fn(
         out.func("invariants_hold", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            for ((_, stmts, v), &code) in model.invariants.iter().zip(&codes) {
+            for (inv, &code) in program.invariants.iter().zip(&codes) {
                 let s = s.clone();
                 b.block(|b| {
                     let mut cx = Ctx::new(l, Role::Invariant(code), s, None, None);
-                    held.hold(cx.stmts(b, stmts))?;
-                    let holds = held.hold(cx.guard_value(v))?;
-                    b.guard(holds, |b| b.ret(StagedVal::u32(code)))
+                    held.hold(cx.invariant(b, &inv.body, code))
                 })?;
             }
             b.ret(StagedVal::u32(0))
@@ -549,11 +594,12 @@ fn invariants_fn(
     })
 }
 
-/// `successors`: every slot walked once in order, each emission point calling the sink
+/// `successors`: every slot walked once in order, each event calling the sink; every stop
+/// returns the successors counted so far, so no later slot runs
 fn successors_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
-    model: &CoreModel,
+    program: &CoreProgram,
     words: u64,
     checking: bool,
     runtime: bool,
@@ -567,23 +613,15 @@ fn successors_fn(
                 b.host_stmt(HostFn::ExpandBegin, vec![])?;
             }
             let count = b.let_typed("count", TypedVal::lit(0u32))?;
-            for (i, slot) in model.slots.iter().enumerate() {
-                let t = b.let_val("t", s.get())?;
-                let stop = b.let_val("stop", StagedVal::bool(false))?;
-                let sink = SinkWalk {
-                    count: count.clone(),
-                    stop,
-                    checking,
-                };
-                let mut cx = Ctx::search(l, s.clone(), t, sink).numbering(i);
-                // the slot runs inside a loop of one pass, which a failing check leaves early
-                b.infinite_loop(|b| {
-                    held.hold(cx.stmts(b, &slot.guard))?;
-                    let ok = held.hold(cx.guard_value(&slot.guard_val))?;
-                    b.if_then(ok, |b| held.hold(cx.stmts(b, &slot.body)))?;
-                    b.break_loop()
+            for slot in &program.next {
+                let s = s.clone();
+                let count = count.clone();
+                b.block(|b| {
+                    let t = b.let_val("t", s.get())?;
+                    let sink = SinkWalk { count, checking };
+                    let mut cx = Ctx::search(l, s, t, sink);
+                    held.hold(cx.action(b, &slot.body))
                 })?;
-                held.hold(cx.numbered(i))?;
             }
             b.ret(count.get())
         })
@@ -676,8 +714,8 @@ fn mix(
     )
 }
 
-/// What the model does with the checker's runtime: Init's effects `rt_start` does again, each
-/// at its place in Init's order, and how the search must run
+/// What the program does with the checker's runtime: Init's effects `rt_start` does again,
+/// each at its place in Init's order, and how the search must run
 struct RuntimePlan {
     start: Vec<(u64, StartEffect)>,
     one_worker: bool,
@@ -691,56 +729,26 @@ enum StartEffect {
     Print(Vec<String>),
 }
 
-/// The last number through each slot when each effect of Next's slots is numbered from 1 in
-/// slot order and walk order, as the checker's runtime knows them, leaving out effects inside
-/// a run-time loop, which have none. Each slot walk numbers its effects in the same order and
-/// checks it reaches its cut (`Ctx::numbered`)
-fn effect_cuts(model: &CoreModel) -> Vec<u64> {
-    fn count(stmts: &[CoreStmt]) -> u64 {
-        stmts
-            .iter()
-            .map(|s| match s {
-                CoreStmt::Effect(_) => 1,
-                CoreStmt::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } => count(then_branch) + count(else_branch),
-                CoreStmt::Fork { branches } => branches.iter().map(|b| count(b)).sum(),
-                CoreStmt::Let { .. }
-                | CoreStmt::Check { .. }
-                | CoreStmt::Loop { .. }
-                | CoreStmt::Thunk { .. }
-                | CoreStmt::Force { .. }
-                | CoreStmt::AssignVar { .. }
-                | CoreStmt::Prune { .. }
-                | CoreStmt::Emit { .. } => 0,
-            })
-            .sum()
-    }
-    model
-        .slots
-        .iter()
-        .scan(0, |next, slot| {
-            *next += count(&slot.guard) + count(&slot.body);
-            Some(*next)
-        })
-        .collect()
-}
-
-/// The runtime the model calls, or none when it calls none
+/// The runtime the program calls, or none when it calls none. `through` holds the last
+/// number of each slot's effects, as Core numbered them across the slots
 fn runtime_plan(
-    model: &CoreModel,
+    program: &CoreProgram,
     input: &CompilerInput<'_>,
     init: &init::InitStates,
     through: &[u64],
 ) -> Result<Option<RuntimePlan>, DeclineReason> {
-    if !needs_runtime(model) {
+    if !needs_runtime(program) {
         return Ok(None);
     }
     let int = |v: &CanonValue| match v.node() {
         Node::Int(i) => Some(i64::from(i)),
-        _ => None,
+        Node::Bool(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => None,
     };
     let index = |k: &StartupRegister| match k {
         StartupRegister::Index(i) => Some(*i),
@@ -764,7 +772,7 @@ fn runtime_plan(
             match e {
                 init::Start::Set(k, v) => match (index(k), int(v)) {
                     (Some(i), Some(v)) => StartEffect::Set(i, v),
-                    _ => {
+                    (Some(_) | None, Some(_) | None) => {
                         return Err(DeclineReason::UnsupportedEffect {
                             op: None,
                             why: "an Init that sets a register to no integer, which the run \
@@ -781,16 +789,15 @@ fn runtime_plan(
     let mut prints = start
         .iter()
         .any(|(_, e)| matches!(e, StartEffect::Print(_)));
-    for slot in &model.slots {
-        for stmts in [&slot.guard, &slot.body] {
-            walk_stmts(stmts, &mut |s| match s {
-                CoreStmt::Effect(CoreEffect::WriteRegister { .. }) => writes = true,
-                CoreStmt::Effect(CoreEffect::Print { .. } | CoreEffect::PrintT { .. }) => {
-                    prints = true;
+    for slot in &program.next {
+        each_action_stmt(&slot.body, &mut |s| {
+            if let Stmt::Effect { effect, .. } = s {
+                match effect {
+                    Effect::WriteRegister { .. } => writes = true,
+                    Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
                 }
-                _ => {}
-            });
-        }
+            }
+        });
     }
     let last = through.last().copied().unwrap_or(0);
     let through = if last == 0 {

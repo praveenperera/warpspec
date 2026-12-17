@@ -1,167 +1,250 @@
-//! ANF Core IR builder and exact structural CSE helpers
+//! Region-based Core IR, its builder, and the verifier every program passes before lowering
 //!
-//! [`CoreBuilder`] is the one way the specializer writes a [`CoreModel`]'s statements. It keeps
-//! a stack of scopes, one per structured block it is filling (`If`, `Fork` and `Loop`
-//! branches, thunk bodies, guards), and hands out fresh [`TempId`]s, [`FaultSiteId`]s and
-//! [`ThunkId`]s.
+//! Specialization writes a [`CoreProgram`]: control flow as nested regions, each with ordered
+//! statements and one terminator, so the point where a path ends, where it generates a
+//! successor and where a constraint prunes it are part of the program rather than predicted by
+//! the walk that wrote it.
+//!
+//! - A value is computed by a [`Block`]: statements, then [`End::Yield`] or [`End::Raise`].
+//!   A conditional value is a [`Stmt::If`] whose arms are blocks; each arm that yields assigns
+//!   the one join temporary the `If` defines, and an arm that raises never reaches it. Nothing
+//!   an arm binds is visible after the `If`.
+//! - An action is an [`Action`] tree: ordered statements ([`Action::Do`]), a choice whose
+//!   alternatives run in order ([`Action::Choose`]), a run-time loop ([`Action::ForEach`]), a
+//!   failure ([`Action::Raise`]), a disabled path, or the generation of one successor
+//!   ([`Action::Generate`]). A path generates at most once, as `Generate` ends it.
+//! - A generated successor is complete or not ([`Generated`]); a complete one is judged by
+//!   the constraints in order ([`Judge`]), the first false one pruning it with no constraint
+//!   after it evaluated, an error in one raising on the candidate.
+//!
+//! Every effect carries its phase and, where the runtime counts it, its number in walk order
+//! ([`EffectSite`]), so lowering reads the numbering and never recounts it.
 //!
 //! Common subexpression elimination is exact and never moves code: a pure node is reused only
-//! when an equal node, compared structurally over `(CoreExpr, Sort)`, was already bound in the
-//! current scope or one enclosing it, so the earlier binding dominates the use. A binding made
-//! inside a branch is forgotten when the branch closes, so nothing is ever hoisted past a
-//! `Check`, `Effect`, `If`, `Fork` or `Loop`. Only proven-total nodes ([`is_total`]) take part:
-//! a node that can fault, reads the successor under construction, or calls the arena is bound
-//! afresh at every use. Hashes only speed up the lookup; equality decides it
+//! when an equal node, compared structurally over `(CoreExpr, Sort)`, was bound in the current
+//! scope or one enclosing it. Every temporary is defined once and every node is pure, so an
+//! earlier equal binding that dominates the use is the same value, computed past the same
+//! checks; the verifier proves the dominance. A binding made inside an arm, branch or loop is
+//! forgotten when it closes.
 //!
-//! A temporary is bound once, except a mutable scalar accumulator ([`CoreBuilder::declare_mut`]),
-//! which a later `Let` of the same id assigns, as a quantifier over a set only known at run time
-//! folds its members into one Boolean. No node that reads an accumulator is ever shared
-//!
-//! A conditional value's arm is an `If` with no else branch on the arm's path condition. Its
-//! bindings stay readable after the `If`, by the `Select` on the same condition that joins the
-//! arms and by nothing else: where the arm was not taken they hold an unspecified value of
-//! their sort, which that `Select` never picks
+//! [`verify_core`] is the only way to a [`VerifiedCore`], which is all lowering accepts
 
-use std::collections::{HashMap, HashSet};
+#![deny(clippy::wildcard_enum_match_arm)]
+
+mod verify;
+
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use warpspec_abi::FaultKind;
 use warpspec_sema::hir::ExprId;
+use warpspec_sema::startup::StartupRegister;
 
-use super::types::{
-    CoreBinOp, CoreEffect, CoreExpr, CoreModel, CoreSlot, CoreStmt, CoreUnOp, CoreVal, FaultSite,
-    FaultSiteId, Sort, TempId, ThunkId,
+pub use super::types::{
+    CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, Sort, TempId,
 };
+pub use verify::{CoreVerifyError, VerifiedCore, verify_core};
 
-/// Whether `expr` is a proven-total pure node: evaluating it twice in the same scope gives the
-/// same value and can never raise a fault, so an equal node bound earlier may stand for it
-///
-/// Partial operations (`\div`, `%`, `^`, function application, `Head`, `Tail`) are guarded by
-/// explicit `Check`s the specializer orders before them, but they stay out of CSE so a reuse can
-/// never depend on which check dominated which binding. Primed reads see the successor as it is
-/// being built and arena operations may fail, so neither is ever shared
-pub fn is_total(expr: &CoreExpr) -> bool {
-    match expr {
-        CoreExpr::Val(_) | CoreExpr::ReadVar(_) => true,
-        CoreExpr::ReadPrime(_) | CoreExpr::InternOp { .. } => false,
-        CoreExpr::Unary(op, _) => match op {
-            CoreUnOp::Not
-            | CoreUnOp::Neg
-            | CoreUnOp::Card
-            | CoreUnOp::Domain
-            | CoreUnOp::Union
-            | CoreUnOp::Subset
-            | CoreUnOp::Len => true,
-            CoreUnOp::Head | CoreUnOp::Tail => false,
-        },
-        CoreExpr::Binary(op, _, _) => match op {
-            CoreBinOp::Div | CoreBinOp::Mod | CoreBinOp::Pow | CoreBinOp::Apply => false,
-            CoreBinOp::Eq
-            | CoreBinOp::Ne
-            | CoreBinOp::Lt
-            | CoreBinOp::Le
-            | CoreBinOp::Gt
-            | CoreBinOp::Ge
-            | CoreBinOp::Add
-            | CoreBinOp::Sub
-            | CoreBinOp::Mul
-            | CoreBinOp::Range
-            | CoreBinOp::In
-            | CoreBinOp::SubsetEq
-            | CoreBinOp::SetUnion
-            | CoreBinOp::SetIntersect
-            | CoreBinOp::SetDiff
-            | CoreBinOp::Append
-            | CoreBinOp::Concat
-            | CoreBinOp::And
-            | CoreBinOp::Or => true,
-        },
-        CoreExpr::Select { .. }
-        | CoreExpr::MakeSet(_)
-        | CoreExpr::MakeSeq(_)
-        | CoreExpr::MakeRecord(_)
-        | CoreExpr::Except { .. } => true,
-    }
+/// Where an effect runs, which decides how the runtime numbers it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectPhase {
+    /// Init's own evaluation, which a run does again by its place in Init's order
+    Init,
+    /// A CONSTRAINT on an initial state, which the runtime tags `CHECK_EFFECT`
+    InitCheck,
+    /// An action of Next or a constraint on its successor, done once per state expanded
+    Successor,
+    /// An invariant or the VIEW on one state, done every time it is evaluated
+    State,
+}
+
+/// An effect's phase and, for a [`EffectPhase::Successor`] effect outside a run-time loop,
+/// its number: effects are numbered from 1 in walk order across Next's slots
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EffectSite {
+    pub phase: EffectPhase,
+    pub number: Option<u64>,
+}
+
+/// An ordered effect with no result
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// `Print(value, label)`: the label's text, then the value's
+    Print { label: CoreVal, value: CoreVal },
+    /// `PrintT(value)`
+    PrintT { value: CoreVal },
+    /// `TLCSet(key, value)`
+    WriteRegister {
+        key: StartupRegister,
+        value: CoreVal,
+    },
+}
+
+/// What a [`Stmt::Let`] binds
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Def {
+    /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
+    /// `Head`, `Tail`) follows the check that guards it or is total on its operands
+    Expr(CoreExpr),
+    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other
+    ReadRegister {
+        key: StartupRegister,
+        site: EffectSite,
+    },
+}
+
+/// One ordered statement of a region
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stmt {
+    /// Binds `dst`, defined here and nowhere else
+    Let { dst: TempId, sort: Sort, def: Def },
+    /// Raises `site` unless `cond` holds: a partial operation's ordered failure edge
+    Check { cond: CoreVal, site: FaultSiteId },
+    /// An ordered effect
+    Effect { effect: Effect, site: EffectSite },
+    /// A conditional value: each arm that yields assigns `join`, the only binding of either
+    /// arm visible after the `If`
+    If {
+        cond: CoreVal,
+        join: TempId,
+        sort: Sort,
+        then: Block,
+        els: Block,
+    },
+    /// A value quantifier over sets known only at run time, `acc` its Boolean: the body runs
+    /// for each context of `plan` until one decides it, and may raise
+    Fold {
+        acc: TempId,
+        forall: bool,
+        plan: IterPlan,
+        body: Block,
+    },
+}
+
+/// Ordered statements and the one way they end
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub end: End,
+}
+
+/// How a block ends: a normal edge with its value, a fault, which has no value, or a
+/// conditional whose arms end as the block would
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Yield(CoreVal),
+    Raise(FaultSiteId),
+    If {
+        cond: CoreVal,
+        then: Box<Block>,
+        els: Box<Block>,
+    },
+}
+
+/// One bound of an [`IterPlan`]: the member it binds and the domain, evaluated before the plan
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub elem: TempId,
+    pub sort: Sort,
+    pub domain: CoreVal,
+}
+
+/// Iteration over the product of run-time domains in TLC's `ContextEnumerator` order: the
+/// first bound varies fastest
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IterPlan {
+    pub bounds: Vec<Bound>,
+}
+
+/// An action region
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// The path generates nothing
+    Disabled,
+    /// The path stops at a fault before generating
+    Raise(FaultSiteId),
+    /// Ordered statements, then the rest of the path
+    Do(Vec<Stmt>, Box<Action>),
+    /// Alternatives in order, each from the same point; each runs unless the run stopped
+    Choose(Vec<Action>),
+    If {
+        cond: CoreVal,
+        then: Box<Action>,
+        els: Box<Action>,
+    },
+    /// The body once per context of the plan, in its order
+    ForEach { plan: IterPlan, body: Box<Action> },
+    /// One generated successor, which ends the path
+    Generate(Generated),
+}
+
+/// A generated successor
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Generated {
+    /// TLC counts it and stops: a variable is left unassigned. `site` names TLC's error
+    Incomplete {
+        assigned: Vec<Option<CoreVal>>,
+        site: FaultSiteId,
+    },
+    /// Every variable assigned, judged by the constraints
+    Complete { state: Vec<CoreVal>, judge: Judge },
+}
+
+/// The constraints on a complete candidate, in order
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Judge {
+    /// Every constraint holds
+    Keep,
+    /// A constraint is false: the candidate is generated and dropped
+    Prune,
+    /// A constraint raised on the candidate, which TLC counted
+    Raise(FaultSiteId),
+    Do(Vec<Stmt>, Box<Judge>),
+    If {
+        cond: CoreVal,
+        then: Box<Judge>,
+        els: Box<Judge>,
+    },
+}
+
+/// One startup action of Next, with its name and the region its states come from
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub name: String,
+    pub body: Action,
+}
+
+/// An invariant: its name and the block that yields its Boolean on one state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invariant {
+    pub name: String,
+    pub body: Block,
+}
+
+/// The whole specialized check
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreProgram {
+    /// How many state variables a candidate holds
+    pub vars: usize,
+    /// Init, every value known, its constraints judged on each state
+    pub init: Action,
+    /// Next's startup actions in TLC's order
+    pub next: Vec<Slot>,
+    pub invariants: Vec<Invariant>,
+    /// The VIEW, yielding one value on a state
+    pub view: Option<Block>,
+    pub sites: Vec<FaultSite>,
+    /// The sort of each temporary, by id
+    pub temps: Vec<Sort>,
 }
 
 /// A structural digest of `(expr, sort)`, used only to find candidate entries; two keys with
 /// one digest are still compared for equality
 fn digest(expr: &CoreExpr, sort: &Sort) -> u64 {
     let mut h = DefaultHasher::new();
-    hash_expr(expr, &mut h);
-    hash_sort(sort, &mut h);
+    format!("{expr:?}").hash(&mut h);
+    format!("{sort:?}").hash(&mut h);
     h.finish()
-}
-
-fn hash_val(v: &CoreVal, h: &mut DefaultHasher) {
-    match v {
-        CoreVal::Static(c) => {
-            0u8.hash(h);
-            c.hash(h);
-        }
-        CoreVal::Dynamic(t, s) => {
-            1u8.hash(h);
-            t.hash(h);
-            hash_sort(s, h);
-        }
-    }
-}
-
-fn hash_sort(s: &Sort, h: &mut DefaultHasher) {
-    std::mem::discriminant(s).hash(h);
-    match s {
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => {}
-        Sort::Set(e) | Sort::Seq(e) => hash_sort(e, h),
-        Sort::Tuple(es) => es.iter().for_each(|e| hash_sort(e, h)),
-        Sort::Record(fs) => fs.iter().for_each(|(n, e)| {
-            n.hash(h);
-            hash_sort(e, h);
-        }),
-        Sort::Function { dom, range } => {
-            hash_sort(dom, h);
-            hash_sort(range, h);
-        }
-    }
-}
-
-fn hash_expr(e: &CoreExpr, h: &mut DefaultHasher) {
-    std::mem::discriminant(e).hash(h);
-    match e {
-        CoreExpr::Val(v) => hash_val(v, h),
-        CoreExpr::ReadVar(v) | CoreExpr::ReadPrime(v) => v.hash(h),
-        CoreExpr::Unary(op, a) => {
-            op.hash(h);
-            hash_val(a, h);
-        }
-        CoreExpr::Binary(op, a, b) => {
-            op.hash(h);
-            hash_val(a, h);
-            hash_val(b, h);
-        }
-        CoreExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            hash_val(cond, h);
-            hash_val(then_val, h);
-            hash_val(else_val, h);
-        }
-        CoreExpr::MakeSet(xs) | CoreExpr::MakeSeq(xs) => xs.iter().for_each(|x| hash_val(x, h)),
-        CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(n, x)| {
-            n.hash(h);
-            hash_val(x, h);
-        }),
-        CoreExpr::Except { base, key, value } => {
-            hash_val(base, h);
-            hash_val(key, h);
-            hash_val(value, h);
-        }
-        CoreExpr::InternOp { op, args } => {
-            op.hash(h);
-            args.iter().for_each(|x| hash_val(x, h));
-        }
-    }
 }
 
 /// The pure bindings one scope made, keyed by structural digest with exact equality
@@ -187,18 +270,18 @@ impl CseTable {
 /// One block the builder is filling, with the pure bindings it made
 #[derive(Default)]
 struct Scope {
-    stmts: Vec<CoreStmt>,
+    stmts: Vec<Stmt>,
     cse: CseTable,
 }
 
-/// Writes ordered ANF statements into nested scopes, with exact structural CSE over the
-/// scopes that dominate the current point
+/// Writes ordered statements into nested scopes, with exact structural CSE over the scopes
+/// that dominate the current point, and numbers effects in walk order
 pub struct CoreBuilder {
-    next_temp: u32,
-    mutable: HashSet<TempId>,
-    next_thunk: u32,
+    temps: Vec<Sort>,
     sites: Vec<FaultSite>,
     scopes: Vec<Scope>,
+    /// The number of the last successor effect written
+    effects: u64,
 }
 
 impl Default for CoreBuilder {
@@ -211,25 +294,17 @@ impl CoreBuilder {
     /// A builder with one open root scope and no temporaries
     pub fn new() -> Self {
         CoreBuilder {
-            next_temp: 0,
-            mutable: HashSet::new(),
-            next_thunk: 0,
+            temps: Vec::new(),
             sites: Vec::new(),
             scopes: vec![Scope::default()],
+            effects: 0,
         }
     }
 
-    /// A temporary no statement has bound yet
-    pub fn fresh_temp(&mut self) -> TempId {
-        let t = TempId(self.next_temp);
-        self.next_temp += 1;
-        t
-    }
-
-    /// A thunk cell no statement has defined yet
-    pub fn fresh_thunk(&mut self) -> ThunkId {
-        let t = ThunkId(self.next_thunk);
-        self.next_thunk += 1;
+    /// A temporary of `sort` no statement has bound yet
+    pub fn fresh_temp(&mut self, sort: Sort) -> TempId {
+        let t = TempId(u32::try_from(self.temps.len()).unwrap_or(u32::MAX));
+        self.temps.push(sort);
         t
     }
 
@@ -240,8 +315,7 @@ impl CoreBuilder {
         label: impl Into<String>,
         expr: Option<ExprId>,
     ) -> FaultSiteId {
-        let id =
-            FaultSiteId(u32::try_from(self.sites.len()).expect("fewer than u32::MAX fault sites"));
+        let id = FaultSiteId(u32::try_from(self.sites.len()).unwrap_or(u32::MAX));
         self.sites.push(FaultSite {
             id,
             fault,
@@ -256,29 +330,30 @@ impl CoreBuilder {
         &self.sites
     }
 
+    /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
+    /// effect outside a run-time loop (`looped` false)
+    pub fn effect_site(&mut self, phase: EffectPhase, looped: bool) -> EffectSite {
+        let number = (phase == EffectPhase::Successor && !looped).then(|| {
+            self.effects += 1;
+            self.effects
+        });
+        EffectSite { phase, number }
+    }
+
     fn top(&mut self) -> &mut Scope {
         self.scopes.last_mut().expect("the root scope stays open")
     }
 
     /// Appends `stmt` to the innermost open scope
-    pub fn push(&mut self, stmt: CoreStmt) {
+    pub fn push(&mut self, stmt: Stmt) {
         self.top().stmts.push(stmt);
     }
 
-    /// Binds `expr` of `sort` to a temporary, reusing a dominating binding of an equal
-    /// proven-total node; a [`CoreExpr::Val`] is returned as its operand with no binding
+    /// Binds the pure node `expr` of `sort`, reusing a dominating binding of an equal node; a
+    /// [`CoreExpr::Val`] is returned as its operand with no binding
     pub fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
         if let CoreExpr::Val(v) = expr {
             return v;
-        }
-        if !is_total(&expr) || self.reads_mutable(&expr) {
-            let dst = self.fresh_temp();
-            self.push(CoreStmt::Let {
-                dst,
-                sort: sort.clone(),
-                expr,
-            });
-            return CoreVal::Dynamic(dst, sort);
         }
         let key = digest(&expr, &sort);
         if let Some(t) = self
@@ -289,70 +364,35 @@ impl CoreBuilder {
         {
             return CoreVal::Dynamic(t, sort);
         }
-        let dst = self.fresh_temp();
-        self.push(CoreStmt::Let {
+        let dst = self.fresh_temp(sort.clone());
+        self.push(Stmt::Let {
             dst,
             sort: sort.clone(),
-            expr: expr.clone(),
+            def: Def::Expr(expr.clone()),
         });
         self.top().cse.insert(key, expr, sort.clone(), dst);
         CoreVal::Dynamic(dst, sort)
     }
 
-    /// Whether `expr` reads a mutable accumulator, whose value a later assignment changes
-    fn reads_mutable(&self, expr: &CoreExpr) -> bool {
-        let mut hit = false;
-        each_operand(expr, &mut |v| {
-            if let CoreVal::Dynamic(t, _) = v {
-                hit |= self.mutable.contains(t);
-            }
-        });
-        hit
-    }
-
-    /// Declares a mutable accumulator of scalar `sort` holding `init`; [`CoreBuilder::assign`]
-    /// changes it. Only `Bool` and `Int` accumulators exist, so its representation never
-    /// depends on what is assigned to it
-    ///
-    /// # Panics
-    ///
-    /// Panics on a non-scalar sort, which is a specializer bug
-    pub fn declare_mut(&mut self, sort: Sort, init: CoreVal) -> TempId {
-        assert!(
-            matches!(sort, Sort::Bool | Sort::Int),
-            "a mutable accumulator is a scalar"
-        );
-        let dst = self.fresh_temp();
-        self.mutable.insert(dst);
-        self.push(CoreStmt::Let {
+    /// Binds a read of integer register `key`, never shared with another read
+    pub fn read_register(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+        let dst = self.fresh_temp(Sort::Int);
+        self.push(Stmt::Let {
             dst,
-            sort,
-            expr: CoreExpr::Val(init),
+            sort: Sort::Int,
+            def: Def::ReadRegister { key, site },
         });
-        dst
+        CoreVal::Dynamic(dst, Sort::Int)
     }
 
-    /// Assigns `expr` to the mutable accumulator `dst`
-    ///
-    /// # Panics
-    ///
-    /// Panics when `dst` was not declared mutable
-    pub fn assign(&mut self, dst: TempId, sort: Sort, expr: CoreExpr) {
-        assert!(
-            self.mutable.contains(&dst),
-            "assigning an immutable temporary"
-        );
-        self.push(CoreStmt::Let { dst, sort, expr });
-    }
-
-    /// Appends an ordered check that stops at `site` when `cond` is false
+    /// Appends an ordered check that raises `site` where `cond` is false
     pub fn check(&mut self, cond: CoreVal, site: FaultSiteId) {
-        self.push(CoreStmt::Check { cond, site });
+        self.push(Stmt::Check { cond, site });
     }
 
     /// Appends an ordered effect
-    pub fn effect(&mut self, effect: CoreEffect) {
-        self.push(CoreStmt::Effect(effect));
+    pub fn effect(&mut self, effect: Effect, site: EffectSite) {
+        self.push(Stmt::Effect { effect, site });
     }
 
     /// Opens a nested scope: what it binds is visible inside it only
@@ -365,52 +405,33 @@ impl CoreBuilder {
     /// # Panics
     ///
     /// Panics when only the root scope is open, which is a builder misuse
-    pub fn close(&mut self) -> Vec<CoreStmt> {
+    pub fn close(&mut self) -> Vec<Stmt> {
         assert!(self.scopes.len() > 1, "closing the root scope");
         self.scopes.pop().expect("a nested scope").stmts
     }
 
-    /// Runs `f` in a nested scope and gives the statements it wrote with its result
-    pub fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (Vec<CoreStmt>, T) {
-        self.open();
-        let r = f(self);
-        (self.close(), r)
-    }
-
-    /// The statements of the root scope, which the builder hands over and starts afresh
-    pub fn take_root(&mut self) -> Vec<CoreStmt> {
-        assert_eq!(
-            self.scopes.len(),
-            1,
-            "taking the root with nested scopes open"
-        );
-        std::mem::take(&mut self.scopes[0]).stmts
-    }
-
-    /// Finishes a model from its parts, with the fault sites and temporaries this builder made
-    pub fn finish(self, parts: CoreParts) -> CoreModel {
-        CoreModel {
+    /// Finishes a program from its parts, with the fault sites and temporaries this builder
+    /// made
+    pub fn finish(self, parts: CoreParts) -> CoreProgram {
+        CoreProgram {
+            vars: parts.vars,
             init: parts.init,
-            slots: parts.slots,
+            next: parts.next,
             invariants: parts.invariants,
-            constraints: parts.constraints,
-            action_constraints: parts.action_constraints,
             view: parts.view,
-            fault_sites: self.sites,
-            next_temp: self.next_temp,
+            sites: self.sites,
+            temps: self.temps,
         }
     }
 }
 
-/// What a [`CoreModel`] holds apart from the fault sites and temporaries its builder made
-#[derive(Default)]
+/// What a [`CoreProgram`] holds apart from the fault sites and temporaries its builder made
 pub struct CoreParts {
-    pub init: Vec<CoreStmt>,
-    pub slots: Vec<CoreSlot>,
-    pub invariants: Vec<(String, Vec<CoreStmt>, CoreVal)>,
-    pub constraints: Vec<(Vec<CoreStmt>, CoreVal)>,
-    pub action_constraints: Vec<(Vec<CoreStmt>, CoreVal)>,
-    pub view: Option<(Vec<CoreStmt>, Vec<CoreVal>)>,
+    pub vars: usize,
+    pub init: Action,
+    pub next: Vec<Slot>,
+    pub invariants: Vec<Invariant>,
+    pub view: Option<Block>,
 }
 
 /// Calls `f` on each operand of `expr`, in order
@@ -442,74 +463,120 @@ pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
     }
 }
 
-/// Calls `f` on each statement of `stmts`, nested blocks included, in order
-pub fn walk_stmts<'a>(stmts: &'a [CoreStmt], f: &mut dyn FnMut(&'a CoreStmt)) {
+/// Calls `f` on every statement of `stmts`, nested ones included, in order
+pub fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
     for s in stmts {
         f(s);
         match s {
-            CoreStmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                walk_stmts(then_branch, f);
-                walk_stmts(else_branch, f);
+            Stmt::If { then, els, .. } => {
+                each_block_stmt(then, f);
+                each_block_stmt(els, f);
             }
-            CoreStmt::Fork { branches } => branches.iter().for_each(|b| walk_stmts(b, f)),
-            CoreStmt::Loop { body, .. } | CoreStmt::Thunk { body, .. } => walk_stmts(body, f),
-            CoreStmt::Let { .. }
-            | CoreStmt::Check { .. }
-            | CoreStmt::Effect(_)
-            | CoreStmt::Force { .. }
-            | CoreStmt::AssignVar { .. }
-            | CoreStmt::Prune { .. }
-            | CoreStmt::Emit { .. } => {}
+            Stmt::Fold { body, .. } => each_block_stmt(body, f),
+            Stmt::Let { .. } | Stmt::Check { .. } | Stmt::Effect { .. } => {}
         }
     }
 }
 
-/// Every statement of the model: Init, the slots' guards and bodies, invariants, both kinds of
-/// constraint and the VIEW
-pub fn walk_model<'a>(m: &'a CoreModel, f: &mut dyn FnMut(&'a CoreStmt)) {
-    walk_stmts(&m.init, f);
-    for s in &m.slots {
-        walk_stmts(&s.guard, f);
-        walk_stmts(&s.body, f);
-    }
-    for (_, stmts, _) in &m.invariants {
-        walk_stmts(stmts, f);
-    }
-    for (stmts, _) in m.constraints.iter().chain(&m.action_constraints) {
-        walk_stmts(stmts, f);
-    }
-    if let Some((stmts, _)) = &m.view {
-        walk_stmts(stmts, f);
+/// Calls `f` on every statement of a block, those of a conditional end included, in order
+pub fn each_block_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
+    each_stmt(&b.stmts, f);
+    match &b.end {
+        End::Yield(_) | End::Raise(_) => {}
+        End::If { then, els, .. } => {
+            each_block_stmt(then, f);
+            each_block_stmt(els, f);
+        }
     }
 }
 
-/// Whether the model calls the checker's runtime as the search runs: an effect anywhere past
-/// Init, or a print in Init, which the run replays where TLC printed it. Init's register
-/// writes alone need none, as nothing the search evaluates reads them back
-pub fn needs_runtime(m: &CoreModel) -> bool {
+/// Calls `f` on every statement of an action, its judges included, in walk order
+pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
+    match a {
+        Action::Disabled | Action::Raise(_) => {}
+        Action::Do(stmts, rest) => {
+            each_stmt(stmts, f);
+            each_action_stmt(rest, f);
+        }
+        Action::Choose(xs) => xs.iter().for_each(|x| each_action_stmt(x, f)),
+        Action::If { then, els, .. } => {
+            each_action_stmt(then, f);
+            each_action_stmt(els, f);
+        }
+        Action::ForEach { body, .. } => each_action_stmt(body, f),
+        Action::Generate(Generated::Incomplete { .. }) => {}
+        Action::Generate(Generated::Complete { judge, .. }) => each_judge_stmt(judge, f),
+    }
+}
+
+/// Calls `f` on every statement of a judge, in walk order
+pub fn each_judge_stmt<'a>(j: &'a Judge, f: &mut dyn FnMut(&'a Stmt)) {
+    match j {
+        Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
+        Judge::Do(stmts, rest) => {
+            each_stmt(stmts, f);
+            each_judge_stmt(rest, f);
+        }
+        Judge::If { then, els, .. } => {
+            each_judge_stmt(then, f);
+            each_judge_stmt(els, f);
+        }
+    }
+}
+
+/// Whether some path of `a` prunes a candidate
+pub fn prunes(a: &Action) -> bool {
+    fn judge(j: &Judge) -> bool {
+        match j {
+            Judge::Prune => true,
+            Judge::Keep | Judge::Raise(_) => false,
+            Judge::Do(_, rest) => judge(rest),
+            Judge::If { then, els, .. } => judge(then) || judge(els),
+        }
+    }
+    match a {
+        Action::Disabled | Action::Raise(_) => false,
+        Action::Do(_, rest) => prunes(rest),
+        Action::Choose(xs) => xs.iter().any(prunes),
+        Action::If { then, els, .. } => prunes(then) || prunes(els),
+        Action::ForEach { body, .. } => prunes(body),
+        Action::Generate(Generated::Incomplete { .. }) => false,
+        Action::Generate(Generated::Complete { judge: j, .. }) => judge(j),
+    }
+}
+
+/// Whether the program calls the checker's runtime as the search runs: an effect or register
+/// read anywhere past Init, or a print in Init or its constraints, which the run does again
+/// where TLC printed it. Init's register writes alone need none, as nothing the search
+/// evaluates reads them back
+pub fn needs_runtime(p: &CoreProgram) -> bool {
     let mut found = false;
-    let mut effect = |s: &CoreStmt| found |= matches!(s, CoreStmt::Effect(_));
-    for s in &m.slots {
-        walk_stmts(&s.guard, &mut effect);
-        walk_stmts(&s.body, &mut effect);
-    }
-    for (_, stmts, _) in &m.invariants {
-        walk_stmts(stmts, &mut effect);
-    }
-    for (stmts, _) in m.constraints.iter().chain(&m.action_constraints) {
-        walk_stmts(stmts, &mut effect);
-    }
-    if let Some((stmts, _)) = &m.view {
-        walk_stmts(stmts, &mut effect);
-    }
-    walk_stmts(&m.init, &mut |s| {
+    let mut any = |s: &Stmt| {
         found |= matches!(
             s,
-            CoreStmt::Effect(CoreEffect::Print { .. } | CoreEffect::PrintT { .. })
+            Stmt::Effect { .. }
+                | Stmt::Let {
+                    def: Def::ReadRegister { .. },
+                    ..
+                }
+        );
+    };
+    for slot in &p.next {
+        each_action_stmt(&slot.body, &mut any);
+    }
+    for inv in &p.invariants {
+        each_block_stmt(&inv.body, &mut any);
+    }
+    if let Some(v) = &p.view {
+        each_block_stmt(v, &mut any);
+    }
+    each_action_stmt(&p.init, &mut |s| {
+        found |= matches!(
+            s,
+            Stmt::Effect {
+                effect: Effect::Print { .. } | Effect::PrintT { .. },
+                ..
+            }
         );
     });
     found
@@ -524,14 +591,18 @@ mod tests {
         CoreVal::Dynamic(TempId(100), Sort::Int)
     }
 
-    /// An equal total node bound twice in one scope is bound once
+    fn root(b: &mut CoreBuilder) -> Vec<Stmt> {
+        std::mem::take(&mut b.scopes[0].stmts)
+    }
+
+    /// An equal pure node bound twice in one scope is bound once
     #[test]
-    fn equal_total_nodes_share_one_binding() {
+    fn equal_pure_nodes_share_one_binding() {
         let mut b = CoreBuilder::new();
         let a = b.bind(CoreExpr::Binary(CoreBinOp::Add, x(), x()), Sort::Int);
         let c = b.bind(CoreExpr::Binary(CoreBinOp::Add, x(), x()), Sort::Int);
         assert_eq!(a, c);
-        assert_eq!(b.take_root().len(), 1);
+        assert_eq!(root(&mut b).len(), 1);
     }
 
     /// The same node with a different sort is a different key
@@ -543,45 +614,45 @@ mod tests {
         assert_ne!(a, c);
     }
 
-    /// A binding made in a branch is not reused after the branch closes, while one made
-    /// before the branch is reused inside it
+    /// A binding made in a scope is not reused after it closes, while one made before it is
+    /// reused inside it
     #[test]
-    fn branch_bindings_never_escape() {
+    fn scoped_bindings_never_escape() {
         let mut b = CoreBuilder::new();
         let outer = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int);
-        let (stmts, inner) = b.scoped(|b| {
-            let reused = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int);
-            let local = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int);
-            (reused, local)
-        });
-        assert_eq!(inner.0, outer);
-        assert_eq!(stmts.len(), 1, "only the new node binds in the branch");
+        b.open();
+        let reused = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int);
+        let local = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int);
+        let stmts = b.close();
+        assert_eq!(reused, outer);
+        assert_eq!(stmts.len(), 1, "only the new node binds in the scope");
         let again = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int);
-        assert_ne!(
-            again, inner.1,
-            "a branch binding does not dominate the join"
+        assert_ne!(again, local, "a scope's binding does not dominate after it");
+    }
+
+    /// Register reads are never shared, as each is an effect of its own
+    #[test]
+    fn register_reads_bind_afresh() {
+        let mut b = CoreBuilder::new();
+        let site = EffectSite {
+            phase: EffectPhase::State,
+            number: None,
+        };
+        let r = StartupRegister::Index(0);
+        assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
+    }
+
+    /// Successor effects outside loops are numbered from 1 in the order they are written
+    #[test]
+    fn successor_effects_number_in_walk_order() {
+        let mut b = CoreBuilder::new();
+        let first = b.effect_site(EffectPhase::Successor, false);
+        let looped = b.effect_site(EffectPhase::Successor, true);
+        let init = b.effect_site(EffectPhase::Init, false);
+        let second = b.effect_site(EffectPhase::Successor, false);
+        assert_eq!(
+            (first.number, looped.number, init.number, second.number),
+            (Some(1), None, None, Some(2))
         );
-    }
-
-    /// Partial nodes and primed reads are bound at every use
-    #[test]
-    fn partial_and_primed_nodes_are_never_shared() {
-        let mut b = CoreBuilder::new();
-        let div = || CoreExpr::Binary(CoreBinOp::Div, x(), x());
-        assert_ne!(b.bind(div(), Sort::Int), b.bind(div(), Sort::Int));
-        let prime = || CoreExpr::ReadPrime(VarId::from_index(0));
-        assert_ne!(b.bind(prime(), Sort::Int), b.bind(prime(), Sort::Int));
-        assert_eq!(b.take_root().len(), 4);
-    }
-
-    /// A node reading an accumulator is bound afresh after each assignment to it
-    #[test]
-    fn accumulator_reads_are_never_shared() {
-        let mut b = CoreBuilder::new();
-        let acc = b.declare_mut(Sort::Bool, CoreVal::Dynamic(TempId(7), Sort::Bool));
-        let read = || CoreExpr::Unary(CoreUnOp::Not, CoreVal::Dynamic(acc, Sort::Bool));
-        let first = b.bind(read(), Sort::Bool);
-        b.assign(acc, Sort::Bool, CoreExpr::Val(first.clone()));
-        assert_ne!(b.bind(read(), Sort::Bool), first);
     }
 }

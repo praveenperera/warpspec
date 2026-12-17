@@ -1,11 +1,14 @@
 //! Init's states, enumerated at compile time: the specializer leaves Init with every value
-//! known, so its `Fork` tree is walked here in TLC's order and each state it emits packed
+//! known, so its action region is walked here in TLC's order and each state it generates packed
 //!
 //! Duplicates stay, as TLC generates them and the search keeps the first. Init's prints and
 //! register writes are kept, each numbered by how many states Init generated before it, for
-//! the run to do again. A state the CONSTRAINT prunes is generated and dropped, kept with its
-//! place for the invariants TLC still checks on it; an Init that stops with an error is
-//! declined rather than modelled
+//! the run to do again; one the CONSTRAINT makes on a state carries `CHECK_EFFECT` beside that
+//! state's place. A state the CONSTRAINT prunes is generated and dropped, kept with its place
+//! for the invariants TLC still checks on it; an Init that stops with an error, or computes a
+//! value only a run would know, is declined rather than modelled
+
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use std::collections::HashMap;
 
@@ -14,7 +17,11 @@ use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 
 use super::rep::Universes;
 use super::state::Field;
-use crate::pipeline::types::{CoreEffect, CoreExpr, CoreStmt, CoreVal, DeclineReason, TempId};
+use crate::pipeline::core_ir::{
+    Action, CoreExpr, CoreVal, Def, Effect, EffectPhase, EffectSite, Generated, Judge, Stmt, TempId,
+};
+use crate::pipeline::types::DeclineReason;
+use crate::rt::CHECK_EFFECT;
 
 /// Init's states, packed, with how many TLC generates
 pub struct InitStates {
@@ -63,19 +70,18 @@ fn unsupported(why: impl Into<String>) -> DeclineReason {
     DeclineReason::UnsupportedFeature { why: why.into() }
 }
 
-/// The branch state of one path through Init
-#[derive(Clone, Default)]
-struct Path {
-    temps: HashMap<TempId, CanonValue>,
-    vars: Vec<Option<CanonValue>>,
+fn stops() -> DeclineReason {
+    unsupported("an Init that stops with an error")
 }
 
+/// The temporaries one path through Init bound
+type Temps = HashMap<TempId, CanonValue>;
+
 impl Walk<'_> {
-    fn val(&self, p: &Path, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
+    fn val(&self, p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
         match v {
             CoreVal::Static(c) => Ok(c.clone()),
             CoreVal::Dynamic(t, _) => p
-                .temps
                 .get(t)
                 .cloned()
                 .ok_or_else(|| unsupported("an Init value known only at run time")),
@@ -83,111 +89,145 @@ impl Walk<'_> {
     }
 
     /// `v` as TLC prints it on one line
-    fn text(&self, p: &Path, v: &CoreVal) -> Result<String, DeclineReason> {
+    fn text(&self, p: &Temps, v: &CoreVal) -> Result<String, DeclineReason> {
         Ok(to_tlc_string(&Reader, &self.val(p, v)?))
     }
 
-    fn truth(&self, p: &Path, v: &CoreVal) -> Result<bool, DeclineReason> {
+    fn truth(&self, p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
         match self.val(p, v)?.node() {
             Node::Bool(b) => Ok(b),
-            _ => Err(unsupported("an Init condition that is no Boolean")),
+            Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => Err(unsupported("an Init condition that is no Boolean")),
         }
     }
 
-    /// Walks `stmts` from `p`; false once the path stopped (a pruned or emitted state)
-    fn stmts(&mut self, stmts: &[CoreStmt], mut p: Path) -> Result<(), DeclineReason> {
-        for (i, s) in stmts.iter().enumerate() {
+    /// Does `stmts` on path `p`
+    fn stmts(&mut self, stmts: &[Stmt], p: &mut Temps) -> Result<(), DeclineReason> {
+        for s in stmts {
             match s {
-                CoreStmt::Let { dst, expr, .. } => {
-                    let CoreExpr::Val(v) = expr else {
-                        return Err(unsupported("an Init value known only at run time"));
-                    };
-                    let v = self.val(&p, v)?;
-                    p.temps.insert(*dst, v);
+                Stmt::Let {
+                    dst,
+                    def: Def::Expr(CoreExpr::Val(v)),
+                    ..
+                } => {
+                    let v = self.val(p, v)?;
+                    p.insert(*dst, v);
                 }
-                CoreStmt::Check { cond, .. } => {
-                    if !self.truth(&p, cond)? {
-                        return Err(unsupported("an Init that stops with an error"));
-                    }
+                Stmt::Let {
+                    def: Def::Expr(_), ..
                 }
-                CoreStmt::Effect(CoreEffect::WriteRegister { key, value }) => {
-                    self.out.writes_registers = true;
-                    let v = self.val(&p, value)?;
-                    let at = self.out.generated;
-                    self.out.start.push((at, Start::Set(key.clone(), v)));
+                | Stmt::If { .. }
+                | Stmt::Fold { .. } => {
+                    return Err(unsupported("an Init value known only at run time"));
                 }
-                CoreStmt::Effect(CoreEffect::Print { value, label }) => {
-                    let parts = vec![self.text(&p, label)?, self.text(&p, value)?];
-                    let at = self.out.generated;
-                    self.out.start.push((at, Start::Print(parts)));
-                }
-                CoreStmt::Effect(CoreEffect::PrintT { value }) => {
-                    let parts = vec![self.text(&p, value)?];
-                    let at = self.out.generated;
-                    self.out.start.push((at, Start::Print(parts)));
-                }
-                CoreStmt::Effect(
-                    CoreEffect::ReadRegister { .. } | CoreEffect::RandomElement { .. },
-                ) => {
+                Stmt::Let {
+                    def: Def::ReadRegister { .. },
+                    ..
+                } => {
                     return Err(DeclineReason::UnsupportedEffect {
                         op: None,
-                        why: "an Init that reads a register or draws at random as it runs".into(),
+                        why: "an Init that reads a register as it runs".into(),
                     });
                 }
-                CoreStmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                } => {
-                    let arm = if self.truth(&p, cond)? {
-                        then_branch
-                    } else {
-                        else_branch
-                    };
-                    // the arm continues the path to its end, as every branch of the walk does
-                    let mut rest = arm.clone();
-                    rest.extend_from_slice(&stmts[i + 1..]);
-                    return self.stmts(&rest, p);
-                }
-                CoreStmt::Fork { branches } => {
-                    for br in branches {
-                        let mut rest = br.clone();
-                        rest.extend_from_slice(&stmts[i + 1..]);
-                        self.stmts(&rest, p.clone())?;
-                    }
-                    return Ok(());
-                }
-                CoreStmt::AssignVar { var, value } => {
-                    let v = self.val(&p, value)?;
-                    p.vars[var.index()] = Some(v);
-                }
-                CoreStmt::Prune { cond } => {
-                    if !self.truth(&p, cond)? {
-                        return self.prune(&p);
+                Stmt::Check { cond, .. } => {
+                    if !self.truth(p, cond)? {
+                        return Err(stops());
                     }
                 }
-                CoreStmt::Emit { copies: None } => {
-                    self.emit(&p)?;
-                    return Ok(());
-                }
-                CoreStmt::Emit { copies: Some(_) }
-                | CoreStmt::Loop { .. }
-                | CoreStmt::Thunk { .. }
-                | CoreStmt::Force { .. } => {
-                    return Err(unsupported("an Init loop, thunk or repeated state"));
-                }
+                Stmt::Effect { effect, site } => self.effect(effect, site, p)?,
             }
         }
         Ok(())
     }
 
-    /// The state of path `p` packed, or why the layout does not hold it
-    fn pack(&self, p: &Path) -> Result<Result<Vec<u64>, String>, DeclineReason> {
+    /// Keeps one of Init's effects at its place in Init's order
+    fn effect(
+        &mut self,
+        effect: &Effect,
+        site: &EffectSite,
+        p: &Temps,
+    ) -> Result<(), DeclineReason> {
+        let at = match site.phase {
+            EffectPhase::Init => self.out.generated,
+            // the CONSTRAINT's effect on the state about to be counted
+            EffectPhase::InitCheck => self.out.generated | CHECK_EFFECT,
+            EffectPhase::Successor | EffectPhase::State => {
+                return Err(unsupported("an effect of another phase in Init"));
+            }
+        };
+        let e = match effect {
+            Effect::WriteRegister { key, value } => {
+                self.out.writes_registers = true;
+                Start::Set(key.clone(), self.val(p, value)?)
+            }
+            Effect::Print { label, value } => {
+                Start::Print(vec![self.text(p, label)?, self.text(p, value)?])
+            }
+            Effect::PrintT { value } => Start::Print(vec![self.text(p, value)?]),
+        };
+        self.out.start.push((at, e));
+        Ok(())
+    }
+
+    /// Walks the action `a` from path `p`
+    fn action(&mut self, a: &Action, mut p: Temps) -> Result<(), DeclineReason> {
+        match a {
+            Action::Disabled => Ok(()),
+            Action::Raise(_) => Err(stops()),
+            Action::Do(stmts, rest) => {
+                self.stmts(stmts, &mut p)?;
+                self.action(rest, p)
+            }
+            Action::Choose(xs) => xs.iter().try_for_each(|x| self.action(x, p.clone())),
+            Action::If { cond, then, els } => {
+                let arm = if self.truth(&p, cond)? { then } else { els };
+                self.action(arm, p)
+            }
+            Action::ForEach { .. } => Err(unsupported(
+                "an Init loop over a set known only at run time",
+            )),
+            Action::Generate(Generated::Incomplete { .. }) => Err(stops()),
+            Action::Generate(Generated::Complete { state, judge }) => {
+                let vals = state
+                    .iter()
+                    .map(|v| self.val(&p, v))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.judge(judge, &vals, p)
+            }
+        }
+    }
+
+    /// The constraints on the initial state `vals`
+    fn judge(&mut self, j: &Judge, vals: &[CanonValue], mut p: Temps) -> Result<(), DeclineReason> {
+        match j {
+            Judge::Keep => self.emit(vals),
+            Judge::Prune => self.prune(vals),
+            Judge::Raise(_) => Err(stops()),
+            Judge::Do(stmts, rest) => {
+                self.stmts(stmts, &mut p)?;
+                self.judge(rest, vals, p)
+            }
+            Judge::If { cond, then, els } => {
+                let arm = if self.truth(&p, cond)? { then } else { els };
+                self.judge(arm, vals, p)
+            }
+        }
+    }
+
+    /// The state `vals` packed, or why the layout does not hold it
+    fn pack(&self, vals: &[CanonValue]) -> Result<Result<Vec<u64>, String>, DeclineReason> {
+        if vals.len() != self.fields.len() {
+            return Err(unsupported(
+                "an initial state of another number of variables than the layout's",
+            ));
+        }
         let mut words = vec![0u64; self.state_words];
-        for (i, (f, v)) in self.fields.iter().zip(&p.vars).enumerate() {
-            let v = v.as_ref().ok_or_else(|| {
-                unsupported(format!("an initial state leaving variable {i} unset"))
-            })?;
+        for (f, v) in self.fields.iter().zip(vals) {
             if let Err(why) = f.pack(v, self.u, &mut words) {
                 return Ok(Err(why));
             }
@@ -201,8 +241,8 @@ impl Walk<'_> {
             .map_err(|_| unsupported("more initial states than a place holds"))
     }
 
-    fn emit(&mut self, p: &Path) -> Result<(), DeclineReason> {
-        let words = self.pack(p)?.map_err(|why| DeclineReason::LayoutLimit {
+    fn emit(&mut self, vals: &[CanonValue]) -> Result<(), DeclineReason> {
+        let words = self.pack(vals)?.map_err(|why| DeclineReason::LayoutLimit {
             var: None,
             why: format!("an initial state does not fit the layout: {why}"),
         })?;
@@ -214,24 +254,22 @@ impl Walk<'_> {
     }
 
     /// A state the CONSTRAINT prunes: generated, never kept
-    fn prune(&mut self, p: &Path) -> Result<(), DeclineReason> {
-        let words = self.pack(p)?.ok();
+    fn prune(&mut self, vals: &[CanonValue]) -> Result<(), DeclineReason> {
+        let words = self.pack(vals)?.ok();
         let at = self.place()?;
-        let vals = p
-            .vars
-            .iter()
-            .cloned()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| unsupported("a pruned initial state leaving a variable unset"))?;
-        self.out.pruned.push(PrunedInit { at, words, vals });
+        self.out.pruned.push(PrunedInit {
+            at,
+            words,
+            vals: vals.to_vec(),
+        });
         self.out.generated = self.out.generated.saturating_add(1);
         Ok(())
     }
 }
 
-/// Enumerates the states the static Init `stmts` emit, packing each with `fields`
+/// Enumerates the states the static Init region `init` generates, packing each with `fields`
 pub fn states(
-    stmts: &[CoreStmt],
+    init: &Action,
     fields: &[Field],
     u: &Universes,
     state_words: usize,
@@ -249,10 +287,6 @@ pub fn states(
             pruned: Vec::new(),
         },
     };
-    let p = Path {
-        temps: HashMap::new(),
-        vars: vec![None; fields.len()],
-    };
-    w.stmts(stmts, p)?;
+    w.action(init, Temps::new())?;
     Ok(w.out)
 }

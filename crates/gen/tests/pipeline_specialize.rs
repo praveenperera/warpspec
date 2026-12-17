@@ -1,19 +1,21 @@
-//! The clean pipeline end to end: a spec's `CompilerInput` specialized into an ordered ANF
-//! `CoreModel`, lowered once into a verified LIR module, and searched on the LIR interpreter
-//! and on Cranelift, each against the interpreter's own run of the spec
+//! The clean pipeline end to end: a spec's `CompilerInput` specialized into region-based Core,
+//! verified, lowered once into a verified LIR module, and searched on the LIR interpreter and
+//! on Cranelift, each against the interpreter's own run of the spec
 //!
 //! The layouts are built here from each variable's sort, as the layout pass will give them
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_cranelift::CompiledModel;
 use warpspec_cranelift::bfs::{self, Stop as CStop};
+use warpspec_gen::pipeline::core_ir::{Action, CoreProgram, VerifiedCore, verify_core};
 use warpspec_gen::pipeline::lower::{LowerError, lower};
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, CompiledArtifact, CoreModel, CoreStmt, DeclineReason,
-    LayoutPlan, ModelPurpose, Sort, StateSchema, VarLayout, VarRepr, Width,
+    Analysis, Bounds, CompileOptions, CompiledArtifact, DeclineReason, LayoutPlan, ModelPurpose,
+    Sort, StateSchema, VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -27,16 +29,25 @@ use warpspec_value::canon::{CanonValue, Tree};
 /// A variable's sort and packed form, given the startup store its values live in
 type Vars = fn(&Tree) -> Vec<(Sort, VarRepr)>;
 
+/// A change to a layout plan
+type Adjust = fn(&mut LayoutPlan);
+
 /// The extra parts of a case's layout: the VIEW key's values' sorts and forms, and a change
 /// to the plan the layout helper places
 #[derive(Clone, Copy, Default)]
 struct Extra {
     view: Option<Vars>,
-    adjust: Option<fn(&mut LayoutPlan)>,
+    adjust: Option<Adjust>,
+    /// A change to the plan lowering alone receives, as a layout pass that broke its contract
+    /// would hand it
+    lower_adjust: Option<Adjust>,
+    /// A text whose presence in the startup name table the case reads before and after
+    /// lowering
+    probe_name: Option<&'static str>,
 }
 
 /// Which kind of decline a stage answered, as the test tells them apart
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Declined {
     Identity,
     Layout,
@@ -75,28 +86,35 @@ struct Ran {
     reference: Result<FinalReport, String>,
     core: Result<Shape, Declined>,
     compiled: Option<Result<CompiledArtifact, Declined>>,
+    /// Whether the startup name table held [`Extra::probe_name`] before and after lowering
+    probe_held: Option<(bool, bool)>,
 }
 
 /// The parts of a specialized model a case asserts
 #[derive(Debug, PartialEq, Eq)]
 struct Shape {
-    /// The two-way forks at the top of Init
-    init_forks: usize,
-    /// Next's slots, one per TLC action
+    /// The choices among alternatives anywhere in Init
+    init_choices: usize,
+    /// Next's slots: one, as the actions TLC splits Next into are not the compiler's input
     slots: usize,
     /// The label of each fault site, in site order
     fault_labels: Vec<String>,
 }
 
-fn shape(core: &CoreModel) -> Shape {
+fn shape(core: &CoreProgram) -> Shape {
+    fn choices(a: &Action) -> usize {
+        match a {
+            Action::Disabled | Action::Raise(_) | Action::Generate(_) => 0,
+            Action::Do(_, rest) => choices(rest),
+            Action::Choose(xs) => 1 + xs.iter().map(choices).sum::<usize>(),
+            Action::If { then, els, .. } => choices(then) + choices(els),
+            Action::ForEach { body, .. } => choices(body),
+        }
+    }
     Shape {
-        init_forks: core
-            .init
-            .iter()
-            .filter(|s| matches!(s, CoreStmt::Fork { branches } if branches.len() == 2))
-            .count(),
-        slots: core.slots.len(),
-        fault_labels: core.fault_sites.iter().map(|s| s.label.clone()).collect(),
+        init_choices: choices(&core.init),
+        slots: core.next.len(),
+        fault_labels: core.sites.iter().map(|s| s.label.clone()).collect(),
     }
 }
 
@@ -243,7 +261,7 @@ fn run_with(
             let StartupOutcome::Ready(ready) = outcome else {
                 panic!("{name}: startup settled the check");
             };
-            let (core, compiled) = {
+            let (core, compiled, probe_held) = {
                 let snap = ready.snapshot().expect("a snapshot");
                 let input = snap.compiler_input().expect("a compiler input");
                 let names: Vec<String> = (0..input.program.vars.len())
@@ -261,12 +279,30 @@ fn run_with(
                     adjust(&mut plan);
                 }
                 let opts = options(purpose);
-                let core = specialize(&input, &analysis(), &plan, &opts);
+                let core: Result<VerifiedCore, Declined> =
+                    specialize(&input, &analysis(), &plan, &opts)
+                        .map_err(|d| Declined::from(&d))
+                        .and_then(|p| {
+                            verify_core(p).map_err(|e| {
+                                Declined::Internal(format!("Core does not verify: {e:?}"))
+                            })
+                        });
+                let mut lowered = plan.clone();
+                if let Some(adjust) = extra.lower_adjust {
+                    adjust(&mut lowered);
+                }
+                let held = || {
+                    extra
+                        .probe_name
+                        .map(|n| input.startup.tree.names().get(n).is_some())
+                };
+                let before = held();
                 let compiled = core
                     .as_ref()
                     .ok()
-                    .map(|m| lower(m, &input, &plan, &opts).map_err(|d| Declined::from(&d)));
-                (core.as_ref().map(shape).map_err(Declined::from), compiled)
+                    .map(|c| lower(c, &input, &lowered, &opts).map_err(|d| Declined::from(&d)));
+                let probe_held = before.zip(held());
+                (core.map(|c| shape(c.program())), compiled, probe_held)
             };
             let reference = ready
                 .search()
@@ -276,6 +312,7 @@ fn run_with(
                 reference,
                 core,
                 compiled,
+                probe_held,
             })
         },
     )
@@ -315,6 +352,8 @@ struct Collect {
 
 /// One thing an expansion hands the sink
 enum Event {
+    /// A successor generated, which TLC counts whatever follows
+    Generated,
     State(Vec<u64>),
     Overflow,
     Pruned(u32),
@@ -323,6 +362,7 @@ enum Event {
 impl Sink for Collect {
     fn generated(&mut self) {
         self.generated += 1;
+        self.events.push(Event::Generated);
     }
     fn runtime(&mut self, f: HostFn, args: &[Value]) -> Result<Value, LirError> {
         Ok(RT.with_borrow_mut(|rt| rt.call(f, args)))
@@ -585,9 +625,9 @@ fn interp_search(m: &Module) -> Found {
             let mut sink = Collect::default();
             it.call("successors", &mut [state(s)], Some(&mut sink))
                 .expect("successors");
-            generated += sink.generated;
             for ev in sink.events {
                 match ev {
+                    Event::Generated => generated += 1,
                     Event::Overflow => return found(&seen, generated, Some("fault".into())),
                     Event::Pruned(code) => {
                         return found(&seen, generated, Some(format!("pruned {code}")));
@@ -629,6 +669,13 @@ fn both(ran: &Ran) -> Found {
 /// [`both`] with what the search printed, Init's prints first, which both backends must
 /// print alike
 fn both_printing(ran: &Ran) -> (Found, Vec<Vec<String>>) {
+    let (_, jit, prints) = searched(ran);
+    (jit, prints)
+}
+
+/// The searches of a verdict module on the LIR interpreter, which counts each successor the
+/// model hands its sink, and on Cranelift's standalone search, then what both printed
+fn searched(ran: &Ran) -> (Found, Found, Vec<Vec<String>>) {
     let compiled = ran
         .compiled
         .as_ref()
@@ -678,7 +725,7 @@ fn both_printing(ran: &Ran) -> (Found, Vec<Vec<String>>) {
     if lir.stop.is_none() {
         assert_eq!(lir, jit, "the LIR interpreter and Cranelift count alike");
     }
-    (jit, jit_prints)
+    (lir, jit, jit_prints)
 }
 
 /// The verdict module a case lowered
@@ -1163,7 +1210,7 @@ fn init_disjunction_of_register_writes_forks_in_tlc_order() {
     // TLC generates both initial states, one distinct, and the one successor of it
     assert_eq!(passed(&ran), (1, 3));
     assert_eq!(
-        ran.core.as_ref().map(|c| c.init_forks),
+        ran.core.as_ref().map(|c| c.init_choices),
         Ok(1),
         "Init forks once, as TLC splits the disjunction"
     );
@@ -1306,7 +1353,7 @@ fn the_pipeline_sources_hold_no_heap_value_or_thread_local() {
 }
 
 #[test]
-fn next_splits_into_tlc_actions_each_walked_once() {
+fn next_is_one_action_walked_once() {
     let ran = run(
         "die_hard_slots",
         DIE_HARD,
@@ -1316,8 +1363,8 @@ fn next_splits_into_tlc_actions_each_walked_once() {
     );
     assert_eq!(
         ran.core.as_ref().map(|c| c.slots),
-        Ok(6),
-        "one slot per disjunct of Next"
+        Ok(1),
+        "TLC names one action, Next, whose disjuncts the slot chooses between"
     );
     let m = verdict(&ran);
     assert_eq!(
@@ -1335,7 +1382,7 @@ fn next_splits_into_tlc_actions_each_walked_once() {
         }
     );
 
-    // a static existential splits into one action per binding, after the disjunction's own
+    // a static existential chooses per binding inside the same action
     let ran = run(
         "exists_slots",
         r#"---- MODULE ExistsSlots ----
@@ -1350,7 +1397,7 @@ Next == \/ \E i \in 1..3 : x' = (x + i) % 5
         |_| vec![(Sort::Int, int(0, 3))],
         ModelPurpose::VerdictReady,
     );
-    assert_eq!(ran.core.as_ref().map(|c| c.slots), Ok(4));
+    assert_eq!(ran.core.as_ref().map(|c| c.slots), Ok(1));
     assert_eq!(passed(&ran), (5, 21));
     assert_eq!(
         both(&ran),
@@ -1608,7 +1655,7 @@ Inc == /\ x < 3
        /\ TLCSet(1, TLCGet(1) + 1)
        /\ x' = x + 1
        /\ s' = s \cup {x}
-       /\ PrintT(<<x, s, [n |-> x, ok |-> x > 1]>>)
+       /\ PrintT(<<x, [n |-> x, ok |-> x > 1]>>)
 Reset == /\ x = 3
          /\ Print(<<"reset", TLCGet(1)>>, TRUE)
          /\ x' = 0
@@ -2110,4 +2157,658 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
         var(5),
         [Open(fun), I(2), Bool(false), I(3), Bool(true), Close]
     );
+    // a cursor whose rebuild is no pruned successor stops the decoder instead of printing
+    // whatever the rebuild left behind
+    assert!(
+        d.successor_var(from, 0, &[5], 0).is_err(),
+        "a cursor past the slot's successors"
+    );
+    assert!(
+        d.successor_var(from, 9, &[0], 0).is_err(),
+        "a slot the model has none of"
+    );
+}
+
+/// Where `build` stops among the successors of `s`: the site it leaves in the successor's
+/// first word and the fault `fault` gives at the same cursor, `None` when every successor
+/// builds
+fn stop_site(m: &Module, s: &[u64]) -> Option<(u64, Option<FaultKind>)> {
+    let it = Interp::new(m).expect("an interpretable module");
+    let args = |want: u64| {
+        vec![
+            state(s),
+            state(&vec![0; s.len()]),
+            Value::int(Int::U32, 0),
+            state(&[want]),
+        ]
+    };
+    for want in 0..64 {
+        let mut a = args(want);
+        let built = it
+            .call("build", &mut a, Some(&mut Collect::default()))
+            .expect("build")
+            .bits()
+            .expect("an outcome") as u32;
+        match built & warpspec_abi::OUTCOME_MASK {
+            warpspec_abi::BUILT | warpspec_abi::CONSTRAINED => {}
+            warpspec_abi::DISABLED => return None,
+            _ => {
+                let site = words(&a[1])[0];
+                let mut a = args(want);
+                let code = it
+                    .call("fault", &mut a, Some(&mut Collect::default()))
+                    .expect("fault")
+                    .bits()
+                    .expect("a code") as u32;
+                return Some((site, FaultKind::from_code(code)));
+            }
+        }
+    }
+    panic!("a stop or the end of the successors within 64 builds");
+}
+
+/// A case of TLC's, with what TLC 2026.11.28 (`-workers 1 -fp 0 -seed 1`) answered
+struct Pin {
+    name: &'static str,
+    spec: &'static str,
+    cfg: &'static str,
+    vars: Vars,
+    /// TLC's distinct and generated states, and where the search stops
+    found: Found,
+    /// Where `build` stops among the initial state's successors
+    site: Option<(u64, FaultKind)>,
+    /// What TLC printed, when the search itself decides it
+    prints: Option<Vec<Vec<String>>>,
+}
+
+#[test]
+fn searches_stop_where_and_as_tlc_does() {
+    let module = |name: &str, body: &str| {
+        format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{body}\n====\n")
+    };
+    let found = |distinct, generated, stop: Option<&str>| Found {
+        distinct,
+        generated,
+        stop: stop.map(str::to_owned),
+    };
+    let module_error = FaultKind::ModuleError;
+    let int01: Vars = |_| vec![(Sort::Int, int(0, 1))];
+    let pins = [
+        // a failure before any successor is generated: exit 255, 1/1, and the later
+        // disjunct's print never runs
+        Pin {
+            name: "Before",
+            spec: "Init == x = 0\nNext == (x' = 1 \\div x) \\/ (PrintT(99) /\\ x' = 0)",
+            cfg: "INIT Init\nNEXT Next\n",
+            vars: int01,
+            found: found(1, 1, Some("fault")),
+            site: Some((0, module_error)),
+            prints: Some(vec![]),
+        },
+        // the same after a sibling generated a successor: exit 255, 2/1, still before the
+        // failing successor is generated
+        Pin {
+            name: "DelayedGuard",
+            spec: "Init == x = 0\nNext == (x = 0 /\\ x' = 0) \\/ (x' = 1 \\div x) \\/ (PrintT(99) /\\ x' = 1)",
+            cfg: "INIT Init\nNEXT Next\n",
+            vars: int01,
+            found: found(1, 2, Some("fault")),
+            site: Some((0, module_error)),
+            prints: Some(vec![]),
+        },
+        // a CONSTRAINT failing on the generated successor x = 1: exit 255, 2/1
+        Pin {
+            name: "After",
+            spec: "C == 1 \\div (1 - x) = 1\nInit == x = 0\nNext == x' = 1",
+            cfg: "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+            vars: int01,
+            found: found(1, 2, Some("fault")),
+            site: Some((
+                warpspec_abi::GENERATED_SITE,
+                FaultKind::ConstraintError(FaultCause::ModuleError),
+            )),
+            prints: Some(vec![]),
+        },
+        // a successor that leaves x unassigned: exit 75, 2/1
+        Pin {
+            name: "Incomplete",
+            spec: "Init == x = 0\nNext == x = 0 \\/ x' = 0",
+            cfg: "INIT Init\nNEXT Next\n",
+            vars: int01,
+            found: found(1, 2, Some("fault")),
+            site: Some((warpspec_abi::INCOMPLETE_SITE, FaultKind::EncodingLimit)),
+            prints: Some(vec![]),
+        },
+        // an invariant broken by the first successor: exit 12, 2/2, trace 0 -> 1
+        Pin {
+            name: "Kept",
+            spec: "I == x = 0\nInit == x = 0\nNext == (x' = 1) \\/ (PrintT(99) /\\ x' = 0)",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT I\n",
+            vars: int01,
+            found: found(2, 2, Some("invariant 1")),
+            site: None,
+            prints: None,
+        },
+        // the same on a successor the CONSTRAINT prunes: exit 12, 2/1, trace 0 -> 1
+        Pin {
+            name: "Pruned",
+            spec: "C == x = 0\nI == x = 0\nInit == x = 0\nNext == (x' = 1) \\/ (PrintT(99) /\\ x' = 0)",
+            cfg: "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT I\n",
+            vars: int01,
+            found: found(1, 2, Some("pruned 1")),
+            site: None,
+            prints: None,
+        },
+        // a typed model value tested against Nat: TLC's evaluation error (exit 75), 1/1
+        Pin {
+            name: "ModelTyped",
+            spec: "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Nat)",
+            cfg: "CONSTANT mv = A_1\nINIT Init\nNEXT Next\n",
+            vars: |_| vec![(Sort::Bool, VarRepr::Bool)],
+            found: found(1, 1, Some("fault")),
+            site: Some((0, FaultKind::EvalError)),
+            prints: Some(vec![]),
+        },
+    ];
+    for pin in pins {
+        let ran = run(
+            &format!("pin_{}", pin.name),
+            &module(pin.name, pin.spec),
+            pin.cfg,
+            pin.vars,
+            ModelPurpose::VerdictReady,
+        );
+        let answer = &reference(&ran).report.verdict;
+        match pin.found.stop.as_deref() {
+            Some("invariant 1" | "pruned 1") => assert_eq!(
+                answer,
+                &Verdict::Violated {
+                    invariant: "I".into()
+                },
+                "{}",
+                pin.name
+            ),
+            _ => assert_ne!(answer, &Verdict::Passed, "{}", pin.name),
+        }
+        // Cranelift's standalone search leaves the successors a stop's stage counts to the
+        // host, which reads the stage from `fault` below; the model's own sink events carry
+        // TLC's counts
+        let (lir, jit, prints) = searched(&ran);
+        assert_eq!(lir, pin.found, "{}", pin.name);
+        assert_eq!(jit.stop, pin.found.stop, "{}", pin.name);
+        if let Some(want) = &pin.prints {
+            assert_eq!(&prints, want, "{}: no effect after the stop", pin.name);
+        }
+        let m = verdict(&ran);
+        let init = &m.meta.init[..m.meta.words as usize];
+        assert_eq!(
+            stop_site(m, init),
+            pin.site.map(|(site, kind)| (site, Some(kind))),
+            "{}",
+            pin.name
+        );
+    }
+}
+
+#[test]
+fn effects_and_model_values_run_as_tlc() {
+    struct Case {
+        name: &'static str,
+        spec: &'static str,
+        cfg: &'static str,
+        vars: Vars,
+        /// TLC's distinct and generated states; every case passes
+        counts: (u64, u64),
+        prints: Vec<Vec<String>>,
+    }
+    let int01: Vars = |_| vec![(Sort::Int, int(0, 1))];
+    let boolean: Vars = |_| vec![(Sort::Bool, VarRepr::Bool)];
+    let line = |s: &str| vec![s.to_owned()];
+    let cases = [
+        // a CONSTRAINT that prints, on the initial state and on its successor
+        Case {
+            name: "InitCheckPrint",
+            spec: "C == PrintT(x)\nInit == x = 0\nNext == x' = x",
+            cfg: "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+            vars: int01,
+            counts: (1, 2),
+            prints: vec![line("0"), line("0")],
+        },
+        // a CONSTRAINT that writes a register after one that prunes x = 1
+        Case {
+            name: "PruneRegs",
+            spec: "C1 == x = 0\nC2 == TLCSet(0, x)\nInit == x \\in {0, 1}\nNext == x' = x",
+            cfg: "INIT Init\nNEXT Next\nCONSTRAINT C1 C2\n",
+            vars: int01,
+            counts: (1, 3),
+            prints: vec![],
+        },
+        // the register Init wrote, read in the arm taken: x' = 0, so one distinct state
+        Case {
+            name: "CondRead",
+            spec: "Init == TLCSet(0, 0) /\\ x = 0\nNext == x' = IF x = 0 THEN TLCGet(0) ELSE 1",
+            cfg: "INIT Init\nNEXT Next\n",
+            vars: int01,
+            counts: (1, 2),
+            prints: vec![],
+        },
+        // an action's universal quantifier runs its body for each member, in TLC's order
+        Case {
+            name: "ActionAll",
+            spec: "Init == x = 0\nNext == (\\A i \\in {1, 2, 3} : PrintT(i)) /\\ x' = 0",
+            cfg: "INIT Init\nNEXT Next\n",
+            vars: int01,
+            counts: (1, 2),
+            prints: vec![line("1"), line("3"), line("2")],
+        },
+        // an untyped model value is in neither Nat nor Int
+        Case {
+            name: "ModelNat",
+            spec: "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Nat)",
+            cfg: "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            vars: boolean,
+            counts: (1, 2),
+            prints: vec![],
+        },
+        Case {
+            name: "ModelInt",
+            spec: "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Int)",
+            cfg: "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            vars: boolean,
+            counts: (1, 2),
+            prints: vec![],
+        },
+        // the bound context that decides the existential comes before the failing one
+        Case {
+            name: "TwoBounds",
+            spec: "Init == x = {0, 1}\nNext == x' = IF (\\E i \\in x, j \\in x : (i = 1 /\\ j = 0) \\/ (IF j = 1 THEN 1 \\div 0 = 0 ELSE FALSE)) THEN x ELSE {}",
+            cfg: "INIT Init\nNEXT Next\n",
+            vars: |tree| {
+                vec![(
+                    Sort::Set(Box::new(Sort::Int)),
+                    VarRepr::BitSet {
+                        universe: ints(tree, 0..=1),
+                        bits: Width::new(2),
+                    },
+                )]
+            },
+            counts: (1, 2),
+            prints: vec![],
+        },
+    ];
+    for c in cases {
+        let spec = format!(
+            "---- MODULE {} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{}\n====\n",
+            c.name, c.spec
+        );
+        let ran = run(
+            &format!("pin_{}", c.name),
+            &spec,
+            c.cfg,
+            c.vars,
+            ModelPurpose::VerdictReady,
+        );
+        assert!(ran.core.is_ok(), "{}: {:?}", c.name, ran.core);
+        assert_eq!(passed(&ran), c.counts, "{}", c.name);
+        let (found, prints) = both_printing(&ran);
+        assert_eq!(
+            found,
+            Found {
+                distinct: c.counts.0,
+                generated: c.counts.1,
+                stop: None
+            },
+            "{}",
+            c.name
+        );
+        assert_eq!(prints, c.prints, "{}", c.name);
+        assert_eq!(reference(&ran).report.prints, c.prints, "{}", c.name);
+    }
+    // TLC reads the register only where the taken arm uses the LET's definition (2/1, the
+    // same states as above); an effectful definition is declined, not evaluated eagerly
+    let ran = run(
+        "pin_LocalRead",
+        "---- MODULE LocalRead ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == TLCSet(0, 0) /\\ x = 0\nNext == LET Read == TLCGet(0) IN x' = IF x = 0 THEN Read ELSE 1\n====\n",
+        "INIT Init\nNEXT Next\n",
+        int01,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (1, 2));
+    assert_eq!(ran.core, Err(Declined::Effect));
+    // an Init that reads back the register its own CONSTRAINT wrote: TLC passes, 3/1
+    let ran = run(
+        "pin_InitC",
+        "---- MODULE InitC ----\nEXTENDS Integers, TLC\nVARIABLE x\nC1 == x = 0\nC2 == TLCSet(0, 1)\nInit == TLCSet(0, 0) /\\ (x = 1 \\/ x = TLCGet(0))\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\nCONSTRAINT C1 C2\n",
+        int01,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (1, 3));
+    assert_eq!(ran.core, Err(Declined::Effect));
+}
+
+#[test]
+fn forms_tlc_answers_by_representation_decline() {
+    let cases = [
+        // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
+        (
+            "PrintSet",
+            "VARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x",
+            "INIT Init\nNEXT Next\n",
+        ),
+        // TLC fails (exit 75) applying a function with an integer domain to a model value
+        (
+            "ExModel",
+            "CONSTANT mv\nVARIABLE x\nInit == x = [i \\in 1..2 |-> 0]\nNext == x' = [x EXCEPT ![mv] = 1]",
+            "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+        ),
+    ];
+    for (name, body, cfg) in cases {
+        let spec = format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\n{body}\n====\n");
+        let ran = run(
+            &format!("pin_{name}"),
+            &spec,
+            cfg,
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(ran.core, Err(Declined::Identity), "{name}");
+        assert!(ran.compiled.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn layouts_that_break_their_contract_are_compiler_defects() {
+    const REC: &str = r#"---- MODULE Rec ----
+EXTENDS Naturals
+VARIABLES r, y
+Init == r = [a |-> 0] /\ y = "u"
+Next == UNCHANGED <<r, y>>
+====
+"#;
+    let vars: Vars = |tree| {
+        vec![
+            (
+                Sort::Record(BTreeMap::from([("a".to_string(), Sort::Int)])),
+                VarRepr::Record(vec![("a".into(), int(0, 1))]),
+            ),
+            (
+                Sort::Str,
+                VarRepr::Enum {
+                    values: vec![s(tree, "u")],
+                    bits: Width::new(1),
+                },
+            ),
+        ]
+    };
+    fn enum_values(p: &mut LayoutPlan, f: fn(&CanonValue) -> Vec<CanonValue>) {
+        if let VarRepr::Enum { values, .. } = &mut p.schema.vars[1].repr {
+            let v = values[0].clone();
+            *values = f(&v);
+        }
+    }
+    let cases: [(&str, Adjust); 4] = [
+        ("empty_enum", |p| enum_values(p, |_| vec![])),
+        ("duplicate_enum", |p| {
+            enum_values(p, |v| vec![v.clone(), v.clone()])
+        }),
+        // the second variable placed over the first's bits
+        ("overlap", |p| p.schema.vars[1].bit_offset = Width::new(0)),
+        // a record field the startup name table never ranked
+        ("unranked_name", |p| {
+            if let VarRepr::Record(fs) = &mut p.schema.vars[0].repr {
+                fs[0].0 = "zz_unranked".into();
+            }
+            if let Sort::Record(fs) = &mut p.schema.vars[0].sort {
+                let s = fs.remove("a").expect("the field");
+                fs.insert("zz_unranked".into(), s);
+            }
+        }),
+    ];
+    for (name, adjust) in cases {
+        let ran = run_with(
+            &format!("contract_{name}"),
+            REC,
+            "INIT Init\nNEXT Next\n",
+            vars,
+            Extra {
+                lower_adjust: Some(adjust),
+                probe_name: Some("zz_unranked"),
+                ..Extra::default()
+            },
+            ModelPurpose::VerdictReady,
+        );
+        assert!(ran.core.is_ok(), "{name}: the layout specialized is sound");
+        assert!(
+            matches!(ran.compiled, Some(Err(Declined::Internal(_)))),
+            "{name}: {:?}",
+            ran.compiled.as_ref().map(|r| r.as_ref().err())
+        );
+        // lowering only reads the startup's names: it never ranks a new one
+        assert_eq!(ran.probe_held, Some((false, false)), "{name}");
+    }
+}
+
+#[test]
+fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
+    use warpspec_gen::pipeline::core_ir::{
+        Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect, EffectPhase, EffectSite,
+        End, FaultSite, FaultSiteId, Generated, Judge, Slot, Stmt, TempId,
+    };
+    let tree = Tree::new(warpspec_value::canon::NameTable::new(std::iter::empty()));
+    let one = CoreVal::Static(tree.int(1));
+    let yes = CoreVal::Static(tree.bool(true));
+    let no = CoreVal::Static(tree.bool(false));
+    let x = CoreVal::Dynamic(TempId(0), Sort::Int);
+    let keep = |v: CoreVal| {
+        Action::Generate(Generated::Complete {
+            state: vec![v],
+            judge: Judge::Keep,
+        })
+    };
+    let site = FaultSite {
+        id: FaultSiteId(0),
+        fault: FaultKind::ModuleError,
+        label: "The second argument of \\div is 0.".into(),
+        expr: None,
+    };
+    // Next binds x from the state, then does `body`, then keeps `x`
+    let program = |body: Vec<Stmt>, temps: Vec<Sort>, last: Action| CoreProgram {
+        vars: 1,
+        init: keep(one.clone()),
+        next: vec![Slot {
+            name: "Next".into(),
+            body: Action::Do(
+                std::iter::once(Stmt::Let {
+                    dst: TempId(0),
+                    sort: Sort::Int,
+                    def: Def::Expr(CoreExpr::ReadVar(VarId::from_index(0))),
+                })
+                .chain(body)
+                .collect(),
+                Box::new(last),
+            ),
+        }],
+        invariants: vec![],
+        view: None,
+        sites: vec![site.clone()],
+        temps,
+    };
+    let int2 = vec![Sort::Int, Sort::Int];
+    let div = |dst| Stmt::Let {
+        dst,
+        sort: Sort::Int,
+        def: Def::Expr(CoreExpr::Binary(CoreBinOp::Div, one.clone(), x.clone())),
+    };
+    let successor = |number| EffectSite {
+        phase: EffectPhase::Successor,
+        number,
+    };
+    let cases: Vec<(&str, CoreProgram, CoreVerifyError)> = vec![
+        // what one arm binds read after the conditional
+        (
+            "arm_local_escape",
+            program(
+                vec![Stmt::If {
+                    cond: yes.clone(),
+                    join: TempId(1),
+                    sort: Sort::Int,
+                    then: Block {
+                        stmts: vec![Stmt::Let {
+                            dst: TempId(2),
+                            sort: Sort::Int,
+                            def: Def::Expr(CoreExpr::Val(one.clone())),
+                        }],
+                        end: End::Yield(CoreVal::Dynamic(TempId(2), Sort::Int)),
+                    },
+                    els: Block {
+                        stmts: vec![],
+                        end: End::Yield(one.clone()),
+                    },
+                }],
+                vec![Sort::Int, Sort::Int, Sort::Int],
+                keep(CoreVal::Dynamic(TempId(2), Sort::Int)),
+            ),
+            CoreVerifyError::NotInScope(TempId(2)),
+        ),
+        // the successor read back through a primed variable
+        (
+            "primed_read",
+            program(
+                vec![Stmt::Let {
+                    dst: TempId(1),
+                    sort: Sort::Int,
+                    def: Def::Expr(CoreExpr::ReadPrime(VarId::from_index(0))),
+                }],
+                int2.clone(),
+                keep(x.clone()),
+            ),
+            CoreVerifyError::PrimedRead,
+        ),
+        // a check naming a site the program has none of
+        (
+            "absent_site",
+            program(
+                vec![Stmt::Check {
+                    cond: yes.clone(),
+                    site: FaultSiteId(7),
+                }],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::UnknownSite(FaultSiteId(7)),
+        ),
+        // a statement after a check known to fail, which must end its region as a raise
+        (
+            "op_after_raise",
+            program(
+                vec![
+                    Stmt::Check {
+                        cond: no.clone(),
+                        site: FaultSiteId(0),
+                    },
+                    div(TempId(1)),
+                ],
+                int2.clone(),
+                keep(x.clone()),
+            ),
+            CoreVerifyError::KnownFailure(FaultSiteId(0)),
+        ),
+        // a division by a value that may be 0 with no check before it
+        (
+            "unguarded_partial",
+            program(vec![div(TempId(1))], int2.clone(), keep(x.clone())),
+            CoreVerifyError::UnguardedPartial(TempId(1)),
+        ),
+        // one temporary generated twice
+        (
+            "duplicate_generation",
+            program(
+                vec![
+                    Stmt::Let {
+                        dst: TempId(1),
+                        sort: Sort::Int,
+                        def: Def::Expr(CoreExpr::Val(one.clone())),
+                    },
+                    Stmt::Let {
+                        dst: TempId(1),
+                        sort: Sort::Int,
+                        def: Def::Expr(CoreExpr::Val(one.clone())),
+                    },
+                ],
+                int2.clone(),
+                keep(x.clone()),
+            ),
+            CoreVerifyError::Redefined(TempId(1)),
+        ),
+        // a candidate of two values for one variable
+        (
+            "duplicate_assignment",
+            program(
+                vec![],
+                vec![Sort::Int],
+                Action::Generate(Generated::Complete {
+                    state: vec![x.clone(), x.clone()],
+                    judge: Judge::Keep,
+                }),
+            ),
+            CoreVerifyError::Candidate("a candidate of 2 values for 1 variables".into()),
+        ),
+        // a successor's print carrying Init's phase
+        (
+            "missing_effect_phase",
+            program(
+                vec![Stmt::Effect {
+                    effect: Effect::PrintT { value: x.clone() },
+                    site: EffectSite {
+                        phase: EffectPhase::Init,
+                        number: None,
+                    },
+                }],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::WrongPhase {
+                expected: EffectPhase::Successor,
+                found: EffectPhase::Init,
+            },
+        ),
+        // a successor's print with no number in walk order
+        (
+            "unnumbered_effect",
+            program(
+                vec![Stmt::Effect {
+                    effect: Effect::PrintT { value: x.clone() },
+                    site: successor(None),
+                }],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::EffectNumber {
+                expected: Some(1),
+                found: None,
+            },
+        ),
+    ];
+    for (name, p, want) in cases {
+        assert_eq!(verify_core(p).err(), Some(want), "{name}");
+    }
+    // the same frame with a guarded division and a numbered print verifies
+    let ok = program(
+        vec![
+            Stmt::Check {
+                cond: yes,
+                site: FaultSiteId(0),
+            },
+            div(TempId(1)),
+            Stmt::Effect {
+                effect: Effect::PrintT { value: x.clone() },
+                site: successor(Some(1)),
+            },
+        ],
+        int2,
+        keep(x),
+    );
+    let verified = verify_core(ok).expect("a well-formed program verifies");
+    assert_eq!(verified.effect_cuts(), &[1]);
 }

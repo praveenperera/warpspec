@@ -1,26 +1,29 @@
 //! The built-in operators of the standard modules: computed by `warpspec_value::canon::ops`
 //! where every operand is known, otherwise written as ANF nodes behind the explicit checks TLC
 //! makes (a zero divisor, an overflow past 32 bits, `Head` of `<<>>`), and the TLC module's
-//! effects as ordered [`CoreEffect`]s
+//! effects as ordered [`Effect`]s
 //!
-//! Integer division, remainder and exponentiation have no operator in `canon::ops`, which
-//! builds values: on known operands `warpspec_value::integer` computes them, so the value and
-//! TLC's error text (with its operands) come from the one owner the interpreter also uses. On
-//! operands known only at run time the check's label names the error for diagnostics
+//! Every argument is evaluated first, in order, as TLC evaluates the arguments of an operator
+//! its Java code implements. Integer division, remainder and exponentiation on known operands
+//! come from `warpspec_value::integer`, the one owner the interpreter also uses
+
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
 use warpspec_sema::startup::StartupRegister;
-use warpspec_value::canon::{CanonValue, Node, OpError, Read, Reader, ops, to_tlc_string};
+use warpspec_value::canon::Reader;
+use warpspec_value::canon::{CanonValue, OpError, ops, to_tlc_string};
 use warpspec_value::integer::{self, Division};
 use warpspec_value::{Fault, FaultClass};
 
 use super::env::Env;
-use super::value::{members, static_int};
-use super::{Halt, Mode, R, Spec, St, sorts, unsupported};
-use crate::pipeline::types::{
-    CoreBinOp, CoreEffect, CoreExpr, CoreUnOp, CoreVal, DeclineReason, Sort,
+use super::value::all_static;
+use super::{
+    Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
+use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
+use crate::pipeline::types::DeclineReason;
 
 impl<'a> Spec<'a> {
     pub(super) fn builtin(
@@ -33,33 +36,47 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         use BuiltinId as B;
-        // Boolean-valued effects first: their arguments are evaluated in order too
+        // the infinite sets are values no walk lists; membership tests them apart
+        if let B::Nat | B::IntSet | B::Real | B::Strings | B::Seq = b {
+            return unsupported("an infinite set as a value");
+        }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(self.value(a, env, st)?);
         }
+        let Some(arity) = arity(b) else {
+            return unsupported(format!("the operator {b:?}"));
+        };
+        if vals.len() != arity {
+            return unsupported(format!("{b:?} applied to {} arguments", vals.len()));
+        }
         let arg = |i: usize| vals[i].clone();
         match b {
-            B::Plus | B::Minus | B::Times => self.arith(b, arg(0), arg(1), id),
-            B::Div | B::Mod => self.divide(b, arg(0), arg(1), id),
+            B::Plus => self.arith(CoreBinOp::Add, arg(0), arg(1), id),
+            B::Minus => self.arith(CoreBinOp::Sub, arg(0), arg(1), id),
+            B::Times => self.arith(CoreBinOp::Mul, arg(0), arg(1), id),
+            B::Div => self.divide(Division::Quotient, arg(0), arg(1), id),
+            B::Mod => self.divide(Division::Modulo, arg(0), arg(1), id),
             B::Pow => self.power(arg(0), arg(1), id),
             B::Neg => {
-                let x = self.integer(arg(0), id)?;
                 let zero = CoreVal::Static(self.tree.int(0));
-                self.arith(B::Minus, zero, x, id)
+                self.arith(CoreBinOp::Sub, zero, arg(0), id)
             }
             B::Lt => self.compare(CoreBinOp::Lt, arg(0), arg(1), id),
             B::Gt => self.compare(CoreBinOp::Gt, arg(0), arg(1), id),
             B::Le => self.compare(CoreBinOp::Le, arg(0), arg(1), id),
             B::Ge => self.compare(CoreBinOp::Ge, arg(0), arg(1), id),
             B::Range => {
-                let (Some(lo), Some(hi)) = (static_int(&arg(0)), static_int(&arg(1))) else {
+                let lo = self.integer(arg(0), id)?;
+                let hi = self.integer(arg(1), id)?;
+                let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) else {
                     return unsupported("an interval with bounds known only at run time");
                 };
-                let n = i64::from(hi) - i64::from(lo) + 1;
-                if n > super::MAX_UNROLL as i64 {
+                let n = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
+                if n > super::MAX_UNROLL {
                     return unsupported("an interval too large to list");
                 }
+                self.set_budget(n)?;
                 let xs = (lo..=hi).map(|i| self.tree.int(i)).collect();
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
                     .map(CoreVal::Static)
@@ -69,227 +86,112 @@ impl<'a> Spec<'a> {
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
                     .map(CoreVal::Static)
             }
-            B::Union | B::Intersect | B::SetMinus => {
-                let op = match b {
-                    B::Union => CoreBinOp::SetUnion,
-                    B::Intersect => CoreBinOp::SetIntersect,
-                    _ => CoreBinOp::SetDiff,
-                };
-                self.set_op(op, arg(0), arg(1), id)
-            }
+            B::Union => self.set_op(CoreBinOp::SetUnion, arg(0), arg(1), id),
+            B::Intersect => self.set_op(CoreBinOp::SetIntersect, arg(0), arg(1), id),
+            B::SetMinus => self.set_op(CoreBinOp::SetDiff, arg(0), arg(1), id),
             B::Subseteq => self.subseteq(arg(0), arg(1), id),
-            B::Subset | B::BigUnion => match arg(0) {
+            B::Subset => match arg(0) {
                 CoreVal::Static(s) => {
-                    let r = if b == B::Subset {
-                        ops::subset::<_, OpError>(self.tree, &s)
-                    } else {
-                        ops::big_union::<_, OpError>(self.tree, &s)
-                    };
+                    if members(&s).is_some_and(|m| m.len() > 16) {
+                        return unsupported("the subsets of a set too large to list");
+                    }
+                    let r = ops::subset::<_, OpError>(self.tree, &s);
+                    let r = self.op(r, FaultCause::EvalError, id)?;
+                    self.set_budget(members(&r).map_or(0, |m| m.len()))?;
+                    Ok(CoreVal::Static(r))
+                }
+                CoreVal::Dynamic(..) => unsupported("the subsets of a set known only at run time"),
+            },
+            B::BigUnion => match arg(0) {
+                CoreVal::Static(s) => {
+                    let r = ops::big_union::<_, OpError>(self.tree, &s);
                     self.op(r, FaultCause::EvalError, id).map(CoreVal::Static)
                 }
-                v @ CoreVal::Dynamic(..) => {
-                    let s = sorts::of(&v);
-                    let (op, sort) = if b == B::Subset {
-                        (CoreUnOp::Subset, Sort::Set(Box::new(s)))
-                    } else {
-                        (CoreUnOp::Union, sorts::elem(&s))
-                    };
-                    Ok(self.b.bind(CoreExpr::Unary(op, v), sort))
-                }
+                CoreVal::Dynamic(..) => unsupported("UNION of a set known only at run time"),
             },
             B::Domain => self.domain(arg(0), id),
             B::Cardinality => match arg(0) {
                 CoreVal::Static(s) => {
                     let n = ops::cardinality(self.tree, &s);
                     let n = self.op(n.map_err(OpError::Tlc), FaultCause::ModuleError, id)?;
-                    let n = i32::try_from(n).map_err(|_| {
-                        Halt::Decline(DeclineReason::LayoutLimit {
-                            var: None,
-                            why: "a cardinality past 32 bits".into(),
-                        })
-                    })?;
+                    let Ok(n) = i32::try_from(n) else {
+                        return unsupported("a cardinality past 32 bits");
+                    };
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
-                v => {
-                    if !matches!(sorts::of(&v), Sort::Set(_)) {
-                        return unsupported("Cardinality of a value whose sort is no set");
-                    }
+                v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                     Ok(self.b.bind(CoreExpr::Unary(CoreUnOp::Card, v), Sort::Int))
                 }
+                CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
             },
             B::IsFiniteSet => match arg(0) {
                 CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
                 CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
-                _ => unsupported("IsFiniteSet of a value that is no listed set"),
+                CoreVal::Static(_) | CoreVal::Dynamic(..) => {
+                    unsupported("IsFiniteSet of a value that is no listed set")
+                }
             },
             B::Len => match arg(0) {
                 CoreVal::Static(s) => {
-                    let n = self.op(
-                        ops::len(self.tree, &s).map_err(OpError::Tlc),
-                        FaultCause::ModuleError,
-                        id,
-                    )?;
-                    Ok(CoreVal::Static(self.tree.int(n as i32)))
-                }
-                v => Ok(self.b.bind(CoreExpr::Unary(CoreUnOp::Len, v), Sort::Int)),
-            },
-            B::Head | B::Tail => match arg(0) {
-                CoreVal::Static(s) => {
-                    let r = if b == B::Head {
-                        ops::head::<_, OpError>(self.tree, &s)
-                    } else {
-                        ops::tail::<_, OpError>(self.tree, &s)
+                    let n = ops::len(self.tree, &s).map_err(OpError::Tlc);
+                    let n = self.op(n, FaultCause::ModuleError, id)?;
+                    let Ok(n) = i32::try_from(n) else {
+                        return unsupported("a length past 32 bits");
                     };
-                    self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static)
+                    Ok(CoreVal::Static(self.tree.int(n)))
                 }
                 v => {
-                    let len = self
-                        .b
-                        .bind(CoreExpr::Unary(CoreUnOp::Len, v.clone()), Sort::Int);
-                    let zero = CoreVal::Static(self.tree.int(0));
-                    let ok = self
-                        .b
-                        .bind(CoreExpr::Binary(CoreBinOp::Gt, len, zero), Sort::Bool);
-                    let what = if b == B::Head { "Head" } else { "Tail" };
-                    self.check(
-                        ok,
-                        FaultCause::ModuleError,
-                        format!("Attempted to apply {what} to the empty sequence"),
-                        id,
-                    )?;
-                    let s = sorts::of(&v);
-                    // a tuple's tail is shorter than it, so it is a sequence of its parts
-                    let (op, sort) = if b == B::Head {
-                        (CoreUnOp::Head, sorts::apply(&s))
-                    } else {
-                        (CoreUnOp::Tail, Sort::Seq(Box::new(sorts::apply(&s))))
-                    };
-                    Ok(self.b.bind(CoreExpr::Unary(op, v), sort))
+                    if !is_sequence(&sorts::of(&v)) {
+                        return unsupported("Len of a value whose sort is no sequence");
+                    }
+                    Ok(self.b.bind(CoreExpr::Unary(CoreUnOp::Len, v), Sort::Int))
                 }
             },
-            B::Append | B::Concat => match (arg(0), arg(1)) {
-                (CoreVal::Static(x), CoreVal::Static(y)) => {
-                    let r = if b == B::Append {
-                        ops::append::<_, OpError>(self.tree, &x, &y)
-                    } else {
-                        ops::concat::<_, OpError>(self.tree, &x, &y)
-                    };
-                    self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static)
-                }
-                (x, y) => {
-                    // the result's length is the operands' together, so it is a sequence of
-                    // the elements of both
-                    let sort = match b {
-                        B::Append => Sort::Seq(Box::new(sorts::join(
-                            &sorts::apply(&sorts::of(&x)),
-                            &sorts::of(&y),
-                        ))),
-                        _ => Sort::Seq(Box::new(sorts::join(
-                            &sorts::apply(&sorts::of(&x)),
-                            &sorts::apply(&sorts::of(&y)),
-                        ))),
-                    };
-                    let op = if b == B::Append {
-                        CoreBinOp::Append
-                    } else {
-                        CoreBinOp::Concat
-                    };
-                    Ok(self.b.bind(CoreExpr::Binary(op, x, y), sort))
-                }
-            },
-            B::ColonGt => self.all_static(
-                &vals,
-                "a function of one key",
-                |s, v| ops::single::<_, OpError>(s.tree, &v[0], &v[1]),
-                id,
-            ),
-            B::AtAt => self.all_static(
-                &vals,
-                "a merge of functions",
-                |s, v| ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1]),
-                id,
-            ),
-            B::SubSeq => self.all_static(
-                &vals,
-                "SubSeq",
-                |s, v| {
-                    let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
-                    let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
-                    ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
-                },
-                id,
-            ),
+            B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
+            B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
+            B::ColonGt => self.computed(&vals, "a function of one key", id, |s, v| {
+                ops::single::<_, OpError>(s.tree, &v[0], &v[1])
+            }),
+            B::AtAt => self.computed(&vals, "a merge of functions", id, |s, v| {
+                ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
+            }),
+            B::SubSeq => self.computed(&vals, "SubSeq", id, |s, v| {
+                let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
+                let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
+                ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
+            }),
             B::TlcEval => Ok(arg(0)),
             B::Print => {
-                self.effect(
-                    CoreEffect::Print {
-                        value: arg(1),
-                        label: arg(0),
-                    },
-                    id,
-                )?;
+                // TLC prints the first argument and gives the second
+                self.printable(&vals[0])?;
+                self.effect(Effect::Print {
+                    label: arg(0),
+                    value: arg(1),
+                })?;
                 Ok(arg(1))
             }
             B::PrintT => {
-                self.effect(CoreEffect::PrintT { value: arg(0) }, id)?;
+                self.printable(&vals[0])?;
+                self.effect(Effect::PrintT { value: arg(0) })?;
                 Ok(self.bool(true))
             }
-            B::Assert => {
-                let ok = self.boolean(arg(0), "the condition of Assert", id)?;
-                let msg = match &vals[1] {
-                    CoreVal::Static(c) => match c.node() {
-                        Node::Str(s) => Reader.str_text(s).to_owned(),
-                        _ => to_tlc_string(&Reader, c),
-                    },
-                    // the message TLC prints is the value, which no check label can hold
-                    CoreVal::Dynamic(..) if self.static_bool(&ok) != Some(true) => {
-                        return unsupported("an Assert whose message is known only at run time");
-                    }
-                    CoreVal::Dynamic(..) => return Ok(self.bool(true)),
-                };
-                self.check(ok, FaultCause::AssertFalse, msg, id)?;
-                Ok(self.bool(true))
-            }
+            B::Assert => self.assert(arg(0), &vals[1], id),
             B::TlcGet => self.tlc_get(arg(0), id),
-            B::TlcSet => {
-                let key = self.register(&vals[0], id)?;
-                if let Some(regs) = &mut self.regs
-                    && let CoreVal::Static(v) = &vals[1]
-                {
-                    regs.insert(key.clone(), Ok(v.clone()));
-                } else if self.regs.is_some() {
-                    return unsupported("TLCSet in Init of a value known only at run time");
-                } else if sorts::of(&vals[1]) != Sort::Int {
-                    // a register read as the search runs is read as an integer, which only
-                    // holds while every write the search makes is one
-                    return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
-                        op: None,
-                        why: "TLCSet in Next of a value that is no integer".into(),
-                    }));
-                }
-                self.effect(CoreEffect::WriteRegister { key, value: arg(1) }, id)?;
-                Ok(self.bool(true))
-            }
-            B::RandomElement => {
-                if st.mode == Mode::Init {
-                    return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
-                        op: None,
-                        why: "RandomElement in Init draws from the run's random stream".into(),
-                    }));
-                }
-                let dst = self.b.fresh_temp();
-                let set = arg(0);
-                let sort = sorts::elem(&sorts::of(&set));
-                self.effect(CoreEffect::RandomElement { dst, set }, id)?;
-                Ok(CoreVal::Dynamic(dst, sort))
-            }
+            B::TlcSet => self.tlc_set(arg(0), arg(1), st, id),
+            B::RandomElement => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "RandomElement draws from the run's random stream".into(),
+            })),
             B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => {
                 unsupported("an infinite set as a value")
             }
-            B::JavaTime | B::Any | B::ToString | B::Permutations | B::SortSeq | B::SelectSeq => {
-                unsupported(format!("the TLC operator {b:?}"))
-            }
-            B::FoldSet
+            B::JavaTime
+            | B::Any
+            | B::ToString
+            | B::Permutations
+            | B::SortSeq
+            | B::SelectSeq
+            | B::FoldSet
             | B::FoldFunction
             | B::FoldSeq
             | B::FoldFunctionOnSet
@@ -310,55 +212,88 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Writes an ordered effect where the walk stands, which runs exactly where TLC evaluates
-    /// it: conditional arms are statements, never speculative
-    fn effect(&mut self, effect: CoreEffect, id: Option<ExprId>) -> R<()> {
-        // Init's registers are followed at compile time, which an arm taken only at run time
-        // would leave unknown
-        if self.arms > 0
-            && self.regs.is_some()
-            && matches!(effect, CoreEffect::WriteRegister { .. })
-        {
-            return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+    /// Declines printing a value holding a set: TLC prints a set in the form its Java value
+    /// has (`1..2`, a union not yet normalized), which canonical values do not keep
+    fn printable(&self, v: &CoreVal) -> R<()> {
+        if holds_set(&sorts::of(v)) {
+            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
                 op: None,
-                why: format!(
-                    "TLCSet inside a conditional value of Init (expression {:?})",
-                    id.map(ExprId::get)
-                ),
+                expr: None,
+                why: "a print of a value holding a set, which TLC prints in its Java form".into(),
             }));
         }
+        Ok(())
+    }
+
+    /// Writes an ordered effect where the walk stands
+    fn effect(&mut self, effect: Effect) -> R<()> {
         if !self.opts.allow_effects || self.opts.gpu_target {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "an effect on a target that allows none".into(),
             }));
         }
-        self.b.effect(effect);
+        self.effect_gate()?;
+        let site = self.b.effect_site(self.phase, self.loops > 0);
+        self.b.effect(effect, site);
         Ok(())
     }
 
+    /// Declines an effect where the runtime cannot run it as TLC does: in an invariant or the
+    /// VIEW, which TLC evaluates again whenever it checks a state, or inside a run-time loop,
+    /// whose effects the runtime does not number
+    fn effect_gate(&self) -> R<()> {
+        let why = match self.phase {
+            EffectPhase::State => "an effect in an invariant or the VIEW",
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
+                if self.loops > 0 =>
+            {
+                "an effect inside a loop over a set known only at run time"
+            }
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => return Ok(()),
+        };
+        Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: why.into(),
+        }))
+    }
+
+    /// `Assert(ok, msg)`, both evaluated before it tests `ok`
+    fn assert(&mut self, ok: CoreVal, msg: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let ok = self.boolean(ok, "the condition of Assert", id)?;
+        if static_bool(&ok) == Some(true) {
+            return Ok(self.bool(true));
+        }
+        let text = match msg {
+            CoreVal::Static(c) => static_str(c).unwrap_or_else(|| to_tlc_string(&Reader, c)),
+            // the message TLC prints is the value, which no check label can hold
+            CoreVal::Dynamic(..) => {
+                return unsupported("an Assert whose message is known only at run time");
+            }
+        };
+        self.check(ok, FaultCause::AssertFalse, text, id)?;
+        Ok(self.bool(true))
+    }
+
     /// The register a TLCGet or TLCSet key names
-    fn register(&mut self, key: &CoreVal, id: Option<ExprId>) -> R<StartupRegister> {
+    fn register(&mut self, key: &CoreVal) -> R<StartupRegister> {
         let CoreVal::Static(k) = key else {
             return unsupported("a register key known only at run time");
         };
-        match k.node() {
+        match (static_int(key), static_str(k)) {
             // TLC raises on a negative register, which no statement here models
-            Node::Int(i) if i < 0 => unsupported("a negative TLC register"),
-            Node::Int(i) => Ok(StartupRegister::Index(i64::from(i))),
-            Node::Str(_) => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            (Some(i), _) if i < 0 => unsupported("a negative TLC register"),
+            (Some(i), _) => Ok(StartupRegister::Index(i64::from(i))),
+            (None, Some(name)) => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
-                why: format!(
-                    "the named TLC register {k} (expression {:?})",
-                    id.map(ExprId::get)
-                ),
+                why: format!("the named TLC register {name:?}"),
             })),
-            _ => unsupported("a register key that is neither an integer nor a string"),
+            (None, None) => unsupported("a register key that is neither an integer nor a string"),
         }
     }
 
     fn tlc_get(&mut self, key: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let reg = self.register(&key, id)?;
+        let reg = self.register(&key)?;
         if let Some(regs) = &self.regs {
             self.init_reads = true;
             // Init runs in TLC's order, so the registers it reads are those startup and the
@@ -368,16 +303,7 @@ impl<'a> Spec<'a> {
                 Some(Err(err)) => Err(super::admission(format!("register {reg:?}"), err)),
                 None => self.fail(
                     FaultCause::EvalError,
-                    format!(
-                        "TLCGet({}) is not set",
-                        to_tlc_string(
-                            &Reader,
-                            match &key {
-                                CoreVal::Static(c) => c,
-                                CoreVal::Dynamic(..) => unreachable!("a static key"),
-                            }
-                        )
-                    ),
+                    format!("TLCGet({reg:?}) is not set"),
                     id,
                 ),
             };
@@ -387,32 +313,61 @@ impl<'a> Spec<'a> {
         if !self.int_registers.contains(&reg) {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
-                why: format!(
-                    "TLCGet in Next of register {reg:?}, which Init leaves without an integer"
-                ),
+                why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
             }));
         }
-        let dst = self.b.fresh_temp();
-        self.effect(
-            CoreEffect::ReadRegister {
-                dst,
-                key: reg,
-                default: None,
-            },
-            id,
-        )?;
-        Ok(CoreVal::Dynamic(dst, Sort::Int))
+        if !self.opts.allow_effects || self.opts.gpu_target {
+            return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "a register read on a target that allows no effects".into(),
+            }));
+        }
+        self.effect_gate()?;
+        let site = self.b.effect_site(self.phase, self.loops > 0);
+        Ok(self.b.read_register(reg, site))
+    }
+
+    fn tlc_set(
+        &mut self,
+        key: CoreVal,
+        value: CoreVal,
+        st: &St,
+        _id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let reg = self.register(&key)?;
+        match (&mut self.regs, &value) {
+            (Some(regs), CoreVal::Static(v)) => {
+                regs.insert(reg.clone(), Ok(v.clone()));
+            }
+            (Some(_), CoreVal::Dynamic(..)) => {
+                return unsupported("TLCSet in Init of a value known only at run time");
+            }
+            // a register read as the search runs is read as an integer, which only holds
+            // while every write the search makes is one
+            (None, _) if sorts::of(&value) != Sort::Int => {
+                return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                    op: None,
+                    why: "TLCSet in Next of a value that is no integer".into(),
+                }));
+            }
+            (None, _) => {}
+        }
+        if st.mode == Mode::State {
+            return unsupported("TLCSet in an invariant or the VIEW");
+        }
+        self.effect(Effect::WriteRegister { key: reg, value })?;
+        Ok(self.bool(true))
     }
 
     /// An operator computed only on values known at compile time
-    fn all_static(
+    fn computed(
         &mut self,
         vals: &[CoreVal],
         what: &str,
-        f: impl FnOnce(&Self, &[CanonValue]) -> Result<CanonValue, OpError>,
         id: Option<ExprId>,
+        f: impl FnOnce(&Self, &[CanonValue]) -> Result<CanonValue, OpError>,
     ) -> R<CoreVal> {
-        let Some(cs) = super::value::all_static(vals) else {
+        let Some(cs) = all_static(vals) else {
             return unsupported(format!("{what} of values known only at run time"));
         };
         let r = f(self, &cs);
@@ -424,41 +379,153 @@ impl<'a> Spec<'a> {
             let r = match op {
                 CoreBinOp::SetUnion => ops::union::<_, OpError>(self.tree, x, y),
                 CoreBinOp::SetIntersect => ops::intersect::<_, OpError>(self.tree, x, y),
-                _ => ops::diff::<_, OpError>(self.tree, x, y),
+                CoreBinOp::SetDiff => ops::diff::<_, OpError>(self.tree, x, y),
+                CoreBinOp::Eq
+                | CoreBinOp::Ne
+                | CoreBinOp::Lt
+                | CoreBinOp::Le
+                | CoreBinOp::Gt
+                | CoreBinOp::Ge
+                | CoreBinOp::Add
+                | CoreBinOp::Sub
+                | CoreBinOp::Mul
+                | CoreBinOp::Div
+                | CoreBinOp::Mod
+                | CoreBinOp::Pow
+                | CoreBinOp::Range
+                | CoreBinOp::In
+                | CoreBinOp::SubsetEq
+                | CoreBinOp::Append
+                | CoreBinOp::Concat
+                | CoreBinOp::Apply
+                | CoreBinOp::And
+                | CoreBinOp::Or => return unsupported("a set operation of another operator"),
             };
-            return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
+            let r = self.op(r, FaultCause::EvalError, id)?;
+            self.set_budget(members(&r).map_or(0, |m| m.len()))?;
+            return Ok(CoreVal::Static(r));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
         let sort = sorts::join(&sa, &sb);
-        if !matches!(sort, Sort::Set(_))
+        if !matches!(sa, Sort::Set(_))
+            || !matches!(sb, Sort::Set(_))
             || !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.typed_models)
         {
             return Err(Halt::Decline(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: id,
-                why: "a set operation on sets of members of different sorts".into(),
+                why: "a set operation on sets whose members TLC may compare by receiver".into(),
             }));
         }
         Ok(self.b.bind(CoreExpr::Binary(op, a, b), sort))
     }
 
-    /// `+`, `-` or `*` on TLC's 32-bit integers, its overflow TLC's error
-    fn arith(&mut self, b: BuiltinId, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
-        if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
-            let r = match b {
-                BuiltinId::Plus => ops::add::<_, OpError>(self.tree, p, q),
-                BuiltinId::Minus => ops::sub::<_, OpError>(self.tree, p, q),
-                _ => ops::mul::<_, OpError>(self.tree, p, q),
+    /// `Head(s)` (`head`) or `Tail(s)`, TLC's error on the empty sequence
+    fn head_tail(&mut self, head: bool, s: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        if let CoreVal::Static(c) = &s {
+            let r = if head {
+                ops::head::<_, OpError>(self.tree, c)
+            } else {
+                ops::tail::<_, OpError>(self.tree, c)
             };
             return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
         }
-        let op = match b {
-            BuiltinId::Plus => CoreBinOp::Add,
-            BuiltinId::Minus => CoreBinOp::Sub,
-            _ => CoreBinOp::Mul,
+        let ss = sorts::of(&s);
+        if !is_sequence(&ss) {
+            return unsupported("Head or Tail of a value whose sort is no sequence");
+        }
+        let len = self
+            .b
+            .bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int);
+        let zero = CoreVal::Static(self.tree.int(0));
+        let ok = self
+            .b
+            .bind(CoreExpr::Binary(CoreBinOp::Gt, len, zero), Sort::Bool);
+        let what = if head { "Head" } else { "Tail" };
+        self.check(
+            ok,
+            FaultCause::ModuleError,
+            format!("Attempted to apply {what} to the empty sequence"),
+            id,
+        )?;
+        // a tuple's tail is shorter than it, so it is a sequence of its parts
+        let (op, sort) = if head {
+            (CoreUnOp::Head, sorts::apply(&ss))
+        } else {
+            (CoreUnOp::Tail, Sort::Seq(Box::new(sorts::apply(&ss))))
         };
+        if sorts::has_dynamic(&sort) {
+            return unsupported("Head or Tail of a sequence of values of varying shape");
+        }
+        Ok(self.b.bind(CoreExpr::Unary(op, s), sort))
+    }
+
+    /// `Append(s, x)` (`append`) or `s \o t`
+    fn extend(&mut self, append: bool, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
+            let r = if append {
+                ops::append::<_, OpError>(self.tree, p, q)
+            } else {
+                ops::concat::<_, OpError>(self.tree, p, q)
+            };
+            return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
+        }
+        let (sx, sy) = (sorts::of(&x), sorts::of(&y));
+        if !is_sequence(&sx) || (!append && !is_sequence(&sy)) {
+            return unsupported("Append or \\o of a value whose sort is no sequence");
+        }
+        // the result's length is the operands' together, so it is a sequence of the elements
+        // of both
+        let elem = if append {
+            sorts::join(&sorts::apply(&sx), &sy)
+        } else {
+            sorts::join(&sorts::apply(&sx), &sorts::apply(&sy))
+        };
+        if sorts::has_dynamic(&elem) {
+            return unsupported("a sequence of values of varying shape");
+        }
+        let op = if append {
+            CoreBinOp::Append
+        } else {
+            CoreBinOp::Concat
+        };
+        Ok(self
+            .b
+            .bind(CoreExpr::Binary(op, x, y), Sort::Seq(Box::new(elem))))
+    }
+
+    /// `+`, `-` or `*` on TLC's 32-bit integers, its overflow TLC's error
+    fn arith(&mut self, op: CoreBinOp, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let x = self.integer(x, id)?;
+        let y = self.integer(y, id)?;
+        if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
+            let r = match op {
+                CoreBinOp::Add => ops::add::<_, OpError>(self.tree, p, q),
+                CoreBinOp::Sub => ops::sub::<_, OpError>(self.tree, p, q),
+                CoreBinOp::Mul => ops::mul::<_, OpError>(self.tree, p, q),
+                CoreBinOp::Eq
+                | CoreBinOp::Ne
+                | CoreBinOp::Lt
+                | CoreBinOp::Le
+                | CoreBinOp::Gt
+                | CoreBinOp::Ge
+                | CoreBinOp::Div
+                | CoreBinOp::Mod
+                | CoreBinOp::Pow
+                | CoreBinOp::Range
+                | CoreBinOp::In
+                | CoreBinOp::SubsetEq
+                | CoreBinOp::SetUnion
+                | CoreBinOp::SetIntersect
+                | CoreBinOp::SetDiff
+                | CoreBinOp::Append
+                | CoreBinOp::Concat
+                | CoreBinOp::Apply
+                | CoreBinOp::And
+                | CoreBinOp::Or => return unsupported("arithmetic of another operator"),
+            };
+            return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
+        }
         let r = self.b.bind(CoreExpr::Binary(op, x, y), Sort::Int);
         self.in_range(r, id)
     }
@@ -485,20 +552,26 @@ impl<'a> Spec<'a> {
 
     /// `\div` (floor division, an error on 0) or `%` (the floor remainder, an error unless the
     /// divisor is positive)
-    fn divide(&mut self, b: BuiltinId, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    fn divide(&mut self, div: Division, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let x = self.integer(x, id)?;
         let y = self.integer(y, id)?;
-        let div = if b == BuiltinId::Div {
-            Division::Quotient
-        } else {
-            Division::Modulo
-        };
-        if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {
-            return self.integer_result(div.eval(i64::from(p), i64::from(q)), id);
+        match (static_int(&x), static_int(&y), div) {
+            (Some(p), Some(q), _) => {
+                return self.integer_result(div.eval(i64::from(p), i64::from(q)), id);
+            }
+            // the one quotient that can leave 32 bits is a negation
+            (None, Some(-1), Division::Quotient) => {
+                let zero = CoreVal::Static(self.tree.int(0));
+                return self.arith(CoreBinOp::Sub, zero, x, id);
+            }
+            (None, Some(_), _) | (_, None, _) => {}
         }
         let (cmp, label) = match div {
-            Division::Quotient => (CoreBinOp::Ne, "the second argument of \\div is 0"),
-            Division::Modulo => (CoreBinOp::Gt, "the second argument of % is not positive"),
+            Division::Quotient => (CoreBinOp::Ne, "The second argument of \\div is 0."),
+            Division::Modulo => (
+                CoreBinOp::Gt,
+                "The second argument of % should be a positive number",
+            ),
         };
         let zero = CoreVal::Static(self.tree.int(0));
         let ok = self
@@ -550,5 +623,95 @@ impl<'a> Spec<'a> {
                 }
             },
         }
+    }
+}
+
+/// How many arguments built-in `b` takes, none for one this pass never computes
+fn arity(b: BuiltinId) -> Option<usize> {
+    use BuiltinId as B;
+    Some(match b {
+        B::Boolean => 0,
+        B::Neg
+        | B::Subset
+        | B::BigUnion
+        | B::Domain
+        | B::Cardinality
+        | B::IsFiniteSet
+        | B::Len
+        | B::Head
+        | B::Tail
+        | B::TlcEval
+        | B::PrintT
+        | B::TlcGet
+        | B::RandomElement => 1,
+        B::Plus
+        | B::Minus
+        | B::Times
+        | B::Div
+        | B::Mod
+        | B::Pow
+        | B::Lt
+        | B::Gt
+        | B::Le
+        | B::Ge
+        | B::Range
+        | B::Union
+        | B::Intersect
+        | B::SetMinus
+        | B::Subseteq
+        | B::Append
+        | B::Concat
+        | B::ColonGt
+        | B::AtAt
+        | B::Print
+        | B::Assert
+        | B::TlcSet => 2,
+        B::SubSeq => 3,
+        B::Nat
+        | B::IntSet
+        | B::Real
+        | B::Strings
+        | B::Seq
+        | B::JavaTime
+        | B::Any
+        | B::ToString
+        | B::Permutations
+        | B::SortSeq
+        | B::SelectSeq
+        | B::FoldSet
+        | B::FoldFunction
+        | B::FoldSeq
+        | B::FoldFunctionOnSet
+        | B::FoldLeft
+        | B::FoldRight
+        | B::FoldLeftDomain
+        | B::FoldRightDomain
+        | B::Quantify
+        | B::SelectInSeq
+        | B::SelectInSubSeq
+        | B::SelectLastInSeq
+        | B::SelectLastInSubSeq
+        | B::RemoveFirstMatch
+        | B::FoldBag
+        | B::DotDiGraph
+        | B::BagMethod(_)
+        | B::Java(_) => return None,
+    })
+}
+
+/// Whether a value of sort `s` is a sequence whose length a run-time `Len` reads
+fn is_sequence(s: &Sort) -> bool {
+    matches!(s, Sort::Seq(_) | Sort::Tuple(_))
+}
+
+/// Whether a value of sort `s` may hold a set anywhere, or a value of varying shape that may
+fn holds_set(s: &Sort) -> bool {
+    match s {
+        Sort::Set(_) | Sort::Dynamic => true,
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
+        Sort::Seq(e) => holds_set(e),
+        Sort::Tuple(xs) => xs.iter().any(holds_set),
+        Sort::Record(fs) => fs.values().any(holds_set),
+        Sort::Function { dom, range } => holds_set(dom) || holds_set(range),
     }
 }
