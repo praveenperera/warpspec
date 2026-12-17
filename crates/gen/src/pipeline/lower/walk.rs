@@ -1,0 +1,783 @@
+//! Lowering one ANF statement list into an LIR block, once per function that walks it
+//!
+//! A slot's body is lowered for `build` and for `fault` alike, both walking the same paths:
+//! each emission point (an `Emit`, or a `Prune` whose condition fails, which TLC counts as a
+//! generated successor it then drops) has an ordinal in walk order, and a call with cursor `c`
+//! returns at emission `c`, leaving `c + 1` in the cursor, or reports that none is left with
+//! cursor 0. Checks before emission `c` passed on earlier calls, so the first failing check a
+//! call meets is the first TLC meets. Invariants lower through the same walk, a failing check
+//! there answering the invariant's error code
+//!
+//! A construct outside the subset this lowering covers is recorded as the decline and stops
+//! the build; the caller reports the decline, never the build error that carried it
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_lir::build::{
+    BlockBuilder, BuildError, BuildResult, StagedLocal, StagedVal, TypedVal,
+};
+use warpspec_lir::ir::Int;
+use warpspec_value::canon::{CanonValue, Node};
+
+use super::rep::{Kind, Rep, Universes};
+use super::state::{Field, eq};
+use crate::pipeline::specialize::sorts;
+use crate::pipeline::types::{
+    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite, FaultSiteId, TempId,
+};
+
+/// The packed result of a build that made one successor with `outcome`
+pub fn one(outcome: u32) -> u32 {
+    (1 << warpspec_abi::COUNT_SHIFT) | outcome
+}
+
+/// What the whole model's lowering shares
+pub struct Lowering<'m> {
+    pub u: &'m Universes,
+    pub fields: &'m [Field],
+    pub var_reps: &'m [Rep],
+    pub sites: &'m [FaultSite],
+    /// Why the lowering declined, once it has
+    pub decline: RefCell<Option<DeclineReason>>,
+}
+
+impl Lowering<'_> {
+    /// Records `why` as the decline and stops the build
+    pub fn no<T>(&self, why: impl Into<String>) -> BuildResult<T> {
+        self.decline
+            .borrow_mut()
+            .get_or_insert_with(|| DeclineReason::UnsupportedFeature { why: why.into() });
+        Err(BuildError::InvalidMeta("declined".into()))
+    }
+
+    /// The site a value outside the state encoding stops at, one past the model's own
+    fn encoding_site(&self) -> u64 {
+        self.sites.len() as u64
+    }
+}
+
+/// Which function a walk lowers into
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// `build`: a failing check leaves its site in `t[0]` and answers an overflow
+    Build,
+    /// `fault`: a failing check answers its fault code
+    Fault,
+    /// Invariant `code` of `invariants_hold`: a failing check answers its error code
+    Invariant(u32),
+}
+
+/// The cursor of a slot walk: the emission it returns at and the one it is at
+#[derive(Clone)]
+pub struct Cursor {
+    pub it: StagedLocal,
+    pub want: StagedLocal,
+    pub at: StagedLocal,
+}
+
+/// One walk's view of the function it lowers into
+#[derive(Clone)]
+pub struct Ctx<'m> {
+    pub l: &'m Lowering<'m>,
+    pub role: Role,
+    pub s: StagedLocal,
+    pub t: Option<StagedLocal>,
+    pub cursor: Option<Cursor>,
+    temps: HashMap<TempId, (StagedLocal, Rep)>,
+}
+
+fn u64v(v: u64) -> StagedVal {
+    StagedVal::u64(v)
+}
+
+impl<'m> Ctx<'m> {
+    pub fn new(
+        l: &'m Lowering<'m>,
+        role: Role,
+        s: StagedLocal,
+        t: Option<StagedLocal>,
+        cursor: Option<Cursor>,
+    ) -> Self {
+        Ctx {
+            l,
+            role,
+            s,
+            t,
+            cursor,
+            temps: HashMap::new(),
+        }
+    }
+
+    fn u(&self) -> &'m Universes {
+        self.l.u
+    }
+
+    // statements
+
+    /// Lowers `stmts` into `b`
+    pub fn stmts(&mut self, b: &mut BlockBuilder<'_, '_>, stmts: &[CoreStmt]) -> BuildResult<()> {
+        for (i, s) in stmts.iter().enumerate() {
+            match s {
+                CoreStmt::Let { dst, sort, expr } => {
+                    let rep = match Rep::of(sort, self.u()) {
+                        Ok(r) => r,
+                        Err(d) => {
+                            self.l.decline.borrow_mut().get_or_insert(d);
+                            return Err(BuildError::InvalidMeta("declined".into()));
+                        }
+                    };
+                    let v = self.expr(b, expr, &rep)?;
+                    match self.temps.get(dst) {
+                        Some((local, r)) if *r == rep => b.assign_local(local, v)?,
+                        Some(_) => return self.l.no("an accumulator whose form changes"),
+                        None => {
+                            let local = b.let_val(&format!("v{}", dst.0), v)?;
+                            self.temps.insert(*dst, (local, rep));
+                        }
+                    }
+                }
+                CoreStmt::Check { cond, site } => {
+                    let c = self.operand(cond, &Rep::Bool)?;
+                    let me = self.clone();
+                    b.guard(c, |b| me.fail(b, Some(*site)))?;
+                }
+                CoreStmt::Effect(_) => {
+                    return self
+                        .l
+                        .no("a print, register or random draw in a compiled walk");
+                }
+                CoreStmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    let c = self.operand(cond, &Rep::Bool)?;
+                    let (mut x, mut y) = (self.clone(), self.clone());
+                    b.if_else(c, |b| x.stmts(b, then_branch), |b| y.stmts(b, else_branch))?;
+                }
+                CoreStmt::Fork { branches } => {
+                    for br in branches {
+                        let mut x = self.clone();
+                        b.block(|b| x.stmts(b, br))?;
+                    }
+                }
+                CoreStmt::Loop {
+                    elem,
+                    elem_sort,
+                    domain,
+                    body,
+                } => self.lower_loop(b, *elem, elem_sort, domain, body)?,
+                CoreStmt::AssignVar { var, value } => {
+                    let (Some(t), Some(field), Some(rep)) = (
+                        self.t.clone(),
+                        self.l.fields.get(var.index()),
+                        self.l.var_reps.get(var.index()),
+                    ) else {
+                        return self.l.no("an assignment outside a successor walk");
+                    };
+                    let v = self.operand(value, rep)?;
+                    let v = b.let_val(&format!("x{}", var.index()), v)?;
+                    let fits = field.fits(&v.get(), rep, self.u())?;
+                    let me = self.clone();
+                    b.guard(fits, |b| me.fail(b, None))?;
+                    field.store(b, &t.place(), &v.get(), rep, self.u())?;
+                }
+                CoreStmt::Prune { cond } => {
+                    let c = self.operand(cond, &Rep::Bool)?;
+                    let rest = &stmts[i + 1..];
+                    let (mut x, y) = (self.clone(), self.clone());
+                    return b.if_else(
+                        c,
+                        |b| x.stmts(b, rest),
+                        |b| y.emission(b, warpspec_abi::CONSTRAINED),
+                    );
+                }
+                CoreStmt::Emit { copies: None } => self.emission(b, warpspec_abi::BUILT)?,
+                CoreStmt::Emit { copies: Some(_) }
+                | CoreStmt::Thunk { .. }
+                | CoreStmt::Force { .. } => {
+                    return self.l.no("a repeated successor or a call-by-need thunk");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An emission point: the build returns here when the cursor names it
+    fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> BuildResult<()> {
+        let Some(c) = &self.cursor else {
+            return self.l.no("a successor outside a slot walk");
+        };
+        let role = self.role;
+        let it = c.it.clone();
+        b.if_then(c.at.get().eq(c.want.get())?, |b| match role {
+            Role::Build => {
+                b.assign(
+                    it.place().index(u64v(0))?,
+                    c.at.get().wrapping_add(u64v(1))?,
+                )?;
+                b.ret(StagedVal::u32(one(outcome)))
+            }
+            _ => b.ret(StagedVal::u32(0)),
+        })?;
+        b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)
+    }
+
+    /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
+    fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> BuildResult<()> {
+        let (at, kind) = match site {
+            Some(s) => match self.l.sites.get(s.0 as usize) {
+                Some(fs) => (u64::from(s.0), fs.fault),
+                None => return self.l.no("a check at an unknown site"),
+            },
+            None => (
+                self.l.encoding_site(),
+                FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+            ),
+        };
+        match self.role {
+            Role::Build => {
+                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
+                    return self.l.no("a build without a successor");
+                };
+                b.assign(t.place().index(u64v(0))?, u64v(at))?;
+                b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
+                b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))
+            }
+            Role::Fault => b.ret(StagedVal::u32(kind.to_code())),
+            Role::Invariant(code) => {
+                let flag = if kind.is_encoding_limit() {
+                    warpspec_abi::INV_OVERFLOW
+                } else {
+                    warpspec_abi::INV_EVAL_ERROR
+                };
+                b.ret(StagedVal::u32(code | flag))
+            }
+        }
+    }
+
+    fn lower_loop(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        elem: TempId,
+        elem_sort: &crate::pipeline::types::Sort,
+        domain: &CoreVal,
+        body: &[CoreStmt],
+    ) -> BuildResult<()> {
+        let Some(k) = Kind::of(elem_sort) else {
+            return self.l.no("a loop over members that are not scalars");
+        };
+        let mask = self.operand(domain, &Rep::Set(k))?;
+        let mask = b.let_val("dom", mask)?;
+        let n = self.u().values(k).len() as u64;
+        let mut x = self.clone();
+        let rep = match k {
+            Kind::Bool => Rep::Bool,
+            Kind::Int => Rep::Int,
+            Kind::Str | Kind::Model => Rep::Atom(k),
+        };
+        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(n), |b, i| {
+            let i = i.into_val();
+            let on = mask
+                .get()
+                .shift_right(i.clone())?
+                .bit_and(u64v(1))?
+                .ne(u64v(0))?;
+            b.if_then(on, |b| {
+                let v = x.member(k, &i)?;
+                let local = b.let_val(&format!("v{}", elem.0), v)?;
+                x.temps.insert(elem, (local, rep));
+                x.stmts(b, body)
+            })
+        })
+    }
+
+    /// The member at universe position `i` of kind `k`, in register form
+    fn member(&self, k: Kind, i: &StagedVal) -> BuildResult<StagedVal> {
+        match k {
+            Kind::Bool => i.clone().ne(u64v(0)),
+            Kind::Str | Kind::Model => i.clone().cast(Int::U32),
+            Kind::Int => {
+                let ints = self.u().int_values();
+                let mut acc = StagedVal::i64(*ints.last().unwrap_or(&0));
+                for (j, v) in ints.iter().enumerate().rev().skip(1) {
+                    acc =
+                        StagedVal::select(i.clone().eq(u64v(j as u64))?, StagedVal::i64(*v), acc)?;
+                }
+                Ok(acc)
+            }
+        }
+    }
+
+    // operands and expressions
+
+    /// The Boolean operand `v`, as a guard or an invariant's value
+    pub fn guard_value(&self, v: &CoreVal) -> BuildResult<StagedVal> {
+        self.boolean(v)
+    }
+
+    /// The register form of an operand
+    fn rep_of(&self, v: &CoreVal) -> BuildResult<Rep> {
+        match v {
+            CoreVal::Dynamic(t, _) => match self.temps.get(t) {
+                Some((_, r)) => Ok(r.clone()),
+                None => self.l.no("a temporary read before it is bound"),
+            },
+            CoreVal::Static(c) => match Rep::of(&sorts::of_value(c), self.u()) {
+                Ok(r) => Ok(r),
+                Err(_) => self.l.no(format!("the constant {c} in register form")),
+            },
+        }
+    }
+
+    /// `v` in the register form `rep`
+    fn operand(&self, v: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
+        match v {
+            CoreVal::Dynamic(t, _) => match self.temps.get(t) {
+                Some((l, r)) if r == rep => Ok(l.get()),
+                Some(_) => self.l.no("an operand whose form differs from its use"),
+                None => self.l.no("a temporary read before it is bound"),
+            },
+            CoreVal::Static(c) => match rep.konst(c, self.u())? {
+                Some(x) => Ok(x),
+                None => self.l.no(format!("the constant {c} in its use's form")),
+            },
+        }
+    }
+
+    /// The common register form of two operands, from whichever is computed at run time
+    fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> BuildResult<Rep> {
+        match (a, b) {
+            (CoreVal::Dynamic(..), _) => self.rep_of(a),
+            (_, CoreVal::Dynamic(..)) => self.rep_of(b),
+            _ => self.rep_of(a),
+        }
+    }
+
+    fn int(&self, v: &CoreVal) -> BuildResult<StagedVal> {
+        self.operand(v, &Rep::Int)
+    }
+
+    fn boolean(&self, v: &CoreVal) -> BuildResult<StagedVal> {
+        self.operand(v, &Rep::Bool)
+    }
+
+    /// Whether the scalar `x` is in kind `k`'s universe, and its position there (0 when not)
+    fn position(&self, x: &CoreVal, k: Kind) -> BuildResult<(StagedVal, StagedVal)> {
+        if let CoreVal::Static(c) = x {
+            return Ok(
+                match (Kind::of_value(c) == Some(k))
+                    .then(|| self.u().index(c))
+                    .flatten()
+                {
+                    Some(i) => (StagedVal::bool(true), u64v(i as u64)),
+                    None => (StagedVal::bool(false), u64v(0)),
+                },
+            );
+        }
+        let rep = self.rep_of(x)?;
+        let v = self.operand(x, &rep)?;
+        match (k, &rep) {
+            (Kind::Bool, Rep::Bool) => Ok((StagedVal::bool(true), v.cast(Int::U64)?)),
+            (Kind::Str | Kind::Model, Rep::Atom(j)) if *j == k => {
+                Ok((StagedVal::bool(true), v.cast(Int::U64)?))
+            }
+            (Kind::Int, Rep::Int) => {
+                let ints = self.u().int_values();
+                let contiguous = ints.windows(2).all(|w| w[1] == w[0] + 1);
+                match (ints.first(), ints.last()) {
+                    (Some(&lo), Some(&hi)) if contiguous => {
+                        let found = v
+                            .clone()
+                            .ge(StagedVal::i64(lo))?
+                            .and(v.clone().le(StagedVal::i64(hi))?)?;
+                        let idx = v.wrapping_sub(StagedVal::i64(lo))?.cast(Int::U64)?;
+                        Ok((found.clone(), StagedVal::select(found, idx, u64v(0))?))
+                    }
+                    _ => {
+                        let mut found = StagedVal::bool(false);
+                        let mut idx = u64v(0);
+                        for (j, n) in ints.iter().enumerate() {
+                            let hit = v.clone().eq(StagedVal::i64(*n))?;
+                            found = found.or(hit.clone())?;
+                            idx = StagedVal::select(hit, u64v(j as u64), idx)?;
+                        }
+                        Ok((found, idx))
+                    }
+                }
+            }
+            // a scalar of another kind is in no set of this one
+            _ => Ok((StagedVal::bool(false), u64v(0))),
+        }
+    }
+
+    /// The value of `e` in the register form `rep`
+    fn expr(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        e: &CoreExpr,
+        rep: &Rep,
+    ) -> BuildResult<StagedVal> {
+        let u = self.u();
+        match e {
+            CoreExpr::Val(v) => self.operand(v, rep),
+            CoreExpr::ReadVar(x) | CoreExpr::ReadPrime(x) => {
+                let state = match (e, &self.t) {
+                    (CoreExpr::ReadVar(_), _) => self.s.get(),
+                    (_, Some(t)) => t.get(),
+                    _ => return self.l.no("a primed read outside a successor walk"),
+                };
+                let (Some(f), Some(r)) =
+                    (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
+                else {
+                    return self.l.no("a read of an unknown variable");
+                };
+                if r != rep {
+                    return self
+                        .l
+                        .no("a variable read in another form than its layout's");
+                }
+                f.read(&state, r, u)
+            }
+            CoreExpr::Unary(op, v) => match op {
+                CoreUnOp::Not => self.boolean(v)?.logical_not(),
+                CoreUnOp::Neg => self.int(v)?.wrapping_neg(),
+                CoreUnOp::Card => {
+                    let r = self.rep_of(v)?;
+                    let Rep::Set(_) = r else {
+                        return self
+                            .l
+                            .no("Cardinality of a value that is no represented set");
+                    };
+                    let m = TypedVal::<u64>::from_val(self.operand(v, &r)?)?;
+                    Ok(m.count_ones().cast::<i64>().into_val())
+                }
+                CoreUnOp::Domain => {
+                    let r = self.rep_of(v)?;
+                    let Rep::Fun(..) = r else {
+                        return self
+                            .l
+                            .no("DOMAIN of a value that is no represented function");
+                    };
+                    self.operand(v, &r)?.field(0)
+                }
+                CoreUnOp::Len => match self.rep_of(v)? {
+                    Rep::Tuple(xs) => Ok(StagedVal::i64(xs.len() as i64)),
+                    _ => self.l.no("Len of a sequence of varying length"),
+                },
+                CoreUnOp::Union | CoreUnOp::Subset | CoreUnOp::Head | CoreUnOp::Tail => {
+                    self.l.no(format!("{op:?} of a value computed at run time"))
+                }
+            },
+            CoreExpr::Binary(op, x, y) => self.binary(*op, x, y, rep),
+            CoreExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => StagedVal::select(
+                self.boolean(cond)?,
+                self.operand(then_val, rep)?,
+                self.operand(else_val, rep)?,
+            ),
+            CoreExpr::MakeSet(vs) => {
+                let Rep::Set(k) = rep else {
+                    return self.l.no("a set built in another form");
+                };
+                let mut mask = u64v(0);
+                for v in vs {
+                    let (found, idx) = self.position(v, *k)?;
+                    let me = self.clone();
+                    b.guard(found, |b| me.fail(b, None))?;
+                    mask = mask.bit_or(u64v(1).shift_left(idx)?)?;
+                }
+                Ok(mask)
+            }
+            CoreExpr::MakeSeq(vs) => match rep {
+                Rep::Tuple(rs) if rs.len() == vs.len() => Ok(StagedVal::tuple(
+                    vs.iter()
+                        .zip(rs)
+                        .map(|(v, r)| self.operand(v, r))
+                        .collect::<BuildResult<_>>()?,
+                )),
+                _ => self.l.no("a tuple built in another form"),
+            },
+            CoreExpr::MakeRecord(fs) => match rep {
+                Rep::Record(rs) if rs.len() == fs.len() => {
+                    let mut parts = Vec::with_capacity(rs.len());
+                    for (n, r) in rs {
+                        let Some((_, v)) = fs.iter().find(|(m, _)| m == n) else {
+                            return self.l.no("a record built with other fields");
+                        };
+                        parts.push(self.operand(v, r)?);
+                    }
+                    Ok(StagedVal::tuple(parts))
+                }
+                _ => self.l.no("a record built in another form"),
+            },
+            CoreExpr::Except { base, key, value } => self.except(b, base, key, value, rep),
+            CoreExpr::InternOp { .. } => self.l.no("an interned-value operation"),
+        }
+    }
+
+    fn binary(&self, op: CoreBinOp, x: &CoreVal, y: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
+        use CoreBinOp as O;
+        match op {
+            O::Eq | O::Ne => {
+                let r = self.pair_rep(x, y)?;
+                let r_eq = match (x, y) {
+                    (CoreVal::Static(a), CoreVal::Static(c)) => StagedVal::bool(a == c),
+                    _ => {
+                        let (a, c) = (self.konst_or_none(x, &r)?, self.konst_or_none(y, &r)?);
+                        match (a, c) {
+                            (Some(a), Some(c)) => eq(&r, &a, &c, self.u())?,
+                            // a constant of another shape equals no value of this one
+                            _ => StagedVal::bool(false),
+                        }
+                    }
+                };
+                if op == O::Eq {
+                    Ok(r_eq)
+                } else {
+                    r_eq.logical_not()
+                }
+            }
+            O::Lt => self.int(x)?.lt(self.int(y)?),
+            O::Le => self.int(x)?.le(self.int(y)?),
+            O::Gt => self.int(x)?.gt(self.int(y)?),
+            O::Ge => self.int(x)?.ge(self.int(y)?),
+            O::Add => self.int(x)?.wrapping_add(self.int(y)?),
+            O::Sub => self.int(x)?.wrapping_sub(self.int(y)?),
+            O::Mul => self.int(x)?.wrapping_mul(self.int(y)?),
+            O::Div => {
+                // total on every input: the specializer's checks rule out a zero divisor
+                // where TLC divides, and a speculative division must not trap
+                let p = self.int(x)?;
+                let q = self.int(y)?;
+                let q = StagedVal::select(
+                    q.clone()
+                        .eq(StagedVal::i64(0))?
+                        .or(q.clone().eq(StagedVal::i64(-1))?)?,
+                    StagedVal::i64(1),
+                    q.clone(),
+                )?;
+                let neg_one = self.int(y)?.eq(StagedVal::i64(-1))?;
+                let d = p.clone().div_trunc(q.clone())?;
+                let r = p.clone().rem_trunc(q.clone())?;
+                let adjust = r
+                    .clone()
+                    .ne(StagedVal::i64(0))?
+                    .and(r.lt(StagedVal::i64(0))?.ne(q.lt(StagedVal::i64(0))?)?)?;
+                let floor =
+                    StagedVal::select(adjust, d.clone().wrapping_sub(StagedVal::i64(1))?, d)?;
+                StagedVal::select(neg_one, p.wrapping_neg()?, floor)
+            }
+            O::Mod => {
+                let p = self.int(x)?;
+                let q = self.int(y)?;
+                let q = StagedVal::select(q.clone().le(StagedVal::i64(0))?, StagedVal::i64(1), q)?;
+                let r = p.rem_trunc(q.clone())?;
+                StagedVal::select(
+                    r.clone().lt(StagedVal::i64(0))?,
+                    r.clone().wrapping_add(q)?,
+                    r,
+                )
+            }
+            O::In => {
+                let r = self.rep_of(y)?;
+                let Rep::Set(k) = r else {
+                    return self
+                        .l
+                        .no("membership in a value that is no represented set");
+                };
+                let mask = self.operand(y, &r)?;
+                let (found, idx) = self.position(x, k)?;
+                found.and(mask.shift_right(idx)?.bit_and(u64v(1))?.ne(u64v(0))?)
+            }
+            O::SubsetEq => {
+                let r = self.pair_rep(x, y)?;
+                let Rep::Set(_) = r else {
+                    return self
+                        .l
+                        .no("\\subseteq of values that are no represented sets");
+                };
+                self.operand(x, &r)?
+                    .bit_and(self.operand(y, &r)?.bit_not()?)?
+                    .eq(u64v(0))
+            }
+            O::SetUnion | O::SetIntersect | O::SetDiff => {
+                let Rep::Set(_) = rep else {
+                    return self.l.no("a set operation in another form");
+                };
+                let (a, c) = (self.operand(x, rep)?, self.operand(y, rep)?);
+                match op {
+                    O::SetUnion => a.bit_or(c),
+                    O::SetIntersect => a.bit_and(c),
+                    _ => a.bit_and(c.bit_not()?),
+                }
+            }
+            O::And => self.boolean(x)?.and(self.boolean(y)?),
+            O::Or => self.boolean(x)?.or(self.boolean(y)?),
+            O::Apply => self.apply(x, y, rep),
+            O::Pow | O::Range | O::Append | O::Concat => {
+                self.l.no(format!("{op:?} of values computed at run time"))
+            }
+        }
+    }
+
+    /// A constant in form `r`, none when it has no such form; a dynamic operand as it is
+    fn konst_or_none(&self, v: &CoreVal, r: &Rep) -> BuildResult<Option<StagedVal>> {
+        match v {
+            CoreVal::Static(c) => r.konst(c, self.u()),
+            CoreVal::Dynamic(..) => self.operand(v, r).map(Some),
+        }
+    }
+
+    fn apply(&self, f: &CoreVal, k: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
+        let fr = self.rep_of(f)?;
+        let fv = self.operand(f, &fr)?;
+        let u = self.u();
+        match &fr {
+            Rep::Fun(kind, r) => {
+                if **r != *rep {
+                    return self.l.no("a function's value in another form");
+                }
+                let (_, idx) = self.position(k, *kind)?;
+                fv.field(1)?.index(idx)
+            }
+            Rep::Tuple(rs) => match k {
+                CoreVal::Static(c) => match c.node() {
+                    Node::Int(i) if i >= 1 && (i as usize) <= rs.len() => {
+                        if rs[i as usize - 1] != *rep {
+                            return self.l.no("a tuple part in another form");
+                        }
+                        fv.field(i as u32 - 1)
+                    }
+                    // the specializer's domain check failed before this point
+                    _ => rep.zero(u),
+                },
+                CoreVal::Dynamic(..) => {
+                    if rs.iter().any(|r| r != rep) {
+                        return self.l.no("a tuple of mixed parts indexed at run time");
+                    }
+                    let i = self.int(k)?;
+                    let mut acc = rep.zero(u)?;
+                    for j in (0..rs.len()).rev() {
+                        acc = StagedVal::select(
+                            i.clone().eq(StagedVal::i64(j as i64 + 1))?,
+                            fv.clone().field(j as u32)?,
+                            acc,
+                        )?;
+                    }
+                    Ok(acc)
+                }
+            },
+            Rep::Record(fs) => match k {
+                CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
+                    (_, Some(j)) => {
+                        if fs[j].1 != *rep {
+                            return self.l.no("a record field in another form");
+                        }
+                        fv.field(j as u32)
+                    }
+                    _ => rep.zero(u),
+                },
+                CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
+            },
+            _ => self
+                .l
+                .no("an application of a value that is no represented function"),
+        }
+    }
+
+    fn except(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        base: &CoreVal,
+        key: &CoreVal,
+        value: &CoreVal,
+        rep: &Rep,
+    ) -> BuildResult<StagedVal> {
+        let fv = self.operand(base, rep)?;
+        match rep {
+            Rep::Fun(kind, r) => {
+                let (found, idx) = self.position(key, *kind)?;
+                let f = b.let_val("ex", fv)?;
+                let present = found.and(
+                    f.get()
+                        .field(0)?
+                        .shift_right(idx.clone())?
+                        .bit_and(u64v(1))?
+                        .ne(u64v(0))?,
+                )?;
+                let v = self.operand(value, r)?;
+                b.if_then(present, |b| b.assign(f.place().field(1)?.index(idx)?, v))?;
+                Ok(f.get())
+            }
+            Rep::Tuple(rs) => match key {
+                CoreVal::Static(c) => match c.node() {
+                    Node::Int(i) if i >= 1 && (i as usize) <= rs.len() => {
+                        let j = i as usize - 1;
+                        let v = self.operand(value, &rs[j])?;
+                        let parts = (0..rs.len())
+                            .map(|n| {
+                                if n == j {
+                                    Ok(v.clone())
+                                } else {
+                                    fv.clone().field(n as u32)
+                                }
+                            })
+                            .collect::<BuildResult<_>>()?;
+                        Ok(StagedVal::tuple(parts))
+                    }
+                    // a key outside the domain leaves the function as it is
+                    _ => Ok(fv),
+                },
+                CoreVal::Dynamic(..) => {
+                    let i = self.int(key)?;
+                    let mut parts = Vec::with_capacity(rs.len());
+                    for (n, r) in rs.iter().enumerate() {
+                        let v = self.operand(value, r)?;
+                        parts.push(StagedVal::select(
+                            i.clone().eq(StagedVal::i64(n as i64 + 1))?,
+                            v,
+                            fv.clone().field(n as u32)?,
+                        )?);
+                    }
+                    Ok(StagedVal::tuple(parts))
+                }
+            },
+            Rep::Record(fs) => match key {
+                CoreVal::Static(c) => match field_index(fs, c) {
+                    Some(j) => {
+                        let v = self.operand(value, &fs[j].1)?;
+                        let parts = (0..fs.len())
+                            .map(|n| {
+                                if n == j {
+                                    Ok(v.clone())
+                                } else {
+                                    fv.clone().field(n as u32)
+                                }
+                            })
+                            .collect::<BuildResult<_>>()?;
+                        Ok(StagedVal::tuple(parts))
+                    }
+                    None => Ok(fv),
+                },
+                CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
+            },
+            _ => self
+                .l
+                .no("EXCEPT on a value that is no represented function"),
+        }
+    }
+}
+
+/// The position of the field a static string names among `fs`
+fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
+    match c.node() {
+        Node::Str(s) => fs.iter().position(|(n, _)| n == s.as_str()),
+        _ => None,
+    }
+}

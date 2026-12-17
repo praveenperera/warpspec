@@ -1,0 +1,174 @@
+//! Init's states, enumerated at compile time: the specializer leaves Init with every value
+//! known, so its `Fork` tree is walked here in TLC's order and each state it emits packed
+//!
+//! Duplicates stay, as TLC generates them and the search keeps the first; a state the
+//! CONSTRAINT prunes, an Init that stops with an error, and an effect anything later could
+//! observe are declined rather than modelled
+
+use std::collections::HashMap;
+
+use warpspec_value::canon::{CanonValue, Node};
+
+use super::rep::Universes;
+use super::state::Field;
+use crate::pipeline::types::{CoreEffect, CoreExpr, CoreStmt, CoreVal, DeclineReason, TempId};
+
+/// Init's states, packed, with how many TLC generates
+pub struct InitStates {
+    pub words: Vec<u64>,
+    pub generated: u64,
+    /// Whether Init writes a register, which only a later read could observe
+    pub writes_registers: bool,
+}
+
+struct Walk<'a> {
+    fields: &'a [Field],
+    u: &'a Universes,
+    state_words: usize,
+    out: InitStates,
+}
+
+fn unsupported(why: impl Into<String>) -> DeclineReason {
+    DeclineReason::UnsupportedFeature { why: why.into() }
+}
+
+/// The branch state of one path through Init
+#[derive(Clone, Default)]
+struct Path {
+    temps: HashMap<TempId, CanonValue>,
+    vars: Vec<Option<CanonValue>>,
+}
+
+impl Walk<'_> {
+    fn val(&self, p: &Path, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
+        match v {
+            CoreVal::Static(c) => Ok(c.clone()),
+            CoreVal::Dynamic(t, _) => p
+                .temps
+                .get(t)
+                .cloned()
+                .ok_or_else(|| unsupported("an Init value known only at run time")),
+        }
+    }
+
+    fn truth(&self, p: &Path, v: &CoreVal) -> Result<bool, DeclineReason> {
+        match self.val(p, v)?.node() {
+            Node::Bool(b) => Ok(b),
+            _ => Err(unsupported("an Init condition that is no Boolean")),
+        }
+    }
+
+    /// Walks `stmts` from `p`; false once the path stopped (a pruned or emitted state)
+    fn stmts(&mut self, stmts: &[CoreStmt], mut p: Path) -> Result<(), DeclineReason> {
+        for (i, s) in stmts.iter().enumerate() {
+            match s {
+                CoreStmt::Let { dst, expr, .. } => {
+                    let CoreExpr::Val(v) = expr else {
+                        return Err(unsupported("an Init value known only at run time"));
+                    };
+                    let v = self.val(&p, v)?;
+                    p.temps.insert(*dst, v);
+                }
+                CoreStmt::Check { cond, .. } => {
+                    if !self.truth(&p, cond)? {
+                        return Err(unsupported("an Init that stops with an error"));
+                    }
+                }
+                CoreStmt::Effect(CoreEffect::WriteRegister { .. }) => {
+                    self.out.writes_registers = true;
+                }
+                CoreStmt::Effect(_) => {
+                    return Err(DeclineReason::UnsupportedEffect {
+                        op: None,
+                        why: "an Init that prints, reads a register or draws at random".into(),
+                    });
+                }
+                CoreStmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    let arm = if self.truth(&p, cond)? {
+                        then_branch
+                    } else {
+                        else_branch
+                    };
+                    // the arm continues the path to its end, as every branch of the walk does
+                    let mut rest = arm.clone();
+                    rest.extend_from_slice(&stmts[i + 1..]);
+                    return self.stmts(&rest, p);
+                }
+                CoreStmt::Fork { branches } => {
+                    for br in branches {
+                        let mut rest = br.clone();
+                        rest.extend_from_slice(&stmts[i + 1..]);
+                        self.stmts(&rest, p.clone())?;
+                    }
+                    return Ok(());
+                }
+                CoreStmt::AssignVar { var, value } => {
+                    let v = self.val(&p, value)?;
+                    p.vars[var.index()] = Some(v);
+                }
+                CoreStmt::Prune { cond } => {
+                    if !self.truth(&p, cond)? {
+                        return Err(unsupported("an initial state the CONSTRAINT prunes"));
+                    }
+                }
+                CoreStmt::Emit { copies: None } => {
+                    self.emit(&p)?;
+                    return Ok(());
+                }
+                CoreStmt::Emit { copies: Some(_) }
+                | CoreStmt::Loop { .. }
+                | CoreStmt::Thunk { .. }
+                | CoreStmt::Force { .. } => {
+                    return Err(unsupported("an Init loop, thunk or repeated state"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, p: &Path) -> Result<(), DeclineReason> {
+        let mut words = vec![0u64; self.state_words];
+        for (i, (f, v)) in self.fields.iter().zip(&p.vars).enumerate() {
+            let v = v.as_ref().ok_or_else(|| {
+                unsupported(format!("an initial state leaving variable {i} unset"))
+            })?;
+            f.pack(v, self.u, &mut words)
+                .map_err(|why| DeclineReason::LayoutLimit {
+                    var: None,
+                    why: format!("an initial state does not fit the layout: {why}"),
+                })?;
+        }
+        self.out.words.extend(words);
+        self.out.generated = self.out.generated.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Enumerates the states the static Init `stmts` emit, packing each with `fields`
+pub fn states(
+    stmts: &[CoreStmt],
+    fields: &[Field],
+    u: &Universes,
+    state_words: usize,
+) -> Result<InitStates, DeclineReason> {
+    let mut w = Walk {
+        fields,
+        u,
+        state_words,
+        out: InitStates {
+            words: Vec::new(),
+            generated: 0,
+            writes_registers: false,
+        },
+    };
+    let p = Path {
+        temps: HashMap::new(),
+        vars: vec![None; fields.len()],
+    };
+    w.stmts(stmts, p)?;
+    Ok(w.out)
+}

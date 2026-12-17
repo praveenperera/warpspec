@@ -1,0 +1,491 @@
+//! How a value of each compiler sort lives in an LIR register, and the finite universes the
+//! set and function forms index
+//!
+//! A scalar is itself (`bool`, an `i64` integer, a `u32` index into its kind's universe for
+//! a string or model value). A set is a `u64` bit mask over its element kind's universe, a
+//! tuple or record a tuple of its parts (a record's in field-name order), and a function a
+//! `(mask, [range; universe])` pair: the keys it is defined on and the value at each, every
+//! absent entry the range's zero so plain equality is the value's
+//!
+//! A universe lists every value of a kind the model names, sorted in TLC's order, so walking
+//! a mask from bit 0 walks a set in TLC's order. A value computed at run time outside it can
+//! be no member of a represented set, and building a set or function from one stops the
+//! search with an encoding error, never a wrong answer
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use warpspec_lir::build::{BuildResult, StagedVal};
+use warpspec_lir::ir::{Int, Ty};
+use warpspec_value::canon::{CanonValue, Node, Tree};
+
+use crate::pipeline::types::{
+    CoreEffect, CoreExpr, CoreModel, CoreStmt, CoreVal, DeclineReason, LayoutPlan, Sort, VarRepr,
+};
+
+/// The most members a represented set or function domain may have: one mask word
+pub const MAX_UNIVERSE: usize = 64;
+
+/// The kind of a scalar a set or function domain holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Bool,
+    Int,
+    Str,
+    Model,
+}
+
+impl Kind {
+    /// The kind of a scalar sort
+    pub fn of(sort: &Sort) -> Option<Kind> {
+        match sort {
+            Sort::Bool => Some(Kind::Bool),
+            Sort::Int => Some(Kind::Int),
+            Sort::Str => Some(Kind::Str),
+            Sort::Model => Some(Kind::Model),
+            _ => None,
+        }
+    }
+
+    /// The kind of a scalar value
+    pub fn of_value(v: &CanonValue) -> Option<Kind> {
+        match v.node() {
+            Node::Bool(_) => Some(Kind::Bool),
+            Node::Int(_) => Some(Kind::Int),
+            Node::Str(_) => Some(Kind::Str),
+            Node::Model(_) => Some(Kind::Model),
+            _ => None,
+        }
+    }
+}
+
+/// The values of each scalar kind the model names, in TLC's order
+pub struct Universes {
+    bools: Vec<CanonValue>,
+    ints: Vec<CanonValue>,
+    strs: Vec<CanonValue>,
+    models: Vec<CanonValue>,
+}
+
+impl Universes {
+    /// The scalars a represented set or function can hold: every string, model value and
+    /// part of a compound constant in `model`, every integer in a key position (a set member,
+    /// a membership test, a function key), and a layout's finite domains
+    pub fn collect(
+        model: &CoreModel,
+        layout: &LayoutPlan,
+        tree: &Tree,
+    ) -> Result<Self, DeclineReason> {
+        let mut seen: Vec<CanonValue> = Vec::new();
+        for var in &layout.schema.vars {
+            repr_values(&var.repr, &mut |v| scalars(v, &mut seen));
+        }
+        visit_model(model, &mut |v, keyish| {
+            if let CoreVal::Static(c) = v {
+                // a bare integer elsewhere (a bound, an addend) is no member of any set
+                if keyish || !matches!(c.node(), Node::Int(_)) {
+                    scalars(c, &mut seen);
+                }
+            }
+        });
+        let mut u = Universes {
+            bools: vec![tree.bool(false), tree.bool(true)],
+            ints: Vec::new(),
+            strs: Vec::new(),
+            models: Vec::new(),
+        };
+        // each kind sorts apart, where TLC's order is total
+        for k in [Kind::Int, Kind::Str, Kind::Model] {
+            let mut xs: Vec<CanonValue> = seen
+                .iter()
+                .filter(|v| Kind::of_value(v) == Some(k))
+                .cloned()
+                .collect();
+            let mut bad = false;
+            xs.sort_by(|a, b| {
+                tree.cmp(a, b).unwrap_or_else(|_| {
+                    bad = true;
+                    Ordering::Equal
+                })
+            });
+            if bad {
+                return Err(DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: None,
+                    why: "model values TLC cannot order against each other".into(),
+                });
+            }
+            xs.dedup();
+            *u.values_mut(k) = xs;
+        }
+        Ok(u)
+    }
+
+    fn values_mut(&mut self, k: Kind) -> &mut Vec<CanonValue> {
+        match k {
+            Kind::Bool => &mut self.bools,
+            Kind::Int => &mut self.ints,
+            Kind::Str => &mut self.strs,
+            Kind::Model => &mut self.models,
+        }
+    }
+
+    /// The universe of kind `k`
+    pub fn values(&self, k: Kind) -> &[CanonValue] {
+        match k {
+            Kind::Bool => &self.bools,
+            Kind::Int => &self.ints,
+            Kind::Str => &self.strs,
+            Kind::Model => &self.models,
+        }
+    }
+
+    /// The position of the scalar `v` in its kind's universe
+    pub fn index(&self, v: &CanonValue) -> Option<usize> {
+        let k = Kind::of_value(v)?;
+        self.values(k).iter().position(|x| x == v)
+    }
+
+    /// The universe's integers, which are all of `Int`'s
+    pub fn int_values(&self) -> Vec<i64> {
+        self.ints
+            .iter()
+            .filter_map(|v| match v.node() {
+                Node::Int(i) => Some(i64::from(i)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Every scalar inside `v`, record field names aside
+fn scalars(v: &CanonValue, out: &mut Vec<CanonValue>) {
+    match v.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => out.push(v.clone()),
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| scalars(x, out)),
+        Node::Rec(fs) => fs.iter().for_each(|(_, x)| scalars(x, out)),
+        Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
+            scalars(k, out);
+            scalars(x, out);
+        }),
+    }
+}
+
+/// Every value a layout representation names
+fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
+    match r {
+        VarRepr::Enum { values, .. } => values.iter().for_each(add),
+        VarRepr::BitSet { universe, .. } => universe.iter().for_each(add),
+        VarRepr::Function { keys, range } => {
+            keys.iter().for_each(&mut *add);
+            repr_values(range, add);
+        }
+        VarRepr::Tuple(xs) => xs.iter().for_each(|x| repr_values(x, add)),
+        VarRepr::Record(fs) => fs.iter().for_each(|(_, x)| repr_values(x, add)),
+        VarRepr::SparseSet { elem, .. } | VarRepr::Seq { elem, .. } => repr_values(elem, add),
+        VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => {}
+    }
+}
+
+/// Calls `f` on every operand of every statement of `model`, with whether it stands where a
+/// set member or function key does
+pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(&CoreVal, bool)) {
+    // the results the lists end in are Booleans and view values, never keys or atoms a
+    // statement does not name too
+    visit_stmts(&model.init, f);
+    for s in &model.slots {
+        visit_stmts(&s.guard, f);
+        visit_stmts(&s.body, f);
+    }
+    for (_, stmts, _) in &model.invariants {
+        visit_stmts(stmts, f);
+    }
+    for (stmts, _) in model.constraints.iter().chain(&model.action_constraints) {
+        visit_stmts(stmts, f);
+    }
+    if let Some((stmts, _)) = &model.view {
+        visit_stmts(stmts, f);
+    }
+}
+
+fn visit_stmts(stmts: &[CoreStmt], f: &mut impl FnMut(&CoreVal, bool)) {
+    for s in stmts {
+        match s {
+            CoreStmt::Let { expr, .. } => visit_expr(expr, f),
+            CoreStmt::Check { cond, .. } | CoreStmt::Prune { cond } => f(cond, false),
+            CoreStmt::Effect(e) => match e {
+                CoreEffect::Print { value, label } => {
+                    f(value, false);
+                    f(label, false);
+                }
+                CoreEffect::PrintT { value } => f(value, false),
+                CoreEffect::ReadRegister { default, .. } => {
+                    default.iter().for_each(|v| f(v, false))
+                }
+                CoreEffect::WriteRegister { value, .. } => f(value, false),
+                CoreEffect::RandomElement { set, .. } => f(set, false),
+            },
+            CoreStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                f(cond, false);
+                visit_stmts(then_branch, f);
+                visit_stmts(else_branch, f);
+            }
+            CoreStmt::Fork { branches } => branches.iter().for_each(|b| visit_stmts(b, f)),
+            CoreStmt::Loop { domain, body, .. } => {
+                f(domain, false);
+                visit_stmts(body, f);
+            }
+            CoreStmt::Thunk { body, result, .. } => {
+                visit_stmts(body, f);
+                f(result, false);
+            }
+            CoreStmt::Force { .. } => {}
+            CoreStmt::AssignVar { value, .. } => f(value, false),
+            CoreStmt::Emit { copies } => copies.iter().for_each(|v| f(v, false)),
+        }
+    }
+}
+
+fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(&CoreVal, bool)) {
+    use crate::pipeline::types::CoreBinOp;
+    match e {
+        CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(v, false),
+        CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
+        CoreExpr::Binary(op, a, b) => {
+            f(a, *op == CoreBinOp::In);
+            f(b, *op == CoreBinOp::Apply);
+        }
+        CoreExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            f(cond, false);
+            f(then_val, false);
+            f(else_val, false);
+        }
+        CoreExpr::MakeSet(vs) => vs.iter().for_each(|v| f(v, true)),
+        CoreExpr::MakeSeq(vs) => vs.iter().for_each(|v| f(v, false)),
+        CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(v, false)),
+        CoreExpr::Except { base, key, value } => {
+            f(base, false);
+            f(key, true);
+            f(value, false);
+        }
+        CoreExpr::InternOp { args, .. } => args.iter().for_each(|v| f(v, false)),
+    }
+}
+
+/// How a value of one sort lives in a register
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rep {
+    Bool,
+    Int,
+    /// An index into the string or model value universe
+    Atom(Kind),
+    /// A mask over the element kind's universe
+    Set(Kind),
+    Tuple(Vec<Rep>),
+    /// Fields in name order
+    Record(Vec<(String, Rep)>),
+    /// The keys' mask over the domain kind's universe and the value at each
+    Fun(Kind, Box<Rep>),
+}
+
+impl Rep {
+    /// The representation of sort `sort`, or why it has none
+    pub fn of(sort: &Sort, u: &Universes) -> Result<Rep, DeclineReason> {
+        let small = |k: Kind| {
+            if u.values(k).len() <= MAX_UNIVERSE {
+                Ok(())
+            } else {
+                Err(unsupported(format!(
+                    "a set or function over more than {MAX_UNIVERSE} values of one kind"
+                )))
+            }
+        };
+        Ok(match sort {
+            Sort::Bool => Rep::Bool,
+            Sort::Int => Rep::Int,
+            Sort::Str => Rep::Atom(Kind::Str),
+            Sort::Model => Rep::Atom(Kind::Model),
+            Sort::Set(e) => {
+                let k = Kind::of(e)
+                    .ok_or_else(|| unsupported(format!("a set of values of sort {e:?}")))?;
+                small(k)?;
+                Rep::Set(k)
+            }
+            Sort::Tuple(xs) if !xs.is_empty() => {
+                Rep::Tuple(xs.iter().map(|x| Rep::of(x, u)).collect::<Result<_, _>>()?)
+            }
+            Sort::Record(fs) if !fs.is_empty() => Rep::Record(
+                fs.iter()
+                    .map(|(n, x)| Ok((n.clone(), Rep::of(x, u)?)))
+                    .collect::<Result<_, DeclineReason>>()?,
+            ),
+            Sort::Function { dom, range } => {
+                let k = Kind::of(dom)
+                    .ok_or_else(|| unsupported(format!("a function on values of sort {dom:?}")))?;
+                small(k)?;
+                Rep::Fun(k, Box::new(Rep::of(range, u)?))
+            }
+            other => return Err(unsupported(format!("a value of sort {other:?}"))),
+        })
+    }
+
+    /// The LIR type of the representation
+    pub fn ty(&self, u: &Universes) -> Ty {
+        match self {
+            Rep::Bool => Ty::Bool,
+            Rep::Int => Ty::Int(Int::I64),
+            Rep::Atom(_) => Ty::Int(Int::U32),
+            Rep::Set(_) => Ty::Int(Int::U64),
+            Rep::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| x.ty(u)).collect()),
+            Rep::Record(fs) => Ty::Tuple(fs.iter().map(|(_, x)| x.ty(u)).collect()),
+            Rep::Fun(k, r) => Ty::Tuple(vec![
+                Ty::Int(Int::U64),
+                Ty::Array(Box::new(r.ty(u)), u.values(*k).len() as u64),
+            ]),
+        }
+    }
+
+    /// The zero value, which every absent function entry holds
+    pub fn zero(&self, u: &Universes) -> BuildResult<StagedVal> {
+        Ok(match self {
+            Rep::Bool => StagedVal::bool(false),
+            Rep::Int => StagedVal::i64(0),
+            Rep::Atom(_) => StagedVal::u32(0),
+            Rep::Set(_) => StagedVal::u64(0),
+            Rep::Tuple(xs) => {
+                StagedVal::tuple(xs.iter().map(|x| x.zero(u)).collect::<BuildResult<_>>()?)
+            }
+            Rep::Record(fs) => StagedVal::tuple(
+                fs.iter()
+                    .map(|(_, x)| x.zero(u))
+                    .collect::<BuildResult<_>>()?,
+            ),
+            Rep::Fun(k, r) => StagedVal::tuple(vec![
+                StagedVal::u64(0),
+                StagedVal::fill(r.zero(u)?, u.values(*k).len() as u64),
+            ]),
+        })
+    }
+
+    /// The constant `v` in this representation, or none when it has no such form (an
+    /// operand of another shape, which can equal no value of this one)
+    pub fn konst(&self, v: &CanonValue, u: &Universes) -> BuildResult<Option<StagedVal>> {
+        Ok(match (self, v.node()) {
+            (Rep::Bool, Node::Bool(b)) => Some(StagedVal::bool(b)),
+            (Rep::Int, Node::Int(i)) => Some(StagedVal::i64(i64::from(i))),
+            (Rep::Atom(k), _) if Kind::of_value(v) == Some(*k) => {
+                u.index(v).map(|i| StagedVal::u32(i as u32))
+            }
+            (Rep::Set(k), Node::Set(xs)) => {
+                let mut mask = 0u64;
+                for x in xs {
+                    if Kind::of_value(x) != Some(*k) {
+                        return Ok(None);
+                    }
+                    let Some(i) = u.index(x) else { return Ok(None) };
+                    mask |= 1 << i;
+                }
+                Some(StagedVal::u64(mask))
+            }
+            (Rep::Tuple(rs), Node::Seq(xs)) if rs.len() == xs.len() => {
+                let mut parts = Vec::with_capacity(xs.len());
+                for (r, x) in rs.iter().zip(xs) {
+                    let Some(p) = r.konst(x, u)? else {
+                        return Ok(None);
+                    };
+                    parts.push(p);
+                }
+                Some(StagedVal::tuple(parts))
+            }
+            (Rep::Record(fs), Node::Rec(xs)) if fs.len() == xs.len() => {
+                let by: BTreeMap<&str, &CanonValue> =
+                    xs.iter().map(|(n, x)| (n.as_str(), x)).collect();
+                let mut parts = Vec::with_capacity(fs.len());
+                for (n, r) in fs {
+                    let Some(x) = by.get(n.as_str()) else {
+                        return Ok(None);
+                    };
+                    let Some(p) = r.konst(x, u)? else {
+                        return Ok(None);
+                    };
+                    parts.push(p);
+                }
+                Some(StagedVal::tuple(parts))
+            }
+            (Rep::Fun(k, r), _) => {
+                let Some(graph) = graph(v, u) else {
+                    return Ok(None);
+                };
+                let n = u.values(*k).len();
+                let mut mask = 0u64;
+                let mut vals: Vec<Option<StagedVal>> = vec![None; n];
+                for (key, x) in graph {
+                    if Kind::of_value(&key) != Some(*k) {
+                        return Ok(None);
+                    }
+                    let Some(i) = u.index(&key) else {
+                        return Ok(None);
+                    };
+                    let Some(p) = r.konst(&x, u)? else {
+                        return Ok(None);
+                    };
+                    mask |= 1 << i;
+                    vals[i] = Some(p);
+                }
+                let elems = vals
+                    .into_iter()
+                    .map(|x| x.map_or_else(|| r.zero(u), Ok))
+                    .collect::<BuildResult<Vec<_>>>()?;
+                Some(StagedVal::tuple(vec![
+                    StagedVal::u64(mask),
+                    StagedVal::array(r.ty(u), elems)?,
+                ]))
+            }
+            _ => None,
+        })
+    }
+}
+
+/// A function value's graph, a sequence's and a record's included
+pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValue)>> {
+    match v.node() {
+        Node::Fun(kv) => Some(kv.to_vec()),
+        Node::Seq(xs) => {
+            // a sequence is the function on 1..n, whose keys the int universe must name
+            let ints = u.values(Kind::Int);
+            xs.iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let key = ints
+                        .iter()
+                        .find(|k| matches!(k.node(), Node::Int(j) if j as usize == i + 1))?;
+                    Some((key.clone(), x.clone()))
+                })
+                .collect()
+        }
+        Node::Rec(fs) => {
+            let strs = u.values(Kind::Str);
+            fs.iter()
+                .map(|(n, x)| {
+                    let key = strs
+                        .iter()
+                        .find(|k| matches!(k.node(), Node::Str(s) if s.as_str() == n.as_str()))?;
+                    Some((key.clone(), x.clone()))
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+fn unsupported(why: String) -> DeclineReason {
+    DeclineReason::UnsupportedFeature { why }
+}

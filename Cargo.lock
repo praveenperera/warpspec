@@ -1518,6 +1518,7 @@ dependencies = [
  "warpspec-abi",
  "warpspec-cranelift",
  "warpspec-intern",
+ "warpspec-interp",
  "warpspec-lir",
  "warpspec-modules",
  "warpspec-ptx",

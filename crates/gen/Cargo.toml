@@ -43,6 +43,7 @@ warpspec-intern = { workspace = true }
 [dev-dependencies]
 warpspec-ptx = { workspace = true }
 warpspec-cranelift = { workspace = true }
+warpspec-interp = { workspace = true }
 tempfile = "3"
 
 [features]

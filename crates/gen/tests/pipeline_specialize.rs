@@ -1,0 +1,783 @@
+//! The clean pipeline end to end: a spec's `CompilerInput` specialized into an ordered ANF
+//! `CoreModel`, lowered once into a verified LIR module, and searched on the LIR interpreter
+//! and on Cranelift, each against the interpreter's own run of the spec
+//!
+//! The layouts are built here from each variable's sort, as the layout pass will give them
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+use warpspec_cranelift::CompiledModel;
+use warpspec_cranelift::bfs::{self, Stop as CStop};
+use warpspec_gen::pipeline::lower::lower;
+use warpspec_gen::pipeline::specialize::specialize;
+use warpspec_gen::pipeline::{
+    Analysis, Bounds, CompileOptions, CompiledArtifact, CoreModel, CoreStmt, DeclineReason,
+    LayoutPlan, ModelPurpose, Sort, StateSchema, VarLayout, VarRepr, Width,
+};
+use warpspec_interp::{
+    FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
+};
+use warpspec_lir::interp::{Interp, Sink, Value};
+use warpspec_lir::ir::{Int, Module};
+use warpspec_sema::hir::VarId;
+use warpspec_value::canon::{CanonValue, Tree};
+
+/// A variable's sort and packed form, given the startup store its values live in
+type Vars = fn(&Tree) -> Vec<(Sort, VarRepr)>;
+
+/// Which kind of decline a stage answered, as the test tells them apart
+#[derive(Debug, PartialEq, Eq)]
+enum Declined {
+    Identity,
+    Layout,
+    Effect,
+    Other(String),
+}
+
+impl From<&DeclineReason> for Declined {
+    fn from(d: &DeclineReason) -> Self {
+        match d {
+            DeclineReason::IdentitySensitive { .. } => Declined::Identity,
+            DeclineReason::LayoutLimit { .. } => Declined::Layout,
+            DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
+            other => Declined::Other(format!("{other:?}")),
+        }
+    }
+}
+
+/// What one case produced: the interpreter's report, the specialized Init's two-way forks,
+/// and the lowered module
+struct Ran {
+    /// The interpreter's report, or how it stopped short of one
+    reference: Result<FinalReport, String>,
+    core: Result<usize, Declined>,
+    compiled: Option<Result<CompiledArtifact, Declined>>,
+}
+
+/// The two-way forks at the top of Init
+fn init_forks(core: &CoreModel) -> usize {
+    core.init
+        .iter()
+        .filter(|s| matches!(s, CoreStmt::Fork { branches } if branches.len() == 2))
+        .count()
+}
+
+/// A directory of its own for the spec, removed when the test ends
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn width(r: &VarRepr) -> u32 {
+    match r {
+        VarRepr::Bool => 1,
+        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
+            bits.bits()
+        }
+        VarRepr::Tuple(xs) => xs.iter().map(width).sum(),
+        VarRepr::Record(fs) => fs.iter().map(|(_, x)| width(x)).sum(),
+        VarRepr::Function { keys, range } => keys.len() as u32 * width(range),
+        VarRepr::SparseSet { .. } | VarRepr::Seq { .. } | VarRepr::Interned => 64,
+    }
+}
+
+/// Places each variable after the last, starting a new word where it would cross one
+fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>) -> LayoutPlan {
+    let mut at = 0u32;
+    let mut out = Vec::new();
+    for (i, ((sort, repr), name)) in vars.into_iter().zip(names).enumerate() {
+        let w = width(&repr);
+        assert!(w <= 64, "{name} fits one word");
+        if at % 64 + w > 64 {
+            at = at.div_ceil(64) * 64;
+        }
+        out.push(VarLayout {
+            var: VarId::from_index(i),
+            name: name.clone(),
+            sort,
+            bounds: Bounds::None,
+            repr,
+            bit_offset: Width::new(at),
+            bit_width: Width::new(w),
+        });
+        at += w;
+    }
+    LayoutPlan {
+        schema: StateSchema {
+            vars: out,
+            state_words: u64::from(at.div_ceil(64).max(1)),
+            total_bits: Width::new(at),
+            uses_intern: false,
+        },
+        view: None,
+        has_symmetry: false,
+        has_constraints: false,
+        has_action_constraints: false,
+        has_pruned_checks: false,
+        has_liveness: false,
+    }
+}
+
+/// The analysis stand-in: no operator known effectful ahead of the specializer's own scan
+fn analysis() -> Analysis {
+    Analysis {
+        op_classes: Vec::new(),
+        op_effects: Vec::new(),
+        op_recursion: Vec::new(),
+        sccs: Vec::new(),
+        expr_classes: BTreeMap::new(),
+        uses_runtime_effects: false,
+        gpu_eligible: true,
+    }
+}
+
+fn options(purpose: ModelPurpose) -> CompileOptions {
+    CompileOptions {
+        int_bits: None,
+        tlc_ints: false,
+        seq_words: None,
+        set_cap: None,
+        purpose,
+        allow_effects: true,
+        gpu_target: false,
+    }
+}
+
+/// Runs `spec` under `cfg` on the interpreter and through the pipeline for `purpose`
+fn run(name: &str, spec: &str, cfg: &str, vars: Vars, purpose: ModelPurpose) -> Ran {
+    let dir =
+        Dir(std::env::temp_dir().join(format!("warpspec_pipeline_{}_{name}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    let module = spec
+        .lines()
+        .find_map(|l| l.strip_prefix("---- MODULE "))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("a module header");
+    let (tla, conf) = (
+        dir.0.join(format!("{module}.tla")),
+        dir.0.join(format!("{module}.cfg")),
+    );
+    std::fs::write(&tla, spec).expect("write the spec");
+    std::fs::write(&conf, cfg).expect("write the cfg");
+    startup(
+        &tla,
+        &conf,
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options: Options::default(),
+        },
+        |outcome| -> Result<Ran, Stop> {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("{name}: startup settled the check");
+            };
+            let (core, compiled) = {
+                let snap = ready.snapshot().expect("a snapshot");
+                let input = snap.compiler_input().expect("a compiler input");
+                let names: Vec<String> = (0..input.program.vars.len())
+                    .map(|i| input.program.var_name(VarId::from_index(i)).to_owned())
+                    .collect();
+                let plan = layout(&names, vars(&input.startup.tree));
+                let opts = options(purpose);
+                let core = specialize(&input, &analysis(), &plan, &opts);
+                let compiled = core
+                    .as_ref()
+                    .ok()
+                    .map(|m| lower(m, &input, &plan, &opts).map_err(|d| Declined::from(&d)));
+                (
+                    core.as_ref().map(init_forks).map_err(Declined::from),
+                    compiled,
+                )
+            };
+            let reference = ready
+                .search()
+                .and_then(|(searched, exit)| searched.finish(exit))
+                .map_err(|e| format!("{e:?}"));
+            Ok(Ran {
+                reference,
+                core,
+                compiled,
+            })
+        },
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+fn int(min: i64, bits: u32) -> VarRepr {
+    VarRepr::Int {
+        min,
+        bits: Width::new(bits),
+    }
+}
+
+fn s(tree: &Tree, text: &str) -> CanonValue {
+    tree.str(tree.names().get(text).expect("a startup string"))
+        .expect("a string")
+}
+
+fn ints(tree: &Tree, xs: impl IntoIterator<Item = i32>) -> Vec<CanonValue> {
+    xs.into_iter().map(|i| tree.int(i)).collect()
+}
+
+/// What a search found: distinct and generated states, and how it stopped
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    distinct: u64,
+    generated: u64,
+    stop: Option<String>,
+}
+
+#[derive(Default)]
+struct Collect {
+    generated: u64,
+    states: Vec<Vec<u64>>,
+    overflow: bool,
+    pruned: Option<u32>,
+}
+
+impl Sink for Collect {
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
+    fn overflow(&mut self) {
+        self.overflow = true;
+    }
+    fn emit(&mut self, state: Value) {
+        self.states.push(words(&state));
+    }
+    fn pruned(&mut self, code: u32) {
+        self.pruned.get_or_insert(code);
+    }
+}
+
+fn words(v: &Value) -> Vec<u64> {
+    match v {
+        Value::Array(xs) => xs
+            .iter()
+            .map(|x| x.bits().expect("a word") as u64)
+            .collect(),
+        other => panic!("a state, not {other:?}"),
+    }
+}
+
+fn state(ws: &[u64]) -> Value {
+    Value::Array(
+        ws.iter()
+            .map(|w| Value::int(Int::U64, i128::from(*w)))
+            .collect(),
+    )
+}
+
+/// A breadth-first search over the module on the LIR interpreter, keyed by exact states
+fn interp_search(m: &Module) -> Found {
+    let it = Interp::new(m).expect("an interpretable module");
+    let w = m.meta.words as usize;
+    let inv = |s: &[u64]| -> u32 {
+        it.call("invariants_hold", &mut [state(s)], None)
+            .expect("invariants_hold")
+            .bits()
+            .expect("a code") as u32
+    };
+    let mut seen: HashSet<Vec<u64>> = HashSet::new();
+    let mut cur: Vec<Vec<u64>> = Vec::new();
+    let mut generated = m.meta.init_generated;
+    let found = |seen: &HashSet<Vec<u64>>, generated, stop| Found {
+        distinct: seen.len() as u64,
+        generated,
+        stop,
+    };
+    for s in m.meta.init.chunks_exact(w) {
+        if seen.insert(s.to_vec()) {
+            let code = inv(s);
+            if code != 0 {
+                return found(&seen, generated, Some(format!("invariant {code}")));
+            }
+            cur.push(s.to_vec());
+        }
+    }
+    while !cur.is_empty() {
+        let mut next = Vec::new();
+        for s in &cur {
+            let mut sink = Collect::default();
+            it.call("successors", &mut [state(s)], Some(&mut sink))
+                .expect("successors");
+            generated += sink.generated;
+            if sink.overflow {
+                return found(&seen, generated, Some("fault".into()));
+            }
+            if let Some(code) = sink.pruned {
+                return found(&seen, generated, Some(format!("pruned {code}")));
+            }
+            for t in sink.states {
+                if seen.insert(t.clone()) {
+                    let code = inv(&t);
+                    if code != 0 {
+                        return found(&seen, generated, Some(format!("invariant {code}")));
+                    }
+                    next.push(t);
+                }
+            }
+            if m.meta.check_deadlock && sink.generated == 0 {
+                return found(&seen, generated, Some("deadlock".into()));
+            }
+        }
+        cur = next;
+    }
+    found(&seen, generated, None)
+}
+
+fn cranelift_stop(stop: Option<CStop>) -> Option<String> {
+    stop.map(|s| match s {
+        CStop::Invariant(c) => format!("invariant {c}"),
+        CStop::Encoding => "fault".into(),
+        CStop::Deadlock => "deadlock".into(),
+        CStop::Pruned(c) => format!("pruned {c}"),
+    })
+}
+
+/// The search of a verdict module on the LIR interpreter and on Cranelift, which must agree
+fn both(ran: &Ran) -> Found {
+    let compiled = ran
+        .compiled
+        .as_ref()
+        .unwrap_or_else(|| panic!("a specialized model: {:?}", ran.core));
+    let CompiledArtifact::Verdict(m) = compiled
+        .as_ref()
+        .unwrap_or_else(|d| panic!("a lowered model: {d:?}"))
+    else {
+        panic!("a verdict module");
+    };
+    let lir = interp_search(m);
+    let cm = CompiledModel::compile(m).expect("Cranelift compiles the module");
+    let c = bfs::search(&cm);
+    let jit = Found {
+        distinct: c.distinct,
+        generated: c.generated,
+        stop: cranelift_stop(c.stop),
+    };
+    assert_eq!(
+        lir.stop, jit.stop,
+        "the LIR interpreter and Cranelift stop alike"
+    );
+    if lir.stop.is_none() {
+        assert_eq!(lir, jit, "the LIR interpreter and Cranelift count alike");
+    }
+    jit
+}
+
+fn reference(ran: &Ran) -> &FinalReport {
+    ran.reference.as_ref().expect("the interpreter's report")
+}
+
+fn passed(ran: &Ran) -> (u64, u64) {
+    let r = reference(ran);
+    assert_eq!(r.report.verdict, Verdict::Passed);
+    (r.report.stats.distinct, r.report.stats.generated)
+}
+
+const HOUR_CLOCK: &str = r#"---- MODULE HourClock ----
+EXTENDS Naturals
+VARIABLE hr
+HCini == hr \in (1 .. 12)
+HCnxt == hr' = IF hr # 12 THEN hr + 1 ELSE 1
+TypeOK == hr \in 1 .. 12
+====
+"#;
+
+#[test]
+fn hour_clock_counts_as_tlc() {
+    let ran = run(
+        "hour_clock",
+        HOUR_CLOCK,
+        "INIT HCini\nNEXT HCnxt\nINVARIANT TypeOK\n",
+        |_| vec![(Sort::Int, int(0, 4))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (12, 24));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 12,
+            generated: 24,
+            stop: None
+        }
+    );
+}
+
+const DIE_HARD: &str = r#"---- MODULE DieHard ----
+EXTENDS Naturals
+VARIABLES big, small
+TypeOK == small \in 0..3 /\ big \in 0..5
+Init == big = 0 /\ small = 0
+FillSmall == small' = 3 /\ big' = big
+FillBig == big' = 5 /\ small' = small
+EmptySmall == small' = 0 /\ big' = big
+EmptyBig == big' = 0 /\ small' = small
+Min(m, n) == IF m < n THEN m ELSE n
+SmallToBig == big' = Min(big + small, 5) /\ small' = small - (big' - big)
+BigToSmall == small' = Min(big + small, 3) /\ big' = big - (small' - small)
+Next == \/ FillSmall \/ FillBig \/ EmptySmall \/ EmptyBig \/ SmallToBig \/ BigToSmall
+NotSolved == big # 4
+====
+"#;
+
+fn die_hard_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
+    vec![(Sort::Int, int(0, 3)), (Sort::Int, int(0, 2))]
+}
+
+#[test]
+fn die_hard_counts_and_finds_the_violation() {
+    let ran = run(
+        "die_hard_ok",
+        DIE_HARD,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        die_hard_vars,
+        ModelPurpose::VerdictReady,
+    );
+    let (distinct, generated) = passed(&ran);
+    assert_eq!(distinct, 16);
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
+
+    let ran = run(
+        "die_hard_bad",
+        DIE_HARD,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT NotSolved\n",
+        die_hard_vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        reference(&ran).report.verdict,
+        Verdict::Violated {
+            invariant: "NotSolved".into()
+        }
+    );
+    assert_eq!(both(&ran).stop.as_deref(), Some("invariant 2"));
+}
+
+const STRUCTURES: &str = r#"---- MODULE Structures ----
+EXTENDS Naturals
+CONSTANT Procs
+VARIABLES f, s, r, t, owner
+Init == /\ f = [i \in 1..3 |-> 0]
+        /\ s = {}
+        /\ r = [a |-> 0, b |-> FALSE]
+        /\ t = <<0, "x">>
+        /\ owner \in Procs
+Next == \E i \in 1..3 :
+          /\ f[i] < 2
+          /\ f' = [f EXCEPT ![i] = f[i] + 1]
+          /\ s' = s \cup {i}
+          /\ r' = [r EXCEPT !.a = (r.a + 1) % 3, !.b = ~r.b]
+          /\ t' = <<(t[1] + 1) % 2, IF t[2] = "x" THEN "y" ELSE "x">>
+          /\ owner' = CHOOSE p \in Procs : p # owner
+Inv == /\ s \subseteq 1..3
+       /\ Cardinality(s) <= 3
+       /\ \A i \in DOMAIN f : f[i] <= 2
+       /\ r.b \in BOOLEAN
+====
+"#;
+
+#[test]
+fn functions_records_tuples_sets_and_model_values_count_as_tlc() {
+    let spec = STRUCTURES.replace("EXTENDS Naturals", "EXTENDS Naturals, FiniteSets");
+    let ran = run(
+        "structures",
+        &spec,
+        "CONSTANT Procs = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        |tree| {
+            let procs = vec![
+                tree.model(tree.names().get("p1").expect("p1"))
+                    .expect("a model value"),
+                tree.model(tree.names().get("p2").expect("p2"))
+                    .expect("a model value"),
+            ];
+            vec![
+                (
+                    Sort::Function {
+                        dom: Box::new(Sort::Int),
+                        range: Box::new(Sort::Int),
+                    },
+                    VarRepr::Function {
+                        keys: ints(tree, 1..=3),
+                        range: Box::new(int(0, 2)),
+                    },
+                ),
+                (
+                    Sort::Set(Box::new(Sort::Int)),
+                    VarRepr::BitSet {
+                        universe: ints(tree, 1..=3),
+                        bits: Width::new(3),
+                    },
+                ),
+                (
+                    Sort::Record(BTreeMap::from([
+                        ("a".to_string(), Sort::Int),
+                        ("b".to_string(), Sort::Bool),
+                    ])),
+                    VarRepr::Record(vec![("a".into(), int(0, 2)), ("b".into(), VarRepr::Bool)]),
+                ),
+                (
+                    Sort::Tuple(vec![Sort::Int, Sort::Str]),
+                    VarRepr::Tuple(vec![
+                        int(0, 1),
+                        VarRepr::Enum {
+                            values: vec![s(tree, "x"), s(tree, "y")],
+                            bits: Width::new(1),
+                        },
+                    ]),
+                ),
+                (
+                    Sort::Model,
+                    VarRepr::Enum {
+                        values: procs,
+                        bits: Width::new(1),
+                    },
+                ),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    let (distinct, generated) = passed(&ran);
+    assert!(distinct > 2, "the search went past Init");
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn layouts_the_lowering_cannot_hold_decline() {
+    let interned: Vars = |_| vec![(Sort::Int, VarRepr::Interned)];
+    let sparse: Vars = |_| {
+        vec![(
+            Sort::Int,
+            VarRepr::SparseSet {
+                cap: 4,
+                elem: Box::new(int(0, 4)),
+            },
+        )]
+    };
+    for (what, vars) in [("interned", interned), ("sparse", sparse)] {
+        let ran = run(
+            &format!("decline_{what}"),
+            HOUR_CLOCK,
+            "INIT HCini\nNEXT HCnxt\n",
+            vars,
+            ModelPurpose::VerdictReady,
+        );
+        assert!(
+            ran.core.is_ok(),
+            "{what}: the specializer needs no layout form"
+        );
+        assert!(
+            matches!(ran.compiled, Some(Err(Declined::Layout))),
+            "{what}: the lowering declines"
+        );
+    }
+}
+
+const ISSUE_200: &str = r#"---- MODULE LetTuple ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == LET a == <<0>> IN x' = (x + a[1] + 1) % 3
+====
+"#;
+
+#[test]
+fn a_let_bound_tuple_specializes() {
+    let ran = run(
+        "issue_200",
+        ISSUE_200,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 2))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (3, 4));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 3,
+            generated: 4,
+            stop: None
+        }
+    );
+}
+
+const TLCGET_KEY: &str = r#"---- MODULE TlcGetKey ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Write == TLCSet(1, 3) \/ TLCSet(1, 4)
+Init == Write /\ x = 0
+Next == UNCHANGED x
+====
+"#;
+
+#[test]
+fn init_disjunction_of_register_writes_forks_in_tlc_order() {
+    let ran = run(
+        "tlcget_key",
+        TLCGET_KEY,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    // TLC generates both initial states, one distinct, and the one successor of it
+    assert_eq!(passed(&ran), (1, 3));
+    assert_eq!(
+        ran.core,
+        Ok(1),
+        "Init forks once, as TLC splits the disjunction"
+    );
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 1,
+            generated: 3,
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn except_with_a_model_value_key_declines_to_the_interpreter() {
+    for (case, init) in [
+        ("tuple", "[<<0>> EXCEPT ![mv] = 2]"),
+        ("record", "[[a |-> 0] EXCEPT ![mv] = 2]"),
+    ] {
+        let spec = format!(
+            "---- MODULE ExceptMv ----\nEXTENDS Naturals\nCONSTANT mv\nVARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\n====\n"
+        );
+        let ran = run(
+            &format!("except_mv_{case}"),
+            &spec,
+            "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Dynamic, VarRepr::Interned)],
+            ModelPurpose::VerdictReady,
+        );
+        // TLC fails on both ("Attempted to access tuple at a non integral index: mv", and
+        // "... record by a non-string argument: mv", 0 states generated; TLC 2026.11.28); the
+        // specializer declines, so no compiled path can pass them
+        assert_eq!(ran.core, Err(Declined::Identity), "{case}");
+        assert!(ran.compiled.is_none(), "{case}: nothing lowers");
+        assert!(
+            !ran.reference
+                .as_ref()
+                .is_ok_and(|r| r.report.verdict == Verdict::Passed),
+            "{case}: the interpreter never passes it"
+        );
+    }
+}
+
+const PRUNED: &str = r#"---- MODULE Pruned ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Small == x < 3
+Inv == x # 3
+====
+"#;
+
+#[test]
+fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n";
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 3))];
+    // TLC checks the invariant on x = 3, which the CONSTRAINT prunes
+    let verdict = run(
+        "pruned_verdict",
+        PRUNED,
+        cfg,
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        reference(&verdict).report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let Some(Ok(CompiledArtifact::Verdict(m))) = &verdict.compiled else {
+        panic!("a verdict module");
+    };
+    assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
+    assert!(m.func("pruned").is_some());
+    assert_eq!(both(&verdict).stop.as_deref(), Some("pruned 1"));
+
+    let probe = run("pruned_probe", PRUNED, cfg, vars, ModelPurpose::Probe);
+    let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+        panic!("a probe module");
+    };
+    assert!(p.meta.pruned_checks && !p.meta.pruned_lowered);
+    assert!(p.func("pruned").is_none());
+    let cm =
+        CompiledModel::compile_skipping_pruned_checks(p).expect("Cranelift compiles the probe");
+    let c = bfs::search(&cm);
+    assert_eq!(
+        (c.distinct, c.stop),
+        (3, None),
+        "the probe sees no pruned state"
+    );
+}
+
+#[test]
+fn pruned_successors_count_as_generated() {
+    // x = 3 is generated from x = 2 and pruned: 1 initial state and 3 successors
+    let ran = run(
+        "pruned_counts",
+        PRUNED,
+        "INIT Init\nNEXT Next\nCONSTRAINT Small\nCHECK_DEADLOCK FALSE\n",
+        |_| vec![(Sort::Int, int(0, 3))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (3, 4));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 3,
+            generated: 4,
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn the_pipeline_sources_hold_no_heap_value_or_thread_local() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/pipeline");
+    let mut stack = vec![root];
+    let mut files = 0;
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).expect("the pipeline sources") {
+            let p = e.expect("an entry").path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).expect("a source file");
+                for banned in [
+                    "use warpspec_tlc_value",
+                    "warpspec_tlc_value::",
+                    "thread_local!",
+                ] {
+                    assert!(!text.contains(banned), "{} holds {banned}", p.display());
+                }
+                files += 1;
+            }
+        }
+    }
+    assert!(files >= 10, "the walk found the pipeline's sources");
+}
