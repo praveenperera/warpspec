@@ -1815,6 +1815,34 @@ fn is_finite_set_asks_each_operand_as_tlc_does() {
         assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
         assert_eq!(var(&plan, "x").bounds, closed(0, 2));
     });
+    // TLC returns TRUE on tuples, records and reduced functions, and faults on lazy
+    // FcnLambdaValue, so canonical values decline as identity-sensitive instead of faulting
+    for (name, val) in [
+        ("FiniteTuple", "<<1, 2>>"),
+        ("FiniteRec", "[a |-> 1]"),
+        ("FiniteFun", "[i \\in {\"p\", \"q\"} |-> 1]"),
+    ] {
+        let body = format!(
+            "EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+             Next == x' = IF IsFiniteSet({val}) THEN 7 ELSE 9"
+        );
+        with_input(&module(name, &body), PLAIN, |input| {
+            let err = analyze(input, &probe()).expect_err(name);
+            assert!(
+                matches!(err, DeclineReason::IdentitySensitive { .. }),
+                "{name}: expected IdentitySensitive, got {err:?}"
+            );
+        });
+    }
+    let dyn_seq = "EXTENDS Naturals, Sequences, FiniteSets\nVARIABLE x\nInit == x = <<>>\n\
+                   Next == Len(x) < 2 /\\ IsFiniteSet(x) /\\ x' = Append(x, 1)";
+    with_input(&module("FiniteDynSeq", dyn_seq), PLAIN, |input| {
+        let err = analyze(input, &probe()).expect_err("dynamic seq IsFiniteSet");
+        assert!(
+            matches!(err, DeclineReason::IdentitySensitive { .. }),
+            "expected IdentitySensitive, got {err:?}"
+        );
+    });
 }
 
 #[test]
@@ -2283,6 +2311,8 @@ fn membership_in_an_infinite_set_fails_for_every_other_kind() {
         "[a |-> 1] \\in Seq({1})",
         "[i \\in {2, 3} |-> 1] \\in Seq({1})",
         "<<\"a\">> \\in Seq({1})",
+        "<<\"a\", 2>> \\in Seq({1})",
+        "<<2, \"a\">> \\in Seq({1, 2})",
     ] {
         let next = format!("IF {test} THEN 1 ELSE 2");
         solved("Member", &from_zero(&next), PLAIN, |input, a, plan| {
@@ -2290,6 +2320,16 @@ fn membership_in_an_infinite_set_fails_for_every_other_kind() {
             assert_eq!(var(plan, "x").bounds, closed(0, 0), "{test}");
         });
     }
+    // TLC stops at the first element outside S: <<2, "a">> \in Seq({1}) is FALSE
+    solved(
+        "MemberShortCircuit",
+        &from_zero("IF <<2, \"a\">> \\in Seq({1}) THEN 1 ELSE 2"),
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValuePure);
+            assert_eq!(var(plan, "x").bounds, closed(0, 2));
+        },
+    );
     // the empty function is the empty sequence, which TLC finds in Seq({1})
     solved(
         "Member",

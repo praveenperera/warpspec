@@ -3010,3 +3010,293 @@ Next == UNCHANGED s /\ x' \in {i \in s : i > 0} \cup {3}
         filter_unknown.core
     );
 }
+
+#[test]
+fn review_regressions_match_tlc_or_decline() {
+    // 1. Unknown-base SetFilter declines as identity-sensitive rather than testing only x
+    let const_filter = run(
+        "filter_unknown_const",
+        r#"---- MODULE FilterUnknownConst ----
+EXTENDS Integers
+CONSTANT S
+VARIABLE x
+Init == x = (1 \in {y \in S : 1 \div y = 1})
+Next == UNCHANGED x
+====
+"#,
+        "CONSTANT S = {0, 1}\nINIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Bool, VarRepr::Bool)],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        matches!(const_filter.core, Err(Declined::Identity)),
+        "constant-base filter must decline as identity-sensitive: {:?}",
+        const_filter.core
+    );
+
+    let var_filter = run(
+        "filter_unknown_var",
+        r#"---- MODULE FilterUnknownVar ----
+EXTENDS Integers
+VARIABLES s, x
+Init == s = {0, 1} /\ x = FALSE
+Next == UNCHANGED s /\ x' = (1 \in {y \in s : 1 \div y = 1})
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |tree| {
+            vec![
+                (
+                    Sort::Set(Box::new(Sort::Int)),
+                    VarRepr::BitSet {
+                        universe: ints(tree, 0..2),
+                        bits: Width::new(2),
+                    },
+                ),
+                (Sort::Bool, VarRepr::Bool),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        matches!(var_filter.core, Err(Declined::Identity)),
+        "state-var-base filter must decline as identity-sensitive: {:?}",
+        var_filter.core
+    );
+
+    // 2. Print checks printability of its second argument too (1..2 prints differently in TLC)
+    let print_range = run(
+        "print_range_second",
+        r#"---- MODULE PrintRangeSecond ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = Print("lbl", 1..2)
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |tree| {
+            vec![(
+                Sort::Set(Box::new(Sort::Int)),
+                VarRepr::BitSet {
+                    universe: ints(tree, 1..3),
+                    bits: Width::new(2),
+                },
+            )]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        matches!(print_range.core, Err(Declined::Identity)),
+        "Print with set second arg must decline as identity-sensitive: {:?}",
+        print_range.core
+    );
+
+    // 3. Zero-arity effectful LET passed to an operator or used in action position declines
+    for (name, spec) in [
+        (
+            "let_arg_effect_action",
+            r#"---- MODULE LetArgEffectAction ----
+EXTENDS Integers, TLC
+VARIABLE x
+Op(p) == p /\ p /\ x' = 1
+Init == x = 0
+Next == LET a == PrintT("let_arg") IN Op(a)
+====
+"#,
+        ),
+        (
+            "let_local_effect_action",
+            r#"---- MODULE LetLocalEffectAction ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == LET a == PrintT("let_local") IN a /\ a /\ x' = 1
+====
+"#,
+        ),
+        (
+            "let_arg_effect_value",
+            r#"---- MODULE LetArgEffectValue ----
+EXTENDS Integers, TLC
+VARIABLE x
+Op(p) == p + p
+Init == x = 0
+Next == x' = (LET a == Print("v", 1) IN Op(a))
+====
+"#,
+        ),
+    ] {
+        let ran = run(
+            name,
+            spec,
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 2))],
+            ModelPurpose::VerdictReady,
+        );
+        assert!(
+            matches!(ran.core, Err(Declined::Effect)),
+            "{name}: effectful zero-arity LET must decline as Effect: {:?}",
+            ran.core
+        );
+    }
+
+    // 4. Non-integer membership in an empty interval returns FALSE, never EvalError
+    let empty_interval_dyn = run(
+        "empty_interval_dyn",
+        r#"---- MODULE EmptyIntervalDyn ----
+EXTENDS Integers
+VARIABLES x, y, z
+Init == x = 0 /\ y = "a" /\ z = FALSE
+Next == UNCHANGED <<x, y>> /\ z' = (y \in 1..x)
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |tree| {
+            vec![
+                (Sort::Int, int(0, 1)),
+                (
+                    Sort::Str,
+                    VarRepr::Enum {
+                        values: vec![tree.str(tree.names().get("a").unwrap()).unwrap()],
+                        bits: Width::new(0),
+                    },
+                ),
+                (Sort::Bool, VarRepr::Bool),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&empty_interval_dyn);
+    assert_eq!(found.stop, None);
+    assert_eq!((found.distinct, found.generated), (1, 2));
+
+    let empty_interval_static = run(
+        "empty_interval_static",
+        r#"---- MODULE EmptyIntervalStatic ----
+EXTENDS Integers
+VARIABLE x
+Init == x = ("a" \in 1..0)
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Bool, VarRepr::Bool)],
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&empty_interval_static);
+    assert_eq!(found.stop, None);
+    assert_eq!((found.distinct, found.generated), (1, 2));
+
+    // 5. Non-tuple in empty Cartesian product faults; lazy cup over it declines
+    let empty_prod_dyn = run(
+        "empty_prod_dyn",
+        r#"---- MODULE EmptyProdDyn ----
+EXTENDS Integers
+VARIABLES n, x
+Init == n = 1 /\ x = FALSE
+Next == UNCHANGED n /\ x' = (n \in ({1} \X {}))
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(1, 0)), (Sort::Bool, VarRepr::Bool)],
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&empty_prod_dyn);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+
+    let empty_prod_cup = run(
+        "empty_prod_cup",
+        r#"---- MODULE EmptyProdCup ----
+EXTENDS Integers
+VARIABLE x
+Init == x = (1 \in (({1} \X {}) \cup {2}))
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Bool, VarRepr::Bool)],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        matches!(empty_prod_cup.core, Err(Declined::Identity)),
+        "lazy cup membership must decline as identity-sensitive: {:?}",
+        empty_prod_cup.core
+    );
+
+    // 6. Static Seq and Function indexed by dynamic key pass verify_core and match TLC
+    let static_seq_idx = run(
+        "static_seq_idx",
+        r#"---- MODULE StaticSeqIdx ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = <<2, 1>>[x]
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(1, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&static_seq_idx);
+    assert_eq!(found.stop, None);
+    assert_eq!((found.distinct, found.generated), (2, 3));
+
+    let static_fun_idx = run(
+        "static_fun_idx",
+        r#"---- MODULE StaticFunIdx ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 10
+Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 5))],
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&static_fun_idx);
+    assert_eq!(found.stop, None);
+    assert_eq!((found.distinct, found.generated), (2, 3));
+
+    // 7. Empty-domain Rep::Fun Apply and Except lower cleanly without indexing length-0 array
+    for (name, next_body) in [
+        (
+            "empty_fun_apply",
+            "UNCHANGED f /\\ x' = IF x \\in DOMAIN f THEN f[x] ELSE 0",
+        ),
+        (
+            "empty_fun_except",
+            "f' = [f EXCEPT ![x] = 0] /\\ UNCHANGED x",
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE EmptyFun ----\nEXTENDS Integers\nVARIABLES f, x\n\
+             Init == f = [k \\in {{}} |-> k] /\\ x = 0\nNext == {next_body}\n====\n"
+        );
+        let ran = run(
+            name,
+            &spec,
+            "INIT Init\nNEXT Next\n",
+            |_| {
+                vec![
+                    (
+                        Sort::Function {
+                            dom: Box::new(Sort::Int),
+                            range: Box::new(Sort::Int),
+                        },
+                        VarRepr::Function {
+                            keys: vec![],
+                            range: Box::new(int(0, 1)),
+                        },
+                    ),
+                    (Sort::Int, int(0, 1)),
+                ]
+            },
+            ModelPurpose::VerdictReady,
+        );
+        let found = both(&ran);
+        assert_eq!(found.stop, None, "{name}");
+        assert_eq!((found.distinct, found.generated), (1, 2), "{name}");
+    }
+}

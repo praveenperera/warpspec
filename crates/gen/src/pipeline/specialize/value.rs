@@ -24,7 +24,7 @@ use super::{
     static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, End, Sort, Stmt, each_stmt,
+    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, Sort, Stmt, each_stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -268,7 +268,11 @@ impl<'a> Spec<'a> {
 
     /// Declines a LET definition with effects: whether TLC runs them at each use or once is
     /// a matter of how its lazy values cache, which this pass does not follow
-    fn no_let_effects(&self, def: &'a warpspec_sema::hir::LetDef, at: &Env<'a>) -> R<()> {
+    pub(super) fn no_let_effects(
+        &self,
+        def: &'a warpspec_sema::hir::LetDef,
+        at: &Env<'a>,
+    ) -> R<()> {
         if self.has_effects(&def.body, at) {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -521,39 +525,117 @@ impl<'a> Spec<'a> {
             *hit = true;
             return;
         }
-        if let ExprKind::Builtin(b, _) = &e.kind
-            && (b.impure() || b.effect_source().is_some())
-        {
-            *hit = true;
-        } else if let ExprKind::Call(op, _) = &e.kind {
-            *hit |= self.op_effects(*op, depth);
-        } else if let ExprKind::CallLocal(slot, _) = &e.kind {
-            if frames == Frames::Opened {
+        match &e.kind {
+            ExprKind::Builtin(b, _) if b.impure() || b.effect_source().is_some() => {
                 *hit = true;
-            } else {
-                match lookup(env, *slot) {
-                    Some((Bound::Let(def), at)) => {
-                        // a definition taking arguments reads frames its call opens
-                        let inner = if def.params.is_empty() {
-                            Frames::Known
-                        } else {
-                            Frames::Opened
-                        };
-                        self.scan_effects(&def.body, &at, inner, hit, depth + 1);
+            }
+            ExprKind::Call(op, _) | ExprKind::OpRef(op) => {
+                *hit |= self.op_effects(*op, depth);
+            }
+            ExprKind::CallLocal(slot, _) => {
+                if frames == Frames::Opened {
+                    *hit = true;
+                } else {
+                    match lookup(env, *slot) {
+                        Some((Bound::Let(def), at)) => {
+                            // a definition taking arguments reads frames its call opens
+                            let inner = if def.params.is_empty() {
+                                Frames::Known
+                            } else {
+                                Frames::Opened
+                            };
+                            self.scan_effects(&def.body, &at, inner, hit, depth + 1);
+                        }
+                        // a global operator passed through a parameter does what its body does
+                        Some((Bound::Op(Callable::Global(op)), _)) => {
+                            *hit |= self.op_effects(op, depth);
+                        }
+                        Some((Bound::Op(Callable::Let(def, at)), _)) => {
+                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1);
+                        }
+                        Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
+                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1);
+                        }
+                        Some((Bound::Lazy(x, xenv), _)) => {
+                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1);
+                        }
+                        Some((Bound::Val(_), _)) | None => *hit = true,
                     }
-                    // a global operator passed through a parameter does what its body does
-                    Some((Bound::Op(Callable::Global(op)), _)) => {
-                        *hit |= self.op_effects(op, depth);
-                    }
-                    Some((Bound::Op(Callable::Let(def, at)), _)) => {
-                        self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1);
-                    }
-                    Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
-                        self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1);
-                    }
-                    Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => *hit = true,
                 }
             }
+            ExprKind::Local(slot) => {
+                if frames == Frames::Opened {
+                    *hit = true;
+                } else {
+                    match lookup(env, *slot) {
+                        Some((Bound::Val(_), _)) => {}
+                        Some((Bound::Let(def), at)) => {
+                            let inner = if def.params.is_empty() {
+                                Frames::Known
+                            } else {
+                                Frames::Opened
+                            };
+                            self.scan_effects(&def.body, &at, inner, hit, depth + 1);
+                        }
+                        Some((Bound::Lazy(x, xenv), _)) => {
+                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1);
+                        }
+                        Some((Bound::Op(Callable::Global(op)), _)) => {
+                            *hit |= self.op_effects(op, depth);
+                        }
+                        Some((Bound::Op(Callable::Let(def, at)), _)) => {
+                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1);
+                        }
+                        Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
+                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1);
+                        }
+                        None => *hit = true,
+                    }
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::Const(_)
+            | ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::Var(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Prime(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::Label(_)
+            | ExprKind::Lambda(_)
+            | ExprKind::Builtin(..)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::If(..)
+            | ExprKind::Case(..)
+            | ExprKind::Let(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::Record(_)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Except(..)
+            | ExprKind::App(..)
+            | ExprKind::Field(..)
+            | ExprKind::Tuple(_)
+            | ExprKind::Product(_)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Temporal(..) => {}
         }
         if !*hit {
             let inner = if opens_frame(&e.kind) {
@@ -1371,7 +1453,15 @@ impl<'a> Spec<'a> {
         let stmts = self.b.close();
         let mut checks = false;
         each_stmt(&stmts, &mut |s| {
-            checks |= matches!(s, Stmt::Check { .. } | Stmt::Effect { .. });
+            checks |= matches!(
+                s,
+                Stmt::Check { .. }
+                    | Stmt::Effect { .. }
+                    | Stmt::Let {
+                        def: Def::ReadRegister { .. },
+                        ..
+                    }
+            );
         });
         match r {
             Ok(v) if !checks => {

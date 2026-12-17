@@ -20,15 +20,14 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, OpError, ops};
+use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::env::{Bound, Env, let_frame, lookup, push};
 use super::{
     Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, unsupported,
 };
-use crate::pipeline::core_ir::Stmt;
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, IterPlan, Sort, each_stmt,
+    Bound as PlanBound, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, IterPlan, Sort,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -66,13 +65,12 @@ enum SetVal<'a> {
     Subset(Box<SetVal<'a>>),
     FuncSet(Box<SetVal<'a>>, Box<SetVal<'a>>),
     RecordSet(Vec<(CanonValue, SetVal<'a>)>),
-    /// `{x \in base : pred}` tested lazily; `total` asks that the predicate can neither fail
-    /// nor perform an effect, where TLC may compute the filter whole instead
+    Product(Vec<SetVal<'a>>),
+    /// `{x \in base : pred}` over a proven lazy base, tested one member at a time
     Filter {
         base: Box<SetVal<'a>>,
         pred: &'a Expr,
         env: Env<'a>,
-        total: bool,
     },
 }
 
@@ -453,20 +451,49 @@ impl<'a> Spec<'a> {
                 }
                 Ok(SetVal::RecordSet(out))
             }
+            ExprKind::Product(parts) => {
+                let mut out = Vec::with_capacity(parts.len());
+                for p in parts {
+                    out.push(self.set_val(p, env, st)?);
+                }
+                Ok(SetVal::Product(out))
+            }
+            ExprKind::Builtin(
+                BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus,
+                args,
+            ) if args.len() == 2 => match (self.class(&args[0], env), self.class(&args[1], env)) {
+                (Class::Reducible, Class::Reducible) => Ok(SetVal::Value(self.value(e, env, st)?)),
+                _ => Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: Some(e.id()),
+                    why: "membership in a set combination with a non-reducible operand".into(),
+                })),
+            },
+            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
+                Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: Some(e.id()),
+                    why: "membership in a lazy UNION set".into(),
+                }))
+            }
             ExprKind::SetFilter(b, p) if !b.tuple => match self.class(&b.set, env) {
                 Class::Reducible => {
                     let v = self.value(e, env, st)?;
                     Ok(SetVal::Value(v))
                 }
-                class @ (Class::Lazy | Class::Unknown) => {
+                Class::Lazy => {
                     let base = self.set_val(&b.set, env, st)?;
                     Ok(SetVal::Filter {
                         base: Box::new(base),
                         pred: p,
                         env: env.clone(),
-                        total: class == Class::Unknown,
                     })
                 }
+                Class::Unknown => Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: Some(e.id()),
+                    why: "a filter over a set whose form TLC decides".into(),
+                })),
             },
             ExprKind::Label(x) => self.set_val(x, env, st),
             ExprKind::Lit(_)
@@ -506,7 +533,6 @@ impl<'a> Spec<'a> {
             | ExprKind::App(..)
             | ExprKind::Field(..)
             | ExprKind::Tuple(_)
-            | ExprKind::Product(_)
             | ExprKind::Unchanged(_)
             | ExprKind::SquareAct(..)
             | ExprKind::AngleAct(..)
@@ -638,7 +664,7 @@ impl<'a> Spec<'a> {
     fn member(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
         match s {
             SetVal::Value(set) => self.contains(x, set.clone(), id),
-            SetVal::Nat | SetVal::Int | SetVal::Interval(..) => {
+            SetVal::Nat | SetVal::Int => {
                 let Some(i) = self.int_member(&x, id)? else {
                     return Ok(self.bool(false));
                 };
@@ -647,18 +673,27 @@ impl<'a> Spec<'a> {
                         let zero = CoreVal::Static(self.tree.int(0));
                         self.compare(CoreBinOp::Ge, i, zero, id)
                     }
-                    SetVal::Interval(lo, hi) => {
-                        let ge = self.compare(CoreBinOp::Ge, i.clone(), lo.clone(), id)?;
-                        let le = self.compare(CoreBinOp::Le, i, hi.clone(), id)?;
-                        Ok(self.connect(true, ge, le))
-                    }
                     SetVal::Int
+                    | SetVal::Interval(..)
                     | SetVal::Value(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::RecordSet(_)
+                    | SetVal::Product(_)
                     | SetVal::Filter { .. } => Ok(self.bool(true)),
                 }
+            }
+            SetVal::Interval(lo, hi) => {
+                // TLC's IntervalValue.member returns FALSE for any value when hi < lo
+                let non_empty = self.compare(CoreBinOp::Le, lo.clone(), hi.clone(), id)?;
+                self.short(true, non_empty, |s| {
+                    let Some(i) = s.int_member(&x, id)? else {
+                        return Ok(s.bool(false));
+                    };
+                    let ge = s.compare(CoreBinOp::Ge, i.clone(), lo.clone(), id)?;
+                    let le = s.compare(CoreBinOp::Le, i, hi.clone(), id)?;
+                    Ok(s.connect(true, ge, le))
+                })
             }
             SetVal::Subset(base) => {
                 let SetVal::Value(b) = &**base else {
@@ -725,44 +760,98 @@ impl<'a> Spec<'a> {
                     Ok(acc)
                 })
             }
-            SetVal::Filter {
-                base,
-                pred,
-                env,
-                total,
-            } => {
-                if *total {
-                    self.total_predicate(&x, pred, env, st)?;
+            SetVal::Product(factors) => match (&x, sorts::of(&x)) {
+                (CoreVal::Static(c), _) => match c.node() {
+                    Node::Model(_) => match model_member(&x, self.typed_models) {
+                        Some(false) => Ok(self.bool(false)),
+                        Some(true) | None => self.model_fault(&x, id),
+                    },
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Set(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => match super::tuple_parts(c) {
+                        Some(xs) if xs.len() == factors.len() => {
+                            let mut acc = self.bool(true);
+                            for (elem, f) in xs.into_iter().zip(factors) {
+                                acc = self.short(true, acc, |s| {
+                                    s.member(CoreVal::Static(elem), f, st, id)
+                                })?;
+                            }
+                            Ok(acc)
+                        }
+                        Some(_) => Ok(self.bool(false)),
+                        None => self.fail(
+                            FaultCause::EvalError,
+                            format!(
+                                "Attempted to check if non-tuple {c} is in a Cartesian product"
+                            ),
+                            id,
+                        ),
+                    },
+                },
+                (CoreVal::Dynamic(..), Sort::Tuple(xs)) => {
+                    if xs.len() != factors.len() {
+                        return Ok(self.bool(false));
+                    }
+                    let mut acc = self.bool(true);
+                    for (i, f) in factors.iter().enumerate() {
+                        acc = self.short(true, acc, |s| {
+                            let k = CoreVal::Static(s.tree.int(i as i32 + 1));
+                            let elem = s.apply(x.clone(), k, id)?;
+                            s.member(elem, f, st, id)
+                        })?;
+                    }
+                    Ok(acc)
                 }
+                (CoreVal::Dynamic(..), Sort::Seq(_)) => {
+                    let len = self
+                        .b
+                        .bind(CoreExpr::Unary(CoreUnOp::Len, x.clone()), Sort::Int);
+                    let want = CoreVal::Static(self.tree.int(factors.len() as i32));
+                    let same = self.compare(CoreBinOp::Eq, len, want, id)?;
+                    self.short(true, same, |s| {
+                        let mut acc = s.bool(true);
+                        for (i, f) in factors.iter().enumerate() {
+                            acc = s.short(true, acc, |s| {
+                                let k = CoreVal::Static(s.tree.int(i as i32 + 1));
+                                let elem = s.apply(x.clone(), k, id)?;
+                                s.member(elem, f, st, id)
+                            })?;
+                        }
+                        Ok(acc)
+                    })
+                }
+                (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.typed_models) {
+                    Some(false) => Ok(self.bool(false)),
+                    Some(true) | None => self.model_fault(&x, id),
+                },
+                (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => {
+                    unsupported("membership of a function or dynamic value in a Cartesian product")
+                }
+                (
+                    CoreVal::Dynamic(..),
+                    Sort::Bottom
+                    | Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Set(_)
+                    | Sort::Record(_),
+                ) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a non-tuple is in a Cartesian product".into(),
+                    id,
+                ),
+            },
+            SetVal::Filter { base, pred, env } => {
                 let inside = self.member(x.clone(), base, st, id)?;
                 self.short(true, inside, |s| {
                     let benv = push(env, vec![Bound::Val(x)]);
                     s.truth(pred, &benv, st, "a set filter's predicate")
                 })
             }
-        }
-    }
-
-    /// Declines a filter predicate that could fail or perform an effect on `x`: over a set
-    /// whose form is unknown, TLC may compute the filter whole or test `x` alone
-    fn total_predicate(&mut self, x: &CoreVal, pred: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
-        let benv = push(env, vec![Bound::Val(x.clone())]);
-        if self.has_effects(pred, &benv) {
-            return unsupported("a filter with effects over a set whose form TLC decides");
-        }
-        self.b.open();
-        let r = self.truth(pred, &benv, st, "a set filter's predicate");
-        let stmts = self.b.close();
-        let mut checks = false;
-        each_stmt(&stmts, &mut |s| {
-            checks |= matches!(s, Stmt::Check { .. } | Stmt::Effect { .. });
-        });
-        match r {
-            Ok(_) if !checks => Ok(()),
-            Ok(_) | Err(Halt::Fails(_)) => {
-                unsupported("a filter that can fail over a set whose form TLC decides")
-            }
-            Err(h @ Halt::Decline(_)) => Err(h),
         }
     }
 
@@ -884,12 +973,22 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         env: &Env<'a>,
     ) -> Option<(&'a [Bind], &'a Expr, Env<'a>)> {
+        self.lambda_of_at(f, env, 32)
+    }
+
+    fn lambda_of_at(
+        &self,
+        f: &'a Expr,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> Option<(&'a [Bind], &'a Expr, Env<'a>)> {
+        let next = depth.checked_sub(1)?;
         match &f.kind {
             ExprKind::FuncCons(binds, body) if binds.iter().all(|b| !b.tuple) => {
                 Some((binds, body, env.clone()))
             }
-            ExprKind::Label(x) => self.lambda_of(x, env),
-            ExprKind::Let(g, body) => self.lambda_of(body, &let_frame(g, env)),
+            ExprKind::Label(x) => self.lambda_of_at(x, env, next),
+            ExprKind::Let(g, body) => self.lambda_of_at(body, &let_frame(g, env), next),
             ExprKind::Local(slot) | ExprKind::CallLocal(slot, _) => {
                 let no_args = match &f.kind {
                     ExprKind::CallLocal(_, args) => args.is_empty(),
@@ -941,9 +1040,9 @@ impl<'a> Spec<'a> {
                     | ExprKind::Temporal(..) => true,
                 };
                 match lookup(env, *slot) {
-                    Some((Bound::Lazy(x, xenv), _)) if no_args => self.lambda_of(x, &xenv),
+                    Some((Bound::Lazy(x, xenv), _)) if no_args => self.lambda_of_at(x, &xenv, next),
                     Some((Bound::Let(def), at)) if def.params.is_empty() && no_args => {
-                        self.lambda_of(&def.body, &at)
+                        self.lambda_of_at(&def.body, &at, next)
                     }
                     Some((Bound::Lazy(..) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _))
                     | None => None,
@@ -953,7 +1052,7 @@ impl<'a> Spec<'a> {
                 let def = &self.input.program.ops[*op];
                 let memo = matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
                 if def.params.is_empty() && !def.rec_fn && !memo {
-                    self.lambda_of(&def.body, &None)
+                    self.lambda_of_at(&def.body, &None, next)
                 } else {
                     None
                 }

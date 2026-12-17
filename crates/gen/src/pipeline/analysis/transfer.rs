@@ -1467,7 +1467,12 @@ impl<'a> Kit<'a> {
                         let mut all = true;
                         for e in xs {
                             match ops::mem::<_, OpError>(self.tree, e, s) {
-                                Ok(t) => all &= t,
+                                Ok(true) => {}
+                                // TLC stops at the first element outside S
+                                Ok(false) => {
+                                    all = false;
+                                    break;
+                                }
                                 Err(err) => match op_failed(at, err) {
                                     Failed::Fault => return Ok(Flow::fault(at, &cx)),
                                     Failed::Halt(h) => return Err(h),
@@ -1749,15 +1754,17 @@ impl<'a> Kit<'a> {
             Val::Set { .. } => Ok(self.boolean(true, cx)),
             Val::Canon(c) => match c.node() {
                 Node::Set(_) => Ok(self.boolean(true, cx)),
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Seq(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => Ok(Flow::fault(at, &cx)),
+                Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {
+                    Ok(Flow::fault(at, &cx))
+                }
+                // TLC returns TRUE on tuples, records and reduced functions, but errors on
+                // lazy FcnLambdaValue, which canonical values do not distinguish
+                Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => {
+                    identity(at, "IsFiniteSet on a function depends on its TLC class")
+                }
             },
-            Val::Int(_) | Val::Seq { .. } => Ok(Flow::fault(at, &cx)),
+            Val::Seq { .. } => identity(at, "IsFiniteSet on a sequence depends on its TLC class"),
+            Val::Int(_) => Ok(Flow::fault(at, &cx)),
         }
     }
 

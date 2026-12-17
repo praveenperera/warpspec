@@ -45,7 +45,6 @@ warpspec-intern = { workspace = true }
 warpspec-interp = { workspace = true }
 warpspec-ptx = { workspace = true }
 warpspec-cranelift = { workspace = true }
-warpspec-interp = { workspace = true }
 tempfile = "3"
 
 [features]

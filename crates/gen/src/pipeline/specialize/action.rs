@@ -220,6 +220,9 @@ impl<'a> Spec<'a> {
             }
             ExprKind::CallLocal(slot, args) => match lookup(env, *slot) {
                 Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
+                    if let Err(h) = self.no_let_effects(def, &at) {
+                        return halted(h);
+                    }
                     self.unfold_act(|s| s.act(&def.body, &at, k, st, split))
                 }
                 Some((Bound::Let(def), at)) => {
@@ -246,6 +249,9 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st, split),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    if let Err(h) = self.no_let_effects(def, &at) {
+                        return halted(h);
+                    }
                     self.unfold_act(|s| s.act(&def.body, &at, k, st, split))
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
@@ -347,20 +353,25 @@ impl<'a> Spec<'a> {
     /// The variable `lhs` assigns where it stands left of `=`, `\in` or `\subseteq`: `x'` in
     /// Next, `x` in Init, through labels, aliases and the argument a parameter names
     fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St) -> Option<VarId> {
+        self.target_at(lhs, env, st, 32)
+    }
+
+    fn target_at(&self, lhs: &'a Expr, env: &Env<'a>, st: &St, depth: usize) -> Option<VarId> {
+        let next = depth.checked_sub(1)?;
         match (&lhs.kind, st.mode) {
             (ExprKind::Primed(v), Mode::Next) | (ExprKind::Var(v), Mode::Init) => Some(*v),
-            (ExprKind::Prime(x), Mode::Next) => self.unprimed_var(x, env),
-            (ExprKind::Label(x), _) => self.target(x, env, st),
+            (ExprKind::Prime(x), Mode::Next) => self.unprimed_var_at(x, env, next),
+            (ExprKind::Label(x), _) => self.target_at(x, env, st, next),
             (ExprKind::Local(slot) | ExprKind::CallLocal(slot, _), _) => {
                 match (lookup(env, *slot), &lhs.kind) {
-                    (Some((Bound::Lazy(x, xenv), _)), _) => self.target(x, &xenv, st),
+                    (Some((Bound::Lazy(x, xenv), _)), _) => self.target_at(x, &xenv, st, next),
                     (Some((Bound::Let(def), at)), ExprKind::Local(_)) if def.params.is_empty() => {
-                        self.target(&def.body, &at, st)
+                        self.target_at(&def.body, &at, st, next)
                     }
                     (Some((Bound::Let(def), at)), ExprKind::CallLocal(_, args))
                         if def.params.is_empty() && args.is_empty() =>
                     {
-                        self.target(&def.body, &at, st)
+                        self.target_at(&def.body, &at, st, next)
                     }
                     _ => None,
                 }
@@ -368,7 +379,7 @@ impl<'a> Spec<'a> {
             (ExprKind::Call(op, args), _) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
                 if def.params.is_empty() && !def.rec_fn {
-                    self.target(&def.body, &None, st)
+                    self.target_at(&def.body, &None, st, next)
                 } else {
                     None
                 }
@@ -378,12 +389,12 @@ impl<'a> Spec<'a> {
     }
 
     /// The variable an expression primed as a whole stands for (`P'` for `P == x`)
-    fn unprimed_var(&self, x: &'a Expr, env: &Env<'a>) -> Option<VarId> {
+    fn unprimed_var_at(&self, x: &'a Expr, env: &Env<'a>, depth: usize) -> Option<VarId> {
         let st = St {
             mode: Mode::Init,
             primed: Vec::new(),
         };
-        self.target(x, env, &st)
+        self.target_at(x, env, &st, depth)
     }
 
     fn act_case(

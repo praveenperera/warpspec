@@ -162,8 +162,9 @@ impl<'a> Spec<'a> {
             }),
             B::TlcEval => Ok(arg(0)),
             B::Print => {
-                // TLC prints the first argument and gives the second
+                // TLC prints both arguments and returns the second
                 self.printable(&vals[0])?;
+                self.printable(&vals[1])?;
                 self.effect(Effect::Print {
                     label: arg(0),
                     value: arg(1),

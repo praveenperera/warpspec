@@ -1103,6 +1103,10 @@ impl<'m> Ctx<'m> {
                 if **r != *rep {
                     return self.l.no("a function's value in another form");
                 }
+                if self.u().values(*kind).is_empty() {
+                    // unreachable: an empty-domain function never passes the domain check
+                    return Ok(rep.zero(u)?);
+                }
                 let (_, idx) = self.position(k, *kind)?;
                 Ok(fv.field(1)?.index(idx)?)
             }
@@ -1195,6 +1199,10 @@ impl<'m> Ctx<'m> {
         let fv = self.operand(base, rep)?;
         match rep {
             Rep::Fun(kind, r) => {
+                if self.u().values(*kind).is_empty() {
+                    // no key can be present in an empty domain
+                    return Ok(fv);
+                }
                 let (found, idx) = self.position(key, *kind)?;
                 let f = b.let_val("ex", fv)?;
                 let present = found.and(

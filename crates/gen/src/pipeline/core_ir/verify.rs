@@ -457,8 +457,9 @@ impl Verifier<'_> {
         }
     }
 
-    /// Whether every member of the set `d` is in `DOMAIN f`: `d` is `DOMAIN f` itself, or the
-    /// static domain a tuple's or record's sort fixes
+    /// Whether every member of the set `d` is in `DOMAIN f`: `d` is `DOMAIN f` itself, a
+    /// static subset of a constant function's domain, or the static domain a tuple's or
+    /// record's sort fixes
     fn within_domain(&self, d: &CoreVal, f: &CoreVal) -> bool {
         match d {
             CoreVal::Dynamic(t, _) => {
@@ -468,6 +469,22 @@ impl Verifier<'_> {
                 let Node::Set(ks) = c.node() else {
                     return false;
                 };
+                if let CoreVal::Static(fc) = f {
+                    return match fc.node() {
+                        Node::Seq(xs) => ks.iter().all(|k| {
+                            matches!(k.node(), Node::Int(i) if i >= 1 && (i as usize) <= xs.len())
+                        }),
+                        Node::Rec(fs) => ks.iter().all(|k| {
+                            matches!(k.node(), Node::Str(s) if fs.iter().any(|(n, _)| Reader.str_text(n) == Reader.str_text(s)))
+                        }),
+                        Node::Fun(ps) => ks.iter().all(|k| ps.iter().any(|(pk, _)| pk == k)),
+                        Node::Bool(_)
+                        | Node::Int(_)
+                        | Node::Str(_)
+                        | Node::Model(_)
+                        | Node::Set(_) => false,
+                    };
+                }
                 match sorts::of(f) {
                     Sort::Tuple(xs) => ks.iter().all(
                         |k| matches!(k.node(), Node::Int(i) if i >= 1 && (i as usize) <= xs.len()),
