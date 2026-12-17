@@ -487,6 +487,34 @@ pub fn walk_model<'a>(m: &'a CoreModel, f: &mut dyn FnMut(&'a CoreStmt)) {
     }
 }
 
+/// Whether the model calls the checker's runtime as the search runs: an effect anywhere past
+/// Init, or a print in Init, which the run replays where TLC printed it. Init's register
+/// writes alone need none, as nothing the search evaluates reads them back
+pub fn needs_runtime(m: &CoreModel) -> bool {
+    let mut found = false;
+    let mut effect = |s: &CoreStmt| found |= matches!(s, CoreStmt::Effect(_));
+    for s in &m.slots {
+        walk_stmts(&s.guard, &mut effect);
+        walk_stmts(&s.body, &mut effect);
+    }
+    for (_, stmts, _) in &m.invariants {
+        walk_stmts(stmts, &mut effect);
+    }
+    for (stmts, _) in m.constraints.iter().chain(&m.action_constraints) {
+        walk_stmts(stmts, &mut effect);
+    }
+    if let Some((stmts, _)) = &m.view {
+        walk_stmts(stmts, &mut effect);
+    }
+    walk_stmts(&m.init, &mut |s| {
+        found |= matches!(
+            s,
+            CoreStmt::Effect(CoreEffect::Print { .. } | CoreEffect::PrintT { .. })
+        );
+    });
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

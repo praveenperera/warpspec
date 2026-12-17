@@ -25,12 +25,16 @@ use warpspec_lir::build::{
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
+mod effect;
+
+pub use effect::write_text;
+
 use super::rep::{Kind, Rep, Universes};
 use super::state::{Field, eq};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{
-    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite, FaultSiteId, Sort,
-    TempId,
+    CoreBinOp, CoreEffect, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite,
+    FaultSiteId, Sort, TempId,
 };
 
 /// The temporaries `stmts` bind at its own level or inside its `If` arms, which outlive it
@@ -62,6 +66,10 @@ pub struct Lowering<'m> {
     pub tree: &'m Tree,
     /// The cfg's VIEW, which keys each state the search keeps
     pub view: Option<ViewKey<'m>>,
+    /// The number the checker's runtime knows each effect of a slot by, keyed by where the
+    /// effect lives in the model, which every walk of the slot lowers from; an effect inside
+    /// a run-time loop has none
+    pub effects: HashMap<*const CoreEffect, u64>,
     /// Why the lowering declined, once it has
     pub decline: RefCell<Option<DeclineReason>>,
 }
@@ -81,6 +89,17 @@ impl Lowering<'_> {
         self.decline
             .borrow_mut()
             .get_or_insert_with(|| DeclineReason::UnsupportedFeature { why: why.into() });
+        Err(BuildError::InvalidMeta("declined".into()))
+    }
+
+    /// Records an effect the walk cannot do as TLC does as the decline and stops the build
+    pub fn no_effect<T>(&self, why: impl Into<String>) -> BuildResult<T> {
+        self.decline
+            .borrow_mut()
+            .get_or_insert_with(|| DeclineReason::UnsupportedEffect {
+                op: None,
+                why: why.into(),
+            });
         Err(BuildError::InvalidMeta("declined".into()))
     }
 }
@@ -199,11 +218,7 @@ impl<'m> Ctx<'m> {
                     let me = self.clone();
                     b.guard(c, |b| me.fail(b, Some(*site)))?;
                 }
-                CoreStmt::Effect(_) => {
-                    return self
-                        .l
-                        .no("a print, register or random draw in a compiled walk");
-                }
+                CoreStmt::Effect(e) => self.effect(b, e)?,
                 CoreStmt::If {
                     cond,
                     then_branch,

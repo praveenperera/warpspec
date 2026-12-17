@@ -252,6 +252,13 @@ impl<'a> Spec<'a> {
                     regs.insert(key.clone(), Ok(v.clone()));
                 } else if self.regs.is_some() {
                     return unsupported("TLCSet in Init of a value known only at run time");
+                } else if sorts::of(&vals[1]) != Sort::Int {
+                    // a register read as the search runs is read as an integer, which only
+                    // holds while every write the search makes is one
+                    return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                        op: None,
+                        why: "TLCSet in Next of a value that is no integer".into(),
+                    }));
                 }
                 self.effect(CoreEffect::WriteRegister { key, value: arg(1) }, id)?;
                 Ok(self.bool(true))
@@ -329,6 +336,8 @@ impl<'a> Spec<'a> {
             return unsupported("a register key known only at run time");
         };
         match k.node() {
+            // TLC raises on a negative register, which no statement here models
+            Node::Int(i) if i < 0 => unsupported("a negative TLC register"),
             Node::Int(i) => Ok(StartupRegister::Index(i64::from(i))),
             Node::Str(_) => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -344,6 +353,7 @@ impl<'a> Spec<'a> {
     fn tlc_get(&mut self, key: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let reg = self.register(&key, id)?;
         if let Some(regs) = &self.regs {
+            self.init_reads = true;
             // Init runs in TLC's order, so the registers it reads are those startup and the
             // Init walk so far left
             return match regs.get(&reg) {
@@ -365,6 +375,16 @@ impl<'a> Spec<'a> {
                 ),
             };
         }
+        // a register Init leaves unset or holding no integer is declined rather than read: TLC
+        // would raise on the first or give a value whose sort the walk cannot know
+        if !self.int_registers.contains(&reg) {
+            return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: format!(
+                    "TLCGet in Next of register {reg:?}, which Init leaves without an integer"
+                ),
+            }));
+        }
         let dst = self.b.fresh_temp();
         self.effect(
             CoreEffect::ReadRegister {
@@ -374,7 +394,7 @@ impl<'a> Spec<'a> {
             },
             id,
         )?;
-        Ok(CoreVal::Dynamic(dst, Sort::Dynamic))
+        Ok(CoreVal::Dynamic(dst, Sort::Int))
     }
 
     /// An operator computed only on values known at compile time

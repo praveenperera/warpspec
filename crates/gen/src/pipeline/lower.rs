@@ -8,8 +8,11 @@
 //! a verdict module must keep the pruned checks, a probe may leave them out
 //!
 //! Values live in registers in the forms [`rep`] gives each sort, and state variables in
-//! the bits their layout gives ([`state`]). What these forms cannot hold (symmetry, a VIEW,
-//! liveness, sequences of varying length, interned values, runtime effects) is declined,
+//! the bits their layout gives ([`state`]). A VIEW keys each state the search keeps through its
+//! own packed key. Print, PrintT and integer registers call the checker's runtime: Next's
+//! effects where the walk meets them, each numbered so the runtime does it once per state
+//! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
+//! these forms cannot hold (symmetry, liveness, interned values, a random draw) is declined,
 //! for the interpreter to check
 
 mod init;
@@ -17,20 +20,25 @@ mod rep;
 mod state;
 mod walk;
 
+use std::collections::HashMap;
+
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
     BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
 use warpspec_lir::interp::{Interp, Value};
-use warpspec_lir::ir::{Int, Pass, Ty};
+use warpspec_lir::ir::{HostFn, Int, Pass, RecoveryEffects, Ty};
 use warpspec_lir::{verify, verify_probe};
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_value::canon::{CanonValue, Node};
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
-use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one};
+use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
+use super::core_ir::{needs_runtime, walk_stmts};
 use super::types::{
-    CompileOptions, CompiledArtifact, CoreModel, CoreStmt, DeclineReason, LayoutPlan, ModelPurpose,
+    CompileOptions, CompiledArtifact, CoreEffect, CoreModel, CoreStmt, DeclineReason, LayoutPlan,
+    ModelPurpose,
 };
 
 fn unsupported(why: impl Into<String>) -> DeclineReason {
@@ -91,12 +99,20 @@ pub fn lower(
             why: "Init sets a register a POSTCONDITION or ALIAS may read".into(),
         });
     }
-    let pruned_checks = !model.invariants.is_empty()
-        && model
+    let (effects, through) = number_effects(model);
+    let rt = runtime_plan(model, input, &init, &through)?;
+    let pruned = if model.invariants.is_empty()
+        || !model
             .slots
             .iter()
-            .any(|s| prunes(&s.guard) || prunes(&s.body));
-    let checking = pruned_checks && opts.purpose == ModelPurpose::VerdictReady;
+            .any(|s| prunes(&s.guard) || prunes(&s.body))
+    {
+        PrunedChecks::None
+    } else if opts.purpose == ModelPurpose::VerdictReady {
+        PrunedChecks::Kept
+    } else {
+        PrunedChecks::Dropped
+    };
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -104,12 +120,13 @@ pub fn lower(
         sites: &model.fault_sites,
         tree: &input.startup.tree,
         view,
+        effects,
         decline: Default::default(),
     };
     if l.view.is_some() {
         initial_views(&l, &init, words)?;
     }
-    let m = match module(&l, model, input, layout, &init, pruned_checks, checking) {
+    let m = match module(&l, model, input, layout, &init, rt.as_ref(), pruned) {
         Ok(m) => m,
         Err(e) => {
             return Err(l
@@ -216,6 +233,17 @@ fn initial_views(
     Ok(())
 }
 
+/// The checks TLC makes on the successors a CONSTRAINT or ACTION_CONSTRAINT prunes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrunedChecks {
+    /// No invariant, or no successor pruned
+    None,
+    /// Left out of a probe, which reports no verdict
+    Dropped,
+    /// Kept, as a verdict needs them
+    Kept,
+}
+
 /// Whether `stmts` prune a successor anywhere
 fn prunes(stmts: &[CoreStmt]) -> bool {
     stmts.iter().any(|s| match s {
@@ -237,9 +265,11 @@ fn module(
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     init: &init::InitStates,
-    pruned_checks: bool,
-    checking: bool,
+    rt: Option<&RuntimePlan>,
+    pruned: PrunedChecks,
 ) -> BuildResult<warpspec_lir::ir::Module> {
+    let pruned_checks = pruned != PrunedChecks::None;
+    let checking = pruned == PrunedChecks::Kept;
     let words = layout.schema.state_words;
     let slots = u32::try_from(model.slots.len())
         .map_err(|_| BuildError::InvalidMeta("too many slots".into()))?;
@@ -258,6 +288,12 @@ fn module(
         let meta = out.meta_mut();
         meta.pruned_checks = pruned_checks;
         meta.view = l.view.is_some();
+        if let Some(rt) = rt {
+            meta.runtime = true;
+            meta.one_worker = rt.one_worker;
+            meta.prints = rt.prints;
+            meta.recovery = Some(rt.recovery.clone());
+        }
         if checking {
             meta.pruned_lowered = true;
             meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
@@ -278,6 +314,11 @@ fn module(
     out.add_bool_const("INV_ONE_CODE", false)?;
     out.add_bool_const("VIEW", l.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;
+    if let Some(rt) = rt {
+        out.add_bool_const("RT_ONE_WORKER", rt.one_worker)?;
+        out.add_bool_const("RT_PRINTS", rt.prints)?;
+        rt_start(&mut out, rt)?;
+    }
 
     invariants_fn(&mut out, l, model, words)?;
     out.func("enabled", words_ty(masks), false, |f| {
@@ -372,7 +413,7 @@ fn module(
             b.ret(code)
         })?;
     }
-    successors_fn(&mut out, l, model, words, checking)?;
+    successors_fn(&mut out, l, model, words, checking, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
     out.finish()
 }
@@ -410,10 +451,15 @@ fn successors_fn(
     model: &CoreModel,
     words: u64,
     checking: bool,
+    runtime: bool,
 ) -> BuildResult<()> {
     out.func("successors", U32, true, |f| {
         let s = f.param("s", words_ty(words), Pass::Ref)?;
         let mut b = f.body();
+        if runtime {
+            // the runtime does each numbered effect once per state expanded from here
+            b.host_stmt(HostFn::ExpandBegin, vec![])?;
+        }
         let count = b.let_typed("count", TypedVal::lit(0u32))?;
         for slot in &model.slots {
             let t = b.let_val("t", s.get())?;
@@ -518,4 +564,197 @@ fn mix(
         h.get()
             .bit_xor(h.get().shift_right(StagedVal::u32(last))?)?,
     )
+}
+
+/// What the model does with the checker's runtime: Init's effects `rt_start` does again, each
+/// at its place in Init's order, and how the search must run
+struct RuntimePlan {
+    start: Vec<(u64, StartEffect)>,
+    one_worker: bool,
+    prints: bool,
+    recovery: RecoveryEffects,
+}
+
+/// One effect `rt_start` does
+enum StartEffect {
+    Set(i64, i64),
+    Print(Vec<String>),
+}
+
+/// Numbers each effect of Next's slots from 1 in slot order, as the checker's runtime knows
+/// them, leaving out effects inside a run-time loop, which have none; with the last number
+/// through each slot
+fn number_effects(model: &CoreModel) -> (HashMap<*const CoreEffect, u64>, Vec<u64>) {
+    fn walk(stmts: &[CoreStmt], next: &mut u64, out: &mut HashMap<*const CoreEffect, u64>) {
+        for s in stmts {
+            match s {
+                CoreStmt::Effect(e) => {
+                    *next += 1;
+                    out.insert(std::ptr::from_ref(e), *next);
+                }
+                CoreStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    walk(then_branch, next, out);
+                    walk(else_branch, next, out);
+                }
+                CoreStmt::Fork { branches } => {
+                    for br in branches {
+                        walk(br, next, out);
+                    }
+                }
+                CoreStmt::Let { .. }
+                | CoreStmt::Check { .. }
+                | CoreStmt::Loop { .. }
+                | CoreStmt::Thunk { .. }
+                | CoreStmt::Force { .. }
+                | CoreStmt::AssignVar { .. }
+                | CoreStmt::Prune { .. }
+                | CoreStmt::Emit { .. } => {}
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    let mut next = 0;
+    let mut through = Vec::with_capacity(model.slots.len());
+    for slot in &model.slots {
+        walk(&slot.guard, &mut next, &mut out);
+        walk(&slot.body, &mut next, &mut out);
+        through.push(next);
+    }
+    (out, through)
+}
+
+/// The runtime the model calls, or none when it calls none
+fn runtime_plan(
+    model: &CoreModel,
+    input: &CompilerInput<'_>,
+    init: &init::InitStates,
+    through: &[u64],
+) -> Result<Option<RuntimePlan>, DeclineReason> {
+    if !needs_runtime(model) {
+        return Ok(None);
+    }
+    let int = |v: &CanonValue| match v.node() {
+        Node::Int(i) => Some(i64::from(i)),
+        _ => None,
+    };
+    let index = |k: &StartupRegister| match k {
+        StartupRegister::Index(i) => Some(*i),
+        StartupRegister::Named(_) => None,
+    };
+    // the search starts from the registers startup left; one holding no integer is never
+    // read as the search runs (the specializer declines that read), so it is left out
+    let mut start: Vec<(u64, StartEffect)> = input
+        .startup
+        .registers
+        .iter()
+        .filter_map(|(k, v)| {
+            let v = v.as_ref().ok().and_then(int)?;
+            Some((0, StartEffect::Set(index(k)?, v)))
+        })
+        .collect();
+    let seeds = start.len();
+    for (at, e) in &init.start {
+        start.push((
+            *at,
+            match e {
+                init::Start::Set(k, v) => match (index(k), int(v)) {
+                    (Some(i), Some(v)) => StartEffect::Set(i, v),
+                    _ => {
+                        return Err(DeclineReason::UnsupportedEffect {
+                            op: None,
+                            why: "an Init that sets a register to no integer, which the run \
+                                  replays"
+                                .into(),
+                        });
+                    }
+                },
+                init::Start::Print(parts) => StartEffect::Print(parts.clone()),
+            },
+        ));
+    }
+    let mut writes = init.writes_registers;
+    let mut prints = start
+        .iter()
+        .any(|(_, e)| matches!(e, StartEffect::Print(_)));
+    for slot in &model.slots {
+        for stmts in [&slot.guard, &slot.body] {
+            walk_stmts(stmts, &mut |s| match s {
+                CoreStmt::Effect(CoreEffect::WriteRegister { .. }) => writes = true,
+                CoreStmt::Effect(CoreEffect::Print { .. } | CoreEffect::PrintT { .. }) => {
+                    prints = true;
+                }
+                _ => {}
+            });
+        }
+    }
+    let last = through.last().copied().unwrap_or(0);
+    let through = if last == 0 {
+        Vec::new()
+    } else {
+        through
+            .iter()
+            .map(|&cut| {
+                // recovering a trace through the last numbered effect does every one
+                if cut == last {
+                    Ok(warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS)
+                } else {
+                    u32::try_from(cut).map_err(|_| unsupported("too many effects in Next"))
+                }
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(Some(RuntimePlan {
+        start,
+        one_worker: writes,
+        prints,
+        recovery: RecoveryEffects {
+            seeds,
+            // the specializer declines an Init that reads a register when the run replays it
+            init_reads: false,
+            through,
+        },
+    }))
+}
+
+/// `rt_start`: Init's effects in Init's order, each numbered by its place there
+fn rt_start(out: &mut ModuleBuilder, plan: &RuntimePlan) -> BuildResult<()> {
+    out.func("rt_start", Ty::Int(Int::U64), false, |f| {
+        let mut b = f.body();
+        let on = || StagedVal::bool(true);
+        for (at, e) in &plan.start {
+            match e {
+                StartEffect::Set(i, v) => b.host_stmt(
+                    HostFn::RegSet,
+                    vec![
+                        on(),
+                        StagedVal::u64(*at),
+                        StagedVal::i64(*i),
+                        StagedVal::i64(*v),
+                    ],
+                )?,
+                StartEffect::Print(parts) => {
+                    let tok = b.let_val(
+                        "tok",
+                        StagedVal::host(HostFn::PrBegin, vec![on(), StagedVal::u64(*at)])?,
+                    )?;
+                    for (k, part) in parts.iter().enumerate() {
+                        if k > 0 {
+                            b.assign_local(
+                                &tok,
+                                StagedVal::host(HostFn::PrNext, vec![tok.get(), on()])?,
+                            )?;
+                        }
+                        write_text(&mut b, &tok, part)?;
+                    }
+                    b.host_stmt(HostFn::PrEnd, vec![tok.get(), on()])?;
+                }
+            }
+        }
+        b.ret(StagedVal::u64(0))
+    })?;
+    Ok(())
 }

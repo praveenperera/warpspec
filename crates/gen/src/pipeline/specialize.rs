@@ -34,14 +34,14 @@ mod env;
 pub(crate) mod sorts;
 mod value;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, Node, OpError, Tree, model_type};
 
-use super::core_ir::{CoreBuilder, CoreParts};
+use super::core_ir::{CoreBuilder, CoreParts, needs_runtime};
 use super::types::{
     Analysis, CompileOptions, CoreModel, CoreSlot, CoreStmt, CoreVal, DeclineReason, FaultSiteId,
     LayoutPlan, Sort,
@@ -100,7 +100,17 @@ pub fn specialize(
         action_constraints: Vec::new(),
         view,
     };
-    Ok(s.b.finish(parts))
+    let init_reads = s.init_reads;
+    let model = s.b.finish(parts);
+    // a run replays Init's effects, and recovering a trace replays them again from the
+    // registers startup left, which an Init that reads one would see differently
+    if init_reads && needs_runtime(&model) {
+        return Err(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: "an Init that reads a register, with effects the run replays".into(),
+        });
+    }
+    Ok(model)
 }
 
 /// Splits a slot body at a leading disjunction or static existential into one body per
@@ -198,6 +208,12 @@ pub(crate) struct Spec<'a> {
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, Result<CanonValue, AdmissionError>>>,
+    /// The registers that hold an integer once Init is done, which Next may read at run time:
+    /// Next writes only integers, so a read of one of these is an integer
+    int_registers: BTreeSet<StartupRegister>,
+    /// Whether Init read a register, which a run replaying Init would have to read from the
+    /// registers startup left
+    init_reads: bool,
 }
 
 impl<'a> Spec<'a> {
@@ -223,6 +239,8 @@ impl<'a> Spec<'a> {
                 .chain(input.made_models)
                 .any(|n| model_type(n).is_some()),
             regs: None,
+            int_registers: BTreeSet::new(),
+            init_reads: false,
         }
     }
 
@@ -255,7 +273,12 @@ impl<'a> Spec<'a> {
             primed: vec![None; self.vars()],
         };
         let r = self.action_root(init, st);
-        self.regs = None;
+        let left = self.regs.take().unwrap_or_default();
+        self.int_registers = left
+            .into_iter()
+            .filter(|(_, v)| matches!(v, Ok(c) if matches!(c.node(), Node::Int(_))))
+            .map(|(k, _)| k)
+            .collect();
         r?;
         Ok(self.b.take_root())
     }

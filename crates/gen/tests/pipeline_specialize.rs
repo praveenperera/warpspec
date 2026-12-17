@@ -18,8 +18,8 @@ use warpspec_gen::pipeline::{
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
-use warpspec_lir::interp::{Interp, Sink, Value};
-use warpspec_lir::ir::{Int, Module};
+use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
+use warpspec_lir::ir::{HostFn, Int, Module};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
 
@@ -288,6 +288,9 @@ impl Sink for Collect {
     fn generated(&mut self) {
         self.generated += 1;
     }
+    fn runtime(&mut self, f: HostFn, args: &[Value]) -> Result<Value, LirError> {
+        Ok(RT.with_borrow_mut(|rt| rt.call(f, args)))
+    }
     fn overflow(&mut self) {
         self.overflow = true;
     }
@@ -297,6 +300,171 @@ impl Sink for Collect {
     fn pruned(&mut self, code: u32) {
         self.pruned.get_or_insert(code);
     }
+}
+
+/// The checker's runtime as the host keeps it while a search runs (`host/src/rt.rs`): a
+/// numbered print or register write is done once per state expanded and a numbered read is
+/// read once, while `rt_start` keeps every one of Init's effects
+#[derive(Default)]
+struct TestRt {
+    starting: bool,
+    regs: BTreeMap<i64, i64>,
+    done: Vec<u64>,
+    reads: Vec<(u64, Option<i64>)>,
+    on: bool,
+    parts: Vec<String>,
+    cur: Vec<u8>,
+    prints: Vec<Vec<String>>,
+}
+
+impl TestRt {
+    fn fresh(&mut self, fx: u64) -> bool {
+        if self.starting || fx == 0 {
+            return true;
+        }
+        if self.done.contains(&fx) {
+            return false;
+        }
+        self.done.push(fx);
+        true
+    }
+
+    fn read(&mut self, fx: u64, i: i64) -> Option<i64> {
+        let now = self.regs.get(&i).copied();
+        if fx == 0 {
+            return now;
+        }
+        if let Some(&(_, v)) = self.reads.iter().find(|(f, _)| *f == fx) {
+            return v;
+        }
+        self.reads.push((fx, now));
+        now
+    }
+
+    fn call(&mut self, f: HostFn, args: &[Value]) -> Value {
+        let a = |i: usize| args[i].bits().expect("a scalar argument") as u64;
+        match f {
+            HostFn::Level => return Value::int(Int::I64, 0),
+            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1) as i64).is_some()),
+            HostFn::RegGet => {
+                let v = self.read(a(0), a(1) as i64).unwrap_or(0);
+                return Value::int(Int::I64, v.into());
+            }
+            HostFn::RegSet => {
+                if a(0) != 0 && self.fresh(a(1)) {
+                    self.regs.insert(a(2) as i64, a(3) as i64);
+                }
+            }
+            HostFn::PrBegin => {
+                self.on = a(0) != 0 && self.fresh(a(1));
+                self.parts.clear();
+                self.cur.clear();
+            }
+            HostFn::PrText => {
+                if self.on && a(1) != 0 {
+                    let n = (a(3) as usize).min(8);
+                    self.cur.extend_from_slice(&a(2).to_le_bytes()[..n]);
+                }
+            }
+            HostFn::PrInt => {
+                if self.on && a(1) != 0 {
+                    self.cur
+                        .extend_from_slice((a(2) as i64).to_string().as_bytes());
+                }
+            }
+            HostFn::PrNext | HostFn::PrEnd => {
+                let cur = std::mem::take(&mut self.cur);
+                self.parts
+                    .push(String::from_utf8(cur).expect("a print in UTF-8"));
+                if f == HostFn::PrEnd && std::mem::take(&mut self.on) {
+                    let parts = std::mem::take(&mut self.parts);
+                    self.prints.push(parts);
+                }
+            }
+            HostFn::ExpandBegin => {
+                self.done.clear();
+                self.reads.clear();
+            }
+            other => panic!("rt::{} is no runtime call", other.name()),
+        }
+        Value::int(Int::U64, 0)
+    }
+}
+
+thread_local! {
+    static RT: std::cell::RefCell<TestRt> = std::cell::RefCell::default();
+}
+
+/// The test runtime behind the C ABI Cranelift's code calls, Booleans passed as bytes
+fn jit_runtime() -> warpspec_cranelift::Runtime {
+    macro_rules! entry {
+        ($name:ident, $op:ident, $ret:ty, $($x:ident: $ty:ty),*) => {
+            extern "C" fn $name($($x: $ty),*) -> $ret {
+                let op = HostFn::$op;
+                let args = op
+                    .sig()
+                    .0
+                    .into_iter()
+                    .zip([$($x as i128),*] as [i128; _])
+                    .map(|(ty, n)| match ty {
+                        warpspec_lir::ir::Ty::Bool => Value::Bool(n != 0),
+                        warpspec_lir::ir::Ty::Int(i) => Value::int(i, n),
+                        other => panic!("a scalar argument, not {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                RT.with_borrow_mut(|rt| rt.call(op, &args).bits().expect("a scalar") as $ret)
+            }
+        };
+    }
+    entry!(level, Level, i64,);
+    entry!(has, RegHas, u8, x: u64, i: i64);
+    entry!(get, RegGet, i64, x: u64, i: i64);
+    entry!(set, RegSet, u64, on: u8, x: u64, i: i64, v: i64);
+    entry!(begin, PrBegin, u64, on: u8, x: u64);
+    entry!(text, PrText, u64, t: u64, on: u8, w: u64, n: u32);
+    entry!(int, PrInt, u64, t: u64, on: u8, v: i64);
+    entry!(next, PrNext, u64, t: u64, on: u8);
+    entry!(end, PrEnd, u64, t: u64, on: u8);
+    entry!(expand, ExpandBegin, u64,);
+    // SAFETY: each function above has the C ABI HostFn::sig gives its HostFn, in
+    // HostFn::ALL's order, and lives for the whole test binary
+    unsafe {
+        warpspec_cranelift::Runtime::new(
+            [
+                level as *const (),
+                has as *const (),
+                get as *const (),
+                set as *const (),
+                begin as *const (),
+                text as *const (),
+                int as *const (),
+                next as *const (),
+                end as *const (),
+                expand as *const (),
+            ]
+            .map(|p| p as usize),
+        )
+    }
+}
+
+/// Readies the test runtime for a search of a model that calls it, doing Init's effects
+/// with `start`, and gives the prints of the search `search` then runs
+fn with_runtime<T>(
+    runtime: bool,
+    start: impl FnOnce(),
+    search: impl FnOnce() -> T,
+) -> (T, Vec<Vec<String>>) {
+    RT.with_borrow_mut(|rt| *rt = TestRt::default());
+    if runtime {
+        RT.with_borrow_mut(|rt| rt.starting = true);
+        start();
+        RT.with_borrow_mut(|rt| rt.starting = false);
+    }
+    let found = search();
+    (
+        found,
+        RT.with_borrow_mut(|rt| std::mem::take(&mut rt.prints)),
+    )
 }
 
 fn words(v: &Value) -> Vec<u64> {
@@ -396,6 +564,12 @@ fn cranelift_stop(stop: Option<CStop>) -> Option<String> {
 
 /// The search of a verdict module on the LIR interpreter and on Cranelift, which must agree
 fn both(ran: &Ran) -> Found {
+    both_printing(ran).0
+}
+
+/// [`both`] with what the search printed, Init's prints first, which both backends must
+/// print alike
+fn both_printing(ran: &Ran) -> (Found, Vec<Vec<String>>) {
     let compiled = ran
         .compiled
         .as_ref()
@@ -406,14 +580,38 @@ fn both(ran: &Ran) -> Found {
     else {
         panic!("a verdict module");
     };
-    let lir = interp_search(m);
-    let cm = CompiledModel::compile(m).expect("Cranelift compiles the module");
-    let c = bfs::search(&cm);
-    let jit = Found {
-        distinct: c.distinct,
-        generated: c.generated,
-        stop: cranelift_stop(c.stop),
-    };
+    let runtime = m.meta.runtime;
+    let it = Interp::new(m).expect("an interpretable module");
+    let (lir, lir_prints) = with_runtime(
+        runtime,
+        || {
+            it.call("rt_start", &mut [], Some(&mut Collect::default()))
+                .expect("rt_start");
+        },
+        || interp_search(m),
+    );
+    let cm = CompiledModel::compile_with(m, runtime.then(jit_runtime))
+        .expect("Cranelift compiles the module");
+    let (jit, jit_prints) = with_runtime(
+        runtime,
+        || {
+            let start = cm.entry_points().rt_start.expect("rt_start");
+            // SAFETY: the compiled model owns the entry point, compiled against the runtime
+            assert_eq!(unsafe { start() }, 0);
+        },
+        || {
+            let c = bfs::search(&cm);
+            Found {
+                distinct: c.distinct,
+                generated: c.generated,
+                stop: cranelift_stop(c.stop),
+            }
+        },
+    );
+    assert_eq!(
+        lir_prints, jit_prints,
+        "the LIR interpreter and Cranelift print alike"
+    );
     assert_eq!(
         lir.stop, jit.stop,
         "the LIR interpreter and Cranelift stop alike"
@@ -421,7 +619,7 @@ fn both(ran: &Ran) -> Found {
     if lir.stop.is_none() {
         assert_eq!(lir, jit, "the LIR interpreter and Cranelift count alike");
     }
-    jit
+    (jit, jit_prints)
 }
 
 /// The verdict module a case lowered
@@ -1222,4 +1420,118 @@ fn sparse_sets_count_as_tlc() {
             stop: None
         }
     );
+}
+
+const EFFECTS: &str = r#"---- MODULE Effects ----
+EXTENDS Naturals, TLC
+VARIABLES x, s
+Init == /\ TLCSet(1, 0)
+        /\ x \in {0, 1}
+        /\ PrintT(<<"init", x>>)
+        /\ s = {}
+Inc == /\ x < 3
+       /\ TLCSet(1, TLCGet(1) + 1)
+       /\ x' = x + 1
+       /\ s' = s \cup {x}
+       /\ PrintT(<<x, s, [n |-> x, ok |-> x > 1]>>)
+Reset == /\ x = 3
+         /\ Print(<<"reset", TLCGet(1)>>, TRUE)
+         /\ x' = 0
+         /\ UNCHANGED s
+Next == Inc \/ Reset
+====
+"#;
+
+fn effects_vars(tree: &Tree) -> Vec<(Sort, VarRepr)> {
+    vec![
+        (Sort::Int, int(0, 2)),
+        (
+            Sort::Set(Box::new(Sort::Int)),
+            VarRepr::BitSet {
+                universe: ints(tree, 0..=2),
+                bits: Width::new(3),
+            },
+        ),
+    ]
+}
+
+#[test]
+fn prints_and_registers_in_init_and_next_do_as_tlc() {
+    let ran = run(
+        "effects",
+        EFFECTS,
+        "INIT Init\nNEXT Next\n",
+        effects_vars,
+        ModelPurpose::VerdictReady,
+    );
+    let (distinct, generated) = passed(&ran);
+    let m = verdict(&ran);
+    assert!(m.meta.runtime && m.meta.one_worker && m.meta.prints);
+    let (found, prints) = both_printing(&ran);
+    assert_eq!(
+        found,
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
+    // each state expanded prints once, the registers counting the expansions TLC made
+    assert_eq!(prints, reference(&ran).report.prints);
+    assert_eq!(
+        prints.first().map(Vec::as_slice),
+        Some(&["<<\"init\", 0>>".to_owned()][..])
+    );
+    assert!(
+        prints
+            .iter()
+            .any(|p| p.first().is_some_and(|l| l.starts_with("<<\"reset\", "))),
+        "a Reset step printed its label: {prints:?}"
+    );
+}
+
+#[test]
+fn effects_the_runtime_cannot_do_as_tlc_decline() {
+    let cases = [
+        // no checker runtime call draws at random
+        (
+            "random",
+            EFFECTS.replace("x' = x + 1", "x' = RandomElement({x + 1})"),
+        ),
+        // Init leaves register 2 unset, which TLC raises on
+        ("unset", EFFECTS.replace("TLCGet(1) + 1", "TLCGet(2) + 1")),
+        // a register Next sets to no integer
+        (
+            "set",
+            EFFECTS.replace("TLCSet(1, TLCGet(1) + 1)", "TLCSet(1, s)"),
+        ),
+        // each member of a set known only at run time would print under a number of its own
+        (
+            "loop",
+            EFFECTS.replace(
+                "/\\ x' = x + 1",
+                "/\\ IF \\A i \\in s : PrintT(i) THEN TRUE ELSE TRUE\n       /\\ x' = x + 1",
+            ),
+        ),
+        // an Init that reads a register its replay would read from startup's registers
+        (
+            "init_read",
+            EFFECTS.replace("/\\ s = {}", "/\\ s = {} /\\ TLCGet(1) = 0"),
+        ),
+    ];
+    for (name, spec) in cases {
+        let ran = run(
+            &format!("effects_{name}"),
+            &spec,
+            "INIT Init\nNEXT Next\n",
+            effects_vars,
+            ModelPurpose::VerdictReady,
+        );
+        let declined = match (&ran.core, &ran.compiled) {
+            (Err(d), _) => Some(d),
+            (Ok(_), Some(Err(d))) => Some(d),
+            _ => None,
+        };
+        assert_eq!(declined, Some(&Declined::Effect), "{name}");
+    }
 }

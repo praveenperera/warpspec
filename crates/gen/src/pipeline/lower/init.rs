@@ -1,13 +1,15 @@
 //! Init's states, enumerated at compile time: the specializer leaves Init with every value
 //! known, so its `Fork` tree is walked here in TLC's order and each state it emits packed
 //!
-//! Duplicates stay, as TLC generates them and the search keeps the first; a state the
-//! CONSTRAINT prunes, an Init that stops with an error, and an effect anything later could
-//! observe are declined rather than modelled
+//! Duplicates stay, as TLC generates them and the search keeps the first. Init's prints and
+//! register writes are kept, each numbered by how many states Init generated before it, for
+//! the run to do again; a state the CONSTRAINT prunes and an Init that stops with an error are
+//! declined rather than modelled
 
 use std::collections::HashMap;
 
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_sema::startup::StartupRegister;
+use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 
 use super::rep::Universes;
 use super::state::Field;
@@ -19,6 +21,18 @@ pub struct InitStates {
     pub generated: u64,
     /// Whether Init writes a register, which only a later read could observe
     pub writes_registers: bool,
+    /// Init's prints and register writes in TLC's order, each numbered by how many initial
+    /// states Init generated before it, which is when a run does it again
+    pub start: Vec<(u64, Start)>,
+}
+
+/// One of Init's effects, as a run does it again
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// `TLCSet(i, v)`
+    Set(StartupRegister, CanonValue),
+    /// A print: the one-line text of each value, `Print`'s two or `PrintT`'s one
+    Print(Vec<String>),
 }
 
 struct Walk<'a> {
@@ -51,6 +65,11 @@ impl Walk<'_> {
         }
     }
 
+    /// `v` as TLC prints it on one line
+    fn text(&self, p: &Path, v: &CoreVal) -> Result<String, DeclineReason> {
+        Ok(to_tlc_string(&Reader, &self.val(p, v)?))
+    }
+
     fn truth(&self, p: &Path, v: &CoreVal) -> Result<bool, DeclineReason> {
         match self.val(p, v)?.node() {
             Node::Bool(b) => Ok(b),
@@ -74,13 +93,28 @@ impl Walk<'_> {
                         return Err(unsupported("an Init that stops with an error"));
                     }
                 }
-                CoreStmt::Effect(CoreEffect::WriteRegister { .. }) => {
+                CoreStmt::Effect(CoreEffect::WriteRegister { key, value }) => {
                     self.out.writes_registers = true;
+                    let v = self.val(&p, value)?;
+                    let at = self.out.generated;
+                    self.out.start.push((at, Start::Set(key.clone(), v)));
                 }
-                CoreStmt::Effect(_) => {
+                CoreStmt::Effect(CoreEffect::Print { value, label }) => {
+                    let parts = vec![self.text(&p, label)?, self.text(&p, value)?];
+                    let at = self.out.generated;
+                    self.out.start.push((at, Start::Print(parts)));
+                }
+                CoreStmt::Effect(CoreEffect::PrintT { value }) => {
+                    let parts = vec![self.text(&p, value)?];
+                    let at = self.out.generated;
+                    self.out.start.push((at, Start::Print(parts)));
+                }
+                CoreStmt::Effect(
+                    CoreEffect::ReadRegister { .. } | CoreEffect::RandomElement { .. },
+                ) => {
                     return Err(DeclineReason::UnsupportedEffect {
                         op: None,
-                        why: "an Init that prints, reads a register or draws at random".into(),
+                        why: "an Init that reads a register or draws at random as it runs".into(),
                     });
                 }
                 CoreStmt::If {
@@ -163,6 +197,7 @@ pub fn states(
             words: Vec::new(),
             generated: 0,
             writes_registers: false,
+            start: Vec::new(),
         },
     };
     let p = Path {
