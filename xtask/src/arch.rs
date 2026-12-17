@@ -419,7 +419,13 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         patterns: &[Pattern::Method {
             receiver: "prints",
             methods: &[
-                "append", "drain", "extend", "insert", "retain", "splice", "split_off",
+                "append",
+                "drain",
+                "extend",
+                "insert",
+                "retain",
+                "splice",
+                "split_off",
                 "truncate",
             ],
         }],
@@ -2025,7 +2031,10 @@ fn scope_sources(root: &Path, rule: &SingleOwner, found: &mut Found) -> Vec<Path
                 Err(e) => missing(
                     found,
                     &crates,
-                    format!("cannot list the crates, so the {} rule reads none: {e}", rule.job),
+                    format!(
+                        "cannot list the crates, so the {} rule reads none: {e}",
+                        rule.job
+                    ),
                 ),
             }
             out.sort();
@@ -2059,7 +2068,8 @@ fn paren_at(toks: &[Tok], i: usize) -> bool {
 /// The lines where `pattern` matches `toks`
 fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
     let ident_is = |i: usize, name: &str| ident_at(toks, i).filter(|(s, _)| *s == name);
-    let one_of = |i: usize, names: &[&str]| ident_at(toks, i).is_some_and(|(s, _)| names.contains(&s));
+    let one_of =
+        |i: usize, names: &[&str]| ident_at(toks, i).is_some_and(|(s, _)| names.contains(&s));
     match pattern {
         Pattern::Path(a, b) => path_pairs(toks, a, b),
         Pattern::Ident(name) => (0..toks.len())
@@ -2097,8 +2107,8 @@ fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
         Pattern::Macro(name) => (0..toks.len())
             .filter_map(|i| {
                 let (_, line) = ident_is(i, name)?;
-                let called = punct_at(toks, i + 1, '!')
-                    && matches!(toks.get(i + 2), Some(Tok::Open(_)));
+                let called =
+                    punct_at(toks, i + 1, '!') && matches!(toks.get(i + 2), Some(Tok::Open(_)));
                 called.then_some(line)
             })
             .collect(),
@@ -3218,7 +3228,6 @@ mod tests {
         assert_eq!(f.kinds(), only(RuleKind::BackendSlotWalk { slot: "build" }));
     }
 
-
     /// Code doing what `pattern` matches, which parses as an item
     fn doing(pattern: Pattern) -> String {
         let body = match pattern {
@@ -3252,7 +3261,12 @@ mod tests {
                 let f = Fixture::clean();
                 f.append(file, &code);
                 let report = f.check(&clean_deps());
-                assert_eq!(report.kinds(), expected, "{} {pattern:?}: {report}", rule.job);
+                assert_eq!(
+                    report.kinds(),
+                    expected,
+                    "{} {pattern:?}: {report}",
+                    rule.job
+                );
                 assert_eq!(
                     report.violations()[0].at,
                     Location::Path(PathBuf::from(file)),
@@ -3262,13 +3276,19 @@ mod tests {
                 // the same code in a test module is no production code
                 let f = Fixture::clean();
                 f.append(file, &format!("#[cfg(test)]\nmod probe {{ {code} }}"));
-                assert!(f.check(&clean_deps()).is_clean(), "{} {pattern:?} in a test", rule.job);
+                assert!(
+                    f.check(&clean_deps()).is_clean(),
+                    "{} {pattern:?} in a test",
+                    rule.job
+                );
                 for owner in rule.owners {
                     let f = Fixture::clean();
                     f.append(owner, &code);
                     let report = f.check(&clean_deps());
                     assert!(
-                        !report.kinds().contains(&RuleKind::SingleOwner { job: rule.job }),
+                        !report
+                            .kinds()
+                            .contains(&RuleKind::SingleOwner { job: rule.job }),
                         "{} {pattern:?} in its owner {owner}: {report}",
                         rule.job
                     );
@@ -3320,8 +3340,15 @@ mod tests {
             let f = Fixture::clean();
             f.append(file, code);
             let report = f.check(&clean_deps());
-            assert_eq!(report.kinds(), only(RuleKind::SingleOwner { job }), "{job}: {report}");
-            assert_eq!(report.violations()[0].at, Location::Path(PathBuf::from(file)));
+            assert_eq!(
+                report.kinds(),
+                only(RuleKind::SingleOwner { job }),
+                "{job}: {report}"
+            );
+            assert_eq!(
+                report.violations()[0].at,
+                Location::Path(PathBuf::from(file))
+            );
         }
     }
 
@@ -3477,12 +3504,8 @@ mod tests {
             RuleKind::SingleOwner {
                 job: "finalizer-call",
             },
-            RuleKind::SingleOwner {
-                job: "print-order",
-            },
-            RuleKind::SingleOwner {
-                job: "host-access",
-            },
+            RuleKind::SingleOwner { job: "print-order" },
+            RuleKind::SingleOwner { job: "host-access" },
         ]);
         // every lattice but OrderLog, which lived in warpspec-value rather than the stager
         expected.extend(

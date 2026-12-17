@@ -2620,10 +2620,7 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
                 r"s' = {s}",
                 r"[(<<1, 0>> :> 5) EXCEPT ![<<x, s>>] = 6] = (<<1, 0>> :> 5)",
             ),
-            (
-                r"s' = s \cup {(x :> 1)}",
-                r#"\A f \in s : f # "a""#,
-            ),
+            (r"s' = s \cup {(x :> 1)}", r#"\A f \in s : f # "a""#),
             (
                 r"s' = s \cup {(x :> 1)}",
                 r"x = 2 => (CHOOSE f \in s : f \in Nat) = 0",
