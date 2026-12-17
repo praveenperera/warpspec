@@ -1348,6 +1348,19 @@ impl Value {
         Ok(Value::Rec(budget.items(fs)?, RecordForm::Record))
     }
 
+    /// A record literal in written field order, as TLC's RcdConstructor builds it: the
+    /// canonical fields serve lookup and hashing while display keeps the source order until
+    /// a comparison normalizes it
+    pub fn written_record(mut fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
+        for (_, v) in &mut fs {
+            normalize_in_place(v, budget)?;
+        }
+        if fs.is_empty() {
+            return Ok(Value::empty_seq());
+        }
+        Value::insertion_record(fs, budget)
+    }
+
     /// The members of a set, listed under `budget` (enforcing TLC's `ValueVec` set bound, as
     /// `toSetEnum` does)
     pub fn members(&self, budget: Budget<'_>) -> R<Items<Value>> {

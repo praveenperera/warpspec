@@ -1677,7 +1677,7 @@ impl<'p> Machine<'p> {
                     .iter()
                     .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                Value::rec(fs, self.budget())
+                Value::written_record(fs, self.budget())
             }
             ExprKind::RecordSet(fs) => {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
