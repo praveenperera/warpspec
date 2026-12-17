@@ -1,7 +1,7 @@
 ---- MODULE CommunityRecordOrder ----
 \* TLC prints a record built from a literal in the order it is written until something
 \* normalizes it: ToString([b |-> 1, a |-> 2]) is "[b |-> 1, a |-> 2]" with a interned
-\* first, and tier 0, which holds records only normalized, refuses it
+\* first, as tier 0 prints it too, while ToJson of it is refused
 EXTENDS Integers, Sequences, TLC, Json
 VARIABLE x
 ASSUME PrintT(ToString([a |-> 2, b |-> 1]))

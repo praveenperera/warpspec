@@ -109,18 +109,53 @@ fn a_process_for_each_state_is_refused() {
     assert!(m.contains("for each state"), "{m}");
 }
 
-/// TLC prints a record as built until something normalizes it, which tier 0, holding records
-/// only normalized, does not follow: ToString of any record of several fields is refused,
-/// whether or not the spec writes its fields in TLC's order
+/// TLC prints a record as built until something normalizes it. Tier 0 keeps a record
+/// literal's written order, so its ToString follows TLC, but refuses ToString of a record it
+/// holds with no written order, such as a member of a record set or a function on strings
 #[test]
-fn tostring_of_a_record_of_several_fields_is_refused() {
-    for name in ["CommunityRecordOrder", "CommunityRecordInOrder"] {
-        let m = refusal(run(name, Recorded::default()));
-        assert!(
-            m.starts_with("ToString of a value holding a record of several fields"),
-            "{name}: {m}"
-        );
-    }
+fn tostring_of_a_record_of_several_fields_with_no_written_order_is_refused() {
+    let m = refusal(run("CommunityRecordInOrder", Recorded::default()));
+    assert!(
+        m.starts_with("ToString of a value holding a record of several fields"),
+        "{m}"
+    );
+    // the ToString calls before it print as TLC's do, so the check stops at ToJson, whose
+    // field order tier 0 does not follow
+    let m = refusal(run("CommunityRecordOrder", Recorded::default()));
+    assert!(m.starts_with("Json!ToJson of a record"), "{m}");
+}
+
+/// A record literal's written order survives comparisons, sets, sequences, EXCEPT and @@ as
+/// TLC's does (TLC 2026.11.28: 3 states generated, 2 distinct)
+#[test]
+fn tostring_of_a_written_record_prints_as_tlc_prints_it() {
+    let r = run("RecordWrittenOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
+    assert_eq!(
+        printed(&r),
+        [
+            r#""{[b |-> 1, a |-> 2], [b |-> 2, a |-> 1]}""#,
+            "TRUE",
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            "TRUE",
+            r#""[b |-> 1, a |-> 2]""#,
+            "FALSE",
+            r#""<<[b |-> 1, a |-> 2], [b |-> 2, a |-> 2]>>""#,
+            "2",
+            r#""<<[b |-> 1, a |-> 2]>>""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""[b |-> 1, a |-> 5]""#,
+            r#""[b |-> 1, a |-> 2, c |-> 3]""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""1""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""[b |-> 1, a |-> 0]""#,
+            r#""[b |-> 7, a |-> 2]""#,
+            r#""[b |-> 7, a |-> 0]""#,
+        ]
+    );
 }
 
 /// A record written out of TLC's order of its names is refused where ToJson shows it
