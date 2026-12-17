@@ -11,16 +11,18 @@
 //! call meets is the first TLC meets. Invariants lower through the same walk, a failing check
 //! there answering the invariant's error code
 //!
-//! A construct outside the subset this lowering covers is recorded as the decline and stops
-//! the build; the caller reports the decline, never the build error that carried it
+//! A construct outside the subset this lowering covers stops the walk with a decline, and a
+//! broken invariant of the walk itself with a defect ([`Stop`]); a builder closure hands
+//! either to its [`carry`]
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
-    BlockBuilder, BuildError, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
+    BlockBuilder, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node, Tree};
@@ -31,10 +33,11 @@ pub use effect::write_text;
 
 use super::rep::{Kind, Rep, Universes};
 use super::state::{Field, eq};
+use super::stop::{LR, Stop, bug, carry};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{
-    CoreBinOp, CoreEffect, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite,
-    FaultSiteId, Sort, TempId,
+    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite, FaultSiteId, Sort,
+    TempId,
 };
 
 /// The temporaries `stmts` bind at its own level or inside its `If` arms, which outlive it
@@ -66,12 +69,9 @@ pub struct Lowering<'m> {
     pub tree: &'m Tree,
     /// The cfg's VIEW, which keys each state the search keeps
     pub view: Option<ViewKey<'m>>,
-    /// The number the checker's runtime knows each effect of a slot by, keyed by where the
-    /// effect lives in the model, which every walk of the slot lowers from; an effect inside
-    /// a run-time loop has none
-    pub effects: HashMap<*const CoreEffect, u64>,
-    /// Why the lowering declined, once it has
-    pub decline: RefCell<Option<DeclineReason>>,
+    /// The last number the checker's runtime knows an effect of each slot by, effects being
+    /// numbered from 1 in slot order and walk order
+    pub effect_cuts: Vec<u64>,
 }
 
 /// The VIEW's statements and values, and the packed key each value is stored in
@@ -84,23 +84,19 @@ pub struct ViewKey<'m> {
 }
 
 impl Lowering<'_> {
-    /// Records `why` as the decline and stops the build
-    pub fn no<T>(&self, why: impl Into<String>) -> BuildResult<T> {
-        self.decline
-            .borrow_mut()
-            .get_or_insert_with(|| DeclineReason::UnsupportedFeature { why: why.into() });
-        Err(BuildError::InvalidMeta("declined".into()))
+    /// Declines a construct the walk cannot lower
+    pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
+        Err(Stop::Decline(DeclineReason::UnsupportedFeature {
+            why: why.into(),
+        }))
     }
 
-    /// Records an effect the walk cannot do as TLC does as the decline and stops the build
-    pub fn no_effect<T>(&self, why: impl Into<String>) -> BuildResult<T> {
-        self.decline
-            .borrow_mut()
-            .get_or_insert_with(|| DeclineReason::UnsupportedEffect {
-                op: None,
-                why: why.into(),
-            });
-        Err(BuildError::InvalidMeta("declined".into()))
+    /// Declines an effect the walk cannot do as TLC does
+    pub fn no_effect<T>(&self, why: impl Into<String>) -> LR<T> {
+        Err(Stop::Decline(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: why.into(),
+        }))
     }
 }
 
@@ -152,6 +148,10 @@ pub struct Ctx<'m> {
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
     temps: HashMap<TempId, (StagedLocal, Rep)>,
+    /// The number of the slot's last effect lowered so far, shared by every branch the walk
+    /// clones as they are lowered one after another; none outside a slot walk or inside a
+    /// loop over a set known only at run time, where an effect has no number
+    fx: Option<Rc<Cell<u64>>>,
 }
 
 fn u64v(v: u64) -> StagedVal {
@@ -175,7 +175,37 @@ impl<'m> Ctx<'m> {
             sink: None,
             generated: false,
             temps: HashMap::new(),
+            fx: None,
         }
+    }
+
+    /// The walk numbering slot `slot`'s effects from where the slots before it left off
+    pub fn numbering(mut self, slot: usize) -> Self {
+        let base = slot
+            .checked_sub(1)
+            .and_then(|p| self.l.effect_cuts.get(p))
+            .copied()
+            .unwrap_or(0);
+        self.fx = Some(Rc::new(Cell::new(base)));
+        self
+    }
+
+    /// Checks that the walk of slot `slot` numbered its effects as the runtime plan did, which
+    /// every walk of the slot must for the runtime to do each effect once
+    pub fn numbered(&self, slot: usize) -> LR<()> {
+        match (&self.fx, self.l.effect_cuts.get(slot)) {
+            (Some(n), Some(&cut)) if n.get() == cut => Ok(()),
+            _ => bug(format!(
+                "the walk of slot {slot} numbers its effects apart from the runtime plan"
+            )),
+        }
+    }
+
+    /// The number of the next effect of a slot walk, none where an effect has none
+    fn next_effect(&self) -> Option<u64> {
+        let n = self.fx.as_ref()?;
+        n.set(n.get() + 1);
+        Some(n.get())
     }
 
     /// A `successors` walk of one slot into the successor `t`
@@ -192,17 +222,11 @@ impl<'m> Ctx<'m> {
     // statements
 
     /// Lowers `stmts` into `b`
-    pub fn stmts(&mut self, b: &mut BlockBuilder<'_, '_>, stmts: &[CoreStmt]) -> BuildResult<()> {
+    pub fn stmts(&mut self, b: &mut BlockBuilder<'_, '_>, stmts: &[CoreStmt]) -> LR<()> {
         for (i, s) in stmts.iter().enumerate() {
             match s {
                 CoreStmt::Let { dst, sort, expr } => {
-                    let rep = match Rep::of(sort, self.u()) {
-                        Ok(r) => r,
-                        Err(d) => {
-                            self.l.decline.borrow_mut().get_or_insert(d);
-                            return Err(BuildError::InvalidMeta("declined".into()));
-                        }
-                    };
+                    let rep = Rep::of(sort, self.u())?;
                     let v = self.expr(b, expr, &rep)?;
                     match self.temps.get(dst) {
                         Some((local, r)) if *r == rep => b.assign_local(local, v)?,
@@ -215,8 +239,7 @@ impl<'m> Ctx<'m> {
                 }
                 CoreStmt::Check { cond, site } => {
                     let c = self.operand(cond, &Rep::Bool)?;
-                    let me = self.clone();
-                    b.guard(c, |b| me.fail(b, Some(*site)))?;
+                    self.guard_fail(b, c, Some(*site))?;
                 }
                 CoreStmt::Effect(e) => self.effect(b, e)?,
                 CoreStmt::If {
@@ -231,23 +254,23 @@ impl<'m> Ctx<'m> {
                         if self.temps.contains_key(&dst) {
                             continue;
                         }
-                        let rep = match Rep::of(sort, self.u()) {
-                            Ok(r) => r,
-                            Err(d) => {
-                                self.l.decline.borrow_mut().get_or_insert(d);
-                                return Err(BuildError::InvalidMeta("declined".into()));
-                            }
-                        };
+                        let rep = Rep::of(sort, self.u())?;
                         let local = b.let_val(&format!("v{}", dst.0), rep.zero(self.u())?)?;
                         self.temps.insert(dst, (local, rep));
                     }
                     let (mut x, mut y) = (self.clone(), self.clone());
-                    b.if_else(c, |b| x.stmts(b, then_branch), |b| y.stmts(b, else_branch))?;
+                    carry(|k| {
+                        b.if_else(
+                            c,
+                            |b| k.hold(x.stmts(b, then_branch)),
+                            |b| k.hold(y.stmts(b, else_branch)),
+                        )
+                    })?;
                 }
                 CoreStmt::Fork { branches } => {
                     for br in branches {
                         let mut x = self.clone();
-                        b.block(|b| x.stmts(b, br))?;
+                        carry(|k| b.block(|b| k.hold(x.stmts(b, br))))?;
                     }
                 }
                 CoreStmt::Loop {
@@ -265,24 +288,25 @@ impl<'m> Ctx<'m> {
                         self.l.fields.get(var.index()),
                         self.l.var_reps.get(var.index()),
                     ) else {
-                        return self.l.no("an assignment outside a successor walk");
+                        return bug("an assignment outside a successor walk");
                     };
                     let v = self.operand(value, rep)?;
                     let v = b.let_val(&format!("x{}", var.index()), v)?;
                     let fits = field.fits(&v.get(), rep, self.u())?;
-                    let me = self.clone();
-                    b.guard(fits, |b| me.fail(b, None))?;
+                    self.guard_fail(b, fits, None)?;
                     field.store(b, &t.place(), &v.get(), rep, self.u())?;
                 }
                 CoreStmt::Prune { cond } => {
                     let c = self.operand(cond, &Rep::Bool)?;
                     let rest = &stmts[i + 1..];
                     let (mut x, y) = (self.clone(), self.clone());
-                    return b.if_else(
-                        c,
-                        |b| x.stmts(b, rest),
-                        |b| y.emission(b, warpspec_abi::CONSTRAINED),
-                    );
+                    return carry(|k| {
+                        b.if_else(
+                            c,
+                            |b| k.hold(x.stmts(b, rest)),
+                            |b| k.hold(y.emission(b, warpspec_abi::CONSTRAINED)),
+                        )
+                    });
                 }
                 CoreStmt::Emit { copies: None } => self.emission(b, warpspec_abi::BUILT)?,
                 CoreStmt::Emit { copies: Some(_) }
@@ -297,7 +321,7 @@ impl<'m> Ctx<'m> {
 
     /// An emission point: the build returns here when the cursor names it, and the search
     /// hands the successor to its sink
-    fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> BuildResult<()> {
+    fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
         // TLC fingerprints a successor the constraints keep, evaluating its VIEW there
         let keyed = outcome == warpspec_abi::BUILT;
         if self.role == Role::Search {
@@ -307,30 +331,33 @@ impl<'m> Ctx<'m> {
             return self.sink_emission(b, outcome);
         }
         let Some(c) = &self.cursor else {
-            return self.l.no("a successor outside a slot walk");
+            return bug("a successor outside a slot walk");
         };
         let role = self.role;
         let it = c.it.clone();
-        b.if_then(c.at.get().eq(c.want.get())?, |b| {
-            if keyed {
-                self.view_checks(b)?;
-            }
-            match role {
-                Role::Build => {
-                    b.assign(
-                        it.place().index(u64v(0))?,
-                        c.at.get().wrapping_add(u64v(1))?,
-                    )?;
-                    b.ret(StagedVal::u32(one(outcome)))
+        let here = c.at.get().eq(c.want.get())?;
+        carry(|k| {
+            b.if_then(here, |b| {
+                if keyed {
+                    k.hold(self.view_checks(b))?;
                 }
-                _ => b.ret(StagedVal::u32(0)),
-            }
+                match role {
+                    Role::Build => {
+                        b.assign(
+                            it.place().index(u64v(0))?,
+                            c.at.get().wrapping_add(u64v(1))?,
+                        )?;
+                        b.ret(StagedVal::u32(one(outcome)))
+                    }
+                    _ => b.ret(StagedVal::u32(0)),
+                }
+            })
         })?;
-        b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)
+        Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
     }
 
     /// The VIEW's checks on the successor, and that each of its values fits the key
-    fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<()> {
+    fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         let (Some(view), Some(t)) = (&self.l.view, &self.t) else {
             return Ok(());
         };
@@ -338,85 +365,101 @@ impl<'m> Ctx<'m> {
         cx.s = t.clone();
         cx.generated = true;
         cx.temps.clear();
-        b.block(|b| {
-            cx.stmts(b, view.stmts)?;
-            for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
-                let x = b.let_val("view_value", cx.operand(v, r)?)?;
-                let fits = f.fits(&x.get(), r, cx.u())?;
-                let me = cx.clone();
-                b.guard(fits, |b| me.fail(b, None))?;
+        // TLC evaluates the VIEW per check, so it numbers no effect of the slot
+        cx.fx = None;
+        carry(|k| b.block(|b| k.hold(cx.view_values(b, view, true).map(|_| ()))))
+    }
+
+    /// The VIEW's statements and values on the state `s`, each value checked to fit the key
+    /// when `check`, or else stored in `key`
+    fn view_values(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        view: &ViewKey<'_>,
+        check: bool,
+    ) -> LR<Vec<StagedLocal>> {
+        self.stmts(b, view.stmts)?;
+        let mut out = Vec::with_capacity(view.values.len());
+        for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
+            let x = b.let_val("view_value", self.operand(v, r)?)?;
+            if check {
+                let fits = f.fits(&x.get(), r, self.u())?;
+                self.guard_fail(b, fits, None)?;
             }
-            Ok(())
-        })
+            out.push(x);
+        }
+        Ok(out)
     }
 
     /// Writes the VIEW key of state `s` into `key`, whose checks the state passed already
-    pub fn view_key(&mut self, b: &mut BlockBuilder<'_, '_>, key: &StagedLocal) -> BuildResult<()> {
+    pub fn view_key(&mut self, b: &mut BlockBuilder<'_, '_>, key: &StagedLocal) -> LR<()> {
         let Some(view) = &self.l.view else {
-            return self.l.no("a VIEW key without a VIEW");
+            return bug("a VIEW key without a VIEW");
         };
-        self.stmts(b, view.stmts)?;
-        for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
-            let x = b.let_val("view_value", self.operand(v, r)?)?;
+        let xs = self.view_values(b, view, false)?;
+        for ((x, f), r) in xs.iter().zip(&view.fields).zip(&view.reps) {
             f.store(b, &key.place(), &x.get(), r, self.u())?;
         }
         Ok(())
     }
 
     /// The fault code of the VIEW's first failing check on the state `s`, 0 when none does
-    pub fn view_fault(&mut self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<()> {
+    pub fn view_fault(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         let Some(view) = &self.l.view else {
-            return self.l.no("a VIEW check without a VIEW");
+            return bug("a VIEW check without a VIEW");
         };
-        self.stmts(b, view.stmts)?;
-        for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
-            let x = b.let_val("view_value", self.operand(v, r)?)?;
-            let fits = f.fits(&x.get(), r, self.u())?;
-            let me = self.clone();
-            b.guard(fits, |b| me.fail(b, None))?;
-        }
-        Ok(())
+        self.view_values(b, view, true).map(|_| ())
+    }
+
+    /// Fails the walk at `site` where `ok` does not hold
+    fn guard_fail(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        ok: StagedVal,
+        site: Option<FaultSiteId>,
+    ) -> LR<()> {
+        carry(|k| b.guard(ok, |b| k.hold(self.fail(b, site))))
     }
 
     /// One generated successor of the search, counted and given to the sink as `outcome`
-    fn sink_emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> BuildResult<()> {
+    fn sink_emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
         let (Some(sink), Some(t)) = (&self.sink, &self.t) else {
-            return self.l.no("a search walk without a successor");
+            return bug("a search walk without a successor");
         };
         let total = saturating_add_u32(b, sink.count.get(), TypedVal::lit(1u32))?;
         b.assign_typed(&sink.count, total)?;
         b.sink_generated()?;
         match outcome {
-            warpspec_abi::BUILT => b.sink_emit(t.get()),
+            warpspec_abi::BUILT => Ok(b.sink_emit(t.get())?),
             warpspec_abi::CONSTRAINED if sink.checking => {
                 // TLC checks the invariants on a successor the constraints prune
                 let code = b.let_val(
                     "pruned_code",
                     b.call("invariants_hold", vec![StagedArg::local_ref(t)])?,
                 )?;
-                b.if_then(code.get().ne(StagedVal::u32(0))?, |b| {
+                Ok(b.if_then(code.get().ne(StagedVal::u32(0))?, |b| {
                     b.sink_pruned(code.get())
-                })
+                })?)
             }
             warpspec_abi::CONSTRAINED => Ok(()),
-            _ => b.sink_overflow(),
+            _ => Ok(b.sink_overflow()?),
         }
     }
 
     /// Leaves the loop around a search walk's failure too, up to the slot's own
-    fn leave_if_stopped(&self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<()> {
+    fn leave_if_stopped(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         match &self.sink {
-            Some(sink) => b.if_then(sink.stop.get(), |b| b.break_loop()),
+            Some(sink) => Ok(b.if_then(sink.stop.get(), |b| b.break_loop())?),
             None => Ok(()),
         }
     }
 
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
-    fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> BuildResult<()> {
+    fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
         let kind = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
                 Some(fs) => fs.fault,
-                None => return self.l.no("a check at an unknown site"),
+                None => return bug("a check at an unknown site"),
             },
             None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
         };
@@ -433,29 +476,29 @@ impl<'m> Ctx<'m> {
         match self.role {
             Role::Search => {
                 let Some(sink) = &self.sink else {
-                    return self.l.no("a search walk without a sink");
+                    return bug("a search walk without a sink");
                 };
                 self.sink_emission(b, warpspec_abi::OVERFLOW)?;
                 b.assign_local(&sink.stop, StagedVal::bool(true))?;
-                b.break_loop()
+                Ok(b.break_loop()?)
             }
             Role::Build => {
                 let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
-                    return self.l.no("a build without a successor");
+                    return bug("a build without a successor");
                 };
                 b.assign(t.place().index(u64v(0))?, u64v(at))?;
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
-                b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))
+                Ok(b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))?)
             }
-            Role::Fault => b.ret(StagedVal::u32(kind.to_code())),
-            Role::Fingerprint => b.ret(StagedVal::u64(0)),
+            Role::Fault => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
+            Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Invariant(code) => {
                 let flag = if kind.is_encoding_limit() {
                     warpspec_abi::INV_OVERFLOW
                 } else {
                     warpspec_abi::INV_EVAL_ERROR
                 };
-                b.ret(StagedVal::u32(code | flag))
+                Ok(b.ret(StagedVal::u32(code | flag))?)
             }
         }
     }
@@ -467,7 +510,7 @@ impl<'m> Ctx<'m> {
         elem_sort: &crate::pipeline::types::Sort,
         domain: &CoreVal,
         body: &[CoreStmt],
-    ) -> BuildResult<()> {
+    ) -> LR<()> {
         let Some(k) = Kind::of(elem_sort) else {
             return self.l.no("a loop over members that are not scalars");
         };
@@ -475,23 +518,27 @@ impl<'m> Ctx<'m> {
         let mask = b.let_val("dom", mask)?;
         let n = self.u().values(k).len() as u64;
         let mut x = self.clone();
+        // each iteration would need its own number, so an effect in the body has none
+        x.fx = None;
         let rep = match k {
             Kind::Bool => Rep::Bool,
             Kind::Int => Rep::Int,
             Kind::Str | Kind::Model => Rep::Atom(k),
         };
-        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(n), |b, i| {
-            let i = i.into_val();
-            let on = mask
-                .get()
-                .shift_right(i.clone())?
-                .bit_and(u64v(1))?
-                .ne(u64v(0))?;
-            b.if_then(on, |b| {
-                let v = x.member(k, &i)?;
-                let local = b.let_val(&format!("v{}", elem.0), v)?;
-                x.temps.insert(elem, (local, rep));
-                x.stmts(b, body)
+        carry(|held| {
+            b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(n), |b, i| {
+                let i = i.into_val();
+                let on = mask
+                    .get()
+                    .shift_right(i.clone())?
+                    .bit_and(u64v(1))?
+                    .ne(u64v(0))?;
+                b.if_then(on, |b| {
+                    let v = x.member(k, &i)?;
+                    let local = b.let_val(&format!("v{}", elem.0), v)?;
+                    x.temps.insert(elem, (local, rep));
+                    held.hold(x.stmts(b, body))
+                })
             })
         })
     }
@@ -516,16 +563,16 @@ impl<'m> Ctx<'m> {
     // operands and expressions
 
     /// The Boolean operand `v`, as a guard or an invariant's value
-    pub fn guard_value(&self, v: &CoreVal) -> BuildResult<StagedVal> {
+    pub fn guard_value(&self, v: &CoreVal) -> LR<StagedVal> {
         self.boolean(v)
     }
 
     /// The register form of an operand
-    fn rep_of(&self, v: &CoreVal) -> BuildResult<Rep> {
+    fn rep_of(&self, v: &CoreVal) -> LR<Rep> {
         match v {
             CoreVal::Dynamic(t, _) => match self.temps.get(t) {
                 Some((_, r)) => Ok(r.clone()),
-                None => self.l.no("a temporary read before it is bound"),
+                None => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => match Rep::of(&sorts::of_value(c), self.u()) {
                 Ok(r) => Ok(r),
@@ -535,7 +582,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
-    fn operand(&self, v: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
+    fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         match v {
             CoreVal::Dynamic(t, _) => match (self.temps.get(t), rep) {
                 (Some((l, r)), _) if r == rep => Ok(l.get()),
@@ -545,10 +592,10 @@ impl<'m> Ctx<'m> {
                     let parts = (0..rs.len())
                         .map(|i| l.get().field(i as u32))
                         .collect::<BuildResult<_>>()?;
-                    Rep::seq(e, *cap, parts, self.u())
+                    Ok(Rep::seq(e, *cap, parts, self.u())?)
                 }
                 (Some(_), _) => self.l.no("an operand whose form differs from its use"),
-                (None, _) => self.l.no("a temporary read before it is bound"),
+                (None, _) => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
                 Some(x) => Ok(x),
@@ -558,7 +605,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// The common register form of two operands, from whichever is computed at run time
-    fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> BuildResult<Rep> {
+    fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
         match (a, b) {
             (CoreVal::Dynamic(..), _) => self.rep_of(a),
             (_, CoreVal::Dynamic(..)) => self.rep_of(b),
@@ -566,16 +613,16 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    fn int(&self, v: &CoreVal) -> BuildResult<StagedVal> {
+    fn int(&self, v: &CoreVal) -> LR<StagedVal> {
         self.operand(v, &Rep::Int)
     }
 
-    fn boolean(&self, v: &CoreVal) -> BuildResult<StagedVal> {
+    fn boolean(&self, v: &CoreVal) -> LR<StagedVal> {
         self.operand(v, &Rep::Bool)
     }
 
     /// Whether the scalar `x` is in kind `k`'s universe, and its position there (0 when not)
-    fn position(&self, x: &CoreVal, k: Kind) -> BuildResult<(StagedVal, StagedVal)> {
+    fn position(&self, x: &CoreVal, k: Kind) -> LR<(StagedVal, StagedVal)> {
         if let CoreVal::Static(c) = x {
             return Ok(
                 match (Kind::of_value(c) == Some(k))
@@ -624,12 +671,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// The value of `e` in the register form `rep`
-    fn expr(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        e: &CoreExpr,
-        rep: &Rep,
-    ) -> BuildResult<StagedVal> {
+    fn expr(&self, b: &mut BlockBuilder<'_, '_>, e: &CoreExpr, rep: &Rep) -> LR<StagedVal> {
         let u = self.u();
         match e {
             CoreExpr::Val(v) => self.operand(v, rep),
@@ -649,11 +691,11 @@ impl<'m> Ctx<'m> {
                         .l
                         .no("a variable read in another form than its layout's");
                 }
-                f.read(&state, r, u)
+                Ok(f.read(&state, r, u)?)
             }
             CoreExpr::Unary(op, v) => match op {
-                CoreUnOp::Not => self.boolean(v)?.logical_not(),
-                CoreUnOp::Neg => self.int(v)?.wrapping_neg(),
+                CoreUnOp::Not => Ok(self.boolean(v)?.logical_not()?),
+                CoreUnOp::Neg => Ok(self.int(v)?.wrapping_neg()?),
                 CoreUnOp::Card => {
                     let r = self.rep_of(v)?;
                     let Rep::Set(_) = r else {
@@ -665,7 +707,7 @@ impl<'m> Ctx<'m> {
                     Ok(m.count_ones().cast::<i64>().into_val())
                 }
                 CoreUnOp::Domain => match self.rep_of(v)? {
-                    r @ Rep::Fun(..) => self.operand(v, &r)?.field(0),
+                    r @ Rep::Fun(..) => Ok(self.operand(v, &r)?.field(0)?),
                     r @ Rep::Seq(_, cap) => {
                         // the positions up to the length, as a set of integers
                         let n = self.operand(v, &r)?.field(0)?;
@@ -689,7 +731,7 @@ impl<'m> Ctx<'m> {
                 },
                 CoreUnOp::Len => match self.rep_of(v)? {
                     Rep::Tuple(xs) => Ok(StagedVal::i64(xs.len() as i64)),
-                    r @ Rep::Seq(..) => self.operand(v, &r)?.field(0)?.cast(Int::I64),
+                    r @ Rep::Seq(..) => Ok(self.operand(v, &r)?.field(0)?.cast(Int::I64)?),
                     _ => self.l.no("Len of a value that is no represented sequence"),
                 },
                 CoreUnOp::Head => {
@@ -698,10 +740,10 @@ impl<'m> Ctx<'m> {
                         unreachable!("a sequence form")
                     };
                     if *cap == 0 {
-                        return e.zero(u);
+                        return Ok(e.zero(u)?);
                     }
                     // the specializer's check rules out the empty sequence
-                    self.operand(v, &r)?.field(1)?.index(u64v(0))
+                    Ok(self.operand(v, &r)?.field(1)?.index(u64v(0))?)
                 }
                 CoreUnOp::Tail => {
                     let r = self.seq_rep(v)?;
@@ -741,11 +783,11 @@ impl<'m> Ctx<'m> {
                 cond,
                 then_val,
                 else_val,
-            } => StagedVal::select(
+            } => Ok(StagedVal::select(
                 self.boolean(cond)?,
                 self.operand(then_val, rep)?,
                 self.operand(else_val, rep)?,
-            ),
+            )?),
             CoreExpr::MakeSet(vs) => {
                 let Rep::Set(k) = rep else {
                     return self.l.no("a set built in another form");
@@ -753,8 +795,7 @@ impl<'m> Ctx<'m> {
                 let mut mask = u64v(0);
                 for v in vs {
                     let (found, idx) = self.position(v, *k)?;
-                    let me = self.clone();
-                    b.guard(found, |b| me.fail(b, None))?;
+                    self.guard_fail(b, found, None)?;
                     mask = mask.bit_or(u64v(1).shift_left(idx)?)?;
                 }
                 Ok(mask)
@@ -764,14 +805,11 @@ impl<'m> Ctx<'m> {
                     vs.iter()
                         .zip(rs)
                         .map(|(v, r)| self.operand(v, r))
-                        .collect::<BuildResult<_>>()?,
+                        .collect::<LR<_>>()?,
                 )),
                 Rep::Seq(e, cap) if vs.len() <= *cap as usize => {
-                    let parts = vs
-                        .iter()
-                        .map(|v| self.operand(v, e))
-                        .collect::<BuildResult<_>>()?;
-                    Rep::seq(e, *cap, parts, u)
+                    let parts = vs.iter().map(|v| self.operand(v, e)).collect::<LR<_>>()?;
+                    Ok(Rep::seq(e, *cap, parts, u)?)
                 }
                 _ => self.l.no("a tuple built in another form"),
             },
@@ -793,7 +831,7 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    fn binary(&self, op: CoreBinOp, x: &CoreVal, y: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
+    fn binary(&self, op: CoreBinOp, x: &CoreVal, y: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         use CoreBinOp as O;
         match op {
             O::Eq | O::Ne => {
@@ -812,16 +850,16 @@ impl<'m> Ctx<'m> {
                 if op == O::Eq {
                     Ok(r_eq)
                 } else {
-                    r_eq.logical_not()
+                    Ok(r_eq.logical_not()?)
                 }
             }
-            O::Lt => self.int(x)?.lt(self.int(y)?),
-            O::Le => self.int(x)?.le(self.int(y)?),
-            O::Gt => self.int(x)?.gt(self.int(y)?),
-            O::Ge => self.int(x)?.ge(self.int(y)?),
-            O::Add => self.int(x)?.wrapping_add(self.int(y)?),
-            O::Sub => self.int(x)?.wrapping_sub(self.int(y)?),
-            O::Mul => self.int(x)?.wrapping_mul(self.int(y)?),
+            O::Lt => Ok(self.int(x)?.lt(self.int(y)?)?),
+            O::Le => Ok(self.int(x)?.le(self.int(y)?)?),
+            O::Gt => Ok(self.int(x)?.gt(self.int(y)?)?),
+            O::Ge => Ok(self.int(x)?.ge(self.int(y)?)?),
+            O::Add => Ok(self.int(x)?.wrapping_add(self.int(y)?)?),
+            O::Sub => Ok(self.int(x)?.wrapping_sub(self.int(y)?)?),
+            O::Mul => Ok(self.int(x)?.wrapping_mul(self.int(y)?)?),
             O::Div => {
                 // total on every input: the specializer's checks rule out a zero divisor
                 // where TLC divides, and a hoisted arm binding read where its arm was not
@@ -844,18 +882,18 @@ impl<'m> Ctx<'m> {
                     .and(r.lt(StagedVal::i64(0))?.ne(q.lt(StagedVal::i64(0))?)?)?;
                 let floor =
                     StagedVal::select(adjust, d.clone().wrapping_sub(StagedVal::i64(1))?, d)?;
-                StagedVal::select(neg_one, p.wrapping_neg()?, floor)
+                Ok(StagedVal::select(neg_one, p.wrapping_neg()?, floor)?)
             }
             O::Mod => {
                 let p = self.int(x)?;
                 let q = self.int(y)?;
                 let q = StagedVal::select(q.clone().le(StagedVal::i64(0))?, StagedVal::i64(1), q)?;
                 let r = p.rem_trunc(q.clone())?;
-                StagedVal::select(
+                Ok(StagedVal::select(
                     r.clone().lt(StagedVal::i64(0))?,
                     r.clone().wrapping_add(q)?,
                     r,
-                )
+                )?)
             }
             O::In => {
                 let r = self.rep_of(y)?;
@@ -866,7 +904,7 @@ impl<'m> Ctx<'m> {
                 };
                 let mask = self.operand(y, &r)?;
                 let (found, idx) = self.position(x, k)?;
-                found.and(mask.shift_right(idx)?.bit_and(u64v(1))?.ne(u64v(0))?)
+                Ok(found.and(mask.shift_right(idx)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
             }
             O::SubsetEq => {
                 let r = self.pair_rep(x, y)?;
@@ -875,23 +913,24 @@ impl<'m> Ctx<'m> {
                         .l
                         .no("\\subseteq of values that are no represented sets");
                 };
-                self.operand(x, &r)?
+                Ok(self
+                    .operand(x, &r)?
                     .bit_and(self.operand(y, &r)?.bit_not()?)?
-                    .eq(u64v(0))
+                    .eq(u64v(0))?)
             }
             O::SetUnion | O::SetIntersect | O::SetDiff => {
                 let Rep::Set(_) = rep else {
                     return self.l.no("a set operation in another form");
                 };
                 let (a, c) = (self.operand(x, rep)?, self.operand(y, rep)?);
-                match op {
+                Ok(match op {
                     O::SetUnion => a.bit_or(c),
                     O::SetIntersect => a.bit_and(c),
                     _ => a.bit_and(c.bit_not()?),
-                }
+                }?)
             }
-            O::And => self.boolean(x)?.and(self.boolean(y)?),
-            O::Or => self.boolean(x)?.or(self.boolean(y)?),
+            O::And => Ok(self.boolean(x)?.and(self.boolean(y)?)?),
+            O::Or => Ok(self.boolean(x)?.or(self.boolean(y)?)?),
             O::Apply => self.apply(x, y, rep),
             O::Pow | O::Range | O::Append | O::Concat => {
                 self.l.no(format!("{op:?} of values computed at run time"))
@@ -900,14 +939,14 @@ impl<'m> Ctx<'m> {
     }
 
     /// A constant in form `r`, none when it has no such form; a dynamic operand as it is
-    fn konst_or_none(&self, v: &CoreVal, r: &Rep) -> BuildResult<Option<StagedVal>> {
+    fn konst_or_none(&self, v: &CoreVal, r: &Rep) -> LR<Option<StagedVal>> {
         match v {
-            CoreVal::Static(c) => r.konst(c, self.u()),
+            CoreVal::Static(c) => Ok(r.konst(c, self.u())?),
             CoreVal::Dynamic(..) => self.operand(v, r).map(Some),
         }
     }
 
-    fn apply(&self, f: &CoreVal, k: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
+    fn apply(&self, f: &CoreVal, k: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         let fr = self.rep_of(f)?;
         let fv = self.operand(f, &fr)?;
         let u = self.u();
@@ -917,7 +956,7 @@ impl<'m> Ctx<'m> {
                     return self.l.no("a function's value in another form");
                 }
                 let (_, idx) = self.position(k, *kind)?;
-                fv.field(1)?.index(idx)
+                Ok(fv.field(1)?.index(idx)?)
             }
             Rep::Tuple(rs) => match k {
                 CoreVal::Static(c) => match c.node() {
@@ -925,10 +964,10 @@ impl<'m> Ctx<'m> {
                         if rs[i as usize - 1] != *rep {
                             return self.l.no("a tuple part in another form");
                         }
-                        fv.field(i as u32 - 1)
+                        Ok(fv.field(i as u32 - 1)?)
                     }
                     // the specializer's domain check failed before this point
-                    _ => rep.zero(u),
+                    _ => Ok(rep.zero(u)?),
                 },
                 CoreVal::Dynamic(..) => {
                     if rs.iter().any(|r| r != rep) {
@@ -963,9 +1002,9 @@ impl<'m> Ctx<'m> {
                     u64v(0),
                 )?;
                 if *cap == 0 {
-                    return rep.zero(u);
+                    return Ok(rep.zero(u)?);
                 }
-                fv.field(1)?.index(idx)
+                Ok(fv.field(1)?.index(idx)?)
             }
             Rep::Record(fs) => match k {
                 CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
@@ -973,9 +1012,9 @@ impl<'m> Ctx<'m> {
                         if fs[j].1 != *rep {
                             return self.l.no("a record field in another form");
                         }
-                        fv.field(j as u32)
+                        Ok(fv.field(j as u32)?)
                     }
-                    _ => rep.zero(u),
+                    _ => Ok(rep.zero(u)?),
                 },
                 CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
             },
@@ -992,7 +1031,7 @@ impl<'m> Ctx<'m> {
         key: &CoreVal,
         value: &CoreVal,
         rep: &Rep,
-    ) -> BuildResult<StagedVal> {
+    ) -> LR<StagedVal> {
         let fv = self.operand(base, rep)?;
         match rep {
             Rep::Fun(kind, r) => {
@@ -1087,7 +1126,7 @@ impl<'m> Ctx<'m> {
 
 impl Ctx<'_> {
     /// The sequence form of a sequence operand, a tuple's taken as the sequence of its parts
-    fn seq_rep(&self, v: &CoreVal) -> BuildResult<Rep> {
+    fn seq_rep(&self, v: &CoreVal) -> LR<Rep> {
         match self.rep_of(v)? {
             r @ Rep::Seq(..) => Ok(r),
             Rep::Tuple(rs) if rs.windows(2).all(|w| w[0] == w[1]) && !rs.is_empty() => {
@@ -1111,14 +1150,13 @@ impl Ctx<'_> {
         x: &CoreVal,
         y: &CoreVal,
         rep: &Rep,
-    ) -> BuildResult<StagedVal> {
+    ) -> LR<StagedVal> {
         let Rep::Seq(e, cap) = rep else {
             return self.l.no("Append in another form");
         };
         let s = b.let_val("app", self.operand(x, rep)?)?;
         let n = s.get().field(0)?;
-        let me = self.clone();
-        b.guard(n.clone().lt(u64v(u64::from(*cap)))?, |b| me.fail(b, None))?;
+        self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None)?;
         let v = self.operand(y, e)?;
         for j in 0..u64::from(*cap) {
             b.if_then(n.clone().eq(u64v(j))?, |b| {
@@ -1137,18 +1175,15 @@ impl Ctx<'_> {
         x: &CoreVal,
         y: &CoreVal,
         rep: &Rep,
-    ) -> BuildResult<StagedVal> {
+    ) -> LR<StagedVal> {
         let Rep::Seq(e, cap) = rep else {
             return self.l.no("\\o in another form");
         };
         let p = b.let_val("cat_l", self.operand(x, rep)?)?;
         let q = b.let_val("cat_r", self.operand(y, rep)?)?;
         let (m, n) = (p.get().field(0)?, q.get().field(0)?);
-        let me = self.clone();
         let total = m.clone().wrapping_add(n)?;
-        b.guard(total.clone().le(u64v(u64::from(*cap)))?, |b| {
-            me.fail(b, None)
-        })?;
+        self.guard_fail(b, total.clone().le(u64v(u64::from(*cap)))?, None)?;
         let mut parts = Vec::with_capacity(*cap as usize);
         for j in 0..u64::from(*cap) {
             // past the left sequence, the right one's element at `j - m`, every position past

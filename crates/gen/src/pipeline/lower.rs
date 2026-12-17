@@ -18,13 +18,14 @@
 mod init;
 mod rep;
 mod state;
+mod stop;
 mod walk;
 
-use std::collections::HashMap;
+pub use self::stop::LowerError;
 
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
-    BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
+    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{HostFn, Int, Pass, RecoveryEffects, Ty};
@@ -34,6 +35,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
+use self::stop::{LR, Stop, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::core_ir::{needs_runtime, walk_stmts};
 use super::types::{
@@ -51,25 +53,31 @@ fn words_ty(n: u64) -> Ty {
 
 const U32: Ty = Ty::Int(Int::U32);
 
-/// Lowers `model` into a verified LIR module for `opts.purpose`, or declines it
+/// Lowers `model` into a verified LIR module for `opts.purpose`, declines it, or reports a
+/// defect in the compiler
 pub fn lower(
     model: &CoreModel,
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     opts: &CompileOptions,
-) -> Result<CompiledArtifact, DeclineReason> {
+) -> Result<CompiledArtifact, LowerError> {
     if layout.has_symmetry || input.plan.symmetry.is_some() {
-        return Err(unsupported("SYMMETRY"));
+        return Err(unsupported("SYMMETRY").into());
     }
     if layout.has_liveness {
-        return Err(unsupported("a liveness PROPERTY"));
+        return Err(unsupported("a liveness PROPERTY").into());
     }
     if layout.schema.uses_intern {
-        return Err(unsupported("interned values"));
+        return Err(unsupported("interned values").into());
     }
     let words = layout.schema.state_words;
-    if words == 0 || layout.schema.vars.is_empty() {
-        return Err(unsupported("a state of no variables"));
+    if words == 0 {
+        return Err(LowerError::Internal(
+            "a layout of no words, which the layout contract rules out".into(),
+        ));
+    }
+    if layout.schema.vars.is_empty() {
+        return Err(unsupported("a state of no variables").into());
     }
     let u = Universes::collect(model, layout, &input.startup.tree)?;
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
@@ -84,7 +92,8 @@ pub fn lower(
                     "the layout of {} does not hold its sort {:?}",
                     v.name, v.sort
                 ),
-            });
+            }
+            .into());
         }
         fields.push(f);
         var_reps.push(r);
@@ -97,9 +106,10 @@ pub fn lower(
         return Err(DeclineReason::UnsupportedEffect {
             op: None,
             why: "Init sets a register a POSTCONDITION or ALIAS may read".into(),
-        });
+        }
+        .into());
     }
-    let (effects, through) = number_effects(model);
+    let through = effect_cuts(model);
     let rt = runtime_plan(model, input, &init, &through)?;
     let any_pruned = !init.pruned.is_empty()
         || model
@@ -114,8 +124,7 @@ pub fn lower(
         sites: &model.fault_sites,
         tree: &input.startup.tree,
         view,
-        effects,
-        decline: Default::default(),
+        effect_cuts: through.clone(),
     };
     if l.view.is_some() {
         initial_views(&l, &init, words)?;
@@ -129,17 +138,10 @@ pub fn lower(
     } else {
         PrunedChecks::Dropped
     };
-    let m = match module(&l, model, input, layout, &init, rt.as_ref(), &pruned) {
-        Ok(m) => m,
-        Err(e) => {
-            return Err(l
-                .decline
-                .into_inner()
-                .unwrap_or_else(|| unsupported(format!("the LIR module does not build: {e}"))));
-        }
+    let m = module(&l, model, input, layout, &init, rt.as_ref(), &pruned)?;
+    let malformed = |e: warpspec_lir::VerifyError| {
+        LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };
-    let malformed =
-        |e: warpspec_lir::VerifyError| unsupported(format!("the LIR module does not verify: {e}"));
     Ok(match opts.purpose {
         ModelPurpose::VerdictReady => CompiledArtifact::Verdict(verify(m).map_err(malformed)?),
         ModelPurpose::Probe => CompiledArtifact::Probe(verify_probe(m).map_err(malformed)?),
@@ -153,18 +155,16 @@ fn view_key<'m>(
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     u: &Universes,
-) -> Result<Option<ViewKey<'m>>, DeclineReason> {
+) -> Result<Option<ViewKey<'m>>, LowerError> {
     let (Some((stmts, values)), Some(schema)) = (&model.view, &layout.view) else {
         return match (&model.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
-            _ => Err(unsupported(
-                "a VIEW the model and the layout do not both give",
-            )),
+            _ => Err(unsupported("a VIEW the model and the layout do not both give").into()),
         };
     };
     if values.len() != schema.vars.len() || schema.state_words == 0 {
-        return Err(unsupported(
-            "a VIEW whose values the view layout does not place one each",
+        return Err(LowerError::Internal(
+            "a view layout that does not place the VIEW's values one each".into(),
         ));
     }
     let mut fields = Vec::with_capacity(values.len());
@@ -179,7 +179,8 @@ fn view_key<'m>(
                     "the view layout of {} does not hold its sort {:?}",
                     v.name, v.sort
                 ),
-            });
+            }
+            .into());
         }
         fields.push(f);
         reps.push(r);
@@ -196,44 +197,42 @@ fn view_key<'m>(
 /// Evaluates the VIEW of each initial state on the LIR interpreter, through the same lowering
 /// the search runs: TLC stops when one fails, which this module does not model, so that case
 /// is declined
-fn initial_views(
-    l: &Lowering<'_>,
-    init: &init::InitStates,
-    words: u64,
-) -> Result<(), DeclineReason> {
-    let built = (|| {
-        let mut out = ModuleBuilder::new();
+fn initial_views(l: &Lowering<'_>, init: &init::InitStates, words: u64) -> Result<(), LowerError> {
+    let mut out = ModuleBuilder::new();
+    carry(|k| {
         out.func("view_fault", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
             let mut cx = Ctx::new(l, Role::Fault, s, None, None);
-            cx.view_fault(&mut b)?;
+            k.hold(cx.view_fault(&mut b))?;
             b.ret(StagedVal::u32(0))
-        })?;
-        out.finish()
-    })();
-    let m = built.map_err(|e| {
-        l.decline
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| unsupported(format!("the VIEW check does not build: {e}")))
+        })
     })?;
-    let it =
-        Interp::new(&m).map_err(|e| unsupported(format!("the VIEW check does not run: {e}")))?;
+    let m = out.finish().map_err(Stop::from)?;
+    let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
     for s in init.words.chunks_exact(words as usize) {
-        let state = Value::Array(
-            s.iter()
-                .map(|w| Value::int(Int::U64, i128::from(*w)))
-                .collect(),
-        );
         let code = it
-            .call("view_fault", &mut [state], None)
-            .map_err(|e| unsupported(format!("the VIEW check does not run: {e}")))?;
+            .call("view_fault", &mut [packed(s)], None)
+            .map_err(|e| ran("the VIEW check", e))?;
         if code.bits() != Some(0) {
-            return Err(unsupported("a VIEW that fails on an initial state"));
+            return Err(unsupported("a VIEW that fails on an initial state").into());
         }
     }
     Ok(())
+}
+
+/// A state's words as the LIR interpreter passes them
+fn packed(s: &[u64]) -> Value {
+    Value::Array(
+        s.iter()
+            .map(|w| Value::int(Int::U64, i128::from(*w)))
+            .collect(),
+    )
+}
+
+/// A function of a verified module the LIR interpreter would not run: a compiler defect
+fn ran(what: &str, e: impl std::fmt::Display) -> LowerError {
+    LowerError::Internal(format!("{what} does not run on the LIR interpreter: {e}"))
 }
 
 /// The checks TLC makes on the successors a CONSTRAINT or ACTION_CONSTRAINT prunes
@@ -256,22 +255,14 @@ fn initial_pruned(
     model: &CoreModel,
     init: &init::InitStates,
     words: u64,
-) -> Result<Vec<(u32, u32)>, DeclineReason> {
+) -> Result<Vec<(u32, u32)>, LowerError> {
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
-    let built = (|| {
-        let mut out = ModuleBuilder::new();
-        invariants_fn(&mut out, l, model, words)?;
-        out.finish()
-    })();
-    let m = built.map_err(|e| {
-        l.decline
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| unsupported(format!("the invariants do not build: {e}")))
-    })?;
-    let it = Interp::new(&m).map_err(|e| unsupported(format!("the invariants do not run: {e}")))?;
+    let mut out = ModuleBuilder::new();
+    invariants_fn(&mut out, l, model, words)?;
+    let m = out.finish().map_err(Stop::from)?;
+    let it = Interp::new(&m).map_err(|e| ran("the invariants", e))?;
     let mut failing = Vec::new();
     for (at, s) in &init.pruned {
         let Some(s) = s else {
@@ -280,19 +271,15 @@ fn initial_pruned(
                 why: "an initial state the CONSTRAINT prunes, whose invariants TLC checks, does \
                       not fit the layout"
                     .into(),
-            });
+            }
+            .into());
         };
-        let state = Value::Array(
-            s.iter()
-                .map(|w| Value::int(Int::U64, i128::from(*w)))
-                .collect(),
-        );
         let code = it
-            .call("invariants_hold", &mut [state], None)
-            .map_err(|e| unsupported(format!("the invariants do not run: {e}")))?
+            .call("invariants_hold", &mut [packed(s)], None)
+            .map_err(|e| ran("the invariants", e))?
             .bits()
             .and_then(|c| u32::try_from(c).ok())
-            .ok_or_else(|| unsupported("an invariant code out of range"))?;
+            .ok_or_else(|| LowerError::Internal("an invariant code out of range".into()))?;
         if code != 0 {
             failing.push((*at, code));
         }
@@ -323,12 +310,13 @@ fn module(
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
-) -> BuildResult<warpspec_lir::ir::Module> {
+) -> LR<warpspec_lir::ir::Module> {
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
-    let slots = u32::try_from(model.slots.len())
-        .map_err(|_| BuildError::InvalidMeta("too many slots".into()))?;
+    let Ok(slots) = u32::try_from(model.slots.len()) else {
+        return l.no("more actions than a slot number holds");
+    };
     if slots == 0 {
         return l.no("a model with no action");
     }
@@ -417,40 +405,43 @@ fn module(
         } else {
             "fault"
         };
-        out.func(name, U32, false, |f| {
-            let s = f.param("s", words_ty(words), Pass::Ref)?;
-            let t = f.param("t", words_ty(words), Pass::RefMut)?;
-            let k = f.param("k", U32, Pass::Value)?;
-            let it = f.param("it", words_ty(1), Pass::RefMut)?;
-            f.body().switch(k.get(), |sw| {
-                for (i, slot) in model.slots.iter().enumerate() {
-                    let (s, t, it) = (s.clone(), t.clone(), it.clone());
-                    sw.arm(&[i as i128], |b| {
-                        let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
-                        let at = b.let_val("at", StagedVal::u64(0))?;
-                        let cursor = Cursor {
-                            it: it.clone(),
-                            want,
-                            at,
-                        };
-                        let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor));
-                        cx.stmts(b, &slot.guard)?;
-                        let ok = cx.guard_value(&slot.guard_val)?;
-                        b.if_then(ok, |b| cx.stmts(b, &slot.body))?;
-                        if role == Role::Build {
-                            b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
-                            b.ret(StagedVal::u32(warpspec_abi::DISABLED))
+        carry(|held| {
+            out.func(name, U32, false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let t = f.param("t", words_ty(words), Pass::RefMut)?;
+                let k = f.param("k", U32, Pass::Value)?;
+                let it = f.param("it", words_ty(1), Pass::RefMut)?;
+                f.body().switch(k.get(), |sw| {
+                    for (i, slot) in model.slots.iter().enumerate() {
+                        let (s, t, it) = (s.clone(), t.clone(), it.clone());
+                        sw.arm(&[i as i128], |b| {
+                            let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
+                            let at = b.let_val("at", StagedVal::u64(0))?;
+                            let cursor = Cursor {
+                                it: it.clone(),
+                                want,
+                                at,
+                            };
+                            let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor)).numbering(i);
+                            held.hold(cx.stmts(b, &slot.guard))?;
+                            let ok = held.hold(cx.guard_value(&slot.guard_val))?;
+                            b.if_then(ok, |b| held.hold(cx.stmts(b, &slot.body)))?;
+                            held.hold(cx.numbered(i))?;
+                            if role == Role::Build {
+                                b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
+                                b.ret(StagedVal::u32(warpspec_abi::DISABLED))
+                            } else {
+                                b.ret(StagedVal::u32(0))
+                            }
+                        })?;
+                    }
+                    sw.default(|b| {
+                        b.ret(StagedVal::u32(if role == Role::Build {
+                            one(warpspec_abi::OVERFLOW)
                         } else {
-                            b.ret(StagedVal::u32(0))
-                        }
-                    })?;
-                }
-                sw.default(|b| {
-                    b.ret(StagedVal::u32(if role == Role::Build {
-                        one(warpspec_abi::OVERFLOW)
-                    } else {
-                        warpspec_abi::FAULT_OVERFLOW
-                    }))
+                            warpspec_abi::FAULT_OVERFLOW
+                        }))
+                    })
                 })
             })
         })?;
@@ -485,7 +476,7 @@ fn module(
     }
     successors_fn(&mut out, l, model, words, checking, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
-    out.finish()
+    Ok(out.finish()?)
 }
 
 fn invariants_fn(
@@ -493,24 +484,32 @@ fn invariants_fn(
     l: &Lowering<'_>,
     model: &CoreModel,
     words: u64,
-) -> BuildResult<()> {
-    out.func("invariants_hold", U32, false, |f| {
-        let s = f.param("s", words_ty(words), Pass::Ref)?;
-        let mut b = f.body();
-        for (i, (_, stmts, v)) in model.invariants.iter().enumerate() {
-            let code = u32::try_from(i + 1)
-                .ok()
-                .filter(|c| c & (warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW) == 0)
-                .ok_or_else(|| BuildError::InvalidMeta("too many invariants".into()))?;
-            let s = s.clone();
-            b.block(|b| {
-                let mut cx = Ctx::new(l, Role::Invariant(code), s, None, None);
-                cx.stmts(b, stmts)?;
-                let holds = cx.guard_value(v)?;
-                b.guard(holds, |b| b.ret(StagedVal::u32(code)))
-            })?;
+) -> LR<()> {
+    let mut codes = Vec::with_capacity(model.invariants.len());
+    for i in 1..=model.invariants.len() {
+        match u32::try_from(i)
+            .ok()
+            .filter(|c| c & (warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW) == 0)
+        {
+            Some(code) => codes.push(code),
+            None => return l.no("more invariants than an invariant code holds"),
         }
-        b.ret(StagedVal::u32(0))
+    }
+    carry(|held| {
+        out.func("invariants_hold", U32, false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            for ((_, stmts, v), &code) in model.invariants.iter().zip(&codes) {
+                let s = s.clone();
+                b.block(|b| {
+                    let mut cx = Ctx::new(l, Role::Invariant(code), s, None, None);
+                    held.hold(cx.stmts(b, stmts))?;
+                    let holds = held.hold(cx.guard_value(v))?;
+                    b.guard(holds, |b| b.ret(StagedVal::u32(code)))
+                })?;
+            }
+            b.ret(StagedVal::u32(0))
+        })
     })
 }
 
@@ -522,33 +521,36 @@ fn successors_fn(
     words: u64,
     checking: bool,
     runtime: bool,
-) -> BuildResult<()> {
-    out.func("successors", U32, true, |f| {
-        let s = f.param("s", words_ty(words), Pass::Ref)?;
-        let mut b = f.body();
-        if runtime {
-            // the runtime does each numbered effect once per state expanded from here
-            b.host_stmt(HostFn::ExpandBegin, vec![])?;
-        }
-        let count = b.let_typed("count", TypedVal::lit(0u32))?;
-        for slot in &model.slots {
-            let t = b.let_val("t", s.get())?;
-            let stop = b.let_val("stop", StagedVal::bool(false))?;
-            let sink = SinkWalk {
-                count: count.clone(),
-                stop,
-                checking,
-            };
-            let mut cx = Ctx::search(l, s.clone(), t, sink);
-            // the slot runs inside a loop of one pass, which a failing check leaves early
-            b.infinite_loop(|b| {
-                cx.stmts(b, &slot.guard)?;
-                let ok = cx.guard_value(&slot.guard_val)?;
-                b.if_then(ok, |b| cx.stmts(b, &slot.body))?;
-                b.break_loop()
-            })?;
-        }
-        b.ret(count.get())
+) -> LR<()> {
+    carry(|held| {
+        out.func("successors", U32, true, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            if runtime {
+                // the runtime does each numbered effect once per state expanded from here
+                b.host_stmt(HostFn::ExpandBegin, vec![])?;
+            }
+            let count = b.let_typed("count", TypedVal::lit(0u32))?;
+            for (i, slot) in model.slots.iter().enumerate() {
+                let t = b.let_val("t", s.get())?;
+                let stop = b.let_val("stop", StagedVal::bool(false))?;
+                let sink = SinkWalk {
+                    count: count.clone(),
+                    stop,
+                    checking,
+                };
+                let mut cx = Ctx::search(l, s.clone(), t, sink).numbering(i);
+                // the slot runs inside a loop of one pass, which a failing check leaves early
+                b.infinite_loop(|b| {
+                    held.hold(cx.stmts(b, &slot.guard))?;
+                    let ok = held.hold(cx.guard_value(&slot.guard_val))?;
+                    b.if_then(ok, |b| held.hold(cx.stmts(b, &slot.body)))?;
+                    b.break_loop()
+                })?;
+                held.hold(cx.numbered(i))?;
+            }
+            b.ret(count.get())
+        })
     })
 }
 
@@ -558,58 +560,60 @@ fn fingerprints(
     l: &Lowering<'_>,
     words: u64,
     layout: &LayoutPlan,
-) -> BuildResult<()> {
+) -> LR<()> {
     let (n, bits) = match (&l.view, &layout.view) {
         (Some(v), Some(schema)) => (v.words, schema.total_bits.bits()),
         _ => (words, layout.schema.total_bits.bits()),
     };
     let one = n == 1 && bits < 64;
     for (name, high) in [("fingerprint", false), ("fingerprint_hi", true)] {
-        out.func(name, Ty::Int(Int::U64), false, |f| {
-            let s = f.param("s", words_ty(words), Pass::Ref)?;
-            let mut b = f.body();
-            let key = if l.view.is_some() {
-                let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
-                let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
-                cx.view_key(&mut b, &key)?;
-                key
-            } else {
-                s
-            };
-            let (seed, steps, last) = if high {
-                (
-                    0x6a09_e667_f3bc_c909u64,
-                    [
-                        (33u32, 0xff51_afd7_ed55_8ccdu64),
-                        (33, 0xc4ce_b9fe_1a85_ec53),
-                    ],
-                    33u32,
-                )
-            } else {
-                (
-                    if one {
-                        0x9e37_79b9_7f4a_7c15
-                    } else {
-                        0x243f_6a88_85a3_08d3
-                    },
-                    [(30, 0xbf58_476d_1ce4_e5b9), (27, 0x94d0_49bb_1331_11eb)],
-                    31,
-                )
-            };
-            let h = b.let_val("hash", StagedVal::u64(seed))?;
-            for i in 0..n {
-                mix(
-                    &mut b,
-                    &h,
-                    key.get().index(StagedVal::u64(i))?,
-                    &steps,
-                    last,
-                )?;
-            }
-            if high || !one {
-                b.if_then(h.get().eq(StagedVal::u64(0))?, |b| b.ret(StagedVal::u64(1)))?;
-            }
-            b.ret(h.get())
+        carry(|held| {
+            out.func(name, Ty::Int(Int::U64), false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let mut b = f.body();
+                let key = if l.view.is_some() {
+                    let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
+                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
+                    held.hold(cx.view_key(&mut b, &key))?;
+                    key
+                } else {
+                    s
+                };
+                let (seed, steps, last) = if high {
+                    (
+                        0x6a09_e667_f3bc_c909u64,
+                        [
+                            (33u32, 0xff51_afd7_ed55_8ccdu64),
+                            (33, 0xc4ce_b9fe_1a85_ec53),
+                        ],
+                        33u32,
+                    )
+                } else {
+                    (
+                        if one {
+                            0x9e37_79b9_7f4a_7c15
+                        } else {
+                            0x243f_6a88_85a3_08d3
+                        },
+                        [(30, 0xbf58_476d_1ce4_e5b9), (27, 0x94d0_49bb_1331_11eb)],
+                        31,
+                    )
+                };
+                let h = b.let_val("hash", StagedVal::u64(seed))?;
+                for i in 0..n {
+                    mix(
+                        &mut b,
+                        &h,
+                        key.get().index(StagedVal::u64(i))?,
+                        &steps,
+                        last,
+                    )?;
+                }
+                if high || !one {
+                    b.if_then(h.get().eq(StagedVal::u64(0))?, |b| b.ret(StagedVal::u64(1)))?;
+                }
+                b.ret(h.get())
+            })
         })?;
     }
     Ok(())
@@ -651,30 +655,22 @@ enum StartEffect {
     Print(Vec<String>),
 }
 
-/// Numbers each effect of Next's slots from 1 in slot order, as the checker's runtime knows
-/// them, leaving out effects inside a run-time loop, which have none; with the last number
-/// through each slot
-fn number_effects(model: &CoreModel) -> (HashMap<*const CoreEffect, u64>, Vec<u64>) {
-    fn walk(stmts: &[CoreStmt], next: &mut u64, out: &mut HashMap<*const CoreEffect, u64>) {
-        for s in stmts {
-            match s {
-                CoreStmt::Effect(e) => {
-                    *next += 1;
-                    out.insert(std::ptr::from_ref(e), *next);
-                }
+/// The last number through each slot when each effect of Next's slots is numbered from 1 in
+/// slot order and walk order, as the checker's runtime knows them, leaving out effects inside
+/// a run-time loop, which have none. Each slot walk numbers its effects in the same order and
+/// checks it reaches its cut (`Ctx::numbered`)
+fn effect_cuts(model: &CoreModel) -> Vec<u64> {
+    fn count(stmts: &[CoreStmt]) -> u64 {
+        stmts
+            .iter()
+            .map(|s| match s {
+                CoreStmt::Effect(_) => 1,
                 CoreStmt::If {
                     then_branch,
                     else_branch,
                     ..
-                } => {
-                    walk(then_branch, next, out);
-                    walk(else_branch, next, out);
-                }
-                CoreStmt::Fork { branches } => {
-                    for br in branches {
-                        walk(br, next, out);
-                    }
-                }
+                } => count(then_branch) + count(else_branch),
+                CoreStmt::Fork { branches } => branches.iter().map(|b| count(b)).sum(),
                 CoreStmt::Let { .. }
                 | CoreStmt::Check { .. }
                 | CoreStmt::Loop { .. }
@@ -682,19 +678,18 @@ fn number_effects(model: &CoreModel) -> (HashMap<*const CoreEffect, u64>, Vec<u6
                 | CoreStmt::Force { .. }
                 | CoreStmt::AssignVar { .. }
                 | CoreStmt::Prune { .. }
-                | CoreStmt::Emit { .. } => {}
-            }
-        }
+                | CoreStmt::Emit { .. } => 0,
+            })
+            .sum()
     }
-    let mut out = HashMap::new();
-    let mut next = 0;
-    let mut through = Vec::with_capacity(model.slots.len());
-    for slot in &model.slots {
-        walk(&slot.guard, &mut next, &mut out);
-        walk(&slot.body, &mut next, &mut out);
-        through.push(next);
-    }
-    (out, through)
+    model
+        .slots
+        .iter()
+        .scan(0, |next, slot| {
+            *next += count(&slot.guard) + count(&slot.body);
+            Some(*next)
+        })
+        .collect()
 }
 
 /// The runtime the model calls, or none when it calls none

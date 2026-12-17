@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use warpspec_cranelift::CompiledModel;
 use warpspec_cranelift::bfs::{self, Stop as CStop};
-use warpspec_gen::pipeline::lower::lower;
+use warpspec_gen::pipeline::lower::{LowerError, lower};
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
     Analysis, Bounds, CompileOptions, CompiledArtifact, CoreModel, CoreStmt, DeclineReason,
@@ -26,10 +26,12 @@ use warpspec_value::canon::{CanonValue, Tree};
 /// A variable's sort and packed form, given the startup store its values live in
 type Vars = fn(&Tree) -> Vec<(Sort, VarRepr)>;
 
-/// The extra parts of a case's layout: the VIEW key's values' sorts and forms
+/// The extra parts of a case's layout: the VIEW key's values' sorts and forms, and a change
+/// to the plan the layout helper places
 #[derive(Clone, Copy, Default)]
 struct Extra {
     view: Option<Vars>,
+    adjust: Option<fn(&mut LayoutPlan)>,
 }
 
 /// Which kind of decline a stage answered, as the test tells them apart
@@ -40,6 +42,8 @@ enum Declined {
     Effect,
     Feature,
     Other(String),
+    /// A defect the compiler reports, which no case expects
+    Internal(String),
 }
 
 impl From<&DeclineReason> for Declined {
@@ -50,6 +54,15 @@ impl From<&DeclineReason> for Declined {
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             other => Declined::Other(format!("{other:?}")),
+        }
+    }
+}
+
+impl From<&LowerError> for Declined {
+    fn from(e: &LowerError) -> Self {
+        match e {
+            LowerError::Declined(d) => Declined::from(d),
+            LowerError::Internal(why) => Declined::Internal(why.clone()),
         }
     }
 }
@@ -242,7 +255,10 @@ fn run_with(
                         .collect::<Vec<_>>();
                     schema(&names, vs)
                 });
-                let plan = layout(&names, vars(&input.startup.tree), view);
+                let mut plan = layout(&names, vars(&input.startup.tree), view);
+                if let Some(adjust) = extra.adjust {
+                    adjust(&mut plan);
+                }
                 let opts = options(purpose);
                 let core = specialize(&input, &analysis(), &plan, &opts);
                 let compiled = core
@@ -1414,6 +1430,7 @@ fn a_view_keys_states_as_tlc() {
         viewed_vars,
         Extra {
             view: Some(view_int),
+            ..Extra::default()
         },
         ModelPurpose::VerdictReady,
     );
@@ -1440,6 +1457,7 @@ fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
         viewed_vars,
         Extra {
             view: Some(view_int),
+            ..Extra::default()
         },
         ModelPurpose::VerdictReady,
     );
@@ -1458,6 +1476,7 @@ fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
         viewed_vars,
         Extra {
             view: Some(view_int),
+            ..Extra::default()
         },
         ModelPurpose::VerdictReady,
     );
@@ -1939,4 +1958,32 @@ fn an_assert_whose_message_is_known_only_at_run_time_declines() {
         Verdict::NextError { .. }
     ));
     assert_eq!(ran.core.err(), Some(Declined::Feature));
+}
+
+#[test]
+fn a_plan_that_breaks_the_layout_contract_is_a_compiler_defect_not_a_decline() {
+    // a width past the variable's parts, and a state of no words
+    let wide: fn(&mut LayoutPlan) = |p| {
+        let v = &mut p.schema.vars[0];
+        v.bit_width = Width::new(v.bit_width.bits() + 1);
+    };
+    let empty: fn(&mut LayoutPlan) = |p| p.schema.state_words = 0;
+    for (what, adjust) in [("wide", wide), ("empty", empty)] {
+        let ran = run_with(
+            &format!("contract_{what}"),
+            HOUR_CLOCK,
+            "INIT HCini\nNEXT HCnxt\n",
+            |_| vec![(Sort::Int, int(0, 4))],
+            Extra {
+                adjust: Some(adjust),
+                ..Extra::default()
+            },
+            ModelPurpose::VerdictReady,
+        );
+        assert!(
+            matches!(ran.compiled, Some(Err(Declined::Internal(_)))),
+            "{what}: {:?}",
+            ran.compiled.map(|c| c.map(|_| ()))
+        );
+    }
 }

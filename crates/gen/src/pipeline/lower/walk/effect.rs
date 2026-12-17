@@ -1,12 +1,12 @@
 //! TLC's runtime operators in a slot walk: `Print`, `PrintT`, `TLCSet` and `TLCGet` of an
 //! integer register, as calls of the checker's runtime ([`HostFn`])
 //!
-//! Each effect carries the number [`Lowering::effects`] gives it, which every walk of its slot
-//! passes: the runtime does a numbered print or write once per state expanded, and reads a
-//! numbered register once, so `build` and `fault` replaying the walk `successors` made repeat
-//! nothing, and a trace replayed to rebuild a step does what TLC did there. An effect inside a
-//! loop over a set known only at run time has no number, as each iteration would need its own,
-//! and is declined
+//! Each effect carries its number in walk order across the slots, the same in every walk of
+//! its slot (`Ctx::numbering`): the runtime does a numbered print or write once per state
+//! expanded, and reads a numbered register once, so `build` and `fault` replaying the walk
+//! `successors` made repeat nothing, and a trace replayed to rebuild a step does what TLC did
+//! there. An effect inside a loop over a set known only at run time has no number, as each
+//! iteration would need its own, and is declined
 //!
 //! A print passes TLC's one-line form of each value: text known at compile time as bytes, and
 //! the parts known only at run time (a Boolean, an integer, a set's members) piece by piece in
@@ -20,6 +20,7 @@ use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Lowering, Role, u64v};
 use crate::pipeline::lower::rep::Rep;
+use crate::pipeline::lower::stop::{LR, carry};
 use crate::pipeline::types::{CoreEffect, CoreVal};
 
 /// A print being written: its token and the text not yet passed to the runtime, which goes
@@ -66,7 +67,7 @@ impl Printer {
 
 impl Lowering<'_> {
     /// The register `key` names as the runtime holds it
-    fn register(&self, key: &StartupRegister) -> BuildResult<i64> {
+    fn register(&self, key: &StartupRegister) -> LR<i64> {
         match key {
             StartupRegister::Index(i) => Ok(*i),
             StartupRegister::Named(_) => self.no_effect("a named TLC register"),
@@ -76,17 +77,13 @@ impl Lowering<'_> {
 
 impl Ctx<'_> {
     /// Lowers effect `e` where TLC evaluates it
-    pub(super) fn effect(
-        &mut self,
-        b: &mut BlockBuilder<'_, '_>,
-        e: &CoreEffect,
-    ) -> BuildResult<()> {
+    pub(super) fn effect(&mut self, b: &mut BlockBuilder<'_, '_>, e: &CoreEffect) -> LR<()> {
         if !matches!(self.role, Role::Search | Role::Build | Role::Fault) || self.generated {
             return self.l.no_effect(
                 "a print or register access outside Next, which TLC evaluates per check",
             );
         }
-        let Some(&fx) = self.l.effects.get(&std::ptr::from_ref(e)) else {
+        let Some(fx) = self.next_effect() else {
             return self.l.no_effect(
                 "a print or register access inside a loop over a set known only at run time",
             );
@@ -96,10 +93,10 @@ impl Ctx<'_> {
             CoreEffect::WriteRegister { key, value } => {
                 let i = self.l.register(key)?;
                 let v = self.operand(value, &Rep::Int)?;
-                b.host_stmt(
+                Ok(b.host_stmt(
                     HostFn::RegSet,
                     vec![StagedVal::bool(true), fx, StagedVal::i64(i), v],
-                )
+                )?)
             }
             CoreEffect::ReadRegister {
                 dst,
@@ -126,12 +123,7 @@ impl Ctx<'_> {
     }
 
     /// A print of `vals`, `Print`'s two or `PrintT`'s one
-    fn print(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        fx: StagedVal,
-        vals: &[&CoreVal],
-    ) -> BuildResult<()> {
+    fn print(&self, b: &mut BlockBuilder<'_, '_>, fx: StagedVal, vals: &[&CoreVal]) -> LR<()> {
         let tok = b.let_val(
             "tok",
             StagedVal::host(HostFn::PrBegin, vec![StagedVal::bool(true), fx])?,
@@ -159,7 +151,7 @@ impl Ctx<'_> {
             }
         }
         out.flush(b)?;
-        b.host_stmt(HostFn::PrEnd, vec![out.tok.get(), StagedVal::bool(true)])
+        Ok(b.host_stmt(HostFn::PrEnd, vec![out.tok.get(), StagedVal::bool(true)])?)
     }
 
     /// Writes `x`, of form `rep`, as TLC prints it
@@ -169,24 +161,24 @@ impl Ctx<'_> {
         out: &mut Printer,
         x: StagedVal,
         rep: &Rep,
-    ) -> BuildResult<()> {
+    ) -> LR<()> {
         let u = self.u();
         match rep {
             Rep::Bool => {
                 out.flush(b)?;
                 let (t, f) = (out.tok.clone(), out.tok.clone());
-                b.if_else(
+                Ok(b.if_else(
                     x,
                     |b| Printer::once(b, &t, "TRUE"),
                     |b| Printer::once(b, &f, "FALSE"),
-                )
+                )?)
             }
             Rep::Int => {
                 out.flush(b)?;
-                b.assign_local(
+                Ok(b.assign_local(
                     &out.tok,
                     StagedVal::host(HostFn::PrInt, vec![out.tok.get(), StagedVal::bool(true), x])?,
-                )
+                )?)
             }
             Rep::Atom(k) => {
                 out.flush(b)?;
@@ -264,13 +256,16 @@ impl Ctx<'_> {
                 for j in 0..u64::from(*cap) {
                     let tok = out.tok.clone();
                     let elem = elems.clone().index(u64v(j))?;
-                    b.if_then(u64v(j).lt(n.get())?, |b| {
-                        let mut p = Printer {
-                            tok,
-                            text: if j > 0 { ", ".into() } else { String::new() },
-                        };
-                        self.print_rep(b, &mut p, elem, e)?;
-                        p.flush(b)
+                    let shown = u64v(j).lt(n.get())?;
+                    carry(|held| {
+                        b.if_then(shown, |b| {
+                            let mut p = Printer {
+                                tok,
+                                text: if j > 0 { ", ".into() } else { String::new() },
+                            };
+                            held.hold(self.print_rep(b, &mut p, elem, e))?;
+                            p.flush(b)
+                        })
                     })?;
                 }
                 out.text.push_str(">>");
@@ -283,7 +278,7 @@ impl Ctx<'_> {
     }
 
     /// The positions of `fs` in the order TLC prints the record's fields
-    fn record_order(&self, fs: &[(String, Rep)]) -> BuildResult<Vec<usize>> {
+    fn record_order(&self, fs: &[(String, Rep)]) -> LR<Vec<usize>> {
         let tree = self.l.tree;
         let names = tree.names();
         let probe = tree.record(

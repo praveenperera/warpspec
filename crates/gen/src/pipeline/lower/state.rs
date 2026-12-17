@@ -18,6 +18,7 @@ use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::rep::{Kind, Rep, Universes, graph};
+use super::stop::{LR, bug};
 use warpspec_sema::hir::VarId;
 
 use crate::pipeline::types::{DeclineReason, VarLayout, VarRepr};
@@ -167,7 +168,7 @@ fn count_bits(max: u32) -> u32 {
 
 impl Field {
     /// The packed form of variable `v` in a state of `words` words
-    pub fn of(v: &VarLayout, words: u64) -> Result<Field, DeclineReason> {
+    pub fn of(v: &VarLayout, words: u64) -> LR<Field> {
         let at = u64::from(v.bit_offset.bits());
         let mut a = Alloc {
             var: v.var,
@@ -178,7 +179,12 @@ impl Field {
         let f = a.field(&v.repr)?;
         // a width past the last leaf means the plan placed the parts by another rule
         if a.at != a.end {
-            return Err(limit(v.var, "a layout width that is not its parts'"));
+            return bug(format!(
+                "the layout gives {} {} bits where its parts take {}",
+                v.name,
+                v.bit_width.bits(),
+                a.at - u64::from(v.bit_offset.bits())
+            ));
         }
         Ok(f)
     }
