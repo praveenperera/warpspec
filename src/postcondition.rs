@@ -23,6 +23,7 @@
 //! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else
 
 use serde_json::{Value, json};
+use warpspec_abi::check_order::{self, CheckEnd, CheckMode};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
@@ -433,37 +434,42 @@ impl AfterSearch {
 
 /// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`,
 /// after which `then_deadlocked` says TLC checked the state whose expansion raised for a
-/// deadlock too
+/// deadlock too. The rule is [`check_order::finalizers_follow`]'s; this only classifies the
+/// verdict
 pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bool {
-    match verdict {
+    let check_mode = match mode {
+        Mode::Exhaustive => CheckMode::Bfs,
+        Mode::Dfid => CheckMode::Dfid,
+        Mode::Simulate => CheckMode::Simulate,
+    };
+    let end = match verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
         | Verdict::Violated { .. }
         | Verdict::PropertyViolated { .. }
-        | Verdict::Deadlock => true,
+        | Verdict::Deadlock => CheckEnd::Answered,
         // TLC's -continue runs them after searching past its violations, or after the failure
-        // it stops at as it would without -continue: a deadlock, but no evaluation error
-        Verdict::Violations { found, .. } => found
-            .tlc_stop()
-            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false)),
-        // `Worker.run` checks a state whose expansion raised before Next generated any
-        // successor for a deadlock, and its `doPostCondition` runs them even though the
-        // search already stopped on the error. TLC also runs `doPostCondition` after an
-        // incomplete initial state (`apply_finalizers` refuses that case cleanly rather than
-        // diverging on TLC's partial-state / constant-postcondition behavior).
-        Verdict::Error(EvalError::InitIncomplete(_)) => mode == Mode::Exhaustive,
-        Verdict::Error(e) => {
-            then_deadlocked && mode == Mode::Exhaustive && e.raised_before_deadlock()
+        // it stops at as it would without -continue
+        Verdict::Violations { found, .. } => {
+            return found
+                .tlc_stop()
+                .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false));
         }
-        // the simulator checks them after each behavior's liveness, and the breadth-first
-        // search once its liveness check fails; TLC's depth-first one is not known to
-        Verdict::LivenessViolated { .. } => matches!(mode, Mode::Simulate | Mode::Exhaustive),
+        // `apply_finalizers` refuses this case cleanly rather than diverging on TLC's
+        // partial-state / constant-postcondition behavior
+        Verdict::Error(EvalError::InitIncomplete(_)) => CheckEnd::InitIncomplete,
+        Verdict::Error(e) => CheckEnd::Raised {
+            before_deadlock: e.raised_before_deadlock(),
+            then_deadlocked,
+        },
+        Verdict::LivenessViolated { .. } => CheckEnd::LivenessViolated,
         Verdict::PostconditionFailed { .. }
         | Verdict::EncodingLimit(_)
         | Verdict::Stopped(_)
         | Verdict::Built
-        | Verdict::Paused { .. } => false,
-    }
+        | Verdict::Paused { .. } => CheckEnd::Unanswered,
+    };
+    check_order::finalizers_follow(check_mode, end)
 }
 
 /// Which search-time `_POSSIBLE` prefix TLC evaluated before `verdict`, when the cfg names

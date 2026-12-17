@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_tlc_value::draw::{DrawRecord, StartupDraw};
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
@@ -707,7 +707,7 @@ fn unbound_params(d: &Def) -> Ast {
         return d.body.clone();
     }
     let unbound = d.params.iter().zip(&d.op_arity).map(|(a, n)| {
-        Rc::new(Def {
+        Arc::new(Def {
             name: a.clone(),
             params: (0..*n)
                 .map(|i| format!("{UNBOUND}{a} argument {i}"))

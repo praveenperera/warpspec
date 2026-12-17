@@ -32,14 +32,14 @@ use crate::check::{
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Machine, St, Stage};
-use crate::ir::{Bi, Expr};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
-use crate::load::{Program, WorkerSnapshot, load_for_worker};
+use crate::load::{FrozenProgram, Program};
+use crate::snapshot::FrozenSemanticStore;
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
-    visit_lazy_values,
 };
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
 
 /// Minimum number of parents on a BFS level before spawning the parallel worker pool.
 pub(crate) const PAR_THRESHOLD: usize = 32;
@@ -53,15 +53,10 @@ const WORKER_STACK: usize = 32 << 20;
 
 /// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
 pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -> bool {
-    if prog.workers <= 1
-        || prog.possible
-        || prog.worker_snapshot.is_none()
-        || prog.uses_trace
-        || prog.uses_pick_successor
-    {
+    if prog.workers <= 1 || prog.possible || prog.uses_trace || prog.uses_pick_successor {
         return false;
     }
-    if has_live && (prog.view.is_some() || prog.live_runtime) {
+    if has_live && (prog.plan.view.is_some() || prog.live_runtime) {
         return false;
     }
     if limits
@@ -78,8 +73,11 @@ pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -
 
 /// Whether any invariant expression reaches `TLCGet("level")`.
 pub(crate) fn inv_uses_level(prog: &Program) -> bool {
-    let op_hit = ops_reaching_pred(&prog.ops, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _)));
-    prog.invariants
+    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), &|e| {
+        matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
+    });
+    prog.plan
+        .invariants
         .iter()
         .map(|(_, e)| e)
         .chain(
@@ -93,36 +91,55 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
                 })
                 .map(crate::load::PropPart::expr),
         )
-        .any(|e| expr_reaches_pred(e, &op_hit, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _))))
+        .any(|e| {
+            expr_reaches_pred(e, &op_hit, &|e| {
+                matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
+            })
+        })
 }
 
-fn is_impure_expr(e: &Expr) -> bool {
-    match e {
-        Expr::Builtin(Bi::TlcGet, args) => !matches!(
+fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(BuiltinId::TlcGet, args) => !matches!(
             args.as_slice(),
-            [Expr::Lit(Value::Str(s))] if matches!(s.as_str(), "level" | "config")
+            [arg] if matches!(prog.literal_value(arg), Some(Value::Str(s)) if matches!(s.as_str(), "level" | "config"))
         ),
-        Expr::Builtin(bi, _) => bi.impure(),
+        ExprKind::Builtin(bi, _) => bi.impure(),
         _ => false,
     }
 }
 
 fn search_uses_impure(prog: &Program) -> bool {
-    let pred = is_impure_expr;
-    let op_hit = ops_reaching_pred(&prog.ops, &pred);
-    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
-    prog.init.iter().any(check_expr)
-        || check_expr(&prog.next)
-        || prog.invariants.iter().any(|(_, e)| check_expr(e))
-        || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
-        || prog.constraints.iter().any(check_expr)
-        || prog.action_constraints.iter().any(check_expr)
-        || prog.view.iter().any(check_expr)
-        || prog.symmetry.iter().any(check_expr)
-        || prog.fairness.iter().any(check_expr)
+    search_reaches(prog, &|e: &Expr| is_impure_expr(prog, e))
 }
 
-fn ops_reaching_pred(ops: &[crate::ir::OpDef], pred: &impl Fn(&Expr) -> bool) -> Vec<bool> {
+/// Whether the search reaches an IOUtils operator, whose first call initializes IOUtils
+fn search_initializes_io_utils(prog: &Program) -> bool {
+    search_reaches(prog, &|e: &Expr| {
+        matches!(&e.kind, ExprKind::Builtin(bi, _)
+            if bi.effect_source().is_some_and(|id| id.environment_init().is_some()))
+    })
+}
+
+/// Whether an expression the search evaluates reaches one `pred` holds of
+fn search_reaches(prog: &Program, pred: &impl Fn(&Expr) -> bool) -> bool {
+    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), pred);
+    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, pred);
+    prog.plan.init.iter().any(check_expr)
+        || check_expr(&prog.plan.next)
+        || prog.plan.invariants.iter().any(|(_, e)| check_expr(e))
+        || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
+        || prog.plan.constraints.iter().any(check_expr)
+        || prog.plan.action_constraints.iter().any(check_expr)
+        || prog.plan.view.iter().any(check_expr)
+        || prog.plan.symmetry.iter().any(check_expr)
+        || prog.plan.fairness.iter().any(check_expr)
+}
+
+pub(crate) fn ops_reaching_pred(
+    ops: &[warpspec_sema::hir::OpDef],
+    pred: &impl Fn(&Expr) -> bool,
+) -> Vec<bool> {
     let mut hit = vec![false; ops.len()];
     loop {
         let mut changed = false;
@@ -138,12 +155,12 @@ fn ops_reaching_pred(ops: &[crate::ir::OpDef], pred: &impl Fn(&Expr) -> bool) ->
     }
 }
 
-fn expr_reaches_pred(e: &Expr, op_hit: &[bool], pred: &impl Fn(&Expr) -> bool) -> bool {
+pub(crate) fn expr_reaches_pred(e: &Expr, op_hit: &[bool], pred: &impl Fn(&Expr) -> bool) -> bool {
     if pred(e) {
         return true;
     }
-    match e {
-        Expr::Call(id, _) | Expr::OpRef(id) if op_hit[*id as usize] => return true,
+    match &e.kind {
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) if op_hit[id.index()] => return true,
         _ => {}
     }
     let mut found = false;
@@ -1492,86 +1509,13 @@ pub(crate) fn decode_label(
 // Persistent Worker Pool (panic-safe, flat wire buffers)
 // ---------------------------------------------------------------------------
 
-static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Creates an exclusive, owner-only (`0700` on Unix) temporary directory with a random nonce
-/// and writes `snapshot.root_text` exclusively (`create_new(true)`).
-fn create_private_snapshot_dir(
-    snapshot: &WorkerSnapshot,
-) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    use std::hash::{BuildHasher, Hasher};
-    use std::io::Write as _;
-
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish();
-        let dir = base.join(format!("warpspec_interp_snap_{pid}_{seq}_{nonce:016x}"));
-        let builder = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                let mut b = std::fs::DirBuilder::new();
-                b.mode(0o700);
-                b
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::DirBuilder::new()
-            }
-        };
-        match builder.create(&dir) {
-            Ok(()) => {
-                let root_path = dir.join(&snapshot.root_file);
-                let mut open = std::fs::OpenOptions::new();
-                open.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    open.mode(0o600);
-                }
-                match open
-                    .open(&root_path)
-                    .and_then(|mut f| f.write_all(snapshot.root_text.as_bytes()))
-                {
-                    Ok(()) => return Some((dir, root_path)),
-                    Err(_) => {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        return None;
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
-struct SharedCupRecDom {
-    op_idx: usize,
-    bound_idx: usize,
-    hits: Vec<(usize, String)>,
-}
-
 struct WorkerInit {
-    root_spec_path: std::path::PathBuf,
-    snapshot: WorkerSnapshot,
-    interner_names: Vec<String>,
-    startup_memos_buf: Vec<u8>,
-    startup_memos: Vec<Option<Range<usize>>>,
-    startup_rec_doms: Vec<Option<Vec<Range<usize>>>>,
-    /// For each startup memo (`op_idx`) containing any `Value::Lazy` handle registered in
-    /// `Machine::shared_cups`, records `(lazy_idx, name)` pairs in `visit_lazy_values`
-    /// traversal order so workers re-register the corresponding decoded `LazySet` handles.
-    shared_cup_memos: Vec<(usize, Vec<(usize, String)>)>,
-    /// Same as `shared_cup_memos`, for each cached recursive-function domain set decoded from
-    /// `startup_rec_doms`
-    shared_cup_rec_doms: Vec<SharedCupRecDom>,
-    made_models: Vec<String>,
+    /// The program every worker reads, which none reloads
+    program: Arc<FrozenProgram>,
+    /// What the coordinator's startup left, which each worker starts from: its strings, the
+    /// values it kept, its model values and whether IOUtils read its environment, which each
+    /// worker then holds through the interned names it starts from rather than reads again
+    store: FrozenSemanticStore,
     limits: Limits,
     deadline: Option<Instant>,
     has_live: bool,
@@ -1720,109 +1664,29 @@ impl ParPool {
         deadline: Option<Instant>,
         has_live: bool,
     ) -> Option<Self> {
-        let snapshot = prog.worker_snapshot.as_ref()?.clone();
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 || !prog.interner.can_snapshot_order() {
             return None;
         }
-        // Constant memos containing opaque lazy closures (`LazyFun` / `Lazy::Filter`) are
-        // bound to the coordinator's arena and cannot be transferred to worker threads.
-        if prog.ops.iter().any(|op| {
-            op.memo.borrow().as_ref().is_some_and(value_holds_opaque)
-                || op
-                    .rec_dom
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|sets| sets.iter().any(value_holds_opaque))
-        }) {
+        // a worker may not read the host, so one would refuse to initialize IOUtils where the
+        // coordinator's startup left that to the search
+        let environment_loaded = m.io_utils_initialized();
+        if !environment_loaded && search_initializes_io_utils(prog) {
             return None;
         }
-        // Create an exclusive, owner-only temporary directory with a random nonce so no
-        // pre-existing path can be reused, disclosed, or overwritten on shared temp volumes.
-        let (snap_dir, root_spec_path) = create_private_snapshot_dir(&snapshot)?;
-
-        let interner_names = prog.interner.names();
-        let base_ranked = interner_names.len();
-        let base_atoms: Vec<Atom> = interner_names
+        // values holding a lazy closure live in the coordinator's arena and cannot move to a
+        // worker
+        let store = FrozenSemanticStore::freeze(m).ok()?;
+        let base_atoms: Vec<Atom> = store
+            .names()
             .iter()
             .map(|n| prog.interner.atom(n))
             .collect();
-        let mut dummy_fresh = false;
-        let mut startup_memos_buf = Vec::new();
-        let mut shared_cup_memos = Vec::new();
-        let has_shared_cups = m.has_shared_cups();
-        let startup_memos: Vec<Option<Range<usize>>> = prog
-            .ops
-            .iter()
-            .enumerate()
-            .map(|(idx, op)| {
-                op.memo.borrow().as_ref().map(|v| {
-                    if has_shared_cups {
-                        let mut hits = Vec::new();
-                        let mut lazy_idx = 0usize;
-                        visit_lazy_values(v, &mut |l| {
-                            if let Some(name) = m.shared_cup_direct(l) {
-                                hits.push((lazy_idx, name));
-                            }
-                            lazy_idx += 1;
-                        });
-                        if !hits.is_empty() {
-                            shared_cup_memos.push((idx, hits));
-                        }
-                    }
-                    let s = startup_memos_buf.len();
-                    encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
-                    s..startup_memos_buf.len()
-                })
-            })
-            .collect();
-        let mut shared_cup_rec_doms = Vec::new();
-        let startup_rec_doms: Vec<Option<Vec<Range<usize>>>> = prog
-            .ops
-            .iter()
-            .enumerate()
-            .map(|(idx, op)| {
-                op.rec_dom.borrow().as_ref().map(|sets| {
-                    sets.iter()
-                        .enumerate()
-                        .map(|(bidx, v)| {
-                            if has_shared_cups {
-                                let mut hits = Vec::new();
-                                let mut lazy_idx = 0usize;
-                                visit_lazy_values(v, &mut |l| {
-                                    if let Some(name) = m.shared_cup_direct(l) {
-                                        hits.push((lazy_idx, name));
-                                    }
-                                    lazy_idx += 1;
-                                });
-                                if !hits.is_empty() {
-                                    shared_cup_rec_doms.push(SharedCupRecDom {
-                                        op_idx: idx,
-                                        bound_idx: bidx,
-                                        hits,
-                                    });
-                                }
-                            }
-                            let s = startup_memos_buf.len();
-                            encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
-                            s..startup_memos_buf.len()
-                        })
-                        .collect()
-                })
-            })
-            .collect();
-        let made_models = m.made_models_order.borrow().clone();
+        let base_ranked = base_atoms.len();
 
         let init = Arc::new(WorkerInit {
-            root_spec_path,
-            snapshot,
-            interner_names,
-            startup_memos_buf,
-            startup_memos,
-            startup_rec_doms,
-            shared_cup_memos,
-            shared_cup_rec_doms,
-            made_models,
+            program: Arc::clone(prog.frozen()),
+            store,
             limits: limits.clone(),
             deadline,
             has_live,
@@ -1859,13 +1723,12 @@ impl ParPool {
                     for h in handles {
                         let _ = h.join();
                     }
-                    let _ = std::fs::remove_dir_all(&snap_dir);
                     return None;
                 }
             }
         }
 
-        let handles = finish_init(&shared, handles, &snap_dir)?;
+        let handles = finish_init(&shared, handles)?;
 
         Some(Self {
             shared,
@@ -2035,7 +1898,7 @@ impl ParPool {
                 let vars = decode_state(
                     &buf[range],
                     None,
-                    prog.vars.len(),
+                    prog.hir.vars.len(),
                     &self.base_atoms,
                     &prog.interner,
                     m.budget(),
@@ -2076,8 +1939,10 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         shared: &shared,
         armed: true,
     };
-    let loaded = load_for_worker(&init.root_spec_path, &init.snapshot, &init.interner_names);
-    let prog = match loaded {
+    // the worker's program shares the coordinator's frozen one, with an interner that starts
+    // where the coordinator's stood and the coordinator's cfg constants
+    let instance = Program::instance(Arc::clone(&init.program), &init.store);
+    let prog = match instance {
         Ok(p) => p,
         Err(_) => {
             mark_init(&shared, true);
@@ -2089,98 +1954,29 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         deadline: Cell::new(init.deadline),
         cancel: init.limits.cancel.clone(),
     };
-    let m = Machine::with_limits(&prog, cutoff, init.limits.memory, WORKER_STACK);
+    let m = Machine::with_limits(
+        &prog,
+        // a worker reaches no host: the search it runs has no effect, and what IOUtils read
+        // at startup comes to it with the coordinator's names
+        crate::capability::grant(crate::capability::NoEffects),
+        cutoff,
+        init.limits.memory,
+        WORKER_STACK,
+    );
     let atoms: Vec<Atom> = init
-        .interner_names
+        .store
+        .names()
         .iter()
         .map(|n| prog.interner.atom(n))
         .collect();
     let base_ranked = atoms.len();
 
-    for (op, range_opt) in prog.ops.iter().zip(&init.startup_memos) {
-        if let Some(range) = range_opt {
-            let Ok(v) = decode_value(
-                &init.startup_memos_buf[range.clone()],
-                &atoms,
-                &prog.interner,
-                m.budget(),
-            ) else {
-                mark_init(&shared, true);
-                guard.armed = false;
-                return;
-            };
-            value::clear_inline_sources(&v);
-            *op.memo.borrow_mut() = Some(v);
-        }
+    if init.store.thaw(&m).is_err() {
+        mark_init(&shared, true);
+        guard.armed = false;
+        return;
     }
-    for (op, ranges) in prog.ops.iter().zip(&init.startup_rec_doms) {
-        if let Some(ranges) = ranges {
-            let mut sets = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                let Ok(v) = decode_value(
-                    &init.startup_memos_buf[range.clone()],
-                    &atoms,
-                    &prog.interner,
-                    m.budget(),
-                ) else {
-                    mark_init(&shared, true);
-                    guard.armed = false;
-                    return;
-                };
-                value::clear_inline_sources(&v);
-                sets.push(v);
-            }
-            *op.rec_dom.borrow_mut() = Some(sets);
-        }
-    }
-    for (op_idx, hits) in &init.shared_cup_memos {
-        if let Some(op) = prog.ops.get(*op_idx)
-            && let Some(v) = op.memo.borrow().as_ref()
-        {
-            let mut lazy_idx = 0usize;
-            let mut next = 0usize;
-            visit_lazy_values(v, &mut |l| {
-                if let Some((target_idx, name)) = hits.get(next)
-                    && *target_idx == lazy_idx
-                {
-                    m.push_shared_cup(l.clone(), name.clone());
-                    next += 1;
-                }
-                lazy_idx += 1;
-            });
-            debug_assert_eq!(next, hits.len());
-        }
-    }
-    for SharedCupRecDom {
-        op_idx,
-        bound_idx,
-        hits,
-    } in &init.shared_cup_rec_doms
-    {
-        if let Some(op) = prog.ops.get(*op_idx)
-            && let Some(sets) = op.rec_dom.borrow().as_ref()
-            && let Some(v) = sets.get(*bound_idx)
-        {
-            let mut lazy_idx = 0usize;
-            let mut next = 0usize;
-            visit_lazy_values(v, &mut |l| {
-                if let Some((target_idx, name)) = hits.get(next)
-                    && *target_idx == lazy_idx
-                {
-                    m.push_shared_cup(l.clone(), name.clone());
-                    next += 1;
-                }
-                lazy_idx += 1;
-            });
-            debug_assert_eq!(next, hits.len());
-        }
-    }
-    for mv in &init.made_models {
-        if m.made_models.borrow_mut().insert(mv.clone()) {
-            m.made_models_order.borrow_mut().push(mv.clone());
-        }
-    }
-    let perms = match &prog.symmetry {
+    let perms = match &prog.plan.symmetry {
         Some(e) => match permutations_of(&m, e) {
             Ok(p) => p,
             Err(_) => {
@@ -2215,7 +2011,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     mark_init(&shared, false);
 
     let mut local_epoch = 0u64;
-    let mut buf = vec![None; prog.vars.len()];
+    let mut buf = vec![None; prog.hir.vars.len()];
 
     loop {
         let job = {
@@ -2471,10 +2267,10 @@ fn worker_judge<'a>(
             Err(why) => return Ok(WorkerInModel::NotBoolean(Pruner::Constraint, why)),
         }
     }
-    if !prog.action_constraints.is_empty() {
+    if !prog.plan.action_constraints.is_empty() {
         m.level.set(level.saturating_sub(1));
         let cx = Ctx::succ(Some(s), t);
-        for c in &prog.action_constraints {
+        for c in &prog.plan.action_constraints {
             match m
                 .eval(c, &None, &cx)
                 .map_err(|f| (Pruner::ActionConstraint, f))?
@@ -2520,7 +2316,7 @@ fn worker_derived_key<'a>(
     // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable even
     // under VIEW, which normalizes (sorts) any unsorted `SetEnumValue`
     t.iter().try_for_each(check_unsorted)?;
-    if let Some(v) = &prog.view
+    if let Some(v) = &prog.plan.view
         && perms.is_empty()
     {
         m.level.set(level);
@@ -2535,7 +2331,7 @@ fn worker_derived_key<'a>(
     t.iter().try_for_each(check_fp)?;
     if perms.is_empty() {
         if t.iter().any(Value::needs_fingerprint_norm) {
-            let mut norm = Vec::with_capacity(prog.vars.len());
+            let mut norm = Vec::with_capacity(prog.hir.vars.len());
             for v in t.iter() {
                 let nv = v.clone().normalized_for_fingerprint(budget)?;
                 check_fp(&nv)?;
@@ -2549,7 +2345,7 @@ fn worker_derived_key<'a>(
         return Ok((None, None, t.hash64()));
     }
     let built = if t.iter().any(Value::needs_fingerprint_norm) {
-        let mut norm = Vec::with_capacity(prog.vars.len());
+        let mut norm = Vec::with_capacity(prog.hir.vars.len());
         for v in t.iter() {
             let nv = v.clone().normalized_for_fingerprint(budget)?;
             check_fp(&nv)?;
@@ -2560,7 +2356,7 @@ fn worker_derived_key<'a>(
         t.to_list()
     };
     let orbit = min_orbit(&built, perms, budget)?;
-    if let Some(v) = &prog.view {
+    if let Some(v) = &prog.plan.view {
         check_view_symmetry_order(prog, &built, &orbit)?;
         m.level.set(if orbit.changed { 1 } else { level });
         let key_res = m
@@ -2675,7 +2471,7 @@ fn expand_one_parent<'p>(
     let s = match decode_state(
         parent_wire,
         None,
-        prog.vars.len(),
+        prog.hir.vars.len(),
         atoms,
         &prog.interner,
         m.budget(),
@@ -2696,7 +2492,7 @@ fn expand_one_parent<'p>(
     // Restore TLC's `Listed` marker on filters kept inside a state only when no VIEW is in
     // use. Under VIEW, if any state variable holds an unreduced `Origin::Filter`, fall back to
     // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
-    if prog.view.is_some() && s.iter().any(value_holds_filter) {
+    if prog.plan.view.is_some() && s.iter().any(value_holds_filter) {
         return ParentResult {
             buf: Vec::new(),
             count: 0,
@@ -2707,7 +2503,7 @@ fn expand_one_parent<'p>(
             interned_fresh: true,
         };
     }
-    if prog.view.is_none() {
+    if prog.plan.view.is_none() {
         s.iter().for_each(value::fingerprinted);
     }
 
@@ -2826,7 +2622,7 @@ fn expand_one_parent<'p>(
                     Some(v) => encode_state(&mut wbuf, v, base_ranked, &mut fresh),
                     None => encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh),
                 };
-                if prog.view.is_some() && t.iter().any(value_holds_filter) {
+                if prog.plan.view.is_some() && t.iter().any(value_holds_filter) {
                     fresh = true;
                     return Ok(false);
                 }
@@ -2906,7 +2702,7 @@ fn expand_one_parent<'p>(
                             let bits = decode_state(
                                 &wbuf[state.clone()],
                                 Some(&s),
-                                prog.vars.len(),
+                                prog.hir.vars.len(),
                                 atoms,
                                 &prog.interner,
                                 m.budget(),
@@ -3048,7 +2844,7 @@ fn init_member<'a>(
 ) -> InitMember {
     let member = job.members.start + idx as u128;
     let check_invs = job.check_invs;
-    let Some(init) = &prog.init else {
+    let Some(init) = &prog.plan.init else {
         return InitMember::GiveUp;
     };
     let mut buf = Vec::new();
@@ -3056,7 +2852,7 @@ fn init_member<'a>(
     let mut gave_up = false;
     let mut deferred = false;
     let mut charged = 0usize;
-    let mut next = vec![None; prog.vars.len()];
+    let mut next = vec![None; prog.hir.vars.len()];
     let reached = Cell::new(false);
     // TLCGet("level") is 0 while Init is computed
     m.level.set(0);
@@ -3155,13 +2951,13 @@ fn run_inv_job<'a>(
             let res = match decode_state(
                 wire,
                 None,
-                prog.vars.len(),
+                prog.hir.vars.len(),
                 atoms,
                 &prog.interner,
                 m.budget(),
             ) {
                 Ok(s) => {
-                    if prog.view.is_none() {
+                    if prog.plan.view.is_none() {
                         s.iter().for_each(value::fingerprinted);
                     }
                     match eval_invariants(m, props, St::Full(&s), job.depth) {
@@ -3217,13 +3013,13 @@ fn run_live_states_job<'p>(
             let r = decode_state(
                 wire,
                 None,
-                prog.vars.len(),
+                prog.hir.vars.len(),
                 atoms,
                 &prog.interner,
                 m.budget(),
             )
             .and_then(|s| {
-                if prog.view.is_none() {
+                if prog.plan.view.is_none() {
                     s.iter().for_each(value::fingerprinted);
                 }
                 let subset = match job.atoms {
@@ -3239,11 +3035,7 @@ fn run_live_states_job<'p>(
         }
     }
 }
-fn finish_init(
-    shared: &Shared,
-    handles: Vec<JoinHandle<()>>,
-    snap_dir: &std::path::Path,
-) -> Option<Vec<JoinHandle<()>>> {
+fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<JoinHandle<()>>> {
     let mut st = shared.mu.lock().expect("pool mutex");
     while st.init_remaining > 0 {
         st = shared.cv_done.wait(st).expect("pool mutex");
@@ -3258,16 +3050,15 @@ fn finish_init(
         for h in handles {
             let _ = h.join();
         }
-        let _ = std::fs::remove_dir_all(snap_dir);
         return None;
     }
-    let _ = std::fs::remove_dir_all(snap_dir);
     Some(handles)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::visit_lazy_values;
 
     fn interval(lo: i64, hi: i64) -> Value {
         Value::Lazy(LazySet::new(Lazy::Interval(lo, hi)))
@@ -3563,18 +3354,9 @@ mod tests {
         }
     }
 
+    /// A worker that panics as it starts fails the pool, which joins every peer first
     #[test]
-    fn finish_init_joins_peers_before_removing_snapshot_dir() {
-        let snap_dir = std::env::temp_dir().join(format!(
-            "warpspec_par_init_cleanup_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&snap_dir);
-        std::fs::create_dir_all(&snap_dir).expect("create temp snap_dir");
-        let root_file = snap_dir.join("Spec.tla");
-        std::fs::write(&root_file, "---- MODULE Spec ----\n====\n").expect("write root file");
-
+    fn finish_init_joins_peers_when_a_worker_panics() {
         let shared = Arc::new(Shared {
             mu: Mutex::new(PoolState {
                 epoch: 0,
@@ -3589,7 +3371,7 @@ mod tests {
             cv_done: Condvar::new(),
         });
 
-        let peer_saw_snap = Arc::new(AtomicBool::new(false));
+        let peer_done = Arc::new(AtomicBool::new(false));
         let peer_started = Arc::new(std::sync::Barrier::new(2));
 
         let shared_panic = Arc::clone(&shared);
@@ -3605,8 +3387,7 @@ mod tests {
 
         let shared_peer = Arc::clone(&shared);
         let barrier_peer = Arc::clone(&peer_started);
-        let saw = Arc::clone(&peer_saw_snap);
-        let root_for_peer = root_file.clone();
+        let done = Arc::clone(&peer_done);
         let h_peer = std::thread::spawn(move || {
             barrier_peer.wait();
             // Wait until the panicking worker's PanicGuard has woken finish_init.
@@ -3616,23 +3397,17 @@ mod tests {
                     st = shared_peer.cv_workers.wait(st).expect("pool mutex");
                 }
             }
-            // Give finish_init a chance to delete snap_dir early if it does not join first.
+            // a pool that returned before joining would miss this
             std::thread::sleep(Duration::from_millis(30));
-            if std::fs::read_to_string(&root_for_peer).is_ok() {
-                saw.store(true, Ordering::SeqCst);
-            }
+            done.store(true, Ordering::SeqCst);
             mark_init(&shared_peer, false);
         });
 
-        let out = finish_init(&shared, vec![h_panic, h_peer], &snap_dir);
+        let out = finish_init(&shared, vec![h_panic, h_peer]);
         assert!(out.is_none(), "init must fail when a worker panics");
         assert!(
-            peer_saw_snap.load(Ordering::SeqCst),
-            "snap_dir was removed before peer worker finished reading it"
-        );
-        assert!(
-            !snap_dir.exists(),
-            "snap_dir must still be removed after peer workers are joined"
+            peer_done.load(Ordering::SeqCst),
+            "the pool returned before its peer worker finished"
         );
     }
 

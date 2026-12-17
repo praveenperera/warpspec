@@ -17,7 +17,7 @@
 //! and is skipped
 
 use std::collections::{BTreeSet, HashMap};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::{self, DefKind, Expr, ExprKind, GeneralId, Ident, LetItem, OpOrExpr, PathKind};
 
@@ -619,7 +619,7 @@ fn sub_exprs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 impl Lowerer<'_> {
     /// The definitions of the selections the lowered modules write of `target`, in the
     /// order of their names; each resolves as SANY's `selectorToNode` does
-    pub(super) fn selections(&mut self, target: &Target<'_>) -> R<Vec<Rc<Def>>> {
+    pub(super) fn selections(&mut self, target: &Target<'_>) -> R<Vec<Arc<Def>>> {
         let mut out = Vec::new();
         for steps in self.selections.of_def(&target.name) {
             let Some(resolved) = resolve(target, &steps) else {
@@ -657,7 +657,7 @@ impl Lowerer<'_> {
                 body = self.let_wrap(items, body)?;
             }
             let (params, op_arity) = params.into_iter().unzip();
-            out.push(Rc::new(Def {
+            out.push(Arc::new(Def {
                 name: selection_name(&target.name, &steps),
                 params,
                 op_arity,

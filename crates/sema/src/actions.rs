@@ -41,7 +41,7 @@
 //! what a name stands for, SANY's level of an argument, and the values TLC computes while it
 //! splits.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{Ast, Bound, Def, UNBOUNDED};
 
@@ -118,7 +118,7 @@ pub trait ActionHost<'a> {
     ) -> Result<Self::Env, HostError<Self::Fault>>;
 
     /// `env` with the LET definitions `defs` in scope
-    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env;
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env;
 
     /// The scope `callee`'s body is read in when called with `args`: the callee's own scope
     /// ([`Callee::env`]) with each parameter bound to its argument's value
@@ -239,7 +239,7 @@ pub enum Step<'a, V, O> {
     /// Into the body of a label `L :: A`
     Label,
     /// Into the body of a LET with these definitions
-    Let(&'a [Rc<Def>]),
+    Let(&'a [Arc<Def>]),
     /// Into disjunct `index` of a disjunction of `of` disjuncts
     Disjunct { index: usize, of: usize },
     /// Into the body of a `\E`, under its `index`th binding: `values` holds one value per

@@ -12,18 +12,29 @@
 //! - [`level`]: the level of an expression under SANY's rules or TLC's bound
 //!   (`LevelSemantics`), one walk every engine shares.
 //! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
+//! - [`hir`]: the resolved program every engine reads (`Expr`, `ExprId`, `OpId`, `BuiltinId`),
+//!   with no evaluated value and no cache in it.
+//! - [`resolve`]: binds the lowered tree's names into [`hir`] once, when the spec loads.
+//! - [`plan`]: the resolved program and the cfg parts a check evaluates against it
+//!   (`ResolvedProgram`, `CheckPlan`), with TLC's startup order (`StartupOrder`).
+//! - [`scoped`]: the cfg's module-scoped replacements (`X <-[M] Y`) applied once to the lowered
+//!   modules, for every engine.
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
 
 pub mod actions;
 pub mod cfg;
 pub mod evaluation;
+pub mod hir;
 pub mod jvm;
 pub mod let_instance;
 pub mod level;
 pub mod liveness;
 pub mod order;
 pub mod overrides;
+pub mod plan;
+pub mod resolve;
+pub mod scoped;
 pub mod scopes;
 pub mod shadow;
 pub mod spec_processor;

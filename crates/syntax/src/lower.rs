@@ -46,7 +46,7 @@ mod rename;
 mod symbols;
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast;
 use crate::diag::{Diagnostic, Range};
@@ -147,7 +147,7 @@ pub enum Ast {
     /// `CASE p -> a [] ... [] OTHER -> o`
     Case(Vec<(Ast, Ast)>, Option<Box<Ast>>),
     /// `LET defs IN e`
-    Let(Vec<Rc<Def>>, Box<Ast>),
+    Let(Vec<Arc<Def>>, Box<Ast>),
     /// `LET I(p) == INSTANCE M WITH ... IN e`, expanded into a local [`Ast::Let`] when `M` loads
     LetInstance(Box<Instance>, Box<Ast>),
     /// `\A` (true) or `\E` (false) over the bounds
@@ -325,7 +325,7 @@ pub struct Module {
     /// The declared variables, in order
     pub variables: Vec<String>,
     /// The definitions, in order; a recursive function definition is two (see [`lower`])
-    pub defs: Vec<Rc<Def>>,
+    pub defs: Vec<Arc<Def>>,
     /// Source positions of appended INSTANCE copies, indexed by definition
     pub instance_order: Vec<Option<(usize, usize)>>,
     /// A parameter-free instance whose independent startup pass can draw before this module
@@ -602,7 +602,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
             let defs = defs
                 .iter()
                 .map(|d| {
-                    Rc::new(Def {
+                    Arc::new(Def {
                         name: d.name.clone(),
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
@@ -679,7 +679,7 @@ impl Module {
         &mut self,
         instance: usize,
         group: &[Module],
-        copies: &[Rc<Def>],
+        copies: &[Arc<Def>],
         prefix: &str,
     ) {
         // ModuleNode.processConstantDefns also processes parameter-free modules in
@@ -754,7 +754,7 @@ impl Module {
     }
 
     /// Operator definitions in TLC's startup evaluation order
-    pub fn startup_defs(&self) -> Vec<&Rc<Def>> {
+    pub fn startup_defs(&self) -> Vec<&Arc<Def>> {
         let mut defs: Vec<_> = self.defs.iter().enumerate().collect();
         if !self.instance_order.is_empty() {
             defs.retain(|(i, _)| !matches!(self.instance_order.get(*i), Some(None)));

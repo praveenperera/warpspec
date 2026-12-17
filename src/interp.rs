@@ -1319,10 +1319,14 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
+        // verifying a trace replays what the live run saw, so it reads the environment that
+        // run read and touches nothing else
         effects: if matches!(attempt, Attempt::VerifyTrace) {
-            None
+            warpspec_interp::RunEffects::Recorded(
+                warpspec_interp::CapturedInputs::process_environment(),
+            )
         } else {
-            Some(generator.effects.clone())
+            warpspec_interp::RunEffects::Live(generator.effects.clone())
         },
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
@@ -1509,12 +1513,16 @@ fn run(
     if verifying {
         let Ok(r) = res else { return Ok(None) };
         if r.draws != Draws::None
-            || !r.trace.as_ref().and_then(|t| t.recovery).is_some_and(|d| {
-                matches!(
-                    d.outcome(),
-                    warpspec_abi::trace_recovery::TraceRecoveryOutcome::Succeeded
-                )
-            })
+            || !r
+                .trace
+                .as_ref()
+                .and_then(|t| t.recovery.as_ref())
+                .is_some_and(|d| {
+                    matches!(
+                        d.decided.outcome(),
+                        warpspec_abi::trace_recovery::TraceRecoveryOutcome::Succeeded
+                    )
+                })
         {
             return Ok(None);
         }
@@ -1798,9 +1806,9 @@ fn run(
         search_prints,
     );
     pending.then_deadlocked = then_deadlocked;
-    let recovery = r.trace.as_ref().and_then(|t| t.recovery);
+    let recovery = r.trace.as_ref().and_then(|t| t.recovery.clone());
     if let Some(warpspec_abi::trace_recovery::TraceRecoveryOutcome::FailedLikeTlc(failure)) =
-        recovery.map(|d| d.outcome())
+        recovery.as_ref().map(|d| d.decided.outcome())
     {
         use crate::outcome::TraceRebuild;
         use warpspec_abi::trace_recovery::RecoveryFailureKind;
@@ -1816,7 +1824,12 @@ fn run(
                 ));
             }
         };
-        report.rebuild = Some(crate::report::Rebuild::of(kind));
+        let mut rebuild = crate::report::Rebuild::of(kind);
+        // the interpreter raised TLC's own error rebuilding the step
+        if let Some(message) = recovery.as_ref().and_then(|d| d.rebuild_error.clone()) {
+            rebuild.message = message;
+        }
+        report.rebuild = Some(rebuild);
     }
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states
@@ -1924,8 +1937,8 @@ fn emission(trace: &warpspec_interp::Trace, opts: &CheckOptions, distinct: u64) 
         _ => TraceDisplayPolicy::Full,
     };
     let past = opts.trace_limit.is_some_and(|limit| distinct > limit);
-    match trace.recovery {
-        Some(decided) => decided.emission_for(display, past),
+    match &trace.recovery {
+        Some(recovered) => recovered.decided.emission_for(display, past),
         None if opts.no_trace => TraceEmission::Suppressed,
         None if past => TraceEmission::LimitNotice,
         None => TraceEmission::Print {

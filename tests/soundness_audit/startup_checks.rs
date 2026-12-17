@@ -3,8 +3,10 @@
 //! or property is, even for a SPECIFICATION with no Next, where pruning every initial state
 //! would otherwise leave nothing to report
 
+use serde_json::json as value;
+
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Run, Tlc, arg, assert_report, check_every_run, write_spec};
 
 const SPEC: &str = r"---- MODULE Startup ----
 EXTENDS Integers
@@ -67,5 +69,113 @@ fn a_constant_false_constraint_is_refused_at_startup() {
                 }
             }
         }
+    }
+}
+
+/// A constant the cfg gives a value is that value, not text of the spec. TLC computes
+/// `Inv == C` under `C = 1` at startup and refuses the invariant (exit 151, TLC 2026.11.28),
+/// as it does `Inv == 1`
+#[test]
+fn an_invariant_naming_a_cfg_constant_is_computed_at_startup() {
+    let tla = "---- MODULE M ----\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == C\n====\n";
+    let cfg = "CONSTANT C = 1\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        assert_report(
+            &format!("{run:?}"),
+            code,
+            v,
+            &Tlc::Config("The invariant of Inv is equal to 1"),
+        );
+    }
+}
+
+/// `TLCExt!AssertError(err, e)` requires `err` to be a string literal where it is written,
+/// so a constant the cfg gives a string fails the ASSUME (exit 10, TLC 2026.11.28: "a
+/// non-string expression ... was used as the err of an AssertError(err, exp)"); the
+/// generator refuses AssertError, and the default backend gives tier 0's answer
+#[test]
+fn assert_error_refuses_a_cfg_string_as_its_message() {
+    let tla = "---- MODULE M ----\nEXTENDS TLCExt, Integers\nCONSTANT C\nVARIABLE x\n\
+               Init == x = 0\nNext == x' = x\nASSUME AssertError(C, 1 \\div 0)\n====\n";
+    let cfg = "CONSTANT C = \"boom\"\nINIT Init\nNEXT Next\n";
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        let at = format!("{run:?}: {v}");
+        match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => {
+                assert_eq!(code, Some(10), "{at}");
+                assert_eq!(v["error"]["kind"], "assumption", "{at}");
+            }
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                assert_report(&format!("{run:?}"), code, v, &Tlc::Refused);
+            }
+        }
+    }
+}
+
+/// A spec whose cfg substitutes `Bad`, a definition whose computation fails, for the
+/// constant `N`, with `Init` written by the caller
+fn failing_substitution(bad: &str, init: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT N\nVARIABLE x\n\
+         Bad == PrintT(\"bad\") /\\ {bad} \\div 0 = 1\nInit == {init}\n\
+         Next == x' = (x + 1) % 2\n====\n"
+    )
+}
+
+const FAILING_SUBSTITUTION_CFG: &str = "CONSTANT N <- Bad\nINIT Init\nNEXT Next\n";
+
+/// TLC computes a cfg substitution's definition as it reads the cfg and, for a body of
+/// constant level, drops an error there and keeps no value, so an unused `N <- Bad` passes
+/// (2 distinct, 3 generated, depth 2, with `"bad"` printed for the substitution and again for
+/// `Bad`'s own definition), and a use raises the error in Init (exit 75, with `"bad"` printed
+/// four times, TLC 2026.11.28). The generator does not print what a definition prints at
+/// startup and says so in its notes, so its runs, and a warm default run reusing its model,
+/// check the counts alone
+#[test]
+fn a_failing_constant_level_substitution_fails_only_where_it_is_used() {
+    let unused = failing_substitution("1", "x = 0");
+    for (run, code, v) in check_every_run(&unused, FAILING_SUBSTITUTION_CFG, &[], &[]) {
+        let at = format!("{run:?}");
+        let v = assert_report(&at, code, v, &Tlc::Passed((2, 3, 2)));
+        match run {
+            Run::Interp | Run::AutoCold => {
+                assert_eq!(v["prints"], value!(["\"bad\"", "\"bad\""]), "{at}: {v}");
+            }
+            Run::AutoWarm | Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {}
+        }
+    }
+    let used = failing_substitution("1", "x = 0 /\\ N");
+    for (run, code, v) in check_every_run(&used, FAILING_SUBSTITUTION_CFG, &[], &[]) {
+        let at = format!("{run:?}");
+        let v = assert_report(&at, code, v, &Tlc::InitEvaluation);
+        assert_eq!(
+            v["prints"],
+            value!(["\"bad\"", "\"bad\"", "\"bad\"", "\"bad\""]),
+            "{at}: {v}"
+        );
+    }
+}
+
+/// For a body above constant level TLC stops as it reads the cfg instead ("The configuration
+/// file substitutes constant N with non-constant Bad", exit 151, TLC 2026.11.28): the
+/// generator stops there too, and the interpreter refuses a substitution reading the state
+#[test]
+fn a_failing_state_level_substitution_stops_the_check() {
+    let tla = failing_substitution("x", "x = 0");
+    for (run, code, v) in check_every_run(&tla, FAILING_SUBSTITUTION_CFG, &[], &[]) {
+        let at = format!("{run:?}: {v}");
+        match run {
+            Run::Interp => assert_report(&at, code, v, &Tlc::Refused),
+            Run::AutoCold
+            | Run::AutoWarm
+            | Run::Jit
+            | Run::JitCompact
+            | Run::JitSpill
+            | Run::Rustc => {
+                assert_eq!(code, Some(151), "{at}");
+                assert_eq!(v["error"]["kind"], "config", "{at}");
+                v
+            }
+        };
     }
 }

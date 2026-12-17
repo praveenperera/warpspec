@@ -1166,6 +1166,59 @@ pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> I
     InitPropCheck::Holds
 }
 
+/// How a check ended, as far as TLC's post-search finalizers (`ALIAS` witness, the cfg's
+/// POSTCONDITIONs and `_POSSIBLE` predicates, `-dumpTrace`) are concerned
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckEnd {
+    /// The search finished, or stopped at a violated invariant or safety property, or at a
+    /// deadlock
+    Answered,
+    /// Init left a variable unassigned
+    InitIncomplete,
+    /// Evaluation raised an error TLC raises too
+    Raised {
+        /// TLC raised it computing a successor before Next generated it, so a state that
+        /// generated none before it is one TLC checks for a deadlock too
+        before_deadlock: bool,
+        /// The state whose expansion raised generated no successor, with deadlock checking
+        then_deadlocked: bool,
+    },
+    /// A temporal property's lasso
+    LivenessViolated,
+    /// The check ended with no answer TLC finalizes: a failed postcondition, an encoding
+    /// limit, a stop, a build or a pause
+    Unanswered,
+}
+
+/// Whether TLC runs its post-search finalizers once a check in `mode` ends with `end`.
+/// `-continue` reads this for the failure it stops at, as it would without `-continue`
+pub fn finalizers_follow(mode: CheckMode, end: CheckEnd) -> bool {
+    let exhaustive = match mode {
+        CheckMode::Bfs | CheckMode::Continue => true,
+        CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate => false,
+        // warpspec's own trace conformance has no TLC finalizers to match
+        CheckMode::Conform => return false,
+    };
+    match end {
+        CheckEnd::Answered => true,
+        // TLC's `doPostCondition` runs after an incomplete initial state too
+        CheckEnd::InitIncomplete => exhaustive,
+        // `Worker.run` checks a state whose expansion raised before Next generated any
+        // successor for a deadlock, and its `doPostCondition` runs them even though the
+        // search already stopped on the error
+        CheckEnd::Raised {
+            before_deadlock,
+            then_deadlocked,
+        } => exhaustive && before_deadlock && then_deadlocked,
+        // the simulator checks them after each behavior's liveness, and the breadth-first
+        // search once its liveness check fails; TLC's depth-first one is not known to
+        CheckEnd::LivenessViolated => {
+            exhaustive || matches!(mode, CheckMode::Simulate | CheckMode::Generate)
+        }
+        CheckEnd::Unanswered => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec::Vec;

@@ -20,6 +20,7 @@
 //! some other way, and the CLI then stops rather than print the state's variables
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{Value as JsonValue, json};
 use warpspec_syntax::lower::{Ast, Def};
@@ -32,7 +33,7 @@ use crate::univ::Value;
 /// The cfg's VIEW, as `-view` prints a state through it
 pub struct View {
     name: String,
-    def: Rc<Def>,
+    def: Arc<Def>,
     /// The body's parameters as TLC orders them for the lines it prints: the variables in
     /// their order, after the other parameters, which share one place, which one of them
     /// takes when there are several being unknown (`Err` with them)
@@ -48,7 +49,7 @@ impl View {
 
     /// The VIEW `name`, whose definition as its module wrote it is `def`, with SANY's
     /// parameters of its body `all_params`; `vars` are the spec's variables in order
-    pub fn new(name: &str, def: Rc<Def>, all_params: &[String], vars: &[String]) -> Self {
+    pub fn new(name: &str, def: Arc<Def>, all_params: &[String], vars: &[String]) -> Self {
         // TLC sorts them in a set ordered by each name's variable index, which is -1 for any
         // other name, so the set keeps one of those, the first its hash set yields
         let mut ranked: Vec<(Option<usize>, &String)> = all_params
@@ -210,9 +211,9 @@ fn def_body<'a>(g: &Gen<'a>, name: &str) -> Option<&'a Ast> {
 /// in `scope`, and the definitions it sees: its parameters stand for the arguments, each
 /// read where the definitions before it are, as a LET's are. None for one that takes an
 /// operator, or where binding a parameter would capture a name a later argument reads
-fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Vec<Rc<Def>>)> {
+fn applied(g: &Gen, scope: &[Arc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Vec<Arc<Def>>)> {
     // a LET's own definitions shadow the module's, and see the LET's earlier ones
-    let (d, mut inner): (&Def, Vec<Rc<Def>>) = match scope.iter().rev().position(|d| d.name == n) {
+    let (d, mut inner): (&Def, Vec<Arc<Def>>) = match scope.iter().rev().position(|d| d.name == n) {
         Some(back) => {
             let at = scope.len() - 1 - back;
             (&scope[at], scope[..at].to_vec())
@@ -238,7 +239,7 @@ fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Ve
             [] => a.clone(),
             _ => Ast::Let(scope.to_vec(), Box::new(a.clone())),
         };
-        inner.push(Rc::new(Def {
+        inner.push(Arc::new(Def {
             name: p.clone(),
             params: Vec::new(),
             op_arity: Vec::new(),
@@ -253,7 +254,7 @@ fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Ve
 
 /// The definition `n` in `scope`, the innermost, with the definitions before it, which its
 /// body sees, as a LET's definition does not see itself or those after it
-fn before<'s>(scope: &'s [Rc<Def>], n: &str) -> Option<(&'s Def, &'s [Rc<Def>])> {
+fn before<'s>(scope: &'s [Arc<Def>], n: &str) -> Option<(&'s Def, &'s [Arc<Def>])> {
     let at = scope.iter().rposition(|d| d.name == n)?;
     Some((&scope[at], &scope[..at]))
 }
@@ -284,11 +285,11 @@ struct Printer<'g, 'a> {
 impl Printer<'_, '_> {
     /// The expression of element `i` of the tuple `body` builds, when it builds one, through
     /// the definitions, LETs and branches TLC evaluated, and the definitions it sees
-    fn element(&self, body: &Ast, i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+    fn element(&self, body: &Ast, i: usize) -> Option<(Ast, Vec<Arc<Def>>)> {
         self.element_in(body, &[], i)
     }
 
-    fn element_in(&self, body: &Ast, scope: &[Rc<Def>], i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+    fn element_in(&self, body: &Ast, scope: &[Arc<Def>], i: usize) -> Option<(Ast, Vec<Arc<Def>>)> {
         let (mut body, mut scope) = (body.clone(), scope.to_vec());
         for _ in 0..PRINT_DEPTH {
             (body, scope) = match &body {
@@ -328,11 +329,11 @@ impl Printer<'_, '_> {
     /// Whether `body` evaluates to a TLC `TupleValue` (as opposed to a function value whose
     /// domain happens to be `1..n`, which TLC prints whole rather than per-parameter under
     /// `-view`), through definitions, LETs and branches; `None` when indeterminate
-    fn is_tuple(&self, body: &Ast, scope: &[Rc<Def>], depth: usize) -> Option<bool> {
+    fn is_tuple(&self, body: &Ast, scope: &[Arc<Def>], depth: usize) -> Option<bool> {
         if depth > PRINT_DEPTH {
             return None;
         }
-        let next = |b: &Ast, sc: &[Rc<Def>]| self.is_tuple(b, sc, depth + 1);
+        let next = |b: &Ast, sc: &[Arc<Def>]| self.is_tuple(b, sc, depth + 1);
         match body {
             Ast::Tuple(_) | Ast::Bin("\\o" | "\\circ", ..) => Some(true),
             Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => Some(false),
@@ -368,7 +369,7 @@ impl Printer<'_, '_> {
                 },
             },
             Ast::Let(defs, b) => {
-                let inner: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
+                let inner: Vec<Arc<Def>> = scope.iter().chain(defs).cloned().collect();
                 next(b, &inner)
             }
             Ast::If(c, t, e) => match self.holds(scope, c)? {
@@ -394,7 +395,7 @@ impl Printer<'_, '_> {
 
     /// Whether every element of set expression `set` is a TLC `TupleValue` (`Some(true)`) or
     /// a non-tuple function value (`Some(false)`)
-    fn set_elements_are_tuples(&self, set: &Ast, scope: &[Rc<Def>], depth: usize) -> Option<bool> {
+    fn set_elements_are_tuples(&self, set: &Ast, scope: &[Arc<Def>], depth: usize) -> Option<bool> {
         if depth > PRINT_DEPTH {
             return None;
         }
@@ -430,7 +431,7 @@ impl Printer<'_, '_> {
     /// branches TLC evaluated, a state variable's value prints normalized, and anything else
     /// prints normalized when that is TLC's text whatever order TLC built it in. None where
     /// TLC's text is not known. `scope` holds the LET definitions `body` sees
-    fn printed(&self, body: &Ast, scope: &[Rc<Def>], v: &Value, depth: usize) -> Option<String> {
+    fn printed(&self, body: &Ast, scope: &[Arc<Def>], v: &Value, depth: usize) -> Option<String> {
         if depth > PRINT_DEPTH {
             return normalized(v);
         }
@@ -458,7 +459,7 @@ impl Printer<'_, '_> {
                 None => normalized(v),
             },
             (Ast::Let(defs, b), _) => {
-                let scope: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
+                let scope: Vec<Arc<Def>> = scope.iter().chain(defs).cloned().collect();
                 self.printed(b, &scope, v, depth + 1)
             }
             (Ast::If(c, t, e), _) => match self.holds(scope, c) {
@@ -500,7 +501,7 @@ impl Printer<'_, '_> {
 
     /// The value of the condition `c` over the state, which sees the LET definitions
     /// `scope`; None when it is not a Boolean the state gives
-    fn holds(&self, scope: &[Rc<Def>], c: &Ast) -> Option<bool> {
+    fn holds(&self, scope: &[Arc<Def>], c: &Ast) -> Option<bool> {
         let e = match scope {
             [] => c.clone(),
             _ => Ast::Let(scope.to_vec(), Box::new(c.clone())),

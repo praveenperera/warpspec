@@ -1431,7 +1431,13 @@ mod tests {
             deadline: Cell::new(None),
             cancel: None,
         };
-        let m = Machine::with_limits(&prog, cutoff, MemoryLimit::default(), 8 * 1024 * 1024);
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            cutoff,
+            MemoryLimit::default(),
+            8 * 1024 * 1024,
+        );
         let tableau = Tableau {
             nodes: vec![TNode {
                 init: true,

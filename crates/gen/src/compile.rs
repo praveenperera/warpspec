@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use ty::{Edge, Layout, Promotion, Reach, Ty, Widening};
 use univ::Value;
 use warpspec_lir::ir::BinOp;
@@ -121,7 +122,7 @@ const MIN_RESTAGES: usize = 4;
 /// `"line a, col b to line c, col d of module M"` string using the parsed AST modules
 fn locate_ast(
     modules: &[Module],
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     parsed: &HashMap<String, Rc<warpspec_syntax::ast::Module>>,
     target: *const Ast,
 ) -> Option<String> {

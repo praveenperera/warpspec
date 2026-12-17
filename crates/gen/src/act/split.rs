@@ -7,6 +7,7 @@ use crate::univ::{Fault, R, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_sema::actions::{self, ActionHost, Body, Callee, HostError, Lookup, Written};
 use warpspec_syntax::lower::{Ast, Bound, Def, strip_hygiene_suffix};
 
@@ -230,7 +231,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
             .bind_action_member(env, b, xs[i].clone())
             .map_err(fault)
     }
-    fn bind_let(&self, env: &Env<'a>, ds: &'a [Rc<Def>]) -> Env<'a> {
+    fn bind_let(&self, env: &Env<'a>, ds: &'a [Arc<Def>]) -> Env<'a> {
         self.g.bind_action_let(env, ds)
     }
     fn bind_args(&self, c: &Callee<'a, Env<'a>, String>, args: &[Self::Value]) -> Env<'a> {

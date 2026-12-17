@@ -6,7 +6,7 @@
 //! what it evaluates once: at startup, as a constant part of a PROPERTY, or as an IF's guard
 //! in one. [`Levels`] answers either for a formula read in a scope of the evaluator's
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_sema::level::{
     AstHost, AstLevelContext, AstNode, Global, JavaOp, LevelWalk, LexScope, Resolved, ast_level,
@@ -246,7 +246,7 @@ impl<'a> AstLevelContext<'a> for Levels<'_, 'a> {
         self.resolve_in(n, args, env, sem, Names::Replaced)
     }
 
-    fn bind_let(&self, env: &Scope<'a>, defs: &'a [Rc<Def>]) -> Scope<'a> {
+    fn bind_let(&self, env: &Scope<'a>, defs: &'a [Arc<Def>]) -> Scope<'a> {
         env.bind_let(defs)
     }
 }
@@ -264,7 +264,7 @@ impl<'a> AstLevelContext<'a> for DeclaredLevels<'_, 'a> {
         Levels(self.0).resolve_in(n, args, env, sem, Names::Declared)
     }
 
-    fn bind_let(&self, env: &Scope<'a>, defs: &'a [Rc<Def>]) -> Scope<'a> {
+    fn bind_let(&self, env: &Scope<'a>, defs: &'a [Arc<Def>]) -> Scope<'a> {
         env.bind_let(defs)
     }
 }

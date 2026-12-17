@@ -2270,6 +2270,30 @@ Inv == L = 1
         };
     }
     if rng.chance(1, 16) {
+        // TLC drops a failure computing a constant-level substitution at startup and keeps
+        // no value, so the error is raised only where C is used
+        let used = rng.chance(1, 2);
+        features.insert(if used {
+            "failing_substitution_used"
+        } else {
+            "failing_substitution_unused"
+        });
+        let init = if used { r"x = 0 /\ C" } else { "x = 0" };
+        let body = format!(
+            r#"CONSTANTS C
+VARIABLE x
+D == PrintT("d") /\ 1 \div 0 = 1
+Init == {init}
+Next == x' = (x + 1) % 2
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&["C <- D".into()], &[], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 16) {
         // reusing D's startup value instead of running C leaves 2 in the register
         let (key, feature) = *rng.pick(&[
             ("1", "numeric_substitution"),
@@ -3628,6 +3652,8 @@ mod tests {
                     "named_init_branches",
                     "numeric_substitution",
                     "named_substitution",
+                    "failing_substitution_used",
+                    "failing_substitution_unused",
                     "quit_before_late",
                     "no_quit_before_late",
                     "early_then_quit",

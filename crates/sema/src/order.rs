@@ -18,17 +18,28 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 static NEXT_INTERNER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The key and value pairs that IOUtils interns in System.getenv iteration order
+/// The key and value pairs that IOUtils interns in System.getenv iteration order, for this
+/// process's environment. Only the compiler reads the host here; the interpreter reads the
+/// environment through its host adapter and orders it with [`io_environment_of`]
 pub fn io_environment(
     overrides: &[(String, Option<String>)],
 ) -> Result<Vec<(String, String)>, String> {
-    let mut vars = std::env::vars_os()
+    let vars = std::env::vars_os()
         .map(|(k, v)| {
             let utf8 =
                 |s: std::ffi::OsString| s.into_string().map_err(|_| "non-UTF-8 environment entry");
             Ok((utf8(k)?, utf8(v)?))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    io_environment_of(vars, overrides)
+}
+
+/// The key and value pairs that IOUtils interns in System.getenv iteration order, for the
+/// environment `vars` in the order the process holds them, with `overrides` applied
+pub fn io_environment_of(
+    mut vars: Vec<(String, String)>,
+    overrides: &[(String, Option<String>)],
+) -> Result<Vec<(String, String)>, String> {
     for (key, value) in overrides {
         match (vars.iter().position(|(k, _)| k == key), value) {
             (Some(i), Some(v)) => vars[i].1.clone_from(v),

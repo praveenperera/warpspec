@@ -1,0 +1,306 @@
+//! The one part of the interpreter that touches the host it runs on: the process environment,
+//! the file system and child processes
+//!
+//! Evaluation reaches the host only through a [`HostServices`], and only a machine holding a
+//! [`crate::Live`] authority has one ([`crate::capability::Authority::host`]), whose
+//! [`HostReads`] read it without changing it. A machine with [`crate::NoEffects`] or
+//! [`crate::Recorded`] has no reference to either, so no evaluation it runs, lazy IOUtils
+//! initialization included, can read the environment, a file or a process: a recorded one reads
+//! only the inputs its caller supplied. Writes and processes go through the run owner's
+//! [`warpspec_abi::effect_gate::EffectGate`], which grants each permit before the operation
+//! runs
+//!
+//! `tests/host_boundary.rs` keeps every other module of the crate free of direct host access
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
+use warpspec_tlc_value::file::{FileWas, Identity};
+
+use crate::java::{EffectObserver, StartupWrite};
+
+warpspec_abi::effect_io!();
+
+pub(crate) use effect_io::WriteMode;
+
+/// The host a live run reaches, through the owner of its effect gate
+#[derive(Debug)]
+pub(crate) struct HostServices {
+    owner: Arc<dyn EffectObserver>,
+    reads: HostReads,
+}
+
+/// Reads of the host that change nothing in it, the environment and the file system, which
+/// only a live run's [`HostServices`] holds
+#[derive(Debug)]
+pub(crate) struct HostReads(());
+
+/// What a process the host ran gave back
+pub(crate) struct ProcessOutput {
+    /// Its exit value as Java's `Process.waitFor` gives it
+    pub(crate) exit: i64,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// One write the gate granted: the host it happens on and the permit for it, which writing
+/// consumes, so a grant writes once
+pub(crate) struct GrantedWrite<'w> {
+    host: &'w HostServices,
+    permit: WorldWritePermit<'w>,
+}
+
+impl<'w> GrantedWrite<'w> {
+    /// The host the write happens on, for what it reads before writing
+    pub(crate) fn host(&self) -> &'w HostServices {
+        self.host
+    }
+
+    /// Writes `data` to `p` as `mode` says
+    pub(crate) fn write_bytes(
+        self,
+        p: &Path,
+        data: &[u8],
+        mode: WriteMode,
+        create_parents: bool,
+    ) -> std::io::Result<()> {
+        effect_io::write_with_options(self.permit, p, data, mode, create_parents)
+    }
+}
+
+impl HostServices {
+    /// The host `owner`'s gate accounts for
+    pub(crate) fn new(owner: Arc<dyn EffectObserver>) -> Self {
+        HostServices {
+            owner,
+            reads: HostReads(()),
+        }
+    }
+
+    /// What this host reads without changing anything
+    pub(crate) fn reads(&self) -> &HostReads {
+        &self.reads
+    }
+
+    /// Accounts for `event` with the run's gate before it happens
+    pub(crate) fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
+        self.owner.record(event, startup)
+    }
+
+    /// Prints `line` to `output` through the run's gate
+    pub(crate) fn print(
+        &self,
+        startup: bool,
+        output: &mut Vec<Vec<String>>,
+        line: Vec<String>,
+    ) -> Result<(), String> {
+        self.owner.print(startup, output, line)
+    }
+
+    /// Whether an earlier run of the same check already performed a startup write to `p`
+    pub(crate) fn startup_write(&self, p: &Path) -> StartupWrite {
+        self.owner.startup_write(p)
+    }
+
+    /// Runs `apply` with the gate's grant to write `p`, which the write itself consumes
+    pub(crate) fn write(
+        &self,
+        p: &Path,
+        apply: &mut dyn FnMut(GrantedWrite<'_>),
+    ) -> Result<(), String> {
+        self.owner
+            .write(p, &mut |permit| apply(GrantedWrite { host: self, permit }))
+    }
+
+    /// Whether this user may not open file `p` to write, which Java fails on
+    pub(crate) fn write_denied(&self, p: &Path) -> bool {
+        self.probe_write(p)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+
+    /// Whether `p` may be opened to write, without creating, truncating or keeping it
+    pub(crate) fn probe_write(&self, p: &Path) -> std::io::Result<()> {
+        effect_io::probe_write(p)
+    }
+
+    /// The program Java's launcher runs for `name`: a name with a slash as it is, any other
+    /// the first executable file of that name on this process's `PATH`, not the one the
+    /// command's environment sets; None where there is none
+    pub(crate) fn program(&self, name: &str) -> Option<PathBuf> {
+        if name.contains('/') {
+            return Some(PathBuf::from(name));
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            // an empty entry is the working directory
+            let f = if dir.as_os_str().is_empty() {
+                PathBuf::from(name)
+            } else {
+                dir.join(name)
+            };
+            if std::fs::metadata(&f).is_ok_and(|m| executable(&m)) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// Runs `program` with `args` in the working directory, with the environment plus `env`,
+    /// holding the gate's process permit, calling `granted` once the gate grants it; `Err`
+    /// from the gate where it refuses, and the inner `Err` where the program did not start
+    pub(crate) fn run(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        env: &[(OsString, Option<OsString>)],
+        granted: &mut dyn FnMut(),
+    ) -> Result<std::io::Result<ProcessOutput>, String> {
+        let mut result = None;
+        self.owner.process(&mut |permit: ProcessPermit<'_>| {
+            granted();
+            result = Some(effect_io::process(
+                permit,
+                effect_io::Process {
+                    program,
+                    args,
+                    env,
+                    cwd: None,
+                },
+            ));
+        })?;
+        let out = result.ok_or_else(|| "missing process permit".to_string())?;
+        Ok(out.map(|o| ProcessOutput {
+            exit: exit_value(&o.status),
+            stdout: o.stdout,
+            stderr: o.stderr,
+        }))
+    }
+}
+
+impl HostReads {
+    /// The value of the environment variable `name`, none where it is unset
+    pub(crate) fn env_var(&self, name: &str) -> Option<String> {
+        std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+    }
+
+    /// Every environment variable, in the order the process holds them, `Err` where one is
+    /// not UTF-8
+    pub(crate) fn environment(&self) -> Result<Vec<(String, String)>, String> {
+        process_environment()
+    }
+
+    /// What file `p` holds on disk now
+    pub(crate) fn file_was(&self, p: &Path) -> FileWas {
+        if p.is_dir() {
+            return FileWas::Dir;
+        }
+        match std::fs::read(p) {
+            Ok(b) => FileWas::Bytes(b),
+            // a name under a file is missing too, as Java's `File.exists` finds it
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                FileWas::Missing
+            }
+            Err(e) => FileWas::Unreadable(e.to_string()),
+        }
+    }
+
+    /// The identity of the file `p` names, which no lookup creates
+    pub(crate) fn identity(&self, p: &Path) -> Identity {
+        Identity::lookup(p)
+    }
+
+    /// Whether `p` leads to something other than a file or a directory: a pipe, socket or
+    /// device, whose read takes what it gives from every later reader
+    pub(crate) fn is_special(&self, p: &Path) -> bool {
+        std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir())
+    }
+
+    /// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it leads
+    /// nowhere
+    pub(crate) fn is_link(&self, p: &Path) -> bool {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// Whether `p` is a directory
+    pub(crate) fn is_dir(&self, p: &Path) -> bool {
+        p.is_dir()
+    }
+
+    /// `p` against the working directory
+    pub(crate) fn absolute(&self, p: &Path) -> PathBuf {
+        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+    }
+
+    /// `p` spelled canonically, links followed
+    pub(crate) fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+        p.canonicalize()
+    }
+
+    /// `p` with the part of it that exists spelled canonically, links followed
+    pub(crate) fn on_disk(&self, p: &Path) -> PathBuf {
+        let mut base = p.to_path_buf();
+        let mut rest = Vec::new();
+        loop {
+            if let Ok(mut c) = base.canonicalize() {
+                for r in rest.iter().rev() {
+                    c.push(r);
+                }
+                return c;
+            }
+            match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
+                (Some(f), Some(up)) => {
+                    rest.push(f);
+                    base = up.to_path_buf();
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    }
+}
+
+/// Whether a file Java's launcher finds on `PATH` is one it runs: a file with an execute bit
+#[cfg(unix)]
+fn executable(m: &std::fs::Metadata) -> bool {
+    m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+}
+
+/// Whether a file Java's launcher finds on `PATH` is one it runs, which elsewhere than Unix
+/// the process operators refuse before they look
+#[cfg(not(unix))]
+fn executable(m: &std::fs::Metadata) -> bool {
+    m.is_file()
+}
+
+/// The exit value Java's `Process.waitFor` gives
+fn exit_value(s: &std::process::ExitStatus) -> i64 {
+    if let Some(c) = s.code() {
+        return c as i64;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(sig) = s.signal() {
+            return 128 + sig as i64;
+        }
+    }
+    -1
+}
+
+/// Every environment variable of this process, in the order it holds them, `Err` where one is
+/// not UTF-8
+pub(crate) fn process_environment() -> Result<Vec<(String, String)>, String> {
+    std::env::vars_os()
+        .map(|(k, v)| {
+            let utf8 = |s: OsString| s.into_string().map_err(|_| "non-UTF-8 environment entry");
+            Ok((utf8(k)?, utf8(v)?))
+        })
+        .collect()
+}

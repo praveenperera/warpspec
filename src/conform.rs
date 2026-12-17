@@ -375,7 +375,7 @@ fn run_interp(
             .lock()
             .first(warpspec_abi::effect_gate::FirstOwner::Tier0)?;
     }
-    let effects: warpspec_interp::EffectPolicy = Some(generator.effects.clone());
+    let effects = warpspec_interp::RunEffects::Live(generator.effects.clone());
     let iopts = warpspec_interp::Options {
         counterexample: false,
         lib_first: opts.generator.lib_first.clone(),

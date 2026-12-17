@@ -2,7 +2,7 @@
 //! a meaning their TLA+ definitions do not have
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_modules::source;
 use warpspec_sema::overrides::{
@@ -250,7 +250,7 @@ pub fn java_differs_in(
 pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
     for d in &mut m.defs {
         if differs.contains(&d.name.as_str()) {
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
@@ -596,7 +596,7 @@ pub fn lower_overrides(m: &mut Module) {
         } else {
             continue;
         };
-        *d = Rc::new(Def {
+        *d = Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -629,7 +629,7 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
                     && (id.direct() || uses.builtin_text.contains(&om))
             });
         if java {
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
@@ -675,7 +675,7 @@ pub(crate) fn lower_let_overrides(m: &mut Module, uses: &Uses) {
         } else {
             continue;
         };
-        *d = Rc::new(Def {
+        *d = Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),

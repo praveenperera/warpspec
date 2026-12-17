@@ -2,15 +2,23 @@
 //! with no code generation and no compiler, as TLC would
 //!
 //! It reads the spec with [`warpspec_syntax`] (SANY's checks, the lowered expression tree and
-//! TLC's cfg), resolves every name once, and searches breadth first, counting, ranking and
-//! printing what it finds as warpspec's CPU runner does. Values are compact (integers,
-//! Booleans, strings and model values inline; sets, sequences, records and functions shared
-//! behind `Rc`), ordered as TLC orders them, and hashed structurally.
+//! TLC's cfg), resolves every name once into [`warpspec_sema::hir`], and searches breadth
+//! first, counting, ranking and printing what it finds as warpspec's CPU runner does. Values
+//! are compact (integers, Booleans, strings and model values inline; sets, sequences, records
+//! and functions shared behind `Rc`), ordered as TLC orders them, and hashed structurally.
 //!
 //! Soundness comes first: whatever the interpreter does not evaluate as TLC does stops the
 //! check with [`Stop::Unsupported`] instead of a guess, so a caller can hand the spec to
 //! another engine. A search that grows past its [`Limits`] stops with [`Stop::Limit`], and
 //! one that would pass the memory they let it hold with [`Stop::Memory`]
+//!
+//! [`startup`] runs TLC's startup once and hands the run's own machine on as a [`ReadyRun`],
+//! a [`ReferenceMachine`] in its first phase, branded by its [`RunIdentity`]: it searches,
+//! then finishes with TLC's finalizers (the ALIAS on the printed trace, the counterexample a
+//! POSTCONDITION reads, the POSTCONDITIONs) into a [`FinalReport`]. What startup left is also
+//! frozen into a [`StartupSnapshot`] for other threads and a compiler, or declined
+//! ([`CompileDecline`]). A run's grant ([`NoEffects`], [`Recorded`] or [`LiveEffects`])
+//! decides its effects for its whole life
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -23,16 +31,18 @@
 mod action;
 mod builtins;
 mod bundled;
+mod capability;
 mod cbor;
 mod check;
-mod compile;
 mod conform;
 mod diag;
 mod early;
 mod error;
 mod eval;
+mod execution;
+mod finalize;
+mod host;
 use warpspec_tlc_value::formats;
-mod ir;
 mod java;
 mod level;
 mod list;
@@ -40,16 +50,24 @@ mod live;
 mod load;
 mod memory;
 mod par;
+mod render;
+mod run;
 mod simulate;
+mod snapshot;
+mod startup;
 mod tlc_bin;
 mod value;
 
 use std::path::{Path, PathBuf};
 
+pub use capability::{
+    Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunEffects, RunGrant,
+};
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
     Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
-    PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
+    Verdict,
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
@@ -57,9 +75,17 @@ pub use diag::{
     DumpOption, DumpReport,
 };
 pub use eval::Draws;
-pub use java::{EffectObserver, EffectPolicy, PendingWrites, StartupWrite};
+pub use finalize::{DisplayRow, Finalized, PostconditionOutcome, Postconditions};
+pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
+pub use render::ShownState;
+pub use run::{
+    FinalReport, Lookup, LookupRequirement, MachineRegisters, MachineSeenStates, Phase, Ready,
+    ReadyRun, ReferenceMachine, RunIdentity, Searched, SearchedRun, StartupOutcome, StartupReport,
+    UnusedProof, VerifiedSearchExit, startup,
+};
 pub use simulate::{SimOptions, SimReport, SimStats};
+pub use snapshot::{CompileDecline, CompilerInput, RunConfig, StartupOutput, StartupSnapshot};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_tlc_value::draw::DrawRecord;
@@ -109,7 +135,8 @@ pub fn check_with_progress<F: FnMut(Progress)>(
         .stack_size(stack)
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Bfs)?;
-            let result = check::run(&prog, limits, stack, start);
+            let host = capability::RunHost::of(opts.effects.clone());
+            let result = check::run(&prog, host.authority(), limits, stack, start);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
         });
@@ -156,9 +183,16 @@ pub fn simulate(
         .name("warpspec-interp-sim".into())
         .stack_size(stack)
         .spawn(move || {
-            let mut prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
-            prog.simulation_seed = Some(sim.startup_seed);
-            let result = simulate::run(&prog, &sim, limits, stack);
+            let prog = load::load(
+                &spec,
+                &cfg,
+                &opts,
+                load::LoadMode::Simulate {
+                    seed: Some(sim.startup_seed),
+                },
+            )?;
+            let host = capability::RunHost::of(opts.effects.clone());
+            let result = simulate::run(&prog, host.authority(), &sim, limits, stack);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
         });
@@ -207,7 +241,8 @@ pub fn conform(
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Conform)
                 .map_err(ConformStop::Stop)?;
-            let result = conform::run(&prog, &conform, limits, stack);
+            let host = capability::RunHost::of(opts.effects.clone());
+            let result = conform::run(&prog, host.authority(), &conform, limits, stack);
             prog.interner
                 .check_order()
                 .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;

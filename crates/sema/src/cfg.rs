@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::cfg::{self as syntax, Config, Constant, Name};
 use warpspec_syntax::lower::{Ast, Def, Module};
@@ -363,7 +363,7 @@ pub fn install_table(modules: &mut [Module], t: &Table) -> Result<String, CfgErr
     let name = table_name(&t.name);
     let params: Vec<String> = (1..=t.arity).map(|i| format!("p{i}")).collect();
     let args = params.iter().cloned().map(Ast::Ident).collect();
-    md.defs.push(Rc::new(Def {
+    md.defs.push(Arc::new(Def {
         name: format!("{name}()"),
         op_arity: vec![0; t.arity],
         params,
@@ -396,7 +396,7 @@ pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option
     let md = &mut modules[at];
     let name = table_name(y);
     if !md.defs.iter().any(|d| d.name == name) {
-        md.defs.push(Rc::new(Def {
+        md.defs.push(Arc::new(Def {
             name: name.clone(),
             op_arity: vec![],
             params: vec![],

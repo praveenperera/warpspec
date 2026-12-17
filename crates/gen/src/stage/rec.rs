@@ -64,7 +64,7 @@ pub(super) enum Part<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Wrap<'a> {
     /// `LET defs IN ..`
-    Let(&'a [Rc<Def>]),
+    Let(&'a [Arc<Def>]),
     /// `CASE c -> ..` with one arm and no OTHER, as a recursive function's body tests its
     /// argument is in its domain: where `c` is false TLC fails
     Guard(&'a Ast),

@@ -2122,3 +2122,43 @@ After == PrintT(<<"AFTER", TLCGet("level")>>)
         assert!(!dir.path().join(dump).exists(), "{b}: {text}");
     }
 }
+
+/// TLC (2026.11.28) finds x = 1 breaks Inv, then rebuilding that step builds the whole
+/// action, whose other successor x = 2 divides by zero: exit 12 with 2 generated and 2
+/// distinct, x = 0 alone, and the division's own error. Tier 0, whose report is final on a
+/// cold check, prints that error as TLC does; a compiled backend that cannot build the
+/// model refuses with no trace
+#[test]
+fn a_rebuild_fault_prints_the_error_tlc_raises() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_spec(
+        dir.path(),
+        "Poison",
+        "---- MODULE Poison ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' \\in {1, 2} /\\ 1 \\div (2 - x') = 1\nInv == x < 1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in BACKENDS {
+        let (code, text) = tlc(dir.path(), b, &["Poison"]);
+        if b != AUTO_COLD && code == Some(1) {
+            assert!(!text.contains("State 1:"), "{b}: {text}");
+            continue;
+        }
+        assert_eq!(code, Some(12), "{b}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nx = 0")
+                && !text.contains("State 2:")
+                && text.contains("The exception was a tlc2.tool.EvalException")
+                && text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ),
+            "{b}: {text}"
+        );
+        if b == AUTO_COLD {
+            assert!(
+                text.contains("The exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0."),
+                "{b}: {text}"
+            );
+        }
+    }
+}

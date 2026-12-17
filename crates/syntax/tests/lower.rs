@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{
     self, Ast, Bound, DECIMAL, Decl, Def, Instance, Module, PathEl, UNBOUNDED, children,
@@ -98,8 +98,8 @@ fn shared(n: &str, set: Ast) -> Bound {
     }
 }
 
-fn plain(name: &str, body: Ast) -> Rc<Def> {
-    Rc::new(Def {
+fn plain(name: &str, body: Ast) -> Arc<Def> {
+    Arc::new(Def {
         name: name.to_owned(),
         params: vec![],
         op_arity: vec![],
@@ -562,7 +562,7 @@ Inner == LET H == /\ x > 0
     let lets = || {
         vec![
             plain("t", bin("*", id("x"), num(2))),
-            Rc::new(Def {
+            Arc::new(Def {
                 name: "G".to_owned(),
                 params: vec!["b".to_owned()],
                 op_arity: vec![0],

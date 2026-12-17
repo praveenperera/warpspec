@@ -21,6 +21,7 @@ use crate::univ::Staged;
 use crate::univ::{R, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_lir::ir::ArenaFn;
 use warpspec_lir::ir::{BinOp, Int};
 use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole};
@@ -1383,7 +1384,7 @@ impl<
     #[inline(never)]
     fn enumerate_let(
         &self,
-        defs: &'a [Rc<Def>],
+        defs: &'a [Arc<Def>],
         body: &'a Ast,
         env: &Env<'a>,
         br: Cx,

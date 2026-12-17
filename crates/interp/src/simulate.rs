@@ -17,8 +17,8 @@ use warpspec_abi::check_order::{
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
-    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Prepared, PropertyKind, Pruner,
-    Replay, StartupFail, Stop, Trace, Verdict, check_assumptions, prepare, show_state,
+    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner, Replay, Stop,
+    Trace, Verdict,
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
@@ -27,6 +27,8 @@ use crate::eval::{Ctx, Draws, Machine, St, Stage};
 use crate::live::{self, Plan, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
+use crate::render::show_state;
+use crate::startup::{Prepared, StartupFail, check_assumptions, prepare};
 use crate::value::Value;
 
 /// Options for tier-0 random-walk simulation.
@@ -118,8 +120,9 @@ impl Rng {
 }
 
 /// Runs random-walk simulation on `prog`.
-pub(crate) fn run(
-    prog: &Program,
+pub(crate) fn run<'p>(
+    prog: &'p Program,
+    authority: crate::capability::Authority<'p>,
     sim: &SimOptions,
     limits: Limits,
     stack: usize,
@@ -132,7 +135,7 @@ pub(crate) fn run(
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
         cancel: limits.cancel.clone(),
     };
-    let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
+    let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, sim, start);
     if let Some(why) = m.memory.stopped() {
         return Err(Stop::Memory(why));
@@ -193,7 +196,9 @@ fn run_inner<'a>(
                 .into(),
         ));
     }
-    if temporal.is_some() && (prog.view.is_some() || prog.symmetry.is_some() || prog.uses_trace) {
+    if temporal.is_some()
+        && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
+    {
         return Err(Stop::Unsupported(
             "simulated liveness with VIEW, SYMMETRY or Trace".into(),
         ));
@@ -203,7 +208,7 @@ fn run_inner<'a>(
     // (matching TLC's simulator, which completes Init before checking any initial state so
     // Init's register writes finish first and `TLCGet("level")` stays 0 throughout Init).
     let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
-    let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
+    let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
@@ -761,7 +766,7 @@ fn check_behavior<'p>(
         graph.expanded(m, from)?;
         graph.eval_source_state(m, from)?;
     }
-    live::check(m, graph, None)
+    Ok(live::check(m, graph, None)?.map(|(property, lasso, _)| (property, lasso)))
 }
 
 enum SimBreach {
@@ -1016,7 +1021,7 @@ fn check_constraint<'a>(
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
-    for c in &prog.constraints {
+    for c in &prog.plan.constraints {
         match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),
@@ -1043,7 +1048,7 @@ fn check_action_constraint<'a>(
 ) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
-    for c in &prog.action_constraints {
+    for c in &prog.plan.action_constraints {
         match m.eval(c, &None, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),
@@ -1179,11 +1184,12 @@ mod tests {
             &path.with_extension("tla"),
             &path.with_extension("cfg"),
             &Options::default(),
-            LoadMode::Simulate,
+            LoadMode::Simulate { seed: None },
         )
         .unwrap();
         let m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             crate::eval::stack_for(None),

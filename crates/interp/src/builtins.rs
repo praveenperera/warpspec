@@ -9,10 +9,11 @@ use warpspec_value::integer::{Division, power};
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
-use crate::ir::{Bi, Expr};
+use crate::execution::Context;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`,
 /// whose text names the operation as `Integers.java` writes it (`2147483647+1`), which
@@ -333,10 +334,10 @@ impl Machine<'_> {
 impl<'p> Machine<'p> {
     /// The operator an argument expression passes
     pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
-        match a {
-            Expr::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
-            Expr::OpRef(id) => Ok(Closure::Global(*id)),
-            Expr::Local(s) => {
+        match &a.kind {
+            ExprKind::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
+            ExprKind::OpRef(id) => Ok(Closure::Global(*id)),
+            ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Op(c) => Ok(c.clone()),
@@ -345,7 +346,7 @@ impl<'p> Machine<'p> {
                 }
             }
             // an operator argument the compiler refused, with its reason
-            Expr::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
+            ExprKind::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
             _ => Err(Fault::unsupported("an expression passed for an operator")),
         }
     }
@@ -460,13 +461,24 @@ impl<'p> Machine<'p> {
         Value::fun(entries, Dom::Listed, budget)
     }
 
-    pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if let Bi::Java(op) = bi {
+    pub(crate) fn builtin(
+        &self,
+        bi: BuiltinId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        if let BuiltinId::Java(op) = bi {
             return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
         }
         if matches!(
             bi,
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
+            BuiltinId::TlcGet
+                | BuiltinId::TlcSet
+                | BuiltinId::RandomElement
+                | BuiltinId::Print
+                | BuiltinId::PrintT
+                | BuiltinId::JavaTime
         ) {
             match self.effects.get() {
                 Effects::Run => {}
@@ -502,7 +514,7 @@ impl<'p> Machine<'p> {
             Ok((i64::from(cast_int(&a, m)?), i64::from(cast_int(&b, m)?)))
         };
         match bi {
-            Bi::BagMethod(check) => {
+            BuiltinId::BagMethod(check) => {
                 use warpspec_sema::overrides::BagCheck;
                 let (body, params) = args.split_last().expect("Bags source body");
                 let values = check
@@ -514,7 +526,7 @@ impl<'p> Machine<'p> {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
                         let literal = match &op {
-                            Closure::Global(id) => self.prog.ops[*id as usize].literal_body,
+                            Closure::Global(id) => self.prog.hir.ops[*id].literal_body,
                             Closure::Let(d, _) => d.literal_body,
                             Closure::Lambda(l, _) => l.literal_body,
                         };
@@ -557,63 +569,63 @@ impl<'p> Machine<'p> {
                 }
                 self.eval(body, env, cx)
             }
-            Bi::Plus => {
+            BuiltinId::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
                 int(a + b, || format!("{a}+{b}"))
             }
-            Bi::Minus => {
+            BuiltinId::Minus => {
                 let (a, b) = cast("IntValue", "Minus")?;
                 int(a - b, || format!("{a}-{b}"))
             }
-            Bi::Times => {
+            BuiltinId::Times => {
                 let (a, b) = cast("IntValue", "Times")?;
                 int(a * b, || format!("{a}*{b}"))
             }
-            Bi::Div => {
+            BuiltinId::Div => {
                 let (a, b) = cast("IntValue", "Divide")?;
                 Division::Quotient.eval(a, b).map(Value::Int)
             }
-            Bi::Mod => {
+            BuiltinId::Mod => {
                 let (a, b) = cast("IntValue", "Mod")?;
                 Division::Modulo.eval(a, b).map(Value::Int)
             }
-            Bi::Pow => {
+            BuiltinId::Pow => {
                 let (a, b) = cast("IntValue", "Expt")?;
                 power(a, b).map(Value::Int)
             }
-            Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
-            Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
-            Bi::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
-            Bi::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
-            Bi::Range => {
+            BuiltinId::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
+            BuiltinId::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
+            BuiltinId::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
+            BuiltinId::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
+            BuiltinId::Range => {
                 let (a, b) = cast("IntervalValue", "DotDot")?;
                 Ok(Value::Lazy(LazySet::new(Lazy::Interval(a, b))))
             }
-            Bi::Neg => {
+            BuiltinId::Neg => {
                 let a = i64::from(cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?);
                 int(-a, || format!("-{a}"))
             }
-            Bi::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
-            Bi::IntSet => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
+            BuiltinId::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
+            BuiltinId::IntSet => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
             // TLC holds Real as a placeholder, which fails as a set in its own words
-            Bi::Real => Err(Fault::unsupported(
+            BuiltinId::Real => Err(Fault::unsupported(
                 "Real, which TLC holds as a placeholder rather than a set",
             )),
-            Bi::Strings => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
-            Bi::Boolean => Ok(Value::set_sorted(Items::small(vec![
+            BuiltinId::Strings => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
+            BuiltinId::Boolean => Ok(Value::set_sorted(Items::small(vec![
                 Value::FALSE,
                 Value::TRUE,
             ]))),
-            Bi::Union | Bi::SetMinus => {
+            BuiltinId::Union | BuiltinId::SetMinus => {
                 let a = ev(0)?;
-                let b = if let Expr::SetEnum(xs) = &args[1]
+                let b = if let ExprKind::SetEnum(xs) = &args[1].kind
                     && let [elem] = xs.as_slice()
                     && matches!(&a, Value::Set(items) if items.has_model() || items.is_empty())
                 {
                     let budget = self.budget();
                     budget.tick()?;
                     let x = self.eval(elem, env, cx)?;
-                    let update = if bi == Bi::Union {
+                    let update = if bi == BuiltinId::Union {
                         ModelUpdate::Add
                     } else {
                         ModelUpdate::Remove
@@ -625,7 +637,7 @@ impl<'p> Machine<'p> {
                 } else {
                     ev(1)?
                 };
-                if bi == Bi::SetMinus {
+                if bi == BuiltinId::SetMinus {
                     return self.builtin_set_minus_vals(a, b);
                 }
                 // TLC's SetEnumValue.cup lists the other side's members with elements(), which
@@ -684,31 +696,31 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Lazy(LazySet::new(Lazy::cup(a, b))))
             }
-            Bi::Intersect => {
+            BuiltinId::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 self.builtin_intersect_vals(a, b)
             }
-            Bi::Subseteq => {
+            BuiltinId::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 Ok(Value::Bool(value::subseteq(&a, &b, self.budget())?))
             }
-            Bi::Subset => subset_of(ev(0)?),
-            Bi::BigUnion => {
+            BuiltinId::Subset => subset_of(ev(0)?),
+            BuiltinId::BigUnion => {
                 let s = ev(0)?;
                 self.builtin_big_union_val(s)
             }
-            Bi::Domain => self.eval_domain(&args[0], env, cx),
-            Bi::Seq => {
+            BuiltinId::Domain => self.eval_domain(&args[0], env, cx),
+            BuiltinId::Seq => {
                 // TLC checks that the base is a set only when an operation inspects it
                 Ok(Value::Lazy(LazySet::new(Lazy::Seq(ev(0)?))))
             }
             // TLC's Len, Tail and SubSeq take a string as the sequence of its characters, in
             // Java's UTF-16 units, and the others refuse one
-            Bi::Len => match ev(0)? {
+            BuiltinId::Len => match ev(0)? {
                 Value::Str(a) => Ok(Value::Int(a.as_str().encode_utf16().count() as i64)),
                 v => Ok(Value::Int(seq_of(&v, "Len")?.len() as i64)),
             },
-            Bi::Concat => match (ev(0)?, ev(1)?) {
+            BuiltinId::Concat => match (ev(0)?, ev(1)?) {
                 (Value::Str(a), Value::Str(b)) => {
                     let budget = self.budget();
                     let (a, b) = (a.as_str(), b.as_str());
@@ -728,7 +740,7 @@ impl<'p> Machine<'p> {
                     Ok(Value::tuple(self.budget().items_from(n, joined)?))
                 }
             },
-            Bi::Append => {
+            BuiltinId::Append => {
                 let (s, x) = both()?;
                 let xs = seq_of(&s, "Append")?;
                 let x = x.normalized(self.budget())?;
@@ -736,13 +748,13 @@ impl<'p> Machine<'p> {
                 let appended = xs.iter().cloned().chain(std::iter::once(x));
                 Ok(Value::tuple(self.budget().items_from(n, appended)?))
             }
-            Bi::Head => {
+            BuiltinId::Head => {
                 let xs = seq_of(&ev(0)?, "Head")?;
                 xs.first()
                     .cloned()
                     .ok_or_else(|| Fault::module("Attempted to apply Head to the empty sequence."))
             }
-            Bi::Tail => {
+            BuiltinId::Tail => {
                 let v = ev(0)?;
                 if let Value::Str(a) = &v {
                     let units = self.budget().collect(a.as_str().encode_utf16())?;
@@ -761,7 +773,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(self.budget().items_of(&xs[1..])?))
             }
-            Bi::SubSeq => {
+            BuiltinId::SubSeq => {
                 let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
                 let whole = match &v {
                     Value::Str(a) => Chars::Str(self.budget().collect(a.as_str().encode_utf16())?),
@@ -799,7 +811,7 @@ impl<'p> Machine<'p> {
                     Chars::Seq(xs) => Ok(Value::tuple(self.budget().items_of(&xs[range])?)),
                 }
             }
-            Bi::SelectSeq => {
+            BuiltinId::SelectSeq => {
                 let xs = seq_of(&ev(0)?, "SelectSeq")?;
                 let test = self.closure_of(&args[1], env)?;
                 let budget = self.budget();
@@ -818,21 +830,21 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(out)?))
             }
-            Bi::IsFiniteSet => {
+            BuiltinId::IsFiniteSet => {
                 warpspec_tlc_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
             }
-            Bi::Cardinality => warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget()),
-            Bi::Print => {
+            BuiltinId::Cardinality => warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget()),
+            BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
                 self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
                 Ok(v)
             }
-            Bi::PrintT => {
+            BuiltinId::PrintT => {
                 let out = ev(0)?;
                 self.print_line(vec![self.print_operand(&out)?])?;
                 Ok(Value::TRUE)
             }
-            Bi::Assert => {
+            BuiltinId::Assert => {
                 // TLC's Assert is Java's, which gets both arguments evaluated, in order, and
                 // holds only on TRUE: any other value, a non-Boolean one included, fails it
                 let (holds, msg) = (ev(0)?, ev(1)?);
@@ -846,7 +858,7 @@ impl<'p> Machine<'p> {
             // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
-            Bi::TlcGet => match ev(0)? {
+            BuiltinId::TlcGet => match ev(0)? {
                 Value::Str(s) if self.splitting_actions.get() && s.as_str() == "duration" => {
                     Ok(Value::Int(0))
                 }
@@ -873,14 +885,22 @@ impl<'p> Machine<'p> {
                 }
                 // primed, it is the level of the next state (`s1`), which defaults to `level + 1`
                 // and is overridden inside ENABLED (1) and action composition (`\cdot`)
-                Value::Str(s) if s.as_str() == "level" => int(
-                    (if cx.primed {
-                        self.next_state_level()
-                    } else {
-                        self.level.get()
-                    }) as i64,
-                    || "the value of TLCGet(\"level\")".to_string(),
-                ),
+                // an ALIAS reads the levels of the trace state it shows, and a POSTCONDITION,
+                // evaluated on no state, reads 0
+                Value::Str(s) if s.as_str() == "level" => {
+                    let level = match &*self.context() {
+                        Context::Running if cx.primed => self.next_state_level(),
+                        Context::Running => self.level.get(),
+                        Context::DisplayAlias(f) | Context::WitnessAlias(f) if cx.primed => {
+                            f.successor_level
+                        }
+                        Context::DisplayAlias(f) | Context::WitnessAlias(f) => f.level,
+                        Context::Postcondition(_) => 0,
+                    };
+                    int(i64::try_from(level).unwrap_or(i64::MAX), || {
+                        "the value of TLCGet(\"level\")".to_string()
+                    })
+                }
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
                 Value::Str(s) if s.as_str().starts_with("-D") => {
                     match self.prog.jvm.get_tlc(s.as_str()) {
@@ -892,6 +912,15 @@ impl<'p> Machine<'p> {
                             Err(Fault::unsupported(why))
                         }
                     }
+                }
+                // once the search is done, a POSTCONDITION reads its totals
+                Value::Str(s)
+                    if let Context::Postcondition(f) = &*self.context()
+                        && let Some(n) = f.total(s.as_str()) =>
+                {
+                    int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                        format!("the value of TLCGet({s})")
+                    })
                 }
                 // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
                 // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
@@ -924,7 +953,7 @@ impl<'p> Machine<'p> {
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },
-            Bi::TlcSet => {
+            BuiltinId::TlcSet => {
                 // TLC evaluates both arguments left-to-right before validating the register key
                 let k = ev(0)?;
                 let v = ev(1)?;
@@ -947,6 +976,12 @@ impl<'p> Machine<'p> {
                     Value::Int(i) if i < 0 => Err(Fault::module(format!(
                         "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                     ))),
+                    // TLC sets the Java system property the key names, which TLCGet("-D...")
+                    // then reads, process-wide and across workers; the interpreter reads
+                    // only the properties the command line gives
+                    Value::Str(ref name) if name.as_str().starts_with("-D") => Err(
+                        Fault::unsupported(format!("TLCSet({k}, ..) of a Java system property")),
+                    ),
                     // in Init, TLC's main thread sets every worker's register; here one search
                     // stands for them all, as one worker that took every step
                     k if let Some(r) = Register::of(&k) => {
@@ -976,15 +1011,15 @@ impl<'p> Machine<'p> {
                 }
             }
             // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
-            Bi::ColonGt => {
+            BuiltinId::ColonGt => {
                 let (k, v) = (ev(0)?, ev(1)?);
                 Value::fun(vec![(k, v)], Dom::Listed, self.budget())
             }
-            Bi::AtAt => {
+            BuiltinId::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
                 warpspec_tlc_value::stdlib::override_function(&f, &g, self.budget())
             }
-            Bi::Permutations => {
+            BuiltinId::Permutations => {
                 let set = ev(0)?;
                 if !tlc_enumerable(&set) {
                     return Err(Value::module_fault(
@@ -1003,7 +1038,7 @@ impl<'p> Machine<'p> {
                 // generated functions. Cardinality switches it to binary search
                 Ok(Value::Lazy(Lazy::Perms(Value::Set(s)).into()))
             }
-            Bi::SortSeq => {
+            BuiltinId::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
                 let lt = self.closure_of(&args[1], env)?;
                 let budget = self.budget();
@@ -1026,7 +1061,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(v)?))
             }
-            Bi::ToString => {
+            BuiltinId::ToString => {
                 let v = ev(0)?;
                 if warpspec_tlc_value::val::has_unknown_record_order(&v) {
                     return Err(Fault::unsupported(
@@ -1038,13 +1073,13 @@ impl<'p> Machine<'p> {
                 ))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
-            Bi::TlcEval => ev(0)
+            BuiltinId::TlcEval => ev(0)
                 .and_then(|v| tlc_eval(v, self.budget()))
                 .map_err(Fault::wrapped),
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
-            Bi::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
+            BuiltinId::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
                 let s = ev(0)?;
                 let mut stream = self.enumerable.get();
                 let value = match &s {
@@ -1100,26 +1135,28 @@ impl<'p> Machine<'p> {
                 }
                 self.record_draw(DrawCall::RandomElement(&s), value)
             }
-            Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
-                "{bi:?}, which TLC computes from the clock or randomness"
-            ))),
-            Bi::Java(_) => unreachable!("dispatched above"),
-            Bi::FoldSet
-            | Bi::FoldFunction
-            | Bi::FoldSeq
-            | Bi::FoldFunctionOnSet
-            | Bi::FoldLeft
-            | Bi::FoldRight
-            | Bi::FoldLeftDomain
-            | Bi::FoldRightDomain
-            | Bi::Quantify
-            | Bi::SelectInSeq
-            | Bi::SelectInSubSeq
-            | Bi::SelectLastInSeq
-            | Bi::SelectLastInSubSeq
-            | Bi::RemoveFirstMatch
-            | Bi::FoldBag => self.java_method(bi, args, env, cx),
-            Bi::DotDiGraph => self.dot_di_graph(args, env, cx),
+            BuiltinId::JavaTime | BuiltinId::RandomElement | BuiltinId::Any => {
+                Err(Fault::unsupported(format!(
+                    "{bi:?}, which TLC computes from the clock or randomness"
+                )))
+            }
+            BuiltinId::Java(_) => unreachable!("dispatched above"),
+            BuiltinId::FoldSet
+            | BuiltinId::FoldFunction
+            | BuiltinId::FoldSeq
+            | BuiltinId::FoldFunctionOnSet
+            | BuiltinId::FoldLeft
+            | BuiltinId::FoldRight
+            | BuiltinId::FoldLeftDomain
+            | BuiltinId::FoldRightDomain
+            | BuiltinId::Quantify
+            | BuiltinId::SelectInSeq
+            | BuiltinId::SelectInSubSeq
+            | BuiltinId::SelectLastInSeq
+            | BuiltinId::SelectLastInSubSeq
+            | BuiltinId::RemoveFirstMatch
+            | BuiltinId::FoldBag => self.java_method(bi, args, env, cx),
+            BuiltinId::DotDiGraph => self.dot_di_graph(args, env, cx),
         }
     }
 
@@ -1192,7 +1229,7 @@ impl<'p> Machine<'p> {
     /// on each element in its own order and stops where it stops. `MethodValue` passes an
     /// `EvalException` the method raises through, and wraps any other error, an operator's
     /// too, in its own message naming the method
-    fn java_method(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    fn java_method(&self, bi: BuiltinId, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let mut vals = Vec::with_capacity(args.len());
         let mut op = None;
         for (i, a) in args.iter().enumerate() {
@@ -1213,14 +1250,14 @@ impl<'p> Machine<'p> {
     }
 
     /// The body of the Java method `bi`, on its operator and its other arguments' values
-    fn java_run(&self, bi: Bi, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
+    fn java_run(&self, bi: BuiltinId, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
         let budget = self.budget();
         let name = java_name(bi);
         let java_tuple = |v: &Value, which: &str, name: &str| {
             self.sequence_argument(v, name, || arg_error(which, name, "sequence", v))
         };
         match (bi, vals.as_slice()) {
-            (Bi::FoldSet, [base, set]) => {
+            (BuiltinId::FoldSet, [base, set]) => {
                 let xs = java_enumerable(set, name, budget)?;
                 let mut acc = base.clone();
                 for i in 0..xs.len() {
@@ -1230,7 +1267,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::FoldFunction | Bi::FoldSeq, [base, fun]) => {
+            (BuiltinId::FoldFunction | BuiltinId::FoldSeq, [base, fun]) => {
                 // FoldSeq's method is FoldFunction's, whose message it raises
                 java_function(fun, "third", "FoldFunction")?;
                 // TLC folds over the domain `getDomain` gives, normalized for a function it
@@ -1244,7 +1281,7 @@ impl<'p> Machine<'p> {
                 let dom = Members::of(&fun.domain(budget)?, budget)?;
                 self.fold_function(op, base.clone(), fun, &dom, cx)
             }
-            (Bi::FoldFunctionOnSet, [base, fun, set]) => {
+            (BuiltinId::FoldFunctionOnSet, [base, fun, set]) => {
                 java_function(fun, "third", name)?;
                 if !set.is_set() {
                     return Err(arg_error("fourth", name, "set", set));
@@ -1252,12 +1289,12 @@ impl<'p> Machine<'p> {
                 let xs = java_enumerable(set, name, budget)?;
                 self.fold_function(op, base.clone(), fun, &xs, cx)
             }
-            (Bi::FoldLeft | Bi::FoldLeftDomain, [base, seq]) => {
+            (BuiltinId::FoldLeft | BuiltinId::FoldLeftDomain, [base, seq]) => {
                 let xs = java_tuple(seq, "third", name)?;
                 let mut acc = base.clone();
                 for (i, x) in xs.iter().enumerate() {
                     budget.tick()?;
-                    let x = if bi == Bi::FoldLeft {
+                    let x = if bi == BuiltinId::FoldLeft {
                         x.clone()
                     } else {
                         index(i)?
@@ -1266,12 +1303,12 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::FoldRight | Bi::FoldRightDomain, [seq, base]) => {
+            (BuiltinId::FoldRight | BuiltinId::FoldRightDomain, [seq, base]) => {
                 let xs = java_tuple(seq, "second", name)?;
                 let mut acc = base.clone();
                 for (i, x) in xs.iter().enumerate().rev() {
                     budget.tick()?;
-                    let x = if bi == Bi::FoldRight {
+                    let x = if bi == BuiltinId::FoldRight {
                         x.clone()
                     } else {
                         index(i)?
@@ -1280,7 +1317,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::Quantify, [set]) => {
+            (BuiltinId::Quantify, [set]) => {
                 if !set.is_set() {
                     return Err(arg_error("first", name, "set", set));
                 }
@@ -1328,15 +1365,15 @@ impl<'p> Machine<'p> {
                 }
                 count(n, "Quantify")
             }
-            (Bi::SelectInSeq | Bi::SelectLastInSeq, [seq]) => {
+            (BuiltinId::SelectInSeq | BuiltinId::SelectLastInSeq, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let mut at = budget.collect(0..xs.len())?;
-                if bi == Bi::SelectLastInSeq {
+                if bi == BuiltinId::SelectLastInSeq {
                     at.reverse();
                 }
                 self.select_first(op, &xs, at, name, cx)
             }
-            (Bi::SelectInSubSeq | Bi::SelectLastInSubSeq, [seq, from, to]) => {
+            (BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq, [seq, from, to]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let Value::Int(f) = *from else {
                     return Err(arg_error("second", name, "natural", from));
@@ -1359,12 +1396,12 @@ impl<'p> Machine<'p> {
                     }
                 }
                 let mut at = budget.collect(f as usize - 1..t as usize)?;
-                if bi == Bi::SelectLastInSubSeq {
+                if bi == BuiltinId::SelectLastInSubSeq {
                     at.reverse();
                 }
                 self.select_first(op, &xs, at, name, cx)
             }
-            (Bi::FoldBag, [base, bag]) => {
+            (BuiltinId::FoldBag, [base, bag]) => {
                 let Some(entries) = bag.graph(budget)? else {
                     return Err(arg_error("third", name, "bag", bag));
                 };
@@ -1382,7 +1419,7 @@ impl<'p> Machine<'p> {
                     && (!entries
                         .iter()
                         .all(|(_, mult)| matches!(mult, Value::Int(n) if *n > 0))
-                        || !is_order_independent_fold(op, base, &entries, &self.prog.ops))
+                        || !is_order_independent_fold(op, base, &entries, self.prog.hir.ops.defs()))
                 {
                     return Err(Fault::unsupported(
                         "BagsExt!FoldBag with an order-sensitive, invalid, or overflow-prone multi-key bag, whose TLC domain construction order is not tracked",
@@ -1409,7 +1446,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::RemoveFirstMatch, [seq]) => {
+            (BuiltinId::RemoveFirstMatch, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let mut out = budget.vec(xs.len())?;
                 let mut found = false;
@@ -1582,28 +1619,30 @@ fn is_order_independent_fold(
     op: &Closure<'_>,
     base: &Value,
     entries: &[(Value, Value)],
-    ops: &[crate::ir::OpDef],
+    ops: &[warpspec_sema::hir::OpDef],
 ) -> bool {
     let body = match op {
         Closure::Lambda(l, _) if l.params == 2 => &l.body,
-        Closure::Global(id) if ops[*id as usize].params == [0, 0] => &ops[*id as usize].body,
+        Closure::Global(id) if ops[id.index()].params == [0, 0] => &ops[id.index()].body,
         Closure::Let(d, _) if d.params == [0, 0] => &d.body,
         _ => return false,
     };
     let is_param_pair = |a: &Expr, b: &Expr| {
         matches!(
-            (a, b),
+            (&a.kind, &b.kind),
             (
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 0 }),
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 1 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 0 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 1 }),
             ) | (
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 1 }),
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 0 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 1 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 0 }),
             )
         )
     };
-    match body {
-        Expr::Builtin(Bi::Plus, args) if args.len() == 2 && is_param_pair(&args[0], &args[1]) => {
+    match &body.kind {
+        ExprKind::Builtin(BuiltinId::Plus, args)
+            if args.len() == 2 && is_param_pair(&args[0], &args[1]) =>
+        {
             let Value::Int(b) = *base else { return false };
             let mut pos: i128 = 0;
             let mut neg: i128 = 0;
@@ -1622,7 +1661,9 @@ fn is_order_independent_fold(
             let lo = i128::from(b).saturating_add(neg);
             lo >= i128::from(i32::MIN) && hi <= i128::from(i32::MAX)
         }
-        Expr::Builtin(Bi::Times, args) if args.len() == 2 && is_param_pair(&args[0], &args[1]) => {
+        ExprKind::Builtin(BuiltinId::Times, args)
+            if args.len() == 2 && is_param_pair(&args[0], &args[1]) =>
+        {
             let Value::Int(b) = *base else { return false };
             if b == 0 {
                 return entries.iter().all(|(k, _)| matches!(k, Value::Int(_)));
@@ -1650,7 +1691,7 @@ fn is_order_independent_fold(
             // Allow -2^31 only if magnitude stays strictly within i32::MAX so sign flips cannot overflow.
             mag <= i128::from(i32::MAX)
         }
-        Expr::And(xs) | Expr::Or(xs) if xs.len() == 2 && is_param_pair(&xs[0], &xs[1]) => {
+        ExprKind::And(xs) | ExprKind::Or(xs) if xs.len() == 2 && is_param_pair(&xs[0], &xs[1]) => {
             matches!(base, Value::Bool(_))
                 && entries.iter().all(|(k, _)| matches!(k, Value::Bool(_)))
         }
@@ -1702,61 +1743,64 @@ fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
 }
 
 /// The slot of the operator argument of the Java override `bi`
-fn java_op_slot(bi: Bi) -> usize {
+fn java_op_slot(bi: BuiltinId) -> usize {
     match bi {
-        Bi::Quantify | Bi::SelectInSeq | Bi::SelectLastInSeq | Bi::RemoveFirstMatch => 1,
-        Bi::SelectInSubSeq | Bi::SelectLastInSubSeq => 3,
+        BuiltinId::Quantify
+        | BuiltinId::SelectInSeq
+        | BuiltinId::SelectLastInSeq
+        | BuiltinId::RemoveFirstMatch => 1,
+        BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq => 3,
         _ => 0,
     }
 }
 
 /// The TLA+ name of the Java override `bi`
-fn java_name(bi: Bi) -> &'static str {
+fn java_name(bi: BuiltinId) -> &'static str {
     match bi {
-        Bi::FoldSet => "FoldSet",
-        Bi::FoldFunction => "FoldFunction",
-        Bi::FoldSeq => "FoldSeq",
-        Bi::FoldFunctionOnSet => "FoldFunctionOnSet",
-        Bi::FoldLeft => "FoldLeft",
-        Bi::FoldRight => "FoldRight",
-        Bi::FoldLeftDomain => "FoldLeftDomain",
-        Bi::FoldRightDomain => "FoldRightDomain",
-        Bi::Quantify => "Quantify",
-        Bi::SelectInSeq => "SelectInSeq",
-        Bi::SelectInSubSeq => "SelectInSubSeq",
-        Bi::SelectLastInSeq => "SelectLastInSeq",
-        Bi::SelectLastInSubSeq => "SelectLastInSubSeq",
-        Bi::RemoveFirstMatch => "RemoveFirstMatch",
-        Bi::FoldBag => "FoldBag",
-        Bi::DotDiGraph => "DotDiGraph",
+        BuiltinId::FoldSet => "FoldSet",
+        BuiltinId::FoldFunction => "FoldFunction",
+        BuiltinId::FoldSeq => "FoldSeq",
+        BuiltinId::FoldFunctionOnSet => "FoldFunctionOnSet",
+        BuiltinId::FoldLeft => "FoldLeft",
+        BuiltinId::FoldRight => "FoldRight",
+        BuiltinId::FoldLeftDomain => "FoldLeftDomain",
+        BuiltinId::FoldRightDomain => "FoldRightDomain",
+        BuiltinId::Quantify => "Quantify",
+        BuiltinId::SelectInSeq => "SelectInSeq",
+        BuiltinId::SelectInSubSeq => "SelectInSubSeq",
+        BuiltinId::SelectLastInSeq => "SelectLastInSeq",
+        BuiltinId::SelectLastInSubSeq => "SelectLastInSubSeq",
+        BuiltinId::RemoveFirstMatch => "RemoveFirstMatch",
+        BuiltinId::FoldBag => "FoldBag",
+        BuiltinId::DotDiGraph => "DotDiGraph",
         _ => "an operator",
     }
 }
 
 /// The Java signature of the override `bi`, as TLC's `MethodValue` prints it (`Method.toString`)
-fn java_signature(bi: Bi) -> String {
+fn java_signature(bi: BuiltinId) -> String {
     const V: &str = "tlc2.value.impl.Value";
     const OP: &str = "tlc2.value.impl.OpValue";
     let (class, method, params): (&str, &str, &[&str]) = match bi {
-        Bi::FoldSet => (
+        BuiltinId::FoldSet => (
             "FiniteSetsExt",
             "foldSet",
             &[OP, V, "tlc2.value.impl.Enumerable"],
         ),
-        Bi::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
-        Bi::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
-        Bi::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
-        Bi::FoldSeq => ("SequencesExt", "foldSeq", &[OP, V, V]),
-        Bi::FoldLeft => ("SequencesExt", "foldLeft", &[OP, V, V]),
-        Bi::FoldRight => ("SequencesExt", "foldRight", &[OP, V, V]),
-        Bi::FoldLeftDomain => ("SequencesExt", "foldLeftDomain", &[OP, V, V]),
-        Bi::FoldRightDomain => ("SequencesExt", "foldRightDomain", &[OP, V, V]),
-        Bi::SelectInSeq => ("SequencesExt", "selectInSeq", &[V, OP]),
-        Bi::SelectInSubSeq => ("SequencesExt", "SelectInSubSeq", &[V, V, V, OP]),
-        Bi::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
-        Bi::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
-        Bi::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
-        Bi::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
+        BuiltinId::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
+        BuiltinId::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
+        BuiltinId::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
+        BuiltinId::FoldSeq => ("SequencesExt", "foldSeq", &[OP, V, V]),
+        BuiltinId::FoldLeft => ("SequencesExt", "foldLeft", &[OP, V, V]),
+        BuiltinId::FoldRight => ("SequencesExt", "foldRight", &[OP, V, V]),
+        BuiltinId::FoldLeftDomain => ("SequencesExt", "foldLeftDomain", &[OP, V, V]),
+        BuiltinId::FoldRightDomain => ("SequencesExt", "foldRightDomain", &[OP, V, V]),
+        BuiltinId::SelectInSeq => ("SequencesExt", "selectInSeq", &[V, OP]),
+        BuiltinId::SelectInSubSeq => ("SequencesExt", "SelectInSubSeq", &[V, V, V, OP]),
+        BuiltinId::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
+        BuiltinId::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
+        BuiltinId::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
+        BuiltinId::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
         _ => return format!("{bi:?}"),
     };
     format!(
@@ -1825,11 +1869,12 @@ mod tests {
             &path.with_extension("tla"),
             &path.with_extension("cfg"),
             &options,
-            LoadMode::Simulate,
+            LoadMode::Simulate { seed: None },
         )
         .unwrap();
         let m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             stack_for(None),
