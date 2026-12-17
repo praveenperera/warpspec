@@ -22,7 +22,7 @@ use warpspec_abi::finalization::{
     reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
-use warpspec_sema::hir::OpId;
+use warpspec_sema::hir::{Expr, OpId};
 use warpspec_sema::plan::CfgOp;
 use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
@@ -389,6 +389,17 @@ impl Finalizers {
             folds: fold::Folds::default(),
             output: RefCell::default(),
         })
+    }
+
+    /// The definition bodies of every configured ALIAS and POSTCONDITION when all resolve,
+    /// used only to prove a lookup unused across the whole finalization phase
+    pub(crate) fn resolved_roots(prog: &Program) -> Option<Vec<&Expr>> {
+        let mut roots = Vec::new();
+        for root in prog.plan.alias.iter().chain(&prog.plan.postconditions) {
+            // a name the cfg gives that defines nothing proves nothing
+            roots.push(&prog.hir.ops[root.op()?].body);
+        }
+        Some(roots)
     }
 
     /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate or a

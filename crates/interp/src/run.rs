@@ -427,11 +427,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             _ => false,
         };
         let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
-        let mut roots = Vec::new();
-        for root in plan.alias.iter().chain(&plan.postconditions) {
-            // a name the cfg gives that defines nothing proves nothing
-            roots.push(&prog.hir.ops[root.op()?].body);
-        }
+        let mut roots = Finalizers::resolved_roots(prog)?;
         roots.extend(
             prog.possible_checks
                 .iter()
