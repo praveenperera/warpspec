@@ -1,0 +1,36 @@
+Starting... (DATE)
+Computing initial states...
+<<"inv", "[a |-> 2, z |-> 1]">>
+Finished computing initial states: 1 distinct state generated at DATE.
+<<"stored", "[a |-> 2, z |-> 1]">>
+<<"fresh", "[z |-> 2, a |-> 0]">>
+<<"inv", "[a |-> 0, z |-> 2]">>
+<<"stored", "[a |-> 0, z |-> 2]">>
+<<"fresh", "[z |-> 3, a |-> 0]">>
+<<"inv", "[a |-> 0, z |-> 3]">>
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ z = [z |-> 1, a |-> 2]
+/\ a = [a |-> 2, z |-> 1]
+
+<<"stored", "[a |-> 2, z |-> 1]">>
+<<"fresh", "[z |-> 2, a |-> 0]">>
+State 2: <Next line 10, col 9 to line 12, col 44 of module R>
+/\ z = [z |-> 2, a |-> 0]
+/\ a = [a |-> 0, z |-> 2]
+
+<<"stored", "[a |-> 0, z |-> 2]">>
+<<"fresh", "[z |-> 3, a |-> 0]">>
+State 3: <Next line 10, col 9 to line 12, col 44 of module R>
+/\ z = [z |-> 3, a |-> 0]
+/\ a = [a |-> 0, z |-> 3]
+
+<<"stored", "[a |-> 2, z |-> 1]">>
+<<"fresh", "[z |-> 2, a |-> 0]">>
+<<"stored", "[a |-> 0, z |-> 2]">>
+<<"fresh", "[z |-> 3, a |-> 0]">>
+3 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 00s at (DATE)
+Trace exploration spec path: ./R_TTrace_1797479551.tla

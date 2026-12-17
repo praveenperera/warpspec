@@ -682,6 +682,52 @@ fn rewrite_masked(text: &mut Option<String>, blocks: &[Option<&str>]) -> Result<
     Ok(())
 }
 
+/// Rewrites the trace in `draft` through the rows the interpreter's printer showed under the
+/// ALIAS `name`, as TLC printed them, refusing a trace whose states the rows do not match
+pub(crate) fn apply_interpreted(
+    name: String,
+    rows: &[warpspec_interp::DisplayRow],
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> Result<(), Stop> {
+    let states = request(draft, verdict).steps.len();
+    let results: Vec<Value> = rows
+        .iter()
+        // the trace text prints each state's lines with the newline that ends the last one
+        .map(|r| json!({"text": format!("{}\n", r.shown.text), "tla": r.shown.tla, "vars": r.shown.vars}))
+        .collect();
+    let mut found = Vec::new();
+    let alone = draft.lasso_trace.is_none() && found_traces(draft, verdict).next().is_none();
+    match draft.trace.as_mut() {
+        _ if rows.len() == states => {
+            rewrite_all(draft, verdict, &results, &mut found).map_err(Stop::unsupported)?;
+        }
+        // TLC's printer stopped rebuilding the last step, after the rows before it. The text
+        // keeps the last state, which the report drops behind the rebuild error
+        Some(t) if alone && draft.rebuild.is_some() && rows.len() + 1 == states => {
+            let steps = t.as_array_mut().into_iter().flatten().take(rows.len());
+            let blocks = rewrite_steps(steps, &results, &mut 0, &mut found);
+            let masked: Vec<Option<&str>> = blocks
+                .iter()
+                .map(|b| Some(b.as_str()))
+                .chain(std::iter::once(None))
+                .collect();
+            rewrite_masked(&mut draft.trace_text, &masked).map_err(Stop::unsupported)?;
+        }
+        _ => {
+            return Err(Stop::unsupported(format!(
+                "an ALIAS on {} of a trace of {states} states",
+                rows.len()
+            )));
+        }
+    }
+    draft.alias = Some(AliasReport {
+        name,
+        ..AliasReport::default()
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

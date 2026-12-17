@@ -1,0 +1,46 @@
+Starting... (DATE)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+Progress(3) at DATE: 4 states generated, 3 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 3 total distinct states at (DATE)
+"alias"  0
+"alias"  1
+"alias"  2
+Error: Temporal property Prop was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ z = 0
+/\ a = 99
+/\ b = 0
+/\ p = TRUE
+/\ level = 1
+/\ nxt = 1
+
+State 2: <Next line 5, col 9 to line 5, col 39 of module R>
+/\ z = 1
+/\ a = 99
+/\ b = 1
+/\ p = TRUE
+/\ level = 2
+/\ nxt = 2
+
+State 3: <Next line 5, col 9 to line 5, col 39 of module R>
+/\ z = 2
+/\ a = 99
+/\ b = 3
+/\ p = TRUE
+/\ level = 3
+/\ nxt = 2
+
+State 4: Stuttering
+Warning: The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).
+(Use the -nowarning option to disable this warning.)
+<<"post", 3, 3, 4, 0, {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}>>
+Finished checking temporal properties in 00s at DATE
+4 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 00s at (DATE)
+Trace exploration spec path: ./R_TTrace_1797469150.tla

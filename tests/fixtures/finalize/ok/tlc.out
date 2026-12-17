@@ -1,0 +1,8 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+<<"post", 0, {}>>
+Error: Postcondition Post at line 10, col 9 to line 10, col 88 of module R is false.
+2 states generated, 1 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+Finished in 00s at (DATE)

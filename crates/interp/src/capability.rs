@@ -23,12 +23,13 @@
 //! ```
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Arc;
 
 use warpspec_abi::SpeculativeLedger;
 use warpspec_abi::effect_gate::{AfterSearch, EffectEvent, EffectGate, SpeculativeRun};
 
-use crate::host::{HostReads, HostServices};
+use crate::host::{HostReads, HostServices, OutputPermit};
 use crate::java::EffectObserver;
 
 /// A machine's authority over effects, as one of the [`Capability`] types grants it
@@ -117,6 +118,26 @@ impl<'run> Authority<'run> {
                 Ok(())
             }
             Authority::Live(host) => host.record(event, startup),
+        }
+    }
+
+    /// The permit to create the checker's own output file `path` (a `-dump` or a simulated
+    /// trace), which only a live run's gate owner grants: an effect-free run writes nothing,
+    /// and a recorded one creates no host file
+    pub(crate) fn output_file<'p>(&self, path: &'p Path) -> Result<OutputPermit<'p>, String>
+    where
+        'run: 'p,
+    {
+        match self {
+            Authority::NoEffects => Err(format!(
+                "creating {} in a run that may have no effects",
+                path.display()
+            )),
+            Authority::Recorded { .. } => Err(format!(
+                "creating {} in a recorded run, which creates no host file",
+                path.display()
+            )),
+            Authority::Live(host) => host.permit_output(path),
         }
     }
 
@@ -307,26 +328,8 @@ impl<'run> Capability<'run> for NoEffects {}
 impl<'run> Capability<'run> for Recorded {}
 impl<'run> Capability<'run> for Live<'run> {}
 
-/// What a run's machine may do outside its evaluation, as the run's caller chose
-#[derive(Clone, Debug)]
-pub enum RunEffects {
-    /// Files, processes, prints and reads of the host go through this gate owner, which
-    /// grants each before it happens
-    Live(Arc<dyn EffectObserver>),
-    /// Prints and register writes stay in the run's private ledger, and the run reads only
-    /// these inputs: a file write, a process or any other read of the host is refused
-    Recorded(CapturedInputs),
-}
-
-impl Default for RunEffects {
-    /// A recorded run given no input
-    fn default() -> Self {
-        RunEffects::Recorded(CapturedInputs::default())
-    }
-}
-
-/// The host a run owns, made once from its caller's [`RunEffects`]: the caller's gate owner,
-/// which the run lends its machine as [`Live`], or the inputs a recorded run reads in its place
+/// The host a run owns, made once from its [`RunGrant`]: the caller's gate owner, which the
+/// run lends its machine as [`Live`], or the inputs a recorded run reads in its place
 pub(crate) enum RunHost {
     NoEffects,
     Live(HostServices),
@@ -334,13 +337,6 @@ pub(crate) enum RunHost {
 }
 
 impl RunHost {
-    pub(crate) fn of(effects: RunEffects) -> Self {
-        match effects {
-            RunEffects::Live(owner) => RunHost::Live(HostServices::new(owner)),
-            RunEffects::Recorded(inputs) => RunHost::Recorded(inputs),
-        }
-    }
-
     /// The authority this run's one machine holds
     pub(crate) fn authority(&self) -> Authority<'_> {
         match self {

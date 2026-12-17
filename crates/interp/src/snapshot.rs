@@ -326,7 +326,7 @@ pub struct StartupOutput {
 
 /// The checker options the run was loaded with, as TLC's command line gives them
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunConfig {
+pub struct CheckerOptions {
     /// TLC's `-workers`
     pub workers: u32,
     /// TLC's `-fp`, none where the run picks the polynomial
@@ -345,7 +345,7 @@ pub struct RunConfig {
 pub struct StartupSnapshot {
     program: Arc<FrozenProgram>,
     store: FrozenSemanticStore,
-    config: RunConfig,
+    config: CheckerOptions,
     output: StartupOutput,
 }
 
@@ -365,7 +365,7 @@ pub struct CompilerInput<'s> {
     pub names: &'s [String],
     /// The model values startup made, in the order it made them, after the cfg's own
     pub made_models: &'s [String],
-    pub config: &'s RunConfig,
+    pub config: &'s CheckerOptions,
     pub output: &'s StartupOutput,
 }
 
@@ -377,7 +377,7 @@ impl StartupSnapshot {
         Ok(StartupSnapshot {
             program: Arc::clone(prog.frozen()),
             store,
-            config: RunConfig {
+            config: CheckerOptions {
                 workers: prog.workers,
                 fp: prog.fp,
                 seed: prog.seed,
@@ -402,7 +402,7 @@ impl StartupSnapshot {
     }
 
     /// The run's checker options
-    pub fn config(&self) -> &RunConfig {
+    pub fn config(&self) -> &CheckerOptions {
         &self.config
     }
 

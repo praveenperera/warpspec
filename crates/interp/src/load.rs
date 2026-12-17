@@ -36,7 +36,6 @@ use warpspec_syntax::lower::{self, Ast, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
-use crate::capability::RunEffects;
 use crate::check::Stop;
 use crate::error::{Fault, R};
 use crate::eval::{CachePlan, Env, OpCache};
@@ -188,6 +187,9 @@ pub struct FrozenProgram {
     /// Source locations of heap-allocated `And` conjuncts and `\A` bodies reachable from
     /// `PropPart::Opaque`, keyed by the node's [`ExprId`]
     pub(crate) prop_locs: HashMap<ExprId, String>,
+    /// Where each POSTCONDITION's definition is written, in the cfg's order, as TLC names it in
+    /// its errors; none where the cfg names no definition
+    pub(crate) postcondition_locations: Vec<Option<String>>,
     /// Source names of `CallLocal` / `Local` sites reachable from `PropPart::Opaque` (operator
     /// parameter names as TLC's `processConfigProps` threads them), keyed by the node's [`ExprId`]
     pub(crate) prop_call_names: HashMap<ExprId, String>,
@@ -247,6 +249,8 @@ pub struct FrozenProgram {
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub(crate) max_set_size: u64,
     pub(crate) observe_counterexample: warpspec_abi::trace_recovery::WorkerObservers,
+    /// Whether the check runs the cfg's ALIAS and POSTCONDITIONs itself ([`FinalizerOwner`])
+    pub(crate) finalizes: bool,
     /// Collect per-action coverage counts (`--coverage`)
     pub(crate) coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
@@ -503,10 +507,8 @@ pub struct Options {
     /// counterexample or its register writes ([`LoadMode::Bfs`]; a run that finalizes in the
     /// interpreter reads its cfg instead)
     pub counterexample: bool,
-    /// What the check may do outside its evaluation: write files, start processes and read
-    /// the host through its caller's gate, or keep its prints and read only what the caller
-    /// captured
-    pub effects: RunEffects,
+    /// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
+    pub finalizers: FinalizerOwner,
     /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
     pub symmetry_liveness: SymmetryLiveness,
     /// TLC's `-fp`, the fingerprint polynomial whose hash codes order TLC's Java hash maps
@@ -558,7 +560,7 @@ impl Default for Options {
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
             counterexample: false,
-            effects: RunEffects::default(),
+            finalizers: FinalizerOwner::Interpreter,
             symmetry_liveness: SymmetryLiveness::default(),
             fp: None,
             seed: None,
@@ -3834,7 +3836,20 @@ impl<'a> Loader<'a> {
                 .map(|(id, _)| id),
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
-        let postconditions = cfg.postconditions.iter().map(cfg_op).collect();
+        let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
+        let postcondition_locations = postconditions
+            .iter()
+            .map(|c| {
+                let (m, n) = self.origins.get(c.op?.index())?;
+                lower::body_location(self.parsed.get(m)?, n)
+            })
+            .collect();
+        // the definitions TLC's finalizers evaluate, which reach whatever they call
+        let finalizer_roots: Vec<OpId> = alias
+            .iter()
+            .chain(&postconditions)
+            .filter_map(|c| c.op)
+            .collect();
         if init.as_ref().is_some_and(|i| level(i) > Level::State) {
             return Err(unsupported(
                 "an initial predicate that is not a state predicate",
@@ -4077,6 +4092,18 @@ impl<'a> Loader<'a> {
                 .iter()
                 .chain(&action_constraints)
                 .any(calls_runtime);
+        // the check runs the cfg's ALIAS and POSTCONDITIONs itself, in TLC's order, where its
+        // caller leaves them to it and its search stops at its first failure
+        let finalizes = !finalizer_roots.is_empty()
+            && !opts.continue_search
+            // TLC checks the `_POSSIBLE` predicates before the POSTCONDITIONs, in the caller's
+            // finalizer
+            && cfg.possible.is_empty()
+            && match mode {
+                LoadMode::Finalized => true,
+                LoadMode::Bfs => opts.finalizers == FinalizerOwner::Interpreter,
+                LoadMode::Simulate { .. } | LoadMode::Conform => false,
+            };
         let observe_counterexample = {
             let visible = |bi: &BuiltinId| {
                 matches!(bi, BuiltinId::Print | BuiltinId::PrintT)
@@ -4085,12 +4112,8 @@ impl<'a> Loader<'a> {
             let hit = ops_reaching(&ops, visible);
             let observed = |e: &Expr| expr_reaches(e, &hit, visible);
             let walk = init.iter().chain([&next]).chain(&view).any(observed);
-            let finalizer = match mode {
-                LoadMode::Bfs | LoadMode::Simulate { .. } | LoadMode::Conform => {
-                    opts.counterexample
-                }
-                LoadMode::Finalized => !cfg.postconditions.is_empty(),
-            };
+            // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION
+            let finalizer = finalizes || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
         let live_runtime = {
@@ -4143,6 +4166,8 @@ impl<'a> Loader<'a> {
                 .chain(&view)
                 .chain(&fairness)
                 .any(|e| expr_reaches(e, &hit, leaf))
+                // the ALIAS and POSTCONDITIONs read the fingerprint set the search left
+                || finalizer_roots.iter().any(|op| hit[op.index()])
         };
         let uses_random_search = {
             let leaf = |bi: &BuiltinId| {
@@ -4211,6 +4236,7 @@ impl<'a> Loader<'a> {
             constant_checks,
             prop_parts,
             prop_locs,
+            postcondition_locations,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
             conjuncts,
@@ -4227,6 +4253,7 @@ impl<'a> Loader<'a> {
             after_assigned: opts.after_assigned,
             max_set_size: opts.max_set_size,
             observe_counterexample,
+            finalizes,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
             continue_search: opts.continue_search,
@@ -6178,7 +6205,6 @@ mod tests {
         let conform_err = crate::conform(
             &spec,
             &cfg,
-            &Options::default(),
             &crate::ConformOptions {
                 log_text: "{\"x\": 0}\n".into(),
                 hidden: 0,
@@ -6188,7 +6214,7 @@ mod tests {
                 nearest: 0,
                 behavior: false,
             },
-            crate::Limits::default(),
+            crate::RunConfig::recorded(Options::default(), crate::Limits::default()),
         )
         .expect_err("conform must refuse _POSSIBLE");
         assert!(
@@ -6202,7 +6228,6 @@ mod tests {
         let sim_err = crate::simulate(
             &spec,
             &cfg,
-            &Options::default(),
             &crate::SimOptions {
                 traces: 1,
                 depth: 2,
@@ -6214,7 +6239,7 @@ mod tests {
                 workers: 1,
                 per_worker: None,
             },
-            crate::Limits::default(),
+            crate::RunConfig::recorded(Options::default(), crate::Limits::default()),
         )
         .expect_err("simulate must refuse _POSSIBLE");
         assert!(
@@ -6235,4 +6260,14 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FinalizerOwner {
+    /// The check, on its own machine, in TLC's order ([`crate::finalize`])
+    #[default]
+    Interpreter,
+    /// The caller, which orders them after finalizers of its own (`_POSSIBLE`, `-dumpTrace`)
+    Caller,
 }

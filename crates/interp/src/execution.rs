@@ -4,7 +4,12 @@
 //!
 //! The search and trace recovery keep their own state on the machine (levels, the search's
 //! trace prefix, its seen states), so they run in [`Context::Running`]. Each other variant is
-//! made only by its owner in [`crate::finalize`], for one evaluation at a time
+//! made only by [`crate::finalize`], from a request of the schedule
+//! [`warpspec_abi::finalization`] owns, for one evaluation at a time
+
+use std::cell::Cell;
+
+use warpspec_abi::finalization::{Totals, TotalsUnavailable};
 
 use crate::value::Value;
 
@@ -12,25 +17,32 @@ use crate::value::Value;
 pub(crate) enum Context {
     /// Startup, Init, the search and trace recovery
     Running,
-    /// The ALIAS on a state of a trace TLC prints
-    DisplayAlias(Frame),
-    /// The ALIAS on a state of the counterexample a POSTCONDITION reads, which TLC evaluates in
-    /// a pass of its own once the trace is printed
-    WitnessAlias(Frame),
+    /// The ALIAS on a state of a trace TLC prints, or of the counterexample its worker builds
+    Alias(Frame),
     /// A POSTCONDITION once the search is done
     Postcondition(Final),
 }
 
+/// What `Trace` reads in an ALIAS
+pub(crate) enum TraceBinding {
+    /// The records TLC's printer binds (`Tool.evalAlias` with a trace)
+    Supplied(Vec<Value>),
+    /// The records TLC's own lookup finds for the state (`TLCExt.getTrace`), or why that
+    /// lookup is not TLC's to reproduce
+    Lookup(Result<Vec<Value>, &'static str>),
+}
+
 /// The state an ALIAS is evaluated on, within the trace TLC shows
 pub(crate) struct Frame {
-    /// The trace's records up to that state, that state's last, which `Trace` reads
-    pub(crate) prefix: Vec<Value>,
+    /// What `Trace` reads
+    pub(crate) trace: TraceBinding,
     /// The state's level, which `TLCGet("level")` reads
     pub(crate) level: u64,
     /// The level of the state TLC pairs it with as its successor, which `TLCGet("level")'`
-    /// reads: the next state's, the state's own at a trace's end, or the level of the state
-    /// a lasso goes back to
+    /// reads
     pub(crate) successor_level: u64,
+    /// Whether TLC's own lookup for `Trace` raised, an error TLC's ALIAS evaluation catches
+    pub(crate) lookup_raised: Cell<bool>,
 }
 
 /// What a POSTCONDITION reads of the finished search
@@ -40,23 +52,18 @@ pub(crate) struct Final {
     pub(crate) totals: Totals,
 }
 
-/// The search's totals as TLC's `TLCGet` reads them once it is done
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Totals {
-    pub(crate) generated: u64,
-    pub(crate) distinct: u64,
-    pub(crate) queue: u64,
-    pub(crate) diameter: u64,
-}
-
 impl Final {
-    /// The total `TLCGet(key)` reads, none for a key that names no total
-    pub(crate) fn total(&self, key: &str) -> Option<u64> {
+    /// The total `TLCGet(key)` reads: none for a key that names no total, `Err` where the
+    /// search has no totals TLC would read
+    pub(crate) fn total(&self, key: &str) -> Option<Result<u64, TotalsUnavailable>> {
+        let read = |f: fn(&warpspec_abi::finalization::ExactTotals) -> u64| {
+            Some(self.totals.exact().map(f))
+        };
         match key {
-            "generated" => Some(self.totals.generated),
-            "distinct" => Some(self.totals.distinct),
-            "queue" => Some(self.totals.queue),
-            "diameter" => Some(self.totals.diameter),
+            "generated" => read(|t| t.generated()),
+            "distinct" => read(|t| t.distinct()),
+            "queue" => read(|t| t.queue()),
+            "diameter" => read(|t| t.diameter()),
             _ => None,
         }
     }
@@ -68,6 +75,11 @@ pub(crate) enum Counterexample {
     /// The search found no failure, so TLC's counterexample is empty
     Empty,
     /// The states of the trace to the failure, as TLC's counterexample records them: through
-    /// the ALIAS where TLC applies it
+    /// the worker's ALIAS where TLC applies it
     States(Vec<Value>),
+    /// A temporal property's lasso, whose action records the interpreter does not keep
+    Lasso,
+    /// The worker's ALIAS raised on a state, where TLC keeps an `_ALIASEvalError` record
+    /// the interpreter does not build
+    Unreadable,
 }

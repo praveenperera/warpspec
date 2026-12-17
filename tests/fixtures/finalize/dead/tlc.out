@@ -1,0 +1,26 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+Error: Deadlock reached.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+"alias"  0
+<< "post",
+   1,
+   1,
+   1,
+   0,
+   [ state |->
+         { << 1,
+              [ z |-> 0,
+                a |-> 99,
+                b |-> 1,
+                p |-> TRUE,
+                level |-> 1,
+                nxt |-> 0 ] >> },
+     action |-> {} ] >>
+1 states generated, 1 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+Finished in 00s at (DATE)

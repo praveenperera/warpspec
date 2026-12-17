@@ -13,6 +13,10 @@ use serde_json::{Value as Json, json};
 use warpspec_abi::check_order::{
     CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
+use warpspec_abi::finalization::{
+    self, CheckEnd, ExactTotals, FiniteEnd, FiniteTrace, InitialFailure, Totals, WalkEnd, Witness,
+    WitnessPlan, WorkerFailure, reporting_diameter,
+};
 use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
@@ -24,7 +28,7 @@ use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
-use crate::finalize::{Behavior, Display, DisplayRow};
+use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, Values, finish_search};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
 use crate::load::{OnFull, Program};
@@ -33,7 +37,7 @@ use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SuccEntry};
 use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
-use warpspec_sema::hir::{Expr, OpId};
+use warpspec_sema::hir::Expr;
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -588,6 +592,9 @@ pub struct Report {
     /// Final values of numeric TLC registers (`TLCSet`/`TLCGet`) as TLA+ text, for
     /// `POSTCONDITION` evaluation after the search finishes
     pub regs: BTreeMap<i64, String>,
+    /// What TLC's ALIAS and POSTCONDITIONs did, where the check ran them itself
+    /// ([`crate::FinalizerOwner`])
+    pub finalized: Option<Finalized>,
 }
 
 /// `_POSSIBLE`'s register `"s:_possible"` on TLC's workers once the search is done, in
@@ -959,29 +966,32 @@ struct Search<'m, 'p> {
     finalizing: Option<Finalizing>,
 }
 
-/// What a run that finalizes in the interpreter keeps of its search's trace: the states of
-/// the first trace recovery walks, with the ALIAS rows it shows on them as it walks
+/// What a run that finalizes in the interpreter runs on its search's first trace: TLC's
+/// printer as recovery walks it, the worker's walk and the POSTCONDITIONs, with what they did
 pub(crate) struct Finalizing {
-    alias: Option<OpId>,
-    shown: RefCell<Option<Shown>>,
+    finalizers: Finalizers,
+    done: RefCell<Option<Finalized>>,
 }
 
 impl Finalizing {
-    /// Keeping the trace of a run whose cfg names the ALIAS `alias`, if any
-    pub(crate) fn new(alias: Option<OpId>) -> Self {
+    /// Finalizing the first trace with `finalizers`
+    pub(crate) fn new(finalizers: Finalizers) -> Self {
         Finalizing {
-            alias,
-            shown: RefCell::new(None),
+            finalizers,
+            done: RefCell::new(None),
         }
     }
 }
 
-/// The trace a search printed, as its finalizers read it
-pub(crate) struct Shown {
-    pub(crate) behavior: Behavior,
-    /// The ALIAS on each state as recovery walked it; none without an ALIAS, or where the
-    /// trace is a lasso the finalizers show
-    pub(crate) display: Option<Vec<DisplayRow>>,
+/// What a run that finalizes in the interpreter left its finalizers once the search ended
+pub(crate) enum Ending {
+    /// The finalizers ran on the failure the search printed
+    Failure(Finalized),
+    /// A temporal property's lasso, which TLC's liveness checker prints once the search is
+    /// done
+    Lasso(LassoStates),
+    /// The search printed no trace
+    NoTrace,
 }
 
 /// What a search checks
@@ -1021,8 +1031,11 @@ pub(crate) fn run<'p, F: FnMut(Progress)>(
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let r = run_with(&m, prog, limits.clone(), &mut notes, progress).map(|found| (found, ()));
-    conclude(&m, prog, &limits, notes, r).map(|(report, ())| report)
+    let r = run_with(&m, prog, limits.clone(), &mut notes, progress);
+    conclude(&m, prog, &limits, notes, r).map(|(mut report, finalized)| {
+        report.finalized = finalized;
+        report
+    })
 }
 
 /// The report of a check on `m` that ended with `r`, the search's findings and what followed
@@ -1079,6 +1092,7 @@ pub(crate) fn conclude<T>(
         dump,
         possible: prog.possible.then(|| possible_registers(m)),
         regs,
+        finalized: None,
     };
     Ok((report, after))
 }
@@ -1171,20 +1185,34 @@ fn run_with<'a, F: FnMut(Progress)>(
     limits: Limits,
     notes: &mut Vec<String>,
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
-) -> Result<Found, Stop> {
+) -> Result<(Found, Option<Finalized>), Stop> {
     let start = Instant::now();
+    let finalizers = match prog.finalizes {
+        true => Finalizers::of(m)?,
+        false => None,
+    };
     let failed = |verdict, under_symmetry| {
+        let finalized = finalizers.as_ref().map(|f| Finalized::nothing(f.not_run()));
         Ok((
-            verdict,
-            Stats::default(),
-            None,
-            under_symmetry,
-            None,
-            prog.dump
-                .as_ref()
-                .map(crate::diag::empty_dump)
-                .transpose()
-                .map_err(stop)?,
+            (
+                verdict,
+                Stats::default(),
+                None,
+                under_symmetry,
+                None,
+                prog.dump
+                    .as_ref()
+                    .map(|opt| {
+                        let permit = m
+                            .authority
+                            .output_file(&opt.path)
+                            .map_err(Fault::unsupported)?;
+                        crate::diag::empty_dump(opt, permit)
+                    })
+                    .transpose()
+                    .map_err(stop)?,
+            ),
+            finalized,
         ))
     };
     let started = match run_startup(m, notes)? {
@@ -1194,7 +1222,12 @@ fn run_with<'a, F: FnMut(Progress)>(
             under_symmetry,
         } => return failed(verdict, under_symmetry),
     };
-    search_started(m, prog, started, limits, start, progress, None).map(|(found, _)| found)
+    let finalizing = finalizers.map(Finalizing::new);
+    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)?;
+    let finalized = ending
+        .map(|ending| finish_search(m, &found.0, &found.1, ending))
+        .transpose()?;
+    Ok((found, finalized))
 }
 
 /// The search that follows a startup that left it `started`, timed from `start`, when the
@@ -1207,8 +1240,7 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
     start: Instant,
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
     finalizing: Option<Finalizing>,
-) -> Result<(Found, Option<Shown>), Stop> {
-    let keep = finalizing.is_some();
+) -> Result<(Found, Option<Ending>), Stop> {
     let Started {
         init,
         props,
@@ -1248,7 +1280,7 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
     let dump = prog
         .dump
         .as_ref()
-        .map(crate::diag::DumpWriter::create)
+        .map(|opt| crate::diag::dump_writer(opt, &m.authority))
         .transpose()
         .map_err(stop)?;
     let cont = prog
@@ -1316,28 +1348,25 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
         .map_err(stop)?;
     // the temporal properties are checked once the search found every state, and nothing
     // else, as TLC checks them
-    let mut shown = s.finalizing.take().and_then(|f| f.shown.into_inner());
+    let mut ending = s.finalizing.take().map(|f| match f.done.into_inner() {
+        Some(finalized) => Ending::Failure(finalized),
+        None => Ending::NoTrace,
+    });
     if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
-        && let Some((property, lasso, behavior)) =
+        && let Some((property, lasso, states)) =
             live::check(m, g, Some(&ViewReplay::new(&s))).map_err(stop)?
     {
         verdict = Verdict::LivenessViolated { property, lasso };
-        shown = keep.then_some(Shown {
-            behavior,
-            display: None,
-        });
+        ending = ending.map(|_| Ending::Lasso(states));
     }
     let mut stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, behavior)) =
+        && let Some((property, lasso, states)) =
             unreduced_liveness(m, prog, &props, init, plan, limits, start)?
     {
         verdict = Verdict::LivenessViolated { property, lasso };
-        shown = keep.then_some(Shown {
-            behavior,
-            display: None,
-        });
+        ending = ending.map(|_| Ending::Lasso(states));
     }
     stats.seconds = start.elapsed().as_secs_f64();
     Ok((
@@ -1349,7 +1378,7 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
             cov_report,
             dump_report,
         ),
-        shown,
+        ending,
     ))
 }
 
@@ -1365,7 +1394,7 @@ fn unreduced_liveness<'p>(
     plan: Plan<'p>,
     limits: Limits,
     start: Instant,
-) -> Result<Option<(String, Lasso, Behavior)>, Stop> {
+) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
     let mut s = Search {
         init_rng: m.rng_state(),
         m,
@@ -2093,16 +2122,28 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Some(v) = &self.prog.plan.view
             && self.perms.is_empty()
         {
+            // the state TLC keeps and evaluates the VIEW on holds its records, sequences and
+            // functions in normalized order, though only the VIEW is fingerprinted
+            let settled = if t.values().any(Value::contains_mutable_order) {
+                let values = t
+                    .values()
+                    .map(|x| x.clone().settled_order(budget))
+                    .collect::<R<Vec<_>>>()?;
+                Some(List::from(values))
+            } else {
+                None
+            };
             self.m.level.set(level);
+            let st = settled.as_ref().map_or_else(|| t.st(), |s| St::Full(s));
             let key = self
                 .m
-                .eval(v, &None, &Ctx::succ(None, t.st()))?
+                .eval(v, &None, &Ctx::succ(None, st))?
                 .normalized_for_fingerprint(budget)?;
             check_fp(&key)?;
             value::fingerprinted(&key);
             return Ok(DerivedKey {
                 key: Some(key),
-                state: None,
+                state: settled,
             });
         }
         t.values().try_for_each(check_fp)?;
@@ -3261,8 +3302,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 let path = self.path(&At::Kept(i));
                 // TLC prints the trace as it meets the deadlock, and where it fails
                 // recovering it, stops with that error instead
-                let decision =
-                    self.recovered(&path, TraceFailure::Deadlock(expanded(path.len())))?;
+                let decision = self.recovered(
+                    &path,
+                    TraceFailure::Deadlock(expanded(path.len())),
+                    CheckEnd::Answered,
+                )?;
                 let mut trace = self.render(&path, Head::Deadlock)?;
                 trace.recovery = Some(decision);
                 let d = self.nodes[i as usize].level;
@@ -4601,6 +4645,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         let decision = self.recovered(
                             std::slice::from_ref(&step),
                             TraceFailure::Invariant(InvariantSite::InitialState),
+                            CheckEnd::Answered,
                         )?;
                         let mut trace = self.render(&[step], Head::Violated(&name))?;
                         trace.recovery = Some(decision);
@@ -5230,6 +5275,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     TraceFailure::Invariant(InvariantSite::Successor(expanded(
                                         steps.len() - 1,
                                     ))),
+                                    CheckEnd::Answered,
                                 )?;
                                 let mut trace = self.render(&steps, Head::Violated(&name))?;
                                 trace.recovery = Some(decision);
@@ -5522,6 +5568,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             TraceFailure::Invariant(InvariantSite::Successor(expanded(
                                 steps.len() - 1,
                             ))),
+                            CheckEnd::Answered,
                         )?;
                         let mut trace = self.render(&steps, Head::Violated(&name))?;
                         trace.recovery = Some(decision);
@@ -5788,6 +5835,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     return self.recovered(
                         &path,
                         TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from)),
+                        failure_end(f),
                     );
                 }
                 if let Some((values, label)) = &b.successor {
@@ -5797,6 +5845,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             path.len(),
                         ))),
                         Some((values, label)),
+                        failure_end(f),
                     );
                 }
                 let after = if empty && self.prog.check_deadlock {
@@ -5823,46 +5872,80 @@ impl<'m, 'p> Search<'m, 'p> {
             Failure::Property(..) if path.len() == 1 => TraceFailure::InitialProperty,
             Failure::Property(..) => TraceFailure::ActionProperty(parent),
         };
-        self.recovered(&path, failure)
+        self.recovered(&path, failure, failure_end(f))
     }
 
     /// Only TLC's own walk can change the registers and print stream
-    fn recovered(&self, path: &[Step], failure: TraceFailure) -> R<RecoveredTrace> {
-        self.recover_path(path, failure, None)
+    fn recovered(&self, path: &[Step], failure: TraceFailure, end: CheckEnd) -> R<RecoveredTrace> {
+        self.recover_path(path, failure, None, end)
     }
 
+    /// The search's totals as TLC's POSTCONDITIONs read them once it stopped here
+    fn totals(&self) -> Totals {
+        Totals::Exact(ExactTotals::verified(
+            self.stats.generated,
+            self.stats.distinct,
+            self.stats.queue,
+            reporting_diameter(self.m.diameter.get().unwrap_or(1)),
+        ))
+    }
+
+    /// TLC's recovery of the trace `path` to `failure`, a check that ends at `end`. On the
+    /// first trace of a run that finalizes in the interpreter, TLC's printer shows each state
+    /// as the walk recovers it, its worker walks the counterexample again, and the
+    /// POSTCONDITIONs read it, all in the order [`warpspec_abi::finalization`] owns
     fn recover_path(
         &self,
         path: &[Step],
         failure: TraceFailure,
         partial: Option<(&[Option<Value>], &Label)>,
+        end: CheckEnd,
     ) -> R<RecoveredTrace> {
-        // the first walk of the first trace shows each state under the ALIAS as it recovers
-        // it, which a run that finalizes in the interpreter keeps with the trace's states
-        let keep = self
+        let finalizing = self
             .finalizing
             .as_ref()
-            .filter(|f| f.shown.borrow().is_none());
+            .filter(|f| f.done.borrow().is_none());
+        let fin = finalizing.map(|f| &f.finalizers);
+        let follow = fin.is_some_and(Finalizers::has_postconditions)
+            && finalization::finalizers_follow(CheckMode::Bfs, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
-        let behavior = keep.map(|_| match (&failure, partial, path) {
-            (_, Some(_), _) => Behavior::Partial,
+        let initial = matches!(
+            (&failure, partial, path),
             (
                 TraceFailure::Invariant(InvariantSite::InitialState)
-                | TraceFailure::InitialProperty
-                | TraceFailure::EvalError(EvalErrorSite::InitialState),
+                    | TraceFailure::InitialProperty
+                    | TraceFailure::EvalError(EvalErrorSite::InitialState),
                 None,
-                [only],
-            ) => Behavior::Initial(only.0.clone()),
-            _ => Behavior::Finite(states.clone()),
-        });
-        let mut display = match keep.and_then(|f| f.alias) {
-            Some(_) if partial.is_some() => {
-                return Err(Fault::unsupported(
-                    "an ALIAS on a trace whose last state is incomplete",
-                ));
+                [_]
+            )
+        );
+        let shape = match (fin, partial) {
+            (None, _) => None,
+            (Some(fin), Some(_)) => {
+                if fin.has_alias() {
+                    return Err(Fault::unsupported(
+                        "an ALIAS on a trace whose last state is incomplete",
+                    ));
+                }
+                if follow {
+                    return Err(Fault::unsupported(
+                        "POSTCONDITIONs over a trace whose last state is incomplete",
+                    ));
+                }
+                None
             }
-            Some(op) => Some(Display::new(op, &states, None)),
-            None => None,
+            (Some(_), None) if initial => None,
+            (Some(_), None) => {
+                let ends = match &failure {
+                    TraceFailure::Deadlock(_)
+                    | TraceFailure::EvalError(EvalErrorSite::Expansion(..)) => FiniteEnd::Expanded,
+                    _ if path.last().is_some_and(|step| step.2) => FiniteEnd::Pruned,
+                    _ => FiniteEnd::Stored,
+                };
+                Some(FiniteTrace::new(states.len(), ends).ok_or_else(|| {
+                    Fault::unsupported("a trace too short for the failure TLC prints it for")
+                })?)
+            }
         };
         let plan = tr::plan_trace_recovery(&tr::RecoveryContext {
             mode: if self.cont.is_some() {
@@ -5888,29 +5971,47 @@ impl<'m, 'p> Search<'m, 'p> {
         let prints = m.prints.borrow().len();
         // each pass fails on the same step, so the last error raised is TLC's
         let raised = RefCell::new(None);
-        let pass = |counterexample, display: Option<&mut Display<'_>>| {
+        let pass = |counterexample, printer: Option<&mut Printer<'_, '_>>| {
             let result = self.recover(
                 path,
                 &plan,
                 partial,
                 counterexample,
-                display,
+                printer,
                 &mut raised.borrow_mut(),
             );
             m.level.set(level);
             m.next_level.set(next_level);
             result
         };
-        let first = pass(None, display.as_mut())?;
-        if let (Some(f), Some(behavior)) = (keep, behavior) {
-            let display = display.map(|d| d.finish(m)).transpose()?;
-            *f.shown.borrow_mut() = Some(Shown { behavior, display });
-        }
+        let mut printer = match (fin, shape) {
+            (Some(fin), Some(trace)) => Some(Printer::start(
+                m,
+                fin,
+                &states,
+                WorkerFailure::new(trace).display(Rows::default()),
+            )?),
+            _ => None,
+        };
+        let first = pass(None, printer.as_mut())?;
+        let mut made = (0, 0);
+        let printed = match printer {
+            Some(mut printer) => {
+                if let Some(kind) = plan.printer_failure(first) {
+                    printer.failed(kind)?;
+                }
+                made = printer.made();
+                Some(printer.end(m, plan.tlc_evaluates())?)
+            }
+            None => None,
+        };
         let second = match plan.passes() {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
             RecoveryPasses::Twice(_) => pass(None, None)?,
         };
-        let effects = if writes == m.reg_writes.get() && prints == m.prints.borrow().len() {
+        let effects = if writes + made.1 == m.reg_writes.get()
+            && prints + made.0 == m.prints.borrow().len()
+        {
             tr::EffectEvidence::NoEffects
         } else {
             tr::EffectEvidence::ReplayedAsTlc
@@ -5924,15 +6025,81 @@ impl<'m, 'p> Search<'m, 'p> {
                 second,
             },
         );
-        let decided = if let Some(walk) = decided.counterexample(
-            path.last().is_some_and(|step| step.2),
-            self.prog.observe_counterexample,
-        ) {
-            decided
-                .with_worker(pass(Some(walk), None)?)
-                .ok_or_else(|| recovery("a different counterexample for the postcondition"))?
-        } else {
-            decided
+        let pruned = path.last().is_some_and(|step| step.2);
+        let walk = decided.counterexample(pruned, self.prog.observe_counterexample);
+        let decided = match (finalizing, printed) {
+            (Some(finalizing), Some(printed)) => {
+                let fin = &finalizing.finalizers;
+                let witness_plan = match walk {
+                    Some(walk) => WitnessPlan::Walk {
+                        walk,
+                        alias: fin.has_alias(),
+                        postconditions: follow,
+                    },
+                    None => WitnessPlan::None,
+                };
+                let (rows, witness) = printed.into_witness(witness_plan);
+                let mut decided = decided;
+                let finalized = match witness {
+                    Witness::Walk(pending) => {
+                        let worker = pass(Some(pending.walk()), None)?;
+                        // the worker's walk relabels a null successor its printer met; what
+                        // the finalizers do follows the walk's own evidence
+                        decided = decided.with_worker(worker).unwrap_or(decided);
+                        let end = match fails_like_tlc(&worker) {
+                            None => match pending.recovered(Values::default()) {
+                                WalkEnd::Aliases(aliases) => {
+                                    fin.witness_aliases(m, aliases, &states)?
+                                }
+                                WalkEnd::Done(end) => end,
+                            },
+                            // the walk's own error, or a step no action gives again, leaves
+                            // the worker with no counterexample, as TLC's does
+                            Some(
+                                kind @ (tr::RecoveryFailureKind::EvalFault(_)
+                                | tr::RecoveryFailureKind::NoMatchingTransition
+                                | tr::RecoveryFailureKind::NullSuccessor),
+                            ) => pending.failed(kind),
+                            Some(kind) => {
+                                return Err(recovery(&format!(
+                                    "a worker's walk of the counterexample that fails ({kind:?})"
+                                )));
+                            }
+                        };
+                        fin.after_witness(m, rows, end, &states, self.totals())?
+                    }
+                    Witness::NotScheduled(end) => {
+                        fin.after_witness(m, rows, end, &states, self.totals())?
+                    }
+                };
+                *finalizing.done.borrow_mut() = Some(finalized);
+                decided
+            }
+            (Some(finalizing), None) => {
+                let fin = &finalizing.finalizers;
+                let finalized = if initial {
+                    let failure = InitialFailure::new(fin.has_alias(), follow);
+                    fin.initial(m, failure, &states[0], self.totals())?
+                } else {
+                    // an incomplete successor, which TLC's finalizers read nothing of here
+                    if let Some(walk) = walk {
+                        decided
+                            .with_worker(pass(Some(walk), None)?)
+                            .ok_or_else(|| {
+                                recovery("a different counterexample for the worker's walk")
+                            })?;
+                    }
+                    Finalized::nothing(fin.not_run())
+                };
+                *finalizing.done.borrow_mut() = Some(finalized);
+                decided
+            }
+            (None, _) => match walk {
+                Some(walk) => decided
+                    .with_worker(pass(Some(walk), None)?)
+                    .ok_or_else(|| recovery("a different counterexample for the postcondition"))?,
+                None => decided,
+            },
         };
         let recovered = |rebuild_error| RecoveredTrace {
             decided,
@@ -5969,7 +6136,7 @@ impl<'m, 'p> Search<'m, 'p> {
         plan: &tr::RecoveryPlan,
         partial: Option<(&[Option<Value>], &Label)>,
         counterexample: Option<tr::CounterexampleRecovery>,
-        mut display: Option<&mut Display<'_>>,
+        mut printer: Option<&mut Printer<'_, '_>>,
         raised: &mut Option<String>,
     ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
@@ -6047,8 +6214,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 return Ok(evidence);
             }
             evidence.prefix = StepEvidence::Clean;
-            if let Some(d) = display.as_deref_mut() {
-                d.reached(m, 0)?;
+            if let Some(p) = printer.as_deref_mut() {
+                p.reached(m, 0)?;
             }
         }
         let cap = prog.max_set_size;
@@ -6214,8 +6381,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 return Ok(evidence);
             }
             *step = StepEvidence::Clean;
-            if let Some(d) = display.as_deref_mut() {
-                d.reached(m, j + 1)?;
+            if let Some(p) = printer.as_deref_mut() {
+                p.reached(m, j + 1)?;
             }
         }
         Ok(evidence)
@@ -6859,6 +7026,39 @@ fn sort_step_keys(step: &mut Json) {
                 vars.sort_keys();
             }
         }
+    }
+}
+
+/// The first step of a recovery pass that failed as TLC's does, and how
+fn fails_like_tlc(evidence: &PassEvidence) -> Option<tr::RecoveryFailureKind> {
+    [evidence.prefix, evidence.last_state, evidence.final_step]
+        .into_iter()
+        .find_map(|step| match step {
+            StepEvidence::FailsLikeTlc(kind) => Some(kind),
+            StepEvidence::Clean
+            | StepEvidence::NotRequired
+            | StepEvidence::NotGathered
+            | StepEvidence::Undetermined(_) => None,
+        })
+}
+
+/// How a check that stopped at `f` ends, as TLC's finalizer rule reads it
+fn failure_end(f: &Failure) -> CheckEnd {
+    match f {
+        Failure::Deadlock(_) | Failure::Invariant(_, _, Breach::False) | Failure::Property(..) => {
+            CheckEnd::Answered
+        }
+        Failure::Next(b) => CheckEnd::Raised {
+            before_deadlock: b.cause.raised_before_deadlock(),
+            then_deadlocked: b.then_deadlocked,
+        },
+        Failure::Invariant(_, _, Breach::Error { .. })
+        | Failure::InitPropertyError { .. }
+        | Failure::ActionPropertyError { .. }
+        | Failure::Liveness { .. } => CheckEnd::Raised {
+            before_deadlock: false,
+            then_deadlocked: false,
+        },
     }
 }
 

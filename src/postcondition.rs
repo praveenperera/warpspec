@@ -23,7 +23,8 @@
 //! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else
 
 use serde_json::{Value, json};
-use warpspec_abi::check_order::{self, CheckEnd, CheckMode};
+use warpspec_abi::check_order::CheckMode;
+use warpspec_abi::finalization::{self, CheckEnd};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
@@ -434,7 +435,7 @@ impl AfterSearch {
 
 /// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`,
 /// after which `then_deadlocked` says TLC checked the state whose expansion raised for a
-/// deadlock too. The rule is [`check_order::finalizers_follow`]'s; this only classifies the
+/// deadlock too. The rule is [`finalization::finalizers_follow`]'s; this only classifies the
 /// verdict
 pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bool {
     let check_mode = match mode {
@@ -469,7 +470,7 @@ pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: 
         | Verdict::Built
         | Verdict::Paused { .. } => CheckEnd::Unanswered,
     };
-    check_order::finalizers_follow(check_mode, end)
+    finalization::finalizers_follow(check_mode, end)
 }
 
 /// Which search-time `_POSSIBLE` prefix TLC evaluated before `verdict`, when the cfg names
@@ -1160,6 +1161,71 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
         printed,
         error: None,
     })
+}
+
+/// The POSTCONDITIONs the interpreter ran itself, in TLC's schedule, into the report: what
+/// each came to, the lines they printed, and the verdict TLC gives a clean finish whose
+/// POSTCONDITION does not hold
+pub(crate) fn apply_interpreted(
+    post: &warpspec_interp::Postconditions,
+    printed: Vec<String>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) {
+    use warpspec_interp::{PostconditionHeld, Postconditions};
+    let outcomes = match post {
+        // TLC ran none, or swallowed a constant one after a failure, printing nothing
+        Postconditions::None | Postconditions::NotRun | Postconditions::Swallowed { .. } => {
+            return;
+        }
+        Postconditions::Ran { outcomes, .. } => outcomes,
+    };
+    let checked: Vec<Checked> = outcomes
+        .iter()
+        .map(|o| Checked {
+            kind: AfterKind::Postcondition,
+            name: o.name.clone(),
+            location: o.at.clone(),
+            holds: match &o.held {
+                PostconditionHeld::True => Holds::True,
+                PostconditionHeld::False => Holds::False,
+                PostconditionHeld::Failed { message, .. } => Holds::Failed(message.clone()),
+                PostconditionHeld::Constant => Holds::Constant(format!(
+                    "The post condition {} cannot be a constant.",
+                    o.name
+                )),
+            },
+        })
+        .collect();
+    let report = PostconditionReport {
+        checked,
+        printed,
+        error: None,
+    };
+    if matches!(verdict, Verdict::Passed(_)) {
+        let stats = verdict.stats().cloned().map(Box::new);
+        if let Some(c) = report.constant_error() {
+            let Holds::Constant(message) = &c.holds else {
+                unreachable!("constant_error finds a constant")
+            };
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: message.clone(),
+                constant: true,
+                stats,
+            };
+        } else if let Some(c) = report.failed() {
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: c.tlc_error().unwrap_or_default(),
+                constant: false,
+                stats,
+            };
+        }
+    }
+    draft.postcondition = Some(report);
 }
 
 #[cfg(test)]

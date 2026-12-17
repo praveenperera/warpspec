@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use warpspec_abi::RaisedKind;
 use warpspec_interp::{
-    FinalReport, Limits, Options, PostconditionOutcome, Postconditions, Recorded, StartupOutcome,
-    Stop, Verdict, startup,
+    FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
+    Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
 
 /// A directory of its own for the spec, removed when the test ends
@@ -41,9 +41,11 @@ fn check(name: &str, body: &str, cfg: &str) -> Result<FinalReport, Stop> {
     startup(
         &spec,
         &conf,
-        &Options::default(),
-        Limits::default(),
-        Recorded::default(),
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options: Options::default(),
+        },
         |outcome| match outcome {
             StartupOutcome::Ready(run) => {
                 let (searched, exit) = run.search()?;
@@ -70,15 +72,22 @@ fn prints(r: &FinalReport) -> Vec<String> {
     r.report.prints.iter().map(|p| p.join("  ")).collect()
 }
 
-fn held(names: &[&str]) -> Postconditions {
-    Postconditions::Ran(
-        names
+/// Each POSTCONDITION TLC evaluated, by name, with what it came to
+fn ran(r: &FinalReport) -> Vec<(&str, &PostconditionHeld)> {
+    match &r.finalized.postconditions {
+        Postconditions::Ran { outcomes, .. } => outcomes
             .iter()
-            .map(|n| PostconditionOutcome::Held {
-                name: n.to_string(),
-            })
+            .map(|o| (o.name.as_str(), &o.held))
             .collect(),
-    )
+        other => panic!("no POSTCONDITION ran: {other:?}"),
+    }
+}
+
+fn held<'a>(names: &[&'a str]) -> Vec<(&'a str, &'static PostconditionHeld)> {
+    names
+        .iter()
+        .map(|n| (*n, &PostconditionHeld::True))
+        .collect()
 }
 
 const INV_ALIAS_POST: &str =
@@ -114,7 +123,7 @@ fn the_display_alias_reads_the_registers_recovery_left_at_each_state() {
         prints(&r),
         ["<<[n |-> 0, r |-> 2], [n |-> 1, r |-> 2], [n |-> 2, r |-> 2]>>"]
     );
-    assert_eq!(r.finalized.postconditions, held(&["Post"]));
+    assert_eq!(ran(&r), held(&["Post"]));
 }
 
 #[test]
@@ -175,7 +184,7 @@ fn a_postcondition_reads_the_final_registers_and_totals_at_level_zero() {
     .expect("a report");
     assert_eq!(r.report.verdict, Verdict::Passed);
     assert_eq!(prints(&r), ["<<2, 1, 3, 4, 3, 0, 0, <<>>>>"]);
-    assert_eq!(r.finalized.postconditions, held(&["Post"]));
+    assert_eq!(ran(&r), held(&["Post"]));
     assert_eq!(r.finalized.alias, None);
 }
 
@@ -237,7 +246,7 @@ fn pick_successor_in_an_alias_holds_without_its_guard() {
         rows(&r),
         ["/\\ n = 0\n/\\ ok = TRUE", "/\\ n = 1\n/\\ ok = TRUE"]
     );
-    assert!(prints(&r).is_empty());
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
 }
 
 #[test]
@@ -250,11 +259,17 @@ fn a_false_postcondition_stops_the_chain() {
     )
     .expect("a report");
     assert_eq!(prints(&r), ["<<\"post\", 0>>"]);
+    // TLC names it by where its definition's right-hand side is written
     assert_eq!(
         r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome::False {
-            name: "Post".into()
-        }])
+        Postconditions::Ran {
+            outcomes: vec![PostconditionOutcome {
+                name: "Post".into(),
+                at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
+                held: PostconditionHeld::False,
+            }],
+            prints: 1,
+        }
     );
 }
 
@@ -267,12 +282,14 @@ fn a_postcondition_that_raises_reports_tlcs_error() {
     )
     .expect("a report");
     assert_eq!(
-        r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome::Failed {
-            name: "Post".into(),
-            message: "TLCGet(10) was undefined.".into(),
-            raised: RaisedKind::Core,
-        }])
+        ran(&r),
+        [(
+            "Post",
+            &PostconditionHeld::Failed {
+                message: "TLCGet(10) was undefined.".into(),
+                raised: RaisedKind::Core,
+            }
+        )]
     );
 }
 
@@ -284,12 +301,7 @@ fn a_constant_postcondition_is_refused_as_tlc_refuses_it() {
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .expect("a report");
-    assert_eq!(
-        r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome::Constant {
-            name: "Post".into()
-        }])
-    );
+    assert_eq!(ran(&r), [("Post", &PostconditionHeld::Constant)]);
 }
 
 #[test]
@@ -301,5 +313,62 @@ fn registers_carry_from_one_postcondition_to_the_next() {
     )
     .expect("a report");
     assert_eq!(prints(&r), ["22"]);
-    assert_eq!(r.finalized.postconditions, held(&["Post", "Second"]));
+    assert_eq!(ran(&r), held(&["Post", "Second"]));
+}
+
+/// `spec` with `cfg` from the command line's TLC specs, checked recorded on `workers` of
+/// TLC's workers
+fn tlc_spec(spec: &str, cfg: &str, workers: u32) -> Result<warpspec_interp::Report, Stop> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/specs/tlc");
+    warpspec_interp::check_with(
+        &dir.join(format!("{spec}.tla")),
+        &dir.join(format!("{cfg}.cfg")),
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options: Options {
+                workers,
+                ..Options::default()
+            },
+        },
+    )
+}
+
+/// What PrintT printed, one value a line
+fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
+    r.prints.iter().map(|p| p[0].as_str()).collect()
+}
+
+/// `TLCGet("all:named")` in a POSTCONDITION gives each named register a tuple of its value on
+/// each of TLC's workers (TLC's output, tla2tools.jar)
+#[test]
+fn all_named_reads_each_workers_register_as_tlc_does() {
+    // the ASSUMEs' writes, through a helper and an INSTANCE, land on every worker
+    for (workers, named) in [
+        (1, r#"("s:helper" :> <<17>> @@ "s:instance" :> <<2>>)"#),
+        (
+            2,
+            r#"("s:helper" :> <<17, 17>> @@ "s:instance" :> <<2, 2>>)"#,
+        ),
+    ] {
+        let r = tlc_spec("PostNamedHelper", "PostNamedHelper", workers).expect("a report");
+        assert_eq!(r.verdict, Verdict::Passed, "{workers}");
+        assert_eq!(printed(&r), [named], "{workers}");
+    }
+    // a register the search writes is TLC's on its one worker
+    let r = tlc_spec("PostNamed", "PostNamedSearch", 1).expect("a report");
+    assert_eq!(
+        printed(&r),
+        [r#"("s:demo" :> <<17>> @@ "s:step" :> <<0>>)"#]
+    );
+    // and depends on which of several workers took the step
+    match tlc_spec("PostNamed", "PostNamedSearch", 2) {
+        Err(Stop::Unsupported(m)) => {
+            assert!(
+                m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION"),
+                "{m}"
+            )
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }

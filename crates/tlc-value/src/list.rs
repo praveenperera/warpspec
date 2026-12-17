@@ -697,6 +697,17 @@ impl<T> List<T> {
         )
     }
 
+    /// Keeps `source`'s evidence of a known order on this freshly built list once TLC has
+    /// normalized it for good
+    pub(crate) fn settle_from<U>(&self, source: &List<U>) {
+        if source.tracks_order()
+            && self.header().strong.get() == 1
+            && self.header().order.get().is_none()
+        {
+            self.retain_normalized_order();
+        }
+    }
+
     pub(crate) fn retain_normalized_order(&self) {
         assert_eq!(self.header().strong.get(), 1);
         assert!(

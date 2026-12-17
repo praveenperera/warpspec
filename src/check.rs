@@ -698,6 +698,8 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         // the counterexample files not yet written, which TLC writes among the command
         // line's POSTCONDITIONs
         let mut pending = None;
+        // the interpreter ran them on its own machine already
+        let postconditions = postconditions && !draft.interpreted_finalizers;
         let ctx = AfterContext {
             opts: &opts,
             postconditions,
@@ -746,7 +748,8 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             let n = format!(
                 "TLC raises an error rebuilding the counterexample's last step ({}), so it prints the states before that step and then the error, keeping the verdict{}",
                 r.message.trim_end_matches('.'),
-                if r.kind.blocks_finalizers() {
+                // the interpreter's own schedule decided what followed the printer
+                if r.kind.blocks_finalizers() && !draft.interpreted_finalizers {
                     "; it checks no POSTCONDITION"
                 } else {
                     ""
@@ -1457,7 +1460,7 @@ fn replay_search(
     if matches!(verdict, Verdict::Stopped(_)) {
         return Ok(None);
     }
-    let alias = crate::alias::configured(&check.cfg);
+    let alias = crate::alias::configured(&check.cfg).filter(|_| !draft.interpreted_finalizers);
     let scope_before_format =
         crate::postcondition::witness_scope(draft.mode, verdict, needs_witness_replay);
     let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());

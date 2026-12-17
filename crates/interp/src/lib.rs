@@ -34,6 +34,7 @@ mod bundled;
 mod capability;
 mod cbor;
 mod check;
+mod config;
 mod conform;
 mod diag;
 mod early;
@@ -58,10 +59,12 @@ mod startup;
 mod tlc_bin;
 mod value;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use config::AdmittedStack;
 
 pub use capability::{
-    Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunEffects, RunGrant,
+    Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
@@ -69,23 +72,29 @@ pub use check::{
     PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
     Verdict,
 };
+pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
     ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
     DumpOption, DumpReport,
 };
 pub use eval::Draws;
-pub use finalize::{DisplayRow, Finalized, PostconditionOutcome, Postconditions};
+pub use finalize::{
+    DisplayRow, Finalized, PostconditionHeld, PostconditionOutcome, Postconditions, WitnessOutcome,
+};
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
-pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
+pub use load::{
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options,
+    SymmetryLiveness,
+};
 pub use render::ShownState;
 pub use run::{
-    FinalReport, Lookup, LookupRequirement, MachineRegisters, MachineSeenStates, Phase, Ready,
-    ReadyRun, ReferenceMachine, RunIdentity, Searched, SearchedRun, StartupOutcome, StartupReport,
-    UnusedProof, VerifiedSearchExit, startup,
+    FinalReport, LookupKind, Phase, Ready, ReadyRun, ReferenceMachine, Registers, Requirement,
+    RunIdentity, RunRegisters, RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome,
+    StartupReport, UnusedProof, VerifiedSearchExit, startup,
 };
 pub use simulate::{SimOptions, SimReport, SimStats};
-pub use snapshot::{CompileDecline, CompilerInput, RunConfig, StartupOutput, StartupSnapshot};
+pub use snapshot::{CheckerOptions, CompileDecline, CompilerInput, StartupOutput, StartupSnapshot};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_tlc_value::draw::DrawRecord;
@@ -99,164 +108,113 @@ pub struct ReplayInputs {
     pub names: Vec<String>,
 }
 
-/// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
-/// deep enough for recursive definitions, or as deep as the address-space limit in `limits`
-/// leaves room for
+/// Loads and checks the spec `spec` under the cfg `cfg` with `opts` and `limits`, keeping its
+/// prints and register writes privately and reading nothing of the host
+/// ([`RunConfig::recorded`])
 pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
-    check_with_progress(spec, cfg, opts, limits, |_, _| |_| {})
+    check_with(spec, cfg, RunConfig::recorded(opts.clone(), limits))
 }
 
-/// Runs [`check`] with live counts from the coordinator. Before Init, `start` receives
-/// the startup prints and symmetry information. Its callback lives only for the primary BFS
-pub fn check_with_progress<F: FnMut(Progress)>(
+/// Loads and checks the spec `spec` under the cfg `cfg` as `config` says, on a thread of its
+/// own with a stack deep enough for recursive definitions, or as deep as the address-space
+/// limit leaves room for
+pub fn check_with<C: RunGrant + Send>(
     spec: &Path,
     cfg: &Path,
-    opts: &Options,
-    limits: Limits,
-    start: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F + Send + 'static,
+    config: RunConfig<C>,
 ) -> Result<Report, Stop> {
-    let (spec, cfg, opts): (PathBuf, PathBuf, Options) =
-        (spec.to_path_buf(), cfg.to_path_buf(), opts.clone());
-    let stack = eval::stack_for(limits.memory.address_space);
-    // the thread's stack is the one allocation a check makes before it can admit any, and
-    // loading the spec allocates before the search measures anything: both need room
-    let gate = memory::Gate::new(limits.memory);
-    if gate
-        .admit(stack as u64, || {
-            format!("no room for the interpreter's {} MiB stack", stack >> 20)
-        })
-        .is_err()
-        && let Some(why) = gate.stopped()
-    {
-        return Err(Stop::Memory(why));
-    }
-    let worker = std::thread::Builder::new()
-        .name("warpspec-interp".into())
-        .stack_size(stack)
-        .spawn(move || {
-            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Bfs)?;
-            let host = capability::RunHost::of(opts.effects.clone());
+    check_with_progress(spec, cfg, config, |_, _| |_| {})
+}
+
+/// Runs [`check_with`] with live counts from the coordinator. Before Init, `start` receives
+/// the startup prints and symmetry information. Its callback lives only for the primary BFS
+pub fn check_with_progress<C: RunGrant + Send, F: FnMut(Progress)>(
+    spec: &Path,
+    cfg: &Path,
+    config: RunConfig<C>,
+    start: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F + Send,
+) -> Result<Report, Stop> {
+    let RunConfig {
+        grant,
+        limits,
+        options,
+    } = config;
+    // loading the spec allocates before the search measures anything, so the stack is
+    // admitted before the thread exists
+    let stack = AdmittedStack::admit(limits.memory)?;
+    stack.run(
+        "warpspec-interp",
+        move |stack| {
+            let prog = load::load(spec, cfg, &options, load::LoadMode::Bfs)?;
+            let host = capability::host_of(grant);
             let result = check::run(&prog, host.authority(), limits, stack, start);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
-        });
-    match worker {
-        Ok(h) => h.join().unwrap_or_else(|_| {
-            Err(Stop::Unsupported(
-                "the interpreter panicked, which is a bug in it".into(),
-            ))
-        }),
-        Err(e) => Err(Stop::Memory(format!(
-            "the interpreter's thread did not get its {} MiB stack: {e}",
-            stack >> 20
-        ))),
-    }
+        },
+        |stop| stop,
+    )
 }
 
-/// Runs random-walk simulation on tier 0 (`warpspec-interp`), on a dedicated thread with a
-/// stack sized to `limits.memory.address_space`.
-pub fn simulate(
+/// Runs random-walk simulation on tier 0 (`warpspec-interp`) as `config` says, on a thread
+/// whose admitted stack fits its address-space limit
+pub fn simulate<C: RunGrant + Send>(
     spec: &Path,
     cfg: &Path,
-    opts: &Options,
     sim: &SimOptions,
-    limits: Limits,
+    config: RunConfig<C>,
 ) -> Result<SimReport, Stop> {
-    let (spec, cfg, opts, sim) = (
-        spec.to_path_buf(),
-        cfg.to_path_buf(),
-        opts.clone(),
-        sim.clone(),
-    );
-    let stack = eval::stack_for(limits.memory.address_space);
-    let gate = memory::Gate::new(limits.memory);
-    if gate
-        .admit(stack as u64, || {
-            format!("no room for the interpreter's {} MiB stack", stack >> 20)
-        })
-        .is_err()
-        && let Some(why) = gate.stopped()
-    {
-        return Err(Stop::Memory(why));
-    }
-    let worker = std::thread::Builder::new()
-        .name("warpspec-interp-sim".into())
-        .stack_size(stack)
-        .spawn(move || {
+    let RunConfig {
+        grant,
+        limits,
+        options,
+    } = config;
+    let stack = AdmittedStack::admit(limits.memory)?;
+    stack.run(
+        "warpspec-interp-sim",
+        move |stack| {
             let prog = load::load(
-                &spec,
-                &cfg,
-                &opts,
+                spec,
+                cfg,
+                &options,
                 load::LoadMode::Simulate {
                     seed: Some(sim.startup_seed),
                 },
             )?;
-            let host = capability::RunHost::of(opts.effects.clone());
-            let result = simulate::run(&prog, host.authority(), &sim, limits, stack);
+            let host = capability::host_of(grant);
+            let result = simulate::run(&prog, host.authority(), sim, limits, stack);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             result
-        });
-    match worker {
-        Ok(h) => h.join().unwrap_or_else(|_| {
-            Err(Stop::Unsupported(
-                "the interpreter panicked during simulation, which is a bug in it".into(),
-            ))
-        }),
-        Err(e) => Err(Stop::Memory(format!(
-            "the interpreter's thread did not get its {} MiB stack: {e}",
-            stack >> 20
-        ))),
-    }
+        },
+        |stop| stop,
+    )
 }
 
-/// Runs trace conformance (`warpspec conform`) on tier 0 (`warpspec-interp`), returning the
-/// runner-schema JSON `Run` object on success.
-pub fn conform(
+/// Runs trace conformance (`warpspec conform`) on tier 0 (`warpspec-interp`) as `config`
+/// says, returning the runner-schema JSON `Run` object on success
+pub fn conform<C: RunGrant + Send>(
     spec: &Path,
     cfg: &Path,
-    opts: &Options,
     conform: &ConformOptions,
-    limits: Limits,
+    config: RunConfig<C>,
 ) -> Result<serde_json::Value, ConformStop> {
-    let (spec, cfg, opts, conform) = (
-        spec.to_path_buf(),
-        cfg.to_path_buf(),
-        opts.clone(),
-        conform.clone(),
-    );
-    let stack = eval::stack_for(limits.memory.address_space);
-    let gate = memory::Gate::new(limits.memory);
-    if gate
-        .admit(stack as u64, || {
-            format!("no room for the interpreter's {} MiB stack", stack >> 20)
-        })
-        .is_err()
-        && let Some(why) = gate.stopped()
-    {
-        return Err(ConformStop::Stop(Stop::Memory(why)));
-    }
-    let worker = std::thread::Builder::new()
-        .name("warpspec-interp-conform".into())
-        .stack_size(stack)
-        .spawn(move || {
-            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Conform)
+    let RunConfig {
+        grant,
+        limits,
+        options,
+    } = config;
+    let stack = AdmittedStack::admit(limits.memory).map_err(ConformStop::Stop)?;
+    stack.run(
+        "warpspec-interp-conform",
+        move |stack| {
+            let prog = load::load(spec, cfg, &options, load::LoadMode::Conform)
                 .map_err(ConformStop::Stop)?;
-            let host = capability::RunHost::of(opts.effects.clone());
-            let result = conform::run(&prog, host.authority(), &conform, limits, stack);
+            let host = capability::host_of(grant);
+            let result = conform::run(&prog, host.authority(), conform, limits, stack);
             prog.interner
                 .check_order()
                 .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;
             result
-        });
-    match worker {
-        Ok(h) => h.join().unwrap_or_else(|_| {
-            Err(ConformStop::Stop(Stop::Unsupported(
-                "the interpreter panicked during conformance, which is a bug in it".into(),
-            )))
-        }),
-        Err(e) => Err(ConformStop::Stop(Stop::Memory(format!(
-            "the interpreter's thread did not get its {} MiB stack: {e}",
-            stack >> 20
-        )))),
-    }
+        },
+        ConformStop::Stop,
+    )
 }

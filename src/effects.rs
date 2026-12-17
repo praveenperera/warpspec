@@ -117,6 +117,18 @@ impl warpspec_interp::EffectObserver for CheckEffects {
         Ok(())
     }
 
+    fn permit_output(&self, path: &std::path::Path) -> Result<(), String> {
+        // a speculative check writes no file of its own; the command stages the dumps it
+        // asked for and moves only the chosen run's into place
+        match self.lock().probe {
+            Some(_) => Err(format!(
+                "{} from a speculative interpreter check",
+                path.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn startup_write(&self, path: &std::path::Path) -> StartupWrite {
         let mut state = self.lock();
         if matches!(state.gate.startup(), StartupPhase::Committed(_))
@@ -452,7 +464,7 @@ impl Execution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_interp::{Cancel, Limits, Options, check};
+    use warpspec_interp::{Cancel, Limits, Options, check_with};
 
     #[test]
     fn an_unfinished_wider_retry_keeps_the_narrow_encoding_limit() {
@@ -527,11 +539,12 @@ Next == x' = x
         for run in [SpeculativeRun::Tier0, SpeculativeRun::Recheck] {
             let owner = CheckEffects::new(AfterSearch::Nothing).unwrap();
             owner.lock().speculate(run);
-            let opts = Options {
-                effects: warpspec_interp::RunEffects::Live(owner),
-                ..Options::default()
+            let live = |limits| warpspec_interp::RunConfig {
+                grant: warpspec_interp::LiveEffects::new(owner.clone()),
+                limits,
+                options: Options::default(),
             };
-            let report = check(&spec, &cfg, &opts, Limits::default()).unwrap();
+            let report = check_with(&spec, &cfg, live(Limits::default())).unwrap();
             let row: &[u8] = if cfg!(windows) { b"0\r\n" } else { b"0\n" };
             assert_eq!(report.verdict, warpspec_interp::Verdict::Passed);
             assert_eq!(
@@ -545,14 +558,13 @@ Next == x' = x
             drop(report);
             let cancel = Cancel::default();
             cancel.cancel();
-            let stopped = check(
+            let stopped = check_with(
                 &spec,
                 &cfg,
-                &opts,
-                Limits {
+                live(Limits {
                     cancel: Some(cancel),
                     ..Limits::default()
-                },
+                }),
             );
             assert!(
                 matches!(stopped, Err(warpspec_interp::Stop::Limit(_))),

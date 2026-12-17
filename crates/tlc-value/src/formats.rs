@@ -886,14 +886,17 @@ fn ln_gamma(x: f64) -> f64 {
 /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
 /// names, its inner text with `<<` and `>>` escaped, then its children.
 pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
-    svg_elem_checked(e, b, &|_| Ok(()))
+    svg_elem_checked(e, b, &|_| Ok(()), &|_| ())
 }
 
-/// Render an SVG element after checking the order of attribute and child records
+/// Render an SVG element after checking the order of attribute and child records. `made`
+/// sees each child's text as that child returns, before its parent's: the Java builds a
+/// `StringValue` for each, which interns it then
 pub fn svg_elem_checked(
     e: &Value,
     b: Budget<'_>,
     check_order: &impl Fn(&Value) -> R<()>,
+    made: &impl Fn(&str),
 ) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
     let Value::Rec(fs, RecordForm::Record) = e else {
@@ -934,7 +937,9 @@ pub fn svg_elem_checked(
     })?;
     for (_, c) in entries {
         b.tick()?;
-        out.push_str(&svg_elem_checked(&c, b, check_order)?);
+        let child = svg_elem_checked(&c, b, check_order, made)?;
+        made(&child);
+        out.push_str(&child);
     }
     out.insert_str(
         text_at,

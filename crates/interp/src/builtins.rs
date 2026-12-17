@@ -7,13 +7,19 @@ use warpspec_tlc_value::draw::DrawCall;
 use warpspec_tlc_value::stdlib::ModelUpdate;
 use warpspec_value::integer::{Division, power};
 
+use crate::check::POSSIBLE_REGISTER;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
 use crate::execution::Context;
+use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
+
+/// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
+/// each worker
+const MAX_NAMED_COPIES: u64 = 1 << 20;
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`,
 /// whose text names the operation as `Integers.java` writes it (`2147483647+1`), which
@@ -243,6 +249,118 @@ impl Machine<'_> {
             budget.push(&mut set, rec)?;
         }
         Value::set(set, budget, false)
+    }
+
+    /// Field `name` of `TLCGet("stats")` in a POSTCONDITION: one of the finished search's totals
+    pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
+        let total = match &*self.context() {
+            Context::Postcondition(f) => f.total(name),
+            Context::Running | Context::Alias(_) => None,
+        };
+        match total {
+            Some(Ok(n)) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                format!("the value of TLCGet(\"stats\").{name}")
+            }),
+            Some(Err(why)) => Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name} after a search without TLC's totals ({why:?})"
+            ))),
+            None => Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name}, a field the interpreter does not report"
+            ))),
+        }
+    }
+
+    /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on every
+    /// worker, and one the search makes once Init's states were checked lands only on the
+    /// worker that took the step
+    fn note_named_write(&self, r: &Register, name: &Atom, v: &Value) {
+        match &*self.context() {
+            Context::Postcondition(_) => {
+                self.post_named.borrow_mut().insert(r.clone(), v.clone());
+            }
+            Context::Running
+                if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER =>
+            {
+                self.named_after_init.set(true);
+            }
+            Context::Running | Context::Alias(_) => {}
+        }
+    }
+
+    /// `TLCGet("all:named")` in a POSTCONDITION: each named register, a tuple of its value on
+    /// each of TLC's workers. The ASSUMEs, Init and a POSTCONDITION set them on every worker,
+    /// and `_POSSIBLE`'s counts are told in the schedule where the first worker took every
+    /// step, one TLC's workers may run, as the generator reads them. With one worker the
+    /// search's own registers are TLC's; with more, any other register the search writes
+    /// depends on which worker took the step, so it is refused
+    fn all_named(&self) -> R<Value> {
+        let unknown = |why: &str| {
+            Fault::unsupported(format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}"))
+        };
+        let workers = self.prog.workers.max(1);
+        if workers > 1 && self.named_after_init.get() {
+            return Err(unknown(&format!(
+                "the spec writes a named register as it explores, whose value on each of TLC's {workers} workers depends on which took the step"
+            )));
+        }
+        let budget = self.budget();
+        let regs = self.regs.borrow();
+        let init = self.init_regs.borrow();
+        // a search that stopped before Init's states were all checked took no step
+        let idle = init.as_ref().unwrap_or(&*regs);
+        let post = self.post_named.borrow();
+        let named: Vec<(&Register, &Atom, &Value)> = regs
+            .iter()
+            .filter_map(|(r, v)| match r {
+                Register::Named(name) => Some((r, name, v)),
+                Register::Index(_) => None,
+            })
+            // `_Possible` holds no counts until a predicate was evaluated
+            .filter(|(r, name, v)| {
+                name.as_str() != POSSIBLE_REGISTER
+                    || post.contains_key(*r)
+                    || !matches!(v, Value::Seq(xs, _) if xs.is_empty())
+            })
+            .collect();
+        // a copy of each register for each worker, which a run with TLC's largest worker
+        // counts cannot hold, where TLC runs out of memory too
+        let copies = u64::try_from(named.len())
+            .ok()
+            .and_then(|n| n.checked_mul(u64::from(workers)))
+            .filter(|&n| n <= MAX_NAMED_COPIES);
+        if copies.is_none() {
+            return Err(unknown(&format!(
+                "it holds a copy of each of the {} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds",
+                named.len()
+            )));
+        }
+        let mut entries = Vec::with_capacity(named.len());
+        for (r, name, explorer) in named {
+            let mut values = Vec::with_capacity(workers as usize);
+            match post.get(r) {
+                Some(v) => values.extend(std::iter::repeat_n(v.clone(), workers as usize)),
+                None => {
+                    values.push(explorer.clone());
+                    if workers > 1 {
+                        let Some(other) = idle.get(r) else {
+                            return Err(unknown(&format!(
+                                "{name} is set only after Init's states, so it is unset on those of TLC's {workers} workers that took no step, which TLC's tuple holds no value for",
+                                name = name.as_str()
+                            )));
+                        };
+                        values.extend(std::iter::repeat_n(other.clone(), workers as usize - 1));
+                    }
+                }
+            }
+            entries.push((
+                Value::Str(name.clone()),
+                Value::tuple(budget.items(values)?),
+            ));
+        }
+        if entries.is_empty() {
+            return Ok(Value::empty_seq());
+        }
+        Value::fun(entries, Dom::Listed, budget)
     }
 
     /// Field `name` of `TLCGet("spec")`, matching `TLCGetSet.TLCGetStringValue` (`SPEC`).
@@ -893,10 +1011,8 @@ impl<'p> Machine<'p> {
                     let level = match &*self.context() {
                         Context::Running if cx.primed => self.next_state_level(),
                         Context::Running => self.level.get(),
-                        Context::DisplayAlias(f) | Context::WitnessAlias(f) if cx.primed => {
-                            f.successor_level
-                        }
-                        Context::DisplayAlias(f) | Context::WitnessAlias(f) => f.level,
+                        Context::Alias(f) if cx.primed => f.successor_level,
+                        Context::Alias(f) => f.level,
                         Context::Postcondition(_) => 0,
                     };
                     int(i64::try_from(level).unwrap_or(i64::MAX), || {
@@ -904,6 +1020,12 @@ impl<'p> Machine<'p> {
                     })
                 }
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
+                Value::Str(s)
+                    if s.as_str() == "all:named"
+                        && matches!(&*self.context(), Context::Postcondition(_)) =>
+                {
+                    self.all_named()
+                }
                 Value::Str(s) if s.as_str().starts_with("-D") => {
                     match self.prog.jvm.get_tlc(s.as_str()) {
                         Ok(v) => Ok(Value::Str(self.prog.interner.atom(&v))),
@@ -915,11 +1037,18 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
-                // once the search is done, a POSTCONDITION reads its totals
+                // once the search is done, a POSTCONDITION reads its totals, where the search
+                // has TLC's
                 Value::Str(s)
                     if let Context::Postcondition(f) = &*self.context()
                         && let Some(n) = f.total(s.as_str()) =>
                 {
+                    let n = n.map_err(|why| {
+                        Fault::unsupported(format!(
+                            "TLCGet({s}) in a POSTCONDITION after a search without TLC's totals \
+                             ({why:?})"
+                        ))
+                    })?;
                     int(i64::try_from(n).unwrap_or(i64::MAX), || {
                         format!("the value of TLCGet({s})")
                     })
@@ -971,6 +1100,9 @@ impl<'p> Machine<'p> {
                                     "TLCSet(\"exit\", TRUE) outside breadth-first search",
                                 ));
                             }
+                            // ending the search is the run's own effect: a run with no
+                            // effects refuses it, and a recorded one keeps it in its ledger
+                            self.observe(EffectEvent::RegisterWrite)?;
                             self.queue.set(Queue::Finished);
                         }
                         Ok(Value::TRUE)
@@ -1000,6 +1132,9 @@ impl<'p> Machine<'p> {
                         }
                         let v = v.normalized(self.budget())?;
                         self.observe(EffectEvent::RegisterWrite)?;
+                        if let Register::Named(name) = &r {
+                            self.note_named_write(&r, name, &v);
+                        }
                         self.regs.borrow_mut().insert(r, v);
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)

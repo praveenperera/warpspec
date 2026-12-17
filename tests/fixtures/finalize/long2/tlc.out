@@ -1,0 +1,60 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+"alias"  <<0, 2>>
+State 1: <Initial predicate>
+/\ z = <<0, 2>>
+/\ a = 2
+/\ b = 0
+/\ p = TRUE
+/\ level = 1
+/\ nxt = 1
+
+"alias"  <<1, 2>>
+State 2: <Next line 5, col 9 to line 5, col 34 of module R>
+/\ z = <<1, 2>>
+/\ a = 2
+/\ b = 0
+/\ p = TRUE
+/\ level = 2
+/\ nxt = 2
+
+"alias"  <<2, 2>>
+State 3: <Next line 5, col 9 to line 5, col 34 of module R>
+/\ z = <<2, 2>>
+/\ a = 2
+/\ b = 0
+/\ p = TRUE
+/\ level = 3
+/\ nxt = 3
+
+"alias"  <<3, 3>>
+State 4: <Next line 5, col 9 to line 5, col 34 of module R>
+/\ z = <<3, 3>>
+/\ a = 3
+/\ b = 0
+/\ p = TRUE
+/\ level = 4
+/\ nxt = 4
+
+"alias"  <<4, 4>>
+State 5: <Next line 5, col 9 to line 5, col 34 of module R>
+/\ z = <<4, 4>>
+/\ a = 4
+/\ b = 0
+/\ p = TRUE
+/\ level = 5
+/\ nxt = 4
+
+"alias"  <<0, 4>>
+"alias"  <<1, 4>>
+"alias"  <<2, 4>>
+"alias"  <<3, 4>>
+"alias"  <<4, 4>>
+<<"post", 5, 5, 5, 0>>
+5 states generated, 5 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in 00s at (DATE)
+Trace exploration spec path: ./R_TTrace_1797469237.tla

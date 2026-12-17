@@ -472,6 +472,9 @@ impl SubstMemo {
 pub(crate) struct StateMemo {
     vars: Vec<VarId>,
     last: RefCell<Option<(Vec<Value>, StateResult)>>,
+    // the keys' order before the evaluation being kept, whose result is kept only when the
+    // evaluation normalized none of them in place, so a later hit skips no normalization
+    before: Cell<Option<u64>>,
 }
 
 #[derive(Clone)]
@@ -499,21 +502,46 @@ impl StateMemo {
         Self {
             vars,
             last: RefCell::new(None),
+            before: Cell::new(None),
         }
+    }
+
+    /// The values of the variables the result is keyed by in `cx`'s state, none where one
+    /// is unset or holds a lazy value
+    fn keys<'c>(&self, cx: &'c Ctx) -> Option<Vec<&'c Value>> {
+        self.vars
+            .iter()
+            .map(|&v| {
+                let cur = match cx.cur {
+                    St::None => None,
+                    St::Full(s) => s.get(v.index()),
+                    St::Partial(s) => s.get(v.index()).and_then(Option::as_ref),
+                }?;
+                value::can_key(cur).then_some(cur)
+            })
+            .collect()
+    }
+
+    /// The order the keys in `cx`'s state iterate in now
+    fn order_state(&self, cx: &Ctx) -> Option<u64> {
+        let keys = self.keys(cx)?;
+        Some(
+            keys.iter()
+                .fold(0u64, |h, k| h.rotate_left(5) ^ value::order_state(k)),
+        )
     }
 
     fn lookup(&self, cx: &Ctx) -> Option<StateResult> {
         let borrow = self.last.borrow();
-        let (keys, val) = borrow.as_ref()?;
-        for (&v, k) in self.vars.iter().zip(keys.iter()) {
-            let cur = match cx.cur {
-                St::None => return None,
-                St::Full(s) => s.get(v.index())?,
-                St::Partial(s) => s.get(v.index())?.as_ref()?,
-            };
-            if !cur.identical(k) || !value::can_reuse(cur) {
-                return None;
-            }
+        let (kept, val) = borrow.as_ref()?;
+        let keys = self.keys(cx)?;
+        // identical keys iterate in the same order, so the kept evaluation saw this one
+        if !keys
+            .iter()
+            .zip(kept.iter())
+            .all(|(cur, k)| cur.identical(k))
+        {
+            return None;
         }
         Some(val.clone())
     }
@@ -526,6 +554,7 @@ impl StateMemo {
         let ExprKind::SetFilter(b, body) = &op.body.kind else {
             return Ok(None);
         };
+        self.before.set(self.order_state(cx));
         let _depth = m.enter()?;
         let base = m.eval(&b.set, &None, cx)?;
         if let Some(StateResult::Filter(xs, walk)) = cached
@@ -552,24 +581,13 @@ impl StateMemo {
     }
 
     fn store(&self, cx: &Ctx, result: StateResult) {
-        let mut keys = Vec::with_capacity(self.vars.len());
-        for &v in &self.vars {
-            let cur = match cx.cur {
-                St::None => return,
-                St::Full(s) => match s.get(v.index()) {
-                    Some(x) => x,
-                    None => return,
-                },
-                St::Partial(s) => match s.get(v.index()).and_then(Option::as_ref) {
-                    Some(x) => x,
-                    None => return,
-                },
-            };
-            if !value::can_reuse(cur) {
-                return;
-            }
-            keys.push(cur.clone());
+        let Some(keys) = self.keys(cx) else {
+            return;
+        };
+        if self.before.get().is_none() || self.order_state(cx) != self.before.get() {
+            return;
         }
+        let keys = keys.into_iter().cloned().collect();
         *self.last.borrow_mut() = Some((keys, result));
     }
 }
@@ -818,6 +836,11 @@ pub(crate) struct Machine<'p> {
     /// The registers once Init's states were all checked: TLC computes them on its main
     /// thread, whose writes land on every worker, so a worker that took no step holds these
     pub init_regs: RefCell<Option<HashMap<Register, Value>>>,
+    /// Whether the search wrote a named register other than `_POSSIBLE`'s once Init's states
+    /// were checked, which lands on whichever of TLC's workers took that step
+    pub(crate) named_after_init: Cell<bool>,
+    /// The named registers a POSTCONDITION wrote, which TLC holds on every worker
+    pub(crate) post_named: RefCell<HashMap<Register, Value>>,
     /// Count of writes to `regs` (`TLCSet` / `TLCGetAndSet`), for O(1) mutation detection
     pub reg_writes: Cell<u64>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
@@ -1098,6 +1121,8 @@ impl<'p> Machine<'p> {
             authority,
             regs: RefCell::new(HashMap::new()),
             init_regs: RefCell::new(None),
+            named_after_init: Cell::new(false),
+            post_named: RefCell::new(HashMap::new()),
             reg_writes: Cell::new(0),
             level: Cell::new(0),
             next_level: Cell::new(None),
@@ -1677,7 +1702,7 @@ impl<'p> Machine<'p> {
                     .iter()
                     .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                Value::rec(fs, self.budget())
+                Value::written_record(fs, self.budget())
             }
             ExprKind::RecordSet(fs) => {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
@@ -1710,6 +1735,13 @@ impl<'p> Machine<'p> {
                     ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "config")) =>
                     {
                         return self.config_field(a.as_str());
+                    }
+                    // one total of the finished search a POSTCONDITION reads, where the record's
+                    // other fields (its duration) are not TLC's to reproduce
+                    ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "stats"))
+                        && matches!(&*self.context(), crate::execution::Context::Postcondition(_)) =>
+                    {
+                        return self.stats_field(a.as_str());
                     }
                     // one field of TLCGet("spec"), so known fields evaluate even when another
                     // field (such as split actions or coverage counts) is not modeled

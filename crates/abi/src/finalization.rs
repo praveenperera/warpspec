@@ -1,0 +1,1567 @@
+//! What TLC does once its search ends, as one typed schedule: how the search ended
+//! ([`SearchEnd`]), the trace TLC's printer shows ([`Display`], ending in [`DisplayEnd`]), the
+//! worker's own walk of the counterexample and the ALIAS over it ([`Witness`], ending in
+//! [`WitnessEnd`]), and the POSTCONDITIONs ([`Postconditions`])
+//!
+//! Each step is a consuming transition on a value whose fields are private, so an engine runs
+//! TLC's operations only in TLC's order: it recovers and shows the states its cursor asks for,
+//! a row reaches the printed trace only once the engine showed it, and only
+//! [`WitnessEnd::Ready`] carries the [`Counterexample`] a POSTCONDITION reads. Every value of
+//! one run carries that run's brand `'r`, which is invariant, so nothing of one run reaches
+//! another
+//!
+//! The order is TLC's own (`TLCTrace.printTrace`, `ConcurrentTLCTrace.getTrace`,
+//! `Worker.doPostCondition`, `ModelChecker.doInit`, `LiveWorker.printTrace`, `Tool.evalAlias`):
+//!
+//! 1. The printer recovers every state before the expanded state `s1` by fingerprint, then
+//!    shows each, paired with the next and the last with `s1`, each reading the trace up to
+//!    itself as `Trace`
+//! 2. It recovers `s1` by fingerprint and shows it paired with the successor `s2`, or with
+//!    itself where `s1` has none
+//! 3. It rebuilds `s2` from `s1` by equality and shows it paired with itself
+//! 4. Where `s1` is initial nothing is recovered: `s1` is shown before `s2` is rebuilt, both
+//!    reading `<<>>` as `Trace`, and an initial `s1` with no successor is printed raw
+//! 5. A recovery error ends the printing: an evaluation error interrupts it and the worker's
+//!    walk still follows, a missing transition exits TLC
+//! 6. The worker recovers the counterexample again on its own, then evaluates the ALIAS on
+//!    each of its states with no `Trace` binding, paired with the next and the last with
+//!    itself, even with no POSTCONDITION
+//! 7. The POSTCONDITIONs are all resolved before any is evaluated, then evaluated in order up
+//!    to the first that does not hold
+
+use core::marker::PhantomData;
+
+use crate::check_order::CheckMode;
+use crate::trace_recovery::{CounterexampleRecovery, RecoveryFailureKind, TlcRecoveryEffect};
+
+/// The brand of one run: invariant in `'r`, so values of two runs never unify
+type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
+
+/// Where the rows of a printed trace or the values of a counterexample are kept. Only this
+/// schedule pushes into it, once the engine showed or evaluated what it pushes
+pub trait RowSink {
+    type Row;
+    /// Keeps `row` after those kept before it
+    fn push(&mut self, row: Self::Row);
+}
+
+// ------------------------------------------------------------------------------------------
+// totals
+
+/// TLC's totals once its search is done, as `TLCGet` reads them in a POSTCONDITION and TLC
+/// reports them. Made only from counts a search verified are TLC's
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExactTotals {
+    generated: u64,
+    distinct: u64,
+    queue: u64,
+    diameter: u64,
+}
+
+impl ExactTotals {
+    /// Totals a search verified are TLC's, its reporting diameter from
+    /// [`reporting_diameter`], which is not the depth TLC reports
+    pub const fn verified(generated: u64, distinct: u64, queue: u64, diameter: u64) -> Self {
+        ExactTotals {
+            generated,
+            distinct,
+            queue,
+            diameter,
+        }
+    }
+
+    /// The states generated
+    pub const fn generated(&self) -> u64 {
+        self.generated
+    }
+
+    /// The distinct states found
+    pub const fn distinct(&self) -> u64 {
+        self.distinct
+    }
+
+    /// The states left on the queue
+    pub const fn queue(&self) -> u64 {
+        self.queue
+    }
+
+    /// `TLCGet("diameter")` and `TLCGet("stats").diameter`
+    pub const fn diameter(&self) -> u64 {
+        self.diameter
+    }
+}
+
+/// Why a search has no totals TLC would read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TotalsUnavailable {
+    /// Several workers stopped at a failure, where TLC's counts depend on its schedule
+    ParallelStop,
+    /// The engine did not count the search as TLC does
+    NotCounted,
+}
+
+/// A search's totals: TLC's, or why there are none to read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Totals {
+    Exact(ExactTotals),
+    Unavailable(TotalsUnavailable),
+}
+
+impl Totals {
+    /// The totals, `Err` with why where a read of them must be refused
+    pub const fn exact(&self) -> Result<&ExactTotals, TotalsUnavailable> {
+        match self {
+            Totals::Exact(t) => Ok(t),
+            Totals::Unavailable(why) => Err(*why),
+        }
+    }
+}
+
+/// TLC's reporting diameter (`TLCTrace.getLevelForReporting`): the level of the last state the
+/// search wrote, never below 1, so a search with no initial state reports 1 while its depth is
+/// 0. `deepest_written` is the level of the deepest state the search kept, counting initial
+/// states as level 1
+pub const fn reporting_diameter(deepest_written: u64) -> u64 {
+    if deepest_written > 1 {
+        deepest_written
+    } else {
+        1
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// how a search ends
+
+/// How a check ended, as far as TLC's post-search finalizers (`ALIAS` witness, the cfg's
+/// POSTCONDITIONs and `_POSSIBLE` predicates, `-dumpTrace`) are concerned
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckEnd {
+    /// The search finished, or stopped at a violated invariant or safety property, or at a
+    /// deadlock
+    Answered,
+    /// Init left a variable unassigned
+    InitIncomplete,
+    /// Evaluation raised an error TLC raises too
+    Raised {
+        /// TLC raised it computing a successor before Next generated it, so a state that
+        /// generated none before it is one TLC checks for a deadlock too
+        before_deadlock: bool,
+        /// The state whose expansion raised generated no successor, with deadlock checking
+        then_deadlocked: bool,
+    },
+    /// A temporal property's lasso
+    LivenessViolated,
+    /// The check ended with no answer TLC finalizes: a failed postcondition, an encoding
+    /// limit, a stop, a build or a pause
+    Unanswered,
+}
+
+/// Whether TLC runs its post-search finalizers once a check in `mode` ends with `end`.
+/// `-continue` reads this for the failure it stops at, as it would without `-continue`
+pub fn finalizers_follow(mode: CheckMode, end: CheckEnd) -> bool {
+    let exhaustive = match mode {
+        CheckMode::Bfs | CheckMode::Continue => true,
+        CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate => false,
+        // warpspec's own trace conformance has no TLC finalizers to match
+        CheckMode::Conform => return false,
+    };
+    match end {
+        CheckEnd::Answered => true,
+        // TLC's `doPostCondition` runs after an incomplete initial state too
+        CheckEnd::InitIncomplete => exhaustive,
+        // `Worker.run` checks a state whose expansion raised before Next generated any
+        // successor for a deadlock, and its `doPostCondition` runs them even though the
+        // search already stopped on the error
+        CheckEnd::Raised {
+            before_deadlock,
+            then_deadlocked,
+        } => exhaustive && before_deadlock && then_deadlocked,
+        // the simulator checks them after each behavior's liveness, and the breadth-first
+        // search once its liveness check fails; TLC's depth-first one is not known to
+        CheckEnd::LivenessViolated => {
+            exhaustive || matches!(mode, CheckMode::Simulate | CheckMode::Generate)
+        }
+        CheckEnd::Unanswered => false,
+    }
+}
+
+/// What follows the expanded state `s1` of a finite trace TLC prints
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FiniteEnd {
+    /// The successor `s2`, the trace's last state, which the search kept or had seen
+    Stored,
+    /// The successor `s2`, which a CONSTRAINT or ACTION_CONSTRAINT pruned
+    Pruned,
+    /// No successor: `s1` deadlocked, or its expansion raised before giving one
+    Expanded,
+}
+
+/// The shape of a finite trace TLC prints: its number of states and its end
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FiniteTrace {
+    states: usize,
+    end: FiniteEnd,
+}
+
+impl FiniteTrace {
+    /// A trace of `states` states ending at `end`, none where the states cannot hold that end
+    pub const fn new(states: usize, end: FiniteEnd) -> Option<Self> {
+        let least = match end {
+            FiniteEnd::Stored | FiniteEnd::Pruned => 2,
+            FiniteEnd::Expanded => 1,
+        };
+        if states < least {
+            return None;
+        }
+        Some(FiniteTrace { states, end })
+    }
+
+    /// The number of states
+    pub const fn states(&self) -> usize {
+        self.states
+    }
+
+    /// What follows the expanded state
+    pub const fn end(&self) -> FiniteEnd {
+        self.end
+    }
+
+    /// The index of the expanded state `s1`
+    pub const fn expanded(&self) -> usize {
+        match self.end {
+            FiniteEnd::Stored | FiniteEnd::Pruned => self.states - 2,
+            FiniteEnd::Expanded => self.states - 1,
+        }
+    }
+
+    /// The index of the successor `s2`, if any
+    pub const fn successor(&self) -> Option<usize> {
+        match self.end {
+            FiniteEnd::Stored | FiniteEnd::Pruned => Some(self.states - 1),
+            FiniteEnd::Expanded => None,
+        }
+    }
+}
+
+/// Whether TLC's worker walks the counterexample again once the printer returns, and how
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WitnessPlan {
+    /// The worker walks it and its observers read it: an ALIAS, a POSTCONDITION or an
+    /// effect of the walk. `postconditions` says whether TLC evaluates the cfg's
+    /// POSTCONDITIONs after it ([`finalizers_follow`])
+    Walk {
+        walk: CounterexampleRecovery,
+        alias: bool,
+        postconditions: bool,
+    },
+    /// The worker builds no counterexample, or nothing observes it
+    None,
+}
+
+/// Whether TLC's worker builds a counterexample once its printer returns
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Builds {
+    /// `Worker.doNextSetErr` and `doPostCondition` build one after a worker's failure
+    Counterexample,
+    /// A diagnostic trace has none
+    Nothing,
+}
+
+/// A failure TLC's printer shows as a finite trace, then hands to the worker's walk
+pub struct WorkerFailure<'r> {
+    trace: FiniteTrace,
+    brand: Brand<'r>,
+}
+
+/// A failure on an initial state (`ModelChecker.doInit`), whose counterexample is the raw
+/// state
+pub struct InitialFailure<'r> {
+    alias: bool,
+    postconditions: bool,
+    brand: Brand<'r>,
+}
+
+/// A temporal property's lasso (`LiveWorker.printTrace`)
+pub struct Lasso<'r> {
+    stem: usize,
+    states: usize,
+    close: LassoClose,
+    postconditions: bool,
+    brand: Brand<'r>,
+}
+
+/// How a lasso's last state steps on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LassoClose {
+    /// Back to the state at this index, where the cycle begins
+    BackTo(usize),
+    /// It stutters
+    Stutter,
+}
+
+/// An error TLC prints with a trace whose worker builds no counterexample to finalize
+pub struct DiagnosticEnd<'r> {
+    trace: FiniteTrace,
+    brand: Brand<'r>,
+}
+
+/// How a search ended, as TLC's schedule after it reads it
+pub enum SearchEnd<'r> {
+    /// The search finished, or a TLC operator stopped it with no failure
+    Success(Totals),
+    Initial(InitialFailure<'r>),
+    Worker(WorkerFailure<'r>),
+    Liveness(Lasso<'r>),
+    Diagnostic(DiagnosticEnd<'r>),
+    /// The search stopped with no answer TLC finalizes
+    Stopped(Stop),
+}
+
+/// Why a search stopped with nothing to finalize
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stop {
+    /// It continued past its failures (`-continue`)
+    Continued,
+    /// Its end is one TLC runs no finalizer after
+    Unanswered,
+}
+
+impl<'r> WorkerFailure<'r> {
+    /// A failure shown as `trace`, after which the worker walks the counterexample as the
+    /// printer's outcome decides ([`DisplayEnd::into_witness`])
+    pub const fn new(trace: FiniteTrace) -> Self {
+        WorkerFailure {
+            trace,
+            brand: PhantomData,
+        }
+    }
+
+    /// The trace TLC prints
+    pub const fn trace(&self) -> FiniteTrace {
+        self.trace
+    }
+
+    /// TLC's printer over the trace, keeping the rows it shows in `rows`
+    pub fn display<B: RowSink>(self, rows: B) -> Display<'r, B> {
+        Display::start(self.trace, Builds::Counterexample, rows)
+    }
+}
+
+impl<'r> DiagnosticEnd<'r> {
+    /// An error shown as `trace`, with no counterexample after it
+    pub const fn new(trace: FiniteTrace) -> Self {
+        DiagnosticEnd {
+            trace,
+            brand: PhantomData,
+        }
+    }
+
+    /// TLC's printer over the trace, keeping the rows it shows in `rows`
+    pub fn display<B: RowSink>(self, rows: B) -> Display<'r, B> {
+        Display::start(self.trace, Builds::Nothing, rows)
+    }
+}
+
+impl<'r> InitialFailure<'r> {
+    /// A failure on an initial state, shown under the ALIAS where `alias`, after which the
+    /// POSTCONDITIONs follow where `postconditions`
+    pub const fn new(alias: bool, postconditions: bool) -> Self {
+        InitialFailure {
+            alias,
+            postconditions,
+            brand: PhantomData,
+        }
+    }
+
+    /// The state as TLC prints it: under the ALIAS, paired with itself and reading `<<s>>`
+    /// as `Trace`, or raw. Its counterexample is the raw state
+    pub fn show(self) -> InitialShow<'r> {
+        InitialShow {
+            alias: self.alias,
+            postconditions: self.postconditions,
+            brand: PhantomData,
+        }
+    }
+}
+
+/// The one row an initial failure prints, before the engine showed it
+pub struct InitialShow<'r> {
+    alias: bool,
+    postconditions: bool,
+    brand: Brand<'r>,
+}
+
+impl<'r> InitialShow<'r> {
+    /// What the engine shows, none where the state prints raw
+    pub fn request(&self) -> Option<ShowRequest<'r>> {
+        self.alias.then_some(ShowRequest {
+            state: 0,
+            pair: Pair::Itself,
+            trace: TraceSource::WorkerLookup(RecoveredState {
+                state: 0,
+                lookup: Lookup::Initial,
+                brand: PhantomData,
+            }),
+            brand: PhantomData,
+        })
+    }
+
+    /// The row shown, and the counterexample of the raw state, its POSTCONDITIONs next
+    pub fn shown<R>(self, row: R) -> (R, WitnessEnd<'r, NoValues>) {
+        (
+            row,
+            WitnessEnd::Ready(Counterexample {
+                kind: CounterexampleKind::RawStates(1),
+                values: NoValues,
+                postconditions: self.postconditions,
+                brand: PhantomData,
+            }),
+        )
+    }
+}
+
+impl<'r> Lasso<'r> {
+    /// A lasso of `states` states whose first `stem` come before the cycle, closed by
+    /// `close`, after which the POSTCONDITIONs follow where `postconditions`. None where
+    /// `close` does not go back into the cycle
+    pub const fn new(
+        stem: usize,
+        states: usize,
+        close: LassoClose,
+        postconditions: bool,
+    ) -> Option<Self> {
+        if states == 0 || stem > states {
+            return None;
+        }
+        if let LassoClose::BackTo(k) = close
+            && (k >= states || k != stem)
+        {
+            return None;
+        }
+        Some(Lasso {
+            stem,
+            states,
+            close,
+            postconditions,
+            brand: PhantomData,
+        })
+    }
+
+    /// TLC's liveness printer over the lasso, keeping the rows it shows in `rows`. Its
+    /// recovery evaluates nothing an engine can observe ([`crate::trace_recovery`] leaves a
+    /// lasso whose recovery has effects unresolved), so only its ALIAS rows are scheduled
+    pub fn display<B: RowSink>(self, rows: B) -> LassoDisplay<'r, B> {
+        LassoDisplay {
+            lasso: self,
+            next: 0,
+            rows,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// the printer
+
+/// Which state an ALIAS pairs the shown state with, for its primed variables
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pair {
+    /// The state at this index of the trace
+    State(usize),
+    /// The shown state itself
+    Itself,
+}
+
+/// How TLC finds a state's `Trace` where no trace is bound (`TLCExt.getTrace`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    /// An initial state: `<<s>>`
+    Initial,
+    /// A state the worker recovered from the search's trace: the states up to it
+    Stored,
+    /// A state the worker rebuilt by equality, which the search's trace does not hold, so
+    /// TLC's lookup fails in a way that depends on its worker's state
+    Rebuilt,
+}
+
+/// The first `len` states of the trace, which TLC binds as `Trace`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RawPrefix<'r> {
+    len: usize,
+    brand: Brand<'r>,
+}
+
+impl RawPrefix<'_> {
+    /// How many states, from the first
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether it binds no state
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// A state of the worker's counterexample, which reads `Trace` by TLC's own lookup
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecoveredState<'r> {
+    state: usize,
+    lookup: Lookup,
+    brand: Brand<'r>,
+}
+
+impl RecoveredState<'_> {
+    /// The state's index in the trace
+    pub const fn state(&self) -> usize {
+        self.state
+    }
+
+    /// How TLC's lookup finds its trace
+    pub const fn lookup(&self) -> Lookup {
+        self.lookup
+    }
+}
+
+/// What `Trace` reads while an ALIAS is evaluated
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceSource<'r> {
+    /// The printer binds these states (`Tool.evalAlias` with a trace)
+    Supplied(RawPrefix<'r>),
+    /// Nothing is bound and TLC looks the state up (`TLCExt.getTrace`)
+    WorkerLookup(RecoveredState<'r>),
+}
+
+/// One ALIAS evaluation the schedule asks the engine for
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShowRequest<'r> {
+    state: usize,
+    pair: Pair,
+    trace: TraceSource<'r>,
+    brand: Brand<'r>,
+}
+
+impl<'r> ShowRequest<'r> {
+    /// The index of the state shown
+    pub const fn state(&self) -> usize {
+        self.state
+    }
+
+    /// The state it is paired with
+    pub const fn pair(&self) -> Pair {
+        self.pair
+    }
+
+    /// The index of the state it is paired with
+    pub const fn paired(&self) -> usize {
+        match self.pair {
+            Pair::State(k) => k,
+            Pair::Itself => self.state,
+        }
+    }
+
+    /// What `Trace` reads
+    pub const fn trace(&self) -> TraceSource<'r> {
+        self.trace
+    }
+}
+
+/// A recovery the printer or the worker makes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecoveryOp {
+    /// The states from the first through `through`, Init's then each successor's, each by
+    /// fingerprint (`ConcurrentTLCTrace.getTrace`)
+    Prefix { through: usize },
+    /// The expanded state at `state`, by fingerprint from the state before it
+    Expanded { state: usize },
+    /// The successor at `state`, rebuilt by equality from the expanded state
+    Successor { state: usize },
+}
+
+impl RecoveryOp {
+    /// The index of the last state this recovery gives
+    pub const fn last(&self) -> usize {
+        match *self {
+            RecoveryOp::Prefix { through } => through,
+            RecoveryOp::Expanded { state } | RecoveryOp::Successor { state } => state,
+        }
+    }
+}
+
+/// Where the printer stands in its schedule
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Recover(RecoveryOp),
+    Show(usize),
+    /// The initial state printed raw
+    Raw,
+    Done,
+}
+
+/// TLC's printer over a finite trace, with the rows shown so far
+pub struct Display<'r, B> {
+    trace: FiniteTrace,
+    builds: Builds,
+    at: At,
+    rows: B,
+    brand: Brand<'r>,
+}
+
+/// What the printer does next
+pub enum DisplayNext<'r, B> {
+    /// A recovery the engine makes before anything more is shown
+    Recover(PendingRecovery<'r, B>),
+    /// A state the engine shows under the ALIAS
+    Show(PendingShow<'r, B>),
+    /// The initial state, printed raw: the engine pushes its row itself
+    Raw(PendingRaw<'r, B>),
+    /// The printer is done
+    Done(DisplayEnd<'r, B>),
+}
+
+/// A recovery the printer waits on
+pub struct PendingRecovery<'r, B> {
+    display: Display<'r, B>,
+    op: RecoveryOp,
+}
+
+/// A row the printer waits on
+pub struct PendingShow<'r, B> {
+    display: Display<'r, B>,
+    request: ShowRequest<'r>,
+}
+
+/// A raw row the printer waits on
+pub struct PendingRaw<'r, B> {
+    display: Display<'r, B>,
+}
+
+/// A recovery failure the printer cannot go on from in this schedule: one where TLC prints
+/// another state than the search's and goes on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UnmodeledRecovery(pub RecoveryFailureKind);
+
+impl<'r, B: RowSink> Display<'r, B> {
+    fn start(trace: FiniteTrace, builds: Builds, rows: B) -> Self {
+        let e = trace.expanded();
+        let at = match (e, trace.successor()) {
+            (0, None) => At::Raw,
+            (0, Some(_)) => At::Show(0),
+            (_, _) => At::Recover(RecoveryOp::Prefix { through: e - 1 }),
+        };
+        Display {
+            trace,
+            builds,
+            at,
+            rows,
+            brand: PhantomData,
+        }
+    }
+
+    /// The trace this printer shows
+    pub fn trace(&self) -> FiniteTrace {
+        self.trace
+    }
+
+    /// What `Trace` reads for the state at `k`: `<<>>` where the expanded state is initial,
+    /// else the states up to `k`
+    fn supplied(&self, k: usize) -> TraceSource<'r> {
+        let len = if self.trace.expanded() == 0 { 0 } else { k + 1 };
+        TraceSource::Supplied(RawPrefix {
+            len,
+            brand: PhantomData,
+        })
+    }
+
+    /// The state the row at `k` is paired with: the next, the successor, or itself
+    fn pair(&self, k: usize) -> Pair {
+        if k + 1 < self.trace.states {
+            Pair::State(k + 1)
+        } else {
+            Pair::Itself
+        }
+    }
+
+    /// The next operation in TLC's order
+    pub fn next(self) -> DisplayNext<'r, B> {
+        match self.at {
+            At::Recover(op) => DisplayNext::Recover(PendingRecovery { display: self, op }),
+            At::Show(k) => {
+                let request = ShowRequest {
+                    state: k,
+                    pair: self.pair(k),
+                    trace: self.supplied(k),
+                    brand: PhantomData,
+                };
+                DisplayNext::Show(PendingShow {
+                    display: self,
+                    request,
+                })
+            }
+            At::Raw => DisplayNext::Raw(PendingRaw { display: self }),
+            At::Done => DisplayNext::Done(DisplayEnd::Complete(Printed {
+                rows: self.rows,
+                builds: self.builds,
+                trace: self.trace,
+                brand: PhantomData,
+            })),
+        }
+    }
+
+    /// Where the printer goes once the row at `k` is shown
+    fn after_show(&self, k: usize) -> At {
+        let e = self.trace.expanded();
+        match self.trace.successor() {
+            // the prefix's rows, then the expanded state recovered
+            _ if k + 1 < e => At::Show(k + 1),
+            _ if k + 1 == e => At::Recover(RecoveryOp::Expanded { state: e }),
+            Some(s) if k == e => At::Recover(RecoveryOp::Successor { state: s }),
+            _ => At::Done,
+        }
+    }
+
+    /// Where the printer goes once `op` is recovered
+    fn after_recover(&self, op: RecoveryOp) -> At {
+        match op {
+            RecoveryOp::Prefix { .. } => At::Show(0),
+            RecoveryOp::Expanded { state } | RecoveryOp::Successor { state } => At::Show(state),
+        }
+    }
+}
+
+impl<'r, B: RowSink> PendingRecovery<'r, B> {
+    /// The recovery the engine makes
+    pub fn op(&self) -> RecoveryOp {
+        self.op
+    }
+
+    /// The engine recovered it as the search found it
+    pub fn recovered(mut self) -> Display<'r, B> {
+        self.display.at = self.display.after_recover(self.op);
+        self.display
+    }
+
+    /// The engine met `kind` where TLC meets it too, which ends the printing: an exit ends
+    /// the run, any other failure that ends the trace lets the worker's walk follow
+    pub fn failed(self, kind: RecoveryFailureKind) -> Result<DisplayEnd<'r, B>, UnmodeledRecovery> {
+        let d = self.display;
+        match kind.tlc_effect() {
+            TlcRecoveryEffect::ExitsRun => Ok(DisplayEnd::Exited(ExitFailure { kind })),
+            TlcRecoveryEffect::EndsTrace => Ok(DisplayEnd::Interrupted(
+                PrintedPrefix {
+                    rows: d.rows,
+                    builds: d.builds,
+                    trace: d.trace,
+                    brand: PhantomData,
+                },
+                PrinterFailure { op: self.op, kind },
+            )),
+            TlcRecoveryEffect::PrintsOther => Err(UnmodeledRecovery(kind)),
+        }
+    }
+}
+
+impl<'r, B: RowSink> PendingShow<'r, B> {
+    /// The evaluation the engine makes
+    pub fn request(&self) -> ShowRequest<'r> {
+        self.request
+    }
+
+    /// The engine showed the state as `row`, which joins the printed trace
+    pub fn shown(mut self, row: B::Row) -> Display<'r, B> {
+        self.display.rows.push(row);
+        let k = self.request.state;
+        self.display.at = self.display.after_show(k);
+        self.display
+    }
+}
+
+impl<'r, B: RowSink> PendingRaw<'r, B> {
+    /// The engine printed the initial state raw as `row`
+    pub fn shown(mut self, row: B::Row) -> Display<'r, B> {
+        self.display.rows.push(row);
+        self.display.at = At::Done;
+        self.display
+    }
+}
+
+/// The rows of a trace the printer showed in full
+pub struct Printed<'r, B> {
+    rows: B,
+    builds: Builds,
+    trace: FiniteTrace,
+    brand: Brand<'r>,
+}
+
+/// The rows the printer showed before a failure ended the printing
+pub struct PrintedPrefix<'r, B> {
+    rows: B,
+    builds: Builds,
+    trace: FiniteTrace,
+    brand: Brand<'r>,
+}
+
+/// A recovery failure that ended TLC's printing of the trace, which TLC reports as an
+/// exception and goes on from to the worker's walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PrinterFailure {
+    op: RecoveryOp,
+    kind: RecoveryFailureKind,
+}
+
+impl PrinterFailure {
+    /// The recovery that failed
+    pub const fn op(&self) -> RecoveryOp {
+        self.op
+    }
+
+    /// How it failed
+    pub const fn kind(&self) -> RecoveryFailureKind {
+        self.kind
+    }
+}
+
+/// A recovery failure on which TLC exits (`System.exit(1)`), running nothing after it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExitFailure {
+    kind: RecoveryFailureKind,
+}
+
+impl ExitFailure {
+    /// How the recovery failed
+    pub const fn kind(&self) -> RecoveryFailureKind {
+        self.kind
+    }
+}
+
+/// How TLC's printer ended
+pub enum DisplayEnd<'r, B> {
+    /// Every state shown
+    Complete(Printed<'r, B>),
+    /// A recovery failure ended the printing after these rows
+    Interrupted(PrintedPrefix<'r, B>, PrinterFailure),
+    /// TLC exited in the recovery
+    Exited(ExitFailure),
+}
+
+impl<'r, B> DisplayEnd<'r, B> {
+    /// The rows printed, none where TLC exited, and the worker's walk that follows: `plan`,
+    /// which the worker decides from how the printer's recovery ended, where the failure's
+    /// worker builds a counterexample at all
+    pub fn into_witness(self, plan: WitnessPlan) -> (Option<B>, Witness<'r>) {
+        let start = |trace, builds| match builds {
+            Builds::Counterexample => Witness::start(trace, plan),
+            Builds::Nothing => Witness::NotScheduled(WitnessEnd::NotScheduled),
+        };
+        match self {
+            DisplayEnd::Complete(p) => (Some(p.rows), start(p.trace, p.builds)),
+            DisplayEnd::Interrupted(p, _) => (Some(p.rows), start(p.trace, p.builds)),
+            DisplayEnd::Exited(_) => (None, Witness::NotScheduled(WitnessEnd::NotScheduled)),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// the liveness printer
+
+/// TLC's liveness printer over a lasso
+pub struct LassoDisplay<'r, B> {
+    lasso: Lasso<'r>,
+    next: usize,
+    rows: B,
+}
+
+/// What the liveness printer does next
+pub enum LassoNext<'r, B> {
+    Show(PendingLassoShow<'r, B>),
+    /// Every state shown; the counterexample is the raw lasso
+    Done(B, WitnessEnd<'r, NoValues>),
+}
+
+/// A lasso row the printer waits on
+pub struct PendingLassoShow<'r, B> {
+    display: LassoDisplay<'r, B>,
+    request: ShowRequest<'r>,
+}
+
+impl<'r, B: RowSink> LassoDisplay<'r, B> {
+    /// The next row in TLC's order
+    pub fn next(self) -> LassoNext<'r, B> {
+        let l = &self.lasso;
+        let k = self.next;
+        if k == l.states {
+            let witness = WitnessEnd::Ready(Counterexample {
+                kind: CounterexampleKind::Lasso {
+                    states: l.states,
+                    close: l.close,
+                },
+                values: NoValues,
+                postconditions: l.postconditions,
+                brand: PhantomData,
+            });
+            return LassoNext::Done(self.rows, witness);
+        }
+        // a stem state reads the states before it, a cycle state those up to itself
+        let len = if k < l.stem { k } else { k + 1 };
+        let pair = if k + 1 < l.states {
+            Pair::State(k + 1)
+        } else {
+            match l.close {
+                LassoClose::BackTo(j) => Pair::State(j),
+                LassoClose::Stutter => Pair::Itself,
+            }
+        };
+        let request = ShowRequest {
+            state: k,
+            pair,
+            trace: TraceSource::Supplied(RawPrefix {
+                len,
+                brand: PhantomData,
+            }),
+            brand: PhantomData,
+        };
+        LassoNext::Show(PendingLassoShow {
+            display: self,
+            request,
+        })
+    }
+}
+
+impl<'r, B: RowSink> PendingLassoShow<'r, B> {
+    /// The evaluation the engine makes
+    pub fn request(&self) -> ShowRequest<'r> {
+        self.request
+    }
+
+    /// The engine showed the state as `row`
+    pub fn shown(mut self, row: B::Row) -> LassoDisplay<'r, B> {
+        self.display.rows.push(row);
+        self.display.next += 1;
+        self.display
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// the worker's walk and the witness ALIAS
+
+/// The worker's walk once the printer returned
+pub enum Witness<'r> {
+    /// The worker walks the counterexample in this way
+    Walk(PendingWalk<'r>),
+    /// It builds no counterexample
+    NotScheduled(WitnessEnd<'r, NoValues>),
+}
+
+impl<'r> Witness<'r> {
+    fn start(trace: FiniteTrace, plan: WitnessPlan) -> Self {
+        match plan {
+            WitnessPlan::Walk {
+                walk,
+                alias,
+                postconditions,
+            } => Witness::Walk(PendingWalk {
+                trace,
+                walk,
+                alias,
+                postconditions,
+                brand: PhantomData,
+            }),
+            WitnessPlan::None => Witness::NotScheduled(WitnessEnd::NotScheduled),
+        }
+    }
+}
+
+/// The worker's walk, which the engine makes
+pub struct PendingWalk<'r> {
+    trace: FiniteTrace,
+    walk: CounterexampleRecovery,
+    alias: bool,
+    postconditions: bool,
+    brand: Brand<'r>,
+}
+
+/// What follows the worker's walk
+pub enum WalkEnd<'r, C> {
+    /// The ALIAS over the walk's states
+    Aliases(WitnessAliases<'r, C>),
+    /// The walk ended the schedule: its counterexample of raw states, or its failure
+    Done(WitnessEnd<'r, C>),
+}
+
+impl<'r> PendingWalk<'r> {
+    /// How the worker recovers the counterexample
+    pub const fn walk(&self) -> CounterexampleRecovery {
+        self.walk
+    }
+
+    /// The trace the walk recovers
+    pub const fn trace(&self) -> FiniteTrace {
+        self.trace
+    }
+
+    /// The walk recovered every state, as the search found them; the witness ALIAS follows
+    /// where there is one, into `values`
+    pub fn recovered<C: RowSink>(self, values: C) -> WalkEnd<'r, C> {
+        if !self.alias {
+            return WalkEnd::Done(WitnessEnd::Ready(Counterexample {
+                kind: CounterexampleKind::RawStates(self.trace.states),
+                values,
+                postconditions: self.postconditions,
+                brand: PhantomData,
+            }));
+        }
+        // the worker's walk recovers from the trace file the states up to the last it finds
+        // by fingerprint, and the rest by equality
+        let stored = match self.walk {
+            CounterexampleRecovery::KeptSuccessor => self.trace.expanded() + 1,
+            CounterexampleRecovery::HeldParent => self.trace.expanded(),
+        };
+        WalkEnd::Aliases(WitnessAliases {
+            trace: self.trace,
+            stored,
+            next: 0,
+            values,
+            postconditions: self.postconditions,
+            brand: PhantomData,
+        })
+    }
+
+    /// The walk failed as TLC's does: the worker builds no counterexample and runs no
+    /// POSTCONDITION, and TLC reports nothing of it
+    pub fn failed<C>(self, kind: RecoveryFailureKind) -> WitnessEnd<'r, C> {
+        WitnessEnd::Failed(WorkerWalkFailure { kind })
+    }
+}
+
+/// The witness ALIAS on each state of the worker's counterexample, in order
+pub struct WitnessAliases<'r, C> {
+    trace: FiniteTrace,
+    stored: usize,
+    next: usize,
+    values: C,
+    postconditions: bool,
+    brand: Brand<'r>,
+}
+
+/// What the witness ALIAS does next
+pub enum AliasNext<'r, C> {
+    Evaluate(PendingAlias<'r, C>),
+    Done(WitnessEnd<'r, C>),
+}
+
+/// A witness ALIAS evaluation the schedule waits on
+pub struct PendingAlias<'r, C> {
+    aliases: WitnessAliases<'r, C>,
+    request: ShowRequest<'r>,
+}
+
+impl<'r, C: RowSink> WitnessAliases<'r, C> {
+    /// The next evaluation in TLC's order
+    pub fn next(self) -> AliasNext<'r, C> {
+        let k = self.next;
+        if k == self.trace.states {
+            return AliasNext::Done(WitnessEnd::Ready(Counterexample {
+                kind: CounterexampleKind::Aliased(self.trace.states),
+                values: self.values,
+                postconditions: self.postconditions,
+                brand: PhantomData,
+            }));
+        }
+        let lookup = if k == 0 {
+            Lookup::Initial
+        } else if k < self.stored {
+            Lookup::Stored
+        } else {
+            Lookup::Rebuilt
+        };
+        let pair = if k + 1 < self.trace.states {
+            Pair::State(k + 1)
+        } else {
+            Pair::Itself
+        };
+        let request = ShowRequest {
+            state: k,
+            pair,
+            trace: TraceSource::WorkerLookup(RecoveredState {
+                state: k,
+                lookup,
+                brand: PhantomData,
+            }),
+            brand: PhantomData,
+        };
+        AliasNext::Evaluate(PendingAlias {
+            aliases: self,
+            request,
+        })
+    }
+}
+
+impl<'r, C: RowSink> PendingAlias<'r, C> {
+    /// The evaluation the engine makes
+    pub fn request(&self) -> ShowRequest<'r> {
+        self.request
+    }
+
+    /// The engine evaluated it to `value`, which joins the counterexample
+    pub fn evaluated(mut self, value: C::Row) -> WitnessAliases<'r, C> {
+        self.aliases.values.push(value);
+        self.aliases.next += 1;
+        self.aliases
+    }
+}
+
+/// How the worker's walk failed
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerWalkFailure {
+    kind: RecoveryFailureKind,
+}
+
+impl WorkerWalkFailure {
+    /// How it failed
+    pub const fn kind(&self) -> RecoveryFailureKind {
+        self.kind
+    }
+}
+
+/// A sink for a counterexample of raw states, which holds no values of its own
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoValues;
+
+impl RowSink for NoValues {
+    type Row = core::convert::Infallible;
+    fn push(&mut self, row: Self::Row) {
+        match row {}
+    }
+}
+
+/// What a counterexample's states are
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CounterexampleKind {
+    /// The first this many states of the trace, raw
+    RawStates(usize),
+    /// The witness ALIAS's value on each of this many states, the counterexample's values
+    Aliased(usize),
+    /// A lasso's raw states, closed as given
+    Lasso { states: usize, close: LassoClose },
+    /// None: the search found no failure
+    Empty,
+}
+
+/// The counterexample a POSTCONDITION reads (`CounterExample`), which only a finished
+/// witness makes
+pub struct Counterexample<'r, C> {
+    kind: CounterexampleKind,
+    values: C,
+    postconditions: bool,
+    brand: Brand<'r>,
+}
+
+impl<'r, C> Counterexample<'r, C> {
+    /// What its states are
+    pub const fn kind(&self) -> CounterexampleKind {
+        self.kind
+    }
+
+    /// The witness ALIAS's values, where [`CounterexampleKind::Aliased`]
+    pub const fn values(&self) -> &C {
+        &self.values
+    }
+
+    /// The POSTCONDITIONs that read it, where TLC evaluates them after this end
+    pub fn postconditions(self, totals: Totals) -> Option<Postconditions<'r, C>> {
+        self.postconditions.then_some(Postconditions {
+            counterexample: self,
+            totals,
+            after: After::Failure,
+        })
+    }
+}
+
+/// How the witness ended
+pub enum WitnessEnd<'r, C> {
+    /// The counterexample, ready for the POSTCONDITIONs
+    Ready(Counterexample<'r, C>),
+    /// The worker's walk failed, and nothing follows it
+    Failed(WorkerWalkFailure),
+    /// No counterexample is built
+    NotScheduled,
+}
+
+// ------------------------------------------------------------------------------------------
+// the POSTCONDITIONs
+
+/// Whether the POSTCONDITIONs follow a finished search or a failure, which decides what a
+/// constant one does
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum After {
+    Success,
+    Failure,
+}
+
+/// The POSTCONDITIONs once the search ended, with what they read
+pub struct Postconditions<'r, C> {
+    counterexample: Counterexample<'r, C>,
+    totals: Totals,
+    after: After,
+}
+
+impl<'r> Postconditions<'r, NoValues> {
+    /// The POSTCONDITIONs after a search that found no failure, which read an empty
+    /// counterexample and `totals`
+    pub fn after_success(totals: Totals) -> Self {
+        Postconditions {
+            counterexample: Counterexample {
+                kind: CounterexampleKind::Empty,
+                values: NoValues,
+                postconditions: true,
+                brand: PhantomData,
+            },
+            totals,
+            after: After::Success,
+        }
+    }
+}
+
+/// How resolving the cfg's POSTCONDITIONs ended
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Resolved {
+    /// Each names a definition TLC evaluates
+    Definitions,
+    /// The one at this index is a constant, which TLC refuses before evaluating any
+    Constant(usize),
+}
+
+/// What a constant POSTCONDITION does
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstantPostcondition {
+    /// TLC reports the error and exits 255 (`The post condition P cannot be a constant.`)
+    Raised(usize),
+    /// The worker that resolves it catches the error and reports nothing, so the check keeps
+    /// its verdict and no POSTCONDITION is evaluated
+    Swallowed(usize),
+}
+
+/// The POSTCONDITIONs ready to evaluate, in the cfg's order
+pub struct Evaluating<'r, C> {
+    counterexample: Counterexample<'r, C>,
+    totals: Totals,
+    next: usize,
+    count: usize,
+}
+
+/// How one POSTCONDITION evaluated
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Held {
+    True,
+    False,
+    /// Evaluating it raised an error TLC raises too
+    Raised,
+}
+
+/// What follows a POSTCONDITION
+pub enum PostNext<'r, C> {
+    /// The POSTCONDITION at this index, evaluated next
+    Evaluate(Evaluating<'r, C>),
+    /// Every POSTCONDITION held, or the one at this index ended the evaluation
+    Done(Option<usize>),
+}
+
+impl<'r, C> Postconditions<'r, C> {
+    /// What the POSTCONDITIONs read
+    pub fn counterexample(&self) -> &Counterexample<'r, C> {
+        &self.counterexample
+    }
+
+    /// The totals they read
+    pub fn totals(&self) -> Totals {
+        self.totals
+    }
+
+    /// TLC resolves the whole list before evaluating any (`Tool.getPostConditionSpecs`): of
+    /// `count`, as `resolved` says
+    pub fn resolve(
+        self,
+        count: usize,
+        resolved: Resolved,
+    ) -> Result<Evaluating<'r, C>, ConstantPostcondition> {
+        match (resolved, self.after) {
+            (Resolved::Definitions, _) => Ok(Evaluating {
+                counterexample: self.counterexample,
+                totals: self.totals,
+                next: 0,
+                count,
+            }),
+            (Resolved::Constant(k), After::Success) => Err(ConstantPostcondition::Raised(k)),
+            (Resolved::Constant(k), After::Failure) => Err(ConstantPostcondition::Swallowed(k)),
+        }
+    }
+}
+
+impl<'r, C> Evaluating<'r, C> {
+    /// The index of the POSTCONDITION evaluated next, none once all are
+    pub fn current(&self) -> Option<usize> {
+        (self.next < self.count).then_some(self.next)
+    }
+
+    /// What the POSTCONDITIONs read
+    pub fn counterexample(&self) -> &Counterexample<'r, C> {
+        &self.counterexample
+    }
+
+    /// The totals they read
+    pub fn totals(&self) -> Totals {
+        self.totals
+    }
+
+    /// The current POSTCONDITION evaluated as `held`
+    pub fn evaluated(mut self, held: Held) -> PostNext<'r, C> {
+        let k = self.next;
+        match held {
+            Held::True => {
+                self.next += 1;
+                if self.next >= self.count {
+                    PostNext::Done(None)
+                } else {
+                    PostNext::Evaluate(self)
+                }
+            }
+            Held::False | Held::Raised => PostNext::Done(Some(k)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec::Vec;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Rows(Vec<(usize, usize, Option<usize>)>);
+
+    impl RowSink for Rows {
+        type Row = (usize, usize, Option<usize>);
+        fn push(&mut self, row: Self::Row) {
+            self.0.push(row);
+        }
+    }
+
+    /// The printer's operations in order, as `R(k)` for a recovery ending at `k` and
+    /// `(state, paired, Trace length)` for a row, with the rows it kept
+    fn schedule(trace: FiniteTrace, fail_at: Option<usize>) -> (Vec<std::string::String>, Rows) {
+        let mut ops = Vec::new();
+        let mut d = WorkerFailure::new(trace).display(Rows::default());
+        loop {
+            match d.next() {
+                DisplayNext::Recover(r) => {
+                    ops.push(std::format!("R{}", r.op().last()));
+                    if fail_at == Some(r.op().last()) {
+                        match r
+                            .failed(RecoveryFailureKind::EvalFault(crate::RaisedKind::Assert))
+                            .expect("a modeled failure")
+                        {
+                            DisplayEnd::Interrupted(p, _) => return (ops, p.rows),
+                            _ => panic!("an interrupted printer"),
+                        }
+                    }
+                    d = r.recovered();
+                }
+                DisplayNext::Show(s) => {
+                    let q = s.request();
+                    let len = match q.trace() {
+                        TraceSource::Supplied(p) => Some(p.len()),
+                        TraceSource::WorkerLookup(_) => None,
+                    };
+                    ops.push(std::format!("S{}", q.state()));
+                    d = s.shown((q.state(), q.paired(), len));
+                }
+                DisplayNext::Raw(r) => {
+                    ops.push("raw".into());
+                    d = r.shown((0, 0, None));
+                }
+                DisplayNext::Done(DisplayEnd::Complete(p)) => return (ops, p.rows),
+                DisplayNext::Done(_) => panic!("a complete printer"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_printer_recovers_the_whole_prefix_before_showing_it() {
+        let five = FiniteTrace::new(5, FiniteEnd::Stored).unwrap();
+        let (ops, rows) = schedule(five, None);
+        assert_eq!(ops, ["R2", "S0", "S1", "S2", "R3", "S3", "R4", "S4"]);
+        assert_eq!(
+            rows.0,
+            [
+                (0, 1, Some(1)),
+                (1, 2, Some(2)),
+                (2, 3, Some(3)),
+                (3, 4, Some(4)),
+                (4, 4, Some(5))
+            ]
+        );
+    }
+
+    #[test]
+    fn an_initial_expanded_state_is_shown_before_its_successor_is_rebuilt() {
+        let two = FiniteTrace::new(2, FiniteEnd::Stored).unwrap();
+        let (ops, rows) = schedule(two, None);
+        assert_eq!(ops, ["S0", "R1", "S1"]);
+        assert_eq!(rows.0, [(0, 1, Some(0)), (1, 1, Some(0))]);
+        let dead = FiniteTrace::new(1, FiniteEnd::Expanded).unwrap();
+        assert_eq!(schedule(dead, None).0, ["raw"]);
+    }
+
+    #[test]
+    fn a_deadlocked_state_pairs_with_itself() {
+        let three = FiniteTrace::new(3, FiniteEnd::Expanded).unwrap();
+        let (ops, rows) = schedule(three, None);
+        assert_eq!(ops, ["R1", "S0", "S1", "R2", "S2"]);
+        assert_eq!(rows.0[2], (2, 2, Some(3)));
+    }
+
+    #[test]
+    fn a_failed_rebuild_keeps_only_the_rows_shown_before_it() {
+        let two = FiniteTrace::new(2, FiniteEnd::Stored).unwrap();
+        let (ops, rows) = schedule(two, Some(1));
+        assert_eq!(ops, ["S0", "R1"]);
+        assert_eq!(rows.0.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_transition_exits_with_no_witness() {
+        let two = FiniteTrace::new(3, FiniteEnd::Stored).unwrap();
+        let walk = WitnessPlan::Walk {
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias: true,
+            postconditions: true,
+        };
+        let DisplayNext::Recover(r) = WorkerFailure::new(two).display(Rows::default()).next()
+        else {
+            panic!("a recovery first")
+        };
+        let end = r
+            .failed(RecoveryFailureKind::NoMatchingTransition)
+            .expect("modeled");
+        let (rows, witness) = end.into_witness(walk);
+        assert!(rows.is_none());
+        assert!(matches!(
+            witness,
+            Witness::NotScheduled(WitnessEnd::NotScheduled)
+        ));
+    }
+
+    #[test]
+    fn the_witness_alias_looks_up_stored_states_and_refuses_rebuilt_ones() {
+        let three = FiniteTrace::new(3, FiniteEnd::Stored).unwrap();
+        let walk = PendingWalk {
+            trace: three,
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias: true,
+            postconditions: true,
+            brand: PhantomData,
+        };
+        let WalkEnd::Aliases(mut a) = walk.recovered(Rows::default()) else {
+            panic!("aliases")
+        };
+        let mut lookups = Vec::new();
+        let cx = loop {
+            match a.next() {
+                AliasNext::Evaluate(p) => {
+                    let q = p.request();
+                    let TraceSource::WorkerLookup(s) = q.trace() else {
+                        panic!("a worker lookup")
+                    };
+                    lookups.push((s.lookup(), q.paired()));
+                    a = p.evaluated((q.state(), q.paired(), None));
+                }
+                AliasNext::Done(WitnessEnd::Ready(cx)) => break cx,
+                AliasNext::Done(_) => panic!("ready"),
+            }
+        };
+        assert_eq!(
+            lookups,
+            [
+                (Lookup::Initial, 1),
+                (Lookup::Stored, 2),
+                (Lookup::Rebuilt, 2)
+            ]
+        );
+        assert_eq!(cx.kind(), CounterexampleKind::Aliased(3));
+    }
+
+    #[test]
+    fn a_lasso_stem_state_reads_the_states_before_it() {
+        let lasso = Lasso::new(1, 3, LassoClose::BackTo(1), true).unwrap();
+        let mut d = lasso.display(Rows::default());
+        let rows = loop {
+            match d.next() {
+                LassoNext::Show(s) => {
+                    let q = s.request();
+                    let TraceSource::Supplied(p) = q.trace() else {
+                        panic!("supplied")
+                    };
+                    d = s.shown((q.state(), q.paired(), Some(p.len())));
+                }
+                LassoNext::Done(rows, _) => break rows,
+            }
+        };
+        assert_eq!(rows.0, [(0, 1, Some(0)), (1, 2, Some(2)), (2, 1, Some(3))]);
+        let cycle = Lasso::new(0, 2, LassoClose::BackTo(0), true).unwrap();
+        let mut d = cycle.display(Rows::default());
+        let rows = loop {
+            match d.next() {
+                LassoNext::Show(s) => {
+                    let q = s.request();
+                    let TraceSource::Supplied(p) = q.trace() else {
+                        panic!("supplied")
+                    };
+                    d = s.shown((q.state(), q.paired(), Some(p.len())));
+                }
+                LassoNext::Done(rows, _) => break rows,
+            }
+        };
+        assert_eq!(rows.0, [(0, 1, Some(1)), (1, 0, Some(2))]);
+    }
+
+    #[test]
+    fn a_constant_postcondition_is_refused_before_any_is_evaluated() {
+        let totals = Totals::Exact(ExactTotals::verified(2, 1, 0, 1));
+        let after = Postconditions::after_success(totals);
+        assert_eq!(
+            after.resolve(2, Resolved::Constant(1)).err(),
+            Some(ConstantPostcondition::Raised(1))
+        );
+        let cx = Counterexample::<NoValues> {
+            kind: CounterexampleKind::RawStates(1),
+            values: NoValues,
+            postconditions: true,
+            brand: PhantomData,
+        };
+        let post = cx.postconditions(totals).expect("postconditions follow");
+        assert_eq!(
+            post.resolve(2, Resolved::Constant(1)).err(),
+            Some(ConstantPostcondition::Swallowed(1))
+        );
+    }
+
+    #[test]
+    fn postconditions_stop_at_the_first_that_does_not_hold() {
+        let totals = Totals::Unavailable(TotalsUnavailable::ParallelStop);
+        let Ok(e) = Postconditions::after_success(totals).resolve(3, Resolved::Definitions) else {
+            panic!("definitions")
+        };
+        assert_eq!(e.current(), Some(0));
+        let PostNext::Evaluate(e) = e.evaluated(Held::True) else {
+            panic!("a second")
+        };
+        assert!(matches!(e.evaluated(Held::False), PostNext::Done(Some(1))));
+        assert_eq!(totals.exact().err(), Some(TotalsUnavailable::ParallelStop));
+    }
+
+    #[test]
+    fn the_reporting_diameter_is_never_below_one() {
+        assert_eq!(reporting_diameter(0), 1);
+        assert_eq!(reporting_diameter(1), 1);
+        assert_eq!(reporting_diameter(5), 5);
+    }
+}

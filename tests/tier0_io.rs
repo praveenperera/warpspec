@@ -310,17 +310,18 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
         0,
         Interp::Refuses("result record taken whole"),
     ),
+    // a record literal keeps its written order, so ToString prints it as TLC does
     (
         "tests/specs/review",
         "ExecShapeLiteral",
         10,
-        Interp::Refuses("ToString of a value holding a record of several fields"),
+        Interp::Exits(10),
     ),
     (
         "tests/specs/review",
         "CounterExampleLiteral",
         10,
-        Interp::Refuses("ToString of a value holding a record of several fields"),
+        Interp::Exits(10),
     ),
     // {1, "a"}, which TLC sorts only once SetToSeq compares its members
     ("tests/specs/review", "SetToSeqMixed", 10, Interp::Exits(10)),
