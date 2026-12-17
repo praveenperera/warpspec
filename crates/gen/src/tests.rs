@@ -1039,7 +1039,7 @@ fn failed_generation_preserves_prior_model_and_output() {
     ).expect("bounded counter");
     let sites = model.sites.clone();
     assert!(!sites.is_empty());
-    let source = crate::direct_lir::rust_model(&model, &report).src;
+    let source = crate::direct_lir::rust_model(&model, &report).unwrap().src;
     let lir = crate::direct_lir::lower(&model).expect("counter lowers");
     let z = model.names.string("zeta".into());
     let a = model.names.string("alpha".into());
@@ -1056,7 +1056,10 @@ fn failed_generation_preserves_prior_model_and_output() {
     assert!(matches!(failed, Err(ref e) if e.downcast_ref::<crate::Rejected>().is_some()));
     assert!(z < a);
     assert_eq!(model.sites, sites);
-    assert_eq!(crate::direct_lir::rust_model(&model, &report).src, source);
+    assert_eq!(
+        crate::direct_lir::rust_model(&model, &report).unwrap().src,
+        source
+    );
     assert_eq!(crate::direct_lir::lower(&model).unwrap(), lir);
     let (other, _) = generate_with(
         "opposite",
@@ -1081,7 +1084,39 @@ fn failed_generation_preserves_prior_model_and_output() {
         }
     }
     assert!(z < a);
-    assert_eq!(crate::direct_lir::rust_model(&model, &report).src, source);
+    assert_eq!(
+        crate::direct_lir::rust_model(&model, &report).unwrap().src,
+        source
+    );
+}
+
+/// A model the lowering refuses gets no Rust model file: the refusal comes back typed, for the
+/// generator to stop with, rather than as a file whose compilation fails
+#[test]
+fn a_model_the_lowering_refuses_gets_no_rust_model_file() {
+    let body = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nLive == []<>(x = 2)";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Live\n";
+    let (lowered, refused) = std::thread::Builder::new()
+        .stack_size(crate::GEN_STACK)
+        .spawn(move || {
+            let (mut model, report) =
+                compile_model("refused-live", &[("Main", body)], cfg).expect("stages");
+            let lowered = crate::direct_lir::rust_model(&model, &report)
+                .map(|r| r.src.contains("pub mod live"));
+            // a liveness atom that runs an effect each time TLC's liveness checker evaluates
+            // it, in an order no lowered backend keeps
+            model.live.effectful = Some("Live".into());
+            (
+                lowered,
+                crate::direct_lir::rust_model(&model, &report).err(),
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(lowered, Ok(true));
+    let why = "inconsistent module metadata: temporal effects require TLC evaluation order";
+    assert_eq!(refused, Some(crate::direct_lir::RustRefused(why.into())));
 }
 
 /// The spec generated with these generator flags, every round as the binary runs them
@@ -3493,7 +3528,7 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
         !built.iter().any(|&(k, _)| k == 260),
         "a union listed msgs' members: {built:?}"
     );
-    let src = crate::direct_lir::rust_model(&model, &report).src;
+    let src = crate::direct_lir::rust_model(&model, &report).unwrap().src;
     assert!(src.len() < 8 << 20, "{} bytes", src.len());
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), name, d)
@@ -4466,7 +4501,7 @@ TypeOK == s \\subseteq 1..10 /\\ pc \\in {\"V0\", \"SE\", \"AC\"} /\\ rcvd \\sub
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
             let (m, rep) = compile_model("foldfam", &[("Main", body)], cfg).expect("generates");
-            let src = crate::direct_lir::rust_model(&m, &rep).src;
+            let src = crate::direct_lir::rust_model(&m, &rep).unwrap().src;
             let max_levels = m.slots.iter().map(|s| s.cx.family.len()).max().unwrap_or(0);
             (m.slots.len(), max_levels, src.len())
         })

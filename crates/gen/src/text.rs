@@ -33,22 +33,30 @@ pub fn comment(s: &str) -> String {
     out
 }
 
-/// `s` as a Rust string literal, quotes included: everything outside printable ASCII, and
-/// the quote and backslash, is escaped, so the value is exactly `s` and nothing in it can end
-/// the literal
-pub fn str_lit(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        if (' '..='~').contains(&c) && c != '"' && c != '\\' {
-            out.push(c);
-        } else {
-            escape(c, &mut out);
+/// Rust string literals for the tests that build generated text: the generator writes none,
+/// as `warpspec_lir::rust_emit` writes every literal of the model file
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// `s` as a Rust string literal, quotes included: everything outside printable ASCII, and
+    /// the quote and backslash, is escaped, so the value is exactly `s` and nothing in it can end
+    /// the literal
+    pub(crate) fn str_lit(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            if (' '..='~').contains(&c) && c != '"' && c != '\\' {
+                out.push(c);
+            } else {
+                super::escape(c, &mut out);
+            }
         }
+        out.push('"');
+        out
     }
-    out.push('"');
-    out
 }
+
+#[cfg(test)]
+pub(crate) use test_support::str_lit;
 
 #[cfg(test)]
 mod tests {

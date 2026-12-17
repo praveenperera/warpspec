@@ -94,7 +94,7 @@ pub fn rust_model(name: &str) -> direct_lir::RustModel {
             .stack_size(crate::GEN_STACK)
             .spawn_scoped(s, || {
                 let (model, report) = stage_report(name);
-                direct_lir::rust_model(&model, &report)
+                direct_lir::rust_model(&model, &report).unwrap_or_else(|e| panic!("{name}: {e}"))
             })
             .unwrap()
             .join()
@@ -283,6 +283,6 @@ pub fn width(w: u64) -> VerifiedModule {
 /// The generated model file and the verdict module of one staged test model
 pub fn differential(args: Vec<std::path::PathBuf>, handles: &[&str]) -> (String, VerifiedModule) {
     let (model, report) = direct_lir::stage_with_handles(args, handles).unwrap();
-    let out = direct_lir::rust_model(&model, &report);
-    (out.src, out.module.unwrap())
+    let out = direct_lir::rust_model(&model, &report).unwrap();
+    (out.src, out.module)
 }

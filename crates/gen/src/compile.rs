@@ -3604,7 +3604,7 @@ fn intern_until_generated(
                 if let Some(why) = &loops_why {
                     out.1.notes.push(loops_note(why));
                 }
-                let src = direct_lir::rust_model(&out.0, &out.1).src;
+                let src = direct_lir::rust_model(&out.0, &out.1)?.src;
                 let size = limits.classify(src.len());
                 let Some(limit) = limits.soft.filter(|&l| src.len() > l) else {
                     return Ok((out.0, out.1, src));

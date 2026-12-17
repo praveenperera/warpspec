@@ -69,62 +69,46 @@ pub fn lower(m: &Model) -> Result<VerifiedModule, DirectLowerUnsupported> {
     warpspec_lir::verify(module).map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
 /// The generated model file a Rust runner compiles and `--out` writes, with the verdict module
-/// it was emitted from
+/// it was emitted from and the state layout its `trace` module decodes states by
 pub struct RustModel {
-    /// The file: the verdict module emitted as Rust, or, where the lowering or the emitter
-    /// refuses the model, a file whose compilation stops with the reason, so no runner checks
-    /// a model the compiled backends do not hold
+    /// The verdict module emitted as Rust
     pub src: String,
-    /// The verdict module, or why the lowering refused the model
-    pub module: Result<VerifiedModule, DirectLowerUnsupported>,
-    /// The state layout the file's `trace` module decodes states by, or why it has none
-    pub layout: Result<warpspec_trace::Layout, String>,
+    pub module: VerifiedModule,
+    pub layout: warpspec_trace::Layout,
 }
+
+/// Why no Rust model file holds a model: the lowering, the state layout or the emitter refused
+/// it, so no compiled backend checks it and the check hands it to the interpreter
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustRefused(pub String);
+
+impl std::fmt::Display for RustRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the Rust runner cannot check this model: {}", self.0)
+    }
+}
+
+impl std::error::Error for RustRefused {}
 
 /// The generated model file of `m`, lowered once as a verdict module and emitted by
 /// `warpspec_lir::rust_emit`, the one Rust emitter every compiled backend shares
-pub fn rust_model(m: &Model, r: &crate::Report) -> RustModel {
-    let header = header(m, r);
-    let module = lower(m);
+pub fn rust_model(m: &Model, r: &crate::Report) -> Result<RustModel, RustRefused> {
+    let module = lower(m).map_err(|e| RustRefused(e.0))?;
     let layout = crate::layout::describe(m)
-        .map_err(|e| format!("the state layout cannot be described: {e}"));
-    let emitted = match (&module, &layout) {
-        (Err(e), _) => Err(e.0.clone()),
-        (Ok(_), Err(why)) => Err(why.clone()),
-        (Ok(v), Ok(layout)) => {
-            let src = warpspec_lir::RunnerSource {
-                header: &header,
-                layout,
-            };
-            warpspec_lir::emit_runner(v, &src)
-                .map(|e| e.code)
-                .map_err(|b| b.reason)
-        }
+        .map_err(|e| RustRefused(format!("the state layout cannot be described: {e}")))?;
+    let header = header(m, r);
+    let src = warpspec_lir::RunnerSource {
+        header: &header,
+        layout: &layout,
     };
-    let src = emitted.unwrap_or_else(|why| refused(&header, &why));
-    RustModel {
+    let src = warpspec_lir::emit_runner(&module, &src)
+        .map_err(|b| RustRefused(b.reason))?
+        .code;
+    Ok(RustModel {
         src,
         module,
         layout,
-    }
-}
-
-/// The file of a model the Rust runner cannot check: its header, which names the model, and
-/// a compile error that says why
-fn refused(header: &[String], why: &str) -> String {
-    let mut o = String::new();
-    for line in header {
-        if line.is_empty() {
-            o.push_str("//!\n");
-        } else {
-            o.push_str(&format!("//! {line}\n"));
-        }
-    }
-    o.push_str(&format!(
-        "\ncompile_error!({});\n",
-        crate::text::str_lit(&format!("the Rust runner cannot check this model: {why}"))
-    ));
-    o
+    })
 }
 
 /// The generated file's doc header: the spec and cfg, the types, the generator's notes, the

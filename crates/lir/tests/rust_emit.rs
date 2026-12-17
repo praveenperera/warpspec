@@ -1892,7 +1892,7 @@ fn main() {
                 let dir = dir.join(name);
                 sc.spawn(move || -> Result<usize, String> {
                     let rm = rust_model(name);
-                    let layout = rm.layout.map_err(|e| format!("{name}: no layout: {e}"))?;
+                    let layout = rm.layout;
                     std::fs::create_dir_all(&dir).unwrap();
                     std::fs::write(dir.join("model.rs"), &rm.src).unwrap();
                     std::fs::write(dir.join("main.rs"), driver).unwrap();
