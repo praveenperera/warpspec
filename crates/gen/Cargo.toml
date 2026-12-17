@@ -41,6 +41,8 @@ warpspec-trace = { workspace = true }
 warpspec-intern = { workspace = true }
 
 [dev-dependencies]
+# the reference machine runs startup for the pipeline's integration tests
+warpspec-interp = { workspace = true }
 warpspec-ptx = { workspace = true }
 warpspec-cranelift = { workspace = true }
 tempfile = "3"
