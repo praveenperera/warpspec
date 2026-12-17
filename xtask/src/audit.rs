@@ -388,6 +388,14 @@ const RULES: &[(&str, &[&str])] = &[
             "let_effects",
         ],
     ),
+    (
+        "crates/interp/src/finalize",
+        &["startup_effects", "interacting_failures", "record_order"],
+    ),
+    (
+        "crates/interp/src/fingerprint",
+        &["record_order", "fingerprint", "value_fingerprints"],
+    ),
     ("crates/tlc-value/src/formats", VALUES),
     (
         "crates/tlc-value/src/file",
@@ -459,8 +467,13 @@ const RULES: &[(&str, &[&str])] = &[
         &["overrides", "local_instance"],
     ),
     (
-        "crates/sema/src/spec_processor",
-        &["spec_conjuncts", "property_instances", "instance_enabled"],
+        "crates/sema/src/binding",
+        &[
+            "spec_conjuncts",
+            "property_instances",
+            "instance_enabled",
+            "overrides",
+        ],
     ),
     ("crates/store/", &["symmetry_storage", "full_table"]),
     ("crates/store/src/dense", &["dense_bitmap"]),
@@ -546,6 +559,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/tlc-value/src/obligation",
         &["lazy_filter_errors", "lazy_fingerprint", "lazy_union"],
     ),
+    ("crates/tlc-value/src/order", &["record_order", "value_order"]),
     (
         "crates/tlc-value/src/bags",
         &["bag_dispatch", "evaluation_order"],
