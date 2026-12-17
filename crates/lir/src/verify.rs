@@ -149,7 +149,7 @@ impl<P: Purpose> Verified<P> {
     /// changes it and verifies it again
     pub fn into_module(self) -> Module {
         let mut m = self.module;
-        m.funcs.retain(|f| TraceWalk::from_name(&f.name).is_none());
+        m.funcs.retain(|f| !traced::is_generated(&f.name));
         m
     }
 
@@ -196,10 +196,7 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     if m.meta.pruned_lowered && !m.meta.pruned_checks {
         return Err(err("meta.pruned_lowered without meta.pruned_checks".into()));
     }
-    if let Some(f) = m
-        .all_funcs()
-        .find(|f| TraceWalk::from_name(&f.name).is_some())
-    {
+    if let Some(f) = m.all_funcs().find(|f| traced::is_generated(&f.name)) {
         return Err(malformed(&f.name)(
             "the name of a trace walk the verifier writes".into(),
         ));
@@ -241,6 +238,7 @@ pub const CPU_ONLY_FNS: &[&str] = &[
     "live_atom_fault",
     "live_tableau",
     TraceWalk::Builds.name(),
+    traced::TRACE_FAULT_FN,
 ];
 
 /// A verified module whose kernels the GPU emitters translate: no function a kernel reaches

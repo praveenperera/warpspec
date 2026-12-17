@@ -10,8 +10,9 @@
 //! back into the value. Anything else is declined ([`Decline`]), for the reference evaluator
 //! to answer
 
+use warpspec_value::R;
 use warpspec_value::canon::{
-    AdmissionError, CanonValue, CheckError, Decline, Function, Name, OpError, Tree,
+    AdmissionError, CanonValue, CheckError, Decline, Function, Name, Node, OpError, Tree,
 };
 use warpspec_value::is_name;
 
@@ -33,6 +34,57 @@ impl Value {
         b: Budget<'_>,
     ) -> Result<CanonValue, AdmissionError> {
         Admit { interner, tree, b }.value(self)
+    }
+
+    /// Reconstructs a normalized TLC [`Value`] from a [`CanonValue`], interning every string
+    /// and model value into `interner`
+    pub fn from_canon(v: &CanonValue, interner: &Interner, b: Budget<'_>) -> R<Value> {
+        b.tick()?;
+        match v.node() {
+            Node::Bool(x) => Ok(Value::Bool(x)),
+            Node::Int(i) => Ok(Value::Int(i64::from(i))),
+            Node::Str(s) => Ok(Value::Str(interner.atom(s.as_str()))),
+            Node::Model(m) => Ok(Value::Model(interner.atom(m.as_str()))),
+            Node::Set(xs) => {
+                b.admit_items::<Value>(xs.len())?;
+                let members = xs
+                    .iter()
+                    .map(|x| Self::from_canon(x, interner, b))
+                    .collect::<R<Vec<_>>>()?;
+                Value::set_unsized(members, b, true)
+            }
+            Node::Seq(xs) => {
+                b.admit_items::<Value>(xs.len())?;
+                let elems = xs
+                    .iter()
+                    .map(|x| Self::from_canon(x, interner, b))
+                    .collect::<R<Vec<_>>>()?;
+                Value::seq(elems, b)
+            }
+            Node::Rec(fs) => {
+                b.admit_items::<(Atom, Value)>(fs.len())?;
+                let fields = fs
+                    .iter()
+                    .map(|(n, x)| {
+                        Ok((interner.atom(n.as_str()), Self::from_canon(x, interner, b)?))
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                Value::rec(fields, b)
+            }
+            Node::Fun(kv) => {
+                b.admit_items::<(Value, Value)>(kv.len())?;
+                let pairs = kv
+                    .iter()
+                    .map(|(k, x)| {
+                        Ok((
+                            Self::from_canon(k, interner, b)?,
+                            Self::from_canon(x, interner, b)?,
+                        ))
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                Value::fun(pairs, Dom::Listed, b)
+            }
+        }
     }
 }
 

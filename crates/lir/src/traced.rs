@@ -28,6 +28,16 @@ use crate::ir::{
 };
 use crate::verify::{MODULE, VerifyError, malformed};
 
+/// The fault-lookup helper written beside the trace walks: runs the model's `fault` slot
+/// function with a uniform signature when the model defines it, else returns
+/// [`warpspec_abi::FAULT_OVERFLOW`]
+pub const TRACE_FAULT_FN: &str = "trace_fault";
+
+/// Whether `name` is one of the trace functions [`walks`] generates
+pub fn is_generated(name: &str) -> bool {
+    TraceWalk::from_name(name).is_some() || name == TRACE_FAULT_FN
+}
+
 /// Which builds' events a walk reports
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TraceWalk {
@@ -106,6 +116,8 @@ pub struct SlotShape {
     pub famw: u64,
     /// Whether the slots build one successor per value a cursor walks (`cursor_done`)
     pub family: bool,
+    /// Whether the model defines `fault` to tell failed build checks apart
+    pub has_fault: bool,
     /// Whether the walk checks pruned successors (`pruned`)
     pub pruned: bool,
     /// The slots of a model that calls the checker's runtime, which builds every slot in order
@@ -260,16 +272,81 @@ impl SlotShape {
             mask_words,
             famw,
             family,
+            has_fault: m.func("fault").is_some(),
             pruned,
             every,
         })
     }
 }
 
-/// The trace walks of a model of slot shape `shape`, one per [`TraceWalk`], in
-/// [`TraceWalk::ALL`]'s order
+/// The trace walks of a model of slot shape `shape`, one per [`TraceWalk`] in
+/// [`TraceWalk::ALL`]'s order, plus [`TRACE_FAULT_FN`]
 pub fn walks(shape: &SlotShape) -> Vec<Func> {
-    TraceWalk::ALL.into_iter().map(|w| walk(shape, w)).collect()
+    let mut out: Vec<Func> = TraceWalk::ALL.into_iter().map(|w| walk(shape, w)).collect();
+    out.push(trace_fault(shape));
+    out
+}
+
+/// Uniform fault lookup over `shape`: copies the state (and cursor for a family model) into
+/// scratch locals and calls `fault`, or returns `FAULT_OVERFLOW` when the model has no `fault`
+fn trace_fault(shape: &SlotShape) -> Func {
+    let u32t = Ty::Int(Int::U32);
+    let state = u64_array(shape.words);
+    let cursor = u64_array(shape.famw);
+    let mut w = W {
+        shape,
+        locals: Vec::new(),
+    };
+    let s = w.local("s", state.clone());
+    let k = w.local("k", u32t.clone());
+    let from = w.local("from", cursor.clone());
+    let stmts = if shape.has_fault {
+        let t = w.local("t", state);
+        let mut stmts = vec![Stmt::Let {
+            local: t,
+            init: w.get(s),
+        }];
+        let mut args = vec![
+            Arg::Place(place(s)),
+            Arg::Place(place(t)),
+            Arg::Value(w.get(k)),
+        ];
+        if shape.family {
+            let it = w.local("it", cursor);
+            stmts.push(Stmt::Let {
+                local: it,
+                init: w.get(from),
+            });
+            args.push(Arg::Place(place(it)));
+        }
+        let code = w.call("fault", args, u32t.clone());
+        stmts.push(Stmt::Return(Some(code)));
+        stmts
+    } else {
+        vec![Stmt::Return(Some(u32_(warpspec_abi::FAULT_OVERFLOW)))]
+    };
+    Func {
+        name: TRACE_FAULT_FN.into(),
+        params: vec![
+            Param {
+                local: s,
+                pass: Pass::Ref,
+            },
+            Param {
+                local: k,
+                pass: Pass::Value,
+            },
+            Param {
+                local: from,
+                pass: Pass::Ref,
+            },
+        ],
+        sink: false,
+        ret: u32t,
+        locals: w.locals,
+        labels: 0,
+        body: Block { stmts },
+    }
 }
 
 /// The locals of a walk, by role

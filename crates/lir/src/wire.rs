@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace, Table};
-use crate::traced::TraceWalk;
+use crate::traced;
 use crate::verify::VerifiedModule;
 
 /// Both the IR types and their serialized representation define compatibility
@@ -132,7 +132,7 @@ pub fn to_string(module: &Module, src: &str) -> Result<String, serde_json::Error
         funcs: module
             .funcs
             .iter()
-            .filter(|f| TraceWalk::from_name(&f.name).is_none())
+            .filter(|f| !traced::is_generated(&f.name))
             .collect(),
         meta: &module.meta,
         live: wire_live(module),

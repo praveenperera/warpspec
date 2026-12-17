@@ -13,8 +13,11 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use warpspec_sema::Atom;
-use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
+pub use warpspec_sema::startup::{
+    CanonStartup, CheckerOptions, CompilerInput, StartupOutput, StartupRegister,
+};
+use warpspec_sema::{Atom, Interner};
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
 
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Machine, Register};
@@ -63,13 +66,6 @@ impl std::fmt::Display for CompileDecline {
     }
 }
 
-/// A register's key as it crosses to another machine, its name apart from any interner
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FrozenRegister {
-    Index(i64),
-    Named(String),
-}
-
 /// Where a shared unbuilt union sits in the store: a kept value, or one bound of a kept
 /// recursive function's domain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,11 +95,12 @@ pub(crate) struct FrozenSemanticStore {
     rec_doms: Vec<Option<Vec<Range<usize>>>>,
     shared_cups: Vec<SharedCups>,
     /// The registers, in key order so the store does not depend on hashing
-    registers: Vec<(FrozenRegister, Range<usize>)>,
+    registers: Vec<(StartupRegister, Range<usize>)>,
     made_models: Vec<String>,
     rng: u64,
     environment_loaded: bool,
     draws: Draws,
+    had_effects: bool,
 }
 
 impl FrozenSemanticStore {
@@ -183,12 +180,12 @@ impl FrozenSemanticStore {
             });
         }
         let regs = m.regs.borrow();
-        let mut keyed: Vec<(FrozenRegister, &Value)> = regs
+        let mut keyed: Vec<(StartupRegister, &Value)> = regs
             .iter()
             .map(|(k, v)| {
                 let k = match k {
-                    Register::Index(i) => FrozenRegister::Index(*i),
-                    Register::Named(a) => FrozenRegister::Named(a.as_str().to_string()),
+                    Register::Index(i) => StartupRegister::Index(*i),
+                    Register::Named(a) => StartupRegister::Named(a.as_str().to_string()),
                 };
                 (k, v)
             })
@@ -201,6 +198,10 @@ impl FrozenSemanticStore {
             }
             registers.push((k, encode(&mut buf, v)?));
         }
+        let had_effects = !m.prints.borrow().is_empty()
+            || !m.pending_writes.borrow().is_empty()
+            || !regs.is_empty()
+            || !matches!(m.draws.get(), Draws::None);
         Ok(FrozenSemanticStore {
             names,
             buf,
@@ -213,6 +214,7 @@ impl FrozenSemanticStore {
             rng: m.rng_state(),
             environment_loaded: m.io_utils_initialized(),
             draws: m.draws.get(),
+            had_effects,
         })
     }
 
@@ -298,8 +300,8 @@ impl FrozenSemanticStore {
             let mut regs = m.regs.borrow_mut();
             for (k, range) in &self.registers {
                 let k = match k {
-                    FrozenRegister::Index(i) => Register::Index(*i),
-                    FrozenRegister::Named(n) => Register::Named(prog.interner.atom(n)),
+                    StartupRegister::Index(i) => Register::Index(*i),
+                    StartupRegister::Named(n) => Register::Named(prog.interner.atom(n)),
                 };
                 regs.insert(k, decode(range)?);
             }
@@ -313,30 +315,45 @@ impl FrozenSemanticStore {
         m.thaw_io_utils(self.environment_loaded);
         Ok(())
     }
-}
 
-/// What startup printed and noted, which no later phase changes
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StartupOutput {
-    /// A line of strings for each Print or PrintT startup made
-    pub prints: Vec<Vec<String>>,
-    /// Why each PROPERTY is checked as it is
-    pub notes: Vec<String>,
-}
-
-/// The checker options the run was loaded with, as TLC's command line gives them
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckerOptions {
-    /// TLC's `-workers`
-    pub workers: u32,
-    /// TLC's `-fp`, none where the run picks the polynomial
-    pub fp: Option<u8>,
-    /// TLC's `-seed`
-    pub seed: Option<u64>,
-    /// Whether the check reports deadlocks
-    pub check_deadlock: bool,
-    /// TLC's `-maxSetSize`
-    pub max_set_size: u64,
+    /// Projects startup's frozen values across the `Value::to_canon` seam into a single
+    /// [`Tree`] ranked in TLC's intern order, keeping per-slot admission results so unused
+    /// identity-sensitive values do not decline the whole run
+    fn canonicalize(&self) -> CanonStartup {
+        let interner = Interner::with_order(self.names.iter().cloned());
+        let atoms: Vec<Atom> = self.names.iter().map(|n| interner.atom(n)).collect();
+        let tree = Tree::new(NameTable::new(self.names.iter().map(String::as_str)));
+        let admit = |range: &Range<usize>| -> Result<CanonValue, AdmissionError> {
+            let v = decode_value(
+                &self.buf[range.clone()],
+                &atoms,
+                &interner,
+                Budget::OUTSIDE_EVAL,
+            )
+            .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
+            v.to_canon(&interner, &tree, Budget::OUTSIDE_EVAL)
+        };
+        let cfg = self.cfg.iter().map(admit).collect();
+        let memos = self.memos.iter().map(|r| r.as_ref().map(admit)).collect();
+        let rec_doms = self
+            .rec_doms
+            .iter()
+            .map(|rs| rs.as_ref().map(|sets| sets.iter().map(admit).collect()))
+            .collect();
+        let registers = self
+            .registers
+            .iter()
+            .map(|(k, r)| (k.clone(), admit(r)))
+            .collect();
+        CanonStartup {
+            tree,
+            cfg,
+            memos,
+            rec_doms,
+            registers,
+            had_effects: self.had_effects,
+        }
+    }
 }
 
 /// What TLC's startup computed for one spec and cfg, frozen once, shared across threads. It
@@ -354,20 +371,6 @@ const _: () = {
     const fn shared_across_threads<T: Send + Sync>() {}
     shared_across_threads::<StartupSnapshot>();
 };
-
-/// What a compiler reads of a run's startup: the resolved program, the cfg's plan, startup's
-/// strings and model values in TLC's order, the run's options and its output. It holds no
-/// host handle, interner or evaluation cache
-pub struct CompilerInput<'s> {
-    pub program: &'s ResolvedProgram,
-    pub plan: &'s CheckPlan,
-    /// Every string startup left interned, in TLC's order
-    pub names: &'s [String],
-    /// The model values startup made, in the order it made them, after the cfg's own
-    pub made_models: &'s [String],
-    pub config: &'s CheckerOptions,
-    pub output: &'s StartupOutput,
-}
 
 impl StartupSnapshot {
     /// The snapshot of `m` once its startup ended, which noted `notes`
@@ -418,6 +421,7 @@ impl StartupSnapshot {
             plan: &self.program.plan,
             names: self.store.names(),
             made_models: &self.store.made_models,
+            startup: self.store.canonicalize(),
             config: &self.config,
             output: &self.output,
         })

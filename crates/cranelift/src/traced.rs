@@ -12,15 +12,14 @@ use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use warpspec_abi::FaultKind;
-use warpspec_lir::traced::{Event, SlotShape, TraceWalk};
+use warpspec_lir::traced::{Event, SlotShape, TRACE_FAULT_FN, TraceWalk};
 use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
 use crate::image::Code;
 
 type WalkFn = unsafe extern "C" fn(*const u64, *mut TraceSink) -> u32;
-type BuildFn = unsafe extern "C" fn(*const u64, *mut u64, u32) -> u32;
-type BuildFamFn = unsafe extern "C" fn(*const u64, *mut u64, u32, *mut u64) -> u32;
+type FaultFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
 
 /// The first build of a state that stops the search, as [`TracedModel::first_failure`] finds
 /// it
@@ -161,20 +160,13 @@ unsafe extern "C" fn on_pruned(
     sink.take(Event::Pruned { slot, code, cursor })
 }
 
-/// `fault`, `build`'s checks told apart, for a model that has it
-#[derive(Clone, Copy)]
-enum Fault {
-    Plain(BuildFn),
-    Family(BuildFamFn),
-}
-
 /// A model's trace walks, compiled to native code
 pub struct TracedModel {
     _code: Code,
     shape: SlotShape,
     full: WalkFn,
     builds: WalkFn,
-    fault: Option<Fault>,
+    fault: FaultFn,
 }
 
 // SAFETY: as CompiledModel's: the code is immutable once finalized
@@ -200,35 +192,26 @@ impl TracedModel {
     pub fn compile_with(m: &VerifiedModule, hosts: &crate::Hosts) -> Result<Self, Error> {
         let shape = *m.shape().ok_or_else(|| {
             Error::new(
-                "build",
+                "module",
                 "the model has no slot functions for a trace walk to call",
             )
         })?;
         let with = opt::optimize(m);
-        let mut exports = vec![TraceWalk::Full.name(), TraceWalk::Builds.name()];
-        let fault = m.func("fault").is_some();
-        if fault {
-            exports.push("fault");
-        }
+        let exports = [
+            TraceWalk::Full.name(),
+            TraceWalk::Builds.name(),
+            TRACE_FAULT_FN,
+        ];
         let jit = crate::jit(&with, &exports, hosts)?;
         // SAFETY: the signatures below are the ones the image compiled these functions with: a
         // reference is a pointer, a u32 an i32, the sink a pointer; the verifier fixed the
-        // walks' and `fault`'s signatures
+        // walks' and `trace_fault`'s signatures
         let (full, builds, fault) = unsafe {
             let walk = |name: &str| {
                 jit.ptr(name)
                     .map(|p| std::mem::transmute::<*const u8, WalkFn>(p))
             };
-            let fault = match fault {
-                false => None,
-                true => {
-                    let p = jit.ptr("fault")?;
-                    Some(match shape.family {
-                        true => Fault::Family(std::mem::transmute::<*const u8, BuildFamFn>(p)),
-                        false => Fault::Plain(std::mem::transmute::<*const u8, BuildFn>(p)),
-                    })
-                }
-            };
+            let fault = std::mem::transmute::<*const u8, FaultFn>(jit.ptr(TRACE_FAULT_FN)?);
             (
                 walk(TraceWalk::Full.name())?,
                 walk(TraceWalk::Builds.name())?,
@@ -350,9 +333,12 @@ impl TracedModel {
                     check,
                     cursor,
                 } => {
-                    let fault = match self.fault {
-                        Some(f) if check => self.fault_of(f, s, slot, cursor),
-                        _ => None,
+                    let fault = if check {
+                        // SAFETY: `s` holds one state and `cursor` holds `famw` words
+                        let code = unsafe { (self.fault)(s.as_ptr(), slot, cursor.as_ptr()) };
+                        FaultKind::from_code(code)
+                    } else {
+                        None
                     }
                     .unwrap_or(FaultKind::EncodingLimit);
                     (fault.to_code() & skip_fault_mask == 0).then(|| FirstFailure::Overflow {
@@ -372,18 +358,5 @@ impl TracedModel {
             }
         });
         found
-    }
-
-    /// The fault `fault` names for the build of slot `slot` from `s` at the cursor `from`
-    fn fault_of(&self, f: Fault, s: &[u64], slot: u32, from: &[u64]) -> Option<FaultKind> {
-        let mut u = s.to_vec();
-        let mut at = from.to_vec();
-        let code = match f {
-            // SAFETY: `s` and `u` each hold one state and do not overlap
-            Fault::Plain(f) => unsafe { f(s.as_ptr(), u.as_mut_ptr(), slot) },
-            // SAFETY: as above, and `at` holds the cursor's words
-            Fault::Family(f) => unsafe { f(s.as_ptr(), u.as_mut_ptr(), slot, at.as_mut_ptr()) },
-        };
-        FaultKind::from_code(code)
     }
 }

@@ -39,6 +39,7 @@ mod liveness;
 mod locate;
 mod meta;
 mod model;
+pub mod pipeline;
 mod plan;
 mod possible;
 mod postcondition;

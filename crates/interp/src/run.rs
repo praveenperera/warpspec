@@ -90,20 +90,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use warpspec_abi::finalization::LassoClose;
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
+use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, after_startup,
-    conclude, search_started, settle,
+    Ending, Finalizing, Found, Lasso, Limits, PropertyKind, Report, Stats, Stop, UnderSymmetry,
+    Verdict, after_startup, conclude, search_started, settle, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
-use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
+use crate::finalize::{Finalized, Finalizers, LassoStates, Postconditions, finish_search};
+use crate::list::List;
 use crate::load::{LoadMode, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
-use crate::snapshot::{CompileDecline, StartupSnapshot};
+use crate::snapshot::{CompileDecline, StartupRegister, StartupSnapshot};
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{Cutoff, Value};
 
@@ -312,6 +315,77 @@ pub struct FinalReport {
     pub finalized: Finalized,
 }
 
+/// Which safety violation a compiled search reported
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledSafetyKind {
+    Invariant { name: String },
+    Deadlock,
+    Property { kind: PropertyKind, name: String },
+}
+
+/// Which runtime error a compiled search stopped on, for replay on the reference machine
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledReplayKind {
+    InitError,
+    InvariantError { name: String },
+    NextError,
+    PropertyError { name: String },
+    LivenessError,
+}
+
+/// The search outcome a compiled backend hands to [`ReadyRun::accept_compiled_exit`]
+#[derive(Clone, Debug)]
+pub enum CompiledOutcome {
+    /// Every reachable state held
+    Passed,
+    /// A safety violation reached along `path` (decoded canonical states from an initial state)
+    SafetyViolation {
+        kind: CompiledSafetyKind,
+        path: Vec<Vec<CanonValue>>,
+    },
+    /// A temporal property violation whose lasso runs through `states`, cycling from `stem`
+    LivenessViolation {
+        property: String,
+        states: Vec<Vec<CanonValue>>,
+        stem: usize,
+        close: LassoClose,
+        lasso: Lasso,
+    },
+    /// A runtime error raised along `path`, to be replayed by the reference machine
+    RuntimeReplay {
+        kind: CompiledReplayKind,
+        path: Vec<Vec<CanonValue>>,
+    },
+}
+
+/// Registers a compiled search hands to the finalizer: canonical values or proof unused
+#[derive(Debug)]
+pub enum CompiledRegisters<'run> {
+    Supplied(Vec<(StartupRegister, CanonValue)>),
+    Unused(UnusedProof<'run, Registers>),
+}
+
+/// Seen states a compiled search hands to the finalizer: canonical states or proof unused
+#[derive(Debug)]
+pub enum CompiledSeenStates<'run> {
+    Supplied(Vec<Vec<CanonValue>>),
+    Unused(UnusedProof<'run, SeenStates>),
+}
+
+/// A compiled backend's finished search, branded to one run for admission into
+/// [`ReadyRun::accept_compiled_exit`] and finalization via [`SearchedRun::finish`]
+pub struct CompiledSearchExit<'run> {
+    pub stats: Stats,
+    /// Reporting diameter if the search recorded one
+    pub diameter: Option<u64>,
+    pub outcome: CompiledOutcome,
+    /// Prints emitted during the compiled search, in TLC order
+    pub search_prints: Vec<Vec<String>>,
+    pub registers: CompiledRegisters<'run>,
+    pub seen_states: CompiledSeenStates<'run>,
+    pub under_symmetry: Option<UnderSymmetry>,
+}
+
 /// Loads the spec `spec` under the cfg `cfg`, runs TLC's startup once in a check's order with
 /// the effects `config.grant` allows, and hands the outcome to `run` on the interpreter's
 /// thread, whose admitted stack fits recursive definitions
@@ -492,6 +566,126 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             grant: PhantomData,
         };
         Ok((searched, exit))
+    }
+
+    /// Admits a compiled backend's finished search (`exit`) into this run's continuation,
+    /// converting canonical states and lookups back to the run's interner so
+    /// [`SearchedRun::finish`] runs TLC's single-owner ALIAS and POSTCONDITION pipeline
+    pub fn accept_compiled_exit(
+        self,
+        exit: CompiledSearchExit<'run>,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        let prog = self.prog;
+        let interner = &prog.interner;
+        let budget = self.m.budget();
+        let var_count = prog.hir.vars.len();
+        let convert_state = |state: &[CanonValue]| -> Result<Vec<Value>, Stop> {
+            if state.len() != var_count {
+                return Err(Stop::Unsupported(format!(
+                    "compiled state has {} variables, expected {var_count}",
+                    state.len()
+                )));
+            }
+            state
+                .iter()
+                .map(|v| Value::from_canon(v, interner, budget).map_err(stop))
+                .collect()
+        };
+        if let Some(d) = exit.diameter {
+            self.m.diameter.set(Some(d));
+        }
+        if !exit.search_prints.is_empty() {
+            self.m.prints.borrow_mut().extend(exit.search_prints);
+        }
+        let registers = match exit.registers {
+            CompiledRegisters::Unused(proof) => Requirement::Unused(proof),
+            CompiledRegisters::Supplied(entries) => {
+                let mut map = HashMap::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let key = match k {
+                        StartupRegister::Index(i) => Register::Index(i),
+                        StartupRegister::Named(n) => Register::Named(interner.atom(&n)),
+                    };
+                    let val = Value::from_canon(&v, interner, budget).map_err(stop)?;
+                    map.insert(key, val);
+                }
+                Requirement::Supplied(RunRegisters {
+                    brand: PhantomData,
+                    registers: map,
+                })
+            }
+        };
+        let seen_states = match exit.seen_states {
+            CompiledSeenStates::Unused(proof) => Requirement::Unused(proof),
+            CompiledSeenStates::Supplied(states) => {
+                let mut set = HashSet::with_capacity(states.len());
+                for s in &states {
+                    set.insert(convert_state(s)?);
+                }
+                Requirement::Supplied(RunSeenStates {
+                    brand: PhantomData,
+                    states: set,
+                })
+            }
+        };
+        let (verdict, ending) = match exit.outcome {
+            CompiledOutcome::Passed => (Verdict::Passed, prog.finalizes.then_some(Ending::NoTrace)),
+            CompiledOutcome::LivenessViolation {
+                property,
+                states,
+                stem,
+                close,
+                lasso,
+            } => {
+                let decoded: Vec<List<Value>> = states
+                    .iter()
+                    .map(|s| {
+                        let vals = convert_state(s)?;
+                        budget.admit_items::<Value>(vals.len()).map_err(stop)?;
+                        Ok(List::from(vals))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let ending = prog.finalizes.then_some(Ending::Lasso(LassoStates {
+                    states: decoded,
+                    stem,
+                    close,
+                }));
+                (Verdict::LivenessViolated { property, lasso }, ending)
+            }
+            CompiledOutcome::SafetyViolation { path, .. }
+            | CompiledOutcome::RuntimeReplay { path, .. } => {
+                if path.is_empty() {
+                    return Err(Stop::Unsupported(
+                        "compiled failure exit carried an empty state path".into(),
+                    ));
+                }
+                for s in &path {
+                    let _ = convert_state(s)?;
+                }
+                return Err(Stop::Unsupported(
+                    "compiled failure trace replay is not yet wired".into(),
+                ));
+            }
+        };
+        let found: Found = (verdict, exit.stats, None, exit.under_symmetry, None, None);
+        let verified = VerifiedSearchExit {
+            brand: PhantomData,
+            found,
+            ending,
+            registers,
+            seen_states,
+        };
+        let searched = ReferenceMachine {
+            identity: self.identity,
+            m: self.m,
+            prog: self.prog,
+            limits: self.limits,
+            start: self.start,
+            notes: self.notes,
+            phase: Searched { _private: () },
+            grant: PhantomData,
+        };
+        Ok((searched, verified))
     }
 }
 

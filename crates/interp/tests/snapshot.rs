@@ -258,3 +258,127 @@ fn a_java_property_write_is_refused() {
         Ok(Ran::Finished { report, .. }) => panic!("finished: {:?}", report.report.verdict),
     }
 }
+
+/// StartupSnapshot::compiler_input projects configured constants, operator memos, and
+/// registers across Value::to_canon into a canonical Tree without exposing warpspec-tlc-value
+#[test]
+fn compiler_input_exposes_canonical_startup_constants_and_registers() {
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_canon_startup",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    let spec = dir.0.join("CanonStart.tla");
+    let cfg = dir.0.join("CanonStart.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE CanonStart ----\nEXTENDS Naturals, TLC\nCONSTANT N\nVARIABLE x\n\
+         Double == N * 2\nASSUME Double = 6 /\\ TLCSet(1, <<\"a\", N>>)\n\
+         Init == x = 0\nNext == x' = x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "CONSTANT N = 3\nINIT Init\nNEXT Next\n").unwrap();
+    let res = startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected ready run");
+            };
+            let snap = ready.snapshot().expect("snapshot").clone();
+            let input = snap.compiler_input().expect("compiler input");
+            assert!(input.startup.had_effects);
+            assert_eq!(input.startup.cfg.len(), 1);
+            let n = input.startup.cfg[0].as_ref().expect("canonical N");
+            assert_eq!(n.to_string(), "3");
+            assert_eq!(input.startup.registers.len(), 1);
+            assert_eq!(
+                input.startup.registers[0].0,
+                warpspec_interp::StartupRegister::Index(1)
+            );
+            let reg_val = input.startup.registers[0]
+                .1
+                .as_ref()
+                .expect("canonical reg");
+            assert_eq!(reg_val.to_string(), "<<\"a\", 3>>");
+            let (searched, exit) = ready.search()?;
+            searched.finish(exit)
+        },
+    )
+    .expect("run succeeded");
+    assert_eq!(res.report.verdict, Verdict::Passed);
+}
+
+/// ReadyRun::accept_compiled_exit feeds a compiled Passed outcome into SearchedRun::finish so
+/// POSTCONDITION runs on the single-owner interpreter continuation with supplied registers
+#[test]
+fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_compiled_exit",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    let spec = dir.0.join("CompPost.tla");
+    let cfg = dir.0.join("CompPost.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE CompPost ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         Init == x = 0\nNext == x' = x\n\
+         Post == TLCGet(1) = 42 /\\ TLCGet(\"distinct\") = 7\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n").unwrap();
+    let res = startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected ready run");
+            };
+            let snap = ready.snapshot().expect("snapshot").clone();
+            let input = snap.compiler_input().expect("compiler input");
+            let unused_seen = ready
+                .prove_unused::<warpspec_interp::SeenStates>()
+                .expect("postcondition never reads seen states");
+            assert!(
+                ready.prove_unused::<warpspec_interp::Registers>().is_none(),
+                "postcondition reads register 1"
+            );
+            let exit = warpspec_interp::CompiledSearchExit {
+                stats: warpspec_interp::Stats {
+                    distinct: 7,
+                    generated: 11,
+                    queue: 0,
+                    depth: 2,
+                    init: None,
+                    widest_level: 1,
+                    seconds: 0.01,
+                },
+                diameter: Some(2),
+                outcome: warpspec_interp::CompiledOutcome::Passed,
+                search_prints: Vec::new(),
+                registers: warpspec_interp::CompiledRegisters::Supplied(vec![(
+                    warpspec_interp::StartupRegister::Index(1),
+                    input.startup.tree.int(42),
+                )]),
+                seen_states: warpspec_interp::CompiledSeenStates::Unused(unused_seen),
+                under_symmetry: None,
+            };
+            let (searched, verified) = ready.accept_compiled_exit(exit)?;
+            searched.finish(verified)
+        },
+    )
+    .expect("compiled exit finished cleanly");
+    assert_eq!(res.report.verdict, Verdict::Passed);
+    assert_eq!(res.report.stats.distinct, 7);
+    match &res.finalized.postconditions {
+        warpspec_interp::Postconditions::Ran { outcomes } => {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].name, "Post");
+            assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
+        }
+        other => panic!("expected Ran postconditions, got {other:?}"),
+    }
+}
