@@ -3578,7 +3578,7 @@ fn intern_until_generated(
         )
     };
     let mut best_large: Option<(Model, Report, String)> = None;
-    loop {
+    'rounds: loop {
         let encoding = Rc::new(EncodingRequests::default());
         let res = generate(session, &encoding, &args);
         let wanted = encoding.dyn_want.take();
@@ -3591,88 +3591,95 @@ fn intern_until_generated(
                 grew = true;
             }
         }
-        let err = match res {
-            Ok(mut out) if !grew => {
-                // attach the cause to this build before it can become the saved fallback
-                if let Some(first) = oversize.as_ref() {
-                    for var in &mut out.0.interned {
-                        if first.vars.contains(&var.name) {
-                            var.packed_mb = Some(megabytes(first.bytes));
+        let err = 'err: {
+            match res {
+                Ok(mut out) if !grew => {
+                    // attach the cause to this build before it can become the saved fallback
+                    if let Some(first) = oversize.as_ref() {
+                        for var in &mut out.0.interned {
+                            if first.vars.contains(&var.name) {
+                                var.packed_mb = Some(megabytes(first.bytes));
+                            }
                         }
                     }
+                    if let Some(why) = &loops_why {
+                        out.1.notes.push(loops_note(why));
+                    }
+                    // a build the runner refuses fails as its generation would, so the rounds can
+                    // fall back to an earlier build or retry with other encodings
+                    let src = match direct_lir::rust_model(&out.0, &out.1) {
+                        Ok(model) => model.src,
+                        Err(e) => break 'err Some(color_eyre::eyre::Report::new(e)),
+                    };
+                    let size = limits.classify(src.len());
+                    let Some(limit) = limits.soft.filter(|&l| src.len() > l) else {
+                        return Ok((out.0, out.1, src));
+                    };
+                    let first = oversize.get_or_insert_with(|| Oversize {
+                        bytes: src.len(),
+                        limit,
+                        vars: Vec::new(),
+                    });
+                    let unrolled_here = out.0.unrolled_members;
+                    let widest = out
+                        .0
+                        .layout
+                        .vars
+                        .iter()
+                        .filter(|(n, l)| !args.dyn_vars.contains_key(n) && l.set_bits() > 64)
+                        .max_by_key(|(_, l)| l.set_bits())
+                        .map(|(v, l)| (v.clone(), l.set_bits()));
+                    let src_len = src.len();
+                    let mut keep = Some((out.0, out.1, src));
+                    // Remember a valid `Large` (within the hard limit) build so an interned-handle
+                    // size-reduction retry that fails falls back to it instead of refusing the spec
+                    if size == CodeSize::Large
+                        && best_large.as_ref().is_none_or(|b| src_len < b.2.len())
+                    {
+                        best_large = keep.take();
+                    }
+                    // unrolling an action's `\E` over a set's members folds each one, which is
+                    // smaller than a loop for most models, but not where each member's branch is
+                    // large; a packed loop is tried before any variable is interned
+                    if !args.member_loops && unrolled_here {
+                        args.member_loops = true;
+                        loops_why = Some(format!(
+                            "is over the {} MB limit (--max-code-mb)",
+                            limit >> 20
+                        ));
+                        continue 'rounds;
+                    }
+                    // the code unrolls a set operation per element of a wide set: held as a
+                    // handle, the set is looped over at run time instead
+                    if let Some((v, bits)) = widest {
+                        let why = format!(
+                            "its sets range over {bits} values, and the generated code unrolled per value is {} MB, over the {} MB limit (--max-code-mb)",
+                            megabytes(src_len),
+                            limit >> 20
+                        );
+                        first.vars.push(v.clone());
+                        args.dyn_vars.insert(v, why);
+                        continue 'rounds;
+                    }
+                    // a sparse set's operations unroll per slot and member field instead
+                    if sparse.is_empty() {
+                        return Ok(best_large.or(keep).unwrap());
+                    }
+                    for v in sparse {
+                        let why = format!(
+                            "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over the {} MB limit (--max-code-mb)",
+                            ty::MAX_SET_BITS,
+                            megabytes(src_len),
+                            limit >> 20
+                        );
+                        first.vars.push(v.clone());
+                        args.dyn_vars.insert(v, why);
+                    }
+                    continue 'rounds;
                 }
-                if let Some(why) = &loops_why {
-                    out.1.notes.push(loops_note(why));
-                }
-                let src = direct_lir::rust_model(&out.0, &out.1)?.src;
-                let size = limits.classify(src.len());
-                let Some(limit) = limits.soft.filter(|&l| src.len() > l) else {
-                    return Ok((out.0, out.1, src));
-                };
-                let first = oversize.get_or_insert_with(|| Oversize {
-                    bytes: src.len(),
-                    limit,
-                    vars: Vec::new(),
-                });
-                let unrolled_here = out.0.unrolled_members;
-                let widest = out
-                    .0
-                    .layout
-                    .vars
-                    .iter()
-                    .filter(|(n, l)| !args.dyn_vars.contains_key(n) && l.set_bits() > 64)
-                    .max_by_key(|(_, l)| l.set_bits())
-                    .map(|(v, l)| (v.clone(), l.set_bits()));
-                let src_len = src.len();
-                let mut keep = Some((out.0, out.1, src));
-                // Remember a valid `Large` (within the hard limit) build so an interned-handle
-                // size-reduction retry that fails falls back to it instead of refusing the spec
-                if size == CodeSize::Large
-                    && best_large.as_ref().is_none_or(|b| src_len < b.2.len())
-                {
-                    best_large = keep.take();
-                }
-                // unrolling an action's `\E` over a set's members folds each one, which is
-                // smaller than a loop for most models, but not where each member's branch is
-                // large; a packed loop is tried before any variable is interned
-                if !args.member_loops && unrolled_here {
-                    args.member_loops = true;
-                    loops_why = Some(format!(
-                        "is over the {} MB limit (--max-code-mb)",
-                        limit >> 20
-                    ));
-                    continue;
-                }
-                // the code unrolls a set operation per element of a wide set: held as a
-                // handle, the set is looped over at run time instead
-                if let Some((v, bits)) = widest {
-                    let why = format!(
-                        "its sets range over {bits} values, and the generated code unrolled per value is {} MB, over the {} MB limit (--max-code-mb)",
-                        megabytes(src_len),
-                        limit >> 20
-                    );
-                    first.vars.push(v.clone());
-                    args.dyn_vars.insert(v, why);
-                    continue;
-                }
-                // a sparse set's operations unroll per slot and member field instead
-                if sparse.is_empty() {
-                    return Ok(best_large.or(keep).unwrap());
-                }
-                for v in sparse {
-                    let why = format!(
-                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over the {} MB limit (--max-code-mb)",
-                        ty::MAX_SET_BITS,
-                        megabytes(src_len),
-                        limit >> 20
-                    );
-                    first.vars.push(v.clone());
-                    args.dyn_vars.insert(v, why);
-                }
-                continue;
+                Ok(_) => None,
+                Err(e) => Some(e),
             }
-            Ok(_) => None,
-            Err(e) => Some(e),
         };
         if let Some(e) = err {
             if grew {
