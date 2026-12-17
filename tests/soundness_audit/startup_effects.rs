@@ -476,7 +476,21 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
         assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
         assert_eq!(v["error"]["kind"], "generation", "{v}");
         assert!(v["trace"].is_null(), "{v}");
-        assert!(v["postcondition"].is_null(), "{v}");
+        if backend == "interp" {
+            // the interpreter owns the finalizers, and Post is what stopped the check: TLC looks
+            // the totals up when Post evaluates TLCGet, which is where the interpreter, holding
+            // no totals of TLC's for this stop, refuses
+            let checked = v["postcondition"]["checked"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{v}"));
+            assert_eq!(checked.len(), 1, "{v}");
+            assert_eq!(checked[0]["kind"], "postcondition", "{v}");
+            assert_eq!(checked[0]["name"], "Post", "{v}");
+            assert_eq!(checked[0]["outcome"], "refused", "{v}");
+            assert_eq!(v["postcondition"]["printed"], serde_json::json!([]), "{v}");
+        } else {
+            assert!(v["postcondition"].is_null(), "{backend}: {v}");
+        }
         for file in ["graph.dot", "alias.csv"] {
             assert!(!d.join(file).exists(), "{backend} published {file}: {v}");
         }
@@ -1292,9 +1306,141 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
         assert_eq!(code, Some(10), "{v}");
         assert_eq!(counts(&v), (1, 2, 1));
         assert_eq!(v["postcondition"]["checked"][0]["outcome"], "failed");
+        // TLC 2026.11.28 (`-workers 1`) made foo when Init wrote foo/child, so Java finds
+        // the directory there
+        let json = "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException";
+        assert_eq!(
+            v["postcondition"]["checked"][0]["message"],
+            java_error(json, "foo (Is a directory)"),
+            "{v}"
+        );
         assert_eq!(fs::read(d.join("foo/child")).unwrap(), b"[1]");
     }
 
+    /// The Java method TLC names when the CommunityModules writer `method` raises
+    fn java_error(method: &str, detail: &str) -> String {
+        format!(
+            "Attempted to apply the operator overridden by the Java method\n{method},\nbut it produced the following error:\n{detail}"
+        )
+    }
+
+    /// What a compiled check does with a writer in a POSTCONDITION
+    #[derive(Clone, Copy)]
+    enum Compiled {
+        /// It evaluates the writer, so it fails as TLC fails
+        Fails,
+        /// It does not evaluate the writer, so the check stops with the POSTCONDITION refused
+        Refuses,
+    }
+
+    /// A writer whose Java cannot open its file fails the POSTCONDITION with Java's error, as
+    /// TLC's does: over a directory, and, for the writers that make no directories (the CSV
+    /// writers and IOSerialize), in a missing one. TLC 2026.11.28 with
+    /// CommunityModules-deps.jar (`tlc2.TLC -workers 1 -noTE Main`, `adir` a directory)
+    /// exits 10 with 2 generated and 1 distinct, and writes nothing. A compiled check that does
+    /// not evaluate the writer stops instead, writing nothing either
+    #[test]
+    fn a_writer_that_cannot_open_its_file_fails_its_postcondition() {
+        const STRING: &str = "tlc2.value.impl.StringValue";
+        const VALUE: &str = "tlc2.value.impl.Value";
+        let json = format!(
+            "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize({STRING},{VALUE}) throws java.io.IOException"
+        );
+        let nd = format!(
+            "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.ndSerialize({STRING},{VALUE}) throws java.io.IOException"
+        );
+        let io = format!(
+            "public static final tlc2.value.IValue tlc2.overrides.IOUtils.ioSerialize(tlc2.value.IValue,{STRING},tlc2.value.impl.BoolValue) throws java.io.IOException"
+        );
+        let csv = format!(
+            "public static {VALUE} tlc2.overrides.CSV.write({STRING},{VALUE},{STRING}) throws java.io.IOException"
+        );
+        let record = format!(
+            "public static {VALUE} tlc2.overrides.CSV.writeRecord({VALUE},{STRING},tlc2.value.impl.BoolValue,{STRING}) throws java.io.IOException"
+        );
+        let cases = [
+            (
+                r#"JsonSerialize("adir", <<2>>)"#,
+                java_error(&json, "adir (Is a directory)"),
+                Compiled::Fails,
+            ),
+            (
+                r#"ndJsonSerialize("adir", <<2>>)"#,
+                java_error(&nd, "adir (Is a directory)"),
+                Compiled::Fails,
+            ),
+            (
+                r#"CBORSerialize("adir", <<2>>)"#,
+                "CBORSerialize could not write adir: java.nio.file.FileSystemException: adir: Is a directory.".to_string(),
+                Compiled::Fails,
+            ),
+            (
+                r#"IOSerialize(<<2>>, "adir", TRUE)"#,
+                java_error(&io, "adir (Is a directory)"),
+                Compiled::Refuses,
+            ),
+            (
+                r#"CSVWrite("%1$s", <<2>>, "adir")"#,
+                java_error(&csv, "adir: Is a directory"),
+                Compiled::Fails,
+            ),
+            (
+                r##"CSVWriteRecord([a |-> 2], "#", FALSE, "adir")"##,
+                java_error(&record, "adir: Is a directory"),
+                Compiled::Fails,
+            ),
+            (
+                r#"IOSerialize(<<2>>, "missing/x.bin", TRUE)"#,
+                java_error(&io, "missing/x.bin (No such file or directory)"),
+                Compiled::Refuses,
+            ),
+            (
+                r#"CSVWrite("%1$s", <<2>>, "missing/x.csv")"#,
+                java_error(&csv, "missing/x.csv"),
+                Compiled::Fails,
+            ),
+            (
+                r##"CSVWriteRecord([a |-> 2], "#", FALSE, "missing/x.csv")"##,
+                java_error(&record, "missing/x.csv"),
+                Compiled::Fails,
+            ),
+        ];
+        for backend in ["interp", "jit", AUTO_COLD] {
+            for (write, message, compiled) in &cases {
+                let dir = tempdir().unwrap();
+                let d = dir.path();
+                fs::create_dir(d.join("adir")).unwrap();
+                let spec = format!(
+                    "---- MODULE Main ----\nEXTENDS Naturals, TLC, Json, CSV, IOUtils, CBOR\nVARIABLE x\nInit == x = 1\nNext == x' = x\nPost == TLCGet(\"distinct\") = 1 /\\ {write}\n====\n"
+                );
+                write_spec(d, "Main", &spec, "INIT Init NEXT Next POSTCONDITION Post");
+                let (code, v) = check_in(d, "Main", backend, &[]);
+                let at = format!("{backend} {write}: {v}");
+                let post = &v["postcondition"]["checked"][0];
+                match (backend, compiled) {
+                    ("jit", Compiled::Refuses) => {
+                        assert_eq!(code, Some(1), "{at}");
+                        assert_eq!(v["result"], "stopped", "{at}");
+                        assert_eq!(v["stats"], Value::Null, "{at}");
+                        assert_eq!(post["name"], "Post", "{at}");
+                        assert_eq!(post["outcome"], "refused", "{at}");
+                    }
+                    _ => {
+                        assert_eq!(code, Some(10), "{at}");
+                        assert_eq!(counts(&v), (1, 2, 1), "{at}");
+                        assert_eq!(post["outcome"], "failed", "{at}");
+                        assert_eq!(post["message"], *message, "{at}");
+                    }
+                }
+                assert!(
+                    d.join("adir").is_dir()
+                        && fs::read_dir(d.join("adir")).unwrap().next().is_none(),
+                    "{at}"
+                );
+                assert!(!d.join("missing").exists(), "{at}");
+            }
+        }
+    }
     #[test]
     fn an_invalid_destination_leaves_no_partial_files_or_directories() {
         for (init, post) in [

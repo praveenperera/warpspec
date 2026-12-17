@@ -127,6 +127,22 @@ fn ran(r: &FinalReport) -> Vec<(&str, &PostconditionHeld)> {
     }
 }
 
+/// Why the interpreter refused `name`, the last POSTCONDITION it evaluated, which leaves the
+/// check with no answer
+fn refused<'a>(p: &'a Postconditions, name: &str) -> &'a str {
+    match p {
+        Postconditions::Ran { outcomes } => match outcomes.last() {
+            Some(PostconditionOutcome {
+                name: n,
+                held: PostconditionHeld::Refused(why),
+                ..
+            }) if n == name => why,
+            other => panic!("expected {name} refused, got {other:?}"),
+        },
+        other => panic!("no POSTCONDITION ran: {other:?}"),
+    }
+}
+
 fn held<'a>(names: &[&'a str]) -> Vec<(&'a str, &'static PostconditionHeld)> {
     names
         .iter()
@@ -438,15 +454,14 @@ fn all_named_reads_each_workers_register_as_tlc_does() {
         [r#"("s:demo" :> <<17>> @@ "s:step" :> <<0>>)"#]
     );
     // and depends on which of several workers took the step
-    match tlc_spec("PostNamed", "PostNamedSearch", 2) {
-        Err(Stop::Unsupported(m)) => {
-            assert!(
-                m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION"),
-                "{m}"
-            )
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let r = tlc_spec("PostNamed", "PostNamedSearch", 2).expect("a report");
+    assert_eq!(r.verdict, Verdict::Passed);
+    let f = r.finalized.as_ref().expect("finalized");
+    let m = refused(&f.postconditions, "Show");
+    assert!(
+        m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION"),
+        "{m}"
+    );
 }
 
 /// A passing check never looks its ALIAS up, so a name that defines nothing or a definition
@@ -662,13 +677,13 @@ fn a_postconditions_register_write_lands_where_its_thread_writes() {
     // on one worker the failing worker's copy is the only one
     let r = check_on("PostNamedAssume1", &assume, cfg, 1).expect("a report");
     assert_eq!(prints(&r), [r#"("s:a" :> <<20>>)"#]);
-    match check_on("PostNamedAssume", &assume, cfg, 2) {
-        Err(Stop::Unsupported(m)) => assert!(
-            m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION: the POSTCONDITION wrote s:a"),
-            "{m}"
-        ),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let r = check_on("PostNamedAssume", &assume, cfg, 2).expect("a report");
+    let m = refused(&r.finalized.postconditions, "Post");
+    assert!(
+        m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION: the POSTCONDITION wrote s:a"),
+        "{m}"
+    );
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
 }
 
 /// The totals a worker's POSTCONDITION reads are TLC's only on one worker: on more, the
@@ -683,10 +698,10 @@ fn a_workers_postcondition_reads_totals_only_on_one_worker() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
     let r = check_on("ParStopStats", body, cfg, 1).expect("a report");
     assert_eq!(prints(&r), [r#"<<"STATS", 5100, 4900>>"#]);
-    match check_on("ParStopStats4", body, cfg, 4) {
-        Err(Stop::Unsupported(m)) => assert!(m.contains("TLCGet(\"stats\").generated"), "{m}"),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let r = check_on("ParStopStats4", body, cfg, 4).expect("a report");
+    let m = refused(&r.finalized.postconditions, "Post");
+    assert!(m.contains("TLCGet(\"stats\").generated"), "{m}");
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
 }
 
 /// Inside ENABLED an ALIAS reads the next state's level as 1, as the search does (TLC's

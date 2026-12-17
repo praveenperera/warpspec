@@ -3030,8 +3030,15 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
             };
             let err = check(&p, &c, &opts, Limits::default())
                 .expect_err("shared repeated union in cached rec_fn domain must refuse");
+            // a refusal past startup keeps the line Warm printed as TLC evaluated it
+            let warm = [vec!["\"warm\"".to_string(), "0".to_string()]];
             assert!(
-                matches!(err, Stop::Unsupported(ref m) if m.contains("unbuilt union")),
+                match &err {
+                    Stop::Unsupported(m) => m.contains("unbuilt union"),
+                    Stop::UnsupportedAfterStartup { why, startup } =>
+                        why.contains("unbuilt union") && *startup == warm,
+                    _ => false,
+                },
                 "{name} workers={workers}: {err:?}"
             );
         }
