@@ -285,7 +285,14 @@ impl<'a> Spec<'a> {
                     Some(_) | None => self.guard_value(e, env, k, st),
                 }
             }
-            ExprKind::App(f, args) => self.act_apply(f, args, env, k, st, e),
+            // TLC's Init never assigns through an applied function: it evaluates the
+            // application as a value, which fails on a variable the body would assign
+            ExprKind::App(f, args) => match st.mode {
+                Mode::Init => self.guard_value(e, env, k, st),
+                Mode::Next | Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
+                    self.act_apply(f, args, env, k, st, e)
+                }
+            },
             ExprKind::Unchanged(x) => {
                 let vars = match self.unchanged_vars(x, env) {
                     Ok(v) => v,

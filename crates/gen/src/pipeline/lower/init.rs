@@ -17,11 +17,11 @@ use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 
 use super::rep::Universes;
 use super::state::Field;
+use crate::pipeline::core_ir::CHECK_EFFECT;
 use crate::pipeline::core_ir::{
     Action, CoreExpr, CoreVal, Def, Effect, EffectPhase, EffectSite, Generated, Judge, Stmt, TempId,
 };
 use crate::pipeline::types::DeclineReason;
-use crate::rt::CHECK_EFFECT;
 
 /// Init's states, packed, with how many TLC generates
 pub struct InitStates {

@@ -45,6 +45,10 @@ pub use super::types::{
 };
 pub use verify::{CoreVerifyError, VerifiedCore, verify_core};
 
+/// The bit the runtime sets in the number of an effect a CONSTRAINT makes on an initial
+/// state, beside the state's place in Init's order; every other effect number stays below it
+pub(crate) const CHECK_EFFECT: u64 = 1 << 32;
+
 /// Where an effect runs, which decides how the runtime numbers it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectPhase {

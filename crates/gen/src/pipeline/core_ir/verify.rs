@@ -11,25 +11,22 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::FaultStage;
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
-    Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
-    EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId, each_operand,
+    Action, Block, CHECK_EFFECT, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
+    EffectPhase, EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId,
+    each_operand,
 };
 use crate::pipeline::specialize::sorts;
 
 /// The highest invariant count whose codes stay clear of every flag `invariants_hold` and the
 /// pruned checks pack beside them
 const MAX_INVARIANTS: usize = (warpspec_abi::PRUNED_TRUNCATED as usize) - 1;
-
-/// The bit the runtime sets in the number of an effect of a CONSTRAINT on an initial state;
-/// every other number stays below it
-const CHECK_EFFECT: u64 = 1 << 32;
 
 /// Why a program fails verification: a defect of the specializer, never a decline
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +161,8 @@ type V<T = ()> = Result<T, CoreVerifyError>;
 struct Verifier<'p> {
     p: &'p CoreProgram,
     defined: HashSet<TempId>,
+    /// The node each pure temporary binds, which a guard is read through
+    defs: HashMap<TempId, CoreExpr>,
     scopes: Vec<HashSet<TempId>>,
     /// The number of the last successor effect met in walk order
     effects: u64,
@@ -176,6 +175,7 @@ pub fn verify_core(p: CoreProgram) -> Result<VerifiedCore, CoreVerifyError> {
     let mut v = Verifier {
         p: &p,
         defined: HashSet::new(),
+        defs: HashMap::new(),
         scopes: vec![HashSet::new()],
         effects: 0,
         loops: 0,
@@ -331,12 +331,19 @@ impl Verifier<'_> {
                     match def {
                         Def::Expr(e) => {
                             self.expr(e, r)?;
-                            let guarded = i
-                                .checked_sub(1)
-                                .is_some_and(|j| matches!(stmts[j], Stmt::Check { .. }));
+                            // the check just before must prove the operation's own condition
+                            // on its own operands
+                            let guarded = i.checked_sub(1).is_some_and(|j| {
+                                if let Stmt::Check { cond, .. } = &stmts[j] {
+                                    self.proves(cond, e)
+                                } else {
+                                    false
+                                }
+                            });
                             if partial(e) && !guarded && !total_on(e) {
                                 return Err(CoreVerifyError::UnguardedPartial(*dst));
                             }
+                            self.defs.insert(*dst, e.clone());
                         }
                         Def::ReadRegister { site, .. } => {
                             self.effect_site(*site, r)?;
@@ -398,6 +405,88 @@ impl Verifier<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `cond` holding proves the partial `e` cannot fail: `q # 0` before `p \div q`,
+    /// `q > 0` before `p % q`, `Len(s) > 0` before `Head(s)` or `Tail(s)`, and
+    /// `k \in DOMAIN f` before `f[k]`, each on the operation's own operands
+    fn proves(&self, cond: &CoreVal, e: &CoreExpr) -> bool {
+        let CoreVal::Dynamic(t, _) = cond else {
+            return false;
+        };
+        let Some(CoreExpr::Binary(op, a, b)) = self.defs.get(t) else {
+            return false;
+        };
+        let zero = |v: &CoreVal| static_int(v) == Some(0);
+        match e {
+            CoreExpr::Binary(CoreBinOp::Div, _, q) => {
+                *op == CoreBinOp::Ne && ((a == q && zero(b)) || (b == q && zero(a)))
+            }
+            CoreExpr::Binary(CoreBinOp::Mod, _, q) => {
+                (*op == CoreBinOp::Gt && a == q && zero(b))
+                    || (*op == CoreBinOp::Lt && b == q && zero(a))
+            }
+            CoreExpr::Unary(CoreUnOp::Head | CoreUnOp::Tail, s) => {
+                (*op == CoreBinOp::Gt && zero(b) && self.is_len(a, s))
+                    || (*op == CoreBinOp::Lt && zero(a) && self.is_len(b, s))
+            }
+            CoreExpr::Binary(CoreBinOp::Apply, f, k) => {
+                *op == CoreBinOp::In && a == k && self.within_domain(b, f)
+            }
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::MakeSet(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::InternOp { .. } => false,
+        }
+    }
+
+    /// Whether `l` is `Len(s)`
+    fn is_len(&self, l: &CoreVal, s: &CoreVal) -> bool {
+        match l {
+            CoreVal::Dynamic(t, _) => {
+                matches!(self.defs.get(t), Some(CoreExpr::Unary(CoreUnOp::Len, x)) if x == s)
+            }
+            CoreVal::Static(_) => false,
+        }
+    }
+
+    /// Whether every member of the set `d` is in `DOMAIN f`: `d` is `DOMAIN f` itself, or the
+    /// static domain a tuple's or record's sort fixes
+    fn within_domain(&self, d: &CoreVal, f: &CoreVal) -> bool {
+        match d {
+            CoreVal::Dynamic(t, _) => {
+                matches!(self.defs.get(t), Some(CoreExpr::Unary(CoreUnOp::Domain, x)) if x == f)
+            }
+            CoreVal::Static(c) => {
+                let Node::Set(ks) = c.node() else {
+                    return false;
+                };
+                match sorts::of(f) {
+                    Sort::Tuple(xs) => ks.iter().all(
+                        |k| matches!(k.node(), Node::Int(i) if i >= 1 && (i as usize) <= xs.len()),
+                    ),
+                    Sort::Record(fs) => ks.iter().all(
+                        |k| matches!(k.node(), Node::Str(s) if fs.contains_key(Reader.str_text(s))),
+                    ),
+                    Sort::Bottom
+                    | Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Model
+                    | Sort::Set(_)
+                    | Sort::Seq(_)
+                    | Sort::Function { .. }
+                    | Sort::Dynamic => false,
+                }
+            }
+        }
     }
 
     fn expr(&self, e: &CoreExpr, r: Region) -> V {
@@ -601,9 +690,9 @@ fn partial(e: &CoreExpr) -> bool {
     }
 }
 
-/// Whether a partial `e` is total on its operands, as their sorts and known values show
-fn total_on(e: &CoreExpr) -> bool {
-    let int = |v: &CoreVal| match v {
+/// The integer `v` is, when known
+fn static_int(v: &CoreVal) -> Option<i32> {
+    match v {
         CoreVal::Static(c) => match c.node() {
             Node::Int(i) => Some(i),
             Node::Bool(_)
@@ -615,7 +704,12 @@ fn total_on(e: &CoreExpr) -> bool {
             | Node::Fun(_) => None,
         },
         CoreVal::Dynamic(..) => None,
-    };
+    }
+}
+
+/// Whether a partial `e` is total on its operands, as their sorts and known values show
+fn total_on(e: &CoreExpr) -> bool {
+    let int = static_int;
     match e {
         CoreExpr::Binary(CoreBinOp::Div, _, q) => int(q).is_some_and(|q| q != 0 && q != -1),
         CoreExpr::Binary(CoreBinOp::Mod, _, q) => int(q).is_some_and(|q| q > 0),

@@ -114,8 +114,8 @@ pub fn lower(
             return Err(DeclineReason::LayoutLimit {
                 var: Some(v.var),
                 why: format!(
-                    "the layout of {} does not hold its sort {:?}",
-                    v.name, v.sort
+                    "the layout of {} holds a sequence longer than its register form",
+                    v.name
                 ),
             }
             .into());

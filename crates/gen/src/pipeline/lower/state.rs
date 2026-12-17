@@ -304,76 +304,81 @@ impl Field {
         Ok(f)
     }
 
-    /// Whether the packed form and the register form `rep` agree on every value's shape
+    /// Whether the register form `rep` holds every value the packed form does: false only for
+    /// a sequence with more slots than the register holds, a capacity the plan may exceed; a
+    /// form that disagrees with the sort's shape is a broken layout contract
     pub fn fits_rep(&self, rep: &Rep, u: &Universes) -> LR<bool> {
-        Ok(match (self, rep) {
-            (Field::Bool(_), Rep::Bool) | (Field::Int { .. }, Rep::Int) => true,
+        let held = |v: &CanonValue| u.index(v).is_some();
+        match (self, rep) {
+            (Field::Bool(_), Rep::Bool) | (Field::Int { .. }, Rep::Int) => Ok(true),
             (Field::Enum { values, .. }, r) => {
                 for v in values.all() {
                     if r.konst(v, u)?.is_none() {
-                        return Ok(false);
+                        return bug(format!("an enum value {v} its sort's form cannot hold"));
                     }
                 }
-                true
+                Ok(true)
             }
-            (Field::BitSet { universe, .. }, Rep::Set(k)) => universe
-                .iter()
-                .all(|v| Kind::of_value(v) == Some(*k) && u.index(v).is_some()),
+            (Field::BitSet { universe, .. }, Rep::Set(k)) => {
+                if universe
+                    .iter()
+                    .all(|v| Kind::of_value(v) == Some(*k) && held(v))
+                {
+                    Ok(true)
+                } else {
+                    bug("a bit set over values of another kind than its sort's members")
+                }
+            }
             (Field::Tuple(fs), Rep::Tuple(rs)) => {
                 if fs.len() != rs.len() {
-                    return Ok(false);
+                    return bug("a tuple layout of another length than its sort");
                 }
-                for (f, r) in fs.iter().zip(rs) {
-                    if !f.fits_rep(r, u)? {
-                        return Ok(false);
-                    }
-                }
-                true
+                all_fit(fs.iter().zip(rs), u)
             }
             (Field::Record(fs), Rep::Record(rs)) => {
                 if fs.len() != rs.len() {
-                    return Ok(false);
+                    return bug("a record layout of other fields than its sort");
                 }
+                let mut pairs = Vec::with_capacity(rs.len());
                 for (n, r) in rs {
-                    match fs.iter().find(|(m, _)| m == n) {
-                        Some((_, f)) if f.fits_rep(r, u)? => {}
-                        Some(_) | None => return Ok(false),
-                    }
+                    let Some((_, f)) = fs.iter().find(|(m, _)| m == n) else {
+                        return bug(format!("a record layout with no field {n}"));
+                    };
+                    pairs.push((f, r));
                 }
-                true
+                all_fit(pairs, u)
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                for (key, f) in keys.iter().zip(range) {
-                    if Kind::of_value(key) != Some(*k)
-                        || u.index(key).is_none()
-                        || !f.fits_rep(r, u)?
-                    {
-                        return Ok(false);
-                    }
+                if keys
+                    .iter()
+                    .any(|key| Kind::of_value(key) != Some(*k) || !held(key))
+                {
+                    return bug("a function layout over keys of another kind than its sort's");
                 }
-                true
+                all_fit(range.iter().map(|f| (f, &**r)), u)
             }
             (Field::Seq { elems, .. }, Rep::Seq(e, cap)) => {
                 if elems.len() > *cap as usize {
                     return Ok(false);
                 }
-                for f in elems {
-                    if !f.fits_rep(e, u)? {
-                        return Ok(false);
-                    }
-                }
-                true
+                all_fit(elems.iter().map(|f| (f, &**e)), u)
             }
             (Field::Sparse { elems, .. }, Rep::Set(k)) => {
-                for f in elems {
-                    if !f.fits_rep(&scalar_rep(*k), u)? {
-                        return Ok(false);
-                    }
-                }
-                true
+                let scalar = scalar_rep(*k);
+                all_fit(elems.iter().map(|f| (f, &scalar)), u)
             }
-            _ => false,
-        })
+            (
+                Field::Bool(_)
+                | Field::Int { .. }
+                | Field::BitSet { .. }
+                | Field::Tuple(_)
+                | Field::Record(_)
+                | Field::Fun { .. }
+                | Field::Seq { .. }
+                | Field::Sparse { .. },
+                _,
+            ) => bug("a layout whose form disagrees with its sort"),
+        }
     }
 
     /// The universe positions of kind `k` whose value a sparse set's slot `slot` can hold,
@@ -930,4 +935,14 @@ pub fn eq(rep: &Rep, a: &StagedVal, b: &StagedVal, u: &Universes) -> BuildResult
             Ok(all)
         }
     }
+}
+
+/// Whether every part holds its register form, as [`Field::fits_rep`] answers
+fn all_fit<'r>(parts: impl IntoIterator<Item = (&'r Field, &'r Rep)>, u: &Universes) -> LR<bool> {
+    for (f, r) in parts {
+        if !f.fits_rep(r, u)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

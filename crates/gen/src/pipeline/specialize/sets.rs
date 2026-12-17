@@ -29,6 +29,7 @@ use crate::pipeline::core_ir::Stmt;
 use crate::pipeline::core_ir::{
     Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, IterPlan, Sort, each_stmt,
 };
+use crate::pipeline::types::DeclineReason;
 
 /// The members `x' \in S` assigns, in TLC's order
 pub(super) enum Stream {
@@ -235,8 +236,27 @@ impl<'a> Spec<'a> {
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         let id = Some(e.id());
         if let Some((a, b, aenv)) = self.union_of(e, env) {
-            let x = self.stream(a, &aenv, st)?;
-            let y = self.stream(b, &aenv, st)?;
+            // TLC's `\cup` asks the first side that reduces to take the other: two that reduce
+            // make one normalized set, enumerated as any set is; one that reduces goes first in
+            // a lazy union that enumerates each side in turn, duplicates included; neither
+            // does keeps the written order
+            let (first, second) = match (self.class(a, &aenv), self.class(b, &aenv)) {
+                (Class::Reducible, Class::Reducible) => return self.whole_stream(e, env, st),
+                (Class::Reducible | Class::Lazy, Class::Lazy) => (a, b),
+                (Class::Lazy, Class::Reducible) => (b, a),
+                (Class::Unknown, Class::Reducible | Class::Lazy | Class::Unknown)
+                | (Class::Reducible | Class::Lazy, Class::Unknown) => {
+                    return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                        op: None,
+                        expr: id,
+                        why: "an assignment from a union whose side TLC may or may not hold \
+                              reduced, which decides the order it enumerates"
+                            .into(),
+                    }));
+                }
+            };
+            let x = self.stream(first, &aenv, st)?;
+            let y = self.stream(second, &aenv, st)?;
             return match (x, y) {
                 (Stream::Static(mut p), Stream::Static(q)) => {
                     p.extend(q);
@@ -251,6 +271,12 @@ impl<'a> Spec<'a> {
                 ) => unsupported("an assignment from a union known only at run time"),
             };
         }
+        self.whole_stream(e, env, st)
+    }
+
+    /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
+    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+        let id = Some(e.id());
         let v = self.value(e, env, st)?;
         match self.enumerable(v, id)? {
             CoreVal::Static(c) => {
@@ -477,6 +503,29 @@ impl<'a> Spec<'a> {
                 Class::Reducible => Class::Reducible,
                 Class::Lazy | Class::Unknown => Class::Lazy,
             },
+            // TLC asks the side that reduces to compute these: `\cup` reduces only when both
+            // sides do, `\cap` when either does, and `\` when its left side does
+            ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
+                match (self.class(&args[0], env), self.class(&args[1], env)) {
+                    (Class::Reducible, Class::Reducible) => Class::Reducible,
+                    (Class::Lazy, Class::Reducible | Class::Lazy | Class::Unknown)
+                    | (Class::Reducible | Class::Unknown, Class::Lazy) => Class::Lazy,
+                    (Class::Reducible | Class::Unknown, Class::Unknown)
+                    | (Class::Unknown, Class::Reducible) => Class::Unknown,
+                }
+            }
+            ExprKind::Builtin(BuiltinId::Intersect, args) if args.len() == 2 => {
+                match (self.class(&args[0], env), self.class(&args[1], env)) {
+                    (Class::Reducible, Class::Reducible | Class::Lazy | Class::Unknown)
+                    | (Class::Lazy | Class::Unknown, Class::Reducible) => Class::Reducible,
+                    (Class::Lazy, Class::Lazy) => Class::Lazy,
+                    (Class::Lazy | Class::Unknown, Class::Unknown)
+                    | (Class::Unknown, Class::Lazy) => Class::Unknown,
+                }
+            }
+            ExprKind::Builtin(BuiltinId::SetMinus, args) if args.len() == 2 => {
+                self.class(&args[0], env)
+            }
             ExprKind::Builtin(
                 BuiltinId::Subset
                 | BuiltinId::Union

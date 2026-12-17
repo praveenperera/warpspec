@@ -1017,10 +1017,23 @@ fn functions_records_tuples_sets_and_model_values_count_as_tlc() {
 }
 
 #[test]
-fn layouts_the_lowering_cannot_hold_decline() {
-    let interned: Vars = |_| vec![(Sort::Int, VarRepr::Interned)];
-    // a sparse set's layout holds no integer
-    let mismatched: Vars = |_| {
+fn layouts_the_lowering_cannot_hold_decline_and_mismatched_ones_are_defects() {
+    // an interned layout uses the arena the lowering does not reach yet
+    let ran = run(
+        "decline_interned",
+        HOUR_CLOCK,
+        "INIT HCini\nNEXT HCnxt\n",
+        |_| vec![(Sort::Int, VarRepr::Interned)],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(ran.core.is_ok(), "the specializer needs no layout form");
+    assert_eq!(
+        ran.compiled.map(|c| c.map(|_| ())),
+        Some(Err(Declined::Feature))
+    );
+    // a layout whose form disagrees with its sort breaks the layout contract: a sparse set
+    // or a Boolean for an integer
+    let sparse: Vars = |_| {
         vec![(
             Sort::Int,
             VarRepr::SparseSet {
@@ -1029,13 +1042,10 @@ fn layouts_the_lowering_cannot_hold_decline() {
             },
         )]
     };
-    // an interned layout uses the arena the lowering does not reach yet
-    for (what, vars, why) in [
-        ("interned", interned, Declined::Feature),
-        ("mismatched", mismatched, Declined::Layout),
-    ] {
+    let boolean: Vars = |_| vec![(Sort::Int, VarRepr::Bool)];
+    for (what, vars) in [("sparse", sparse), ("boolean", boolean)] {
         let ran = run(
-            &format!("decline_{what}"),
+            &format!("mismatched_{what}"),
             HOUR_CLOCK,
             "INIT HCini\nNEXT HCnxt\n",
             vars,
@@ -1045,10 +1055,10 @@ fn layouts_the_lowering_cannot_hold_decline() {
             ran.core.is_ok(),
             "{what}: the specializer needs no layout form"
         );
-        assert_eq!(
-            ran.compiled.map(|c| c.map(|_| ())),
-            Some(Err(why)),
-            "{what}: the lowering declines"
+        assert!(
+            matches!(ran.compiled, Some(Err(Declined::Internal(_)))),
+            "{what}: {:?}",
+            ran.compiled.as_ref().map(|r| r.as_ref().err())
         );
     }
 }
@@ -2363,6 +2373,7 @@ fn effects_and_model_values_run_as_tlc() {
     }
     let int01: Vars = |_| vec![(Sort::Int, int(0, 1))];
     let boolean: Vars = |_| vec![(Sort::Bool, VarRepr::Bool)];
+    let int03: Vars = |_| vec![(Sort::Int, int(0, 2))];
     let line = |s: &str| vec![s.to_owned()];
     let cases = [
         // a CONSTRAINT that prints, on the initial state and on its successor
@@ -2400,6 +2411,52 @@ fn effects_and_model_values_run_as_tlc() {
             vars: int01,
             counts: (1, 2),
             prints: vec![line("1"), line("3"), line("2")],
+        },
+        // `\cup` of two sets TLC reduces is one normalized set: 1 then 3, once each
+        Case {
+            name: "CupNext",
+            spec: "Init == x = 0\nNext == x = 0 /\\ x' \\in {3} \\cup {1, 3} /\\ PrintT(x')",
+            cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            vars: int03,
+            counts: (3, 3),
+            prints: vec![line("1"), line("3")],
+        },
+        Case {
+            name: "CupInit",
+            spec: "Init == x \\in {3} \\cup {1, 3} /\\ PrintT(x)\nNext == UNCHANGED x",
+            cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            vars: int03,
+            counts: (2, 4),
+            prints: vec![line("1"), line("3")],
+        },
+        // a difference reduces when its left side does, so the union is normalized too
+        Case {
+            name: "CupDiff",
+            spec: "Init == x = 0\nNext == x = 0 /\\ x' \\in (0..1 \\ {5}) \\cup {3, 2} /\\ PrintT(x')",
+            cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            vars: int03,
+            counts: (4, 5),
+            prints: vec![line("0"), line("1"), line("2"), line("3")],
+        },
+        // with one lazy side TLC enumerates the side it reduces first, written second here,
+        // then the lazy one, a member of both twice
+        Case {
+            name: "CupLazy",
+            spec: "Init == x = <<0, 0>>\nNext == x[2] = 0 /\\ x' \\in ({0, 1} \\X {1}) \\cup {<<3, 3>>, <<0, 1>>} /\\ PrintT(x')",
+            cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            vars: |_| {
+                vec![(
+                    Sort::Tuple(vec![Sort::Int, Sort::Int]),
+                    VarRepr::Tuple(vec![int(0, 2), int(0, 2)]),
+                )]
+            },
+            counts: (4, 5),
+            prints: vec![
+                line("<<0, 1>>"),
+                line("<<3, 3>>"),
+                line("<<0, 1>>"),
+                line("<<1, 1>>"),
+            ],
         },
         // an untyped model value is in neither Nat nor Int
         Case {
@@ -2635,6 +2692,17 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         temps,
     };
     let int2 = vec![Sort::Int, Sort::Int];
+    // x, the Boolean a guard binds, and the quotient
+    let guarded = vec![Sort::Int, Sort::Bool, Sort::Int];
+    let ne = |dst, k: i32| Stmt::Let {
+        dst,
+        sort: Sort::Bool,
+        def: Def::Expr(CoreExpr::Binary(
+            CoreBinOp::Ne,
+            x.clone(),
+            CoreVal::Static(tree.int(k)),
+        )),
+    };
     let div = |dst| Stmt::Let {
         dst,
         sort: Sort::Int,
@@ -2720,6 +2788,23 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             program(vec![div(TempId(1))], int2.clone(), keep(x.clone())),
             CoreVerifyError::UnguardedPartial(TempId(1)),
         ),
+        // a check before the division that proves another condition than its divisor's
+        (
+            "guard_of_another_condition",
+            program(
+                vec![
+                    ne(TempId(1), 5),
+                    Stmt::Check {
+                        cond: CoreVal::Dynamic(TempId(1), Sort::Bool),
+                        site: FaultSiteId(0),
+                    },
+                    div(TempId(2)),
+                ],
+                guarded.clone(),
+                keep(x.clone()),
+            ),
+            CoreVerifyError::UnguardedPartial(TempId(2)),
+        ),
         // one temporary generated twice
         (
             "duplicate_generation",
@@ -2796,19 +2881,64 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     // the same frame with a guarded division and a numbered print verifies
     let ok = program(
         vec![
+            ne(TempId(1), 0),
             Stmt::Check {
-                cond: yes,
+                cond: CoreVal::Dynamic(TempId(1), Sort::Bool),
                 site: FaultSiteId(0),
             },
-            div(TempId(1)),
+            div(TempId(2)),
             Stmt::Effect {
                 effect: Effect::PrintT { value: x.clone() },
                 site: successor(Some(1)),
             },
         ],
-        int2,
+        guarded,
         keep(x),
     );
     let verified = verify_core(ok).expect("a well-formed program verifies");
     assert_eq!(verified.effect_cuts(), &[1]);
+}
+
+#[test]
+fn an_applied_function_assigns_in_next_but_not_in_init() {
+    let module = |init: &str, next: &str| {
+        format!(
+            "---- MODULE AppAssign ----\nEXTENDS Integers\nVARIABLES x, y\nInit == {init}\nNext == {next}\n====\n"
+        )
+    };
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 1)), (Sort::Int, int(0, 1))];
+    // TLC evaluates the application in Init as a value and fails on y (exit 75, 0 states);
+    // the reference interpreter still assigns y here, so only the compiled side is pinned
+    let ran = run(
+        "app_init",
+        &module("x = 1 /\\ [i \\in {1} |-> y = i][1]", "UNCHANGED <<x, y>>"),
+        "INIT Init\nNEXT Next\n",
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        !matches!(ran.compiled, Some(Ok(_))),
+        "no compiled model assigns y in Init: {:?}",
+        ran.compiled.as_ref().map(|r| r.as_ref().err())
+    );
+    // in Next the body is walked as an action and assigns y': 3 generated, 2 distinct
+    let ran = run(
+        "app_next",
+        &module(
+            "x = 1 /\\ y = 0",
+            "[i \\in {1} |-> y' = i][1] /\\ UNCHANGED x",
+        ),
+        "INIT Init\nNEXT Next\n",
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (2, 3));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 2,
+            generated: 3,
+            stop: None
+        }
+    );
 }
