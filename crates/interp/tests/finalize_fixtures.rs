@@ -71,6 +71,8 @@ const MATCHED: &[&str] = &[
     "picked",
     "recover",
     "repeated",
+    "storedorder",
+    "storedview",
     "totals",
     "twopost",
 ];

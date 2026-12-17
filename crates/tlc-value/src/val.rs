@@ -1406,10 +1406,14 @@ impl Value {
         )
     }
 
-    /// Whether this value (or any nested part) holds an unlisted lazy set or lazy function
-    /// that must be normalized when fingerprinted
+    /// Whether this value (or any nested part) holds an unlisted lazy set or lazy function,
+    /// or a container whose order a comparison can still change, that must be normalized
+    /// when fingerprinted
     pub fn needs_fingerprint_norm(&self) -> bool {
-        if self.insertion_order().is_some() || self.sort_fault().is_some() {
+        if self.has_mutable_order()
+            || self.insertion_order().is_some()
+            || self.sort_fault().is_some()
+        {
             return true;
         }
         match self {
@@ -1439,6 +1443,14 @@ impl Value {
     /// powerset overflow) when TLC's `fingerPrint()` fails
     pub fn normalized_for_fingerprint(mut self, budget: Budget<'_>) -> R<Value> {
         normalize_for_fingerprint(&mut self, budget)?;
+        Ok(self)
+    }
+
+    /// The value with every record, sequence and function it holds in TLC's normalized order
+    /// for good, as `deepNormalize()` leaves a state TLC fingerprints under a VIEW. Lazy sets
+    /// stay lazy, since only the VIEW's value is fingerprinted
+    pub fn settled_order(mut self, budget: Budget<'_>) -> R<Value> {
+        settle_order(&mut self, budget)?;
         Ok(self)
     }
 
@@ -4246,12 +4258,85 @@ fn definitely_non_enumerable_union(s: &Value, budget: Budget<'_>) -> R<bool> {
     }
 }
 
+/// Keeps `source`'s evidence of a known order on the container `built` rebuilt from it
+fn settle_built<U>(built: &Value, source: &crate::list::List<U>) {
+    match built {
+        Value::Seq(xs, _) | Value::Set(xs) => xs.0.settle_from(source),
+        Value::Rec(fs, _) => fs.0.settle_from(source),
+        Value::Fun(kv, _) => kv.0.settle_from(source),
+        _ => {}
+    }
+}
+
+/// Normalizes the order of every record, sequence and function in `v` for good, as TLC's
+/// `deepNormalize()` does, leaving lazy sets and functions as they are
+fn settle_order(v: &mut Value, budget: Budget<'_>) -> R<()> {
+    if !v.contains_mutable_order() {
+        return Ok(());
+    }
+    v.normalize_order_in(budget)?;
+    match v {
+        Value::Set(xs) => {
+            let mut out = budget.vec_of(xs)?;
+            for x in &mut out {
+                budget.tick()?;
+                settle_order(x, budget)?;
+            }
+            *v = Value::set_unsized(out, budget, false)?;
+        }
+        Value::Seq(xs, dom) => {
+            let dom = *dom;
+            let mut out = budget.vec_of(xs)?;
+            for x in &mut out {
+                budget.tick()?;
+                settle_order(x, budget)?;
+            }
+            let items = budget.items(out)?;
+            items.0.settle_from(&xs.0);
+            *v = Value::Seq(items, dom);
+        }
+        Value::Rec(fs, form) => {
+            let mut out = budget.vec_of(fs)?;
+            for (_, x) in &mut out {
+                budget.tick()?;
+                settle_order(x, budget)?;
+            }
+            let fields = budget.items(out)?;
+            fields.0.settle_from(&fs.0);
+            *v = Value::Rec(fields, *form);
+        }
+        Value::Fun(kv, dom) => {
+            let dom = *dom;
+            let mut out = budget.vec_of(kv)?;
+            for (k, x) in &mut out {
+                budget.tick()?;
+                settle_order(k, budget)?;
+                settle_order(x, budget)?;
+            }
+            let items = budget.items(out)?;
+            items.0.settle_from(&kv.0);
+            *v = Value::Fun(items, dom);
+        }
+        // a lazy value keeps the containers it holds until something lists it
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Str(_)
+        | Value::Model(_)
+        | Value::LazyFun(_)
+        | Value::Lazy(_) => {}
+    }
+    Ok(())
+}
+
 /// Normalizes `v` in place for TLC state/VIEW fingerprinting: recursively lists lazy sets
 /// and materializes lazy functions, raising TLC's exact `Fault::Eval` errors when TLC's
 /// `fingerPrint()` fails (infinite/non-enumerable values, 32-bit powerset overflow, etc.)
 fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
+    // decided before the order is marked normalized, which hides the insertion order a
+    // later speculative comparison could still restore
+    let needs = v.needs_fingerprint_norm();
     v.normalize_order_in(budget)?;
-    if !v.needs_fingerprint_norm() {
+    if !needs {
         return Ok(());
     }
     match v {
@@ -4272,7 +4357,9 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
                 budget.tick()?;
                 normalize_for_fingerprint(x, budget)?;
             }
-            *v = Value::Seq(budget.items(out)?, dom);
+            let items = budget.items(out)?;
+            items.0.settle_from(&xs.0);
+            *v = Value::Seq(items, dom);
             Ok(())
         }
         Value::Rec(fs, form) => {
@@ -4302,7 +4389,9 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
                 try_sort_by(&mut out, budget, |a, b| cmp(&a.0, &b.0, budget)),
                 "a function's keys",
             )?;
-            *v = fun_sorted(out, dom, budget)?;
+            let built = fun_sorted(out, dom, budget)?;
+            settle_built(&built, &kv.0);
+            *v = built;
             Ok(())
         }
         Value::LazyFun(id) => {

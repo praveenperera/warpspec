@@ -2122,16 +2122,28 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Some(v) = &self.prog.plan.view
             && self.perms.is_empty()
         {
+            // the state TLC keeps and evaluates the VIEW on holds its records, sequences and
+            // functions in normalized order, though only the VIEW is fingerprinted
+            let settled = if t.values().any(Value::contains_mutable_order) {
+                let values = t
+                    .values()
+                    .map(|x| x.clone().settled_order(budget))
+                    .collect::<R<Vec<_>>>()?;
+                Some(List::from(values))
+            } else {
+                None
+            };
             self.m.level.set(level);
+            let st = settled.as_ref().map_or_else(|| t.st(), |s| St::Full(s));
             let key = self
                 .m
-                .eval(v, &None, &Ctx::succ(None, t.st()))?
+                .eval(v, &None, &Ctx::succ(None, st))?
                 .normalized_for_fingerprint(budget)?;
             check_fp(&key)?;
             value::fingerprinted(&key);
             return Ok(DerivedKey {
                 key: Some(key),
-                state: None,
+                state: settled,
             });
         }
         t.values().try_for_each(check_fp)?;
