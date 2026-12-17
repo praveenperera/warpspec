@@ -2518,7 +2518,18 @@ fn failure(
         .map(|(_, vars)| vars.trim_end());
     let error = |code: u16, text: String| Msg::new(code, Class::Error, text);
     let behavior = || error(2121, "The behavior up to this point is:".into());
+    let emit_before_behavior = |out: &mut Lines| {
+        if let Some(f) = finalized {
+            out.0
+                .extend(f.before_behavior.iter().cloned().map(Line::Output));
+        }
+    };
+    let emit_behavior = |out: &mut Lines| {
+        emit_before_behavior(out);
+        out.push(behavior());
+    };
     let emit_error_state = |out: &mut Lines, steps: &[Step]| {
+        emit_before_behavior(out);
         out.push(Msg::new(2120, Class::Info, "The error state is:\n"));
         if let Some(Step::State { vars, .. }) =
             steps.iter().rev().find(|s| matches!(s, Step::State { .. }))
@@ -2548,7 +2559,7 @@ fn failure(
                         emit_error_state(out, &steps);
                         return;
                     }
-                    out.push(behavior());
+                    emit_behavior(out);
                 }
             }
         },
@@ -2559,7 +2570,7 @@ fn failure(
                     emit_error_state(out, &steps);
                     return;
                 }
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => {
@@ -2587,7 +2598,7 @@ fn failure(
                     2264,
                     "The following behavior constitutes a counter-example:\n".into(),
                 ));
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         Verdict::PropertyViolated { property, .. } => {
@@ -2600,7 +2611,7 @@ fn failure(
                     emit_error_state(out, &steps);
                     return;
                 }
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         Verdict::LivenessViolated { property, .. } => {
@@ -2887,7 +2898,7 @@ fn failure(
                     emit_error_state(out, &steps);
                     return;
                 }
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         // warpspec's own limit, which TLC has no message or code for: its general error,
@@ -2905,7 +2916,7 @@ fn failure(
             }
             out.push(error(CODE_GENERAL, text));
             if !steps.is_empty() {
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),

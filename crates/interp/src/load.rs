@@ -3263,9 +3263,13 @@ impl<'a> Loader<'a> {
             // a copy reading variables apart is never computed at startup, as TLC computes
             // the definition it copies; a recursive function definition (`OPCODE_rfs`) builds
             // a lazy `FcnLambdaValue` at startup in TLC, evaluating its domain once without
-            // eagerly computing its entries
+            // eagerly computing its entries. A body that is a bare numeral or string is a
+            // `NumeralNode` or `StringNode`, not an `OpApplNode`, so `SpecProcessor.processConstantDefns`
+            // leaves it as an `OpDefNode` rather than folding it into `defns` (`-3` is `Neg`
+            // and `TRUE`/`FALSE` are `Bool`, which SANY represents as `OpApplNode` and folds)
             let keepable = op.params.is_empty()
                 && !v
+                && !op.body.is_bare_literal()
                 && i < self.defs.len()
                 && !self.statement(i)
                 && !copy_ids.contains(&OpId::from_index(i))
@@ -3526,19 +3530,11 @@ impl<'a> Loader<'a> {
             }
         };
         // TLC computes a constant definition at startup and checks the value it got as it
-        // reads the cfg; one whose computation fails stays a predicate checked per state, as
-        // does a constant the cfg replaces by a definition. A body that is a bare numeral or
-        // string is no operator application to SANY, so TLC never computes it at startup and
-        // evaluates it on each state instead (TLC 2026.11.28: `Inv == 1` exits 75 on the first
-        // state, and `Inv == 1 + 1` exits 151); `FALSE` is an application, so TLC computes it
-        let literal = |id: OpId| {
-            matches!(
-                ops[id.index()].body.kind,
-                ExprKind::Lit(Literal::Int(_) | Literal::Str(_))
-            )
-        };
+        // reads the cfg; one whose computation fails or whose body is a bare numeral/string
+        // stays a predicate checked per state (`op.startup.keeps_value()` owns that rule), as
+        // does a constant the cfg replaces by a definition
         let startup_check = |kind: CheckKind, n: &cfg::Name, id: OpId| {
-            let at_startup = ops[id.index()].startup.keeps_value() && !literal(id);
+            let at_startup = ops[id.index()].startup.keeps_value();
             (at_startup && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
                 kind,
                 name: n.name.clone(),
@@ -3819,7 +3815,7 @@ impl<'a> Loader<'a> {
         if let (Some(n), Some(e)) = (&cfg.view, &view)
             && level(e) == Level::Constant
             && !view_state_level
-            && !matches!(&e.kind, ExprKind::Call(id, _) if literal(*id))
+            && !matches!(&e.kind, ExprKind::Call(id, _) if ops[id.index()].body.is_bare_literal())
         {
             return Err(unsupported(format!("the VIEW {n}, a constant")));
         }
@@ -4090,23 +4086,23 @@ impl<'a> Loader<'a> {
                 .iter()
                 .chain(&action_constraints)
                 .any(calls_runtime);
-        // the check runs the cfg's ALIAS, `_POSSIBLE` checks and POSTCONDITIONs itself, in
-        // TLC's order, where its caller leaves them to it and its search stops at its first
-        // failure; a name that defines nothing is still TLC's to look up, as it uses it
+        // the check always drives trace printing and post-search finalizers through one
+        // schedule where its caller leaves them to it and its search stops at its first
+        // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
+        // land in TLC's order around the error and behavior headers
         let named = alias.is_some() || !postconditions.is_empty() || possible_checks.is_some();
-        let finalizes = named
-            && match mode {
-                LoadMode::Finalized if opts.continue_search => {
-                    return Err(unsupported(
-                        "an ALIAS or POSTCONDITION after a search that continues past its failures",
-                    ));
-                }
-                LoadMode::Finalized => true,
-                LoadMode::Bfs => {
-                    !opts.continue_search && opts.finalizers == FinalizerOwner::Interpreter
-                }
-                LoadMode::Simulate { .. } | LoadMode::Conform => false,
-            };
+        let finalizes = match mode {
+            LoadMode::Finalized if opts.continue_search => {
+                return Err(unsupported(
+                    "an ALIAS or POSTCONDITION after a search that continues past its failures",
+                ));
+            }
+            LoadMode::Finalized => true,
+            LoadMode::Bfs => {
+                !opts.continue_search && opts.finalizers == FinalizerOwner::Interpreter
+            }
+            LoadMode::Simulate { .. } | LoadMode::Conform => false,
+        };
         let observe_counterexample = {
             let visible = |bi: &BuiltinId| {
                 matches!(bi, BuiltinId::Print | BuiltinId::PrintT)
@@ -4115,8 +4111,10 @@ impl<'a> Loader<'a> {
             let hit = ops_reaching(&ops, visible);
             let observed = |e: &Expr| expr_reaches(e, &hit, visible);
             let walk = init.iter().chain([&next]).chain(&view).any(observed);
-            // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION
-            let finalizer = finalizes || (mode != LoadMode::Finalized && opts.counterexample);
+            // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION;
+            // without any named finalizer or printing walk, nothing observes the witness walk
+            let finalizer =
+                (finalizes && named) || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
         let live_runtime = {
@@ -4941,8 +4939,14 @@ impl<'a> Loader<'a> {
                 "the SPECIFICATION's conjunct {n}, which is above state level"
             ))),
             Some((id, d)) if d.params.is_empty() && !self.above_constant(&ident) => {
-                if ops[id.index()].startup.keeps_value() && !self.replace.contains_key(n) {
+                if !self.replace.contains_key(n) && ops[id.index()].startup.keeps_value() {
                     out.checks.push(SpecConstant::Def(n.to_string(), id));
+                    Ok(())
+                } else if !self.replace.contains_key(n)
+                    && let Some(v) = self.startup_literal(&d.body)
+                {
+                    out.checks
+                        .push(SpecConstant::Equals(n.to_string(), v.to_string()));
                     Ok(())
                 } else {
                     refuse()

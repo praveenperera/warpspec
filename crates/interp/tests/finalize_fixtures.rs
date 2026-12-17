@@ -43,6 +43,7 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
             OutputEvent::Print(p) => order.push(format!("P:{}", first(p))),
             OutputEvent::Row => order.push("S".into()),
             OutputEvent::Header
+            | OutputEvent::Behavior
             | OutputEvent::Interrupted
             | OutputEvent::Checking
             | OutputEvent::Checked => {}

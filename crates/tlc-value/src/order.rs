@@ -9,8 +9,9 @@
 //! object, and only a [`Normalizer`] sets it.
 //!
 //! Every reader goes through this module: the printers read [`fields_in_tlc_order`] and
-//! [`Items::snapshot_iter`], kept states are [`Settled`] by [`settle`], memo keys compare an
-//! [`OrderStamp`], and the wire codec is [`encode_order`] and [`decode_order`].
+//! [`Items::snapshot_iter`], [`settle`] and [`settle_listed`] normalize reachable lists and
+//! return a [`Settled`] value, memo keys compare an [`OrderStamp`], and the wire codec is
+//! [`encode_order`] and [`decode_order`].
 
 #![deny(clippy::wildcard_enum_match_arm)]
 

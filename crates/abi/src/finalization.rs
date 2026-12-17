@@ -6,9 +6,9 @@
 //! Each step is a consuming transition on a value whose fields are private, so an engine runs
 //! TLC's operations only in TLC's order: it recovers and shows the states its cursor asks for,
 //! a row reaches the printed trace only once the engine showed it, and only
-//! [`WitnessEnd::Ready`] carries the [`Counterexample`] a POSTCONDITION reads. Every value of
-//! one run carries that run's brand `'r`, which is invariant, so nothing of one run reaches
-//! another
+//! [`WitnessEnd::Ready`] carries the [`Counterexample`] a POSTCONDITION reads. Schedule
+//! states are invariant in their lifetime parameter `'r`, tying transitions that share a run's
+//! lifetime together
 //!
 //! The order is TLC's own (`TLCTrace.printTrace`, `ConcurrentTLCTrace.getTrace`,
 //! `Worker.doPostCondition`, `ModelChecker.doInit`, `LiveWorker.printTrace`, `Tool.evalAlias`):
@@ -39,7 +39,7 @@ use core::num::NonZeroU32;
 use crate::check_order::CheckMode;
 use crate::trace_recovery::{CounterexampleRecovery, RecoveryFailureKind, TlcRecoveryEffect};
 
-/// The brand of one run: invariant in `'r`, so values of two runs never unify
+/// Invariant lifetime marker tying states of a single schedule together
 type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
 
 /// Where the rows of a printed trace or the values of a counterexample are kept. Only this
@@ -1459,6 +1459,9 @@ pub enum OutputEvent<P> {
     /// recovery, while an initial state's failure and a liveness counterexample evaluate the
     /// ALIAS on every state they show before it
     Header,
+    /// TLC printed "The behavior up to this point is:" (message 2121), after prefix recovery
+    /// finishes and before the first trace state's ALIAS runs
+    Behavior,
     /// The printer showed the next state of the trace, after the prints its ALIAS made
     Row,
     /// The printer stopped on the error it prints there, before the worker's walk

@@ -554,15 +554,20 @@ impl Finalizers {
                     out.push(outcome(PostconditionHeld::False));
                     Held::False
                 }
-                Ok(_) => {
-                    return Err(Fault::unsupported(format!(
-                        "a {} {name} whose value is not a Boolean",
-                        match check.kind() {
-                            CheckKind::Possible => "_POSSIBLE check",
-                            CheckKind::Postcondition => "POSTCONDITION",
-                        }
-                    )));
-                }
+                Ok(_) => match check.kind() {
+                    CheckKind::Postcondition => {
+                        out.push(outcome(PostconditionHeld::Failed {
+                            message: "TLC expected a boolean value, but did not find one.".into(),
+                            raised: RaisedKind::Core,
+                        }));
+                        Held::Raised
+                    }
+                    CheckKind::Possible => {
+                        return Err(Fault::unsupported(format!(
+                            "a _POSSIBLE check {name} whose value is not a Boolean"
+                        )));
+                    }
+                },
                 // what follows is TLC's only if this one held, which is not known; a deadline
                 // that passed stops the check for its limit instead
                 Err(f) if f.is_refusal() && !m.expired() => {
@@ -909,6 +914,8 @@ pub(crate) struct Printer<'f, 'p> {
     finalizers: &'f Finalizers,
     states: &'f [List<Value>],
     at: Option<PrinterAt<'p>>,
+    /// Whether message 2121 ("The behavior up to this point is:") has been recorded
+    behavior_emitted: Cell<bool>,
     /// The prints and register writes its rows made, which are not the walk's effects
     made: Cell<(usize, u64)>,
 }
@@ -935,6 +942,7 @@ impl<'f, 'p> Printer<'f, 'p> {
             finalizers,
             states,
             at: None,
+            behavior_emitted: Cell::new(false),
             made: Cell::new((0, 0)),
         };
         printer.at = Some(printer.advance(m, display)?);
@@ -947,6 +955,9 @@ impl<'f, 'p> Printer<'f, 'p> {
             match display.next() {
                 DisplayNext::Recover(pending) => return Ok(PrinterAt::Waiting(pending)),
                 DisplayNext::Show(pending) => {
+                    if !self.behavior_emitted.replace(true) {
+                        self.finalizers.emit(m, OutputEvent::Behavior);
+                    }
                     let before = (m.prints.borrow().len(), m.reg_writes.get());
                     let row = self.finalizers.row(m, pending.request(), self.states)?;
                     let (prints, writes) = self.made.get();
@@ -958,6 +969,9 @@ impl<'f, 'p> Printer<'f, 'p> {
                     self.finalizers.emit(m, OutputEvent::Row);
                 }
                 DisplayNext::Raw(pending) => {
+                    if !self.behavior_emitted.replace(true) {
+                        self.finalizers.emit(m, OutputEvent::Behavior);
+                    }
                     let row = raw_row(m, &self.states[0])?;
                     display = pending.shown(row);
                     self.finalizers.emit(m, OutputEvent::Row);

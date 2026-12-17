@@ -681,6 +681,12 @@ impl Expr {
         Expr::new(ExprKind::Lit(Literal::Bool(b)))
     }
 
+    /// Whether this expression is a bare numeral or string literal (`NumeralNode`/`StringNode`
+    /// in SANY, which `SpecProcessor.processConstantDefns` leaves unfolded as an `OpDefNode`)
+    pub fn is_bare_literal(&self) -> bool {
+        matches!(self.kind, ExprKind::Lit(Literal::Int(_) | Literal::Str(_)))
+    }
+
     /// The node boxed
     pub fn boxed(kind: ExprKind) -> Box<Self> {
         Box::new(Expr::new(kind))

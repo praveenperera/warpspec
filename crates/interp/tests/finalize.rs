@@ -39,7 +39,7 @@ fn check_on(name: &str, body: &str, cfg: &str, workers: u32) -> Result<FinalRepo
         dir.0.join(format!("{name}.cfg")),
     );
     let text = format!(
-        "---- MODULE {name} ----\nEXTENDS TLC, TLCExt, Naturals, Sequences, FiniteSets\n\
+        "---- MODULE {name} ----\nEXTENDS TLC, TLCExt, Integers, Sequences, FiniteSets\n\
          VARIABLE x\n{body}\n====\n"
     );
     std::fs::write(&spec, text).expect("write the spec");
@@ -86,6 +86,7 @@ fn prints(r: &FinalReport) -> Vec<String> {
         .filter_map(|e| match e {
             OutputEvent::Print(p) => Some(p),
             OutputEvent::Header
+            | OutputEvent::Behavior
             | OutputEvent::Row
             | OutputEvent::Interrupted
             | OutputEvent::Checking
@@ -108,6 +109,7 @@ fn transcript(r: &FinalReport) -> Vec<String> {
         .map(|e| match e {
             OutputEvent::Print(p) => format!("P:{}", p.join("  ")),
             OutputEvent::Header => "Header".into(),
+            OutputEvent::Behavior => "Behavior".into(),
             OutputEvent::Row => "Row".into(),
             OutputEvent::Interrupted => "Interrupted".into(),
             OutputEvent::Checking => "Checking".into(),
@@ -286,6 +288,7 @@ fn the_witness_pass_evaluates_the_alias_again_after_the_display() {
         transcript(&r),
         [
             "Header",
+            "Behavior",
             "P:\"A\"  0",
             "Row",
             "P:\"A\"  1",
@@ -419,6 +422,7 @@ fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
         .filter_map(|e| match e {
             OutputEvent::Print(p) => Some(p),
             OutputEvent::Header
+            | OutputEvent::Behavior
             | OutputEvent::Row
             | OutputEvent::Interrupted
             | OutputEvent::Checking
@@ -757,6 +761,131 @@ fn a_lasso_evaluates_every_alias_before_its_error() {
             "/\\ x = 0\n/\\ p = TRUE",
             "/\\ x = 1\n/\\ p = TRUE",
             "/\\ x = 2\n/\\ p = TRUE"
+        ]
+    );
+}
+
+/// TLC's `SpecProcessor.processConstantDefns` folds only `OpApplNode` bodies into `defns`,
+/// leaving bare numeral and string literals (`K_num == 3`, `K_str == "s"`) as `OpDefNode`s.
+/// So POSTCONDITION evaluates them and raises a non-boolean error (exit 10), while `-3`,
+/// `1 + 2`, `TRUE`, and `K_ref == K_num` are folded and rejected as constants (2233, exit 255)
+#[test]
+fn bare_literal_finalizers_follow_tlc_constant_fold_rule() {
+    let body = "\
+Init == x = 0
+Next == UNCHANGED x
+DeadNext == x < 1 /\\ x' = x + 1
+K_num == 3
+K_str == \"s\"
+K_neg == -3
+K_add == 1 + 2
+K_true == TRUE
+K_ref_num == K_num";
+    for name in ["K_num", "K_str"] {
+        let r = check(
+            &format!("LitPost_{name}"),
+            body,
+            &format!("INIT Init\nNEXT Next\nPOSTCONDITION {name}\n"),
+        )
+        .expect("bare literal postcondition runs to a TLC non-boolean failure");
+        assert!(
+            matches!(
+                ran(&r).as_slice(),
+                [(n, PostconditionHeld::Failed { .. })] if *n == name
+            ),
+            "{name}: {:?}",
+            r.finalized.postconditions
+        );
+    }
+    for name in ["K_neg", "K_add", "K_true", "K_ref_num"] {
+        let r = check(
+            &format!("FoldedPost_{name}"),
+            body,
+            &format!("INIT Init\nNEXT Next\nPOSTCONDITION {name}\n"),
+        )
+        .expect("folded constant postcondition reports TLC 2233");
+        assert_eq!(
+            r.finalized.postconditions,
+            Postconditions::Unresolved {
+                name: name.into(),
+                failure: ResolutionFailure::Constant,
+                disposition: Disposition::Exit255,
+            },
+            "{name}"
+        );
+    }
+    // bare literal ALIAS is not folded as a constant (so it does not produce `_ALIASEvalError =
+    // "The alias ... cannot be a constant."`), while a folded constant ALIAS does
+    let err = check(
+        "LitAlias_K_num",
+        body,
+        "INIT Init\nNEXT DeadNext\nALIAS K_num\n",
+    )
+    .expect_err("non-record literal ALIAS refuses rather than fabricating constant error");
+    assert!(
+        matches!(err, Stop::Unsupported(ref m) if m.contains("not a record")),
+        "{err:?}"
+    );
+    let r = check(
+        "FoldedAlias_K_neg",
+        body,
+        "INIT Init\nNEXT DeadNext\nALIAS K_neg\n",
+    )
+    .expect("folded constant ALIAS reports _ALIASEvalError");
+    assert!(
+        rows(&r)[0].contains("_ALIASEvalError = \"The alias K_neg cannot be a constant.\""),
+        "{:?}",
+        rows(&r)
+    );
+}
+
+/// Prefix recovery prints land between `Header` ("Deadlock reached.") and `Behavior` ("The
+/// behavior up to this point is:"), while State 1's ALIAS prints land after `Behavior` and
+/// before `Row` — both with and without configured ALIAS/POSTCONDITION
+#[test]
+fn transcript_places_prefix_recovery_before_behavior_header_with_or_without_finalizers() {
+    let body = "\
+Init == x = 0
+Next == x < 2 /\\ PrintT(<<\"next\", x>>) /\\ x' = x + 1
+P == TRUE
+Al == [x |-> x, t |-> PrintT(<<\"alias\", x>>)]";
+    // without ALIAS or POSTCONDITION, the unified schedule still drives trace printing
+    let plain = check("PlainPrintOrder", body, "INIT Init\nNEXT Next\n").expect("a report");
+    assert_eq!(
+        transcript(&plain),
+        [
+            "Header",
+            "P:<<\"next\", 0>>",
+            "Behavior",
+            "Row",
+            "Row",
+            "P:<<\"next\", 1>>",
+            "Row",
+            "P:<<\"next\", 0>>",
+            "P:<<\"next\", 1>>",
+        ]
+    );
+    // with a printing ALIAS, prefix recovery stays before Behavior and alias(0) stays after it
+    let aliased =
+        check("AliasPrintOrder", body, "INIT Init\nNEXT Next\nALIAS Al\n").expect("a report");
+    assert_eq!(
+        transcript(&aliased),
+        [
+            "Header",
+            "P:<<\"next\", 0>>",
+            "Behavior",
+            "P:<<\"alias\", 0>>",
+            "Row",
+            "P:<<\"alias\", 1>>",
+            "Row",
+            "P:<<\"next\", 1>>",
+            "P:<<\"alias\", 2>>",
+            "Row",
+            "P:<<\"next\", 0>>",
+            "P:<<\"next\", 1>>",
+            "P:<<\"alias\", 0>>",
+            "P:<<\"alias\", 1>>",
+            "P:<<\"alias\", 2>>",
         ]
     );
 }

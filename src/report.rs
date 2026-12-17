@@ -173,6 +173,9 @@ impl Rebuild {
 pub(crate) struct FinalOutput {
     /// The lines printed before TLC's error header: an initial state's or a lasso's ALIAS
     pub(crate) before_header: Vec<String>,
+    /// The lines printed between TLC's error header and "The behavior up to this point is:"
+    /// (prefix recovery prints)
+    pub(crate) before_behavior: Vec<String>,
     /// The lines printed before each state of the trace, the state's ALIAS's last
     pub(crate) rows: Vec<Vec<String>>,
     /// The lines printed after the last state shown, before the printer's error
@@ -201,6 +204,7 @@ impl FinalOutput {
                     }
                 }
                 OutputEvent::Header => out.before_header = std::mem::take(&mut pending),
+                OutputEvent::Behavior => out.before_behavior = std::mem::take(&mut pending),
                 OutputEvent::Row => out.rows.push(std::mem::take(&mut pending)),
                 OutputEvent::Interrupted => {
                     out.interrupted = std::mem::take(&mut pending);
@@ -217,6 +221,7 @@ impl FinalOutput {
     pub(crate) fn before_checks(&self) -> impl Iterator<Item = &String> {
         self.before_header
             .iter()
+            .chain(&self.before_behavior)
             .chain(self.rows.iter().flatten())
             .chain(&self.interrupted)
             .chain(&self.walk)

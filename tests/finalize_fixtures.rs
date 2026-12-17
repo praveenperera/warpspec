@@ -81,7 +81,10 @@ fn answer(name: &str, workers: u32) -> Answer {
     let (out, written) = run(name, workers);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let text = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    if out.status.code() == Some(1) && text.contains("unsupported by the interpreter") {
+    if out.status.code() == Some(1)
+        && (text.contains("unsupported by the interpreter")
+            || (text.contains("Error: POSTCONDITION ") && text.contains("check it with TLC")))
+    {
         return Answer::Refused;
     }
     let same_output = match ERROR_WORDED.contains(&name) {
@@ -160,6 +163,7 @@ const MATCHED: &[&str] = &[
     "long2",
     "never",
     "nexterrdeadpost",
+    "noninitdead",
     "ok",
     "once",
     "order2",
@@ -178,6 +182,7 @@ const MATCHED: &[&str] = &[
     "storedview",
     "totals",
     "twopost",
+    "viol",
 ];
 
 /// The fixtures it finalizes as TLC does with 2 and with 4 workers, where a worker's failure
@@ -203,6 +208,7 @@ const MATCHED_PARALLEL: &[&str] = &[
     "lateconstant",
     "live",
     "never",
+    "noninitdead",
     "ok",
     "order3",
     "pair",
@@ -211,6 +217,7 @@ const MATCHED_PARALLEL: &[&str] = &[
     "storedorder",
     "storedview",
     "twopost",
+    "viol",
 ];
 
 #[test]
@@ -281,4 +288,195 @@ fn a_finalizer_that_stops_the_check_leaves_no_dump() {
     // no violation or trace beside the stop
     assert!(!text.contains("is violated"), "{text}");
     assert_eq!(left, Vec::<String>::new(), "{text}");
+}
+
+/// Runs `warpspec tlc` on an inline spec and cfg on the interpreter backend
+fn run_inline(tag: &str, spec: &str, cfg: &str) -> Output {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-finalize-inline-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a run directory");
+    std::fs::write(dir.join("R.tla"), spec).expect("write the spec");
+    std::fs::write(dir.join("R.cfg"), cfg).expect("write the cfg");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["tlc", "-workers", "1", "-config", "R.cfg", "R.tla"])
+        .env("WARPSPEC_CPU_BACKEND", "interp")
+        .current_dir(&dir)
+        .output()
+        .expect("run warpspec tlc");
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+/// In TLC, prefix recovery prints land between `Error: Deadlock reached.` and
+/// `Error: The behavior up to this point is:`, State 1's ALIAS prints land after
+/// `Error: The behavior up to this point is:`, and this layout holds whether or not
+/// the cfg names an ALIAS or POSTCONDITION
+#[test]
+fn tlc_cli_places_recovery_and_alias_prints_around_behavior_header() {
+    let spec = "\
+---- MODULE R ----
+EXTENDS Naturals, TLC
+VARIABLES x
+Init == x = 0
+Next == x < 2 /\\ PrintT(<<\"next\", x>>) /\\ x' = x + 1
+P == TRUE
+Al == [x |-> x, t |-> PrintT(<<\"alias\", x>>)]
+====
+";
+    let key_lines = |stdout: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .filter(|l| {
+                l.starts_with("Error: Deadlock reached.")
+                    || l.starts_with("Error: The behavior up to this point is:")
+                    || l.starts_with("State ")
+                    || l.starts_with("<<\"next\"")
+                    || l.starts_with("<<\"alias\"")
+            })
+            .map(|l| {
+                if let Some(rest) = l.strip_prefix("State ") {
+                    format!("State {}", rest.split(':').next().unwrap_or(""))
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect()
+    };
+
+    // no ALIAS, no POSTCONDITION
+    let plain = run_inline("plain_order", spec, "INIT Init\nNEXT Next\n");
+    assert_eq!(plain.status.code(), Some(11));
+    assert_eq!(
+        key_lines(&String::from_utf8_lossy(&plain.stdout)),
+        [
+            "<<\"next\", 0>>",
+            "<<\"next\", 1>>",
+            "Error: Deadlock reached.",
+            "<<\"next\", 0>>",
+            "Error: The behavior up to this point is:",
+            "State 1",
+            "State 2",
+            "<<\"next\", 1>>",
+            "State 3",
+            "<<\"next\", 0>>",
+            "<<\"next\", 1>>",
+        ]
+    );
+
+    // POSTCONDITION (worker swallows constant POSTCONDITION on deadlock -> exit 11)
+    let post = run_inline(
+        "post_order",
+        spec,
+        "INIT Init\nNEXT Next\nPOSTCONDITION P\n",
+    );
+    assert_eq!(post.status.code(), Some(11));
+    assert_eq!(
+        key_lines(&String::from_utf8_lossy(&post.stdout)),
+        [
+            "<<\"next\", 0>>",
+            "<<\"next\", 1>>",
+            "Error: Deadlock reached.",
+            "<<\"next\", 0>>",
+            "Error: The behavior up to this point is:",
+            "State 1",
+            "State 2",
+            "<<\"next\", 1>>",
+            "State 3",
+            "<<\"next\", 0>>",
+            "<<\"next\", 1>>",
+        ]
+    );
+
+    // printing ALIAS: prefix recovery before 2121, State 1 ALIAS after 2121
+    let aliased = run_inline("alias_order", spec, "INIT Init\nNEXT Next\nALIAS Al\n");
+    assert_eq!(aliased.status.code(), Some(11));
+    assert_eq!(
+        key_lines(&String::from_utf8_lossy(&aliased.stdout)),
+        [
+            "<<\"next\", 0>>",
+            "<<\"next\", 1>>",
+            "Error: Deadlock reached.",
+            "<<\"next\", 0>>",
+            "Error: The behavior up to this point is:",
+            "<<\"alias\", 0>>",
+            "State 1",
+            "<<\"alias\", 1>>",
+            "State 2",
+            "<<\"next\", 1>>",
+            "<<\"alias\", 2>>",
+            "State 3",
+            "<<\"next\", 0>>",
+            "<<\"next\", 1>>",
+            "<<\"alias\", 0>>",
+            "<<\"alias\", 1>>",
+            "<<\"alias\", 2>>",
+        ]
+    );
+}
+
+/// Bare numeral and string definitions stay unfolded (`POSTCONDITION` exits 10 with TLC's
+/// non-boolean error, `SPECIFICATION` conjunct exits 151), while folded expressions (`-3`,
+/// `1 + 2`, `TRUE`, `K_ref == K_num`) reject POSTCONDITION with TLC 2233 (exit 255)
+#[test]
+fn tlc_cli_bare_literal_postconditions_match_tlc_exit_codes() {
+    let spec = "\
+---- MODULE R ----
+EXTENDS Integers, TLC
+VARIABLES x
+Init == x = 0
+Next == UNCHANGED x
+K_num == 3
+K_str == \"s\"
+K_neg == -3
+K_add == 1 + 2
+K_ref == K_num
+SpecNum == K_num /\\ Init /\\ [][Next]_x
+====
+";
+    for name in ["K_num", "K_str"] {
+        let out = run_inline(
+            &format!("lit_post_{name}"),
+            spec,
+            &format!("INIT Init\nNEXT Next\nPOSTCONDITION {name}\n"),
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(10), "{name}: {text}");
+        assert!(text.contains("expected a boolean"), "{name}: {text}");
+    }
+    for name in ["K_neg", "K_add", "K_ref"] {
+        let out = run_inline(
+            &format!("folded_post_{name}"),
+            spec,
+            &format!("INIT Init\nNEXT Next\nPOSTCONDITION {name}\n"),
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(255), "{name}: {text}");
+        assert!(
+            text.contains(&format!("The post condition {name} cannot be a constant.")),
+            "{name}: {text}"
+        );
+    }
+    let spec_num = run_inline("spec_num", spec, "SPECIFICATION SpecNum\n");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&spec_num.stdout),
+        String::from_utf8_lossy(&spec_num.stderr)
+    );
+    assert_eq!(spec_num.status.code(), Some(151), "{text}");
+    assert!(
+        text.contains("The operator K_num, which equals 3,")
+            && text.contains("cannot be used as a spec"),
+        "{text}"
+    );
 }
