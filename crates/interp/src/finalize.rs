@@ -7,6 +7,9 @@
 //! Trace recovery itself stays the search's ([`crate::check`]): it reports each state it
 //! recovers to the printer's cursor, which then asks for the rows due at that point
 
+// a new variant of a schedule enum must choose its arm in every match here
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::cell::Cell;
 use std::num::NonZeroU32;
 
@@ -840,7 +843,7 @@ impl<'f, 'p> Printer<'f, 'p> {
                 ));
             }
             // a state the walk recovers that the printer has no recovery for
-            at => at,
+            at @ (PrinterAt::Waiting(_) | PrinterAt::Ended(_)) => at,
         });
         Ok(())
     }
@@ -915,18 +918,34 @@ pub(crate) fn finish_search(
             })?;
             finalizers.lasso(m, lasso, &states, counts).map_err(stop)
         }
+        Ending::NoTrace if !follow(verdict_end(verdict)) => {
+            Ok(Finalized::nothing(finalizers.not_run()))
+        }
         Ending::NoTrace => match verdict {
-            Verdict::Passed if follow(CheckEnd::Answered) => {
+            Verdict::Passed => {
                 let post = fin::Postconditions::after_success(tlc_workers(m), counts);
                 let postconditions = finalizers
                     .postconditions(m, post, Counterexample::Empty)
                     .map_err(stop)?;
                 Ok(Finalized::nothing(postconditions))
             }
-            v if follow(verdict_end(v)) && !matches!(v, Verdict::Passed) => Err(Stop::Unsupported(
+            Verdict::Violated { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => Err(Stop::Unsupported(
                 "POSTCONDITIONs after a failure that printed no trace".into(),
             )),
-            _ => Ok(Finalized::nothing(finalizers.not_run())),
         },
     }
 }

@@ -30,6 +30,9 @@
 //!    checks and the POSTCONDITIONs are evaluated in that order up to the first that does
 //!    not hold
 
+// a new variant of a schedule enum must choose its arm in every match here
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
@@ -1610,7 +1613,9 @@ mod tests {
                             .expect("a modeled failure")
                         {
                             DisplayEnd::Interrupted(p, _) => return (ops, p.rows),
-                            _ => panic!("an interrupted printer"),
+                            DisplayEnd::Complete(_) | DisplayEnd::Exited(_) => {
+                                panic!("an interrupted printer")
+                            }
                         }
                     }
                     d = r.recovered();
