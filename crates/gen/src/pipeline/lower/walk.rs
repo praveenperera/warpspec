@@ -58,8 +58,19 @@ pub struct Lowering<'m> {
     pub fields: &'m [Field],
     pub var_reps: &'m [Rep],
     pub sites: &'m [FaultSite],
+    /// The cfg's VIEW, which keys each state the search keeps
+    pub view: Option<ViewKey<'m>>,
     /// Why the lowering declined, once it has
     pub decline: RefCell<Option<DeclineReason>>,
+}
+
+/// The VIEW's statements and values, and the packed key each value is stored in
+pub struct ViewKey<'m> {
+    pub stmts: &'m [CoreStmt],
+    pub values: &'m [CoreVal],
+    pub fields: Vec<Field>,
+    pub reps: Vec<Rep>,
+    pub words: u64,
 }
 
 impl Lowering<'_> {
@@ -69,11 +80,6 @@ impl Lowering<'_> {
             .borrow_mut()
             .get_or_insert_with(|| DeclineReason::UnsupportedFeature { why: why.into() });
         Err(BuildError::InvalidMeta("declined".into()))
-    }
-
-    /// The site a value outside the state encoding stops at, one past the model's own
-    fn encoding_site(&self) -> u64 {
-        self.sites.len() as u64
     }
 }
 
@@ -89,6 +95,9 @@ pub enum Role {
     Fault,
     /// Invariant `code` of `invariants_hold`: a failing check answers its error code
     Invariant(u32),
+    /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
+    /// passed the VIEW's checks when it was generated, and each initial state when lowered
+    Fingerprint,
 }
 
 /// The cursor of a slot walk: the emission it returns at and the one it is at
@@ -118,6 +127,9 @@ pub struct Ctx<'m> {
     pub t: Option<StagedLocal>,
     pub cursor: Option<Cursor>,
     pub sink: Option<SinkWalk>,
+    /// Whether the walk evaluates something of a successor already counted as generated (its
+    /// VIEW), where a TLC error stops at the generated site rather than Next's
+    generated: bool,
     temps: HashMap<TempId, (StagedLocal, Rep)>,
 }
 
@@ -140,6 +152,7 @@ impl<'m> Ctx<'m> {
             t,
             cursor,
             sink: None,
+            generated: false,
             temps: HashMap::new(),
         }
     }
@@ -268,7 +281,12 @@ impl<'m> Ctx<'m> {
     /// An emission point: the build returns here when the cursor names it, and the search
     /// hands the successor to its sink
     fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> BuildResult<()> {
+        // TLC fingerprints a successor the constraints keep, evaluating its VIEW there
+        let keyed = outcome == warpspec_abi::BUILT;
         if self.role == Role::Search {
+            if keyed {
+                self.view_checks(b)?;
+            }
             return self.sink_emission(b, outcome);
         }
         let Some(c) = &self.cursor else {
@@ -276,17 +294,71 @@ impl<'m> Ctx<'m> {
         };
         let role = self.role;
         let it = c.it.clone();
-        b.if_then(c.at.get().eq(c.want.get())?, |b| match role {
-            Role::Build => {
-                b.assign(
-                    it.place().index(u64v(0))?,
-                    c.at.get().wrapping_add(u64v(1))?,
-                )?;
-                b.ret(StagedVal::u32(one(outcome)))
+        b.if_then(c.at.get().eq(c.want.get())?, |b| {
+            if keyed {
+                self.view_checks(b)?;
             }
-            _ => b.ret(StagedVal::u32(0)),
+            match role {
+                Role::Build => {
+                    b.assign(
+                        it.place().index(u64v(0))?,
+                        c.at.get().wrapping_add(u64v(1))?,
+                    )?;
+                    b.ret(StagedVal::u32(one(outcome)))
+                }
+                _ => b.ret(StagedVal::u32(0)),
+            }
         })?;
         b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)
+    }
+
+    /// The VIEW's checks on the successor, and that each of its values fits the key
+    fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<()> {
+        let (Some(view), Some(t)) = (&self.l.view, &self.t) else {
+            return Ok(());
+        };
+        let mut cx = self.clone();
+        cx.s = t.clone();
+        cx.generated = true;
+        cx.temps.clear();
+        b.block(|b| {
+            cx.stmts(b, view.stmts)?;
+            for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
+                let x = b.let_val("view_value", cx.operand(v, r)?)?;
+                let fits = f.fits(&x.get(), r, cx.u())?;
+                let me = cx.clone();
+                b.guard(fits, |b| me.fail(b, None))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes the VIEW key of state `s` into `key`, whose checks the state passed already
+    pub fn view_key(&mut self, b: &mut BlockBuilder<'_, '_>, key: &StagedLocal) -> BuildResult<()> {
+        let Some(view) = &self.l.view else {
+            return self.l.no("a VIEW key without a VIEW");
+        };
+        self.stmts(b, view.stmts)?;
+        for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
+            let x = b.let_val("view_value", self.operand(v, r)?)?;
+            f.store(b, &key.place(), &x.get(), r, self.u())?;
+        }
+        Ok(())
+    }
+
+    /// The fault code of the VIEW's first failing check on the state `s`, 0 when none does
+    pub fn view_fault(&mut self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<()> {
+        let Some(view) = &self.l.view else {
+            return self.l.no("a VIEW check without a VIEW");
+        };
+        self.stmts(b, view.stmts)?;
+        for ((v, f), r) in view.values.iter().zip(&view.fields).zip(&view.reps) {
+            let x = b.let_val("view_value", self.operand(v, r)?)?;
+            let fits = f.fits(&x.get(), r, self.u())?;
+            let me = self.clone();
+            b.guard(fits, |b| me.fail(b, None))?;
+        }
+        Ok(())
     }
 
     /// One generated successor of the search, counted and given to the sink as `outcome`
@@ -324,15 +396,22 @@ impl<'m> Ctx<'m> {
 
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> BuildResult<()> {
-        let (at, kind) = match site {
+        let kind = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
-                Some(fs) => (u64::from(s.0), fs.fault),
+                Some(fs) => fs.fault,
                 None => return self.l.no("a check at an unknown site"),
             },
-            None => (
-                self.l.encoding_site(),
-                FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
-            ),
+            None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+        };
+        // the overflow site `build` leaves names no generator site table, which this model
+        // has none of: an encoding check names no site, and a TLC error is told apart only
+        // by whether it was raised before the successor was generated (0) or on it
+        let at = if kind.is_encoding_limit() {
+            warpspec_abi::NO_SITE
+        } else if self.generated || kind.stage() != FaultStage::Next {
+            warpspec_abi::GENERATED_SITE
+        } else {
+            0
         };
         match self.role {
             Role::Search => {
@@ -352,6 +431,7 @@ impl<'m> Ctx<'m> {
                 b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))
             }
             Role::Fault => b.ret(StagedVal::u32(kind.to_code())),
+            Role::Fingerprint => b.ret(StagedVal::u64(0)),
             Role::Invariant(code) => {
                 let flag = if kind.is_encoding_limit() {
                     warpspec_abi::INV_OVERFLOW

@@ -77,7 +77,12 @@ impl Universes {
         tree: &Tree,
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
-        for var in &layout.schema.vars {
+        for var in layout
+            .schema
+            .vars
+            .iter()
+            .chain(layout.view.iter().flat_map(|v| &v.vars))
+        {
             repr_values(&var.repr, &mut |v| scalars(v, &mut seen));
         }
         visit_model(model, &mut |v, keyish| {
@@ -202,8 +207,8 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
 /// Calls `f` on every operand of every statement of `model`, with whether it stands where a
 /// set member or function key does
 pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(&CoreVal, bool)) {
-    // the results the lists end in are Booleans and view values, never keys or atoms a
-    // statement does not name too
+    // the results the lists end in are Booleans, never keys or atoms a statement does not
+    // name too; a VIEW value is stored, so a constant one needs its atoms
     visit_stmts(&model.init, f);
     for s in &model.slots {
         visit_stmts(&s.guard, f);
@@ -215,8 +220,9 @@ pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(&CoreVal, bool)) {
     for (stmts, _) in model.constraints.iter().chain(&model.action_constraints) {
         visit_stmts(stmts, f);
     }
-    if let Some((stmts, _)) = &model.view {
+    if let Some((stmts, values)) = &model.view {
         visit_stmts(stmts, f);
+        values.iter().for_each(|v| f(v, false));
     }
 }
 

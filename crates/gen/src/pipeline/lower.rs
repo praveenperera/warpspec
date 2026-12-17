@@ -21,13 +21,14 @@ use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
     BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
+use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Pass, Ty};
 use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::CompilerInput;
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
-use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, one};
+use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one};
 use super::types::{
     CompileOptions, CompiledArtifact, CoreModel, CoreStmt, DeclineReason, LayoutPlan, ModelPurpose,
 };
@@ -55,9 +56,6 @@ pub fn lower(
     if layout.has_liveness {
         return Err(unsupported("a liveness PROPERTY"));
     }
-    if model.view.is_some() || layout.view.is_some() || input.plan.view.is_some() {
-        return Err(unsupported("a VIEW"));
-    }
     if layout.schema.uses_intern {
         return Err(unsupported("interned values"));
     }
@@ -83,6 +81,7 @@ pub fn lower(
         fields.push(f);
         var_reps.push(r);
     }
+    let view = view_key(model, input, layout, &u)?;
     let init = init::states(&model.init, &fields, &u, words as usize)?;
     if init.writes_registers
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
@@ -103,8 +102,12 @@ pub fn lower(
         fields: &fields,
         var_reps: &var_reps,
         sites: &model.fault_sites,
+        view,
         decline: Default::default(),
     };
+    if l.view.is_some() {
+        initial_views(&l, &init, words)?;
+    }
     let m = match module(&l, model, input, layout, &init, pruned_checks, checking) {
         Ok(m) => m,
         Err(e) => {
@@ -120,6 +123,96 @@ pub fn lower(
         ModelPurpose::VerdictReady => CompiledArtifact::Verdict(verify(m).map_err(malformed)?),
         ModelPurpose::Probe => CompiledArtifact::Probe(verify_probe(m).map_err(malformed)?),
     })
+}
+
+/// The VIEW's key: one packed field per value of the model's VIEW, as the layout's view schema
+/// places them, or none without a VIEW
+fn view_key<'m>(
+    model: &'m CoreModel,
+    input: &CompilerInput<'_>,
+    layout: &LayoutPlan,
+    u: &Universes,
+) -> Result<Option<ViewKey<'m>>, DeclineReason> {
+    let (Some((stmts, values)), Some(schema)) = (&model.view, &layout.view) else {
+        return match (&model.view, &layout.view, &input.plan.view) {
+            (None, None, None) => Ok(None),
+            _ => Err(unsupported(
+                "a VIEW the model and the layout do not both give",
+            )),
+        };
+    };
+    if values.len() != schema.vars.len() || schema.state_words == 0 {
+        return Err(unsupported(
+            "a VIEW whose values the view layout does not place one each",
+        ));
+    }
+    let mut fields = Vec::with_capacity(values.len());
+    let mut reps = Vec::with_capacity(values.len());
+    for v in &schema.vars {
+        let f = Field::of(v, schema.state_words)?;
+        let r = Rep::of(&v.sort, u)?;
+        if !f.fits_rep(&r, u) {
+            return Err(DeclineReason::LayoutLimit {
+                var: None,
+                why: format!(
+                    "the view layout of {} does not hold its sort {:?}",
+                    v.name, v.sort
+                ),
+            });
+        }
+        fields.push(f);
+        reps.push(r);
+    }
+    Ok(Some(ViewKey {
+        stmts,
+        values,
+        fields,
+        reps,
+        words: schema.state_words,
+    }))
+}
+
+/// Evaluates the VIEW of each initial state on the LIR interpreter, through the same lowering
+/// the search runs: TLC stops when one fails, which this module does not model, so that case
+/// is declined
+fn initial_views(
+    l: &Lowering<'_>,
+    init: &init::InitStates,
+    words: u64,
+) -> Result<(), DeclineReason> {
+    let built = (|| {
+        let mut out = ModuleBuilder::new();
+        out.func("view_fault", U32, false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            let mut cx = Ctx::new(l, Role::Fault, s, None, None);
+            cx.view_fault(&mut b)?;
+            b.ret(StagedVal::u32(0))
+        })?;
+        out.finish()
+    })();
+    let m = built.map_err(|e| {
+        l.decline
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| unsupported(format!("the VIEW check does not build: {e}")))
+    })?;
+    let it =
+        Interp::new(&m).map_err(|e| unsupported(format!("the VIEW check does not run: {e}")))?;
+    for s in init.words.chunks_exact(words as usize) {
+        let state = Value::Array(
+            s.iter()
+                .map(|w| Value::int(Int::U64, i128::from(*w)))
+                .collect(),
+        );
+        let code = it
+            .call("view_fault", &mut [state], None)
+            .map_err(|e| unsupported(format!("the VIEW check does not run: {e}")))?;
+        if code.bits() != Some(0) {
+            return Err(unsupported("a VIEW that fails on an initial state"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `stmts` prune a successor anywhere
@@ -163,6 +256,7 @@ fn module(
     {
         let meta = out.meta_mut();
         meta.pruned_checks = pruned_checks;
+        meta.view = l.view.is_some();
         if checking {
             meta.pruned_lowered = true;
             meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
@@ -181,7 +275,7 @@ fn module(
     out.add_u64_const("FAM", 1)?;
     out.add_bool_const("CHECK_DEADLOCK", input.config.check_deadlock)?;
     out.add_bool_const("INV_ONE_CODE", false)?;
-    out.add_bool_const("VIEW", false)?;
+    out.add_bool_const("VIEW", l.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;
 
     invariants_fn(&mut out, l, model, words)?;
@@ -278,7 +372,7 @@ fn module(
         })?;
     }
     successors_fn(&mut out, l, model, words, checking)?;
-    fingerprints(&mut out, words, layout.schema.total_bits.bits())?;
+    fingerprints(&mut out, l, words, layout)?;
     out.finish()
 }
 
@@ -341,13 +435,30 @@ fn successors_fn(
     })
 }
 
-/// The two fingerprint mixers the CPU model uses, over the packed state
-fn fingerprints(out: &mut ModuleBuilder, words: u64, total_bits: u32) -> BuildResult<()> {
-    let one = words == 1 && total_bits < 64;
+/// The two fingerprint mixers the CPU model uses, over the packed state or its VIEW key
+fn fingerprints(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    words: u64,
+    layout: &LayoutPlan,
+) -> BuildResult<()> {
+    let (n, bits) = match (&l.view, &layout.view) {
+        (Some(v), Some(schema)) => (v.words, schema.total_bits.bits()),
+        _ => (words, layout.schema.total_bits.bits()),
+    };
+    let one = n == 1 && bits < 64;
     for (name, high) in [("fingerprint", false), ("fingerprint_hi", true)] {
         out.func(name, Ty::Int(Int::U64), false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
+            let key = if l.view.is_some() {
+                let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
+                let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
+                cx.view_key(&mut b, &key)?;
+                key
+            } else {
+                s
+            };
             let (seed, steps, last) = if high {
                 (
                     0x6a09_e667_f3bc_c909u64,
@@ -369,8 +480,14 @@ fn fingerprints(out: &mut ModuleBuilder, words: u64, total_bits: u32) -> BuildRe
                 )
             };
             let h = b.let_val("hash", StagedVal::u64(seed))?;
-            for i in 0..words {
-                mix(&mut b, &h, s.get().index(StagedVal::u64(i))?, &steps, last)?;
+            for i in 0..n {
+                mix(
+                    &mut b,
+                    &h,
+                    key.get().index(StagedVal::u64(i))?,
+                    &steps,
+                    last,
+                )?;
             }
             if high || !one {
                 b.if_then(h.get().eq(StagedVal::u64(0))?, |b| b.ret(StagedVal::u64(1)))?;

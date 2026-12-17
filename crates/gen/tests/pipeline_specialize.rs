@@ -26,6 +26,12 @@ use warpspec_value::canon::{CanonValue, Tree};
 /// A variable's sort and packed form, given the startup store its values live in
 type Vars = fn(&Tree) -> Vec<(Sort, VarRepr)>;
 
+/// The extra parts of a case's layout: the VIEW key's values' sorts and forms
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    view: Option<Vars>,
+}
+
 /// Which kind of decline a stage answered, as the test tells them apart
 #[derive(Debug, PartialEq, Eq)]
 enum Declined {
@@ -98,7 +104,7 @@ fn width(r: &VarRepr) -> u32 {
 }
 
 /// Places each variable after the last, starting a new word where it would cross one
-fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>) -> LayoutPlan {
+fn schema(names: &[String], vars: Vec<(Sort, VarRepr)>) -> StateSchema {
     let mut at = 0u32;
     let mut out = Vec::new();
     for (i, ((sort, repr), name)) in vars.into_iter().zip(names).enumerate() {
@@ -118,14 +124,18 @@ fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>) -> LayoutPlan {
         });
         at += w;
     }
+    StateSchema {
+        vars: out,
+        state_words: u64::from(at.div_ceil(64).max(1)),
+        total_bits: Width::new(at),
+        uses_intern: false,
+    }
+}
+
+fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>, view: Option<StateSchema>) -> LayoutPlan {
     LayoutPlan {
-        schema: StateSchema {
-            vars: out,
-            state_words: u64::from(at.div_ceil(64).max(1)),
-            total_bits: Width::new(at),
-            uses_intern: false,
-        },
-        view: None,
+        schema: schema(names, vars),
+        view,
         has_symmetry: false,
         has_constraints: false,
         has_action_constraints: false,
@@ -161,6 +171,18 @@ fn options(purpose: ModelPurpose) -> CompileOptions {
 
 /// Runs `spec` under `cfg` on the interpreter and through the pipeline for `purpose`
 fn run(name: &str, spec: &str, cfg: &str, vars: Vars, purpose: ModelPurpose) -> Ran {
+    run_with(name, spec, cfg, vars, Extra::default(), purpose)
+}
+
+/// [`run`] with the layout's extra parts
+fn run_with(
+    name: &str,
+    spec: &str,
+    cfg: &str,
+    vars: Vars,
+    extra: Extra,
+    purpose: ModelPurpose,
+) -> Ran {
     let dir =
         Dir(std::env::temp_dir().join(format!("warpspec_pipeline_{}_{name}", std::process::id())));
     std::fs::create_dir_all(&dir.0).expect("a spec directory");
@@ -193,7 +215,14 @@ fn run(name: &str, spec: &str, cfg: &str, vars: Vars, purpose: ModelPurpose) -> 
                 let names: Vec<String> = (0..input.program.vars.len())
                     .map(|i| input.program.var_name(VarId::from_index(i)).to_owned())
                     .collect();
-                let plan = layout(&names, vars(&input.startup.tree));
+                let view = extra.view.map(|v| {
+                    let vs = v(&input.startup.tree);
+                    let names = (0..vs.len())
+                        .map(|i| format!("view{i}"))
+                        .collect::<Vec<_>>();
+                    schema(&names, vs)
+                });
+                let plan = layout(&names, vars(&input.startup.tree), view);
                 let opts = options(purpose);
                 let core = specialize(&input, &analysis(), &plan, &opts);
                 let compiled = core
@@ -281,7 +310,8 @@ fn state(ws: &[u64]) -> Value {
     )
 }
 
-/// A breadth-first search over the module on the LIR interpreter, keyed by exact states
+/// A breadth-first search over the module on the LIR interpreter, keyed by the module's two
+/// fingerprints as the checker keys it, so a VIEW keys states as it does there
 fn interp_search(m: &Module) -> Found {
     let it = Interp::new(m).expect("an interpretable module");
     let w = m.meta.words as usize;
@@ -291,16 +321,25 @@ fn interp_search(m: &Module) -> Found {
             .bits()
             .expect("a code") as u32
     };
-    let mut seen: HashSet<Vec<u64>> = HashSet::new();
+    let key = |s: &[u64]| -> (u64, u64) {
+        let fp = |name| {
+            it.call(name, &mut [state(s)], None)
+                .expect("a fingerprint")
+                .bits()
+                .expect("a hash") as u64
+        };
+        (fp("fingerprint"), fp("fingerprint_hi"))
+    };
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut cur: Vec<Vec<u64>> = Vec::new();
     let mut generated = m.meta.init_generated;
-    let found = |seen: &HashSet<Vec<u64>>, generated, stop| Found {
+    let found = |seen: &HashSet<(u64, u64)>, generated, stop| Found {
         distinct: seen.len() as u64,
         generated,
         stop,
     };
     for s in m.meta.init.chunks_exact(w) {
-        if seen.insert(s.to_vec()) {
+        if seen.insert(key(s)) {
             let code = inv(s);
             if code != 0 {
                 return found(&seen, generated, Some(format!("invariant {code}")));
@@ -322,7 +361,7 @@ fn interp_search(m: &Module) -> Found {
                 return found(&seen, generated, Some(format!("pruned {code}")));
             }
             for t in sink.states {
-                if seen.insert(t.clone()) {
+                if seen.insert(key(&t)) {
                     let code = inv(&t);
                     if code != 0 {
                         return found(&seen, generated, Some(format!("invariant {code}")));
@@ -983,4 +1022,84 @@ Next == /\ x' = (x + 1) % 3
             stop: None
         }
     );
+}
+
+const VIEWED: &str = r#"---- MODULE Viewed ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == /\ x' = (x + 1) % 4
+        /\ y' = (y + 1) % 3
+Vw == x
+Bad == 10 \div (2 - x)
+Inv == x < 4
+====
+"#;
+
+fn viewed_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
+    vec![(Sort::Int, int(0, 2)), (Sort::Int, int(0, 2))]
+}
+
+fn view_int(_: &Tree) -> Vec<(Sort, VarRepr)> {
+    vec![(Sort::Int, int(-16, 6))]
+}
+
+#[test]
+fn a_view_keys_states_as_tlc() {
+    let ran = run_with(
+        "viewed",
+        VIEWED,
+        "INIT Init\nNEXT Next\nVIEW Vw\nINVARIANT Inv\n",
+        viewed_vars,
+        Extra {
+            view: Some(view_int),
+        },
+        ModelPurpose::VerdictReady,
+    );
+    // four views, each state of a new one expanded once
+    assert_eq!(passed(&ran), (4, 5));
+    assert!(verdict(&ran).meta.view, "the module fingerprints the view");
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 4,
+            generated: 5,
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
+    // TLC evaluates the VIEW of the successor x = 2, whose \div by 0 stops the run
+    let ran = run_with(
+        "view_fails",
+        VIEWED,
+        "INIT Init\nNEXT Next\nVIEW Bad\n",
+        viewed_vars,
+        Extra {
+            view: Some(view_int),
+        },
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        ran.reference
+            .as_ref()
+            .map_or(true, |r| r.report.verdict != Verdict::Passed),
+        "the interpreter stops on the VIEW's error"
+    );
+    assert_eq!(both(&ran).stop.as_deref(), Some("fault"));
+
+    let ran = run_with(
+        "view_fails_init",
+        &VIEWED.replace("Init == x = 0", "Init == x = 2"),
+        "INIT Init\nNEXT Next\nVIEW Bad\n",
+        viewed_vars,
+        Extra {
+            view: Some(view_int),
+        },
+        ModelPurpose::VerdictReady,
+    );
+    // the module models no stop among the initial states, so the interpreter checks it
+    assert!(matches!(ran.compiled, Some(Err(Declined::Other(_)))));
 }
