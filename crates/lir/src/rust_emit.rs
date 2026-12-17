@@ -340,6 +340,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         }
     }
 
+    let inline = inline_policy(m);
     // Emit top-level functions; a trace walk takes the trace's sink, not the search's
     let mut fns_out = String::new();
     let mut sink_state_words: Option<u64> = None;
@@ -364,6 +365,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             &mut features,
         )?;
         fe.trace_sink = trace_sink;
+        fe.inline = inline[f.name.as_str()];
         fe.emit(&mut fns_out)
             .map_err(|e| format!("{}: {e}", f.name))?;
         fns_out.push('\n');
@@ -383,6 +385,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                     m.meta.words > 0,
                     m.meta.view,
                     &reserved_globals,
+                    &inline,
                     opts,
                     &mut features,
                     &mut live_out,
@@ -841,6 +844,100 @@ fn fresh_param(base: &str, reserved: &HashSet<String>, used: &mut HashSet<String
     }
 }
 
+/// How rustc may compile an emitted function. The cuda-oxide kernels' PTX build refuses a
+/// `call`, so every function a kernel reaches is inlined into it, and `pruned`, with what only it
+/// reaches, is inlined only where the kernels check pruned states: on the CPU it stays cold and
+/// out of line
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inline {
+    Always,
+    WithGpuPrunedChecks,
+    Free,
+}
+
+impl Inline {
+    /// The attribute written before the function, if any
+    fn attr(self) -> &'static str {
+        match self {
+            Inline::Always => "#[inline(always)]\n",
+            Inline::WithGpuPrunedChecks => {
+                "#[cfg_attr(warpspec_gpu_pruned_checks, inline(always))]\n"
+            }
+            Inline::Free => "",
+        }
+    }
+}
+
+/// The module's functions the GPU kernels call, besides every liveness function
+const KERNEL_ENTRIES: [&str; 6] = [
+    "successors",
+    "invariants_hold",
+    "fingerprint",
+    "fingerprint_hi",
+    "canon",
+    "enabled",
+];
+
+/// The check of a pruned successor, which a kernel reaches only under
+/// `warpspec_gpu_pruned_checks`
+const PRUNED_CHECK: &str = "pruned";
+
+/// Each function's [`Inline`] from the call graph: what a kernel entry reaches without passing
+/// through [`PRUNED_CHECK`] is inlined always, what only that check reaches is inlined with it
+fn inline_policy(m: &Module) -> HashMap<&str, Inline> {
+    /// The functions `f` calls
+    fn callees(f: &Func) -> Vec<&str> {
+        let mut out = Vec::new();
+        crate::verify::visit_block(&f.body, &mut |e: &Expr| {
+            if let ExprKind::Call { func, .. } = &e.kind {
+                out.push(func.as_str());
+            }
+        });
+        out
+    }
+    /// The functions of `funcs` that `roots` reach, without passing through `skip`
+    fn reach<'m>(
+        funcs: &HashMap<&'m str, &'m Func>,
+        roots: Vec<&'m str>,
+        skip: &HashSet<&'m str>,
+    ) -> HashSet<&'m str> {
+        let mut seen = HashSet::new();
+        let mut todo = roots;
+        while let Some(n) = todo.pop() {
+            let Some(f) = funcs.get(n) else { continue };
+            if skip.contains(n) || !seen.insert(n) {
+                continue;
+            }
+            todo.extend(callees(f));
+        }
+        seen
+    }
+    let funcs: HashMap<&str, &Func> = m.all_funcs().map(|f| (f.name.as_str(), f)).collect();
+    let live = match &m.live {
+        Liveness::Lowered(l) => l.funcs.iter().map(|f| f.name.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    let always = reach(
+        &funcs,
+        KERNEL_ENTRIES.into_iter().chain(live).collect(),
+        &HashSet::from([PRUNED_CHECK]),
+    );
+    let pruned = reach(&funcs, vec![PRUNED_CHECK], &always);
+    funcs
+        .into_keys()
+        .map(|n| {
+            let how = if always.contains(n) {
+                Inline::Always
+            } else if pruned.contains(n) {
+                Inline::WithGpuPrunedChecks
+            } else {
+                Inline::Free
+            };
+            (n, how)
+        })
+        .collect()
+}
+
 fn emit_abi_helpers(words: u64, reserved_globals: &HashSet<String>, out: &mut String) {
     let mut load_used = HashSet::new();
     let lp = fresh_param("ws_p", reserved_globals, &mut load_used);
@@ -881,6 +978,7 @@ fn emit_live_module(
     w_is_usize: bool,
     has_view: bool,
     reserved_globals: &HashSet<String>,
+    inline: &HashMap<&str, Inline>,
     opts: &RustOptions,
     features: &mut EmittedFeatures,
     out: &mut String,
@@ -1081,6 +1179,7 @@ fn emit_live_module(
             opts,
             features,
         )?;
+        fe.inline = inline[f.name.as_str()];
         let mut buf = String::new();
         fe.emit(&mut buf).map_err(|e| format!("{}: {e}", f.name))?;
         for line in buf.lines() {
@@ -1436,6 +1535,8 @@ struct FnEmitter<'a> {
     temp_counter: u32,
     /// Whether the function takes a trace walk's sink ([`SinkProtocol::Trace`])
     trace_sink: bool,
+    /// The inlining attribute written before it
+    inline: Inline,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1522,6 +1623,7 @@ impl<'a> FnEmitter<'a> {
             ind: 1,
             temp_counter: 0,
             trace_sink: false,
+            inline: Inline::Free,
         })
     }
 
@@ -1585,6 +1687,7 @@ impl<'a> FnEmitter<'a> {
         {
             writeln!(dst, "#[allow(non_snake_case)]").unwrap();
         }
+        dst.push_str(self.inline.attr());
         writeln!(
             dst,
             "pub fn {}{generics}({}){ret} {{\n{}}}",
@@ -2039,6 +2142,8 @@ impl<'a> FnEmitter<'a> {
                 let code = match call {
                     SinkCall::Generated => format!("{sp}.generated()"),
                     SinkCall::Overflow => format!("{sp}.overflow()"),
+                    // an associated const, so a sink without the checks compiles them out
+                    SinkCall::ChecksPruned => "S::PRUNED".to_string(),
                     SinkCall::Emit(x) => {
                         let c = self.expr(x)?;
                         if expr_may_have_effects(x) {
@@ -2049,21 +2154,15 @@ impl<'a> FnEmitter<'a> {
                             format!("{sp}.emit(&{{ {c} }})")
                         }
                     }
+                    // the module guards the whole check on `SinkCall::ChecksPruned`, so
+                    // this call reports what that check found
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
-                        // Evaluate non-trivial operands unconditionally before the `S::PRUNED`
-                        // guard so side effects and faults (e.g. division by zero, out-of-bounds
-                        // indexing, calls) run identically whether `S::PRUNED` is true or false.
-                        if matches!(
-                            x.kind,
-                            ExprKind::Int(_) | ExprKind::Const(_) | ExprKind::Local(_)
-                        ) {
-                            format!("if S::PRUNED {{ {sp}.pruned({c}); }}")
-                        } else {
+                        if expr_may_have_effects(x) {
                             let t = self.fresh_temp("pruned")?;
-                            format!(
-                                "{{ let {t}: u32 = {c}; if S::PRUNED {{ {sp}.pruned({t}); }} }}"
-                            )
+                            format!("{{ let {t}: u32 = {c}; {sp}.pruned({t}); }}")
+                        } else {
+                            format!("{sp}.pruned({c})")
                         }
                     }
                     // each operand into a temporary first, in the event's order; arrays go to

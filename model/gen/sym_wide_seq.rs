@@ -118,6 +118,7 @@ mod lir {
     pub const SYM_CM: [u64; 13] = [15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64, 15u64];
     pub const SYM_CODES: [u64; 13] = [16382u64, 16380u64, 16376u64, 16368u64, 16352u64, 16320u64, 16256u64, 16128u64, 15872u64, 15360u64, 14336u64, 12288u64, 8192u64];
 
+    #[inline(always)]
     pub fn enabled(s: &[u64; 2]) -> [u64; 1] {
         let mut mask: [u64; 1] = [0u64; 1];
         {
@@ -134,6 +135,7 @@ mod lir {
         return mask;
     }
 
+    #[inline(always)]
     pub fn invariants_hold(s: &[u64; 2]) -> u32 {
         let v11: u128 = (s[0u64 as usize] as u128) | ((s[1u64 as usize] & 144115188075855871u64) as u128).wrapping_shl(64u32);
         let v12: i64 = ((v11 as u64) & 15u64) as i64;
@@ -438,6 +440,7 @@ mod lir {
         return 0u32;
     }
 
+    #[inline(always)]
     pub fn build(s: &[u64; 2], t: &mut [u64; 2], k: u32) -> u32 {
         match k {
             0u32 => {
@@ -500,6 +503,7 @@ mod lir {
         }
     }
 
+    #[inline(always)]
     pub fn successors<S: Sink>(s: &[u64; 2], ws_sink: &mut S) -> u32 {
         let mask: [u64; 1] = enabled(s);
         let mut count: u32 = 0u32;
@@ -539,6 +543,7 @@ mod lir {
         return count;
     }
 
+    #[inline(always)]
     pub fn canon(s: &[u64; 2]) -> [u64; 2] {
         let mut best: [u64; 2] = *s;
         let mut factor_cur: u64 = 0u64;
@@ -594,6 +599,7 @@ mod lir {
         return best;
     }
 
+    #[inline(always)]
     pub fn fingerprint(s: &[u64; 2]) -> u64 {
         let canonical: [u64; 2] = canon(s);
         let mut hash: u64 = 2611923443488327891u64;
@@ -611,6 +617,7 @@ mod lir {
         return hash;
     }
 
+    #[inline(always)]
     pub fn fingerprint_hi(s: &[u64; 2]) -> u64 {
         let canonical: [u64; 2] = canon(s);
         let mut hash: u64 = 7640891576956012809u64;
@@ -763,11 +770,20 @@ pub const INIT: [State; 1] = [
 pub mod live {
     use super::State;
 
-    /// The first `N` words of a buffer the host passes, as the array the module's hook takes
-    fn ws_words<const N: usize>(out: &mut [u64]) -> &mut [u64; N] {
-        (&mut out[..N])
-            .try_into()
-            .expect("a liveness buffer of the model's width")
+    /// `hook` on the first `N` words of a buffer the host passes, which holds the module's
+    /// width, through an array of them: a copy in and out, so no length check can panic in a
+    /// kernel
+    #[inline(always)]
+    fn ws_words<const N: usize>(out: &mut [u64], hook: impl FnOnce(&mut [u64; N]) -> u32) -> u32 {
+        let mut words = [0u64; N];
+        for (w, o) in words.iter_mut().zip(out.iter()) {
+            *w = *o;
+        }
+        let r = hook(&mut words);
+        for (o, w) in out.iter_mut().zip(words) {
+            *o = w;
+        }
+        r
     }
 
     pub const ON: bool = false;
@@ -782,21 +798,27 @@ pub mod live {
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[];
     pub const SAFETY_SINKS: &[u32] = &[];
     pub const ACTION_ATOMS: [u32; 0] = [];
+    #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         0
     }
+    #[inline(always)]
     pub fn init(s: &State, out: &mut [u64]) -> u32 {
         0
     }
+    #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         0
     }
+    #[inline(always)]
     pub fn step_fault(s: &State, t: &State) -> u32 {
         0
     }
+    #[inline(always)]
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         0
     }
+    #[inline(always)]
     pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
         0
     }

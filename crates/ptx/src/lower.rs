@@ -1563,6 +1563,8 @@ impl<'m> Tr<'_, 'm> {
             }
             ExprKind::Call { func, args, .. } => self.call(func, args),
             ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
+            // the JIT and the PTX kernels check every pruned successor
+            ExprKind::Sink(SinkCall::ChecksPruned) => Ok(Val::S(self.bool_const(true))),
             ExprKind::Sink(s) => {
                 self.sink_call(s)?;
                 Ok(Val::Unit)
@@ -2235,7 +2237,9 @@ impl<'m> Tr<'_, 'm> {
     fn sink_call(&mut self, s: &'m SinkCall) -> R<()> {
         let sink = self.sink.ok_or("a sink call from a function without one")?;
         match s {
-            SinkCall::Trace(_) => return Err("a trace event is a value, not a statement".into()),
+            SinkCall::Trace(_) | SinkCall::ChecksPruned => {
+                return Err("a trace event or a sink query is a value, not a statement".into());
+            }
             SinkCall::Generated => sink.generated(self.b),
             SinkCall::Overflow => sink.overflow(self.b),
             SinkCall::Emit(x) => {

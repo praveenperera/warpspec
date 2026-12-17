@@ -3601,6 +3601,19 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         Ok(())
     }
 
+    /// Whether the sink checks pruned successors ([`SinkCall::ChecksPruned`]), a bool
+    pub fn sink_checks_pruned(&self) -> BuildResult<StagedVal> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.checks_pruned()".into(),
+            });
+        }
+        Ok(StagedVal::from_expr(Expr {
+            kind: ExprKind::Sink(SinkCall::ChecksPruned),
+            ty: Ty::Bool,
+        }))
+    }
+
     /// Emits a checked runtime/visitor host call statement.
     pub fn host_stmt(&mut self, f: HostFn, args: Vec<StagedVal>) -> BuildResult<()> {
         let e = StagedVal::host(f, args)?;

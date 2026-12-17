@@ -1297,6 +1297,8 @@ impl<'a> FnEmitter<'a> {
                     SinkCall::Overflow => format!("{SINK}.overflow()"),
                     SinkCall::Emit(x) => format!("{SINK}.emit({})", self.expr(x)?),
                     SinkCall::Pruned(x) => format!("{SINK}.pruned({})", self.expr(x)?),
+                    // these kernels always check pruned successors
+                    SinkCall::ChecksPruned => "true".to_string(),
                     SinkCall::Trace(ev) => {
                         let xs = ev
                             .operands()

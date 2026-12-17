@@ -346,7 +346,7 @@ fn runtime(why: &str) -> Blocker {
 }
 
 /// Calls `f` on every expression in `b`, outermost first
-fn visit_block<'a>(b: &'a Block, f: &mut impl FnMut(&'a Expr)) {
+pub(crate) fn visit_block<'a>(b: &'a Block, f: &mut impl FnMut(&'a Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e)) => visit_expr(e, f),
@@ -909,6 +909,7 @@ impl Checker<'_> {
                         (vec![x.ty.clone()], Ty::Unit)
                     }
                     SinkCall::Pruned(_) => (vec![Ty::Int(Int::U32)], Ty::Unit),
+                    SinkCall::ChecksPruned => (vec![], Ty::Bool),
                     SinkCall::Trace(ev) => {
                         (ev.operand_types(self.m.meta.words, self.famw), Ty::Bool)
                     }

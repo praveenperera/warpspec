@@ -470,21 +470,30 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
                     } else {
                         b.if_then(fork.get(), |b| b.sink_overflow())?;
                     }
+                    // a sink that skips pruned checks runs none of this, so a failure it
+                    // never reports cannot hide the wide fork either
                     if let Some(from) = from {
-                        b.if_then(outcome.eq(Val::u32(abi::CONSTRAINED))?, |b| {
-                            let code = b.let_val(
-                                "code",
-                                b.call(
-                                    "pruned",
-                                    vec![Arg::local_ref(&s), Arg::value(k), Arg::local_ref(&from)],
-                                )?,
-                            )?;
-                            b.if_then(code.get().ne(Val::u32(0))?, |b| {
-                                if m.wide_forks {
-                                    b.assign_local(&fork, Val::bool(false))?;
-                                }
-                                b.for_range("copy", TypedVal::lit(0u32), copies, |b, _| {
-                                    b.sink_pruned(code.get())
+                        let checks = b.sink_checks_pruned()?;
+                        b.if_then(checks, |b| {
+                            b.if_then(outcome.eq(Val::u32(abi::CONSTRAINED))?, |b| {
+                                let code = b.let_val(
+                                    "code",
+                                    b.call(
+                                        "pruned",
+                                        vec![
+                                            Arg::local_ref(&s),
+                                            Arg::value(k),
+                                            Arg::local_ref(&from),
+                                        ],
+                                    )?,
+                                )?;
+                                b.if_then(code.get().ne(Val::u32(0))?, |b| {
+                                    if m.wide_forks {
+                                        b.assign_local(&fork, Val::bool(false))?;
+                                    }
+                                    b.for_range("copy", TypedVal::lit(0u32), copies, |b, _| {
+                                        b.sink_pruned(code.get())
+                                    })
                                 })
                             })
                         })?;

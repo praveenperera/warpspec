@@ -578,7 +578,7 @@ fn live(l: &Liveness, o: &mut String) -> R<()> {
             return Err(format!("the liveness checks cannot be emitted: {why}"));
         }
     };
-    o.push_str("/// The liveness checks: the atoms each state and step is tested against, and the tableaux\npub mod live {\n    use super::State;\n\n    /// The first `N` words of a buffer the host passes, as the array the module's hook takes\n    fn ws_words<const N: usize>(out: &mut [u64]) -> &mut [u64; N] {\n        (&mut out[..N])\n            .try_into()\n            .expect(\"a liveness buffer of the model's width\")\n    }\n\n");
+    o.push_str("/// The liveness checks: the atoms each state and step is tested against, and the tableaux\npub mod live {\n    use super::State;\n\n    /// `hook` on the first `N` words of a buffer the host passes, which holds the module's\n    /// width, through an array of them: a copy in and out, so no length check can panic in a\n    /// kernel\n    #[inline(always)]\n    fn ws_words<const N: usize>(out: &mut [u64], hook: impl FnOnce(&mut [u64; N]) -> u32) -> u32 {\n        let mut words = [0u64; N];\n        for (w, o) in words.iter_mut().zip(out.iter()) {\n            *w = *o;\n        }\n        let r = hook(&mut words);\n        for (o, w) in out.iter_mut().zip(words) {\n            *o = w;\n        }\n        r\n    }\n\n");
     match lowered {
         None => o.push_str(
             r#"    pub const ON: bool = false;
@@ -601,14 +601,18 @@ fn live(l: &Liveness, o: &mut String) -> R<()> {
         let sig = live_hook_sig(name);
         match lowered.and_then(|live| live.funcs.iter().find(|f| f.name == ir)) {
             Some(f) => {
-                let args = live_args(f, name)?;
+                let call = live_call(f, name)?;
                 writeln!(
                     o,
-                    "    pub fn {name}({sig}) -> u32 {{\n        super::lir::live::{name}({args})\n    }}"
+                    "    #[inline(always)]\n    pub fn {name}({sig}) -> u32 {{\n        {call}\n    }}"
                 )
                 .unwrap();
             }
-            None => writeln!(o, "    pub fn {name}({sig}) -> u32 {{\n        0\n    }}").unwrap(),
+            None => writeln!(
+                o,
+                "    #[inline(always)]\n    pub fn {name}({sig}) -> u32 {{\n        0\n    }}"
+            )
+            .unwrap(),
         }
     }
     o.push_str("}\n\n");
@@ -639,9 +643,9 @@ fn lowered_live(live: &Live, o: &mut String) -> R<()> {
     Ok(())
 }
 
-/// The arguments a `live` hook passes the module's own: a state as it is, an output buffer as
-/// the array the module's hook takes
-fn live_args(f: &Func, name: &str) -> R<String> {
+/// The call of the module's own hook a `live` hook makes: a state as it is, an output buffer
+/// through [`ws_words`]'s array of the width the module's hook takes
+fn live_call(f: &Func, name: &str) -> R<String> {
     let host: Vec<&str> = live_hook_sig(name)
         .split(", ")
         .map(|p| p.split(':').next().unwrap_or(""))
@@ -655,14 +659,24 @@ fn live_args(f: &Func, name: &str) -> R<String> {
         ));
     }
     let mut args = Vec::new();
+    let mut buffer = None;
     for (p, h) in f.params.iter().zip(host) {
         let ty = &f.locals[p.local.0 as usize].ty;
         args.push(match (p.pass, ty) {
-            (Pass::RefMut, Ty::Array(_, n)) => format!("ws_words::<{n}>({h})"),
-            _ => h.to_string(),
+            (Pass::RefMut, Ty::Array(_, n)) => {
+                if buffer.replace((h, *n)).is_some() {
+                    return Err(format!("liveness hook {} takes two output buffers", f.name));
+                }
+                "ws_out"
+            }
+            _ => h,
         });
     }
-    Ok(args.join(", "))
+    let call = format!("super::lir::live::{name}({})", args.join(", "));
+    Ok(match buffer {
+        Some((h, n)) => format!("ws_words::<{n}>({h}, |ws_out| {call})"),
+        None => call,
+    })
 }
 
 /// The `trace` module: kept states decoded by the layout, pruned successors by the module's

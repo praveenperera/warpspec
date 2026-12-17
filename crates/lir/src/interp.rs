@@ -813,6 +813,13 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                 })?;
                 sink.arena(*f, &vs)?
             }
+            // the interpreter checks every pruned successor a module reports
+            ExprKind::Sink(SinkCall::ChecksPruned) => {
+                if !fr.f.sink {
+                    return malformed(format!("{}: a sink call without a sink", fr.f.name));
+                }
+                Value::Bool(true)
+            }
             ExprKind::Sink(SinkCall::Trace(ev)) => {
                 let mut vs = Vec::new();
                 for x in ev.operands() {
@@ -857,7 +864,9 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                     (SinkCall::Emit(_) | SinkCall::Pruned(_), None) => {
                         unreachable!("evaluated above")
                     }
-                    (SinkCall::Trace(_), _) => unreachable!("matched above"),
+                    (SinkCall::Trace(_) | SinkCall::ChecksPruned, _) => {
+                        unreachable!("matched above")
+                    }
                 }
                 Value::Unit
             }

@@ -750,6 +750,11 @@ pub enum SinkCall {
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes
     /// on it, with this `u32` code; once per generated copy
     Pruned(Box<Expr>),
+    /// A bool: whether the sink checks the successors the CONSTRAINT or ACTION_CONSTRAINT
+    /// prunes, which guards the whole check so a sink that skips them neither runs it nor lets
+    /// it hide a wide fork. Every backend's sink checks them but a Rust runner's with
+    /// `Sink::PRUNED` false, as cuda-oxide's kernels have without `warpspec_gpu_pruned_checks`
+    ChecksPruned,
     /// An event of a trace walk ([`crate::traced`]), whose sink is the trace's rather than the
     /// search's: a bool, true when the sink stops the walk
     Trace(TraceEvent),
@@ -759,7 +764,7 @@ impl SinkCall {
     /// The expressions it passes the sink, in evaluation order
     pub fn operands(&self) -> Vec<&Expr> {
         match self {
-            SinkCall::Generated | SinkCall::Overflow => Vec::new(),
+            SinkCall::Generated | SinkCall::Overflow | SinkCall::ChecksPruned => Vec::new(),
             SinkCall::Emit(x) | SinkCall::Pruned(x) => vec![x],
             SinkCall::Trace(e) => e.operands(),
         }
@@ -768,7 +773,7 @@ impl SinkCall {
     /// [`Self::operands`], mutably
     pub fn operands_mut(&mut self) -> Vec<&mut Expr> {
         match self {
-            SinkCall::Generated | SinkCall::Overflow => Vec::new(),
+            SinkCall::Generated | SinkCall::Overflow | SinkCall::ChecksPruned => Vec::new(),
             SinkCall::Emit(x) | SinkCall::Pruned(x) => vec![x],
             SinkCall::Trace(e) => e.operands_mut(),
         }
@@ -777,9 +782,11 @@ impl SinkCall {
     /// The sink protocol it belongs to
     pub fn protocol(&self) -> SinkProtocol {
         match self {
-            SinkCall::Generated | SinkCall::Overflow | SinkCall::Emit(_) | SinkCall::Pruned(_) => {
-                SinkProtocol::Search
-            }
+            SinkCall::Generated
+            | SinkCall::Overflow
+            | SinkCall::Emit(_)
+            | SinkCall::Pruned(_)
+            | SinkCall::ChecksPruned => SinkProtocol::Search,
             SinkCall::Trace(_) => SinkProtocol::Trace,
         }
     }

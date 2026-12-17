@@ -1368,6 +1368,8 @@ impl<'a> Tr<'a, '_> {
             ExprKind::Host(f, args) => self.host(*f, args),
             ExprKind::Arena(f, args) => self.arena(*f, args),
             ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
+            // the JIT and the PTX kernels check every pruned successor
+            ExprKind::Sink(SinkCall::ChecksPruned) => Ok(Val::S(self.bool_const(true))),
             ExprKind::Sink(s) => {
                 self.sink_call(s)?;
                 Ok(Val::Unit)
@@ -2025,7 +2027,9 @@ impl<'a> Tr<'a, '_> {
         let sink = self.sink.ok_or("a sink call from a function without one")?;
         let fl = MemFlagsData::trusted();
         match s {
-            SinkCall::Trace(_) => return Err("a trace event is a value, not a statement".into()),
+            SinkCall::Trace(_) | SinkCall::ChecksPruned => {
+                return Err("a trace event or a sink query is a value, not a statement".into());
+            }
             SinkCall::Generated => {
                 if !self.live {
                     return Ok(());

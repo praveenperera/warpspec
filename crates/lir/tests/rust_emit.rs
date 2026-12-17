@@ -1945,3 +1945,136 @@ fn main() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A sink that skips pruned checks (`Sink::PRUNED` false, as cuda-oxide's kernels have without
+/// `warpspec_gpu_pruned_checks`) runs none of them, so a wide fork whose representative the
+/// CONSTRAINT prunes still stops the run as an overflow, while a sink that checks them gets the
+/// pruned state's failure in its place, as the interpreter does
+#[test]
+fn a_sink_without_pruned_checks_keeps_the_wide_fork_overflow() {
+    let dir = scratch("wide_fork_unpruned");
+    let m = module("wide_fork");
+    assert!(
+        m.meta.pruned_checks,
+        "WideFork checks the state Small prunes"
+    );
+    let it = Interp::new(&m).expect("interp");
+    let w = m.meta.words as usize;
+
+    #[derive(Default)]
+    struct Rec {
+        generated: u64,
+        emitted: Vec<Vec<u64>>,
+        overflows: u32,
+        pruned: Vec<u32>,
+    }
+    impl interp::Sink for Rec {
+        fn generated(&mut self) {
+            self.generated += 1;
+        }
+        fn overflow(&mut self) {
+            self.overflows += 1;
+        }
+        fn emit(&mut self, v: Value) {
+            let Value::Array(ws) = v else {
+                panic!("a state")
+            };
+            self.emitted.push(
+                ws.into_iter()
+                    .map(|x| match x {
+                        Value::Int(_, n) => u64::try_from(n).expect("a word"),
+                        _ => panic!("a word"),
+                    })
+                    .collect(),
+            );
+        }
+        fn pruned(&mut self, code: u32) {
+            self.pruned.push(code);
+        }
+    }
+    // the interpreter's search from Init, one line per state expanded
+    let mut want = String::new();
+    let mut states: Vec<Vec<u64>> = m.meta.init.chunks(w).map(<[u64]>::to_vec).collect();
+    let mut at = 0;
+    while at < states.len() {
+        let s = Value::Array(
+            states[at]
+                .iter()
+                .map(|&x| Value::Int(Int::U64, i128::from(x)))
+                .collect(),
+        );
+        let mut rec = Rec::default();
+        it.call("successors", &mut [s], Some(&mut rec)).unwrap();
+        writeln!(
+            want,
+            "{:?}: {} {} {:?}",
+            states[at], rec.generated, rec.overflows, rec.pruned
+        )
+        .unwrap();
+        for t in rec.emitted {
+            if !states.contains(&t) {
+                states.push(t);
+            }
+        }
+        at += 1;
+    }
+
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit_rust");
+    let rs = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+struct Rec<const P: bool> {{ generated: u64, emitted: Vec<m::State>, overflows: u32, pruned: Vec<u32> }}
+impl<const P: bool> m::Sink for Rec<P> {{
+    const PRUNED: bool = P;
+    fn generated(&mut self) {{ self.generated += 1; }}
+    fn emit(&mut self, s: &m::State) {{ self.emitted.push(*s); }}
+    fn overflow(&mut self) {{ self.overflows += 1; }}
+    fn pruned(&mut self, code: u32) {{ self.pruned.push(code); }}
+}}
+fn search<const P: bool>() -> String {{
+    let mut out = String::new();
+    let mut states: Vec<m::State> = m::INIT.to_vec();
+    let mut at = 0;
+    while at < states.len() {{
+        let mut rec = Rec::<P> {{ generated: 0, emitted: Vec::new(), overflows: 0, pruned: Vec::new() }};
+        let _ = m::successors(&states[at], &mut rec);
+        out += &format!("{{:?}}: {{}} {{}} {{:?}}\n", states[at].to_vec(), rec.generated, rec.overflows, rec.pruned);
+        for t in rec.emitted {{
+            if !states.contains(&t) {{
+                states.push(t);
+            }}
+        }}
+        at += 1;
+    }}
+    out
+}}
+fn main() {{
+    print!("{{}}--\n{{}}", search::<true>(), search::<false>());
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("wide_fork.rs");
+    let exe_path = dir.join("wide_fork");
+    std::fs::write(&rs_path, rs).unwrap();
+    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+    let (checked, skipped) = stdout.split_once("--\n").expect("both searches");
+    assert_eq!(
+        checked, want,
+        "a sink that checks pruned states, as the interpreter"
+    );
+    // from x = 2 the wide fork's representative x = 3 fails Inv: reported as that pruned
+    // failure in place of the overflow, or as the overflow by a sink that skips the check
+    assert_eq!(checked, "[0]: 1 1 []\n[1]: 1 0 []\n[2]: 1 0 [1]\n");
+    assert_eq!(skipped, "[0]: 1 1 []\n[1]: 1 0 []\n[2]: 1 1 []\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
