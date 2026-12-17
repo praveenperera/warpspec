@@ -373,9 +373,15 @@ impl<'p> Machine<'p> {
             }
             (JavaNative::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
             (JavaNative::SvgElemToString, [e]) => {
-                Ok(str_of(&formats::svg_elem_checked(e, budget, &|v| {
-                    self.record_order_holds("SVG!SVGElemToString", v)
-                })?))
+                // each child's text is interned as it returns, before its parent's, so
+                // later strings rank after it as TLC's do
+                let made = |child: &str| {
+                    i.atom(child);
+                };
+                let check = |v: &Value| self.record_order_holds("SVG!SVGElemToString", v);
+                Ok(str_of(&formats::svg_elem_checked(
+                    e, budget, &check, &made,
+                )?))
             }
             (JavaNative::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use warpspec_abi::SpeculativeLedger;
 use warpspec_abi::effect_gate::{AfterSearch, EffectEvent, EffectGate, SpeculativeRun};
 
-use crate::host::{HostReads, HostServices};
+use crate::host::{HostReads, HostServices, OutputPermit};
 use crate::java::EffectObserver;
 
 /// A machine's authority over effects, as one of the [`Capability`] types grants it
@@ -137,10 +137,7 @@ impl<'run> Authority<'run> {
                 "creating {} in a recorded run, which creates no host file",
                 path.display()
             )),
-            Authority::Live(host) => {
-                host.permit_output(path)?;
-                Ok(OutputPermit { path })
-            }
+            Authority::Live(host) => host.permit_output(path),
         }
     }
 
@@ -159,29 +156,6 @@ impl<'run> Authority<'run> {
             }
             Authority::Live(host) => host.print(startup, output, line),
         }
-    }
-}
-
-/// A live gate owner's grant to create one checker output file. Only [`Authority::output_file`]
-/// makes one, so no dump or simulated trace reaches the host without it
-pub(crate) struct OutputPermit<'p> {
-    path: &'p Path,
-}
-
-impl OutputPermit<'_> {
-    /// Creates the file the permit names, consuming the permit
-    pub(crate) fn create(self) -> std::io::Result<std::fs::File> {
-        std::fs::File::create(self.path)
-    }
-
-    /// Creates the file the permit names and the directories above it, then writes `data`
-    pub(crate) fn write_creating_parents(self, data: &[u8]) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(self.path, data)
     }
 }
 

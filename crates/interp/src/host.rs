@@ -99,9 +99,10 @@ impl HostServices {
         self.owner.print(startup, output, line)
     }
 
-    /// Asks the run's gate owner to let the checker create its own output file `p`
-    pub(crate) fn permit_output(&self, p: &Path) -> Result<(), String> {
-        self.owner.permit_output(p)
+    /// The run's gate owner's permit for the checker to create its own output file `p`
+    pub(crate) fn permit_output<'p>(&self, p: &'p Path) -> Result<OutputPermit<'p>, String> {
+        self.owner.permit_output(p)?;
+        Ok(OutputPermit { path: p })
     }
 
     /// Whether an earlier run of the same check already performed a startup write to `p`
@@ -308,4 +309,28 @@ pub(crate) fn process_environment() -> Result<Vec<(String, String)>, String> {
             Ok((utf8(k)?, utf8(v)?))
         })
         .collect()
+}
+
+/// A live gate owner's grant to create one checker output file. Only
+/// [`HostServices::permit_output`] makes one, so no dump or simulated trace reaches the host
+/// without it
+pub(crate) struct OutputPermit<'p> {
+    path: &'p Path,
+}
+
+impl OutputPermit<'_> {
+    /// Creates the file the permit names, consuming the permit
+    pub(crate) fn create(self) -> std::io::Result<std::fs::File> {
+        std::fs::File::create(self.path)
+    }
+
+    /// Creates the file the permit names and the directories above it, then writes `data`
+    pub(crate) fn write_creating_parents(self, data: &[u8]) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(self.path, data)
+    }
 }
