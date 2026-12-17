@@ -436,7 +436,10 @@ K_ref == K_num
 SpecNum == K_num /\\ Init /\\ [][Next]_x
 ====
 ";
-    for (name, val) in [("K_num", "3"), ("K_str", "\"s\"")] {
+    for (name, expected_at) in [
+        ("K_num", "3"),
+        ("K_str", "line 7, col 10 to line 7, col 12 of module R"),
+    ] {
         let out = run_inline(
             &format!("lit_post_{name}"),
             spec,
@@ -450,7 +453,9 @@ SpecNum == K_num /\\ Init /\\ [][Next]_x
         assert_eq!(out.status.code(), Some(10), "{name}: {text}");
         assert!(
             text.contains(&format!(
-                "TLC expected a boolean value, but did not find one. {val}"
+                "Evaluating postcondition {name} at {expected_at} failed."
+            )) && text.contains(&format!(
+                "TLC expected a boolean value, but did not find one. {expected_at}"
             )),
             "{name}: {text}"
         );
@@ -486,9 +491,9 @@ SpecNum == K_num /\\ Init /\\ [][Next]_x
     );
 }
 
-/// `warpspec check --cpu --no-trace` never silently skips an `ALIAS`: `interp` evaluates the
-/// printing `ALIAS` and omits the trace from JSON, and `jit` either matches those prints or
-/// cleanly stops with `"stopped"` instead of returning a passing/violated verdict with empty prints
+/// `warpspec check --cpu --no-trace` never silently skips an `ALIAS` (even without a
+/// `POSTCONDITION`): a pure `ALIAS` evaluates on both `interp` and `jit` with `trace: null`,
+/// and a printing `ALIAS` prints 4 times on `interp` while `jit` either matches or stops cleanly
 #[test]
 fn check_no_trace_evaluates_alias_identically_across_cpu_backends() {
     let dir = std::env::temp_dir().join(format!(
@@ -497,7 +502,57 @@ fn check_no_trace_evaluates_alias_identically_across_cpu_backends() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a run directory");
-    let spec = "\
+
+    let run_backend = |backend: &str, tla: &str, cfg: &str| -> (Option<i32>, serde_json::Value) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--no-trace",
+                "--json",
+                tla,
+                cfg,
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("run warpspec check");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let json: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{backend} ({tla}): {e}\n{stdout}{stderr}"));
+        assert!(
+            json.get("trace").is_none_or(serde_json::Value::is_null),
+            "{backend} ({tla}): trace must be omitted under --no-trace: {json}"
+        );
+        (out.status.code(), json)
+    };
+
+    // Pure ALIAS without POSTCONDITION: directly exercises `has_alias` on both `interp` and `jit`
+    let pure_spec = "\
+---- MODULE Pure ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == x = 0
+A == [y |-> x + 10]
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
+    std::fs::write(dir.join("Pure.tla"), pure_spec).expect("write pure spec");
+    std::fs::write(dir.join("Pure.cfg"), cfg).expect("write pure cfg");
+    for backend in ["interp", "jit"] {
+        let (code, json) = run_backend(backend, "Pure.tla", "Pure.cfg");
+        assert_eq!(code, Some(12), "{backend}: {json}");
+        assert_eq!(json["alias"]["name"], "A", "{backend}: {json}");
+        assert!(json["alias"]["error"].is_null(), "{backend}: {json}");
+    }
+
+    // Printing ALIAS without POSTCONDITION: `interp` prints 4 times (2 display + 2 witness),
+    // and `jit` either matches or stops cleanly without dropping prints
+    let print_spec = "\
 ---- MODULE R ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -507,38 +562,10 @@ Inv == x = 0
 A == [x |-> IF PrintT(\"alias_ran\") THEN x ELSE x]
 ====
 ";
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
-    std::fs::write(dir.join("R.tla"), spec).expect("write spec");
-    std::fs::write(dir.join("R.cfg"), cfg).expect("write cfg");
-
-    let run_backend = |backend: &str| -> (Option<i32>, serde_json::Value) {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--no-trace",
-                "--json",
-                "R.tla",
-                "R.cfg",
-            ])
-            .current_dir(&dir)
-            .output()
-            .expect("run warpspec check");
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        let json: serde_json::Value = serde_json::from_str(&stdout)
-            .unwrap_or_else(|e| panic!("{backend}: {e}\n{stdout}{stderr}"));
-        assert!(
-            json.get("trace").is_none_or(serde_json::Value::is_null),
-            "{backend}: trace must be omitted under --no-trace: {json}"
-        );
-        (out.status.code(), json)
-    };
-
-    let (interp_code, interp_json) = run_backend("interp");
-    let (jit_code, jit_json) = run_backend("jit");
+    std::fs::write(dir.join("R.tla"), print_spec).expect("write print spec");
+    std::fs::write(dir.join("R.cfg"), cfg).expect("write print cfg");
+    let (interp_code, interp_json) = run_backend("interp", "R.tla", "R.cfg");
+    let (jit_code, jit_json) = run_backend("jit", "R.tla", "R.cfg");
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(interp_code, Some(12), "{interp_json}");

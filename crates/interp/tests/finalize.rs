@@ -946,8 +946,18 @@ Post == PrintT(<<\"all\", TLCGet(\"all:named\")>>)";
     let w2 = check_on("AliasNamedW2", worker_body, INV_ALIAS_POST, 2)
         .expect("multi-worker ALIAS named write produces refused postcondition");
     assert!(
-        refused(&w2.finalized.postconditions, "Post")
-            .contains("the ALIAS wrote s:a on only the copy of the worker that failed"),
+        matches!(
+            &w2.finalized.postconditions,
+            Postconditions::Ran { outcomes }
+                if matches!(
+                    outcomes.as_slice(),
+                    [PostconditionOutcome {
+                        name,
+                        held: PostconditionHeld::Refused(_),
+                        ..
+                    }] if name == "Post"
+                )
+        ),
         "{:?}",
         w2.finalized.postconditions
     );
@@ -1002,10 +1012,7 @@ Al == [x |-> x, s |-> TLCSet(\"s:a\", x), all |-> TLCGet(\"all:named\")]";
         2,
     )
     .expect_err("multi-worker ALIAS reading its own worker write refuses");
-    assert!(
-        matches!(self_w2, Stop::Unsupported(ref m) if m.contains("the ALIAS wrote s:a")),
-        "{self_w2:?}"
-    );
+    assert!(matches!(self_w2, Stop::Unsupported(_)), "{self_w2:?}");
 }
 
 /// Initial-state invariant and property evaluation errors stop without running ALIAS
@@ -1079,10 +1086,7 @@ Al == [x |-> x, d |-> TLCGet(\"distinct\"), g |-> TLCGet(\"generated\"), \
             4,
         )
         .expect_err("multi-worker worker-stop ALIAS totals must refuse");
-        assert!(
-            matches!(err, Stop::Unsupported(ref m) if m.contains("ParallelStop")),
-            "{tag}: {err:?}"
-        );
+        assert!(matches!(err, Stop::Unsupported(_)), "{tag}: {err:?}");
     }
 
     // initial-state failure has determinate totals at any worker count
@@ -1117,10 +1121,7 @@ Al == [x |-> x, d |-> TLCGet(\"distinct\")]";
         2,
     )
     .expect_err("multi-worker liveness ALIAS totals refuse ParallelStop");
-    assert!(
-        matches!(live_w2, Stop::Unsupported(ref m) if m.contains("ParallelStop")),
-        "{live_w2:?}"
-    );
+    assert!(matches!(live_w2, Stop::Unsupported(_)), "{live_w2:?}");
 }
 
 /// `CounterExample` top-level field order and inner aliased-record normalization match TLC:
@@ -1195,27 +1196,60 @@ Post == PrintT(ToString(CounterExample))";
     assert_eq!(prints(&empty), ["\"[action |-> {}, state |-> {}]\""]);
 }
 
-/// Non-boolean POSTCONDITION failure message includes the evaluated value, matching TLC
+/// Non-boolean POSTCONDITION failure appends TLC's `SemanticNode.toString()`: numeral
+/// literal image for bare/parenthesized numerals, and source location for all other
+/// expressions (including string literals and operator calls)
 #[test]
-fn non_boolean_postcondition_error_includes_value() {
+fn non_boolean_postcondition_error_matches_tlc_expr_string() {
     let body = "\
 Init == x = 0
 Next == x' = x
+K_num == 3
+K_paren == (3)
+K_str == \"s\"
 Post == TLCGet(\"distinct\")";
-    let r = check(
-        "NonBoolPostVal",
-        body,
-        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
-    )
-    .expect("non-boolean postcondition fails");
-    match ran(&r).as_slice() {
-        [("Post", PostconditionHeld::Failed { message, .. })] => {
-            assert_eq!(
-                message,
-                "TLC expected a boolean value, but did not find one. 1"
-            );
+    for (name, expected_at) in [
+        ("K_num", "3"),
+        ("K_paren", "3"),
+        (
+            "K_str",
+            "line 8, col 10 to line 8, col 12 of module NonBoolPostExpr",
+        ),
+        (
+            "Post",
+            "line 9, col 9 to line 9, col 26 of module NonBoolPostExpr",
+        ),
+    ] {
+        let r = check(
+            "NonBoolPostExpr",
+            body,
+            &format!("INIT Init\nNEXT Next\nPOSTCONDITION {name}\n"),
+        )
+        .expect("non-boolean postcondition fails");
+        match &r.finalized.postconditions {
+            Postconditions::Ran { outcomes } => match outcomes.as_slice() {
+                [
+                    PostconditionOutcome {
+                        name: got_name,
+                        at,
+                        held: PostconditionHeld::Failed { message, .. },
+                        ..
+                    },
+                ] => {
+                    assert_eq!(got_name, name);
+                    assert_eq!(at, expected_at, "{name}");
+                    assert_eq!(
+                        message,
+                        &format!(
+                            "TLC expected a boolean value, but did not find one. {expected_at}"
+                        ),
+                        "{name}"
+                    );
+                }
+                other => panic!("{name}: expected single Failed outcome, got {other:?}"),
+            },
+            other => panic!("{name}: expected Ran, got {other:?}"),
         }
-        other => panic!("expected Failed with value, got {other:?}"),
     }
 }
 

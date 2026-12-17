@@ -154,11 +154,20 @@ pub fn locate(module: &ast::Module, def_name: &str, body: &Ast, target: &Ast) ->
     Some(format!("{range} of module {}", module.name.name))
 }
 
-/// Where the right-hand side of definition `def_name` of the parsed `module` is written, as
-/// TLC names a POSTCONDITION by: `line a, col b to line c, col d of module M`
+/// How TLC names the right-hand side of definition `def_name` of the parsed `module`
+/// (`SemanticNode.toString()`): numeral and decimal literals print their source image, and
+/// every other expression prints `line a, col b to line c, col d of module M` after
+/// unwrapping outer parentheses
 pub fn body_location(module: &ast::Module, def_name: &str) -> Option<String> {
-    let body = find_def_body(module, def_name)?;
-    Some(format!("{} of module {}", body.range, module.name.name))
+    let mut body = find_def_body(module, def_name)?;
+    while let ExprKind::Paren(inner) = &body.kind {
+        body = inner;
+    }
+    Some(match &body.kind {
+        ExprKind::Number(n) => n.to_string(),
+        ExprKind::Decimal(i, f) => format!("{i}.{f}"),
+        _ => format!("{} of module {}", body.range, module.name.name),
+    })
 }
 
 fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast::Expr> {

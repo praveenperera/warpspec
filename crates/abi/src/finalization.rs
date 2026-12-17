@@ -460,6 +460,7 @@ impl<'r> InitialShow<'r> {
                 brand: PhantomData,
             }),
             pass: AliasPass::Display,
+            executor: Executor::Main(MainEnd::InitialFailure),
             brand: PhantomData,
         })
     }
@@ -608,6 +609,7 @@ pub struct ShowRequest<'r> {
     pair: Pair,
     trace: TraceSource<'r>,
     pass: AliasPass,
+    executor: Executor,
     brand: Brand<'r>,
 }
 
@@ -638,6 +640,11 @@ impl<'r> ShowRequest<'r> {
     /// The pass that evaluates it
     pub const fn pass(&self) -> AliasPass {
         self.pass
+    }
+
+    /// The thread TLC evaluates this ALIAS on
+    pub const fn executor(&self) -> Executor {
+        self.executor
     }
 }
 
@@ -767,6 +774,7 @@ impl<'r, B: RowSink> Display<'r, B> {
                     pair: self.pair(k),
                     trace: self.supplied(k),
                     pass: AliasPass::Display,
+                    executor: Executor::Worker,
                     brand: PhantomData,
                 };
                 DisplayNext::Show(PendingShow {
@@ -996,6 +1004,7 @@ impl<'r, B: RowSink> LassoDisplay<'r, B> {
                 brand: PhantomData,
             }),
             pass: AliasPass::Display,
+            executor: Executor::Liveness,
             brand: PhantomData,
         };
         LassoNext::Show(PendingLassoShow {
@@ -1168,6 +1177,7 @@ impl<'r, C: RowSink> WitnessAliases<'r, C> {
                 brand: PhantomData,
             }),
             pass: AliasPass::Witness,
+            executor: Executor::Worker,
             brand: PhantomData,
         };
         AliasNext::Evaluate(PendingAlias {
@@ -1948,6 +1958,42 @@ mod tests {
             Executor::Liveness.register_slots().writer(),
             SlotWriter::All
         );
+        // Every ALIAS ShowRequest carries its single-owner Executor from the schedule
+        let init_req = InitialFailure::new(true, true)
+            .show()
+            .request()
+            .expect("initial failure alias request");
+        assert_eq!(init_req.executor(), Executor::Main(MainEnd::InitialFailure));
+        let LassoNext::Show(lasso_pending) = Lasso::new(0, 1, LassoClose::Stutter, true)
+            .expect("1-state lasso")
+            .display(Rows::default())
+            .next()
+        else {
+            panic!("expected lasso show request");
+        };
+        assert_eq!(lasso_pending.request().executor(), Executor::Liveness);
+        let DisplayNext::Show(worker_pending) =
+            WorkerFailure::new(FiniteTrace::new(2, FiniteEnd::Stored).expect("2-state trace"))
+                .display(Rows::default())
+                .next()
+        else {
+            panic!("expected worker display show request");
+        };
+        assert_eq!(worker_pending.request().executor(), Executor::Worker);
+        let witness_walk = PendingWalk {
+            trace: FiniteTrace::new(2, FiniteEnd::Stored).unwrap(),
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias: true,
+            postconditions: true,
+            brand: PhantomData,
+        };
+        let WalkEnd::Aliases(aliases) = witness_walk.recovered(Rows::default()) else {
+            panic!("expected witness aliases");
+        };
+        let AliasNext::Evaluate(witness_pending) = aliases.next() else {
+            panic!("expected witness alias evaluation");
+        };
+        assert_eq!(witness_pending.request().executor(), Executor::Worker);
     }
 
     /// A worker's or liveness thread's stop has TLC's totals only with one worker

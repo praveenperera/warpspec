@@ -304,11 +304,13 @@ impl Machine<'_> {
             }
             return;
         }
-        if matches!(&*self.context(), Context::Running)
-            && self.init_regs.borrow().is_some()
-            && name.as_str() != POSSIBLE_REGISTER
-        {
-            self.named_after_init.set(true);
+        if matches!(&*self.context(), Context::Running) {
+            // a later search write supersedes any prior mid-search finalizer write
+            self.post_named.borrow_mut().remove(r);
+            self.post_caller_only.borrow_mut().remove(r);
+            if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER {
+                self.named_after_init.set(true);
+            }
         }
     }
 

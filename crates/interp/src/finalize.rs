@@ -16,10 +16,10 @@ use std::num::NonZeroU32;
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
-    DisplayEnd, DisplayNext, Disposition, Executor, FinalizerField, Held, InitialFailure, Lasso,
-    LassoClose, LassoNext, Lookup, MainEnd, NoValues, OutputEvent, PendingRecovery, PostNext,
-    ResolutionFailure, RowSink, SearchCounts, ShowRequest, Slots, Totals, TraceSource,
-    WitnessAliases, WitnessEnd, reporting_diameter,
+    DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
+    LassoNext, Lookup, NoValues, OutputEvent, PendingRecovery, PostNext, ResolutionFailure,
+    RowSink, SearchCounts, ShowRequest, Totals, TraceSource, WitnessAliases, WitnessEnd,
+    reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::{Expr, OpId};
@@ -414,7 +414,7 @@ impl Finalizers {
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
-        env: AliasEnv,
+        counts: SearchCounts,
     ) -> R<WitnessValue> {
         let cfg = self
             .alias
@@ -433,7 +433,7 @@ impl Finalizers {
                 return Ok(unresolved(f));
             }
         };
-        Ok(match alias_on(m, op, request, states, env)? {
+        Ok(match alias_on(m, op, request, states, counts)? {
             AliasValue::Value(v) => WitnessValue::Row(AliasRow::Shown(v)),
             AliasValue::Raised(message) => WitnessValue::Row(AliasRow::EvalError(message)),
             AliasValue::LookupRaised => WitnessValue::LookupRaised,
@@ -447,9 +447,9 @@ impl Finalizers {
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
-        env: AliasEnv,
+        counts: SearchCounts,
     ) -> R<DisplayRow> {
-        let shown = match self.alias_row(m, request, states, env)? {
+        let shown = match self.alias_row(m, request, states, counts)? {
             WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
                 m.prog,
                 &fields_in_tlc_order(&fields).cloned().collect::<Vec<_>>(),
@@ -556,11 +556,11 @@ impl Finalizers {
                     out.push(outcome(PostconditionHeld::False));
                     Held::False
                 }
-                Ok(other) => match check.kind() {
+                Ok(_) => match check.kind() {
                     CheckKind::Postcondition => {
                         out.push(outcome(PostconditionHeld::Failed {
                             message: format!(
-                                "TLC expected a boolean value, but did not find one. {other}"
+                                "TLC expected a boolean value, but did not find one. {at}"
                             ),
                             raised: RaisedKind::Core,
                         }));
@@ -636,29 +636,13 @@ fn eval_error_fields(m: &Machine<'_>, state: &List<Value>, message: &str) -> Vec
 /// The field TLC adds to a state whose ALIAS failed
 const ALIAS_EVAL_ERROR: &str = "_ALIASEvalError";
 
-/// The finalizer thread's register slots and search totals for an ALIAS evaluation
-#[derive(Clone, Copy)]
-struct AliasEnv {
-    totals: Totals,
-    slots: Slots,
-}
-
-impl AliasEnv {
-    fn of(m: &Machine<'_>, executor: Executor, counts: SearchCounts) -> Self {
-        Self {
-            totals: Totals::of_stop(tlc_workers(m), executor, counts),
-            slots: executor.register_slots(),
-        }
-    }
-}
-
 /// The ALIAS `op` for `request` over `states`, in the frame the request describes
 fn alias_on(
     m: &Machine<'_>,
     op: OpId,
     request: ShowRequest<'_>,
     states: &[List<Value>],
-    env: AliasEnv,
+    counts: SearchCounts,
 ) -> R<AliasValue> {
     let k = request.state();
     let paired = request.paired();
@@ -681,11 +665,12 @@ fn alias_on(
             Lookup::Rebuilt => Err("a state the worker rebuilt by equality"),
         }),
     };
+    let executor = request.executor();
     let frame = Frame {
         trace,
         lookup_raised: Cell::new(false),
-        totals: env.totals,
-        slots: env.slots,
+        totals: Totals::of_stop(tlc_workers(m), executor, counts),
+        slots: executor.register_slots(),
     };
     // the state's level, and that of the state TLC pairs it with as its successor
     let (level, successor) = (k as u64 + 1, paired as u64 + 1);
@@ -757,10 +742,10 @@ impl Finalizers {
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
-        env: AliasEnv,
+        counts: SearchCounts,
     ) -> R<DisplayRow> {
         match self.alias {
-            Some(_) => self.show(m, request, states, env),
+            Some(_) => self.show(m, request, states, counts),
             None => raw_row(m, &states[request.state()]),
         }
     }
@@ -836,9 +821,8 @@ impl Finalizers {
         let show = failure.show();
         let states = std::slice::from_ref(state);
         self.begin(m);
-        let env = AliasEnv::of(m, Executor::Main(MainEnd::InitialFailure), counts);
         let row = match show.request() {
-            Some(request) => self.show(m, request, states, env)?,
+            Some(request) => self.show(m, request, states, counts)?,
             None => raw_row(m, state)?,
         };
         let (row, witness) = show.shown(row);
@@ -857,13 +841,12 @@ impl Finalizers {
         states: &[List<Value>],
         counts: SearchCounts,
     ) -> R<Finalized> {
-        let env = AliasEnv::of(m, Executor::Liveness, counts);
         let mut display = lasso.display(Rows::default());
         self.begin(m);
         loop {
             match display.next() {
                 LassoNext::Show(pending) => {
-                    let row = self.row(m, pending.request(), states, env)?;
+                    let row = self.row(m, pending.request(), states, counts)?;
                     display = pending.shown(row);
                 }
                 // TLC's liveness printer evaluates every row before it prints its error
@@ -888,11 +871,10 @@ impl Finalizers {
         states: &[List<Value>],
         counts: SearchCounts,
     ) -> R<WitnessEnd<'p, Values>> {
-        let env = AliasEnv::of(m, Executor::Worker, counts);
         loop {
             match aliases.next() {
                 AliasNext::Evaluate(pending) => {
-                    let value = self.alias_row(m, pending.request(), states, env)?;
+                    let value = self.alias_row(m, pending.request(), states, counts)?;
                     aliases = pending.evaluated(value);
                 }
                 AliasNext::Done(end) => return Ok(end),
@@ -943,7 +925,7 @@ fn records(m: &Machine<'_>, states: &[List<Value>]) -> R<Vec<Value>> {
 pub(crate) struct Printer<'f, 'p> {
     finalizers: &'f Finalizers,
     states: &'f [List<Value>],
-    env: AliasEnv,
+    counts: SearchCounts,
     at: Option<PrinterAt<'p>>,
     /// Whether message 2121 ("The behavior up to this point is:") has been recorded
     behavior_emitted: Cell<bool>,
@@ -973,7 +955,7 @@ impl<'f, 'p> Printer<'f, 'p> {
         let mut printer = Printer {
             finalizers,
             states,
-            env: AliasEnv::of(m, Executor::Worker, counts),
+            counts,
             at: None,
             behavior_emitted: Cell::new(false),
             made: Cell::new((0, 0)),
@@ -992,9 +974,9 @@ impl<'f, 'p> Printer<'f, 'p> {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
                     let before = (m.prints.borrow().len(), m.reg_writes.get());
-                    let row = self
-                        .finalizers
-                        .row(m, pending.request(), self.states, self.env)?;
+                    let row =
+                        self.finalizers
+                            .row(m, pending.request(), self.states, self.counts)?;
                     let (prints, writes) = self.made.get();
                     self.made.set((
                         prints + m.prints.borrow().len() - before.0,
