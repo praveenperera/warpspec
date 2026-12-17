@@ -23,6 +23,7 @@ use warpspec_sema::level::{
     self, AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, ModuleNames, Resolved,
 };
 use warpspec_sema::liveness::{self, Property, SpecBox};
+use warpspec_sema::scoped::{ReplacedBodies, ScopedOverrides};
 use warpspec_sema::scopes::{
     DeclId, Node, Scopes, local_names, sany_levels, unkept_modules, visible_names,
 };
@@ -881,7 +882,7 @@ fn load_inner(
     let instance_params = scope.instance_params;
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // internal reference reads the override exactly when it stands for the root's declaration
-    let superseded_values = {
+    let installed = {
         let declared: HashSet<&str> = out
             .iter()
             .flat_map(|m| &m.constants)
@@ -901,7 +902,7 @@ fn load_inner(
             })
             .collect();
         follow_internal_refs(&mut out, &scopes, &unscoped, &instance_params)?;
-        apply_scoped_replacements(&mut out, &scopes, &cfg, &unscoped)?
+        apply_scoped_replacements(&mut out, &scopes, checked.root(), &cfg, &unscoped)?
     };
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
@@ -984,15 +985,7 @@ fn load_inner(
             .collect(),
     };
     let mut loader = Loader::new(
-        &cfg,
-        &out,
-        &scopes,
-        scoping,
-        &locals,
-        hidden,
-        standard,
-        interner,
-        superseded_values,
+        &cfg, &out, &scopes, scoping, &locals, hidden, standard, interner, installed,
     )?;
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
@@ -1480,19 +1473,29 @@ fn declaration_defs(modules: &[Module], id: &DeclId) -> Vec<(usize, usize)> {
     held
 }
 
+/// What the cfg's module-scoped overrides left for the loader to bind
+#[derive(Default)]
+struct ScopedInstalled {
+    /// The values the cfg scopes to a module whose body a scoped replacement wins,
+    /// `(module, name)`, which the loader skips
+    superseded_values: HashSet<(String, String)>,
+    /// The definitions whose body a scoped replacement took over, which bind no Java method
+    replaced: ReplacedBodies,
+}
+
 /// Installs the cfg's module-scoped replacements `X <-[M] Y` in the loaded modules, through
 /// the one owner every engine shares ([`warpspec_sema::scoped`]), before the loader binds
 /// names. One that names what M does not define, or a right side the root does not define,
-/// is refused rather than guessed
-///
-/// The values the cfg scopes to a module whose body such a replacement wins, `(module, name)`,
-/// come back for the loader to skip
+/// is refused rather than guessed, as is any read TLC makes past a scoped value or
+/// replacement by a definition's written body, which the one body per definition here
+/// cannot hold beside the override
 fn apply_scoped_replacements(
     out: &mut [Module],
     scopes: &Scopes<'_>,
+    root: &str,
     cfg: &Config,
     unscoped: &[&str],
-) -> L<HashSet<(String, String)>> {
+) -> L<ScopedInstalled> {
     let scoped: Vec<(&str, &str, &str)> = cfg
         .constants
         .iter()
@@ -1505,8 +1508,20 @@ fn apply_scoped_replacements(
             _ => None,
         })
         .collect();
-    if scoped.is_empty() {
-        return Ok(HashSet::new());
+    let any_scoped = cfg.constants.iter().any(|c| {
+        matches!(
+            c,
+            Constant::Replace {
+                module: Some(_),
+                ..
+            } | Constant::Value {
+                module: Some(_),
+                ..
+            }
+        )
+    });
+    if !any_scoped {
+        return Ok(ScopedInstalled::default());
     }
     for &(m, x, y) in &scoped {
         if scopes.node(m, x).is_none() {
@@ -1521,15 +1536,17 @@ fn apply_scoped_replacements(
         }
     }
     let lowered = warpspec_sema::cfg::from_config(cfg.clone())
-        .map_err(|e| unsupported(format!("the cfg's module-scoped replacements: {e}")))?;
+        .map_err(|e| unsupported(format!("the cfg's module-scoped overrides: {e}")))?;
     let overrides =
-        warpspec_sema::scoped::ScopedOverrides::new(scopes, &lowered.base, &lowered.scoped_values)
-            .map_err(unsupported)?;
-    let unscoped: HashSet<String> = unscoped.iter().map(|n| n.to_string()).collect();
+        ScopedOverrides::new(scopes, &lowered.base, &lowered.scoped_values).map_err(unsupported)?;
     overrides
+        .refuse_written_reads(scopes, root, &lowered.base)
+        .map_err(unsupported)?;
+    let unscoped: HashSet<String> = unscoped.iter().map(|n| n.to_string()).collect();
+    let replaced = overrides
         .apply_replacements(out, scopes, &unscoped)
         .map_err(unsupported)?;
-    Ok(cfg
+    let superseded_values = cfg
         .constants
         .iter()
         .filter_map(|c| match c {
@@ -1542,7 +1559,11 @@ fn apply_scoped_replacements(
             }
             _ => None,
         })
-        .collect())
+        .collect();
+    Ok(ScopedInstalled {
+        superseded_values,
+        replaced,
+    })
 }
 
 /// Points each INSTANCE copy's internal reference at the unscoped override TLC reads there,
@@ -1770,6 +1791,9 @@ struct Loader<'a> {
     /// The values the cfg scopes to a module, `(module, name)`, whose body a scoped
     /// replacement wins, as TLC installs replacements after values
     superseded_values: HashSet<(String, String)>,
+    /// The definitions whose body a module-scoped replacement took over, which TLC installs
+    /// over a standard operator's Java method
+    scoped_bodies: HashSet<OpId>,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
     /// and its name there (0 constant, 1 state, 2 action, 3 temporal)
     sany_levels: HashMap<(String, String), u8>,
@@ -1810,8 +1834,12 @@ impl<'a> Loader<'a> {
         hidden: HashSet<String>,
         standard: StandardScope,
         interner: Interner,
-        superseded_values: HashSet<(String, String)>,
+        installed: ScopedInstalled,
     ) -> L<Self> {
+        let ScopedInstalled {
+            superseded_values,
+            replaced,
+        } = installed;
         let Scoping { skipped, renamed } = scoping;
         let cfg_overrides =
             scopes.let_instance_cfg_overrides(cfg.constants.iter().filter_map(|c| match c {
@@ -1850,6 +1878,7 @@ impl<'a> Loader<'a> {
             interner,
             names: NameTable::default(),
             superseded_values,
+            scoped_bodies: HashSet::new(),
             sany_levels: HashMap::new(),
             renamed,
             replaced_defs: HashSet::new(),
@@ -1887,8 +1916,11 @@ impl<'a> Loader<'a> {
                         );
                     }
                     None => {
-                        l.index
-                            .insert(d.name.clone(), OpId::from_index(l.defs.len()));
+                        let id = OpId::from_index(l.defs.len());
+                        if replaced.contains(&m.name, &d.name) {
+                            l.scoped_bodies.insert(id);
+                        }
+                        l.index.insert(d.name.clone(), id);
                         l.defs.push(d.clone());
                         l.origins.push(origin);
                         l.copied.push(m.origins.contains_key(&d.name));
@@ -2809,6 +2841,9 @@ impl<'a> Loader<'a> {
                 self.copied.push(false);
                 self.homes.push(None);
                 self.scopes.push(self.scopes[hid].clone());
+                if self.scoped_bodies.contains(&OpId::from_index(hid)) {
+                    self.scoped_bodies.insert(clean_id);
+                }
                 java_index.insert(name, clean_id);
                 java_clean_ids.insert(clean_id);
             }
@@ -2826,6 +2861,8 @@ impl<'a> Loader<'a> {
             .index
             .iter()
             .filter(|(name, _)| !self.replace.contains_key(*name))
+            // a body a module-scoped replacement took over is no Java method
+            .filter(|(_, id)| !self.scoped_bodies.contains(id))
             .filter_map(|(name, &id)| {
                 let (om, on) = &self.origins[id.index()];
                 // a definition a module sees alone keeps its Java under the name it took apart
@@ -2845,6 +2882,7 @@ impl<'a> Loader<'a> {
             .collect();
         let java_natives: HashMap<String, (BuiltinId, Vec<u32>)> = java_index
             .iter()
+            .filter(|(_, id)| !self.scoped_bodies.contains(id))
             .filter_map(|(name, &id)| {
                 let (om, on) = &self.origins[id.index()];
                 let base = warpspec_sema::resolve::unqualified(name);

@@ -11,7 +11,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use warpspec_syntax::lower::{Ast, Def, InstanceRole, Module, rename};
+use warpspec_syntax::lower::{
+    Ast, Def, InstanceRole, Module, children, map_children, rename, spelling,
+};
 
 use crate::cfg::{CfgBase, ScopedValue};
 use crate::scopes::{DeclId, Node, Scopes};
@@ -48,11 +50,62 @@ impl ScopedOverrides {
     /// Whether a scoped replacement wins the body module `module`'s `name` reads, which TLC
     /// installs after every scoped value, so a value scoped to the same body is never read
     pub fn replaces(&self, scopes: &Scopes<'_>, module: &str, name: &str) -> bool {
-        scopes.body_layers(module, name).iter().any(|l| {
-            self.winners
-                .iter()
-                .any(|(w, e)| w == l && matches!(e.kind, OverrideKind::Replace(_)))
+        self.wins(scopes, module, name, |e| {
+            matches!(e.kind, OverrideKind::Replace(_))
         })
+    }
+
+    /// Whether some scoped override, a value or a replacement, wins a body module `module`'s
+    /// `name` reads
+    fn wins(
+        &self,
+        scopes: &Scopes<'_>,
+        module: &str,
+        name: &str,
+        kind: impl Fn(&OverrideEntry) -> bool,
+    ) -> bool {
+        scopes
+            .body_layers(module, name)
+            .iter()
+            .any(|l| self.winners.iter().any(|(w, e)| w == l && kind(e)))
+    }
+
+    /// Refuses what TLC reads past a module-scoped override, by the definition's written
+    /// body, which an engine holding one body per definition cannot keep beside the
+    /// override: a name the cfg checks or prints through (INIT, an INVARIANT, ALIAS, ...),
+    /// which TLC evaluates from its own body, and the right side `y` of a `x <- y` whose
+    /// body an override reaches, which TLC reads as written. An unscoped value or `<-` of
+    /// the name sits on the root's declaration, which TLC's lookup reads first, so the
+    /// root reads that whatever the scoped ones say
+    pub fn refuse_written_reads(
+        &self,
+        scopes: &Scopes<'_>,
+        root: &str,
+        cfg: &CfgBase,
+    ) -> Result<(), String> {
+        let unscoped = |n: &str| {
+            cfg.substitutions.iter().any(|(x, _)| x == n)
+                || cfg.constants.iter().any(|(c, _)| c == n)
+        };
+        let overridden = |n: &str| !unscoped(n) && self.wins(scopes, root, n, |_| true);
+        if let Some(n) = cfg.named().find(|n| overridden(n)) {
+            return Err(format!(
+                "the cfg names {n}, which an override scoped to a module (`<-[M]` or `= [M]`) reaches, where TLC checks {n} by its written body"
+            ));
+        }
+        let rhs = cfg
+            .substitutions
+            .iter()
+            .map(|(x, y)| (x, y))
+            .chain(cfg.scoped_substitutions.iter().map(|(_, x, y)| (x, y)));
+        for (x, y) in rhs {
+            if overridden(y) {
+                return Err(format!(
+                    "the cfg substitutes {y} for {x}, and an override scoped to a module reaches {y}, where TLC reads {y}'s written body for {x}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The override the definition `d` of module `md` reads: that of the outermost body it
@@ -67,14 +120,17 @@ impl ScopedOverrides {
     /// Replaces the body of every definition a module-scoped `X <-[M] Y` reaches by `Y` (applied
     /// to the definition's parameters), and every use of a standard operator such an override
     /// replaces by `Y` in the modules sharing its body. `unscoped` names the declarations an
-    /// unscoped override sets, which TLC's lookup reads before any body. `Err` says why the
-    /// replacement cannot be installed as TLC installs it
+    /// unscoped override sets, which TLC's lookup reads before any body. Returns the
+    /// definitions whose body it replaced, which TLC installs over the Java method of a
+    /// standard operator too; `Err` says why the replacement cannot be installed as TLC
+    /// installs it
     pub fn apply_replacements(
         &self,
         modules: &mut [Module],
         scopes: &Scopes<'_>,
         unscoped: &HashSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<ReplacedBodies, String> {
+        let mut replaced = ReplacedBodies::default();
         let mut applied = vec![false; self.winners.len()];
         for md in modules.iter_mut() {
             for j in 0..md.defs.len() {
@@ -107,6 +163,7 @@ impl ScopedOverrides {
                     )
                 };
                 md.defs[j] = with_body(&d, body);
+                replaced.0.insert((md.name.clone(), d.name.clone()));
             }
         }
         for ((layer, entry), applied) in self.winners.iter().zip(applied) {
@@ -134,7 +191,19 @@ impl ScopedOverrides {
                 (module, &entry.name, by),
             )?;
         }
-        Ok(())
+        Ok(replaced)
+    }
+}
+
+/// The definitions, by loaded module and name, whose body a module-scoped replacement took
+/// over, so none of them is a standard operator's Java method any longer
+#[derive(Debug, Default)]
+pub struct ReplacedBodies(HashSet<(String, String)>);
+
+impl ReplacedBodies {
+    /// Whether module `module`'s definition `name` reads a scoped replacement's body
+    pub fn contains(&self, module: &str, name: &str) -> bool {
+        self.0.contains(&(module.to_string(), name.to_string()))
     }
 }
 
@@ -206,13 +275,100 @@ fn rename_standard_uses(
             if d.params.iter().any(|p| p == x || p == y) {
                 return Err(err(format!("{} binds {x} or {y} itself", d.name)));
             }
-            md.defs[j] = with_body(&d, rename(&d.body, x, y).map_err(err)?);
+            md.defs[j] = with_body(&d, rename_use(&d.body, x, y).map_err(err)?);
         }
         if sharing.contains(&md.name) {
             for a in &mut md.assumes {
-                a.expr = rename(&a.expr, x, y).map_err(err)?;
+                a.expr = rename_use(&a.expr, x, y).map_err(err)?;
+            }
+        }
+    }
+    rename_instance_uses(modules, scopes, body, y).map_err(err)
+}
+
+/// Renames each `P!x` a named instance declares for the standard body `body` to `y`: SANY
+/// declares the copy apart from the standard operator, so no unscoped override of the
+/// root's `x` reaches it, but it shares the body the scoped `x <-[m] y` sets, which TLC
+/// reads in its place
+fn rename_instance_uses(
+    modules: &mut [Module],
+    scopes: &Scopes<'_>,
+    body: &DeclId,
+    y: &str,
+) -> Result<(), String> {
+    let copies = |within: &str, a: &Ast, found: &mut Vec<String>| {
+        qualified_names(a, &mut |n| {
+            let reads = scopes
+                .resolve_qualified(within, n)
+                .is_some_and(|(name, sym)| name == body.name && sym.body == body.at);
+            if reads && !found.iter().any(|f| f == n) {
+                found.push(n.to_string());
+            }
+        });
+    };
+    for md in modules.iter_mut() {
+        for j in 0..md.defs.len() {
+            let d = md.defs[j].clone();
+            if d.instance == InstanceRole::BuiltinCopy {
+                continue;
+            }
+            let (within, _) = written_as(md, &d);
+            let mut found = Vec::new();
+            copies(&within, &d.body, &mut found);
+            let mut out = d.body.clone();
+            for q in &found {
+                if d.params.iter().any(|p| p == q || p == y) {
+                    return Err(format!("{} binds {q} or {y} itself", d.name));
+                }
+                out = rename(&out, q, y)?;
+            }
+            if !found.is_empty() {
+                md.defs[j] = with_body(&d, out);
+            }
+        }
+        let within = md.name.clone();
+        for a in &mut md.assumes {
+            let mut found = Vec::new();
+            copies(&within, &a.expr, &mut found);
+            for q in &found {
+                a.expr = rename(&a.expr, q, y)?;
             }
         }
     }
     Ok(())
+}
+
+/// `a` with each use of the standard operator `x` read as `y`: the lowered tree writes an
+/// application of an infix symbol (`a + b`) or of prefix `-.` as an operator node rather
+/// than a call, so those become calls of `y` too
+fn rename_use(a: &Ast, x: &str, y: &str) -> Result<Ast, String> {
+    let Some(symbol) = spelling(x) else {
+        return rename(a, x, y);
+    };
+    rename(&call_symbol(a, symbol), symbol, y)
+}
+
+/// `a` with each operator node applying `symbol` written as a call of `symbol`
+fn call_symbol(a: &Ast, symbol: &'static str) -> Ast {
+    match a {
+        Ast::Bin(op, l, r) if *op == symbol => Ast::Apply(
+            symbol.to_string(),
+            vec![call_symbol(l, symbol), call_symbol(r, symbol)],
+        ),
+        Ast::Neg(e) if symbol == "-." => {
+            Ast::Apply(symbol.to_string(), vec![call_symbol(e, symbol)])
+        }
+        _ => map_children(a, &mut |c| call_symbol(c, symbol)),
+    }
+}
+
+/// Calls `f` on each qualified operator name `a` reads (`P!x`, applied or not)
+fn qualified_names(a: &Ast, f: &mut dyn FnMut(&str)) {
+    match a {
+        Ast::Ident(n) | Ast::Apply(n, _) if n.contains('!') => f(n),
+        _ => {}
+    }
+    for c in children(a) {
+        qualified_names(c, f);
+    }
 }
