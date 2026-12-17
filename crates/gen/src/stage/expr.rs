@@ -235,7 +235,8 @@ pub enum RuntimeOp {
     Gcd(StageExpr, StageExpr),
     Members(StageExpr),
     Elements(StageExpr),
-    ElementAt(StageExpr, usize, StageExpr),
+    /// Element `k` of an `Elements` slice, the failed handle past its end
+    ElementAt(StageExpr, usize),
     EnumIndex {
         table: usize,
         handle: StageExpr,
@@ -246,6 +247,7 @@ pub enum RuntimeOp {
         word: usize,
     },
     MemberCount(StageExpr),
+    /// Member `at` of a `Members` slice, the failed handle past its end
     MemberAt(StageExpr, StageExpr),
     Wide {
         source: StateSource,
@@ -306,14 +308,12 @@ impl RuntimeOp {
         };
         match self {
             Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
-            Self::NextSubset(x, y)
-            | Self::Gcd(x, y)
-            | Self::MemberAt(x, y)
-            | Self::ElementAt(x, _, y) => {
+            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
                 add(x.deps());
                 add(y.deps());
             }
             Self::Elements(x)
+            | Self::ElementAt(x, _)
             | Self::Members(x)
             | Self::EnumIndex { handle: x, .. }
             | Self::SetWord { members: x, .. }
@@ -565,7 +565,7 @@ impl RuntimeOp {
                 "{{ let (mut a, mut b) = (({ni}).abs(), ({di}).abs()); while b != 0 {{ let t = a % b; a = b; b = t; }} a }}"
             ),
             Self::Elements(h) => format!("gm::elems(arena(), {h})"),
-            Self::ElementAt(es, k, fls) => format!("{es}.0.get({k}).copied().unwrap_or({fls})"),
+            Self::ElementAt(es, k) => format!("{es}.0.get({k}).copied().unwrap_or(gm::FAILED)"),
             Self::Members(h) => format!("gm::members(arena(), {h})"),
             Self::EnumIndex { table, handle } => format!(
                 "UH{table}.iter().position(|&x| x == {handle}).map_or(u64::MAX, |i| i as u64)"
@@ -578,7 +578,9 @@ impl RuntimeOp {
                 "{{ let mut w = 0u64; let mut all = true; for &x in {members}.0 {{ match UH{table}.iter().position(|&y| y == x) {{ None => all = false, Some(i) if i / 64 == {word} => w |= 1u64 << (i % 64), _ => () }} }} (w, all) }}"
             ),
             Self::MemberCount(ms) => format!("{ms}.0.len() as u64"),
-            Self::MemberAt(ms, at) => format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
+            Self::MemberAt(ms, at) => {
+                format!("{ms}.0.get({at} as usize).copied().unwrap_or(gm::FAILED)")
+            }
             Self::JavaNot(ns) => format!(
                 "{{ let x = ({ns}) as i32; (!x & (i32::MAX >> ((x.leading_zeros() as i32 - 1) & 31))) as i64 }}"
             ),
@@ -818,14 +820,12 @@ impl RuntimeOp {
         let rename = |x: &mut StageExpr| *x = x.rename(f);
         match &mut op {
             Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
-            Self::NextSubset(x, y)
-            | Self::Gcd(x, y)
-            | Self::MemberAt(x, y)
-            | Self::ElementAt(x, _, y) => {
+            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
                 rename(x);
                 rename(y);
             }
             Self::Elements(x)
+            | Self::ElementAt(x, _)
             | Self::Members(x)
             | Self::EnumIndex { handle: x, .. }
             | Self::SetWord { members: x, .. }

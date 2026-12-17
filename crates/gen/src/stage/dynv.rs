@@ -791,17 +791,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     BindTy::Handles.checked(),
                     StageExpr::runtime(expr::RuntimeOp::Elements(h.into())),
                 );
-                let fls = self.h_const(&Value::Bool(false))?;
                 let mut xs = Vec::new();
                 for k in 0..cap {
                     let x = self.bind_expr(
                         cx,
                         BindTy::U32,
-                        StageExpr::runtime(expr::RuntimeOp::ElementAt(
-                            (&es).into(),
-                            k,
-                            (&fls).into(),
-                        )),
+                        StageExpr::runtime(expr::RuntimeOp::ElementAt((&es).into(), k)),
                     );
                     let inside = self.t(
                         cx,

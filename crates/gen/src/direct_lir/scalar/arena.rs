@@ -44,9 +44,13 @@ impl Values {
         guard: Option<&StageExpr>,
     ) -> R<Val> {
         let run = |b: &mut BlockBuilder<'_, '_>| {
-            let buf = b.let_val("buf", Val::arena(A::VecNew, vec![])?)?;
-            let ctor = match c {
+            // each buffer is a token the thread owns until a `*_of_vec` call consumes it, so one
+            // is made only where that call follows
+            let new_buf =
+                |b: &mut BlockBuilder<'_, '_>| b.let_val("buf", Val::arena(A::VecNew, vec![])?);
+            let (ctor, buf) = match c {
                 Collection::PackedSet { table, words } => {
+                    let buf = new_buf(b)?;
                     for (base, code, mask) in words {
                         let universe = b.const_val(&format!("UH{table}"))?;
                         let bits =
@@ -63,9 +67,10 @@ impl Values {
                             )
                         })?;
                     }
-                    A::SetOfVec
+                    (A::SetOfVec, buf)
                 }
                 Collection::Set(xs) | Collection::Seq(xs, _) => {
+                    let buf = new_buf(b)?;
                     let len = if let Collection::Seq(_, Some(n)) = c {
                         Some(b.once("len", self.operand(n, U64)?)?)
                     } else {
@@ -82,12 +87,13 @@ impl Values {
                         }
                     }
                     if matches!(c, Collection::Set(_)) {
-                        A::SetOfVec
+                        (A::SetOfVec, buf)
                     } else {
-                        A::SeqOfVec
+                        (A::SeqOfVec, buf)
                     }
                 }
                 Collection::GuardedFunction(xs) => {
+                    let buf = new_buf(b)?;
                     for (g, k, x) in xs {
                         b.if_then(self.operand(g, Ty::Bool)?, |b| {
                             b.arena_stmt(
@@ -96,30 +102,39 @@ impl Values {
                             )
                         })?;
                     }
-                    A::FunOfVec
+                    (A::FunOfVec, buf)
                 }
+                // a code past every arm builds nothing: no buffer is made for it to leave
                 Collection::Variant(code, arms) => {
                     let index = self.operand(code, U64)?;
-                    for (i, xs) in arms.iter().enumerate() {
-                        b.if_then(index.clone().eq(Val::u64(i as u64))?, |b| {
-                            for (k, x) in xs {
-                                b.arena_stmt(
-                                    A::VecPush2,
-                                    vec![buf.get(), self.operand(k, U32)?, self.operand(x, U32)?],
-                                )?;
-                            }
-                            Ok(())
-                        })?;
-                    }
                     return b.if_val(
                         A::RecOfVec.sig().1,
-                        index.lt(Val::u64(arms.len() as u64))?,
-                        |_| Val::arena(A::RecOfVec, vec![buf.get()]),
+                        index.clone().lt(Val::u64(arms.len() as u64))?,
+                        |b| {
+                            let buf = new_buf(b)?;
+                            for (i, xs) in arms.iter().enumerate() {
+                                b.if_then(index.clone().eq(Val::u64(i as u64))?, |b| {
+                                    for (k, x) in xs {
+                                        b.arena_stmt(
+                                            A::VecPush2,
+                                            vec![
+                                                buf.get(),
+                                                self.operand(k, U32)?,
+                                                self.operand(x, U32)?,
+                                            ],
+                                        )?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            Val::arena(A::RecOfVec, vec![buf.get()])
+                        },
                         // no arm leaves the failed handle, as a failed `gm` operation does
                         |_| Ok(Val::tuple(vec![failed_handle(), Val::bool(false)])),
                     );
                 }
                 Collection::Record(xs) | Collection::Function(xs) => {
+                    let buf = new_buf(b)?;
                     for (k, x) in xs {
                         b.arena_stmt(
                             A::VecPush2,
@@ -127,9 +142,9 @@ impl Values {
                         )?;
                     }
                     if matches!(c, Collection::Record(_)) {
-                        A::RecOfVec
+                        (A::RecOfVec, buf)
                     } else {
-                        A::FunOfVec
+                        (A::FunOfVec, buf)
                     }
                 }
             };
