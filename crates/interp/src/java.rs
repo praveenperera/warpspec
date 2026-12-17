@@ -522,13 +522,23 @@ impl<'p> Machine<'p> {
                 | Context::Postcondition(Final {
                     counterexample: Counterexample::Empty,
                     ..
-                }) => Value::insertion_record(
-                    vec![
-                        (i.atom("action"), Value::empty_set()),
-                        (i.atom("state"), Value::empty_set()),
-                    ],
-                    budget,
-                ),
+                }) => {
+                    // leave the empty record unnormalized as TLC does ([action |-> {}, state |-> {}]);
+                    // when SpecTE is enabled, TLC has already interned "state" before "action"
+                    let (action, state) = if self.prog.generate_spec_te {
+                        let state = i.atom("state");
+                        let action = i.atom("action");
+                        (action, state)
+                    } else {
+                        let action = i.atom("action");
+                        let state = i.atom("state");
+                        (action, state)
+                    };
+                    Value::insertion_record(
+                        vec![(action, Value::empty_set()), (state, Value::empty_set())],
+                        budget,
+                    )
+                }
                 Context::Postcondition(Final {
                     counterexample: Counterexample::States(behavior),
                     ..
@@ -675,18 +685,34 @@ impl<'p> Machine<'p> {
             ])?;
             budget.push(&mut steps, Value::tuple(step))?;
         }
-        // numbered from 1 in order, both sets are sorted as TLC's value order sorts them
+        // TLC constructs CounterExample unnormalized as [action, state] (+ console when
+        // !reported). When SpecTE is enabled (default, not -noGenerateSpecTE/-noTE/-tool/-continue)
+        // and the counterexample was reported, TLC's SpecTE interns "state" before "action" and
+        // deep-normalizes the record (sorting top-level fields by intern order and normalizing
+        // inner aliased records); otherwise TLC leaves it unnormalized with "action" first
+        let (action, state) = if self.prog.generate_spec_te {
+            let state = i.atom("state");
+            let action = i.atom("action");
+            (action, state)
+        } else {
+            let action = i.atom("action");
+            let state = i.atom("state");
+            (action, state)
+        };
         let mut fields = vec![
-            (i.atom("action"), Value::set_sorted(budget.items(steps)?)),
-            (
-                i.atom("state"),
-                Value::set_sorted(budget.items(numbered_states)?),
-            ),
+            (action, Value::set_sorted(budget.items(steps)?)),
+            (state, Value::set_sorted(budget.items(numbered_states)?)),
         ];
         if !behavior.reported() {
             fields.push((i.atom("console"), Value::FALSE));
+            return Value::insertion_record(fields, budget);
         }
-        Value::insertion_record(fields, budget)
+        let rec = Value::insertion_record(fields, budget)?;
+        if self.prog.generate_spec_te {
+            Ok(warpspec_tlc_value::order::settle(rec, budget)?.into_value())
+        } else {
+            Ok(rec)
+        }
     }
 
     /// TLC's record of the action a counterexample's step took, `RecordValue(Action)`: its

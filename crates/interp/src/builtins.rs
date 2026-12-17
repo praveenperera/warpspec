@@ -259,18 +259,16 @@ impl Machine<'_> {
         )
     }
 
-    /// Field `name` of `TLCGet("stats")` in a POSTCONDITION: one of the finished search's totals
+    /// Field `name` of `TLCGet("stats")` in a finalizer: one of the finished search's totals
     pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
-        let total = match &*self.context() {
-            Context::Postcondition(f) => f.total(name),
-            Context::Running | Context::Alias(_) => None,
-        };
+        let total = self.context().finalizer_total(name);
         match total {
-            Some(Ok(n)) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
+            Some((Ok(n), _)) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
                 format!("the value of TLCGet(\"stats\").{name}")
             }),
-            Some(Err(why)) => Err(Fault::unsupported(format!(
-                "TLCGet(\"stats\").{name} after a search without TLC's totals ({why:?})"
+            Some((Err(why), role)) => Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name} in {} after a search without TLC's totals ({why:?})",
+                role.label()
             ))),
             None => Err(Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name}, a field the interpreter does not report"
@@ -290,40 +288,40 @@ impl Machine<'_> {
         }
     }
 
-    /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on the
-    /// copies its thread writes, and one the search makes once Init's states were checked
-    /// lands only on the worker that took the step
+    /// Notes the write of `v` to the named register `r`: a finalizer's (ALIAS or POSTCONDITION)
+    /// lands on the copies its thread writes, and one the search makes once Init's states were
+    /// checked lands only on the worker that took the step
     fn note_named_write(&self, r: &Register, name: &Atom, v: &Value) {
-        match &*self.context() {
-            Context::Postcondition(last) => {
-                self.post_named.borrow_mut().insert(r.clone(), v.clone());
-                match last.slots.writer() {
-                    SlotWriter::All => {
-                        last.caller_only.borrow_mut().remove(r);
-                    }
-                    SlotWriter::CallerOnly => {
-                        last.caller_only.borrow_mut().insert(r.clone());
-                    }
+        if let Some((slots, role)) = self.context().finalizer_slots() {
+            self.post_named.borrow_mut().insert(r.clone(), v.clone());
+            match slots.writer() {
+                SlotWriter::All => {
+                    self.post_caller_only.borrow_mut().remove(r);
+                }
+                SlotWriter::CallerOnly => {
+                    self.post_caller_only.borrow_mut().insert(r.clone(), role);
                 }
             }
-            Context::Running
-                if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER =>
-            {
-                self.named_after_init.set(true);
-            }
-            Context::Running | Context::Alias(_) => {}
+            return;
+        }
+        if matches!(&*self.context(), Context::Running)
+            && self.init_regs.borrow().is_some()
+            && name.as_str() != POSSIBLE_REGISTER
+        {
+            self.named_after_init.set(true);
         }
     }
 
-    /// `TLCGet("all:named")` in a POSTCONDITION: each named register, a tuple of its value on
-    /// each of TLC's workers. The ASSUMEs, Init and a POSTCONDITION the main thread runs set
-    /// them on every worker, one the failing worker runs sets only that worker's, and `_POSSIBLE`'s counts are told in the schedule where the first worker took every
-    /// step, one TLC's workers may run, as the generator reads them. With one worker the
-    /// search's own registers are TLC's; with more, any other register the search writes
-    /// depends on which worker took the step, so it is refused
-    fn all_named(&self) -> R<Value> {
+    /// `TLCGet("all:named")` in a finalizer (ALIAS or POSTCONDITION): each named register, a
+    /// tuple of its value on each of TLC's workers. The ASSUMEs, Init and a finalizer the main
+    /// thread runs set them on every worker, one the failing worker runs sets only that worker's,
+    /// and `_POSSIBLE`'s counts are told in the schedule where the first worker took every step,
+    /// one TLC's workers may run, as the generator reads them. With one worker the search's own
+    /// registers are TLC's; with more, any other register the search writes depends on which
+    /// worker took the step, so it is refused
+    fn all_named(&self, role: crate::execution::FinalizerRole) -> R<Value> {
         let unknown = |why: &str| {
-            Fault::unsupported(format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}"))
+            Fault::unsupported(format!("TLCGet(\"all:named\") in {}: {why}", role.label()))
         };
         let workers = self.prog.workers.max(1);
         if workers > 1 && self.named_after_init.get() {
@@ -362,17 +360,17 @@ impl Machine<'_> {
                 named.len()
             )));
         }
-        let caller_only = match &*self.context() {
-            Context::Postcondition(last) => last.caller_only.borrow().clone(),
-            Context::Running | Context::Alias(_) => std::collections::HashSet::new(),
-        };
+        let caller_only = self.post_caller_only.borrow();
         let mut entries = Vec::with_capacity(named.len());
         for (r, name, explorer) in named {
             // the failing worker's thread wrote only its own copy, and which of TLC's
             // workers failed is the race's to decide
-            if workers > 1 && caller_only.contains(r) {
+            if workers > 1
+                && let Some(role) = caller_only.get(r)
+            {
                 return Err(unknown(&format!(
-                    "the POSTCONDITION wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
+                    "{writer} wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
+                    writer = role.writer(),
                     name = name.as_str()
                 )));
             }
@@ -1053,9 +1051,9 @@ impl<'p> Machine<'p> {
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
                 Value::Str(s)
                     if s.as_str() == "all:named"
-                        && matches!(&*self.context(), Context::Postcondition(_)) =>
+                        && let Some((_, role)) = self.context().finalizer_slots() =>
                 {
-                    self.all_named()
+                    self.all_named(role)
                 }
                 Value::Str(s) if s.as_str().starts_with("-D") => {
                     match self.prog.jvm.get_tlc(s.as_str()) {
@@ -1068,16 +1066,15 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
-                // once the search is done, a POSTCONDITION reads its totals, where the search
-                // has TLC's
+                // once the search is done, a finalizer (ALIAS or POSTCONDITION) reads its
+                // totals through the schedule's Totals owner, refusing parallel stop races
                 Value::Str(s)
-                    if let Context::Postcondition(f) = &*self.context()
-                        && let Some(n) = f.total(s.as_str()) =>
+                    if let Some((n, role)) = self.context().finalizer_total(s.as_str()) =>
                 {
                     let n = n.map_err(|why| {
                         Fault::unsupported(format!(
-                            "TLCGet({s}) in a POSTCONDITION after a search without TLC's totals \
-                             ({why:?})"
+                            "TLCGet({s}) in {} after a search without TLC's totals ({why:?})",
+                            role.label()
                         ))
                     })?;
                     int(i64::try_from(n).unwrap_or(i64::MAX), || {

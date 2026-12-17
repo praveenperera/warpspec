@@ -16,10 +16,10 @@ use std::num::NonZeroU32;
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
-    DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
-    LassoNext, Lookup, NoValues, OutputEvent, PendingRecovery, PostNext, ResolutionFailure,
-    RowSink, SearchCounts, ShowRequest, TraceSource, WitnessAliases, WitnessEnd,
-    reporting_diameter,
+    DisplayEnd, DisplayNext, Disposition, Executor, FinalizerField, Held, InitialFailure, Lasso,
+    LassoClose, LassoNext, Lookup, MainEnd, NoValues, OutputEvent, PendingRecovery, PostNext,
+    ResolutionFailure, RowSink, SearchCounts, ShowRequest, Slots, Totals, TraceSource,
+    WitnessAliases, WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::{Expr, OpId};
@@ -414,6 +414,7 @@ impl Finalizers {
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
+        env: AliasEnv,
     ) -> R<WitnessValue> {
         let cfg = self
             .alias
@@ -432,7 +433,7 @@ impl Finalizers {
                 return Ok(unresolved(f));
             }
         };
-        Ok(match alias_on(m, op, request, states)? {
+        Ok(match alias_on(m, op, request, states, env)? {
             AliasValue::Value(v) => WitnessValue::Row(AliasRow::Shown(v)),
             AliasValue::Raised(message) => WitnessValue::Row(AliasRow::EvalError(message)),
             AliasValue::LookupRaised => WitnessValue::LookupRaised,
@@ -441,13 +442,14 @@ impl Finalizers {
 
     /// The row TLC's printer shows for `request` over `states`: the ALIAS's record, or the
     /// state beside the `_ALIASEvalError` TLC caught
-    pub(crate) fn show(
+    fn show(
         &self,
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
+        env: AliasEnv,
     ) -> R<DisplayRow> {
-        let shown = match self.alias_row(m, request, states)? {
+        let shown = match self.alias_row(m, request, states, env)? {
             WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
                 m.prog,
                 &fields_in_tlc_order(&fields).cloned().collect::<Vec<_>>(),
@@ -554,10 +556,12 @@ impl Finalizers {
                     out.push(outcome(PostconditionHeld::False));
                     Held::False
                 }
-                Ok(_) => match check.kind() {
+                Ok(other) => match check.kind() {
                     CheckKind::Postcondition => {
                         out.push(outcome(PostconditionHeld::Failed {
-                            message: "TLC expected a boolean value, but did not find one.".into(),
+                            message: format!(
+                                "TLC expected a boolean value, but did not find one. {other}"
+                            ),
                             raised: RaisedKind::Core,
                         }));
                         Held::Raised
@@ -632,12 +636,29 @@ fn eval_error_fields(m: &Machine<'_>, state: &List<Value>, message: &str) -> Vec
 /// The field TLC adds to a state whose ALIAS failed
 const ALIAS_EVAL_ERROR: &str = "_ALIASEvalError";
 
+/// The finalizer thread's register slots and search totals for an ALIAS evaluation
+#[derive(Clone, Copy)]
+struct AliasEnv {
+    totals: Totals,
+    slots: Slots,
+}
+
+impl AliasEnv {
+    fn of(m: &Machine<'_>, executor: Executor, counts: SearchCounts) -> Self {
+        Self {
+            totals: Totals::of_stop(tlc_workers(m), executor, counts),
+            slots: executor.register_slots(),
+        }
+    }
+}
+
 /// The ALIAS `op` for `request` over `states`, in the frame the request describes
 fn alias_on(
     m: &Machine<'_>,
     op: OpId,
     request: ShowRequest<'_>,
     states: &[List<Value>],
+    env: AliasEnv,
 ) -> R<AliasValue> {
     let k = request.state();
     let paired = request.paired();
@@ -663,6 +684,8 @@ fn alias_on(
     let frame = Frame {
         trace,
         lookup_raised: Cell::new(false),
+        totals: env.totals,
+        slots: env.slots,
     };
     // the state's level, and that of the state TLC pairs it with as its successor
     let (level, successor) = (k as u64 + 1, paired as u64 + 1);
@@ -734,9 +757,10 @@ impl Finalizers {
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
+        env: AliasEnv,
     ) -> R<DisplayRow> {
         match self.alias {
-            Some(_) => self.show(m, request, states),
+            Some(_) => self.show(m, request, states, env),
             None => raw_row(m, &states[request.state()]),
         }
     }
@@ -812,8 +836,9 @@ impl Finalizers {
         let show = failure.show();
         let states = std::slice::from_ref(state);
         self.begin(m);
+        let env = AliasEnv::of(m, Executor::Main(MainEnd::InitialFailure), counts);
         let row = match show.request() {
-            Some(request) => self.show(m, request, states)?,
+            Some(request) => self.show(m, request, states, env)?,
             None => raw_row(m, state)?,
         };
         let (row, witness) = show.shown(row);
@@ -832,12 +857,13 @@ impl Finalizers {
         states: &[List<Value>],
         counts: SearchCounts,
     ) -> R<Finalized> {
+        let env = AliasEnv::of(m, Executor::Liveness, counts);
         let mut display = lasso.display(Rows::default());
         self.begin(m);
         loop {
             match display.next() {
                 LassoNext::Show(pending) => {
-                    let row = self.row(m, pending.request(), states)?;
+                    let row = self.row(m, pending.request(), states, env)?;
                     display = pending.shown(row);
                 }
                 // TLC's liveness printer evaluates every row before it prints its error
@@ -860,11 +886,13 @@ impl Finalizers {
         m: &Machine<'_>,
         mut aliases: WitnessAliases<'p, Values>,
         states: &[List<Value>],
+        counts: SearchCounts,
     ) -> R<WitnessEnd<'p, Values>> {
+        let env = AliasEnv::of(m, Executor::Worker, counts);
         loop {
             match aliases.next() {
                 AliasNext::Evaluate(pending) => {
-                    let value = self.alias_row(m, pending.request(), states)?;
+                    let value = self.alias_row(m, pending.request(), states, env)?;
                     aliases = pending.evaluated(value);
                 }
                 AliasNext::Done(end) => return Ok(end),
@@ -885,7 +913,9 @@ impl CounterexampleValues for Values {
         let mut out = Vec::with_capacity(self.0.len());
         for (v, state) in self.0.iter().zip(states) {
             out.push(match v {
-                WitnessValue::Row(AliasRow::Shown(v)) => v.clone(),
+                WitnessValue::Row(AliasRow::Shown(v @ Value::Rec(..))) => v.clone(),
+                // TLC's `IValue.toState` returns null for a non-record, keeping the raw state
+                WitnessValue::Row(AliasRow::Shown(_)) => m.state_record(state)?,
                 // `Tool.evalAlias` keeps the state with the error beside it, as built
                 WitnessValue::Row(AliasRow::EvalError(message)) => {
                     Value::written_record(eval_error_fields(m, state, message), m.budget())?
@@ -913,6 +943,7 @@ fn records(m: &Machine<'_>, states: &[List<Value>]) -> R<Vec<Value>> {
 pub(crate) struct Printer<'f, 'p> {
     finalizers: &'f Finalizers,
     states: &'f [List<Value>],
+    env: AliasEnv,
     at: Option<PrinterAt<'p>>,
     /// Whether message 2121 ("The behavior up to this point is:") has been recorded
     behavior_emitted: Cell<bool>,
@@ -934,6 +965,7 @@ impl<'f, 'p> Printer<'f, 'p> {
         finalizers: &'f Finalizers,
         states: &'f [List<Value>],
         display: Display<'p, Rows>,
+        counts: SearchCounts,
     ) -> R<Self> {
         finalizers.begin(m);
         // a worker prints its error before it recovers the trace
@@ -941,6 +973,7 @@ impl<'f, 'p> Printer<'f, 'p> {
         let mut printer = Printer {
             finalizers,
             states,
+            env: AliasEnv::of(m, Executor::Worker, counts),
             at: None,
             behavior_emitted: Cell::new(false),
             made: Cell::new((0, 0)),
@@ -959,7 +992,9 @@ impl<'f, 'p> Printer<'f, 'p> {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
                     let before = (m.prints.borrow().len(), m.reg_writes.get());
-                    let row = self.finalizers.row(m, pending.request(), self.states)?;
+                    let row = self
+                        .finalizers
+                        .row(m, pending.request(), self.states, self.env)?;
                     let (prints, writes) = self.made.get();
                     self.made.set((
                         prints + m.prints.borrow().len() - before.0,

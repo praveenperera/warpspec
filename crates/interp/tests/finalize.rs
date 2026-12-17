@@ -889,3 +889,351 @@ Al == [x |-> x, t |-> PrintT(<<\"alias\", x>>)]";
         ]
     );
 }
+
+/// [`check_on`] with custom [`Options`] (such as `generate_spec_te = false`)
+fn check_opts(name: &str, body: &str, cfg: &str, options: Options) -> Result<FinalReport, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_interp_finalize_{}_{name}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a spec directory");
+    let dir = Dir(dir);
+    let (spec, conf) = (
+        dir.0.join(format!("{name}.tla")),
+        dir.0.join(format!("{name}.cfg")),
+    );
+    let text = format!(
+        "---- MODULE {name} ----\nEXTENDS TLC, TLCExt, Integers, Sequences, FiniteSets\n\
+         VARIABLE x\n{body}\n====\n"
+    );
+    std::fs::write(&spec, text).expect("write the spec");
+    std::fs::write(&conf, cfg).expect("write the cfg");
+    startup(
+        &spec,
+        &conf,
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options,
+        },
+        |outcome| match outcome {
+            StartupOutcome::Ready(run) => {
+                let (searched, exit) = run.search()?;
+                searched.finish(exit)
+            }
+            StartupOutcome::Settled(s) => panic!("startup settled the check: {:?}", s.verdict),
+        },
+    )
+}
+
+/// A named-register write inside ALIAS follows the same executor slot-ownership rule as
+/// POSTCONDITION: Main (initial failure) and Liveness broadcast to all worker slots (`<<1, 1>>`
+/// at `workers = 2`), while Worker writes only the failing worker's copy (`<<2>>` at `workers = 1`
+/// and refused at `workers > 1`)
+#[test]
+fn alias_named_register_writes_follow_executor_slot_ownership() {
+    let worker_body = "\
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 2
+Show == [x |-> x, s |-> TLCSet(\"s:a\", x)]
+Post == PrintT(<<\"all\", TLCGet(\"all:named\")>>)";
+    let w1 = check_on("AliasNamedW1", worker_body, INV_ALIAS_POST, 1)
+        .expect("single-worker ALIAS named write succeeds");
+    assert_eq!(prints(&w1), ["<<\"all\", (\"s:a\" :> <<2>>)>>"]);
+    assert_eq!(ran(&w1), held(&["Post"]));
+
+    let w2 = check_on("AliasNamedW2", worker_body, INV_ALIAS_POST, 2)
+        .expect("multi-worker ALIAS named write produces refused postcondition");
+    assert!(
+        refused(&w2.finalized.postconditions, "Post")
+            .contains("the ALIAS wrote s:a on only the copy of the worker that failed"),
+        "{:?}",
+        w2.finalized.postconditions
+    );
+
+    // initial-state failure runs ALIAS on Main (broadcast to all worker slots)
+    let init_body = "\
+Init == x = 0
+Next == x' = x
+Inv == x # 0
+Show == [x |-> x, s |-> TLCSet(\"s:a\", 1)]
+Post == PrintT(<<\"all\", TLCGet(\"all:named\")>>)";
+    let init_w2 = check_on("AliasNamedInitW2", init_body, INV_ALIAS_POST, 2)
+        .expect("initial-state ALIAS named write broadcasts across workers");
+    assert_eq!(prints(&init_w2), ["<<\"all\", (\"s:a\" :> <<1, 1>>)>>"]);
+    assert_eq!(ran(&init_w2), held(&["Post"]));
+
+    // liveness runs ALIAS on Liveness (broadcast to all worker slots)
+    let live_body = "\
+Init == x = 0
+Next == x' = x
+Prop == <>(x = 1)
+Al == [x |-> x, s |-> TLCSet(\"s:a\", 1)]
+Post == PrintT(<<\"all\", TLCGet(\"all:named\")>>)";
+    let live_w2 = check_on(
+        "AliasNamedLiveW2",
+        live_body,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS Al\nPOSTCONDITION Post\n",
+        2,
+    )
+    .expect("liveness ALIAS named write broadcasts across workers");
+    assert_eq!(prints(&live_w2), ["<<\"all\", (\"s:a\" :> <<1, 1>>)>>"]);
+    assert_eq!(ran(&live_w2), held(&["Post"]));
+
+    // ALIAS reading TLCGet("all:named") itself follows the same rule
+    let self_body = "\
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 2
+Al == [x |-> x, s |-> TLCSet(\"s:a\", x), all |-> TLCGet(\"all:named\")]";
+    let self_w1 = check_on(
+        "AliasSelfAllNamedW1",
+        self_body,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+        1,
+    )
+    .expect("single-worker ALIAS reading all:named succeeds");
+    assert!(rows(&self_w1)[2].contains("all = (\"s:a\" :> <<2>>)"));
+    let self_w2 = check_on(
+        "AliasSelfAllNamedW2",
+        self_body,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+        2,
+    )
+    .expect_err("multi-worker ALIAS reading its own worker write refuses");
+    assert!(
+        matches!(self_w2, Stop::Unsupported(ref m) if m.contains("the ALIAS wrote s:a")),
+        "{self_w2:?}"
+    );
+}
+
+/// Initial-state invariant and property evaluation errors stop without running ALIAS
+#[test]
+fn initial_state_eval_error_does_not_run_alias() {
+    let inv_body = "\
+Init == x = 0
+Next == x' = x
+Inv == (1 \\div x) = 0
+Al == [x |-> x, p |-> PrintT(\"ALIAS_RAN\")]";
+    let r = check(
+        "InitInvErrNoAlias",
+        inv_body,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+    )
+    .expect("initial-state invariant eval error returns EvalError");
+    assert!(matches!(r.report.verdict, Verdict::InvariantError { .. }));
+    assert!(r.finalized.alias.is_none());
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
+
+    let prop_body = "\
+Init == x = 0
+Next == x' = x
+Prop == []((1 \\div x) = 0)
+Al == [x |-> x, p |-> PrintT(\"ALIAS_RAN\")]";
+    let rp = check(
+        "InitPropErrNoAlias",
+        prop_body,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS Al\n",
+    )
+    .expect("initial-state property eval error returns EvalError");
+    assert!(matches!(rp.report.verdict, Verdict::InvariantError { .. }));
+    assert!(rp.finalized.alias.is_none());
+    assert!(prints(&rp).is_empty(), "{:?}", prints(&rp));
+}
+
+/// ALIAS reads of `TLCGet("distinct"|"generated"|"queue"|"diameter"|"stats")` route through the
+/// schedule's `Totals` owner: exact at 1 worker and on initial-state failures at any worker count,
+/// refused with `ParallelStop` on worker/liveness stops at `workers > 1`
+#[test]
+fn alias_search_totals_follow_schedule_totals_owner() {
+    let worker_body = "\
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 2
+Al == [x |-> x, d |-> TLCGet(\"distinct\"), g |-> TLCGet(\"generated\"), \
+       q |-> TLCGet(\"queue\"), dm |-> TLCGet(\"diameter\"), sd |-> TLCGet(\"stats\").distinct]";
+    let w1 = check_on(
+        "AliasTotalsW1",
+        worker_body,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+        1,
+    )
+    .expect("1-worker ALIAS totals succeed");
+    assert_eq!(
+        rows(&w1)[0],
+        "/\\ x = 0\n/\\ d = 3\n/\\ g = 3\n/\\ q = 0\n/\\ dm = 3\n/\\ sd = 3"
+    );
+
+    for (tag, expr) in [
+        ("AliasTotalsDistinctW4", "TLCGet(\"distinct\")"),
+        ("AliasTotalsStatsW4", "TLCGet(\"stats\").distinct"),
+    ] {
+        let body = format!(
+            "Init == x = 0\nNext == x' = x + 1\nInv == x < 2\nAl == [x |-> x, v |-> {expr}]"
+        );
+        let err = check_on(
+            tag,
+            &body,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+            4,
+        )
+        .expect_err("multi-worker worker-stop ALIAS totals must refuse");
+        assert!(
+            matches!(err, Stop::Unsupported(ref m) if m.contains("ParallelStop")),
+            "{tag}: {err:?}"
+        );
+    }
+
+    // initial-state failure has determinate totals at any worker count
+    let init_body = "\
+Init == x = 0
+Next == x' = x
+Inv == x # 0
+Al == [x |-> x, d |-> TLCGet(\"distinct\"), g |-> TLCGet(\"generated\"), \
+       q |-> TLCGet(\"queue\"), dm |-> TLCGet(\"diameter\"), sd |-> TLCGet(\"stats\").distinct]";
+    let init_w2 = check_on(
+        "AliasTotalsInitW2",
+        init_body,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+        2,
+    )
+    .expect("initial-state ALIAS totals succeed at workers = 2");
+    assert_eq!(
+        rows(&init_w2)[0],
+        "/\\ x = 0\n/\\ d = 1\n/\\ g = 1\n/\\ q = 1\n/\\ dm = 1\n/\\ sd = 1"
+    );
+
+    // liveness at workers > 1 conservatively refuses ParallelStop
+    let live_body = "\
+Init == x = 0
+Next == x' = x
+Prop == <>(x = 1)
+Al == [x |-> x, d |-> TLCGet(\"distinct\")]";
+    let live_w2 = check_on(
+        "AliasTotalsLiveW2",
+        live_body,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS Al\n",
+        2,
+    )
+    .expect_err("multi-worker liveness ALIAS totals refuse ParallelStop");
+    assert!(
+        matches!(live_w2, Stop::Unsupported(ref m) if m.contains("ParallelStop")),
+        "{live_w2:?}"
+    );
+}
+
+/// `CounterExample` top-level field order and inner aliased-record normalization match TLC:
+/// under SpecTE (default), reported non-empty counterexamples intern `"state"` before `"action"`
+/// and deep-normalize (sorting by intern order and normalizing inner records); under
+/// `-noGenerateSpecTE` or empty counterexamples, TLC leaves them unnormalized with `"action"` first
+#[test]
+fn counterexample_order_and_normalization_match_tlc_specte_rule() {
+    let aliased_body = "\
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == x = 0
+Show == [z |-> x, a |-> [b |-> x, a |-> x]]
+Post == PrintT(ToString(CounterExample))";
+    // default (generate_spec_te = true): state before action, inner [b, a] normalized to [a, b]
+    let with_te = check("CeOrderSpecTe", aliased_body, INV_ALIAS_POST).expect("SpecTE report");
+    let out = &prints(&with_te)[0];
+    assert!(out.starts_with("\"[state |-> "), "{out}");
+    assert!(out.contains("[z |-> 0, a |-> [a |-> 0, b |-> 0]]"), "{out}");
+    assert!(out.contains("}, action |-> {"), "{out}");
+
+    // -noGenerateSpecTE (generate_spec_te = false): unnormalized [action, state] and [b, a]
+    let no_te = check_opts(
+        "CeOrderNoSpecTe",
+        aliased_body,
+        INV_ALIAS_POST,
+        Options {
+            generate_spec_te: false,
+            ..Options::default()
+        },
+    )
+    .expect("noGenerateSpecTE report");
+    let out_no = &prints(&no_te)[0];
+    assert!(out_no.starts_with("\"[action |-> "), "{out_no}");
+    assert!(
+        out_no.contains("[z |-> 0, a |-> [b |-> 0, a |-> 0]]"),
+        "{out_no}"
+    );
+    assert!(out_no.contains("}, state |-> {"), "{out_no}");
+
+    // when the spec interns "action" before "state", SpecTE normalization sorts action before state
+    let seed_as = "\
+Seed == [action |-> 0, state |-> 0]
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == x = 0
+Post == PrintT(ToString(CounterExample))";
+    let seeded = check(
+        "CeOrderSeedActionState",
+        seed_as,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    )
+    .expect("seeded report");
+    assert!(
+        prints(&seeded)[0].starts_with("\"[action |-> "),
+        "{:?}",
+        prints(&seeded)
+    );
+
+    // empty CounterExample (Passed) stays unnormalized [action |-> {}, state |-> {}] even under SpecTE
+    let empty_body = "\
+Seed == [state |-> 0, action |-> 0]
+Init == x = 0
+Next == x' = x
+Post == PrintT(ToString(CounterExample))";
+    let empty = check(
+        "CeOrderEmpty",
+        empty_body,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("empty report");
+    assert_eq!(prints(&empty), ["\"[action |-> {}, state |-> {}]\""]);
+}
+
+/// Non-boolean POSTCONDITION failure message includes the evaluated value, matching TLC
+#[test]
+fn non_boolean_postcondition_error_includes_value() {
+    let body = "\
+Init == x = 0
+Next == x' = x
+Post == TLCGet(\"distinct\")";
+    let r = check(
+        "NonBoolPostVal",
+        body,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("non-boolean postcondition fails");
+    match ran(&r).as_slice() {
+        [("Post", PostconditionHeld::Failed { message, .. })] => {
+            assert_eq!(
+                message,
+                "TLC expected a boolean value, but did not find one. 1"
+            );
+        }
+        other => panic!("expected Failed with value, got {other:?}"),
+    }
+}
+
+/// If a stateful ALIAS returns a record on the display pass and a non-record on the witness pass,
+/// `CounterExample` falls back to the raw state record as TLC's `IValue.toState` does
+#[test]
+fn non_record_witness_alias_falls_back_to_raw_state_in_counterexample() {
+    let body = "\
+ASSUME TLCSet(1, 0)
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == x = 0
+Show == LET c == TLCGet(1) IN
+        IF TLCSet(1, c + 1) /\\ c < 2 THEN [y |-> x + 10] ELSE 42
+Post == PrintT(ToTrace(CounterExample))";
+    let r = check("WitnessNonRecFallback", body, INV_ALIAS_POST)
+        .expect("stateful non-record witness ALIAS falls back to raw state");
+    assert_eq!(rows(&r), ["y = 10", "y = 11"]);
+    assert_eq!(prints(&r), ["<<[x |-> 0], [x |-> 1]>>"]);
+    assert_eq!(ran(&r), held(&["Post"]));
+}

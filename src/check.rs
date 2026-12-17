@@ -471,10 +471,11 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     }
     // one worker's order matters only under a VIEW, where it searches on one CPU thread; the
     // generator reports a cfg that does not parse
-    let view = cfg
+    let parsed_cfg = cfg
         .as_deref()
-        .and_then(|c| warpspec_syntax::cfg::parse_file(c).ok())
-        .is_some_and(|c| c.view.is_some());
+        .and_then(|c| warpspec_syntax::cfg::parse_file(c).ok());
+    let view = parsed_cfg.as_ref().is_some_and(|c| c.view.is_some());
+    let has_alias = parsed_cfg.as_ref().is_some_and(|c| c.alias.is_some());
     match (opts.view_order, view) {
         (ViewOrder::Queue, true) => opts.threads = Threads::Fixed(NonZeroUsize::MIN),
         _ => opts.view_order = ViewOrder::Free,
@@ -486,9 +487,9 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     }
     opts.diagnostics.counterexample = postconditions;
     let hide_trace = opts.no_trace;
-    // a POSTCONDITION reads the counterexample TLC passes it, which a continued search's
-    // deadlock has too, so the search keeps it while the report hides it
-    if opts.no_trace && (opts.generator.ints == Ints::Tlc || postconditions) {
+    // a POSTCONDITION reads the counterexample TLC passes it, and an ALIAS may print, write,
+    // or refuse on the failing trace, so the search keeps the trace while the report hides it
+    if opts.no_trace && (opts.generator.ints == Ints::Tlc || postconditions || has_alias) {
         opts.no_trace = false;
     }
     // the flags a cold check's tier 0 ran beside, under which `interp::warm` looks for the

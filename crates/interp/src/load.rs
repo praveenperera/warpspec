@@ -264,6 +264,10 @@ pub struct FrozenProgram {
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
     /// `TLCGet("-D...")` and action composition (`\cdot`)
     pub(crate) jvm: warpspec_sema::JvmProperties,
+    /// Whether TLC generates trace-exploration specs (`SpecTE`, which normalizes reported
+    /// non-empty `CounterExample` records and interns `"state"` before `"action"`; `false`
+    /// under `-noGenerateSpecTE` / `-noTE` / `-tool` / `-continue` and `*_TTrace*` specs)
+    pub(crate) generate_spec_te: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -4260,6 +4264,7 @@ impl<'a> Loader<'a> {
             continue_search: opts.continue_search,
             simulate_mode: opts.simulate_mode,
             jvm: opts.jvm.clone(),
+            generate_spec_te: opts.generate_spec_te,
             notes,
         };
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();

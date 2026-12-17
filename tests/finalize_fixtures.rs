@@ -436,7 +436,7 @@ K_ref == K_num
 SpecNum == K_num /\\ Init /\\ [][Next]_x
 ====
 ";
-    for name in ["K_num", "K_str"] {
+    for (name, val) in [("K_num", "3"), ("K_str", "\"s\"")] {
         let out = run_inline(
             &format!("lit_post_{name}"),
             spec,
@@ -448,7 +448,12 @@ SpecNum == K_num /\\ Init /\\ [][Next]_x
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(out.status.code(), Some(10), "{name}: {text}");
-        assert!(text.contains("expected a boolean"), "{name}: {text}");
+        assert!(
+            text.contains(&format!(
+                "TLC expected a boolean value, but did not find one. {val}"
+            )),
+            "{name}: {text}"
+        );
     }
     for name in ["K_neg", "K_add", "K_ref"] {
         let out = run_inline(
@@ -478,5 +483,179 @@ SpecNum == K_num /\\ Init /\\ [][Next]_x
         text.contains("The operator K_num, which equals 3,")
             && text.contains("cannot be used as a spec"),
         "{text}"
+    );
+}
+
+/// `warpspec check --cpu --no-trace` never silently skips an `ALIAS`: `interp` evaluates the
+/// printing `ALIAS` and omits the trace from JSON, and `jit` either matches those prints or
+/// cleanly stops with `"stopped"` instead of returning a passing/violated verdict with empty prints
+#[test]
+fn check_no_trace_evaluates_alias_identically_across_cpu_backends() {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-finalize-notrace-alias-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a run directory");
+    let spec = "\
+---- MODULE R ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == x = 0
+A == [x |-> IF PrintT(\"alias_ran\") THEN x ELSE x]
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
+    std::fs::write(dir.join("R.tla"), spec).expect("write spec");
+    std::fs::write(dir.join("R.cfg"), cfg).expect("write cfg");
+
+    let run_backend = |backend: &str| -> (Option<i32>, serde_json::Value) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--no-trace",
+                "--json",
+                "R.tla",
+                "R.cfg",
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("run warpspec check");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let json: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{backend}: {e}\n{stdout}{stderr}"));
+        assert!(
+            json.get("trace").is_none_or(serde_json::Value::is_null),
+            "{backend}: trace must be omitted under --no-trace: {json}"
+        );
+        (out.status.code(), json)
+    };
+
+    let (interp_code, interp_json) = run_backend("interp");
+    let (jit_code, jit_json) = run_backend("jit");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(interp_code, Some(12), "{interp_json}");
+    let interp_prints = interp_json["prints"].as_array().expect("prints array");
+    assert_eq!(interp_prints.len(), 4, "{interp_json}");
+    match jit_code {
+        Some(12) => assert_eq!(jit_json["prints"], interp_json["prints"], "{jit_json}"),
+        Some(1) => {
+            assert_eq!(jit_json["result"], "stopped", "{jit_json}");
+            assert!(jit_json["violation"].is_null(), "{jit_json}");
+        }
+        other => panic!("unexpected jit exit {other:?}: {jit_json}"),
+    }
+}
+
+/// Initial-state invariant and property evaluation errors skip `ALIAS` entirely, leaving no
+/// `PrintT` output and no `IOSerialize` files on disk
+#[test]
+fn initial_state_eval_error_skips_alias_prints_and_file_writes() {
+    for (tag, body, cfg) in [
+        (
+            "inv",
+            "Inv == (1 \\div x) = 0",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+        ),
+        (
+            "prop",
+            "Prop == []((1 \\div x) = 0)",
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS Al\n",
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-finalize-initerr-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a run directory");
+        let spec = format!(
+            "---- MODULE R ----\nEXTENDS TLC, Naturals, IOUtils\nVARIABLE x\n\
+             Init == x = 0\nNext == x' = x\n{body}\n\
+             Al == [x |-> x, p |-> PrintT(\"ALIAS_RAN\"), w |-> IOSerialize(x, \"leaked.bin\", FALSE)]\n====\n"
+        );
+        std::fs::write(dir.join("R.tla"), spec).expect("write spec");
+        std::fs::write(dir.join("R.cfg"), cfg).expect("write cfg");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", "-config", "R.cfg", "R.tla"])
+            .env("WARPSPEC_CPU_BACKEND", "interp")
+            .current_dir(&dir)
+            .output()
+            .expect("run warpspec tlc");
+        let written = files_in(&dir, &["R.tla", "R.cfg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(75), "{tag}: {text}");
+        assert!(!text.contains("ALIAS_RAN"), "{tag}: {text}");
+        assert!(written.is_empty(), "{tag}: leaked files {written:?}");
+    }
+}
+
+/// `warpspec tlc` matches TLC's `CounterExample` field order and nested aliased-record
+/// normalization both under default SpecTE and under `-noGenerateSpecTE`
+#[test]
+fn tlc_cli_counterexample_matches_specte_and_no_specte_modes() {
+    let spec = "\
+---- MODULE R ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == x = 0
+Al == [z |-> x, a |-> [b |-> x, a |-> x]]
+Post == PrintT(ToString(CounterExample))
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\nPOSTCONDITION Post\n";
+
+    let run_mode = |tag: &str, extra: &[&str]| {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-finalize-specte-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a run directory");
+        std::fs::write(dir.join("R.tla"), spec).expect("write spec");
+        std::fs::write(dir.join("R.cfg"), cfg).expect("write cfg");
+        let mut args = vec!["tlc", "-workers", "1"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["-config", "R.cfg", "R.tla"]);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(args)
+            .env("WARPSPEC_CPU_BACKEND", "interp")
+            .current_dir(&dir)
+            .output()
+            .expect("run warpspec tlc");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "{tag}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+
+    let with_te = run_mode("with_te", &[]);
+    assert!(
+        with_te.contains("\"[state |-> {<<1, [z |-> 0, a |-> [a |-> 0, b |-> 0]]>>"),
+        "{with_te}"
+    );
+    let no_te = run_mode("no_te", &["-noGenerateSpecTE"]);
+    assert!(
+        no_te.contains("\"[action |-> {<<<<1, [z |-> 0, a |-> [b |-> 0, a |-> 0]]>>"),
+        "{no_te}"
     );
 }

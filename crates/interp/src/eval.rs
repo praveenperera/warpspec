@@ -920,8 +920,11 @@ pub(crate) struct Machine<'p> {
     /// Whether the search wrote a named register other than `_POSSIBLE`'s once Init's states
     /// were checked, which lands on whichever of TLC's workers took that step
     pub(crate) named_after_init: Cell<bool>,
-    /// The named registers a POSTCONDITION wrote, which TLC holds on every worker
+    /// The named registers a finalizer (ALIAS or POSTCONDITION) wrote
     pub(crate) post_named: RefCell<HashMap<Register, Value>>,
+    /// The named registers a finalizer wrote on only the failing worker's copy, with which
+    /// finalizer wrote each
+    pub(crate) post_caller_only: RefCell<HashMap<Register, crate::execution::FinalizerRole>>,
     /// Count of writes to `regs` (`TLCSet` / `TLCGetAndSet`), for O(1) mutation detection
     pub reg_writes: Cell<u64>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
@@ -1204,6 +1207,7 @@ impl<'p> Machine<'p> {
             init_regs: RefCell::new(None),
             named_after_init: Cell::new(false),
             post_named: RefCell::new(HashMap::new()),
+            post_caller_only: RefCell::new(HashMap::new()),
             reg_writes: Cell::new(0),
             level: Cell::new(0),
             next_level: Cell::new(None),
@@ -1821,10 +1825,10 @@ impl<'p> Machine<'p> {
                     {
                         return self.config_field(a.as_str());
                     }
-                    // one total of the finished search a POSTCONDITION reads, where the record's
-                    // other fields (its duration) are not TLC's to reproduce
+                    // one total of the finished search a finalizer (ALIAS or POSTCONDITION) reads,
+                    // where the record's other fields (its duration) are not TLC's to reproduce
                     ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "stats"))
-                        && matches!(&*self.context(), crate::execution::Context::Postcondition(_)) =>
+                        && self.context().finalizer_slots().is_some() =>
                     {
                         return self.stats_field(a.as_str());
                     }

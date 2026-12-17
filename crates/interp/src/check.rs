@@ -5775,8 +5775,17 @@ impl<'m, 'p> Search<'m, 'p> {
             (&failure, partial, path),
             (
                 TraceFailure::Invariant(InvariantSite::InitialState)
-                    | TraceFailure::InitialProperty
-                    | TraceFailure::EvalError(EvalErrorSite::InitialState),
+                    | TraceFailure::InitialProperty,
+                None,
+                [_]
+            )
+        );
+        // an evaluation error checking an invariant or property on an initial state aborts
+        // before TLC ever calls Tool.evalAlias or runs post-search finalizers
+        let initial_eval_error = matches!(
+            (&failure, partial, path),
+            (
+                TraceFailure::EvalError(EvalErrorSite::InitialState),
                 None,
                 [_]
             )
@@ -5796,7 +5805,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 None
             }
-            (Some(_), None) if initial => None,
+            (Some(_), None) if initial || initial_eval_error => None,
             (Some(_), None) => {
                 let ends = match &failure {
                     TraceFailure::Deadlock(_)
@@ -5846,12 +5855,14 @@ impl<'m, 'p> Search<'m, 'p> {
             m.next_level.set(next_level);
             result
         };
+        let counts = self.stop_counts();
         let mut printer = match (fin, shape) {
             (Some(fin), Some(trace)) => Some(Printer::start(
                 m,
                 fin,
                 &states,
                 WorkerFailure::new(trace).display(Rows::default()),
+                counts,
             )?),
             _ => None,
         };
@@ -5911,7 +5922,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         let end = match fails_like_tlc(&worker) {
                             None => match pending.recovered(Values::default()) {
                                 WalkEnd::Aliases(aliases) => {
-                                    fin.witness_aliases(m, aliases, &states)?
+                                    fin.witness_aliases(m, aliases, &states, counts)?
                                 }
                                 WalkEnd::Done(end) => end,
                             },
@@ -5928,10 +5939,10 @@ impl<'m, 'p> Search<'m, 'p> {
                                 )));
                             }
                         };
-                        fin.after_witness(m, rows, end, (&states, steps), self.stop_counts())?
+                        fin.after_witness(m, rows, end, (&states, steps), counts)?
                     }
                     Witness::NotScheduled(end) => {
-                        fin.after_witness(m, rows, end, (&states, steps), self.stop_counts())?
+                        fin.after_witness(m, rows, end, (&states, steps), counts)?
                     }
                 };
                 *finalizing.done.borrow_mut() = Some(finalized);
@@ -5941,10 +5952,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 let fin = &finalizing.finalizers;
                 let finalized = if initial {
                     let failure = InitialFailure::new(fin.has_alias(), follow);
-                    fin.initial(m, failure, &states[0], self.stop_counts())?
+                    fin.initial(m, failure, &states[0], counts)?
                 } else {
-                    // an incomplete successor, which TLC's finalizers read nothing of here
-                    if let Some(walk) = walk {
+                    // an initial-state evaluation error or incomplete successor, where TLC's
+                    // finalizers evaluate neither ALIAS nor POSTCONDITION
+                    if !initial_eval_error && let Some(walk) = walk {
                         decided
                             .with_worker(pass(Some(walk), None)?)
                             .ok_or_else(|| {

@@ -7,16 +7,38 @@
 //! made only by [`crate::finalize`], from a request of the schedule
 //! [`warpspec_abi::finalization`] owns, for one evaluation at a time
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
-use std::rc::Rc;
+use std::cell::Cell;
 
 use warpspec_abi::finalization::{Slots, Totals, TotalsUnavailable};
 
 use crate::action::Label;
 use crate::error::{Fault, R};
-use crate::eval::Register;
 use crate::value::Value;
+
+/// Which finalizer phase is running, for diagnostics and worker-slot ownership
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinalizerRole {
+    Alias,
+    Postcondition,
+}
+
+impl FinalizerRole {
+    /// How a refusal message names this finalizer phase
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Alias => "an ALIAS",
+            Self::Postcondition => "a POSTCONDITION",
+        }
+    }
+
+    /// How a worker-slot refusal names the finalizer that wrote a register
+    pub(crate) const fn writer(self) -> &'static str {
+        match self {
+            Self::Alias => "the ALIAS",
+            Self::Postcondition => "the POSTCONDITION",
+        }
+    }
+}
 
 /// The dynamic context of the evaluation in progress, apart from its lexical bindings
 pub(crate) enum Context {
@@ -26,6 +48,45 @@ pub(crate) enum Context {
     Alias(Frame),
     /// A POSTCONDITION once the search is done
     Postcondition(Final),
+}
+
+impl Context {
+    /// Which of TLC's per-worker register copies a finalizer's `TLCSet` writes, with its role
+    pub(crate) const fn finalizer_slots(&self) -> Option<(Slots, FinalizerRole)> {
+        match self {
+            Self::Running => None,
+            Self::Alias(frame) => Some((frame.slots, FinalizerRole::Alias)),
+            Self::Postcondition(last) => Some((last.slots, FinalizerRole::Postcondition)),
+        }
+    }
+
+    /// The total `TLCGet(key)` or `TLCGet("stats").<key>` reads inside a finalizer, with the
+    /// finalizer's role; none outside a finalizer or for a key that names no total
+    pub(crate) fn finalizer_total(
+        &self,
+        key: &str,
+    ) -> Option<(Result<u64, TotalsUnavailable>, FinalizerRole)> {
+        match self {
+            Self::Running => None,
+            Self::Alias(frame) => total_for(frame.totals, key).map(|t| (t, FinalizerRole::Alias)),
+            Self::Postcondition(last) => {
+                total_for(last.totals, key).map(|t| (t, FinalizerRole::Postcondition))
+            }
+        }
+    }
+}
+
+/// The total `TLCGet(key)` reads from `totals`: none for a key that names no total, `Err` where
+/// the search has no totals TLC would read
+fn total_for(totals: Totals, key: &str) -> Option<Result<u64, TotalsUnavailable>> {
+    let read = |f: fn(&warpspec_abi::finalization::ExactTotals) -> u64| Some(totals.exact().map(f));
+    match key {
+        "generated" => read(|t| t.generated()),
+        "distinct" => read(|t| t.distinct()),
+        "queue" => read(|t| t.queue()),
+        "diameter" => read(|t| t.diameter()),
+        _ => None,
+    }
 }
 
 /// What `Trace` reads in an ALIAS
@@ -45,6 +106,10 @@ pub(crate) struct Frame {
     pub(crate) trace: TraceBinding,
     /// Whether TLC's own lookup for `Trace` raised, an error TLC's ALIAS evaluation catches
     pub(crate) lookup_raised: Cell<bool>,
+    /// The finished search's totals as the thread running this ALIAS sees them
+    pub(crate) totals: Totals,
+    /// Which of TLC's per-worker register copies a `TLCSet` in this ALIAS writes
+    pub(crate) slots: Slots,
 }
 
 /// What a POSTCONDITION reads of the finished search
@@ -55,9 +120,6 @@ pub(crate) struct Final {
     /// Which of TLC's per-worker register copies a `TLCSet` in the POSTCONDITION writes,
     /// as the thread that runs it decides
     pub(crate) slots: Slots,
-    /// The named registers a POSTCONDITION wrote on only the copy of the worker that
-    /// failed, shared by every POSTCONDITION of the schedule
-    pub(crate) caller_only: Rc<RefCell<HashSet<Register>>>,
 }
 
 impl Final {
@@ -67,22 +129,6 @@ impl Final {
             counterexample,
             totals,
             slots,
-            caller_only: Rc::default(),
-        }
-    }
-
-    /// The total `TLCGet(key)` reads: none for a key that names no total, `Err` where the
-    /// search has no totals TLC would read
-    pub(crate) fn total(&self, key: &str) -> Option<Result<u64, TotalsUnavailable>> {
-        let read = |f: fn(&warpspec_abi::finalization::ExactTotals) -> u64| {
-            Some(self.totals.exact().map(f))
-        };
-        match key {
-            "generated" => read(|t| t.generated()),
-            "distinct" => read(|t| t.distinct()),
-            "queue" => read(|t| t.queue()),
-            "diameter" => read(|t| t.diameter()),
-            _ => None,
         }
     }
 }
