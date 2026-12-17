@@ -101,18 +101,12 @@ pub fn lower(
     }
     let (effects, through) = number_effects(model);
     let rt = runtime_plan(model, input, &init, &through)?;
-    let pruned = if model.invariants.is_empty()
-        || !model
+    let any_pruned = !init.pruned.is_empty()
+        || model
             .slots
             .iter()
-            .any(|s| prunes(&s.guard) || prunes(&s.body))
-    {
-        PrunedChecks::None
-    } else if opts.purpose == ModelPurpose::VerdictReady {
-        PrunedChecks::Kept
-    } else {
-        PrunedChecks::Dropped
-    };
+            .any(|s| prunes(&s.guard) || prunes(&s.body));
+    let unchecked = model.invariants.is_empty() || !any_pruned;
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -126,7 +120,16 @@ pub fn lower(
     if l.view.is_some() {
         initial_views(&l, &init, words)?;
     }
-    let m = match module(&l, model, input, layout, &init, rt.as_ref(), pruned) {
+    let pruned = if unchecked {
+        PrunedChecks::None
+    } else if opts.purpose == ModelPurpose::VerdictReady {
+        PrunedChecks::Kept {
+            init: initial_pruned(&l, model, &init, words)?,
+        }
+    } else {
+        PrunedChecks::Dropped
+    };
+    let m = match module(&l, model, input, layout, &init, rt.as_ref(), &pruned) {
         Ok(m) => m,
         Err(e) => {
             return Err(l
@@ -234,14 +237,67 @@ fn initial_views(
 }
 
 /// The checks TLC makes on the successors a CONSTRAINT or ACTION_CONSTRAINT prunes
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PrunedChecks {
-    /// No invariant, or no successor pruned
+    /// No invariant, or no state pruned
     None,
     /// Left out of a probe, which reports no verdict
     Dropped,
-    /// Kept, as a verdict needs them
-    Kept,
+    /// Kept, as a verdict needs them, with the place in Init's order and the invariant code of
+    /// each pruned initial state that fails one
+    Kept { init: Vec<(u32, u32)> },
+}
+
+/// The place and invariant code of each initial state the CONSTRAINT prunes that fails an
+/// invariant, which TLC still checks there, evaluated on the LIR interpreter through the
+/// `invariants_hold` the search runs. A pruned state the layout cannot hold is declined
+fn initial_pruned(
+    l: &Lowering<'_>,
+    model: &CoreModel,
+    init: &init::InitStates,
+    words: u64,
+) -> Result<Vec<(u32, u32)>, DeclineReason> {
+    if init.pruned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let built = (|| {
+        let mut out = ModuleBuilder::new();
+        invariants_fn(&mut out, l, model, words)?;
+        out.finish()
+    })();
+    let m = built.map_err(|e| {
+        l.decline
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| unsupported(format!("the invariants do not build: {e}")))
+    })?;
+    let it = Interp::new(&m).map_err(|e| unsupported(format!("the invariants do not run: {e}")))?;
+    let mut failing = Vec::new();
+    for (at, s) in &init.pruned {
+        let Some(s) = s else {
+            return Err(DeclineReason::LayoutLimit {
+                var: None,
+                why: "an initial state the CONSTRAINT prunes, whose invariants TLC checks, does \
+                      not fit the layout"
+                    .into(),
+            });
+        };
+        let state = Value::Array(
+            s.iter()
+                .map(|w| Value::int(Int::U64, i128::from(*w)))
+                .collect(),
+        );
+        let code = it
+            .call("invariants_hold", &mut [state], None)
+            .map_err(|e| unsupported(format!("the invariants do not run: {e}")))?
+            .bits()
+            .and_then(|c| u32::try_from(c).ok())
+            .ok_or_else(|| unsupported("an invariant code out of range"))?;
+        if code != 0 {
+            failing.push((*at, code));
+        }
+    }
+    Ok(failing)
 }
 
 /// Whether `stmts` prune a successor anywhere
@@ -266,10 +322,10 @@ fn module(
     layout: &LayoutPlan,
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
-    pruned: PrunedChecks,
+    pruned: &PrunedChecks,
 ) -> BuildResult<warpspec_lir::ir::Module> {
-    let pruned_checks = pruned != PrunedChecks::None;
-    let checking = pruned == PrunedChecks::Kept;
+    let pruned_checks = *pruned != PrunedChecks::None;
+    let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
     let slots = u32::try_from(model.slots.len())
         .map_err(|_| BuildError::InvalidMeta("too many slots".into()))?;
@@ -287,6 +343,20 @@ fn module(
     {
         let meta = out.meta_mut();
         meta.pruned_checks = pruned_checks;
+        if !init.pruned.is_empty() {
+            // the places of the kept states, then of the pruned ones that fail a check
+            let failing: &[(u32, u32)] = match pruned {
+                PrunedChecks::Kept { init } => init,
+                PrunedChecks::None | PrunedChecks::Dropped => &[],
+            };
+            meta.init_pruned = failing.iter().map(|&(_, code)| code).collect();
+            meta.init_at = init
+                .at
+                .iter()
+                .copied()
+                .chain(failing.iter().map(|&(at, _)| at))
+                .collect();
+        }
         meta.view = l.view.is_some();
         if let Some(rt) = rt {
             meta.runtime = true;

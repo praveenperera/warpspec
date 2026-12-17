@@ -3,7 +3,8 @@
 //!
 //! Duplicates stay, as TLC generates them and the search keeps the first. Init's prints and
 //! register writes are kept, each numbered by how many states Init generated before it, for
-//! the run to do again; a state the CONSTRAINT prunes and an Init that stops with an error are
+//! the run to do again. A state the CONSTRAINT prunes is generated and dropped, kept with its
+//! place for the invariants TLC still checks on it; an Init that stops with an error is
 //! declined rather than modelled
 
 use std::collections::HashMap;
@@ -24,6 +25,11 @@ pub struct InitStates {
     /// Init's prints and register writes in TLC's order, each numbered by how many initial
     /// states Init generated before it, which is when a run does it again
     pub start: Vec<(u64, Start)>,
+    /// The place in Init's order of each kept state: how many states Init generated before it
+    pub at: Vec<u32>,
+    /// The states the CONSTRAINT prunes, each at its place in Init's order and packed when the
+    /// layout holds it, which TLC counts as generated and still checks the invariants on
+    pub pruned: Vec<(u32, Option<Vec<u64>>)>,
 }
 
 /// One of Init's effects, as a run does it again
@@ -146,7 +152,7 @@ impl Walk<'_> {
                 }
                 CoreStmt::Prune { cond } => {
                     if !self.truth(&p, cond)? {
-                        return Err(unsupported("an initial state the CONSTRAINT prunes"));
+                        return self.prune(&p);
                     }
                 }
                 CoreStmt::Emit { copies: None } => {
@@ -164,19 +170,43 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn emit(&mut self, p: &Path) -> Result<(), DeclineReason> {
+    /// The state of path `p` packed, or why the layout does not hold it
+    fn pack(&self, p: &Path) -> Result<Result<Vec<u64>, String>, DeclineReason> {
         let mut words = vec![0u64; self.state_words];
         for (i, (f, v)) in self.fields.iter().zip(&p.vars).enumerate() {
             let v = v.as_ref().ok_or_else(|| {
                 unsupported(format!("an initial state leaving variable {i} unset"))
             })?;
-            f.pack(v, self.u, &mut words)
-                .map_err(|why| DeclineReason::LayoutLimit {
-                    var: None,
-                    why: format!("an initial state does not fit the layout: {why}"),
-                })?;
+            if let Err(why) = f.pack(v, self.u, &mut words) {
+                return Ok(Err(why));
+            }
         }
+        Ok(Ok(words))
+    }
+
+    /// How many states Init generated so far, as a place in its order
+    fn place(&self) -> Result<u32, DeclineReason> {
+        u32::try_from(self.out.generated)
+            .map_err(|_| unsupported("more initial states than a place holds"))
+    }
+
+    fn emit(&mut self, p: &Path) -> Result<(), DeclineReason> {
+        let words = self.pack(p)?.map_err(|why| DeclineReason::LayoutLimit {
+            var: None,
+            why: format!("an initial state does not fit the layout: {why}"),
+        })?;
+        let at = self.place()?;
         self.out.words.extend(words);
+        self.out.at.push(at);
+        self.out.generated = self.out.generated.saturating_add(1);
+        Ok(())
+    }
+
+    /// A state the CONSTRAINT prunes: generated, never kept
+    fn prune(&mut self, p: &Path) -> Result<(), DeclineReason> {
+        let words = self.pack(p)?.ok();
+        let at = self.place()?;
+        self.out.pruned.push((at, words));
         self.out.generated = self.out.generated.saturating_add(1);
         Ok(())
     }
@@ -198,6 +228,8 @@ pub fn states(
             generated: 0,
             writes_registers: false,
             start: Vec::new(),
+            at: Vec::new(),
+            pruned: Vec::new(),
         },
     };
     let p = Path {

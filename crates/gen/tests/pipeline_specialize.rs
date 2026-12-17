@@ -513,13 +513,34 @@ fn interp_search(m: &Module) -> Found {
         generated,
         stop,
     };
-    for s in m.meta.init.chunks_exact(w) {
-        if seen.insert(key(s)) {
-            let code = inv(s);
-            if code != 0 {
-                return found(&seen, generated, Some(format!("invariant {code}")));
+    // Init's kept states and the pruned ones that fail a check, in Init's order
+    let kept: Vec<&[u64]> = m.meta.init.chunks_exact(w).collect();
+    let place = |k: usize| m.meta.init_at.get(k).copied().unwrap_or(k as u32);
+    let mut items: Vec<(u32, Result<&[u64], u32>)> = kept
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (place(i), Ok(*s)))
+        .chain(
+            m.meta
+                .init_pruned
+                .iter()
+                .enumerate()
+                .map(|(j, &code)| (place(kept.len() + j), Err(code))),
+        )
+        .collect();
+    items.sort_by_key(|&(at, _)| at);
+    for (_, item) in items {
+        match item {
+            Ok(s) => {
+                if seen.insert(key(s)) {
+                    let code = inv(s);
+                    if code != 0 {
+                        return found(&seen, generated, Some(format!("invariant {code}")));
+                    }
+                    cur.push(s.to_vec());
+                }
             }
-            cur.push(s.to_vec());
+            Err(code) => return found(&seen, generated, Some(format!("pruned {code}"))),
         }
     }
     while !cur.is_empty() {
@@ -1534,4 +1555,57 @@ fn effects_the_runtime_cannot_do_as_tlc_decline() {
         };
         assert_eq!(declined, Some(&Declined::Effect), "{name}");
     }
+}
+
+const PRUNED_INIT: &str = r#"---- MODULE PrunedInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..5
+Next == x' = IF x < 2 THEN x + 1 ELSE x
+Bound == x < 4
+Inv == x # 7
+====
+"#;
+
+#[test]
+fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let ran = run(
+        "pruned_init",
+        PRUNED_INIT,
+        cfg,
+        |_| vec![(Sort::Int, int(0, 3))],
+        ModelPurpose::VerdictReady,
+    );
+    let (distinct, generated) = passed(&ran);
+    let m = verdict(&ran);
+    // two of Init's six states are pruned: generated, never kept, and placed in Init's order
+    assert_eq!(m.meta.init_generated, 6);
+    assert_eq!(m.meta.init_at, vec![0, 1, 2, 3]);
+    assert!(m.meta.init_pruned.is_empty());
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
+
+    // a pruned initial state still fails the invariant TLC checks on it
+    let ran = run(
+        "pruned_init_fails",
+        &PRUNED_INIT.replace("x # 7", "x # 5"),
+        cfg,
+        |_| vec![(Sort::Int, int(0, 3))],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(matches!(
+        &reference(&ran).report.verdict,
+        Verdict::Violated { invariant } if invariant == "Inv"
+    ));
+    let m = verdict(&ran);
+    assert_eq!(m.meta.init_pruned, vec![1]);
+    assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
+    assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
 }
