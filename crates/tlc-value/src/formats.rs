@@ -598,7 +598,7 @@ fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
     };
     match v {
         Value::Rec(fs, _) => {
-            for (a, x) in fs.snapshot_iter() {
+            for (a, x) in crate::order::fields_in_tlc_order(fs) {
                 field(a.as_str(), x)?;
             }
         }
@@ -883,21 +883,15 @@ fn ln_gamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
-/// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
-/// names, its inner text with `<<` and `>>` escaped, then its children.
+/// SVG's SVGElemToString: the element's tag with its attributes in the order TLC holds
+/// them, its inner text with `<<` and `>>` escaped, then its children
 pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
-    svg_elem_checked(e, b, &|_| Ok(()), &|_| ())
+    svg_elem_made(e, b, &|_| ())
 }
 
-/// Render an SVG element after checking the order of attribute and child records. `made`
-/// sees each child's text as that child returns, before its parent's: the Java builds a
-/// `StringValue` for each, which interns it then
-pub fn svg_elem_checked(
-    e: &Value,
-    b: Budget<'_>,
-    check_order: &impl Fn(&Value) -> R<()>,
-    made: &impl Fn(&str),
-) -> R<String> {
+/// [`svg_elem`], where `made` sees each child's text as that child returns, before its
+/// parent's: the Java builds a `StringValue` for each, which interns it then
+pub fn svg_elem_made(e: &Value, b: Budget<'_>, made: &impl Fn(&str)) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
     let Value::Rec(fs, RecordForm::Record) = e else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
@@ -909,11 +903,10 @@ pub fn svg_elem_checked(
     };
     let name = string("name")?;
     let attrs = materialized(get("attrs")?, b)?;
-    check_order(&attrs)?;
     let fields = record_fields(&attrs, b)?
         .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
     let mut out = format!("<{name}");
-    for (n, v) in fields.snapshot_iter() {
+    for (n, v) in crate::order::fields_in_tlc_order(&fields) {
         let Value::Str(v) = v else {
             return Err(bad(format!(
                 "the attribute {} is {v}, not a string",
@@ -925,11 +918,7 @@ pub fn svg_elem_checked(
     out.push('>');
     let text_at = out.len();
     let children = get("children")?;
-    // SVG snapshots a child record's values in field order. A tuple
-    // already fixes the order, regardless of the records in its slots
-    if matches!(children, Value::Rec(fs, _) if fs.len() > 1) {
-        check_order(children)?;
-    }
+    // SVG snapshots a child record's values in the order TLC holds its fields
     let entries = children.snapshot(b)?.ok_or_else(|| {
         bad(format!(
             "the children {children} are not a tuple or function"
@@ -937,7 +926,7 @@ pub fn svg_elem_checked(
     })?;
     for (_, c) in entries {
         b.tick()?;
-        let child = svg_elem_checked(&c, b, check_order, made)?;
+        let child = svg_elem_made(&c, b, made)?;
         made(&child);
         out.push_str(&child);
     }
@@ -1389,6 +1378,18 @@ pub fn csv_write_record(v: &Value, delim: &str, headers: bool, b: Budget<'_>) ->
     Ok(out)
 }
 
+/// Refuses CSVRead's `rows` records of the columns `names` where TLC's Java builds every
+/// row on one shared array of names out of TLC's order of those names: normalizing any row
+/// sorts that array in place under the others, whose values then pair with the wrong names
+pub fn csv_names_shared(names: &[Atom], rows: usize) -> R<()> {
+    if rows < 2 || names.is_sorted() {
+        return Ok(());
+    }
+    Err(Fault::unsupported(format!(
+        "CSVRead of {rows} lines whose columns are not in TLC's order of their names, which TLC's Java reads into rows sharing one array of names that normalizing any row reorders under the others"
+    )))
+}
+
 /// CSVRead consumes supplied file contents, with None for a missing file
 pub fn csv_read(
     columns: &Value,
@@ -1407,8 +1408,10 @@ pub fn csv_read(
         Value::Str(n) => Ok(n.clone()),
         _ => Err(Method::CsvRead.cast(c)),
     }))?;
+    let lines = java_lines(text);
+    csv_names_shared(&names, lines.len())?;
     let mut out = Vec::new();
-    for line in java_lines(text) {
+    for line in lines {
         b.tick()?;
         let vals = java_split(line, delim)?;
         if vals.len() != names.len() {

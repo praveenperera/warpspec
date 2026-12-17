@@ -348,9 +348,9 @@ impl<'p> Machine<'p> {
                 }
             }
             if let Some(memo) = &op.state_memo
-                && let Some((keys, v)) = memo.last.borrow().as_ref()
+                && let Some((key, v)) = memo.last.borrow().as_ref()
             {
-                live.values(keys)?;
+                live.values(&key.vars)?;
                 match v {
                     StateResult::Value(v) => live.value(v)?,
                     StateResult::Filter(xs, _) => live.values(xs.iter())?,

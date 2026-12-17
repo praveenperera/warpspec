@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use crate::list::InsertionOrder;
+use crate::order::{Order, OrderLog, Slots};
 use crate::{Budget, Dom, Items, LazySet, RecordForm, Value, cmp, eq, model_type, try_sort_by};
 use warpspec_value::{Fault, R};
 
@@ -188,21 +188,17 @@ impl LookupStrategy {
 impl<T> Items<T> {
     /// Entries already in the order `cmp` sorted them into inside this crate
     pub(crate) fn normalized_domain(entries: Vec<T>, b: Budget<'_>) -> R<Self> {
-        let items = b.items(entries)?;
-        items.0.retain_normalized_order();
-        Ok(items)
+        let n = entries.len();
+        b.entries(entries, Order::written_normalized(n))
     }
 
     /// The evidence this graph carries about its domain order
     pub fn domain_order(&self) -> DomainOrder {
-        if self.0.sort_fault().is_some() {
-            DomainOrder::Failed
-        } else if self.0.insertion_order().is_some() {
-            DomainOrder::Insertion
-        } else if self.0.tracks_order() {
-            DomainOrder::Normalized
-        } else {
-            DomainOrder::Unchecked
+        match self.order() {
+            Order::Unsortable(_) => DomainOrder::Failed,
+            Order::Written(w) if w.normalized() => DomainOrder::Normalized,
+            Order::Written(_) | Order::Observed(_) => DomainOrder::Insertion,
+            Order::Sorted | Order::Unbuilt => DomainOrder::Unchecked,
         }
     }
 }
@@ -225,17 +221,9 @@ impl<T: Clone> Items<(Value, T)> {
     pub fn insertion_graph(entries: Vec<(Value, T)>, b: Budget<'_>) -> R<Self> {
         match prepare_insertion(entries, b)? {
             PreparedGraph::Failed(kv) => Ok(kv),
-            PreparedGraph::Sorted(kv, order) => {
-                let items = b.items(kv)?;
-                let canonical = items.len() < LINEAR_SEARCH_THRESHOLD
-                    && order.is_identity()
-                    && !items.iter().any(|(k, _)| k.contains_mutable_order());
-                if canonical {
-                    items.0.retain_normalized_order();
-                } else {
-                    items.0.retain_order(order);
-                }
-                Ok(items)
+            PreparedGraph::Sorted(kv, slots) => {
+                let order = graph_order(&kv, slots);
+                b.entries(kv, order)
             }
         }
     }
@@ -255,7 +243,7 @@ impl<T: Clone> Items<(Value, T)> {
     pub fn lookup_slot(&self, key: &Value, b: Budget<'_>) -> R<Option<usize>> {
         self.lookup_strategy().find(
             self.len(),
-            self.0.insertion_order(),
+            self.order().visiting(),
             |i| Cow::Borrowed(&self[i].0),
             key,
             b,
@@ -306,8 +294,22 @@ fn directed(x: &Value, y: &Value, b: Budget<'_>) -> R<Ordering> {
     }
 }
 
+/// The order TLC holds a graph built in the order `slots` gives in: as built, unless it was
+/// built sorted, is short enough to search linearly anyway and has no key a normalization
+/// would change, when only the evidence that TLC normalized it is kept
+pub(crate) fn graph_order<T>(kv: &[(Value, T)], slots: Slots) -> Order {
+    let canonical = kv.len() < LINEAR_SEARCH_THRESHOLD
+        && slots.is_identity()
+        && !kv.iter().any(|(k, _)| k.contains_mutable_order());
+    if canonical {
+        Order::written_normalized(kv.len())
+    } else {
+        Order::written(slots)
+    }
+}
+
 pub(crate) enum PreparedGraph<T> {
-    Sorted(Vec<(Value, T)>, InsertionOrder),
+    Sorted(Vec<(Value, T)>, Slots),
     Failed(Items<(Value, T)>),
 }
 
@@ -372,11 +374,11 @@ pub(crate) fn prepare_insertion<T: Clone>(
         {
             return Err(Fault::unsupported("duplicate keys in a function snapshot"));
         }
-        let kv = b.items(entries)?;
-        kv.0.defer_sort(fault);
-        return Ok(PreparedGraph::Failed(kv));
+        return Ok(PreparedGraph::Failed(
+            b.entries(entries, Order::Unsortable(fault))?,
+        ));
     }
-    let order = InsertionOrder::invert(&indices, b)?;
+    let order = Slots::invert(&indices, b)?;
     let sorted = b.collect(indices.into_iter().map(|i| entries[i].clone()))?;
     Ok(PreparedGraph::Sorted(sorted, order))
 }
@@ -485,7 +487,7 @@ pub fn layout_sort_stops(keys: &[&Value], b: Budget<'_>) -> R<bool> {
 impl Budget<'_> {
     /// Run a speculative operation without publishing normalization to aliases
     pub(crate) fn isolated<T>(self, f: impl FnOnce(Budget<'_>) -> T) -> T {
-        let log = crate::list::OrderLog::default();
+        let log = OrderLog::default();
         log.isolated(|| f(self.with_order_log(&log)))
     }
 }
@@ -549,7 +551,7 @@ impl Value {
                     .filter(|&i| i < xs.len())),
                 (_, Some(order)) => LookupStrategy::of(xs.len(), order).find(
                     xs.len(),
-                    xs.0.insertion_order(),
+                    xs.order().visiting(),
                     |i| Cow::Owned(Value::Int(i as i64 + 1)),
                     arg,
                     b,
@@ -566,7 +568,7 @@ impl Value {
                 (Value::Str(a), _) => Ok(fs.binary_search_by(|(f, _)| f.cmp(a)).ok()),
                 (_, Some(order)) => LookupStrategy::of(fs.len(), order).find(
                     fs.len(),
-                    fs.0.insertion_order(),
+                    fs.order().visiting(),
                     |i| Cow::Owned(Value::Str(fs[i].0.clone())),
                     arg,
                     b,

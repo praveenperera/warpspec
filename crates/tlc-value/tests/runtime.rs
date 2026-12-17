@@ -1,4 +1,5 @@
 //! Operator results that depend on the TLC class, order or forcing boundary
+use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
     Budget, Dom, Interner, Items, Lazy, Normalization, Origin, RuntimeClass as Class, SetSource,
     Value, Value::Int, bags, cmp, eq, formats, member, module_argument, stdlib, tlc_ext,
@@ -623,7 +624,7 @@ fn symbolic_membership_and_fingerprint_listing() {
     let union = lazy(Lazy::Union(set(vec![lazy(Lazy::Interval(1, 2))])));
     assert_eq!(union.normalization(), Normalization::Lazy);
     assert_eq!(
-        union.clone().normalized_for_fingerprint(B).unwrap(),
+        settle_listed(union.clone(), B).unwrap().into_value(),
         set(vec![Int(1), Int(2)])
     );
     assert_eq!(union.normalization(), Normalization::Normalized);
@@ -950,6 +951,17 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
         read(vec![s("a"), s("a")]),
         Err(Fault::Unsupported(_))
     ));
+    // TLC's rows share one array of names, so normalizing the first sorts the second's
+    // names under its values: TLC reads `Rows[2].a` as the file's `b` column
+    let two = |cols| formats::csv_read(&tuple(cols), ",", Some("x,y\nu,v"), &i, B);
+    assert!(matches!(
+        two(vec![s("b"), s("a")]),
+        Err(Fault::Unsupported(m)) if m.contains("sharing one array of names")
+    ));
+    assert_eq!(
+        formats::to_json(&two(vec![s("a"), s("b")]).unwrap(), B).unwrap(),
+        r#"[{"a":"x","b":"y"},{"a":"u","b":"v"}]"#
+    );
     let attrs = formats::json_file_value(r#"{"b":"1","a":"2"}"#, "attrs", &i, B).unwrap();
     let root = Value::rec(
         vec![
@@ -1937,7 +1949,7 @@ fn literal_membership_keeps_written_order_until_an_alias_forces_it() {
         assert!(member(&m2, &alias, b).unwrap());
         assert!(member(&m1, &alias, b).unwrap());
         assert!(matches!(
-            alias.normalized_for_fingerprint(b),
+            settle_listed(alias, b),
             Err(Fault::Eval(_) | Fault::Sourced(_))
         ));
         let reverse = literal(vec![m1.clone(), m2.clone(), first]);
@@ -2292,9 +2304,8 @@ fn fingerprint_rebuild_preserves_known_record_order() {
         ],
         B,
     )
-    .unwrap()
-    .normalized_for_fingerprint(B)
     .unwrap();
+    let record = settle_listed(record, B).unwrap().into_value();
     let functions = Functions(vec![record]);
     assert_eq!(
         Value::LazyFun(LazyFunId(0))
@@ -2347,7 +2358,7 @@ fn singleton_model_updates_keep_written_order_until_fingerprinting() {
             written
         );
         assert!(!member(&f, &union, budget).unwrap());
-        let stored = union.clone().normalized_for_fingerprint(budget).unwrap();
+        let stored = settle_listed(union.clone(), budget).unwrap().into_value();
         written.sort();
         assert_eq!(stored.listed().unwrap().as_ref(), written);
         assert!(matches!(member(&f, &union, budget), Err(Fault::Sourced(_))));

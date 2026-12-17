@@ -31,6 +31,7 @@ use warpspec_sema::Atom;
 use crate::SetSource;
 use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
+use crate::order::{Order, OrderLog};
 use warpspec_value::error::{Fault, R, TlcError};
 use warpspec_value::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
 use warpspec_value::text::write_str_lit;
@@ -118,7 +119,7 @@ pub trait LazyEval {
 /// Time and set-size limits checked while building, listing and sorting large sets
 #[derive(Clone, Copy)]
 pub struct Budget<'a> {
-    pub(crate) order_log: Option<&'a crate::list::OrderLog>,
+    pub(crate) order_log: Option<&'a OrderLog>,
     pub(crate) immutable_order: bool,
     cutoff: Option<&'a Cutoff>,
     ticks: Option<&'a Cell<u32>>,
@@ -156,7 +157,7 @@ enum SizeCheck {
 
 impl<'a> Budget<'a> {
     /// Track insertion order changes in the current evaluation
-    pub(crate) fn with_order_log(mut self, log: &'a crate::list::OrderLog) -> Self {
+    pub(crate) fn with_order_log(mut self, log: &'a OrderLog) -> Self {
         self.order_log = Some(log);
         self
     }
@@ -366,7 +367,8 @@ impl<'a> Budget<'a> {
         Ok(v)
     }
 
-    /// `xs` as the entries a value holds, which copies them: the copy is admitted as
+    /// `xs` as the members of a set, or the entries of a value TLC holds sorted
+    /// ([`Order::Sorted`]), which copies them: the copy is admitted as
     /// [`Budget::push`] admits a growth (including the `List` header) and fails cleanly on OOM.
     pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
         let len = xs.len();
@@ -375,6 +377,28 @@ impl<'a> Budget<'a> {
         let list = List::try_from_vec(xs).ok_or_else(|| self.failed::<T>(len))?;
         self.record_growth(bytes);
         Ok(Items(list))
+    }
+
+    /// `xs` as the entries of a record, sequence or function TLC holds in `order`, admitted
+    /// as [`Budget::items`] admits them
+    pub fn entries<T>(&self, xs: Vec<T>, order: Order) -> R<Items<T>> {
+        Ok(Items(self.items(xs)?.0.with_order(order)))
+    }
+
+    /// A copy of `xs` as the entries of a record, sequence or function TLC holds in `order`
+    pub fn entries_of<T: Clone>(&self, xs: &[T], order: Order) -> R<Items<T>> {
+        Ok(Items(self.items_of(xs)?.0.with_order(order)))
+    }
+
+    /// The `n` entries `xs` yields as those of a record, sequence or function TLC holds in
+    /// `order`, admitted as [`Budget::items_from`] admits them
+    pub fn entries_from<T>(
+        &self,
+        n: usize,
+        xs: impl Iterator<Item = T>,
+        order: Order,
+    ) -> R<Items<T>> {
+        Ok(Items(self.items_from(n, xs)?.0.with_order(order)))
     }
 
     /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
@@ -519,36 +543,23 @@ impl<T: fmt::Debug> fmt::Debug for Items<T> {
         let mut items = f.debug_tuple("Items");
         if compact {
             // staged recursion keys must distinguish two visits to the same graph
-            items
-                .field(&self.domain_order())
-                .field(&self.0.insertion_order());
+            items.field(&self.domain_order()).field(self.order());
         }
         items.field(&self.0).finish()
     }
 }
 
 impl<T> Items<T> {
-    /// Copy entries with an unchanged domain, keeping the domain and independent normalization state
+    /// Copy entries with an unchanged domain, in the order these are held in with a
+    /// normalization state of their own (see [`Order::copied`])
     pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
         assert_eq!(self.len(), entries.len());
-        let updated = b.items(entries)?;
-        self.0.copy_order_to(&updated.0, b)?;
-        Ok(updated)
+        b.entries(entries, self.order().copied())
     }
+
     /// Whether the trace supplied the order of these entries after normalization
     pub fn has_observed_order(&self) -> bool {
-        self.0.has_observed_order()
-    }
-
-    /// Iterate in TLC snapshot order without normalizing the shared entries
-    pub fn snapshot_iter(&self) -> impl ExactSizeIterator<Item = &T> {
-        self.snapshot_slots().map(move |i| &self[i])
-    }
-
-    /// The storage positions of the entries in TLC snapshot order
-    pub fn snapshot_slots(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
-        let order = self.0.insertion_order();
-        (0..self.len()).map(move |i| order.map_or(i, |slots| slots[i]))
+        self.order().is_observed()
     }
 
     /// No entries
@@ -828,7 +839,7 @@ impl LazySet {
     }
 
     // normalization changes the representation of the same TLC object
-    fn normalized(&self, set: Lazy) -> Self {
+    pub(crate) fn normalized(&self, set: Lazy) -> Self {
         Self(Rc::new(LazyObject {
             order: self.0.order.clone(),
             set,
@@ -1438,22 +1449,6 @@ impl Value {
         Ok(self)
     }
 
-    /// Lists and normalizes any lazy sets or lazy functions in `self` for fingerprinting,
-    /// raising TLC's exact `Fault::Eval` errors (such as non-enumerable sets or 32-bit
-    /// powerset overflow) when TLC's `fingerPrint()` fails
-    pub fn normalized_for_fingerprint(mut self, budget: Budget<'_>) -> R<Value> {
-        normalize_for_fingerprint(&mut self, budget)?;
-        Ok(self)
-    }
-
-    /// The value with every record, sequence and function it holds in TLC's normalized order
-    /// for good, as `deepNormalize()` leaves a state TLC fingerprints under a VIEW. Lazy sets
-    /// stay lazy, since only the VIEW's value is fingerprinted
-    pub fn settled_order(mut self, budget: Budget<'_>) -> R<Value> {
-        settle_order(&mut self, budget)?;
-        Ok(self)
-    }
-
     /// The members of a listed set: a set enumeration, or a set TLC holds lazily that the
     /// interpreter listed to keep inside a value or state, which equals its listing
     pub fn listed(&self) -> Option<&Items<Value>> {
@@ -1657,7 +1652,7 @@ impl Value {
                         .all(|(n, _)| warpspec_value::text::is_name(n.as_str())) =>
             {
                 out.push('[');
-                for (i, (n, v)) in fs.snapshot_iter().enumerate() {
+                for (i, (n, v)) in crate::order::fields_in_tlc_order(fs).enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -1671,7 +1666,7 @@ impl Value {
             }
             Value::Rec(fs, _) => {
                 out.push('(');
-                for (i, (n, v)) in fs.snapshot_iter().enumerate() {
+                for (i, (n, v)) in crate::order::fields_in_tlc_order(fs).enumerate() {
                     if i > 0 {
                         out.push_str(" @@ ");
                     }
@@ -1713,14 +1708,7 @@ impl Value {
             }
             Value::LazyFun(id) => match mode {
                 Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
-                    Ok(v) => {
-                        if has_unknown_record_order(&v) {
-                            return Err(Fault::unsupported(
-                                "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
-                            ));
-                        }
-                        v.write_as(out, Writing::Strict(budget))?
-                    }
+                    Ok(v) => v.write_as(out, Writing::Strict(budget))?,
                     Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
                     Err(_) => {
                         return Err(Fault::unsupported(
@@ -2098,7 +2086,7 @@ impl Part for (Value, Value) {
 }
 
 /// The interval length for resource limits, saturated for the full signed range
-fn interval_len(a: i64, b: i64) -> u64 {
+pub(crate) fn interval_len(a: i64, b: i64) -> u64 {
     if b < a {
         0
     } else {
@@ -3332,14 +3320,7 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
             listed(out)
         }
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
-            Ok(v) => {
-                if has_unknown_record_order(&v) {
-                    return Err(Fault::unsupported(
-                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
-                    ));
-                }
-                v.write_as(out, Writing::Strict(budget))
-            }
+            Ok(v) => v.write_as(out, Writing::Strict(budget)),
             Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => Err(f),
             Err(_) => Err(Fault::unsupported(
                 "ToString of an infinite lazy filter, which TLC writes in its AST form",
@@ -4040,8 +4021,19 @@ pub fn try_sort_by<T>(
 }
 
 /// A function's canonical form from its graph sorted by key, keys distinct, its domain in
-/// form `dom`, which is kept as an interval only when the keys are consecutive integers
+/// form `dom`, which is kept as an interval only when the keys are consecutive integers. TLC
+/// holds it sorted, or unbuilt where `dom` says so
 pub fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Value> {
+    fun_in_order(kv, dom, Order::Sorted, budget)
+}
+
+/// [`fun_sorted`] of a graph TLC holds in `order`
+pub(crate) fn fun_in_order(
+    kv: Vec<(Value, Value)>,
+    dom: Dom,
+    order: Order,
+    budget: Budget<'_>,
+) -> R<Value> {
     // an empty function keeps the form it was built in, as `DOMAIN` gives TLC's: the
     // interval it was built on, the empty set it lists, or the set it holds unbuilt
     if kv.is_empty() {
@@ -4056,21 +4048,24 @@ pub fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Va
     let n = kv.len();
     if consecutive_from(1) {
         return Ok(Value::Seq(
-            budget.items_from(n, kv.into_iter().map(|(_, v)| v))?,
+            budget.entries_from(n, kv.into_iter().map(|(_, v)| v), order)?,
             dom,
         ));
     }
     if kv.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
-        let fields = budget.items_from(
+        // a function on strings keeps its unbuilt domain in its order, as it has no `Dom`
+        let order = match (dom, order) {
+            (Dom::Unbuilt, Order::Sorted) => Order::Unbuilt,
+            (_, order) => order,
+        };
+        let fields = budget.entries_from(
             n,
             kv.into_iter().map(|(k, v)| match k {
                 Value::Str(a) => (a, v),
                 _ => unreachable!("every key is a string"),
             }),
+            order,
         )?;
-        if dom == Dom::Unbuilt {
-            fields.0.retain_unbuilt()
-        }
         return Ok(Value::Rec(fields, RecordForm::Function));
     }
     let dom = match (dom, &kv[0].0) {
@@ -4078,7 +4073,7 @@ pub fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Va
         (Dom::Unbuilt, _) => Dom::Unbuilt,
         _ => Dom::Listed,
     };
-    Ok(Value::Fun(budget.items(kv)?, dom))
+    Ok(Value::Fun(budget.entries(kv, order)?, dom))
 }
 
 /// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval
@@ -4258,224 +4253,6 @@ fn definitely_non_enumerable_union(s: &Value, budget: Budget<'_>) -> R<bool> {
     }
 }
 
-/// Keeps `source`'s evidence of a known order on the container `built` rebuilt from it
-fn settle_built<U>(built: &Value, source: &crate::list::List<U>) {
-    match built {
-        Value::Seq(xs, _) | Value::Set(xs) => xs.0.settle_from(source),
-        Value::Rec(fs, _) => fs.0.settle_from(source),
-        Value::Fun(kv, _) => kv.0.settle_from(source),
-        _ => {}
-    }
-}
-
-/// Normalizes the order of every record, sequence and function in `v` for good, as TLC's
-/// `deepNormalize()` does, leaving lazy sets and functions as they are
-fn settle_order(v: &mut Value, budget: Budget<'_>) -> R<()> {
-    if !v.contains_mutable_order() {
-        return Ok(());
-    }
-    v.normalize_order_in(budget)?;
-    match v {
-        Value::Set(xs) => {
-            let mut out = budget.vec_of(xs)?;
-            for x in &mut out {
-                budget.tick()?;
-                settle_order(x, budget)?;
-            }
-            *v = Value::set_unsized(out, budget, false)?;
-        }
-        Value::Seq(xs, dom) => {
-            let dom = *dom;
-            let mut out = budget.vec_of(xs)?;
-            for x in &mut out {
-                budget.tick()?;
-                settle_order(x, budget)?;
-            }
-            let items = budget.items(out)?;
-            items.0.settle_from(&xs.0);
-            *v = Value::Seq(items, dom);
-        }
-        Value::Rec(fs, form) => {
-            let mut out = budget.vec_of(fs)?;
-            for (_, x) in &mut out {
-                budget.tick()?;
-                settle_order(x, budget)?;
-            }
-            let fields = budget.items(out)?;
-            fields.0.settle_from(&fs.0);
-            *v = Value::Rec(fields, *form);
-        }
-        Value::Fun(kv, dom) => {
-            let dom = *dom;
-            let mut out = budget.vec_of(kv)?;
-            for (k, x) in &mut out {
-                budget.tick()?;
-                settle_order(k, budget)?;
-                settle_order(x, budget)?;
-            }
-            let items = budget.items(out)?;
-            items.0.settle_from(&kv.0);
-            *v = Value::Fun(items, dom);
-        }
-        // a lazy value keeps the containers it holds until something lists it
-        Value::Bool(_)
-        | Value::Int(_)
-        | Value::Str(_)
-        | Value::Model(_)
-        | Value::LazyFun(_)
-        | Value::Lazy(_) => {}
-    }
-    Ok(())
-}
-
-/// Normalizes `v` in place for TLC state/VIEW fingerprinting: recursively lists lazy sets
-/// and materializes lazy functions, raising TLC's exact `Fault::Eval` errors when TLC's
-/// `fingerPrint()` fails (infinite/non-enumerable values, 32-bit powerset overflow, etc.)
-fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
-    // decided before the order is marked normalized, which hides the insertion order a
-    // later speculative comparison could still restore
-    let needs = v.needs_fingerprint_norm();
-    v.normalize_order_in(budget)?;
-    if !needs {
-        return Ok(());
-    }
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
-        Value::Set(xs) => {
-            let mut out = budget.vec_of(xs)?;
-            for x in &mut out {
-                budget.tick()?;
-                normalize_for_fingerprint(x, budget)?;
-            }
-            *v = Value::set_unsized(out, budget, false)?;
-            Ok(())
-        }
-        Value::Seq(xs, dom) => {
-            let dom = *dom;
-            let mut out = budget.vec_of(xs)?;
-            for x in &mut out {
-                budget.tick()?;
-                normalize_for_fingerprint(x, budget)?;
-            }
-            let items = budget.items(out)?;
-            items.0.settle_from(&xs.0);
-            *v = Value::Seq(items, dom);
-            Ok(())
-        }
-        Value::Rec(fs, form) => {
-            let mut out = budget.vec_of(fs)?;
-            for (_, x) in &mut out {
-                budget.tick()?;
-                normalize_for_fingerprint(x, budget)?;
-            }
-            let fields = budget.items(out)?;
-            if fs.0.unbuilt() {
-                fields.0.retain_unbuilt()
-            } else if fs.0.tracks_order() {
-                fields.0.retain_normalized_order();
-            }
-            *v = Value::Rec(fields, *form);
-            Ok(())
-        }
-        Value::Fun(kv, dom) => {
-            let dom = *dom;
-            let mut out = budget.vec_of(kv)?;
-            for (k, x) in &mut out {
-                budget.tick()?;
-                normalize_for_fingerprint(k, budget)?;
-                normalize_for_fingerprint(x, budget)?;
-            }
-            unsorted(
-                try_sort_by(&mut out, budget, |a, b| cmp(&a.0, &b.0, budget)),
-                "a function's keys",
-            )?;
-            let built = fun_sorted(out, dom, budget)?;
-            settle_built(&built, &kv.0);
-            *v = built;
-            Ok(())
-        }
-        Value::LazyFun(id) => {
-            let mut built = budget.lazy_eval()?.fun_materialize(*id)?;
-            normalize_for_fingerprint(&mut built, budget)?;
-            *v = built;
-            Ok(())
-        }
-        Value::Lazy(l) => {
-            let l = l.clone();
-            match &*l {
-                Lazy::Interval(a, b) => {
-                    let n = interval_len(*a, *b);
-                    if n > LIST_LIMIT {
-                        return Err(Fault::unsupported(format!(
-                            "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
-                        )));
-                    }
-                    return Ok(());
-                }
-                Lazy::Held(xs, held) => {
-                    l.list_permutations(budget);
-                    let mut out = budget.vec_of(xs)?;
-                    let held = held.clone();
-                    for x in &mut out {
-                        budget.tick()?;
-                        normalize_for_fingerprint(x, budget)?;
-                    }
-                    *v = Value::Lazy(l.normalized(Lazy::Held(budget.items(out)?, held)));
-                    return Ok(());
-                }
-                Lazy::Unreduced(_, _, Origin::Enum) => {
-                    *v = Listing::ValueOperation.list(&l, budget)?;
-                    return normalize_for_fingerprint(v, budget);
-                }
-                Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
-                // TLC's UserValue inherits Value.fingerPrint which fails immediately
-                Lazy::Any => return Err(Fault::eval("cannot fingerprint ANY")),
-                Lazy::Perms(_) => {}
-                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
-                    return Err(Fault::eval(format!(
-                        "TLC has found a state in which the value of a variable contains {v}"
-                    )));
-                }
-                Lazy::Filter(id) => {
-                    let mut listed = budget.lazy_eval()?.filter_materialize(*id)?;
-                    normalize_for_fingerprint(&mut listed, budget)?;
-                    let Value::Set(xs) = listed else {
-                        unreachable!("a lazy filter lists to a set");
-                    };
-                    let held = v.clone();
-                    *v = Value::Lazy(l.normalized(Lazy::Held(xs, held)));
-                    return Ok(());
-                }
-                // TLC's SubsetValue.toSetEnum allocates `new ValueVec(this.size())` first,
-                // raising a 32-bit overflow error when the base has >= 31 elements or is
-                // non-enumerable
-                Lazy::Subset(_) => {
-                    let _ = tlc_size(v, budget)?;
-                }
-                _ => {
-                    if definitely_non_enumerable(v, budget)? {
-                        return Err(Fault::eval(format!(
-                            "Attempted to enumerate {v}, which is not enumerable"
-                        )));
-                    }
-                }
-            }
-            let mut listed = Listing::ValueOperation.list(&l, budget)?;
-            mark_union_listed(v);
-            normalize_for_fingerprint(&mut listed, budget)?;
-            let Value::Set(xs) = listed else {
-                unreachable!("a lazy set lists to a set");
-            };
-            // Held unions (`Origin::Union` and `Lazy::Cup` with repeats/unsorted order) stay
-            // valid for storage, equality, and membership; `Members::of` enforces the walk-order
-            // check only if the held set is later walked
-            let held = v.clone();
-            *v = Value::Lazy(l.normalized(Lazy::Held(xs, held)));
-            Ok(())
-        }
-    }
-}
-
 /// The refusal of walking or keeping `v`, a lazy `UNION` whose walk has repeats or is out of
 /// order: TLC walks a `UnionValue` member by member until it converts it in place to its
 /// sorted listing, after which a walk follows the listing, and the interpreter does not
@@ -4496,44 +4273,6 @@ pub fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-/// Whether a multi-field record occurs anywhere in the stored value
-pub fn holds_multi_field_record(v: &Value) -> bool {
-    any_record(v, |fs| fs.len() > 1)
-}
-
-/// Whether a multi-field record lost its construction order
-pub fn has_unknown_record_order(v: &Value) -> bool {
-    any_record(v, |fs| fs.len() > 1 && !fs.0.tracks_order())
-}
-
-fn any_record(v: &Value, test: fn(&Items<(Atom, Value)>) -> bool) -> bool {
-    let visit = |child: &Value| any_record(child, test);
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
-            false
-        }
-        Value::Rec(fs, _) => test(fs) || fs.iter().any(|(_, x)| visit(x)),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(visit),
-        Value::Fun(kv, _) => kv.iter().any(|(k, x)| visit(k) || visit(x)),
-        Value::Lazy(l) => match &**l {
-            Lazy::Any => false,
-            Lazy::Perms(base) => visit(base),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
-            // TLC sorts a record set's fields as it builds it (`SetOfRcdsValue`) and lists
-            // its members normalized
-            Lazy::RecSet(fs) => fs.iter().any(|(_, x)| visit(x)),
-            Lazy::Subset(x) | Lazy::Seq(x) | Lazy::Union(x) => visit(x),
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                visit(a) || visit(b)
-            }
-            Lazy::Product(xs) => xs.iter().any(visit),
-            Lazy::Unreduced(xs, ..) => xs.iter().any(visit),
-            Lazy::Held(xs, held) => xs.iter().any(visit) || visit(held),
-            Lazy::FailedFilter(base, passed, _) => visit(base) || passed.iter().any(visit),
-        },
     }
 }
 
@@ -4723,7 +4462,7 @@ pub fn failed_filter_error(v: &Value) -> Option<Fault> {
 
 /// Marks a union as converted and cached in place after TLC calls
 /// `convertAndCache` (equality, ordering, sizing, or fingerprinting)
-fn mark_union_listed(v: &Value) {
+pub(crate) fn mark_union_listed(v: &Value) {
     if let Value::Lazy(l) = v
         && let Some(listed) = l.union_listing()
     {
@@ -4885,7 +4624,7 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
 
 /// `r`, sorting `what`, which TLC sorts only when it must, searching a set it built in the
 /// order written until then: a comparison that fails sorting may be one TLC never makes
-fn unsorted(r: R<()>, what: &str) -> R<()> {
+pub(crate) fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
         Fault::Eval(why)
         | Fault::Method(why)
@@ -4944,14 +4683,14 @@ pub fn materialize(l: &Lazy, budget: Budget<'_>) -> R<Value> {
 }
 
 #[derive(Clone, Copy)]
-enum Listing {
+pub(crate) enum Listing {
     Elements,
     Normalized,
     ValueOperation,
 }
 
 impl Listing {
-    fn list(self, l: &LazySet, budget: Budget<'_>) -> R<Value> {
+    pub(crate) fn list(self, l: &LazySet, budget: Budget<'_>) -> R<Value> {
         // SetEnumValue.elements normalizes inside its own handler. In
         // particular UNION must open its outer enumeration before walking it
         if let Lazy::Unreduced(xs, Walk::Elements, Origin::Enum) = &**l {
@@ -6441,8 +6180,8 @@ mod tests {
     #[test]
     fn a_fingerprinted_powerset_keeps_tlcs_display_threshold() {
         for n in [6, 7] {
-            let mut v = Value::Lazy(LazySet::new(Lazy::Subset(interval(1, n))));
-            normalize_for_fingerprint(&mut v, B).unwrap();
+            let v = Value::Lazy(LazySet::new(Lazy::Subset(interval(1, n))));
+            let v = crate::order::settle_listed(v, B).unwrap().into_value();
             if n == 6 {
                 assert_eq!(v.to_json().as_array().unwrap().len(), 64);
             } else {

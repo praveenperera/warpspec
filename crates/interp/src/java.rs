@@ -29,7 +29,6 @@ use crate::eval::{
 use crate::execution::{Context, Counterexample, Final, TraceBinding};
 use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
-use crate::load::RecordOrder;
 use crate::value::{Atom, Budget, Dom, Items, Value, fun_sorted};
 use crate::{cbor, formats};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSlot, PathEl};
@@ -247,28 +246,6 @@ impl<'p> Machine<'p> {
         if op.id().environment_init() == Some(EnvironmentInit::AfterArguments) {
             self.initialize_io_utils()?;
         }
-        match (op, vals.as_slice()) {
-            (
-                JavaNative::ToJson
-                | JavaNative::ToJsonArray
-                | JavaNative::ToJsonObject
-                | JavaNative::JsonSerialize
-                | JavaNative::NdJsonSerialize,
-                vs,
-            ) => vs
-                .iter()
-                .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
-            (JavaNative::CsvWrite, [_, v, _]) | (JavaNative::CsvWriteRecord, [v, ..])
-                if v.has_opaque_lazy() || crate::value::holds_record_key(v) =>
-            {
-                self.record_order_holds(&op.name(), v)?;
-            }
-            (JavaNative::IoEnvExec | JavaNative::IoEnvExecTemplate, [Value::Rec(vars, _), ..]) => {
-                vars.iter()
-                    .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?
-            }
-            _ => {}
-        }
         let i = &self.prog.interner;
         let budget = self.budget();
         let str_of = |s: &str| Value::Str(i.atom(s));
@@ -392,10 +369,7 @@ impl<'p> Machine<'p> {
                 let made = |child: &str| {
                     i.atom(child);
                 };
-                let check = |v: &Value| self.record_order_holds("SVG!SVGElemToString", v);
-                Ok(str_of(&formats::svg_elem_checked(
-                    e, budget, &check, &made,
-                )?))
+                Ok(str_of(&formats::svg_elem_made(e, budget, &made)?))
             }
             (JavaNative::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
@@ -480,7 +454,13 @@ impl<'p> Machine<'p> {
                     Context::Running => {}
                 }
                 if let Some(prefix) = self.trace_prefix.borrow().clone() {
-                    return Ok(Value::tuple(budget.items(prefix)?));
+                    // TLC builds each state's record afresh on every call, so no comparison
+                    // made on an earlier call has normalized the one this call shows
+                    let fresh = prefix
+                        .iter()
+                        .map(|rec| self.fresh_state_record(rec))
+                        .collect::<R<Vec<Value>>>()?;
+                    return Ok(Value::tuple(budget.items(fresh)?));
                 }
                 // Inside Init once all state variables are assigned, TLC exposes the 1-state
                 // prefix `<<[v1 |-> ..., ...]>>`.
@@ -513,10 +493,10 @@ impl<'p> Machine<'p> {
                 | Context::Postcondition(Final {
                     counterexample: Counterexample::Empty,
                     ..
-                }) => Value::rec(
+                }) => Value::insertion_record(
                     vec![
-                        (i.atom("state"), Value::empty_set()),
                         (i.atom("action"), Value::empty_set()),
+                        (i.atom("state"), Value::empty_set()),
                     ],
                     budget,
                 ),
@@ -526,13 +506,13 @@ impl<'p> Machine<'p> {
                     ..
                 }) if states.len() == 1 => {
                     let state = Value::tuple(budget.items(vec![Value::Int(1), states[0].clone()])?);
-                    Value::rec(
+                    Value::insertion_record(
                         vec![
+                            (i.atom("action"), Value::empty_set()),
                             (
                                 i.atom("state"),
                                 Value::set_sorted(Items::small(vec![state])),
                             ),
-                            (i.atom("action"), Value::empty_set()),
                         ],
                         budget,
                     )
@@ -783,6 +763,8 @@ impl<'p> Machine<'p> {
         let Value::Rec(fs, _) = p else {
             return decline("no record");
         };
+        // the Java normalizes its argument in place before reading it
+        p.normalize_order_in(self.budget())?;
         let i = &self.prog.interner;
         let (Some(den), Some(num)) = (i.get("den"), i.get("num")) else {
             return decline("a record without den and num");
@@ -803,7 +785,8 @@ impl<'p> Machine<'p> {
             return decline("whose gcd Java cannot divide by or hold");
         }
         let g = gcd as i64;
-        Value::rec(
+        // the Java builds the result unnormalized, den before num
+        Value::insertion_record(
             vec![(den, Value::Int(d / g)), (num, Value::Int(n / g))],
             self.budget(),
         )
@@ -1374,8 +1357,10 @@ impl<'p> Machine<'p> {
                 ))),
             })
             .collect::<R<Vec<Atom>>>()?;
+        let lines = formats::java_lines(&text);
+        formats::csv_names_shared(&names, lines.len())?;
         let mut out = Vec::new();
-        for line in formats::java_lines(&text) {
+        for line in lines {
             let vals = formats::java_split(line, delim)?;
             // TLC's Java pairs the names and the values as given, which leaves a record it
             // cannot use when their counts differ
@@ -1387,14 +1372,18 @@ impl<'p> Machine<'p> {
                 )));
             }
             let i = &self.prog.interner;
-            out.push(Value::rec(
-                names
-                    .iter()
-                    .cloned()
-                    .zip(vals.iter().map(|v| Value::Str(i.atom(v))))
-                    .collect(),
-                self.budget(),
-            )?);
+            out.push(if names.is_empty() {
+                Value::empty_seq()
+            } else {
+                Value::insertion_record(
+                    names
+                        .iter()
+                        .cloned()
+                        .zip(vals.iter().map(|v| Value::Str(i.atom(v))))
+                        .collect(),
+                    self.budget(),
+                )?
+            });
         }
         Value::seq(out, self.budget())
     }
@@ -1455,12 +1444,36 @@ impl<'p> Machine<'p> {
         )
     }
 
-    /// The record IOUtils' process and serialization operators give, its fields in TLC's
-    /// order of their names; [`Machine::java`] refuses it whole where that order is not the
-    /// Java's
+    /// The state record `rec` of the trace rebuilt as a new record, unnormalized in the
+    /// variables' order as TLC builds it
+    fn fresh_state_record(&self, rec: &Value) -> R<Value> {
+        let Value::Rec(fs, _) = rec else {
+            return Ok(rec.clone());
+        };
+        let i = &self.prog.interner;
+        let vals = self
+            .prog
+            .hir
+            .vars
+            .iter()
+            .map(|name| {
+                let a = i.atom(name);
+                fs.iter()
+                    .find(|(k, _)| *k == a)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| Fault::eval(format!("a trace state without {name}")))
+            })
+            .collect::<R<Vec<Value>>>()?;
+        self.state_record(&vals)
+    }
+
+    /// The record IOUtils' process and serialization operators give, its fields in the Java's
+    /// order; [`Machine::java`] refuses it whole where that order is not TLC's order of their
+    /// names, as every such record shares the Java's one array of names, which normalizing
+    /// any of them would reorder under the others
     fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
-        Value::rec(
+        Value::insertion_record(
             vec![
                 (i.atom("exitValue"), Value::Int(exit)),
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
@@ -1471,9 +1484,9 @@ impl<'p> Machine<'p> {
     }
 
     /// Refuses `op`'s result record taken whole where TLC's order of the names `exitValue`,
-    /// `stdout`, `stderr` is not the Java's. The Java builds the record unnormalized, so
-    /// ToString and the JSON and CSV writers show the Java's order, while Print, equality and
-    /// a state normalize it; tier 0 holds only the normalized one
+    /// `stdout`, `stderr` is not the Java's. Every such record shares one static array of
+    /// those names, which normalizing any of them sorts in place under all the others, whose
+    /// values then pair with the wrong names
     fn result_order(&self, op: JavaNative) -> R<()> {
         let i = &self.prog.interner;
         let names = [i.atom("exitValue"), i.atom("stdout"), i.atom("stderr")];
@@ -1484,21 +1497,6 @@ impl<'p> Machine<'p> {
             "{}'s result record taken whole, which TLC holds with its fields in the Java's order exitValue, stdout, stderr, unlike its order of those names here (reading one field is computed)",
             op.name()
         )))
-    }
-
-    /// Refuses `what` of `v` where `v` holds a record TLC may print in the order it was
-    /// built, unlike tier 0
-    pub(crate) fn record_order_holds(&self, what: &str, v: &Value) -> R<()> {
-        match &self.prog.record_order {
-            RecordOrder::MayDiffer(why)
-                if crate::value::holds_multi_field_record(v) || v.has_opaque_lazy() =>
-            {
-                Err(Fault::unsupported(format!(
-                    "{what} of a record, which TLC writes with its fields in the order it was built where nothing normalized it, while the interpreter holds only TLC's order of their names; this spec has {why}"
-                )))
-            }
-            _ => Ok(()),
-        }
     }
 
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted

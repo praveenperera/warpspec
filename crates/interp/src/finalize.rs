@@ -24,6 +24,7 @@ use warpspec_abi::finalization::{
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::OpId;
 use warpspec_sema::plan::CfgOp;
+use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
 
 use warpspec_abi::check_order::CheckMode;
@@ -410,9 +411,10 @@ impl Finalizers {
         states: &[List<Value>],
     ) -> R<DisplayRow> {
         let shown = match self.alias_row(m, request, states)? {
-            WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => {
-                show_record(m.prog, &fields.snapshot_iter().cloned().collect::<Vec<_>>())?
-            }
+            WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
+                m.prog,
+                &fields_in_tlc_order(&fields).cloned().collect::<Vec<_>>(),
+            )?,
             // TLC shows any other value as the state itself (`IValue.toState` gives none),
             // which is refused rather than guessed
             WitnessValue::Row(AliasRow::Shown(_)) => {

@@ -5191,3 +5191,40 @@ Next == x' = x
         );
     }
 }
+
+/// A VIEW reads `ToString(r)` of records the workers send over the wire: written in either
+/// order, each successor's record is normalized once it is a state, so both views agree and
+/// TLC finds 128 distinct states (TLC 2026.11.28: 256 generated, 128 distinct)
+#[test]
+fn a_view_of_records_from_parallel_workers_counts_as_tlc() {
+    let tla = r#"---- MODULE ViewRecPar ----
+EXTENDS TLC, Naturals
+Ord == [a |-> 0, b |-> 0]
+VARIABLES i, j, r
+Init == i \in 1..64 /\ j = 0 /\ r = [a |-> 0, b |-> 0]
+Next == \/ j = 0 /\ j' = 1 /\ i' = i /\ (r' = [b |-> 2, a |-> 1] \/ r' = [a |-> 1, b |-> 2])
+        \/ j = 1 /\ UNCHANGED <<i, j, r>>
+V == <<i, j, ToString(r)>>
+====
+"#;
+    for workers in [1, 4] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_temp(
+            "ViewRecPar",
+            tla,
+            "INIT Init\nNEXT Next\nVIEW V\n",
+            &opts,
+            Limits::default(),
+        )
+        .expect("ViewRecPar checks");
+        assert_eq!(r.verdict, Verdict::Passed, "workers {workers}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct),
+            (256, 128),
+            "workers {workers}"
+        );
+    }
+}

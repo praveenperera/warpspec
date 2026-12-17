@@ -227,7 +227,8 @@ impl Machine<'_> {
         let budget = self.budget();
         let mut set = Vec::with_capacity(entries.len());
         for e in entries {
-            let loc = Value::rec(
+            // the Java builds both records unnormalized, in these orders
+            let loc = Value::insertion_record(
                 vec![
                     (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
                     (
@@ -240,7 +241,7 @@ impl Machine<'_> {
                 ],
                 budget,
             )?;
-            let rec = Value::rec(
+            let rec = Value::insertion_record(
                 vec![
                     (i.atom("name"), Value::Str(i.atom(&e.name))),
                     (i.atom("location"), loc),
@@ -450,18 +451,19 @@ impl Machine<'_> {
             "temporals",
             "invariants",
             "impliedinits",
-            "impliedactions",
             "impliedtemporals",
             "variables",
             "actionconstraints",
             "constraints",
+            "impliedactions",
         ];
         let i = &self.prog.interner;
         let mut pairs = Vec::with_capacity(FIELDS.len());
         for &name in FIELDS {
             pairs.push((i.atom(name), self.spec_field(name)?));
         }
-        Value::rec(pairs, self.budget())
+        // the Java builds the record unnormalized, in this order
+        Value::insertion_record(pairs, self.budget())
     }
 
     /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
@@ -1223,11 +1225,6 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::ToString => {
                 let v = ev(0)?;
-                if warpspec_tlc_value::val::has_unknown_record_order(&v) {
-                    return Err(Fault::unsupported(
-                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
-                    ));
-                }
                 Ok(Value::Str(
                     self.prog.interner.atom(&v.to_tla_string(self.budget())?),
                 ))
