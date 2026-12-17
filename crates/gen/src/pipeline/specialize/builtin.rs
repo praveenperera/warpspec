@@ -3,14 +3,17 @@
 //! makes (a zero divisor, an overflow past 32 bits, `Head` of `<<>>`), and the TLC module's
 //! effects as ordered [`CoreEffect`]s
 //!
-//! Integer division, remainder, exponentiation and negation have no operator in
-//! `canon::ops`, which builds values; they are computed here on TLC's 32-bit integers with the
-//! errors TLC's Naturals and Integers overrides raise
+//! Integer division, remainder and exponentiation have no operator in `canon::ops`, which
+//! builds values: on known operands `warpspec_value::integer` computes them, so the value and
+//! TLC's error text (with its operands) come from the one owner the interpreter also uses. On
+//! operands known only at run time the check's label names the error for diagnostics
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{CanonValue, Node, OpError, Read, Reader, ops, to_tlc_string};
+use warpspec_value::integer::{self, Division};
+use warpspec_value::{Fault, FaultClass};
 
 use super::env::Env;
 use super::value::{members, static_int};
@@ -238,7 +241,11 @@ impl<'a> Spec<'a> {
                         Node::Str(s) => Reader.str_text(s).to_owned(),
                         _ => to_tlc_string(&Reader, c),
                     },
-                    CoreVal::Dynamic(..) => "Assertion failed".to_owned(),
+                    // the message TLC prints is the value, which no check label can hold
+                    CoreVal::Dynamic(..) if self.static_bool(&ok) != Some(true) => {
+                        return unsupported("an Assert whose message is known only at run time");
+                    }
+                    CoreVal::Dynamic(..) => return Ok(self.bool(true)),
                 };
                 self.check(ok, FaultCause::AssertFalse, msg, id)?;
                 Ok(self.bool(true))
@@ -481,40 +488,34 @@ impl<'a> Spec<'a> {
     fn divide(&mut self, b: BuiltinId, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let x = self.integer(x, id)?;
         let y = self.integer(y, id)?;
-        let div = b == BuiltinId::Div;
-        let msg = if div {
-            "The second argument of \\div is 0"
+        let div = if b == BuiltinId::Div {
+            Division::Quotient
         } else {
-            "The second argument of % should be a positive number"
+            Division::Modulo
         };
         if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {
-            if (div && q == 0) || (!div && q <= 0) {
-                return self.fail(FaultCause::ModuleError, msg.into(), id);
-            }
-            let (p, q) = (i64::from(p), i64::from(q));
-            let r = if div {
-                floor_div(p, q)
-            } else {
-                p.rem_euclid(q)
-            };
-            return match i32::try_from(r) {
-                Ok(r) => Ok(CoreVal::Static(self.tree.int(r))),
-                Err(_) => self.fail(
-                    FaultCause::ModuleError,
-                    "Overflow: TLC's integers are 32-bit".into(),
-                    id,
-                ),
-            };
+            return self.integer_result(div.eval(i64::from(p), i64::from(q)), id);
         }
+        let (cmp, label) = match div {
+            Division::Quotient => (CoreBinOp::Ne, "the second argument of \\div is 0"),
+            Division::Modulo => (CoreBinOp::Gt, "the second argument of % is not positive"),
+        };
         let zero = CoreVal::Static(self.tree.int(0));
-        let cmp = if div { CoreBinOp::Ne } else { CoreBinOp::Gt };
         let ok = self
             .b
             .bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
-        self.check(ok, FaultCause::ModuleError, msg.into(), id)?;
-        let op = if div { CoreBinOp::Div } else { CoreBinOp::Mod };
-        let r = self.b.bind(CoreExpr::Binary(op, x, y), Sort::Int);
-        if div { self.in_range(r, id) } else { Ok(r) }
+        self.check(ok, FaultCause::ModuleError, label.into(), id)?;
+        match div {
+            Division::Quotient => {
+                let r = self
+                    .b
+                    .bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int);
+                self.in_range(r, id)
+            }
+            Division::Modulo => Ok(self
+                .b
+                .bind(CoreExpr::Binary(CoreBinOp::Mod, x, y), Sort::Int)),
+        }
     }
 
     /// `x ^ y` on values known at compile time
@@ -524,33 +525,30 @@ impl<'a> Spec<'a> {
         let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) else {
             return unsupported("an exponent of values known only at run time");
         };
-        if q < 0 {
-            return self.fail(
-                FaultCause::ModuleError,
-                "The second argument of ^ should be a natural number".into(),
-                id,
-            );
-        }
-        if p == 0 && q == 0 {
-            return self.fail(FaultCause::ModuleError, "0^0 is undefined".into(), id);
-        }
-        match p.checked_pow(q.unsigned_abs()) {
-            Some(r) => Ok(CoreVal::Static(self.tree.int(r))),
-            None => self.fail(
-                FaultCause::ModuleError,
-                "Overflow: TLC's integers are 32-bit".into(),
-                id,
-            ),
-        }
+        self.integer_result(integer::power(i64::from(p), i64::from(q)), id)
     }
-}
 
-/// The floor of `p / q` for a nonzero `q`, as TLC's `\div` computes it
-fn floor_div(p: i64, q: i64) -> i64 {
-    let d = p / q;
-    if (p % q != 0) && ((p < 0) != (q < 0)) {
-        d - 1
-    } else {
-        d
+    /// The value of an integer operation on known operands, or TLC's error it raises here
+    fn integer_result(&mut self, r: Result<i64, Fault>, id: Option<ExprId>) -> R<CoreVal> {
+        match r {
+            Ok(v) => match i32::try_from(v) {
+                Ok(v) => Ok(CoreVal::Static(self.tree.int(v))),
+                Err(_) => unsupported("an integer result past TLC's 32 bits"),
+            },
+            Err(f) => match f.class() {
+                FaultClass::Module | FaultClass::Overflow => {
+                    let label = f.message().to_owned();
+                    self.fail(FaultCause::ModuleError, label, id)
+                }
+                FaultClass::Core
+                | FaultClass::Sourced
+                | FaultClass::Undefined
+                | FaultClass::Assert
+                | FaultClass::MaybeEval
+                | FaultClass::Unsupported => {
+                    unsupported(format!("an integer operation raising {:?}", f.class()))
+                }
+            },
+        }
     }
 }

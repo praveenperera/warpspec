@@ -70,6 +70,8 @@ struct Shape {
     init_forks: usize,
     /// Next's slots, one per TLC action
     slots: usize,
+    /// The label of each fault site, in site order
+    fault_labels: Vec<String>,
 }
 
 fn shape(core: &CoreModel) -> Shape {
@@ -80,6 +82,7 @@ fn shape(core: &CoreModel) -> Shape {
             .filter(|s| matches!(s, CoreStmt::Fork { branches } if branches.len() == 2))
             .count(),
         slots: core.slots.len(),
+        fault_labels: core.fault_sites.iter().map(|s| s.label.clone()).collect(),
     }
 }
 
@@ -1876,4 +1879,64 @@ fn a_global_operator_with_effects_passed_through_a_formal_declines() {
     ));
     assert_eq!(reference(&ran).report.prints, vec![vec!["0".to_owned()]]);
     assert_eq!(ran.core.as_ref().err(), Some(&Declined::Effect));
+}
+
+const ARITHMETIC: &str = r#"---- MODULE Arithmetic ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 1 THEN FAULTING ELSE x + 1
+====
+"#;
+
+#[test]
+fn integer_errors_on_known_operands_carry_tlcs_text() {
+    for (name, faulting) in [
+        ("negative_power", "2 ^ (0 - 1)"),
+        ("zero_power", "0 ^ 0"),
+        ("power_overflow", "2 ^ 31"),
+        ("negative_divisor", "5 % (0 - 2)"),
+        ("zero_divisor", "5 \\div 0"),
+        ("quotient_overflow", "(-2147483647 - 1) \\div (0 - 1)"),
+    ] {
+        let ran = run(
+            &format!("arithmetic_{name}"),
+            &ARITHMETIC.replace("FAULTING", faulting),
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 2))],
+            ModelPurpose::VerdictReady,
+        );
+        let Verdict::NextError { message, .. } = &reference(&ran).report.verdict else {
+            panic!("{name}: {:?}", reference(&ran).report.verdict);
+        };
+        let labels = &ran.core.as_ref().expect("a specialized model").fault_labels;
+        // the failing branch is walked first, so its check is the first site
+        assert_eq!(labels.first(), Some(message), "{name}");
+        assert_eq!(both(&ran).stop.as_deref(), Some("fault"), "{name}");
+    }
+}
+
+const DYNAMIC_ASSERT: &str = r#"---- MODULE DynamicAssert ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == /\ Assert(x < 2, <<"x is", x>>)
+        /\ x' = x + 1
+====
+"#;
+
+#[test]
+fn an_assert_whose_message_is_known_only_at_run_time_declines() {
+    let ran = run(
+        "dynamic_assert",
+        DYNAMIC_ASSERT,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 3))],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(matches!(
+        reference(&ran).report.verdict,
+        Verdict::NextError { .. }
+    ));
+    assert_eq!(ran.core.err(), Some(Declined::Feature));
 }
