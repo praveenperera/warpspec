@@ -197,6 +197,22 @@ pub enum CheckEnd {
     Unanswered,
 }
 
+impl CheckEnd {
+    /// Whether the worker whose finalizers run on this end is the one that reported the
+    /// failure, which TLC's `CounterExample` records as no `console` field: a worker whose
+    /// expansion raised runs them from its deadlock check, after the error stopped the
+    /// search (`ModelChecker.done`), so its counterexample has `console |-> FALSE`
+    pub const fn counterexample_on_console(self) -> bool {
+        match self {
+            CheckEnd::Raised { .. } => false,
+            CheckEnd::Answered
+            | CheckEnd::InitIncomplete
+            | CheckEnd::LivenessViolated
+            | CheckEnd::Unanswered => true,
+        }
+    }
+}
+
 /// Whether TLC runs its post-search finalizers once a check in `mode` ends with `end`.
 /// `-continue` reads this for the failure it stops at, as it would without `-continue`
 pub fn finalizers_follow(mode: CheckMode, end: CheckEnd) -> bool {

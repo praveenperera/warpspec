@@ -43,6 +43,16 @@ pub(crate) enum WriteGrant {
     Held(HeldBy),
 }
 
+/// When a spec's process runs: once at startup, or in a POSTCONDITION once nothing the check
+/// holds is left for it to miss, so it sees the files TLC's would
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessGrant {
+    /// The constant definitions, constant checks and ASSUMEs
+    Startup,
+    /// A POSTCONDITION of a check that found nothing, with no write held and no dump staged
+    Finalizer,
+}
+
 /// What made a write the check holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeldBy {

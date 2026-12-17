@@ -13,6 +13,8 @@ use std::rc::Rc;
 
 use warpspec_abi::finalization::{Slots, Totals, TotalsUnavailable};
 
+use crate::action::Label;
+use crate::error::{Fault, R};
 use crate::eval::Register;
 use crate::value::Value;
 
@@ -85,14 +87,57 @@ impl Final {
     }
 }
 
+/// The states of a finite counterexample, each step's action and whether TLC's printer
+/// reported the trace, which TLC's `CounterExample` records
+#[derive(Clone)]
+pub(crate) struct Behavior {
+    states: Vec<Value>,
+    steps: Vec<Option<Label>>,
+    reported: bool,
+}
+
+impl Behavior {
+    /// The behavior through `states`, through the worker's ALIAS where TLC applies it, whose
+    /// step into each state after the first `steps` names, `reported` where the worker that
+    /// reads it is the one that reported the failure (TLC's `console`)
+    pub(crate) fn new(states: Vec<Value>, steps: Vec<Option<Label>>, reported: bool) -> R<Self> {
+        if states.is_empty() || steps.len() + 1 != states.len() {
+            return Err(Fault::unsupported(format!(
+                "a counterexample of {} states with {} steps",
+                states.len(),
+                steps.len()
+            )));
+        }
+        Ok(Self {
+            states,
+            steps,
+            reported,
+        })
+    }
+
+    /// Its states, the first first
+    pub(crate) fn states(&self) -> &[Value] {
+        &self.states
+    }
+
+    /// The action into each state after the first, where the search knows it
+    pub(crate) fn steps(&self) -> &[Option<Label>] {
+        &self.steps
+    }
+
+    /// Whether the worker that reads it reported the failure itself
+    pub(crate) fn reported(&self) -> bool {
+        self.reported
+    }
+}
+
 /// What TLC's `CounterExample` holds for a POSTCONDITION
 #[derive(Clone)]
 pub(crate) enum Counterexample {
     /// The search found no failure, so TLC's counterexample is empty
     Empty,
-    /// The states of the trace to the failure, as TLC's counterexample records them: through
-    /// the worker's ALIAS where TLC applies it
-    States(Vec<Value>),
+    /// The trace to the failure, as TLC's counterexample records it
+    States(Behavior),
     /// A temporal property's lasso, whose action records the interpreter does not keep
     Lasso,
     /// The worker's ALIAS raised on a state, where TLC keeps an `_ALIASEvalError` record

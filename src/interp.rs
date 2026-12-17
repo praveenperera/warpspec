@@ -1373,12 +1373,12 @@ fn startup_first(report: &mut Draft, prints: &[Vec<String>], startup: usize) -> 
     print_lines(search)
 }
 
+/// The lines TLC writes for `prints`, each print's values as TLC lays them out
 pub(crate) fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
     prints
         .iter()
         .flat_map(|p| {
-            let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
-            line.join("  ")
+            warpspec_interp::print_text(p)
                 .lines()
                 .map(str::to_string)
                 .collect::<Vec<_>>()
@@ -1800,6 +1800,14 @@ fn run(
     };
     // what the check's own ALIAS and POSTCONDITIONs did, which nothing after it runs again
     let finalized = r.finalized.take();
+    // a speculative check leaves a POSTCONDITION it could not evaluate, such as one that
+    // starts a process it may not, to the compiled pipeline, which evaluates it
+    if let (Use::SpeculativeCold | Use::SpeculativeRace, Some(why)) = (
+        how,
+        finalized.as_ref().and_then(|f| f.postconditions.refusal()),
+    ) {
+        return declined(report, Outcome::Declined, why.to_string());
+    }
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
     // has it, except for a standard-module exception computing a successor (TLC's exit 255),
     // which the interpreter reports where it stops, an error a CONSTRAINT or

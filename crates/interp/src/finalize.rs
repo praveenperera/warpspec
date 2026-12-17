@@ -29,10 +29,11 @@ use warpspec_value::TlcException;
 
 use warpspec_abi::check_order::CheckMode;
 
+use crate::action::Label;
 use crate::check::{Ending, Raised, Stats, Stop, Verdict, after_startup, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
-use crate::execution::{Context, Counterexample, Final, Frame, TraceBinding};
+use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
 use crate::list::List;
 use crate::load::Program;
 use crate::render::{ShownState, show_record, show_state};
@@ -113,6 +114,9 @@ pub enum Postconditions {
     None,
     /// TLC does not run them after a check that ended so
     NotRun,
+    /// TLC runs them over the incomplete initial state Init left, whose unassigned variables
+    /// it holds as `null`, which no engine reproduces
+    OverIncompleteInit,
     /// Those TLC evaluated, in its order, up to the first that did not hold
     Ran { outcomes: Vec<PostconditionOutcome> },
     /// TLC could not resolve the one named `name` before evaluating any, which the thread
@@ -122,6 +126,25 @@ pub enum Postconditions {
         failure: ResolutionFailure,
         disposition: Disposition,
     },
+}
+
+impl Postconditions {
+    /// Why the interpreter could not evaluate one as TLC does, which leaves the check with no
+    /// answer
+    pub fn refusal(&self) -> Option<&str> {
+        match self {
+            Postconditions::Ran { outcomes } => outcomes.iter().find_map(|o| match &o.held {
+                PostconditionHeld::Refused(why) => Some(why.as_str()),
+                PostconditionHeld::True
+                | PostconditionHeld::False
+                | PostconditionHeld::Failed { .. } => None,
+            }),
+            Postconditions::None
+            | Postconditions::NotRun
+            | Postconditions::OverIncompleteInit
+            | Postconditions::Unresolved { .. } => None,
+        }
+    }
 }
 
 /// How TLC's worker walk of the counterexample ended
@@ -658,6 +681,28 @@ fn alias_on(
     }
 }
 
+/// The action into each state of a trace after the first, and whether the worker whose
+/// counterexample it is reported the failure itself, which TLC's `CounterExample` records
+#[derive(Clone, Copy)]
+pub(crate) struct TraceSteps<'a> {
+    pub(crate) actions: &'a [Option<Label>],
+    pub(crate) reported: bool,
+}
+
+impl TraceSteps<'_> {
+    /// A trace of one state, whose worker reported it
+    pub(crate) const INITIAL: TraceSteps<'static> = TraceSteps {
+        actions: &[],
+        reported: true,
+    };
+
+    /// The behavior through `states`, the first of the trace's states, with their steps
+    fn behavior(self, states: Vec<Value>) -> R<Behavior> {
+        let steps = self.actions[..states.len().saturating_sub(1).min(self.actions.len())].to_vec();
+        Behavior::new(states, steps, self.reported)
+    }
+}
+
 /// The states of a temporal property's lasso, as TLC's liveness printer shows them
 pub(crate) struct LassoStates {
     pub(crate) states: Vec<List<Value>>,
@@ -696,13 +741,13 @@ impl Finalizers {
 
     /// What TLC's finalizers did on a failure: the printed rows where an ALIAS shows them, the
     /// worker's walk as `witness` ended, and the POSTCONDITIONs on its counterexample over
-    /// `states` with the search's `counts`
+    /// `states` and their `steps` with the search's `counts`
     pub(crate) fn after_witness<'p, C: CounterexampleValues>(
         &self,
         m: &Machine<'_>,
         rows: Option<Rows>,
         witness: WitnessEnd<'p, C>,
-        states: &[List<Value>],
+        (states, steps): (&[List<Value>], TraceSteps<'_>),
         counts: SearchCounts,
     ) -> R<Finalized> {
         let alias = rows.filter(|_| self.has_alias()).map(|r| r.0);
@@ -710,11 +755,11 @@ impl Finalizers {
         let (witness, postconditions) = match witness {
             WitnessEnd::Ready(ce) => {
                 let counterexample = match ce.kind() {
-                    CounterexampleKind::RawStates(n) => {
-                        Counterexample::States(records(m, &states[..n.min(states.len())])?)
-                    }
+                    CounterexampleKind::RawStates(n) => Counterexample::States(
+                        steps.behavior(records(m, &states[..n.min(states.len())])?)?,
+                    ),
                     CounterexampleKind::Aliased(_) => match ce.values().values(m, states)? {
-                        Some(values) => Counterexample::States(values),
+                        Some(values) => Counterexample::States(steps.behavior(values)?),
                         None => Counterexample::Unreadable,
                     },
                     CounterexampleKind::Lasso { .. } => Counterexample::Lasso,
@@ -759,7 +804,8 @@ impl Finalizers {
         // TLC shows the state inside its error, after the ALIAS printed
         self.emit(m, OutputEvent::Header);
         self.emit(m, OutputEvent::Row);
-        self.after_witness(m, Some(Rows(vec![row])), witness, states, counts)
+        let trace = (states, TraceSteps::INITIAL);
+        self.after_witness(m, Some(Rows(vec![row])), witness, trace, counts)
     }
 
     /// TLC's liveness printer over `lasso`, then the POSTCONDITIONs on its raw states
@@ -784,7 +830,9 @@ impl Finalizers {
                     for _ in &rows.0 {
                         self.emit(m, OutputEvent::Row);
                     }
-                    return self.after_witness(m, Some(rows), witness, states, counts);
+                    // a lasso's counterexample keeps no steps the interpreter reads
+                    let trace = (states, TraceSteps::INITIAL);
+                    return self.after_witness(m, Some(rows), witness, trace, counts);
                 }
             }
         }
@@ -1019,6 +1067,10 @@ fn finalize_ending(
             Ok(Finalized::nothing(finalizers.not_run()))
         }
         Ending::NoTrace => match verdict {
+            Verdict::InitError {
+                at: crate::check::InitStep::Incomplete,
+                ..
+            } => Ok(Finalized::nothing(Postconditions::OverIncompleteInit)),
             Verdict::Passed => {
                 let post = fin::Postconditions::after_success(tlc_workers(m), counts);
                 let postconditions = finalizers

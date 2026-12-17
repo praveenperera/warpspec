@@ -20,21 +20,22 @@ use std::path::{Component, Path, PathBuf};
 use warpspec_tlc_value::{RecordForm, draw::DrawCall};
 use warpspec_tlc_value::{bags, stdlib};
 
-use crate::capability::{HeldBy, WriteGrant};
+use crate::action::Label;
+use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
     let_frame, lookup, push,
 };
-use crate::execution::{Context, Counterexample, Final, TraceBinding};
+use crate::execution::{Behavior, Context, Counterexample, Final, TraceBinding};
 use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
-use crate::value::{Atom, Budget, Dom, Items, Value, fun_sorted};
+use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
 use crate::{cbor, formats};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSlot, PathEl};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
-use warpspec_tlc_value::file::{self, FileWas, Update};
+use warpspec_tlc_value::file::{self, FileWas, FileWriter, Unopened, Update};
 use warpspec_tlc_value::memory::admit_hashmap_insert;
 
 /// Whether a file operation still needs permission to change the world
@@ -52,8 +53,12 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
     fn write(&self, path: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>))
     -> Result<(), String>;
 
-    /// Launch one startup command while the owner holds its permit
-    fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String>;
+    /// Launch one command while the owner holds the permit for `grant`
+    fn process(
+        &self,
+        grant: ProcessGrant,
+        launch: &mut dyn FnMut(ProcessPermit<'_>),
+    ) -> Result<(), String>;
 
     /// Keep the structured line with this evaluation until publication
     fn print(
@@ -132,14 +137,38 @@ impl PendingWrite {
     }
 
     /// Whether the search made it, which TLC repeats when it rebuilds a trace
-    pub(crate) fn from_search(&self) -> bool {
+    pub(crate) fn by_search(&self) -> bool {
         self.by == HeldBy::Search
     }
 }
 
-/// Whether `op` adds its bytes to the end of the file rather than replacing it
-fn appends(op: JavaNative) -> bool {
-    matches!(op, JavaNative::CsvWrite | JavaNative::CsvWriteRecord)
+/// The directory a writer opens its file in
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parent {
+    Present,
+    Missing,
+}
+
+/// The writer `op` is, if it writes a file
+fn file_writer(op: JavaNative) -> Option<FileWriter> {
+    Some(match op {
+        JavaNative::JsonSerialize => FileWriter::Json,
+        JavaNative::NdJsonSerialize => FileWriter::NdJson,
+        JavaNative::CborSerialize => FileWriter::Cbor,
+        JavaNative::IoSerialize => FileWriter::IoSerialize,
+        JavaNative::CsvWrite => FileWriter::CsvWrite,
+        JavaNative::CsvWriteRecord => FileWriter::CsvWriteRecord,
+        _ => return None,
+    })
+}
+
+/// How `writer` changes the file it opens
+fn write_mode(writer: FileWriter) -> WriteMode {
+    if writer.appends() {
+        WriteMode::Append
+    } else {
+        WriteMode::Replace
+    }
 }
 
 /// One write the check holds until it publishes its verdict: an ordered search's, whose
@@ -500,29 +529,16 @@ impl<'p> Machine<'p> {
                     ],
                     budget,
                 ),
-                // one state has no step, so its record has no action to name
                 Context::Postcondition(Final {
-                    counterexample: Counterexample::States(states),
+                    counterexample: Counterexample::States(behavior),
                     ..
-                }) if states.len() == 1 => {
-                    let state = Value::tuple(budget.items(vec![Value::Int(1), states[0].clone()])?);
-                    Value::insertion_record(
-                        vec![
-                            (i.atom("action"), Value::empty_set()),
-                            (
-                                i.atom("state"),
-                                Value::set_sorted(Items::small(vec![state])),
-                            ),
-                        ],
-                        budget,
-                    )
-                }
+                }) => self.counter_example(behavior),
                 Context::Postcondition(Final {
-                    counterexample: Counterexample::States(_) | Counterexample::Lasso,
+                    counterexample: Counterexample::Lasso,
                     ..
                 }) => Err(Fault::unsupported(
-                    "TLCExt!CounterExample's action records, which name each action's source \
-                     location the interpreter does not keep",
+                    "TLCExt!CounterExample of a temporal property's lasso, whose closing step \
+                     the interpreter does not keep",
                 )),
                 Context::Postcondition(Final {
                     counterexample: Counterexample::Unreadable,
@@ -633,16 +649,101 @@ impl<'p> Machine<'p> {
         })
     }
 
-    /// The host that runs a process for `op`, which runs once at startup, never for each
-    /// state nor in a run the caller may discard
-    fn world_host(&self, op: JavaNative, what: &str) -> R<&'p HostServices> {
-        if self.stage.get() != Stage::Startup || self.cancellable() {
-            return Err(Fault::unsupported(format!(
-                "{} {what}, which cannot run for each state outside ordered evaluation",
-                op.name()
-            )));
+    /// TLC's `CounterExample` over `behavior` (`tlc2.value.impl.CounterExample`): each state
+    /// numbered from 1, each step as the action that took it between its two states, and
+    /// `console |-> FALSE` where the worker that reads it did not report the failure
+    fn counter_example(&self, behavior: &Behavior) -> R<Value> {
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        let states = behavior.states();
+        let numbered = |k: usize| -> R<Value> {
+            let n = i64::try_from(k + 1).map_err(|_| Fault::unsupported("a state number"))?;
+            Ok(Value::tuple(
+                budget.items(vec![Value::Int(n), states[k].clone()])?,
+            ))
+        };
+        let mut numbered_states = Vec::new();
+        for k in 0..states.len() {
+            budget.push(&mut numbered_states, numbered(k)?)?;
         }
-        self.host(&op.name(), what)
+        let mut steps = Vec::new();
+        for (k, label) in behavior.steps().iter().enumerate() {
+            let step = budget.items(vec![
+                numbered(k)?,
+                self.action_record(label)?,
+                numbered(k + 1)?,
+            ])?;
+            budget.push(&mut steps, Value::tuple(step))?;
+        }
+        // numbered from 1 in order, both sets are sorted as TLC's value order sorts them
+        let mut fields = vec![
+            (i.atom("action"), Value::set_sorted(budget.items(steps)?)),
+            (
+                i.atom("state"),
+                Value::set_sorted(budget.items(numbered_states)?),
+            ),
+        ];
+        if !behavior.reported() {
+            fields.push((i.atom("console"), Value::FALSE));
+        }
+        Value::insertion_record(fields, budget)
+    }
+
+    /// TLC's record of the action a counterexample's step took, `RecordValue(Action)`: its
+    /// name and where its definition is, from TLC's split of Next where the interpreter
+    /// knows it
+    fn action_record(&self, label: &Option<Label>) -> R<Value> {
+        let refuse =
+            |why: &str| Fault::unsupported(format!("TLCExt!CounterExample's action record {why}"));
+        let label = label
+            .as_ref()
+            .ok_or_else(|| refuse("of a step whose action the search did not keep"))?;
+        // TLC adds the context and parameters of an action that has them
+        if label.args.is_some() {
+            return Err(refuse(&format!("of {}, which has parameters", label.name)));
+        }
+        let entries = self.prog.spec_info.actions.as_deref().ok_or_else(|| {
+            refuse("of an action TLC's split of Next gives, which the interpreter does not know")
+        })?;
+        let mut named = entries.iter().filter(|e| *e.name == *label.name);
+        match (named.next(), named.next()) {
+            (Some(entry), None) => self.spec_entry_record(entry),
+            _ => Err(refuse(&format!(
+                "of {}, which is not one action of TLC's split of Next",
+                label.name
+            ))),
+        }
+    }
+
+    /// The host that runs a process for `op`, and when: once at startup, or in a POSTCONDITION
+    /// of a check that found nothing once nothing the check holds is left unwritten, since
+    /// TLC's process sees every file the check wrote before it, and a held write or staged
+    /// dump has not reached the disk; never for each state, nor in a run the caller may discard
+    fn process_grant(&self, op: JavaNative, what: &str) -> R<(&'p HostServices, ProcessGrant)> {
+        let refuse = |why: &str| Err(Fault::unsupported(format!("{} {what}, {why}", op.name())));
+        let grant = match &*self.context() {
+            Context::Postcondition(Final {
+                counterexample: Counterexample::Empty,
+                ..
+            }) => ProcessGrant::Finalizer,
+            // TLC wrote the trace files of its counterexample before the POSTCONDITION
+            Context::Postcondition(_) => {
+                return refuse("which would run before the trace files TLC writes first");
+            }
+            Context::Running if self.stage.get() == Stage::Startup => ProcessGrant::Startup,
+            Context::Alias(_) | Context::Running => {
+                return refuse("which cannot run for each state outside ordered evaluation");
+            }
+        };
+        if self.cancellable() {
+            return refuse("which cannot run for each state outside ordered evaluation");
+        }
+        if grant == ProcessGrant::Finalizer
+            && (!self.pending_writes.borrow().is_empty() || self.prog.dump.is_some())
+        {
+            return refuse("which would run before a write the check holds reaches the disk");
+        }
+        Ok((self.host(&op.name(), what)?, grant))
     }
 
     /// The grant for a file write of `op`: startup's, which runs once, or a hold on the write
@@ -687,18 +788,6 @@ impl<'p> Machine<'p> {
             }
             WriteGrant::Held(by) => by,
         };
-        // what the operator reads of the disk before writing misses the directories a held
-        // write creates, so it would fail where TLC, which wrote them already, succeeds
-        if let Some(dir) = path.parent()
-            && !dir.as_os_str().is_empty()
-            && !host.reads().is_dir(dir)
-            && self.pending_directory(host.reads(), dir)?
-        {
-            return Err(Fault::unsupported(format!(
-                "{} writes {shown}, in a directory a write the check holds creates",
-                op.name()
-            )));
-        }
         let mut slot = None;
         let result = apply(GrantedWrite::held(host, &mut slot))?;
         if let Some(held) = slot {
@@ -1160,25 +1249,22 @@ impl<'p> Machine<'p> {
 
     /// Retains the encoded bytes until trace recovery can no longer repeat the write
     fn write_file(&self, op: JavaNative, path: &Atom, data: Vec<u8>) -> R<()> {
+        let writer = file_writer(op)
+            .ok_or_else(|| Fault::unsupported(format!("{} writes no file", op.name())))?;
         if self.stage.get() == Stage::Ordered {
             if !op.id().runtime_writer() || !self.authority.is_live() {
                 return Err(Fault::unsupported("runtime write without an ordered check"));
             }
             let path = self.path(path.as_str(), &op.name())?;
-            let append = appends(op);
             return self.hold(PendingWrite {
                 path,
                 data,
-                mode: if append {
-                    WriteMode::Append
-                } else {
-                    WriteMode::Replace
-                },
-                create_parents: !append,
+                mode: write_mode(writer),
+                create_parents: writer.creates_parents(),
                 by: HeldBy::Search,
             });
         }
-        self.write_now(op, path.as_str(), &data)
+        self.write_now(op, writer, path.as_str(), &data)
     }
 
     /// Holds `w` until the check publishes its verdict, within the search's memory budget
@@ -1208,7 +1294,7 @@ impl<'p> Machine<'p> {
         Ok(PendingWrites(writes))
     }
 
-    fn write_now(&self, op: JavaNative, path: &str, data: &[u8]) -> R<()> {
+    fn write_now(&self, op: JavaNative, writer: FileWriter, path: &str, data: &[u8]) -> R<()> {
         let name = op.name();
         let short = name.rsplit('!').next().unwrap_or(&name);
         let p = self.path(path, short)?;
@@ -1219,38 +1305,19 @@ impl<'p> Machine<'p> {
         {
             return Ok(());
         }
-        self.write_with(op, &p, path, |granted| write_bytes(granted, op, &p, data))
+        self.write_with(op, &p, path, |granted| {
+            let reads = granted.host().reads();
+            if self.directory_at(reads, &p)? {
+                return Err(Fault::eval(writer.unopened(path, Unopened::Directory)));
+            }
+            if !writer.creates_parents() && self.parent_of(op, reads, &p, path)? == Parent::Missing
+            {
+                return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
+            }
+            let r = granted.write_bytes(&p, data, write_mode(writer), writer.creates_parents());
+            r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
+        })
     }
-}
-
-fn write_bytes(granted: GrantedWrite<'_>, op: JavaNative, p: &Path, data: &[u8]) -> R<()> {
-    let host = granted.host();
-    let append = matches!(op, JavaNative::CsvWrite | JavaNative::CsvWriteRecord);
-    let name = op.name();
-    let short = name.rsplit('!').next().unwrap_or(&name);
-    if let Some(dir) = p.parent()
-        && !dir.as_os_str().is_empty()
-        && !host.reads().is_dir(dir)
-        && append
-    {
-        return Err(Fault::eval(format!(
-            "{short}: {}: no such directory",
-            p.display()
-        )));
-    }
-    if host.reads().is_dir(p) {
-        return Err(Fault::eval(format!(
-            "{short}: {}: is a directory",
-            p.display()
-        )));
-    }
-    let mode = if append {
-        WriteMode::Append
-    } else {
-        WriteMode::Replace
-    };
-    let r = granted.write_bytes(p, data, mode, !append);
-    r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
 }
 
 impl<'p> Machine<'p> {
@@ -1301,6 +1368,40 @@ impl<'p> Machine<'p> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `p` is a directory once the writes the check holds have landed, as TLC, which
+    /// made them already, finds it
+    fn directory_at(&self, host: &HostReads, p: &Path) -> R<bool> {
+        Ok(host.is_dir(p) || self.pending_directory(host, p)?)
+    }
+
+    /// The directory a writer that makes none opens `p` in, once the writes the check holds
+    /// have landed; one that is neither there nor missing, such as a file, is refused, since
+    /// Java's error for it is not modelled
+    fn parent_of(&self, op: JavaNative, host: &HostReads, p: &Path, shown: &str) -> R<Parent> {
+        let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return Ok(Parent::Present);
+        };
+        if self.directory_at(host, dir)? {
+            return Ok(Parent::Present);
+        }
+        let held = FileWas::Missing.overlay(
+            dir,
+            self.pending_writes
+                .borrow()
+                .iter()
+                .map(PendingWrite::pending),
+            |p| host.identity(p),
+        )?;
+        match (host.identity(dir), held) {
+            (file::Identity::Missing { .. }, FileWas::Missing) => Ok(Parent::Missing),
+            _ => Err(Fault::unsupported(format!(
+                "{} writes {shown}, in {}, which is no directory",
+                op.name(),
+                dir.display()
+            ))),
+        }
     }
 
     /// The text of a file
@@ -1584,7 +1685,7 @@ impl<'p> Machine<'p> {
                 argv[0]
             )));
         }
-        let host = self.world_host(op, &format!("runs {}", argv.join(" ")))?;
+        let (host, grant) = self.process_grant(op, &format!("runs {}", argv.join(" ")))?;
         let Some(program) = host.program(&argv[0]) else {
             return Err(Fault::eval(format!(
                 "{short}: Cannot run program \"{}\": error=2, No such file or directory",
@@ -1597,7 +1698,7 @@ impl<'p> Machine<'p> {
             .map(|(k, v)| (k.into(), Some(v.into())))
             .collect();
         let out = host
-            .run(program.as_os_str(), &args, &env, &mut || {
+            .run(grant, program.as_os_str(), &args, &env, &mut || {
                 self.changed_world.set(true)
             })
             .map_err(Fault::unsupported)?
@@ -1770,11 +1871,12 @@ impl<'p> Machine<'p> {
                 )));
             }
         };
-        let missing_dir = p
-            .parent()
-            .is_some_and(|d| !d.as_os_str().is_empty() && !host.reads().is_dir(d));
+        let missing_dir = || {
+            self.parent_of(JavaNative::Serialize, host.reads(), p, path)
+                .map(|parent| parent == Parent::Missing)
+        };
         match &prior {
-            None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
+            None if !(has("CREATE") || has("CREATE_NEW")) || missing_dir()? => {
                 return failed(format!("java.nio.file.NoSuchFileException: {path}"));
             }
             Some(_) if has("CREATE_NEW") => {
@@ -2240,9 +2342,11 @@ impl<'p> Machine<'p> {
                     ..
                 }) => Ok(Value::empty_seq()),
                 Context::Postcondition(Final {
-                    counterexample: Counterexample::States(states),
+                    counterexample: Counterexample::States(behavior),
                     ..
-                }) => Ok(Value::tuple(self.budget().items(states.clone())?)),
+                }) => Ok(Value::tuple(
+                    self.budget().items(behavior.states().to_vec())?,
+                )),
                 Context::Postcondition(Final {
                     counterexample: Counterexample::Lasso,
                     ..

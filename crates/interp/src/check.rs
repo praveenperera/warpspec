@@ -28,7 +28,9 @@ use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
-use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, Values, finish_search};
+use crate::finalize::{
+    Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values, finish_search,
+};
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
@@ -637,7 +639,8 @@ pub enum Stop {
     Unsupported(String),
     /// The search, its finalizers or their writes need what the interpreter does not
     /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
-    /// printed it
+    /// printed it and which is never empty: a refusal after a silent startup is
+    /// [`Stop::Unsupported`]
     UnsupportedAfterStartup {
         why: String,
         startup: Vec<Vec<String>>,
@@ -1018,7 +1021,7 @@ pub(crate) fn conclude<T>(
         .pending_writes
         .borrow()
         .iter()
-        .any(crate::java::PendingWrite::from_search);
+        .any(crate::java::PendingWrite::by_search);
     if searched && !matches!(verdict, Verdict::Passed) {
         return Err(after_startup(
             m,
@@ -1068,11 +1071,13 @@ pub(crate) fn conclude<T>(
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
     match e {
         Stop::Unsupported(why) => {
-            let startup = m.startup_prints();
-            Stop::UnsupportedAfterStartup {
-                why,
-                startup: m.prints.borrow()[..startup].to_vec(),
+            let startup = m.prints.borrow()[..m.startup_prints()].to_vec();
+            // a startup that printed nothing leaves nothing to keep, so the refusal stays
+            // the one shape every caller already reads
+            if startup.is_empty() {
+                return Stop::Unsupported(why);
             }
+            Stop::UnsupportedAfterStartup { why, startup }
         }
         e => e,
     }
@@ -5763,6 +5768,11 @@ impl<'m, 'p> Search<'m, 'p> {
         let follow = fin.is_some_and(Finalizers::has_checks)
             && finalization::finalizers_follow(CheckMode::Bfs, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
+        let actions: Vec<Option<Label>> = path.iter().skip(1).map(|step| step.1.clone()).collect();
+        let steps = TraceSteps {
+            actions: &actions,
+            reported: end.counterexample_on_console(),
+        };
         let initial = matches!(
             (&failure, partial, path),
             (
@@ -5920,10 +5930,10 @@ impl<'m, 'p> Search<'m, 'p> {
                                 )));
                             }
                         };
-                        fin.after_witness(m, rows, end, &states, self.stop_counts())?
+                        fin.after_witness(m, rows, end, (&states, steps), self.stop_counts())?
                     }
                     Witness::NotScheduled(end) => {
-                        fin.after_witness(m, rows, end, &states, self.stop_counts())?
+                        fin.after_witness(m, rows, end, (&states, steps), self.stop_counts())?
                     }
                 };
                 *finalizing.done.borrow_mut() = Some(finalized);

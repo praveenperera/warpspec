@@ -223,34 +223,40 @@ impl Machine<'_> {
     /// `{[name |-> ..., location |-> [beginLine |-> ..., beginColumn |-> ..., endLine |-> ...,
     /// endColumn |-> ..., module |-> ...]], ...}` as returned by `TLCGet("spec")`.
     fn spec_entries_value(&self, entries: &[crate::load::SpecEntry]) -> R<Value> {
-        let i = &self.prog.interner;
         let budget = self.budget();
         let mut set = Vec::with_capacity(entries.len());
         for e in entries {
-            // the Java builds both records unnormalized, in these orders
-            let loc = Value::insertion_record(
-                vec![
-                    (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
-                    (
-                        i.atom("beginColumn"),
-                        Value::Int(i64::from(e.loc.begin_col)),
-                    ),
-                    (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
-                    (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
-                    (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
-                ],
-                budget,
-            )?;
-            let rec = Value::insertion_record(
-                vec![
-                    (i.atom("name"), Value::Str(i.atom(&e.name))),
-                    (i.atom("location"), loc),
-                ],
-                budget,
-            )?;
-            budget.push(&mut set, rec)?;
+            budget.push(&mut set, self.spec_entry_record(e)?)?;
         }
         Value::set(set, budget, false)
+    }
+
+    /// TLC's `RecordValue(Action)` of an action without parameters, `[name |-> ...,
+    /// location |-> [...]]`, as `TLCGet("spec")` and `CounterExample` hold it
+    pub(crate) fn spec_entry_record(&self, e: &crate::load::SpecEntry) -> R<Value> {
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        // the Java builds both records unnormalized, in these orders
+        let loc = Value::insertion_record(
+            vec![
+                (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
+                (
+                    i.atom("beginColumn"),
+                    Value::Int(i64::from(e.loc.begin_col)),
+                ),
+                (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
+                (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
+                (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
+            ],
+            budget,
+        )?;
+        Value::insertion_record(
+            vec![
+                (i.atom("name"), Value::Str(i.atom(&e.name))),
+                (i.atom("location"), loc),
+            ],
+            budget,
+        )
     }
 
     /// Field `name` of `TLCGet("stats")` in a POSTCONDITION: one of the finished search's totals

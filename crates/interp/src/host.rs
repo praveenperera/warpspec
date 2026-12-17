@@ -19,6 +19,7 @@ use std::sync::Arc;
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_tlc_value::file::{FileWas, Identity};
 
+use crate::capability::ProcessGrant;
 use crate::java::{EffectObserver, StartupWrite};
 
 warpspec_abi::effect_io!();
@@ -195,28 +196,31 @@ impl HostServices {
     }
 
     /// Runs `program` with `args` in the working directory, with the environment plus `env`,
-    /// holding the gate's process permit, calling `granted` once the gate grants it; `Err`
-    /// from the gate where it refuses, and the inner `Err` where the program did not start
+    /// holding the gate's process permit for `grant`, calling `granted` once the gate grants
+    /// it; `Err` from the gate where it refuses, and the inner `Err` where the program did not
+    /// start
     pub(crate) fn run(
         &self,
+        grant: ProcessGrant,
         program: &OsStr,
         args: &[OsString],
         env: &[(OsString, Option<OsString>)],
         granted: &mut dyn FnMut(),
     ) -> Result<std::io::Result<ProcessOutput>, String> {
         let mut result = None;
-        self.owner.process(&mut |permit: ProcessPermit<'_>| {
-            granted();
-            result = Some(effect_io::process(
-                permit,
-                effect_io::Process {
-                    program,
-                    args,
-                    env,
-                    cwd: None,
-                },
-            ));
-        })?;
+        self.owner
+            .process(grant, &mut |permit: ProcessPermit<'_>| {
+                granted();
+                result = Some(effect_io::process(
+                    permit,
+                    effect_io::Process {
+                        program,
+                        args,
+                        env,
+                        cwd: None,
+                    },
+                ));
+            })?;
         let out = result.ok_or_else(|| "missing process permit".to_string())?;
         Ok(out.map(|o| ProcessOutput {
             exit: exit_value(&o.status),

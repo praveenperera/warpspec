@@ -37,7 +37,7 @@ use warpspec_sema::overrides::{EnvironmentInit, JavaOverride, OverrideEffect};
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_tlc_value::Budget;
 use warpspec_tlc_value::draw::{DrawCall, Input, StartupDraw};
-use warpspec_tlc_value::file::{self, FileWas, Update};
+use warpspec_tlc_value::file::{self, FileWas, FileWriter, Unopened, Update};
 use warpspec_tlc_value::val::TLC_LISTED_SUBSET_BASE;
 use warpspec_tlc_value::{
     formats::{self, OPEN_OPTIONS, java_format, java_lines, java_malformed_len, java_split},
@@ -2185,20 +2185,21 @@ impl Builtins {
         Ok((self.view(&p)? == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
-    /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
+    /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it, laid out as TLC
+    /// prints it
     pub fn print_t(&mut self, v: &Value) -> R<Value> {
         let s = self.normalized_string(v)?;
-        self.print(s, "PrintT");
+        self.print(warpspec_tlc_value::formats::print_text(&[s]), "PrintT");
         Ok(Value::Bool(true))
     }
 
-    /// `Print(out, v)`, which is `v`, printing each as TLC's deep-normalized copy of it
+    /// `Print(out, v)`, which is `v`, printing each as TLC's deep-normalized copy of it, laid
+    /// out as TLC prints them
     pub fn print2(&mut self, out: &Value, v: &Value) -> R<Value> {
-        let line = format!(
-            "{}  {}",
+        let line = warpspec_tlc_value::formats::print_text(&[
             self.normalized_string(out)?,
-            self.normalized_string(v)?
-        );
+            self.normalized_string(v)?,
+        ]);
         self.print(line, "Print");
         Ok(v.clone())
     }
@@ -3697,6 +3698,36 @@ impl Builtins {
         Ok(false)
     }
 
+    /// Records `writer`'s write of `data` to `path`, or gives the error TLC evaluates it to
+    /// where Java cannot open the file, as the disk and this round's earlier writes leave it;
+    /// a file where the writer's directory must be is refused, as Java's text for it is not
+    /// modelled
+    fn write_by(&mut self, writer: FileWriter, path: &str, data: &[u8], op: &str) -> R<()> {
+        let p = self.path(path, op)?;
+        if self.view(&p)? == FileWas::Dir {
+            return Err(eval_error(writer.unopened(path, Unopened::Directory)));
+        }
+        if !writer.creates_parents()
+            && let Some(dir) = p.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            match self.view(dir)? {
+                FileWas::Dir => {}
+                FileWas::Missing => {
+                    return Err(eval_error(writer.unopened(path, Unopened::NoParent)));
+                }
+                FileWas::Bytes(_) | FileWas::Unreadable(_) => {
+                    return Err(format!(
+                        "{op} writes {path}, in {}, which is no directory",
+                        dir.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        self.write_file(path, data, writer.appends(), writer.creates_parents(), op)
+    }
+
     /// Records a file write, which the generator performs once the model is generated:
     /// `compile` may run several times, and a write must happen once
     fn write_file(
@@ -3852,7 +3883,7 @@ impl Builtins {
     /// refuses leaves the file as it was
     fn cbor_serialize(&mut self, path: &str, v: &Value) -> R<Value> {
         let bytes = cbor::encode(v, "CBORSerialize")?;
-        self.write_file(path, &bytes, false, true, "CBORSerialize")?;
+        self.write_by(FileWriter::Cbor, path, &bytes, "CBORSerialize")?;
         Ok(Value::Bool(true))
     }
 
@@ -3894,7 +3925,7 @@ impl Builtins {
             )));
         }
         let text = self.printed(|p| json_node(v, Some(p), held))??.0;
-        self.write_file(path, text.as_bytes(), false, true, "JsonSerialize")?;
+        self.write_by(FileWriter::Json, path, text.as_bytes(), "JsonSerialize")?;
         Ok(Value::Bool(true))
     }
 
@@ -3909,7 +3940,7 @@ impl Builtins {
             text.push_str(&self.printed(|p| json_node(x, Some(p), held.elem(i)))??.0);
             text.push('\n');
         }
-        self.write_file(path, text.as_bytes(), false, true, "ndJsonSerialize")?;
+        self.write_by(FileWriter::NdJson, path, text.as_bytes(), "ndJsonSerialize")?;
         Ok(Value::Bool(true))
     }
 
@@ -4001,7 +4032,7 @@ impl Builtins {
     fn csv_write(&mut self, template: &str, v: &Value, path: &str) -> R<Value> {
         self.require_print_order(v, HeldFields::NORMALIZED)?;
         let line = self.order.tlc(|b| formats::csv_write(template, v, b))?;
-        self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
+        self.write_by(FileWriter::CsvWrite, path, line.as_bytes(), "CSVWrite")?;
         Ok(Value::Bool(true))
     }
 
@@ -4014,7 +4045,12 @@ impl Builtins {
         let text = self
             .order
             .tlc(|b| formats::csv_write_record(r, delim, headers, b))?;
-        self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
+        self.write_by(
+            FileWriter::CsvWriteRecord,
+            path,
+            text.as_bytes(),
+            "CSVWriteRecord",
+        )?;
         Ok(Value::Bool(true))
     }
 

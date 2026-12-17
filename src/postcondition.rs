@@ -567,6 +567,15 @@ pub fn replay_witnesses(
     }
 }
 
+/// The stop for a check whose POSTCONDITIONs or `_POSSIBLE` checks TLC runs over an incomplete
+/// initial state: TLC invokes `doPostCondition` there, where constant postconditions exit 151,
+/// `_TLCTraceSilent` fails without `-continue`, and `CounterExample` references fail on the
+/// partial state (`y = null`), so the check stops rather than diverge from TLC
+fn over_incomplete_init() -> Stop {
+    Stop::unsupported("an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state")
+        .with_hint("fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg")
+}
+
 /// Replays search-time `_POSSIBLE` predicates (when configured) and, if clean, evaluates the
 /// post-search finalizers (`-postCondition`, `-dumpTrace`, `_Possible!_CheckName`, and cfg
 /// `POSTCONDITION`s) over the finished check, putting what they came to into `draft` and,
@@ -584,10 +593,6 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
-    // TLC invokes `doPostCondition` after an incomplete initial state, where constant
-    // postconditions exit 151, `_TLCTraceSilent` fails without `-continue`, and
-    // `CounterExample` references fail on the partial state (`y = null`), so stop cleanly
-    // rather than diverging from TLC
     if matches!(verdict, Verdict::Error(EvalError::InitIncomplete(_)))
         || matches!(
             verdict,
@@ -597,11 +602,7 @@ pub fn apply_finalizers(
                 })
         )
     {
-        return Err(Stop::unsupported("an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state",
-        )
-        .with_hint(
-            "fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg",
-        ));
+        return Err(over_incomplete_init());
     }
     // TLC passes the trace to the deadlock its -continue stops at as CounterExample, which
     // an empty one would contradict
@@ -1153,11 +1154,14 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
             })
         })
         .collect::<Result<_, String>>()?;
+    // each print as TLC lays it out, which a value wider than TLC's line breaks over lines
     let printed = v["printed"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|l| l.as_str().map(str::to_string))
+        .filter_map(|p| p.as_str())
+        .flat_map(|p| p.split('\n'))
+        .map(str::to_string)
         .collect();
     Ok(PostconditionReport {
         checked,
@@ -1207,6 +1211,7 @@ pub(crate) fn apply_interpreted(
     let checked: Vec<Checked> = match post {
         // TLC ran none
         Postconditions::None | Postconditions::NotRun => return Ok(()),
+        Postconditions::OverIncompleteInit => return Err(over_incomplete_init()),
         Postconditions::Unresolved {
             name,
             failure,

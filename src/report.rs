@@ -444,11 +444,16 @@ impl Draft {
             .chain(&self.diagnostic_prints)
     }
 
-    /// Puts what startup printed before any search in `prints`, which a stopped report keeps
-    /// as TLC prints it before any verdict
+    /// Puts what startup printed before any search in `prints`, a line each, which a stopped
+    /// report keeps as TLC prints it before any verdict; a print TLC lays out over several
+    /// lines gives each of them
     pub fn set_startup_prints(&mut self, prints: Vec<String>) {
-        self.startup_prints = prints.len();
-        self.prints = prints;
+        self.prints = prints
+            .iter()
+            .flat_map(|p| p.split('\n'))
+            .map(str::to_string)
+            .collect();
+        self.startup_prints = self.prints.len();
     }
 
     /// Leaves a check that ended stopped with no part of an answer, once nothing after the
