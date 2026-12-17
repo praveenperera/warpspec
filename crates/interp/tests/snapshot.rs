@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use warpspec_interp::{
     CapturedInputs, CompileDecline, FinalReport, Limits, NoEffects, Options, Postconditions,
-    Recorded, RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
+    Recorded, RunConfig, RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict,
+    startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----
@@ -69,9 +70,11 @@ fn run<C: RunGrant + Send>(
     startup(
         &spec,
         &conf,
-        &Options::default(),
-        Limits::default(),
-        grant,
+        RunConfig {
+            grant,
+            limits: Limits::default(),
+            options: Options::default(),
+        },
         |outcome| match outcome {
             StartupOutcome::Settled(report) => Ok(Ran::Settled(report)),
             StartupOutcome::Ready(ready) => {

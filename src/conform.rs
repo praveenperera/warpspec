@@ -375,7 +375,7 @@ fn run_interp(
             .lock()
             .first(warpspec_abi::effect_gate::FirstOwner::Tier0)?;
     }
-    let effects = warpspec_interp::RunEffects::Live(generator.effects.clone());
+    let grant = warpspec_interp::LiveEffects::new(generator.effects.clone());
     let iopts = warpspec_interp::Options {
         counterexample: false,
         finalizers: warpspec_interp::FinalizerOwner::Caller,
@@ -389,7 +389,6 @@ fn run_interp(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects,
         symmetry_liveness: warpspec_interp::SymmetryLiveness::Unreduced,
         fp: opts.generator.fp.map(crate::generator::FpIndex::get),
         seed: None,
@@ -415,7 +414,12 @@ fn run_interp(
         memory: crate::interp::memory_limit(),
         ..Default::default()
     };
-    let val = match warpspec_interp::conform(&inputs.spec, &inputs.cfg, &iopts, &copts, limits) {
+    let config = warpspec_interp::RunConfig {
+        grant,
+        limits,
+        options: iopts,
+    };
+    let val = match warpspec_interp::conform(&inputs.spec, &inputs.cfg, &copts, config) {
         Ok(v) => v,
         Err(warpspec_interp::ConformStop::Log { line, message }) => {
             return Err(log_stop(line, &message));

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use warpspec_interp::{Limits, Options, PropertyKind, Stop, Verdict, check};
+use warpspec_interp::{Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,6 +22,15 @@ fn check_temp(
     opts: &Options,
     limits: Limits,
 ) -> Result<warpspec_interp::Report, Stop> {
+    check_temp_with(name, tla, cfg, RunConfig::recorded(opts.clone(), limits))
+}
+
+fn check_temp_with<C: warpspec_interp::RunGrant + Send>(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    config: RunConfig<C>,
+) -> Result<warpspec_interp::Report, Stop> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_interp_parity_{name}_{}_{:?}",
         std::process::id(),
@@ -33,7 +42,7 @@ fn check_temp(
     let cfg_path = dir.join(format!("{name}.cfg"));
     std::fs::write(&spec, tla).expect("write tla");
     std::fs::write(&cfg_path, cfg).expect("write cfg");
-    let res = check(&spec, &cfg_path, opts, limits);
+    let res = warpspec_interp::check_with(&spec, &cfg_path, config);
     let _ = std::fs::remove_dir_all(&dir);
     res
 }
@@ -417,15 +426,17 @@ Next == x' = x
     );
     let opts_io = Options {
         fp: Some(0),
-        effects: effects::startup(),
         ..Options::default()
     };
-    let r = check_temp(
+    let r = check_temp_with(
         "CommOverrides",
         &tla,
         "INIT Init\nNEXT Next\n",
-        &opts_io,
-        Limits::default(),
+        RunConfig {
+            grant: effects::startup(),
+            limits: Limits::default(),
+            options: opts_io,
+        },
     )
     .expect("CommOverrides checks");
     let _ = std::fs::remove_dir_all(&io_dir);
@@ -2526,8 +2537,12 @@ Inv == F(1 \div 0)[1] = 42 /\ F(PrintT("never"))[1] = 42
             nearest: 3,
             behavior: false,
         };
-        let out =
-            warpspec_interp::conform(&spec, &cfg_p, &Options::default(), &opts, Limits::default());
+        let out = warpspec_interp::conform(
+            &spec,
+            &cfg_p,
+            &opts,
+            RunConfig::recorded(Options::default(), Limits::default()),
+        );
         let _ = std::fs::remove_dir_all(&dir);
         out
     };

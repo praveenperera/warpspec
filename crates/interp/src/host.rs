@@ -99,6 +99,11 @@ impl HostServices {
         self.owner.print(startup, output, line)
     }
 
+    /// Asks the run's gate owner to let the checker create its own output file `p`
+    pub(crate) fn permit_output(&self, p: &Path) -> Result<(), String> {
+        self.owner.permit_output(p)
+    }
+
     /// Whether an earlier run of the same check already performed a startup write to `p`
     pub(crate) fn startup_write(&self, p: &Path) -> StartupWrite {
         self.owner.startup_write(p)

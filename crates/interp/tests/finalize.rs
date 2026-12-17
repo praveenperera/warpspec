@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use warpspec_abi::RaisedKind;
 use warpspec_interp::{
     FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
-    Recorded, StartupOutcome, Stop, Verdict, startup,
+    Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
 
 /// A directory of its own for the spec, removed when the test ends
@@ -41,9 +41,11 @@ fn check(name: &str, body: &str, cfg: &str) -> Result<FinalReport, Stop> {
     startup(
         &spec,
         &conf,
-        &Options::default(),
-        Limits::default(),
-        Recorded::default(),
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options: Options::default(),
+        },
         |outcome| match outcome {
             StartupOutcome::Ready(run) => {
                 let (searched, exit) = run.search()?;

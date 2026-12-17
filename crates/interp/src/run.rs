@@ -50,27 +50,62 @@
 //! ```compile_fail
 //! let _ = warpspec_interp::Live { host: todo!() };
 //! ```
+//!
+//! A proof answers only the lookup it was made for: a proof that the finalizers never read the
+//! seen states is no proof about the registers
+//!
+//! ```compile_fail
+//! use warpspec_interp::{Registers, Requirement, SeenStates, UnusedProof};
+//!
+//! fn mix<'r>(proof: UnusedProof<'r, SeenStates>) -> Requirement<'r, Registers> {
+//!     Requirement::Unused(proof)
+//! }
+//! ```
+//!
+//! nor one about another run
+//!
+//! ```compile_fail
+//! use warpspec_interp::{Registers, Requirement, UnusedProof};
+//!
+//! fn cross<'a, 'b>(proof: UnusedProof<'a, Registers>) -> Requirement<'b, Registers> {
+//!     Requirement::Unused(proof)
+//! }
+//! ```
+//!
+//! and only a run that is ready to search proves anything: a searched run has no
+//! `prove_unused`
+//!
+//! ```compile_fail
+//! use warpspec_interp::{Registers, RunGrant, SearchedRun};
+//!
+//! fn late<'r, C: RunGrant>(run: &SearchedRun<'r, C>) {
+//!     let _ = run.prove_unused::<Registers>();
+//! }
+//! ```
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use warpspec_sema::hir::{BuiltinId, ExprKind, JavaNative};
+use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
     Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, conclude,
     search_started, settle,
 };
-use crate::eval::{Machine, Stage};
+use crate::config::{AdmittedStack, RunConfig};
+use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
-use crate::load::{LoadMode, Options, Program, load};
+use crate::load::{LoadMode, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::snapshot::{CompileDecline, StartupSnapshot};
 use crate::startup::{Begun, Started, run_startup};
-use crate::value::Cutoff;
+use crate::value::{Cutoff, Value};
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
 /// so two runs' brands never unify and nothing branded by one is accepted by another
@@ -85,7 +120,14 @@ impl RunIdentity<'_> {
 }
 
 mod sealed {
+    use warpspec_sema::overrides::JavaOverride;
+
     pub trait Phase {}
+
+    pub trait Kind {
+        /// Whether the built-in `id` makes this lookup
+        fn makes(id: JavaOverride) -> bool;
+    }
 }
 
 /// A phase of a run's machine
@@ -147,48 +189,98 @@ pub struct StartupReport {
     pub under_symmetry: Option<UnderSymmetry>,
 }
 
-/// A lookup the finalizers may make of the finished search
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lookup {
-    /// The registers `TLCGet` and `TLCSet` read and write
-    Registers,
-    /// The states the search has seen, which `TLCExt!PickSuccessor` reads
-    SeenStates,
+/// A lookup TLC's finalizers may make of the finished search: [`Registers`] or [`SeenStates`]
+pub trait LookupKind: sealed::Kind {
+    /// What the search hands on for this lookup, where a finalizer may make it
+    type Data<'run>;
 }
 
-/// Proof, for one run, that its finalizers never make a lookup: no ALIAS or POSTCONDITION
-/// reaches an operator that makes it
+/// The registers `TLCGet` and `TLCSet` read and write, `TLCGetOrDefault` among them
 #[derive(Debug)]
-pub struct UnusedProof<'run> {
-    lookup: Lookup,
-    brand: PhantomData<fn(&'run ()) -> &'run ()>,
-}
+pub enum Registers {}
 
-impl UnusedProof<'_> {
-    /// The lookup proven unused
-    pub fn lookup(&self) -> Lookup {
-        self.lookup
+/// The states the search has seen, which `TLCExt!PickSuccessor` reads
+#[derive(Debug)]
+pub enum SeenStates {}
+
+impl sealed::Kind for Registers {
+    fn makes(id: JavaOverride) -> bool {
+        id.operator().effect == OverrideEffect::Registers
     }
 }
 
-/// What a search supplies for one lookup: the value, or proof the finalizers never make it.
-/// A missing value is never an empty one
-#[derive(Debug)]
-pub enum LookupRequirement<'run, T> {
-    Supplied(T),
-    ProvenUnused(UnusedProof<'run>),
+impl sealed::Kind for SeenStates {
+    fn makes(id: JavaOverride) -> bool {
+        id == JavaOverride::PickSuccessor
+    }
 }
 
-/// The registers as the run's own machine holds them once its search is done
-#[derive(Debug)]
-pub struct MachineRegisters {
-    _private: (),
+impl LookupKind for Registers {
+    type Data<'run> = RunRegisters<'run>;
 }
 
-/// The seen states as the run's own machine holds them once its search is done
+impl LookupKind for SeenStates {
+    type Data<'run> = RunSeenStates<'run>;
+}
+
+/// A built-in whose dependencies the call graph cannot follow, which proves nothing unused
+fn unknown(id: JavaOverride) -> bool {
+    id == JavaOverride::TlcEvalDefinition
+}
+
+/// Proof, for one run, that its finalizers never make the lookup `K`: neither the ALIAS, the
+/// POSTCONDITIONs nor the trace recovery they follow reaches a built-in that makes it, through
+/// any operator, reference or wrapper
 #[derive(Debug)]
-pub struct MachineSeenStates {
-    _private: (),
+pub struct UnusedProof<'run, K: LookupKind> {
+    brand: PhantomData<fn(&'run ()) -> &'run ()>,
+    kind: PhantomData<fn() -> K>,
+}
+
+/// What a search hands its finalizers for the lookup `K`: the run's own data, or proof that
+/// no finalizer makes it. Nothing stands in for missing data
+#[derive(Debug)]
+pub enum Requirement<'run, K: LookupKind> {
+    Supplied(K::Data<'run>),
+    Unused(UnusedProof<'run, K>),
+}
+
+/// The registers the run's search left, moved out of its machine until its finalizers run
+#[derive(Debug)]
+pub struct RunRegisters<'run> {
+    brand: PhantomData<fn(&'run ()) -> &'run ()>,
+    registers: HashMap<Register, Value>,
+}
+
+/// The states the run's search saw, moved out of its machine until its finalizers run
+#[derive(Debug)]
+pub struct RunSeenStates<'run> {
+    brand: PhantomData<fn(&'run ()) -> &'run ()>,
+    states: HashSet<Vec<Value>>,
+}
+
+impl RunRegisters<'_> {
+    /// How many registers the search left set
+    pub fn len(&self) -> usize {
+        self.registers.len()
+    }
+
+    /// Whether the search left no register set
+    pub fn is_empty(&self) -> bool {
+        self.registers.is_empty()
+    }
+}
+
+impl RunSeenStates<'_> {
+    /// How many states the search saw
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Whether the search kept no state
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
 }
 
 /// A search's end as its admission owner verified it, for this run alone. Only the run's own
@@ -197,8 +289,20 @@ pub struct VerifiedSearchExit<'run> {
     brand: PhantomData<fn(&'run ()) -> &'run ()>,
     found: Found,
     ending: Option<Ending>,
-    registers: LookupRequirement<'run, MachineRegisters>,
-    seen_states: LookupRequirement<'run, MachineSeenStates>,
+    registers: Requirement<'run, Registers>,
+    seen_states: Requirement<'run, SeenStates>,
+}
+
+impl<'run> VerifiedSearchExit<'run> {
+    /// What the search hands the finalizers for the registers
+    pub fn registers(&self) -> &Requirement<'run, Registers> {
+        &self.registers
+    }
+
+    /// What the search hands the finalizers for the seen states
+    pub fn seen_states(&self) -> &Requirement<'run, SeenStates> {
+        &self.seen_states
+    }
 }
 
 /// A finished check with what its finalizers did
@@ -209,45 +313,35 @@ pub struct FinalReport {
 }
 
 /// Loads the spec `spec` under the cfg `cfg`, runs TLC's startup once in a check's order with
-/// the effects `grant` allows, and hands the outcome to `run` on the interpreter's thread,
-/// whose stack fits recursive definitions. The grant alone decides the run's effects:
-/// `opts.effects` is not read
+/// the effects `config.grant` allows, and hands the outcome to `run` on the interpreter's
+/// thread, whose admitted stack fits recursive definitions
 pub fn startup<C, T>(
     spec: &Path,
     cfg: &Path,
-    opts: &Options,
-    limits: Limits,
-    grant: C,
+    config: RunConfig<C>,
     run: impl for<'run> FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop> + Send,
 ) -> Result<T, Stop>
 where
     C: RunGrant + Send,
     T: Send,
 {
-    let stack = crate::eval::stack_for(limits.memory.address_space);
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("warpspec-interp-run".into())
-            .stack_size(stack)
-            .spawn_scoped(scope, move || {
-                let prog = load(spec, cfg, opts, LoadMode::Finalized)?;
-                let host = host_of(grant);
-                let out = begin(&prog, &host, limits, stack, run);
-                prog.interner.check_order().map_err(Stop::Unsupported)?;
-                out
-            });
-        match worker {
-            Ok(h) => h.join().unwrap_or_else(|_| {
-                Err(Stop::Unsupported(
-                    "the interpreter panicked, which is a bug in it".into(),
-                ))
-            }),
-            Err(e) => Err(Stop::Memory(format!(
-                "the interpreter's thread did not get its {} MiB stack: {e}",
-                stack >> 20
-            ))),
-        }
-    })
+    let RunConfig {
+        grant,
+        limits,
+        options,
+    } = config;
+    let stack = AdmittedStack::admit(limits.memory)?;
+    stack.run(
+        "warpspec-interp-run",
+        move |stack| {
+            let prog = load(spec, cfg, &options, LoadMode::Finalized)?;
+            let host = host_of(grant);
+            let out = begin(&prog, &host, limits, stack, run);
+            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            out
+        },
+        |stop| stop,
+    )
 }
 
 /// Startup on the run's machine over `prog` and `host`, then `run` on its outcome
@@ -305,55 +399,47 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
     }
 }
 
-/// Whether `requirement` answers `lookup`: supplied, or proven unused for that lookup
-fn answers<T>(requirement: &LookupRequirement<'_, T>, lookup: Lookup) -> Result<(), Stop> {
-    match requirement {
-        LookupRequirement::Supplied(_) => Ok(()),
-        LookupRequirement::ProvenUnused(proof) if proof.lookup == lookup => Ok(()),
-        LookupRequirement::ProvenUnused(_) => Err(Stop::Unsupported(format!(
-            "a search exit whose proof is for another lookup than {lookup:?}"
-        ))),
-    }
-}
-
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// What startup left, frozen for other threads, or why it cannot leave this machine
     pub fn snapshot(&self) -> Result<&Arc<StartupSnapshot>, &CompileDecline> {
         self.phase.snapshot.as_ref()
     }
 
-    /// Proof that no ALIAS or POSTCONDITION of this run makes `lookup`, where none does
-    pub fn prove_unused(&self, lookup: Lookup) -> Option<UnusedProof<'run>> {
+    /// Proof that no finalizer of this run makes the lookup `K`, where none does: what the
+    /// ALIAS and the POSTCONDITIONs reach, and the Init, Next and constraints the trace
+    /// recovery before them evaluates, through every operator, reference and wrapper. A name
+    /// the cfg gives that defines nothing, or a built-in the call graph cannot follow, proves
+    /// nothing
+    pub fn prove_unused<K: LookupKind>(&self) -> Option<UnusedProof<'run, K>> {
         let prog = self.prog;
-        let makes = |e: &warpspec_sema::hir::Expr| match lookup {
-            Lookup::Registers => {
-                matches!(
-                    &e.kind,
-                    ExprKind::Builtin(BuiltinId::TlcGet | BuiltinId::TlcSet, _)
-                )
-            }
-            Lookup::SeenStates => matches!(
-                &e.kind,
-                ExprKind::Builtin(BuiltinId::Java(JavaNative::PickSuccessor), _)
-            ),
+        let plan = &prog.plan;
+        let proof = UnusedProof {
+            brand: PhantomData,
+            kind: PhantomData,
+        };
+        if plan.alias.is_none() && plan.postconditions.is_empty() {
+            return Some(proof);
+        }
+        let makes = |e: &Expr| match &e.kind {
+            ExprKind::Builtin(b, _) => b
+                .effect_source()
+                .is_some_and(|id| <K as sealed::Kind>::makes(id) || unknown(id)),
+            _ => false,
         };
         let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
-        let roots = prog.plan.alias.iter().chain(&prog.plan.postconditions);
-        let mut unused = true;
-        for root in roots {
-            match root.op {
-                Some(op) => {
-                    unused &= !hit[op.index()]
-                        && !expr_reaches_pred(&prog.hir.ops[op].body, &hit, &makes);
-                }
-                // a name the cfg gives that defines nothing proves nothing
-                None => unused = false,
-            }
+        let mut roots = Vec::new();
+        for root in plan.alias.iter().chain(&plan.postconditions) {
+            // a name the cfg gives that defines nothing proves nothing
+            roots.push(&prog.hir.ops[root.op?].body);
         }
-        unused.then_some(UnusedProof {
-            lookup,
-            brand: PhantomData,
-        })
+        roots.extend(plan.init.iter());
+        roots.push(&plan.next);
+        roots.extend(&plan.constraints);
+        roots.extend(&plan.action_constraints);
+        roots
+            .into_iter()
+            .all(|e| !expr_reaches_pred(e, &hit, &makes))
+            .then_some(proof)
     }
 
     /// TLC's search from where startup ended, on the run's own machine
@@ -365,6 +451,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 "an ALIAS or POSTCONDITION after a search that continues past its failures".into(),
             ));
         }
+        let unused_registers = self.prove_unused::<Registers>();
+        let unused_seen = self.prove_unused::<SeenStates>();
         let finalizing = Finalizers::of(&self.m)?.map(Finalizing::new);
         let r = search_started(
             &self.m,
@@ -376,12 +464,29 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             finalizing,
         );
         let (found, ending) = r.map_err(|e| settle(&self.m, &self.limits, e))?;
+        let registers = match unused_registers {
+            Some(proof) => Requirement::Unused(proof),
+            None => Requirement::Supplied(RunRegisters {
+                brand: PhantomData,
+                registers: self.m.regs.take(),
+            }),
+        };
+        // the seen states are the search's largest table: a run whose finalizers never read
+        // them drops them here
+        let seen = self.m.seen_states.take();
+        let seen_states = match unused_seen {
+            Some(proof) => Requirement::Unused(proof),
+            None => Requirement::Supplied(RunSeenStates {
+                brand: PhantomData,
+                states: seen,
+            }),
+        };
         let exit = VerifiedSearchExit {
             brand: PhantomData,
             found,
             ending,
-            registers: LookupRequirement::Supplied(MachineRegisters { _private: () }),
-            seen_states: LookupRequirement::Supplied(MachineSeenStates { _private: () }),
+            registers,
+            seen_states,
         };
         let searched = ReferenceMachine {
             identity: self.identity,
@@ -408,8 +513,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
             registers,
             seen_states,
         } = exit;
-        answers(&registers, Lookup::Registers)?;
-        answers(&seen_states, Lookup::SeenStates)?;
+        // what the search handed on goes back to the machine the finalizers run on
+        if let Requirement::Supplied(r) = registers {
+            *self.m.regs.borrow_mut() = r.registers;
+        }
+        if let Requirement::Supplied(seen) = seen_states {
+            *self.m.seen_states.borrow_mut() = seen.states;
+        }
         let finalized = match ending {
             Some(ending) => finish_search(&self.m, &found.0, &found.1, ending),
             None => Ok(Finalized::nothing(Postconditions::None)),

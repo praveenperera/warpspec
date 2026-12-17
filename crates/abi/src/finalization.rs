@@ -394,7 +394,7 @@ pub struct InitialShow<'r> {
 impl<'r> InitialShow<'r> {
     /// What the engine shows, none where the state prints raw
     pub fn request(&self) -> Option<ShowRequest<'r>> {
-        self.alias.then(|| ShowRequest {
+        self.alias.then_some(ShowRequest {
             state: 0,
             pair: Pair::Itself,
             trace: TraceSource::WorkerLookup(RecoveredState {

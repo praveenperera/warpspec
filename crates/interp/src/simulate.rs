@@ -698,7 +698,7 @@ fn run_inner<'a>(
                 .iter()
                 .map(|(s, l)| (s.clone(), l.as_ref().map(|x| x.name.to_string())))
                 .collect();
-            write_sim_behavior_file(prefix, worker, local_id, prog, &flat)
+            write_sim_behavior_file(prefix, worker, local_id, prog, &m.authority, &flat)
                 .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
         }
 

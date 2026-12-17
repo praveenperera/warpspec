@@ -1,0 +1,23 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+"alias"  0
+Extend behavior of length 1 with a "Next" step [<Action line 5, col 9 to line 5, col 34 of module R>]? (Yes/no/explored/states/diff):
+State 1: <Initial predicate>
+/\ x = 0
+/\ _ALIASEvalError = "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.Value tlc2.module.TLCExt.pickSuccessor(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel),\nbut it produced the following error:\nNo line found"
+
+"alias"  1
+State 2: <Next line 5, col 9 to line 5, col 34 of module R>
+/\ x = 1
+/\ _ALIASEvalError = "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.Value tlc2.module.TLCExt.pickSuccessor(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel),\nbut it produced the following error:\nCannot invoke \"tlc2.tool.Action.getName()\" because \"action\" is null"
+
+"alias"  0
+Extend behavior of length 1 with a "Next" step [<Action line 5, col 9 to line 5, col 34 of module R>]? (Yes/no/explored/states/diff):
+"alias"  1
+2 states generated, 1 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+Finished in 00s at (DATE)
+Trace exploration spec path: ./R_TTrace_1797469074.tla

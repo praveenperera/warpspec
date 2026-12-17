@@ -995,6 +995,9 @@ impl<'p> Machine<'p> {
                                     "TLCSet(\"exit\", TRUE) outside breadth-first search",
                                 ));
                             }
+                            // ending the search is the run's own effect: a run with no
+                            // effects refuses it, and a recorded one keeps it in its ledger
+                            self.observe(EffectEvent::RegisterWrite)?;
                             self.queue.set(Queue::Finished);
                         }
                         Ok(Value::TRUE)

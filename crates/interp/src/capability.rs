@@ -23,6 +23,7 @@
 //! ```
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Arc;
 
 use warpspec_abi::SpeculativeLedger;
@@ -120,6 +121,29 @@ impl<'run> Authority<'run> {
         }
     }
 
+    /// The permit to create the checker's own output file `path` (a `-dump` or a simulated
+    /// trace), which only a live run's gate owner grants: an effect-free run writes nothing,
+    /// and a recorded one creates no host file
+    pub(crate) fn output_file<'p>(&self, path: &'p Path) -> Result<OutputPermit<'p>, String>
+    where
+        'run: 'p,
+    {
+        match self {
+            Authority::NoEffects => Err(format!(
+                "creating {} in a run that may have no effects",
+                path.display()
+            )),
+            Authority::Recorded { .. } => Err(format!(
+                "creating {} in a recorded run, which creates no host file",
+                path.display()
+            )),
+            Authority::Live(host) => {
+                host.permit_output(path)?;
+                Ok(OutputPermit { path })
+            }
+        }
+    }
+
     /// Prints `line` to `output` as this authority allows, `Err` with why where it refuses
     pub(crate) fn print(
         &self,
@@ -135,6 +159,29 @@ impl<'run> Authority<'run> {
             }
             Authority::Live(host) => host.print(startup, output, line),
         }
+    }
+}
+
+/// A live gate owner's grant to create one checker output file. Only [`Authority::output_file`]
+/// makes one, so no dump or simulated trace reaches the host without it
+pub(crate) struct OutputPermit<'p> {
+    path: &'p Path,
+}
+
+impl OutputPermit<'_> {
+    /// Creates the file the permit names, consuming the permit
+    pub(crate) fn create(self) -> std::io::Result<std::fs::File> {
+        std::fs::File::create(self.path)
+    }
+
+    /// Creates the file the permit names and the directories above it, then writes `data`
+    pub(crate) fn write_creating_parents(self, data: &[u8]) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(self.path, data)
     }
 }
 
@@ -307,26 +354,8 @@ impl<'run> Capability<'run> for NoEffects {}
 impl<'run> Capability<'run> for Recorded {}
 impl<'run> Capability<'run> for Live<'run> {}
 
-/// What a run's machine may do outside its evaluation, as the run's caller chose
-#[derive(Clone, Debug)]
-pub enum RunEffects {
-    /// Files, processes, prints and reads of the host go through this gate owner, which
-    /// grants each before it happens
-    Live(Arc<dyn EffectObserver>),
-    /// Prints and register writes stay in the run's private ledger, and the run reads only
-    /// these inputs: a file write, a process or any other read of the host is refused
-    Recorded(CapturedInputs),
-}
-
-impl Default for RunEffects {
-    /// A recorded run given no input
-    fn default() -> Self {
-        RunEffects::Recorded(CapturedInputs::default())
-    }
-}
-
-/// The host a run owns, made once from its caller's [`RunEffects`]: the caller's gate owner,
-/// which the run lends its machine as [`Live`], or the inputs a recorded run reads in its place
+/// The host a run owns, made once from its [`RunGrant`]: the caller's gate owner, which the
+/// run lends its machine as [`Live`], or the inputs a recorded run reads in its place
 pub(crate) enum RunHost {
     NoEffects,
     Live(HostServices),
@@ -334,13 +363,6 @@ pub(crate) enum RunHost {
 }
 
 impl RunHost {
-    pub(crate) fn of(effects: RunEffects) -> Self {
-        match effects {
-            RunEffects::Live(owner) => RunHost::Live(HostServices::new(owner)),
-            RunEffects::Recorded(inputs) => RunHost::Recorded(inputs),
-        }
-    }
-
     /// The authority this run's one machine holds
     pub(crate) fn authority(&self) -> Authority<'_> {
         match self {

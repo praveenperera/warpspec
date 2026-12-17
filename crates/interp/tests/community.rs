@@ -5,19 +5,23 @@
 
 use std::path::PathBuf;
 
-use warpspec_interp::{CapturedInputs, Limits, Options, Report, RunEffects, Stop, Verdict, check};
+use warpspec_interp::{
+    CapturedInputs, Limits, Options, Recorded, Report, RunConfig, RunGrant, Stop, Verdict,
+    check_with,
+};
 
 fn spec(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
 }
 
-fn run(name: &str, effects: RunEffects) -> Result<Report, Stop> {
-    let opts = Options {
-        effects,
-        ..Options::default()
-    };
+fn run<C: RunGrant + Send>(name: &str, grant: C) -> Result<Report, Stop> {
     let cfg = spec(name).with_extension("cfg");
-    check(&spec(name), &cfg, &opts, Limits::default())
+    let config = RunConfig {
+        grant,
+        limits: Limits::default(),
+        options: Options::default(),
+    };
+    check_with(&spec(name), &cfg, config)
 }
 
 /// The lines PrintT printed, each one value
@@ -43,7 +47,7 @@ fn pure_operators_print_as_tlc_prints_them() {
     // IOUtils reads the environment as it initializes, which a recorded run takes from
     // what its caller captured
     let captured = CapturedInputs::with_environment(vec![("K".into(), "v".into())]);
-    let r = run("CommunityPure", RunEffects::Recorded(captured)).expect("tier 0 checks it");
+    let r = run("CommunityPure", Recorded::with_inputs(captured)).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
     // TLC's output, line for line
@@ -93,7 +97,7 @@ fn processes_in_assumes_run_once_each_as_tlc_runs_them() {
 fn a_recorded_check_refuses_the_first_process() {
     // a recorded run reaches no host, whatever inputs it was given
     let captured = CapturedInputs::with_environment(Vec::new());
-    let m = refusal(run("CommunityExec", RunEffects::Recorded(captured)));
+    let m = refusal(run("CommunityExec", Recorded::with_inputs(captured)));
     assert!(m.contains("IOUtils!IOExec"), "{m}");
     assert!(m.contains("may not change the host"), "{m}");
 }
@@ -111,7 +115,7 @@ fn a_process_for_each_state_is_refused() {
 #[test]
 fn tostring_of_a_record_of_several_fields_is_refused() {
     for name in ["CommunityRecordOrder", "CommunityRecordInOrder"] {
-        let m = refusal(run(name, RunEffects::default()));
+        let m = refusal(run(name, Recorded::default()));
         assert!(
             m.starts_with("ToString of a value holding a record of several fields"),
             "{name}: {m}"
@@ -122,7 +126,7 @@ fn tostring_of_a_record_of_several_fields_is_refused() {
 /// A record written out of TLC's order of its names is refused where ToJson shows it
 #[test]
 fn json_of_a_record_tlc_holds_as_written_is_refused() {
-    let m = refusal(run("CommunityRecordJsonOrder", RunEffects::default()));
+    let m = refusal(run("CommunityRecordJsonOrder", Recorded::default()));
     assert!(m.starts_with("Json!ToJson of a record"), "{m}");
     assert!(m.contains("[b |-> ..., a |-> ...]"), "{m}");
 }
@@ -131,7 +135,7 @@ fn json_of_a_record_tlc_holds_as_written_is_refused() {
 /// startup and in the invariant (TLC 2026.11.28: 2 states generated, 1 distinct)
 #[test]
 fn a_record_written_in_tlcs_order_converts_to_json_as_tlc_does() {
-    let r = run("CommunityJsonInOrder", RunEffects::default()).expect("tier 0 checks it");
+    let r = run("CommunityJsonInOrder", Recorded::default()).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     let json = r#""{\"a\":2,\"b\":1}""#;
@@ -177,14 +181,14 @@ fn each_family_raises_the_error_tlc_raises() {
         )
         .expect("write the cfg");
         // under Perform too, as each fails before it would start a process or write
-        let r = check(
+        let r = check_with(
             &spec("CommunityErrors"),
             &cfg,
-            &Options {
-                effects: effects::startup(),
-                ..Options::default()
+            RunConfig {
+                grant: effects::startup(),
+                limits: Limits::default(),
+                options: Options::default(),
             },
-            Limits::default(),
         );
         match r {
             Ok(Report {

@@ -68,6 +68,10 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
 
     /// Accounts for an event before it happens, refusing any unavailable effect
     fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String>;
+
+    /// Lets the checker create its own output file `path`, a `-dump` or a simulated trace
+    /// that no spec evaluation writes, or refuses it with why
+    fn permit_output(&self, path: &Path) -> Result<(), String>;
 }
 
 pub use warpspec_sema::overrides::OverrideEffect as Reach;

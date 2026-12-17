@@ -1202,7 +1202,13 @@ fn run_with<'a, F: FnMut(Progress)>(
                 None,
                 prog.dump
                     .as_ref()
-                    .map(crate::diag::empty_dump)
+                    .map(|opt| {
+                        let permit = m
+                            .authority
+                            .output_file(&opt.path)
+                            .map_err(Fault::unsupported)?;
+                        crate::diag::empty_dump(opt, permit)
+                    })
                     .transpose()
                     .map_err(stop)?,
             ),
@@ -1274,7 +1280,7 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
     let dump = prog
         .dump
         .as_ref()
-        .map(crate::diag::DumpWriter::create)
+        .map(|opt| crate::diag::dump_writer(opt, &m.authority))
         .transpose()
         .map_err(stop)?;
     let cont = prog
@@ -7007,6 +7013,39 @@ fn sort_step_keys(step: &mut Json) {
     }
 }
 
+/// The first step of a recovery pass that failed as TLC's does, and how
+fn fails_like_tlc(evidence: &PassEvidence) -> Option<tr::RecoveryFailureKind> {
+    [evidence.prefix, evidence.last_state, evidence.final_step]
+        .into_iter()
+        .find_map(|step| match step {
+            StepEvidence::FailsLikeTlc(kind) => Some(kind),
+            StepEvidence::Clean
+            | StepEvidence::NotRequired
+            | StepEvidence::NotGathered
+            | StepEvidence::Undetermined(_) => None,
+        })
+}
+
+/// How a check that stopped at `f` ends, as TLC's finalizer rule reads it
+fn failure_end(f: &Failure) -> CheckEnd {
+    match f {
+        Failure::Deadlock(_) | Failure::Invariant(_, _, Breach::False) | Failure::Property(..) => {
+            CheckEnd::Answered
+        }
+        Failure::Next(b) => CheckEnd::Raised {
+            before_deadlock: b.cause.raised_before_deadlock(),
+            then_deadlocked: b.then_deadlocked,
+        },
+        Failure::Invariant(_, _, Breach::Error { .. })
+        | Failure::InitPropertyError { .. }
+        | Failure::ActionPropertyError { .. }
+        | Failure::Liveness { .. } => CheckEnd::Raised {
+            before_deadlock: false,
+            then_deadlocked: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7228,38 +7267,5 @@ mod tests {
             matches!(min_orbit(&bad_fun, &perms, budget), Err(Fault::Eval(_))),
             "expected Fault::Eval for equal-sized incomparable function domains"
         );
-    }
-}
-
-/// The first step of a recovery pass that failed as TLC's does, and how
-fn fails_like_tlc(evidence: &PassEvidence) -> Option<tr::RecoveryFailureKind> {
-    [evidence.prefix, evidence.last_state, evidence.final_step]
-        .into_iter()
-        .find_map(|step| match step {
-            StepEvidence::FailsLikeTlc(kind) => Some(kind),
-            StepEvidence::Clean
-            | StepEvidence::NotRequired
-            | StepEvidence::NotGathered
-            | StepEvidence::Undetermined(_) => None,
-        })
-}
-
-/// How a check that stopped at `f` ends, as TLC's finalizer rule reads it
-fn failure_end(f: &Failure) -> CheckEnd {
-    match f {
-        Failure::Deadlock(_) | Failure::Invariant(_, _, Breach::False) | Failure::Property(..) => {
-            CheckEnd::Answered
-        }
-        Failure::Next(b) => CheckEnd::Raised {
-            before_deadlock: b.cause.raised_before_deadlock(),
-            then_deadlocked: b.then_deadlocked,
-        },
-        Failure::Invariant(_, _, Breach::Error { .. })
-        | Failure::InitPropertyError { .. }
-        | Failure::ActionPropertyError { .. }
-        | Failure::Liveness { .. } => CheckEnd::Raised {
-            before_deadlock: false,
-            then_deadlocked: false,
-        },
     }
 }

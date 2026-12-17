@@ -35,7 +35,6 @@ use warpspec_syntax::lower::{self, Ast, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
-use crate::capability::RunEffects;
 use crate::check::Stop;
 use crate::error::{Fault, R};
 use crate::eval::{CachePlan, Env, OpCache};
@@ -509,10 +508,6 @@ pub struct Options {
     pub counterexample: bool,
     /// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
     pub finalizers: FinalizerOwner,
-    /// What the check may do outside its evaluation: write files, start processes and read
-    /// the host through its caller's gate, or keep its prints and read only what the caller
-    /// captured
-    pub effects: RunEffects,
     /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
     pub symmetry_liveness: SymmetryLiveness,
     /// TLC's `-fp`, the fingerprint polynomial whose hash codes order TLC's Java hash maps
@@ -565,7 +560,6 @@ impl Default for Options {
             max_set_size: DEFAULT_MAX_SET_SIZE,
             counterexample: false,
             finalizers: FinalizerOwner::Interpreter,
-            effects: RunEffects::default(),
             symmetry_liveness: SymmetryLiveness::default(),
             fp: None,
             seed: None,
@@ -6219,7 +6213,6 @@ mod tests {
         let conform_err = crate::conform(
             &spec,
             &cfg,
-            &Options::default(),
             &crate::ConformOptions {
                 log_text: "{\"x\": 0}\n".into(),
                 hidden: 0,
@@ -6229,7 +6222,7 @@ mod tests {
                 nearest: 0,
                 behavior: false,
             },
-            crate::Limits::default(),
+            crate::RunConfig::recorded(Options::default(), crate::Limits::default()),
         )
         .expect_err("conform must refuse _POSSIBLE");
         assert!(
@@ -6243,7 +6236,6 @@ mod tests {
         let sim_err = crate::simulate(
             &spec,
             &cfg,
-            &Options::default(),
             &crate::SimOptions {
                 traces: 1,
                 depth: 2,
@@ -6255,7 +6247,7 @@ mod tests {
                 workers: 1,
                 per_worker: None,
             },
-            crate::Limits::default(),
+            crate::RunConfig::recorded(Options::default(), crate::Limits::default()),
         )
         .expect_err("simulate must refuse _POSSIBLE");
         assert!(

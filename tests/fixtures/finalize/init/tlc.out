@@ -1,0 +1,13 @@
+Starting... (DATE)
+Computing initial states...
+"alias"  0
+Error: Invariant Inv is violated by the initial state:
+/\ z = 0
+/\ a = 99
+/\ b = 1
+/\ p = TRUE
+/\ level = 1
+/\ nxt = 0
+
+<<"post", 1, 1, 1, 1, [state |-> {<<1, [x |-> 0]>>}, action |-> {}]>>
+Finished in 00s at (DATE)

@@ -1338,15 +1338,6 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        // verifying a trace replays what the live run saw, so it reads the environment that
-        // run read and touches nothing else
-        effects: if matches!(attempt, Attempt::VerifyTrace) {
-            warpspec_interp::RunEffects::Recorded(
-                warpspec_interp::CapturedInputs::process_environment(),
-            )
-        } else {
-            warpspec_interp::RunEffects::Live(generator.effects.clone())
-        },
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
             Some(SymmetryLiveness::Unreduced) | None => {
@@ -1365,6 +1356,13 @@ fn run(
             && !opts.continue_search
             && !warpspec_interp::is_te_spec_file(&opts.spec),
     };
+    // every attempt but a trace verification performs its effects through the check's gate
+    // owner, which runs the speculative ones without effects
+    let live = |options| warpspec_interp::RunConfig {
+        grant: warpspec_interp::LiveEffects::new(generator.effects.clone()),
+        limits: limits.clone(),
+        options,
+    };
     if allow_modes && let Some(sim_plan) = &opts.simulate {
         let sim_opts = warpspec_interp::SimOptions {
             traces: sim_plan.traces,
@@ -1377,7 +1375,7 @@ fn run(
             workers: sim_plan.workers,
             per_worker: sim_plan.num.map(|n| n.max(1).unsigned_abs()),
         };
-        let res = warpspec_interp::simulate(&inputs.spec, &inputs.cfg, &iopts, &sim_opts, limits);
+        let res = warpspec_interp::simulate(&inputs.spec, &inputs.cfg, &sim_opts, live(iopts));
         let seconds = start.elapsed().as_secs_f64();
         let tier0 = |outcome, reason: Option<String>| Tier0 {
             outcome,
@@ -1491,9 +1489,21 @@ fn run(
     }
     let probing_init = matches!(attempt, Attempt::ProbeInit);
     let verifying = matches!(attempt, Attempt::VerifyTrace);
-    let res = if verifying || matches!(attempt, Attempt::ProbeInit | Attempt::Recheck) {
+    let res = if verifying {
         crate::progress::pause();
-        warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
+        // verifying a trace replays what the live run saw, so it reads the environment that
+        // run read and touches nothing else
+        let config = warpspec_interp::RunConfig {
+            grant: warpspec_interp::Recorded::with_inputs(
+                warpspec_interp::CapturedInputs::process_environment(),
+            ),
+            limits,
+            options: iopts,
+        };
+        warpspec_interp::check_with(&inputs.spec, &inputs.cfg, config)
+    } else if matches!(attempt, Attempt::ProbeInit | Attempt::Recheck) {
+        crate::progress::pause();
+        warpspec_interp::check_with(&inputs.spec, &inputs.cfg, live(iopts))
     } else if crate::progress::active() {
         let mut header = crate::progress::Header::of(report);
         header.backend = Some("cpu");
@@ -1508,8 +1518,7 @@ fn run(
         warpspec_interp::check_with_progress(
             &inputs.spec,
             &inputs.cfg,
-            &iopts,
-            limits,
+            live(iopts),
             move |prints, symmetry| {
                 header.symmetry_warning = symmetry.is_some_and(|s| s.tableau.is_empty())
                     && request.is_some_and(|r| r.mode == SymmetryLiveness::Orbits);
@@ -1522,7 +1531,7 @@ fn run(
             },
         )
     } else {
-        warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
+        warpspec_interp::check_with(&inputs.spec, &inputs.cfg, live(iopts))
     };
     if probing_init
         && !matches!(&res, Ok(r) if r.draws == Draws::None && r.init_diagnostic.is_some())
@@ -2366,6 +2375,34 @@ pub(crate) fn json(t: &Tier0) -> Value {
     serde_json::to_value(t).unwrap_or(Value::Null)
 }
 
+/// The ALIAS rows and POSTCONDITIONs the interpreter ran itself, into the report: the rows
+/// replace the states of the trace it printed, and what the POSTCONDITIONs printed, the run's
+/// last prints, follows the check's output as TLC prints it
+fn apply_finalized(
+    finalized: warpspec_interp::Finalized,
+    inputs: &Inputs,
+    report: &mut Draft,
+    v: &mut Verdict,
+) -> Result<(), Stop> {
+    report.interpreted_finalizers = true;
+    if let Some(rows) = &finalized.alias
+        && (report.trace.is_some() || report.lasso_trace.is_some())
+    {
+        let name = crate::alias::configured(&inputs.cfg)
+            .ok_or_else(|| Stop::unsupported("ALIAS rows for a cfg that names no ALIAS"))?;
+        crate::alias::apply_interpreted(name, rows, report, v)?;
+    }
+    let printed = match &finalized.postconditions {
+        warpspec_interp::Postconditions::Ran { prints, .. } => {
+            let n = report.prints.len();
+            report.prints.split_off(n - (*prints).min(n))
+        }
+        _ => Vec::new(),
+    };
+    crate::postcondition::apply_interpreted(&finalized.postconditions, printed, report, v);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2474,32 +2511,4 @@ mod tests {
         assert!(!report.then_deadlocked);
         assert!(report.rebuild.is_none());
     }
-}
-
-/// The ALIAS rows and POSTCONDITIONs the interpreter ran itself, into the report: the rows
-/// replace the states of the trace it printed, and what the POSTCONDITIONs printed, the run's
-/// last prints, follows the check's output as TLC prints it
-fn apply_finalized(
-    finalized: warpspec_interp::Finalized,
-    inputs: &Inputs,
-    report: &mut Draft,
-    v: &mut Verdict,
-) -> Result<(), Stop> {
-    report.interpreted_finalizers = true;
-    if let Some(rows) = &finalized.alias
-        && (report.trace.is_some() || report.lasso_trace.is_some())
-    {
-        let name = crate::alias::configured(&inputs.cfg)
-            .ok_or_else(|| Stop::unsupported("ALIAS rows for a cfg that names no ALIAS"))?;
-        crate::alias::apply_interpreted(name, rows, report, v)?;
-    }
-    let printed = match &finalized.postconditions {
-        warpspec_interp::Postconditions::Ran { prints, .. } => {
-            let n = report.prints.len();
-            report.prints.split_off(n - (*prints).min(n))
-        }
-        _ => Vec::new(),
-    };
-    crate::postcondition::apply_interpreted(&finalized.postconditions, printed, report, v);
-    Ok(())
 }
