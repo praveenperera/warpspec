@@ -3,7 +3,10 @@
 //! [`Rules::eval`] evaluates an expression to the values it may take and [`Rules::act`] walks
 //! an action (or `Init`) as TLC's successor walk does: conjunctions in order, every disjunct,
 //! `x' = e`, `x' \in S` and `x' \subseteq S` assigning a variable the path has not assigned
-//! yet, every other part tested as a guard. Both are the only wrappers that record what an expression does:
+//! yet, every other part tested as a guard. An assignment's target and an `UNCHANGED` part
+//! name their variable through operator parameters, parameterless definitions, LET
+//! definitions and labels as TLC resolves them; `UNCHANGED` compares any other value in both
+//! states. Both are the only wrappers that record what an expression does:
 //! each evaluation's [`Summary`] joins into the expression's proof, so an expression the
 //! search never evaluates has no proof at all, and one it evaluates is proven to do exactly
 //! what its flows did.
@@ -72,6 +75,15 @@ enum Prim {
     AtAt,
     ToString,
     TlcEval,
+}
+
+/// When TLC enumerates a bound's set: as it evaluates the construct (a quantifier, a CHOOSE,
+/// a set map, an action `\E` or `\A`), or only where the value it builds is used (a set
+/// filter, a function constructor), which checks that the set is one only then
+#[derive(Clone, Copy)]
+enum Demand {
+    Eager,
+    Lazy,
 }
 
 /// The evaluator, and the proof of every expression it has evaluated
@@ -640,9 +652,10 @@ impl<'p> Rules<'p> {
                 return gap(at, "a recursive function of another form");
             }
         };
-        // building the lazy function evaluates nothing past the kept domain
+        // building the lazy function evaluates nothing past the kept domain; applying it
+        // evaluates the definition's body, so the application is the definition's proof
         self.record(f, Summary::default());
-        self.kept_apply(at, id, args, body, None, cx)
+        self.kept_apply(at, id, args, body, Some(&op.body), cx)
     }
 
     /// `body` in a frame of the one argument, where the argument lies in the domain TLC kept
@@ -921,11 +934,13 @@ impl<'p> Rules<'p> {
         Ok(f)
     }
 
-    /// The members of each bound's set in TLC's normalized order
+    /// The members of each bound's set in TLC's normalized order, for a construct TLC
+    /// evaluates as it meets it or, where `demand` is lazy, only where it is used
     fn bind_members(
         &mut self,
         at: &'p Expr,
         binds: &'p [Bind],
+        demand: Demand,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Vec<Rc<NormalizedMembers>>>> {
         for b in binds {
@@ -938,7 +953,11 @@ impl<'p> Rules<'p> {
             let mut f = self.kit.pass(c).map(|()| Vec::new());
             for s in &sets {
                 f = f.bind(|ms: Vec<Rc<NormalizedMembers>>, c| {
-                    Ok(self.kit.members(at, s, c)?.map(|m| {
+                    let members = match demand {
+                        Demand::Eager => self.kit.members(at, s, c)?,
+                        Demand::Lazy => self.kit.lazy_members(at, s, c)?,
+                    };
+                    Ok(members.map(|m| {
                         let mut ms = ms.clone();
                         ms.push(m);
                         ms
@@ -982,7 +1001,7 @@ impl<'p> Rules<'p> {
         body: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let doms = self.bind_members(at, binds, cx)?;
+        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
             let mut bodies = Vec::new();
             for combo in combos(at, &ms)? {
@@ -1001,7 +1020,7 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let binds = std::slice::from_ref(b);
-        let doms = self.bind_members(at, binds, cx)?;
+        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
             let mut bodies = Vec::new();
             for combo in combos(at, &ms)? {
@@ -1023,7 +1042,7 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let binds = std::slice::from_ref(b);
-        let doms = self.bind_members(at, binds, cx)?;
+        let doms = self.bind_members(at, binds, Demand::Lazy, cx)?;
         doms.bind(|ms, c| {
             let all = combos(at, &ms)?;
             let mut parts = Vec::new();
@@ -1050,19 +1069,19 @@ impl<'p> Rules<'p> {
         binds: &'p [Bind],
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let doms = self.bind_members(at, binds, cx)?;
+        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
             let mut parts = Vec::new();
             for combo in combos(at, &ms)? {
                 let envs = self.frames(at, binds, &combo, c.clone())?;
                 parts.push(envs.bind(|env, c| self.eval(body, c.with_env(env)))?);
             }
+            // a member held only by its bounds makes a set known by its size
             self.kit.each_member(at, false, parts, c, |vals, c| {
-                let members = vals
-                    .iter()
-                    .map(|v| Kit::exact(at, v))
-                    .collect::<R<Vec<_>>>()?;
-                self.kit.collected(at, members, c)
+                if vals.len() > MEMBER_LIMIT {
+                    return gap(at, format!("a set of more than {MEMBER_LIMIT} members"));
+                }
+                self.kit.set_enum(at, vals, c)
             })
         })
     }
@@ -1090,7 +1109,7 @@ impl<'p> Rules<'p> {
             let mut ms = self.kit.pass(c).map(|()| Vec::new());
             for s in &sets {
                 ms = ms.bind(|acc: Vec<Rc<NormalizedMembers>>, c| {
-                    Ok(self.kit.members(at, s, c)?.map(|m| {
+                    Ok(self.kit.lazy_members(at, s, c)?.map(|m| {
                         let mut acc = acc.clone();
                         acc.push(m);
                         acc
@@ -1510,14 +1529,14 @@ impl<'p> Rules<'p> {
             }
             ExprKind::Quant(false, binds, body) => self.exists_action(e, binds, body, cx),
             ExprKind::Quant(true, binds, body) => self.forall_action(e, binds, body, cx),
-            ExprKind::Eq(a, b) => match target_var(a, &cx) {
+            ExprKind::Eq(a, b) => match self.target_var(e, a, &cx)? {
                 Some(v) => {
                     let f = self.eval(b, cx)?;
                     f.bind(|x, c| self.kit.assign(e, v, x, c))
                 }
                 None => self.test(e, cx),
             },
-            ExprKind::In(a, b) => match target_var(a, &cx) {
+            ExprKind::In(a, b) => match self.target_var(e, a, &cx)? {
                 Some(v) => {
                     let f = self.eval(b, cx)?;
                     f.bind(|s, c| self.kit.assign_in(e, v, &s, c))
@@ -1527,7 +1546,7 @@ impl<'p> Rules<'p> {
             // TLC assigns an unassigned `x \subseteq S` each member of `SUBSET S`, as it does
             // `x \in SUBSET S`, and tests an assigned one
             ExprKind::Builtin(BuiltinId::Subseteq, xs) => match xs.as_slice() {
-                [lhs, set] => match target_var(lhs, &cx) {
+                [lhs, set] => match self.target_var(e, lhs, &cx)? {
                     Some(v) => {
                         let f = self.eval(set, cx)?;
                         f.bind(|s, c| {
@@ -1663,7 +1682,7 @@ impl<'p> Rules<'p> {
         body: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, ()>> {
-        let doms = self.bind_members(at, binds, cx)?;
+        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
             let all = combos(at, &ms)?;
             let mut paths: Option<Flow<'p, ()>> = None;
@@ -1699,7 +1718,7 @@ impl<'p> Rules<'p> {
                 "an action \\A of several bounds, whose order TLC's walk fixes otherwise",
             );
         }
-        let doms = self.bind_members(at, binds, cx)?;
+        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
             let all = combos(at, &ms)?;
             let mut order: Vec<&Vec<CanonValue>> = Vec::with_capacity(all.len());
@@ -1731,44 +1750,41 @@ impl<'p> Rules<'p> {
         Ok(f.after(before))
     }
 
+    /// One part of an `UNCHANGED`, as TLC takes it once it follows the part's aliases: a
+    /// variable the step has not assigned is assigned its value, a tuple is taken part by
+    /// part, and anything else, an operator applied to arguments included, is compared with
+    /// its value in the next state
     fn unchanged_node(&mut self, at: &'p Expr, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, ()>> {
-        match &x.kind {
+        let caller = cx.env.clone();
+        let (e, env) = self.alias(at, x, caller.clone())?;
+        let cx = cx.with_env(env);
+        let f = match &e.kind {
             ExprKind::Var(v) if cx.target() == Target::Next && cx.unassigned_target(*v) => {
-                let now = self.eval(x, cx)?;
-                now.bind(|val, c| self.kit.assign(at, *v, val, c))
+                let now = self.eval(e, cx)?;
+                now.bind(|val, c| self.kit.assign(at, *v, val, c))?
             }
             ExprKind::Tuple(xs) => {
+                self.enter(at)?;
                 let mut f = self.kit.pass(cx);
                 for y in xs {
                     f = f.bind(|(), c| self.unchanged(at, y, c))?;
                 }
-                Ok(f)
-            }
-            ExprKind::Label(y) => self.unchanged(at, y, cx),
-            ExprKind::Call(id, args)
-                if !kept(self.input, *id)
-                    && !self.program.ops[*id].rec_fn
-                    && self.program.ops[*id].rec_dom_owner.is_none() =>
-            {
-                let op = &self.program.ops[*id];
-                let binds = self.bind_args(at, &op.params, args, &cx)?;
-                let (body, env) = self.body_of(at, Closure::Global(*id), binds)?;
-                self.enter(at)?;
-                let caller = cx.env.clone();
-                let f = self.unchanged(at, body, cx.with_env(env))?;
                 self.leave();
-                Ok(f.rescope(&caller))
+                f
+            }
+            ExprKind::Fresh(_) => {
+                return gap(at, "UNCHANGED of a variable ENABLED primes apart");
             }
             ExprKind::Var(_)
-            | ExprKind::Call(..)
             | ExprKind::Lit(_)
             | ExprKind::Const(_)
             | ExprKind::EvalError(_)
             | ExprKind::Unsupported(_)
             | ExprKind::Local(_)
+            | ExprKind::Label(_)
             | ExprKind::Primed(_)
             | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
+            | ExprKind::Call(..)
             | ExprKind::CallLocal(..)
             | ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
@@ -1804,14 +1820,192 @@ impl<'p> Rules<'p> {
             | ExprKind::Compose(..)
             | ExprKind::Enabled(_)
             | ExprKind::Temporal(..) => {
-                let same = self.same_value(at, x, cx)?;
+                let same = self.same_value(at, e, cx)?;
                 same.bind(|v, c| {
                     self.kit
                         .as_bool(at, &v, c)
                         .bind(|t, c| Ok(self.kit.guard(t, c)))
-                })
+                })?
+            }
+        };
+        Ok(f.rescope(&caller))
+    }
+
+    // ---- names ----
+
+    /// `e` as TLC reads it to find the variable an assignment or an `UNCHANGED` names: a
+    /// label, a LET, a zero-argument definition it does not hold as a value, an operator
+    /// argument and a zero-argument LET definition each stand for their text in its own
+    /// frame
+    fn alias(&self, at: &Expr, e: &'p Expr, env: Env<'p>) -> R<(&'p Expr, Env<'p>)> {
+        let (mut e, mut env) = (e, env);
+        for _ in 0..CALL_DEPTH {
+            let next = match &e.kind {
+                ExprKind::Label(x) => Some((&**x, env.clone())),
+                ExprKind::Let(g, body) => Some((&**body, let_frame(g, &env))),
+                ExprKind::Call(id, args) if args.is_empty() => self.aliased_op(*id),
+                ExprKind::Local(s) => self.aliased_slot(*s, &env),
+                ExprKind::CallLocal(s, args) if args.is_empty() => self.aliased_slot(*s, &env),
+                ExprKind::Call(..)
+                | ExprKind::CallLocal(..)
+                | ExprKind::Lit(_)
+                | ExprKind::Const(_)
+                | ExprKind::EvalError(_)
+                | ExprKind::Unsupported(_)
+                | ExprKind::Var(_)
+                | ExprKind::Primed(_)
+                | ExprKind::Prime(_)
+                | ExprKind::Fresh(_)
+                | ExprKind::Lambda(_)
+                | ExprKind::OpRef(_)
+                | ExprKind::Builtin(..)
+                | ExprKind::And(_)
+                | ExprKind::Or(_)
+                | ExprKind::Not(_)
+                | ExprKind::Implies(..)
+                | ExprKind::Equiv(..)
+                | ExprKind::Eq(..)
+                | ExprKind::Neq(..)
+                | ExprKind::In(..)
+                | ExprKind::NotIn(..)
+                | ExprKind::If(..)
+                | ExprKind::Case(..)
+                | ExprKind::Quant(..)
+                | ExprKind::Choose(..)
+                | ExprKind::SetEnum(_)
+                | ExprKind::SetFilter(..)
+                | ExprKind::SetMap(..)
+                | ExprKind::FuncCons(..)
+                | ExprKind::FuncSet(..)
+                | ExprKind::Record(_)
+                | ExprKind::RecordSet(_)
+                | ExprKind::Except(..)
+                | ExprKind::App(..)
+                | ExprKind::Field(..)
+                | ExprKind::Tuple(_)
+                | ExprKind::Product(_)
+                | ExprKind::Unchanged(_)
+                | ExprKind::SquareAct(..)
+                | ExprKind::AngleAct(..)
+                | ExprKind::Compose(..)
+                | ExprKind::Enabled(_)
+                | ExprKind::Temporal(..) => None,
+            };
+            match next {
+                Some((x, en)) => (e, env) = (x, en),
+                None => return Ok((e, env)),
             }
         }
+        gap(at, format!("names aliased more than {CALL_DEPTH} deep"))
+    }
+
+    /// The text a zero-argument global definition stands for, unless TLC holds it as a value
+    fn aliased_op(&self, id: OpId) -> Option<(&'p Expr, Env<'p>)> {
+        let op = &self.program.ops[id];
+        let text = op.params.is_empty()
+            && !kept(self.input, id)
+            && !op.rec_fn
+            && op.rec_dom_owner.is_none();
+        text.then(|| (&op.body, Env::default()))
+    }
+
+    /// The text a local slot stands for: an operator argument, or a zero-argument definition
+    fn aliased_slot(&self, s: LocalSlot, env: &Env<'p>) -> Option<(&'p Expr, Env<'p>)> {
+        let (b, frame) = env.lookup(s)?;
+        match b {
+            Binding::Deferred { e, env } => Some((e, env)),
+            Binding::Def { group, idx } => {
+                let d = &group.defs[idx];
+                d.params.is_empty().then_some((&d.body, frame))
+            }
+            Binding::Op(Closure::Global(id)) => self.aliased_op(id),
+            Binding::Op(Closure::Def { group, idx, frame }) => {
+                let d = &group.defs[idx];
+                d.params.is_empty().then_some((&d.body, frame))
+            }
+            Binding::Op(Closure::Lambda(..)) | Binding::Val(_) => None,
+        }
+    }
+
+    /// The variable `e` names once its aliases are followed, and whether primed
+    fn var_of(
+        &self,
+        at: &Expr,
+        e: &'p Expr,
+        env: Env<'p>,
+        primed: bool,
+    ) -> R<Option<(VarId, bool)>> {
+        let (e, env) = self.alias(at, e, env)?;
+        match &e.kind {
+            ExprKind::Var(v) => Ok(Some((*v, primed))),
+            ExprKind::Primed(v) => match primed {
+                true => gap(at, "a primed expression inside a prime"),
+                false => Ok(Some((*v, true))),
+            },
+            ExprKind::Prime(x) => match primed {
+                true => gap(at, "a primed expression inside a prime"),
+                false => self.var_of(at, x, env, true),
+            },
+            ExprKind::Fresh(_) => gap(at, "a variable ENABLED primes apart"),
+            ExprKind::Lit(_)
+            | ExprKind::Const(_)
+            | ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::Local(_)
+            | ExprKind::Label(_)
+            | ExprKind::Call(..)
+            | ExprKind::CallLocal(..)
+            | ExprKind::Lambda(_)
+            | ExprKind::OpRef(_)
+            | ExprKind::Builtin(..)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::If(..)
+            | ExprKind::Case(..)
+            | ExprKind::Let(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::Record(_)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Except(..)
+            | ExprKind::App(..)
+            | ExprKind::Field(..)
+            | ExprKind::Tuple(_)
+            | ExprKind::Product(_)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Temporal(..) => Ok(None),
+        }
+    }
+
+    /// The variable `a` assigns on the path `cx`: one it names primed in `Next`, unprimed in
+    /// `Init`, which the path has not assigned yet; any other `a` makes its part a test
+    fn target_var(&self, at: &Expr, a: &'p Expr, cx: &Cx<'p>) -> R<Option<VarId>> {
+        Ok(match self.var_of(at, a, cx.env.clone(), false)? {
+            Some((v, primed)) => {
+                let wanted = match primed {
+                    true => Target::Next,
+                    false => Target::Init,
+                };
+                (cx.target() == wanted && cx.unassigned_target(v)).then_some(v)
+            }
+            None => None,
+        })
     }
 }
 
@@ -1914,61 +2108,6 @@ fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>) -> Env<'p> {
             .map(|idx| Binding::Def { group: g, idx })
             .collect(),
     )
-}
-
-/// The variable `a` assigns on the path `cx`: `x'` in `Next`, `x` in `Init`, where the path has
-/// not assigned it yet
-fn target_var(a: &Expr, cx: &Cx<'_>) -> Option<VarId> {
-    let (v, wanted) = match &a.kind {
-        ExprKind::Primed(v) => (*v, Target::Next),
-        ExprKind::Var(v) => (*v, Target::Init),
-        ExprKind::Lit(_)
-        | ExprKind::Const(_)
-        | ExprKind::EvalError(_)
-        | ExprKind::Unsupported(_)
-        | ExprKind::Local(_)
-        | ExprKind::Label(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::Call(..)
-        | ExprKind::CallLocal(..)
-        | ExprKind::Lambda(_)
-        | ExprKind::OpRef(_)
-        | ExprKind::Builtin(..)
-        | ExprKind::And(_)
-        | ExprKind::Or(_)
-        | ExprKind::Not(_)
-        | ExprKind::Implies(..)
-        | ExprKind::Equiv(..)
-        | ExprKind::Eq(..)
-        | ExprKind::Neq(..)
-        | ExprKind::In(..)
-        | ExprKind::NotIn(..)
-        | ExprKind::If(..)
-        | ExprKind::Case(..)
-        | ExprKind::Let(..)
-        | ExprKind::Quant(..)
-        | ExprKind::Choose(..)
-        | ExprKind::SetEnum(_)
-        | ExprKind::SetFilter(..)
-        | ExprKind::SetMap(..)
-        | ExprKind::FuncCons(..)
-        | ExprKind::FuncSet(..)
-        | ExprKind::Record(_)
-        | ExprKind::RecordSet(_)
-        | ExprKind::Except(..)
-        | ExprKind::App(..)
-        | ExprKind::Field(..)
-        | ExprKind::Tuple(_)
-        | ExprKind::Product(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
-        | ExprKind::Temporal(..) => return None,
-    };
-    (cx.target() == wanted && cx.unassigned_target(v)).then_some(v)
 }
 
 /// A tuple bound is followed only over a set whose every member is proven a tuple by its

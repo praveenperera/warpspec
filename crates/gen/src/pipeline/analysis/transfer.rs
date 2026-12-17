@@ -611,6 +611,10 @@ pub(crate) struct Kit<'a> {
     pub program: &'a ResolvedProgram,
 }
 
+/// Why a lazily built value with an operand of the wrong kind halts the analysis
+const LAZY_OPERAND: &str = "a value TLC builds lazily from an operand of another kind, whose \
+                            error TLC raises only where the value is used";
+
 /// How a canonical operator's error reads: TLC's error is a fault on the path, a decline is
 /// identity sensitivity or a gap
 enum Failed {
@@ -685,6 +689,24 @@ impl<'a> Kit<'a> {
             Ok(v) => Ok(Flow::ret(Val::Canon(v), cx)),
             Err(e) => match op_failed(at, e) {
                 Failed::Fault => Ok(Flow::fault(at, &cx)),
+                Failed::Halt(h) => Err(h),
+            },
+        }
+    }
+
+    /// The flow of a canonical operator whose value TLC builds lazily: TLC checks the
+    /// operands only where the value is used, which the analysis does not follow, so the
+    /// error is a gap and never a fault that would end paths TLC continues
+    fn lazy_canon<'p>(
+        &self,
+        at: &Expr,
+        r: Result<CanonValue, OpError>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        match r {
+            Ok(v) => Ok(Flow::ret(Val::Canon(v), cx)),
+            Err(e) => match op_failed(at, e) {
+                Failed::Fault => gap(at, LAZY_OPERAND),
                 Failed::Halt(h) => Err(h),
             },
         }
@@ -910,6 +932,31 @@ impl<'a> Kit<'a> {
             Val::Set { .. } => gap(at, "enumerating a set the analysis knows only by its size"),
             Val::Lazy(_) => gap(at, "enumerating an infinite set"),
             Val::Int(_) | Val::Seq { .. } => Ok(Flow::fault(at, &cx)),
+        }
+    }
+
+    /// The members of the domain of a construct TLC builds lazily (a set filter, a function
+    /// constructor): a gap where `v` is no set, an error TLC raises only where the construct
+    /// is used
+    pub fn lazy_members<'p>(
+        &self,
+        at: &Expr,
+        v: &Val,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Rc<NormalizedMembers>>> {
+        match v {
+            Val::Canon(c) => match c.node() {
+                Node::Set(_) => self.members(at, v, cx),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => gap(at, LAZY_OPERAND),
+            },
+            Val::Set { .. } | Val::Lazy(_) => self.members(at, v, cx),
+            Val::Int(_) | Val::Seq { .. } => gap(at, LAZY_OPERAND),
         }
     }
 
@@ -1218,16 +1265,39 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => gap(at, "compares an integer with another kind"),
             },
-            Cover::Seq { elem, .. } | Cover::Set { elem, .. } => {
+            // TLC compares a set with a set and a sequence with a sequence; a set against a
+            // tuple is its error, which the abstract transfers do not pair
+            Cover::Seq { elem, .. } => {
                 let parts = match v.node() {
-                    Node::Seq(xs) | Node::Set(xs) => xs,
+                    Node::Seq(xs) => xs,
                     Node::Bool(_)
                     | Node::Int(_)
                     | Node::Str(_)
                     | Node::Model(_)
+                    | Node::Set(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => {
-                        return gap(at, "compares a collection with another kind");
+                        return gap(at, "compares a sequence with another kind");
+                    }
+                };
+                match elem {
+                    Some(e) => parts
+                        .iter()
+                        .try_for_each(|p| self.comparable_with(at, e, p)),
+                    None => Ok(()),
+                }
+            }
+            Cover::Set { elem, .. } => {
+                let parts = match v.node() {
+                    Node::Set(xs) => xs,
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => {
+                        return gap(at, "compares a set with another kind");
                     }
                 };
                 match elem {
@@ -1490,7 +1560,7 @@ impl<'a> Kit<'a> {
                     SetOp::Intersect => ops::intersect(self.tree, x, y),
                     SetOp::Minus => ops::diff(self.tree, x, y),
                 };
-                self.canon(at, r, cx)
+                self.lazy_canon(at, r, cx)
             }
             (Val::Lazy(_), _) | (_, Val::Lazy(_)) => {
                 gap(at, "a set operation on a set TLC holds unconverted")
@@ -1498,7 +1568,7 @@ impl<'a> Kit<'a> {
             (x, y) => {
                 let (Some((ca, ea)), Some((cb, eb))) = (self.set_shape(x), self.set_shape(y))
                 else {
-                    return Ok(Flow::fault(at, &cx));
+                    return gap(at, LAZY_OPERAND);
                 };
                 if let (Some(p), Some(q)) = (&ea, &eb) {
                     self.covers_comparable(at, p, q)?;
@@ -1599,9 +1669,11 @@ impl<'a> Kit<'a> {
                 {
                     return gap(at, "SUBSET of more than 12 members");
                 }
-                self.canon(at, ops::subset(self.tree, x), cx)
+                self.lazy_canon(at, ops::subset(self.tree, x), cx)
             }
-            (SetUnary::Union, Val::Canon(x)) => self.canon(at, ops::big_union(self.tree, x), cx),
+            (SetUnary::Union, Val::Canon(x)) => {
+                self.lazy_canon(at, ops::big_union(self.tree, x), cx)
+            }
             (SetUnary::Domain, Val::Canon(x)) => match x.node() {
                 Node::Str(_) => gap(at, "DOMAIN of a string"),
                 Node::Bool(_)
@@ -1625,17 +1697,24 @@ impl<'a> Kit<'a> {
                 at,
                 "an operator on a value the analysis knows only by its size",
             ),
-            (SetUnary::Subset | SetUnary::Union | SetUnary::Domain, Val::Int(_)) => {
-                Ok(Flow::fault(at, &cx))
-            }
+            (SetUnary::Subset | SetUnary::Union, Val::Int(_)) => gap(at, LAZY_OPERAND),
+            // TLC takes DOMAIN as it evaluates it
+            (SetUnary::Domain, Val::Int(_)) => Ok(Flow::fault(at, &cx)),
         }
     }
 
     /// `Cardinality(s)`: TLC's error for a set of more members than its integers count
     pub fn cardinality<'p>(&self, at: &Expr, a: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match self.set_shape(a) {
-            Some((card, _)) => {
-                let mut out = match card.max() > INT_MAX {
+            Some((card, elem)) => {
+                // an open size stands for any size past its seed, so TLC's overflow error is
+                // possible unless the members' own universe is no larger than TLC's limit
+                let bounded = elem
+                    .as_ref()
+                    .and_then(Cover::count)
+                    .is_some_and(|n| n <= INT_MAX as u64);
+                let over = card.max() > INT_MAX || (card.open_hi && !bounded);
+                let mut out = match over {
                     true => Flow::fault(at, &cx),
                     false => Flow::empty(),
                 };
@@ -1711,7 +1790,7 @@ impl<'a> Kit<'a> {
                 | Node::Model(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
-                | Node::Fun(_) => return Ok(Flow::fault(at, &cx)),
+                | Node::Fun(_) => return gap(at, LAZY_OPERAND),
             };
             if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
                 return gap(at, format!("a product of more than {MEMBER_LIMIT} tuples"));
@@ -1733,7 +1812,7 @@ impl<'a> Kit<'a> {
                 Ok(t) => tuples.push(t),
                 Err(e) => {
                     return match op_failed(at, e) {
-                        Failed::Fault => Ok(Flow::fault(at, &cx)),
+                        Failed::Fault => gap(at, LAZY_OPERAND),
                         Failed::Halt(h) => Err(h),
                     };
                 }
@@ -1748,7 +1827,7 @@ impl<'a> Kit<'a> {
             return gap(at, "a set of functions over sets not held exactly");
         };
         let (Node::Set(dom), Node::Set(rng)) = (sv.node(), tv.node()) else {
-            return Ok(Flow::fault(at, &cx));
+            return gap(at, LAZY_OPERAND);
         };
         let count = (rng.len() as f64).powi(dom.len() as i32);
         if count > MEMBER_LIMIT as f64 {
@@ -1773,7 +1852,7 @@ impl<'a> Kit<'a> {
                 Ok(f) => fs.push(f),
                 Err(e) => {
                     return match op_failed(at, e) {
-                        Failed::Fault => Ok(Flow::fault(at, &cx)),
+                        Failed::Fault => gap(at, LAZY_OPERAND),
                         Failed::Halt(h) => Err(h),
                     };
                 }
@@ -2129,7 +2208,7 @@ impl<'a> Kit<'a> {
                 return gap(at, "a set of records over sets not held exactly");
             };
             let Node::Set(ms) = c.node() else {
-                return Ok(Flow::fault(at, &cx));
+                return gap(at, LAZY_OPERAND);
             };
             if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
                 return gap(at, format!("a set of more than {MEMBER_LIMIT} records"));
@@ -2153,7 +2232,7 @@ impl<'a> Kit<'a> {
                 Ok(v) => recs.push(v),
                 Err(e) => {
                     return match op_failed(at, e) {
-                        Failed::Fault => Ok(Flow::fault(at, &cx)),
+                        Failed::Fault => gap(at, LAZY_OPERAND),
                         Failed::Halt(h) => Err(h),
                     };
                 }
@@ -2162,14 +2241,15 @@ impl<'a> Kit<'a> {
         self.collected(at, recs, cx)
     }
 
-    /// The function of `graph`, every key and value canonical
+    /// The function a constructor TLC builds lazily makes of `graph`, every key and value
+    /// canonical
     pub fn function<'p>(
         &self,
         at: &Expr,
         graph: Vec<(CanonValue, CanonValue)>,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        self.canon(at, ops::function(self.tree, graph), cx)
+        self.lazy_canon(at, ops::function(self.tree, graph), cx)
     }
 
     /// `a :> b`
@@ -2323,7 +2403,8 @@ impl<'a> Kit<'a> {
 
     /// `CHOOSE x \in S : P` over members whose predicates gave `bodies`: any member whose
     /// predicate may hold, in whatever order TLC enumerates the set; TLC's error where a
-    /// predicate may fail or none may hold
+    /// predicate may fail, and where no member's predicate is sure to hold, since a state
+    /// may then have no member that satisfies it
     pub fn choose<'p>(
         &self,
         at: &Expr,
@@ -2332,17 +2413,25 @@ impl<'a> Kit<'a> {
     ) -> Flow<'p, Val> {
         let mut effects = EffectSummary::default();
         let mut fault = false;
+        let mut sure = false;
         let mut chosen = Vec::new();
         for (m, b) in bodies {
             let s = b.summary();
             effects = effects.join(s.effects);
             fault |= s.may_fault;
-            if b.returns().any(|(r, _)| r.holds()) {
+            let ends = b.len();
+            let holds: Vec<bool> = b.returns().map(|(r, _)| r.holds()).collect();
+            // only a predicate that ends every path TRUE settles the choice in every state
+            sure |= !s.may_fault
+                && !holds.is_empty()
+                && holds.len() == ends
+                && holds.iter().all(|h| *h);
+            if holds.iter().any(|h| *h) {
                 chosen.push(m);
             }
         }
         let cx = cx.effect(effects);
-        let mut out = match fault || chosen.is_empty() {
+        let mut out = match fault || !sure {
             true => Flow::fault(at, &cx),
             false => Flow::empty(),
         };
@@ -2382,16 +2471,18 @@ impl<'a> Kit<'a> {
                 vals.push(v);
             }
         }
-        if fault {
-            return match lazy {
-                true => gap(
-                    at,
-                    "a construct TLC evaluates on demand, whose part may fail where demanded",
-                ),
-                false => Ok(Flow::fault(at, &cx)),
-            };
+        match (fault, lazy) {
+            (false, true | false) => build(vals, cx),
+            (true, true) => gap(
+                at,
+                "a construct TLC evaluates on demand, whose part may fail where demanded",
+            ),
+            // each part's one value is what every path that does not fail gives it
+            (true, false) => {
+                let fails = Flow::fault(at, &cx);
+                Ok(fails.union(build(vals, cx)?))
+            }
         }
-        build(vals, cx)
     }
 
     // ---- TLC module ----

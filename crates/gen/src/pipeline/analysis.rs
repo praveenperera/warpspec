@@ -21,7 +21,9 @@
 //!    heap order or lazy form, [`DeclineReason::UnsupportedEffect`] for an effect whose order
 //!    no compiled search fixes (the clock, TLC's registers and statistics, named registers)
 //! 6. [`DeclineReason::UnsupportedEffect`]: any effect on a GPU target or where the options
-//!    grant none
+//!    grant none, and on those a SPECIFICATION's fairness, which TLC evaluates in its
+//!    liveness pass the solve does not follow; elsewhere fairness counts as an effect the
+//!    search may perform
 //!
 //! An expression's class is projected from its proof and never assumed. The solve records a
 //! proof for an expression only where it evaluated it, joining what every evaluation did:
@@ -203,10 +205,16 @@ pub fn analyze<'i, 's>(
         .iter()
         .map(|(id, s)| (*id, class_of(*s)))
         .collect();
+    // TLC evaluates the fairness conjuncts in its liveness pass, which the solve does not
+    // follow, so whatever they may do is unproven rather than absent
+    let unfollowed = EffectSummary {
+        unknown_call: !plan.fairness.is_empty(),
+        ..EffectSummary::default()
+    };
     let reached = plan
         .checked_exprs()
         .filter_map(|e| reach.proofs.get(&e.id()))
-        .fold(EffectSummary::default(), |acc, s| acc.join(s.effects));
+        .fold(unfollowed, |acc, s| acc.join(s.effects));
     effects(input, &graph, &op_effects, reached, opts)?;
     Ok(Solved {
         input,
@@ -380,6 +388,14 @@ fn effects(
             .find(|(id, _)| graph.reachable[id.index()] && bad(op_effects[id.index()]))
             .map(|(id, _)| id)
     };
+    if !input.plan.fairness.is_empty() && (opts.gpu_target || !opts.allow_effects) {
+        return Err(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: "TLC evaluates the fairness conjuncts in its liveness pass, which the \
+                  analysis does not follow, so no proof shows they perform no effect"
+                .into(),
+        });
+    }
     if reached.any() && opts.gpu_target {
         return Err(DeclineReason::UnsupportedEffect {
             op: owner(&|e: EffectSummary| e.any()),

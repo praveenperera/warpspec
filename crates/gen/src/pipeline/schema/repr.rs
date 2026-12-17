@@ -518,18 +518,7 @@ fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> 
 /// one, so no leaf ever spans two words
 pub(crate) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<u64, DeclineReason> {
     let leaf = |bits: u32| place_leaf(at, bits, var);
-    let repeat = |elem: &VarRepr, n: u32, from: u64| -> Result<u64, DeclineReason> {
-        let mut end = from;
-        for _ in 0..n {
-            let next = place(elem, end, var)?;
-            // an element with no bits places nothing however often it repeats
-            if next == end {
-                break;
-            }
-            end = next;
-        }
-        Ok(end)
-    };
+    let repeat = |elem: &VarRepr, n: u32, from: u64| repeat(elem, n, from, var);
     match r {
         VarRepr::Bool => leaf(1),
         VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
@@ -549,6 +538,38 @@ pub(crate) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<u64, Dec
     }
 }
 
+/// The bit just past `n` copies of `elem` placed one after another from bit `from`
+///
+/// Where an element ends depends only on where in its word it starts, so the starts repeat
+/// within [`WORD_BITS`] + 1 elements and every later cycle advances by the same number of
+/// bits; the run is placed in time bounded by the word size, not by `n`
+fn repeat(elem: &VarRepr, n: u32, from: u64, var: Option<VarId>) -> Result<u64, DeclineReason> {
+    const PHASES: usize = WORD_BITS as usize;
+    let mut seen: [Option<(u32, u64)>; PHASES] = [None; PHASES];
+    let mut end = from;
+    let mut i = 0;
+    while i < n {
+        let phase = (end % WORD_BITS) as usize;
+        if let Some((j, was)) = seen[phase] {
+            let period = i - j;
+            let cycles = (n - i) / period;
+            end = u64::from(cycles)
+                .checked_mul(end - was)
+                .and_then(|d| end.checked_add(d))
+                .ok_or_else(|| limit(var))?;
+            // fewer than one period is left, which no longer repeats a start
+            for _ in i + cycles * period..n {
+                end = place(elem, end, var)?;
+            }
+            return Ok(end);
+        }
+        seen[phase] = Some((i, end));
+        end = place(elem, end, var)?;
+        i += 1;
+    }
+    Ok(end)
+}
+
 /// The bit just past a leaf of `bits` bits placed at `at` or at the start of the next word
 fn place_leaf(at: u64, bits: u32, var: Option<VarId>) -> Result<u64, DeclineReason> {
     let bits = u64::from(bits);
@@ -561,12 +582,13 @@ fn place_leaf(at: u64, bits: u32, var: Option<VarId>) -> Result<u64, DeclineReas
             why: format!("a {bits}-bit part is wider than a state word"),
         });
     }
-    let start = if at % WORD_BITS + bits > WORD_BITS {
-        at.next_multiple_of(WORD_BITS)
-    } else {
-        at
+    let start = match at % WORD_BITS + bits > WORD_BITS {
+        true => at.checked_next_multiple_of(WORD_BITS),
+        false => Some(at),
     };
-    Ok(start + bits)
+    start
+        .and_then(|s| s.checked_add(bits))
+        .ok_or_else(|| limit(var))
 }
 
 /// The width of a count from 0 to `max`
@@ -576,8 +598,87 @@ fn count_bits(max: u32, var: Option<VarId>) -> Result<u32, DeclineReason> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OPEN_LEN, int_repr, open_seq_len};
+    use super::{OPEN_LEN, int_repr, open_seq_len, place};
     use crate::pipeline::types::{CompileOptions, VarRepr, Width};
+
+    /// Placement one element at a time, the rule `place` must agree with
+    fn naive(r: &VarRepr, at: u64) -> u64 {
+        let leaf = |at: u64, bits: u64| match bits {
+            0 => at,
+            _ if at % 64 + bits > 64 => at.next_multiple_of(64) + bits,
+            _ => at + bits,
+        };
+        match r {
+            VarRepr::Bool => leaf(at, 1),
+            VarRepr::Int { bits, .. } => leaf(at, u64::from(bits.bits())),
+            VarRepr::Tuple(parts) => parts.iter().fold(at, |end, p| naive(p, end)),
+            VarRepr::SparseSet { cap, elem } => {
+                let count = u64::from(32 - cap.leading_zeros());
+                (0..*cap).fold(leaf(at, count), |end, _| naive(elem, end))
+            }
+            _ => unreachable!("only the shapes these tests build"),
+        }
+    }
+
+    fn int(bits: u32) -> VarRepr {
+        VarRepr::Int {
+            min: 0,
+            bits: Width::new(bits),
+        }
+    }
+
+    #[test]
+    fn repeated_elements_place_as_one_at_a_time() {
+        let shapes = [
+            int(3),
+            int(0),
+            int(64),
+            VarRepr::Tuple(vec![int(5), VarRepr::Bool, int(17)]),
+            VarRepr::SparseSet {
+                cap: 3,
+                elem: Box::new(int(7)),
+            },
+        ];
+        for elem in &shapes {
+            for cap in [0, 1, 2, 20, 21, 22, 63, 64, 65, 1000, 4097] {
+                for at in [0, 5, 63, 64, 130] {
+                    let set = VarRepr::SparseSet {
+                        cap,
+                        elem: Box::new(elem.clone()),
+                    };
+                    assert_eq!(
+                        place(&set, at, None).unwrap(),
+                        naive(&set, at),
+                        "{elem:?} x {cap} from {at}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huge_runs_place_without_walking_every_element() {
+        // a 32-bit count fills bits 0..32, then 3-bit elements: 10 fill the first word to
+        // bit 62 and every later word holds 21, the last word holding the rest
+        let set = VarRepr::SparseSet {
+            cap: u32::MAX,
+            elem: Box::new(int(3)),
+        };
+        let rest = u64::from(u32::MAX) - 10;
+        let whole = rest / 21;
+        let tail = rest % 21;
+        let end = 64 + whole * 64 + tail * 3;
+        assert_eq!(place(&set, 0, None).unwrap(), end);
+        // a run nested in a run multiplies past what the placement counts in
+        let nested = VarRepr::SparseSet {
+            cap: u32::MAX,
+            elem: Box::new(VarRepr::SparseSet {
+                cap: u32::MAX,
+                elem: Box::new(int(64)),
+            }),
+        };
+        assert!(place(&nested, 0, None).is_err());
+    }
 
     #[test]
     fn open_integers_take_room_or_tlc_range() {

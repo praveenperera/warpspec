@@ -1907,3 +1907,397 @@ fn a_search_past_its_state_limit_keeps_every_value_it_cut_short() {
         assert_eq!(var(&plan, "y").bounds, closed(0, 150));
     });
 }
+
+/// Both passes on the module `name` of `body` under `cfg`, handed to `check`
+fn solved(
+    name: &str,
+    body: &str,
+    cfg: &str,
+    check: impl FnOnce(&CompilerInput<'_>, &Analysis, &LayoutPlan) + Send,
+) {
+    with_input(&module(name, body), cfg, |input| {
+        let (a, plan) = compile(input, &probe());
+        check(input, &a, &plan);
+    });
+}
+
+/// A module over `VARIABLE x` from `x = 0` whose Next is `next`, the second disjunct of
+/// which leaves `x` unchanged so every step TLC takes from 0 is checked
+fn from_zero(next: &str) -> String {
+    format!(
+        "EXTENDS Integers, Sequences, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+         Next == (x = 0 /\\ x' = {next}) \\/ UNCHANGED x"
+    )
+}
+
+#[test]
+fn comparing_a_set_with_a_sequence_is_never_unequal() {
+    // TLC stops with an error comparing `1..5000` with `<<1, 2>>`: the analysis must not
+    // answer FALSE and take the ELSE branch
+    declines_with(
+        "SetVsSeq",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = IF (1..5000) = <<1, 2>> THEN 1 ELSE 2",
+        PLAIN,
+        unsupported,
+    );
+}
+
+#[test]
+fn choose_fails_unless_some_member_surely_satisfies() {
+    // TLC fails at x = 0: no member of {1} equals 0
+    solved(
+        "ChooseNone",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..260\n\
+         Next == x' = CHOOSE z \\in {1} : z = x",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValueFault);
+            assert_eq!(var(plan, "x").bounds, closed(0, 260));
+        },
+    );
+    solved(
+        "ChooseSure",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = CHOOSE z \\in {1, 2} : z = 2",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValuePure);
+            assert_eq!(var(plan, "x").bounds, closed(0, 2));
+        },
+    );
+}
+
+#[test]
+fn a_set_map_keeps_the_success_beside_its_possible_failure() {
+    // the map's one member is 2147483647 only where x = 260, else past TLC's integers: TLC
+    // (525 generated, 262 distinct) reaches z = 1 from x = 260
+    solved(
+        "MapFault",
+        "EXTENDS Naturals\nVARIABLES x, z\nInit == x \\in 0..260 /\\ z = 0\n\
+         Next == (x = 260 /\\ x' = x /\\ z' = IF {(260 - x) + 2147483647 : i \\in {1}} = \
+         {2147483647} THEN 1 ELSE 0) \\/ UNCHANGED <<x, z>>",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValueFault);
+            assert_eq!(var(plan, "x").bounds, closed(0, 260));
+            assert_eq!(var(plan, "z").bounds, closed(0, 1));
+        },
+    );
+}
+
+#[test]
+fn lazy_set_constructors_of_other_kinds_decline_and_eager_ones_fail() {
+    // TLC builds each of these lazily and raises no error for an operand that is no set
+    // until the value is used: Head never uses it, and TLC takes the step (4 generated, 2
+    // distinct)
+    let lazy = [
+        ("LazyCup", "Head(<<1, x \\cup 2>>)"),
+        ("LazyCap", "Head(<<1, x \\cap 2>>)"),
+        ("LazyDiff", "Head(<<1, x \\ 2>>)"),
+        ("LazySubset", "Head(<<1, SUBSET x>>)"),
+        ("LazyUnion", "Head(<<1, UNION x>>)"),
+        ("LazyProduct", "Head(<<1, x \\X 2>>)"),
+        ("LazyFuncSet", "Head(<<1, [x -> 2]>>)"),
+        ("LazyRecSet", "Head(<<1, [a : x]>>)"),
+        ("LazyFilter", "Head(<<1, {i \\in x : TRUE}>>)"),
+        ("LazyFunc", "Head(<<1, [i \\in x |-> 1]>>)"),
+        ("LazySeqSet", "Head(<<1, Seq(x)>>)"),
+        ("LazySubseteq", "IF {} \\subseteq (SUBSET x) THEN 1 ELSE 0"),
+    ];
+    for (name, next) in lazy {
+        declines_with(name, &from_zero(next), PLAIN, unsupported);
+    }
+    // TLC stops on `{1} \cup {"a"}` and keeps `{1, "a"}` unbuilt where Head drops it: both
+    // depend on which value TLC's order receives
+    for (name, next) in [
+        ("LazyCupMixed", "Head(<<1, {1} \\cup {\"a\"}>>)"),
+        ("EagerSetEnum", "Head(<<1, {1, \"a\"}>>)"),
+    ] {
+        declines_with(name, &from_zero(next), PLAIN, identity);
+    }
+    // TLC evaluates these at once and stops with its error before any step from 0
+    for (name, next) in [
+        ("EagerMap", "Head(<<1, {1 : i \\in x}>>)"),
+        ("EagerDomain", "Head(<<1, DOMAIN x>>)"),
+        ("EagerRange", "Head(<<1, x..{}>>)"),
+        ("LenSet", "Len({})"),
+    ] {
+        solved(name, &from_zero(next), PLAIN, |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValueFault, "{name}");
+            assert_eq!(var(plan, "x").bounds, closed(0, 0), "{name}");
+        });
+    }
+}
+
+#[test]
+fn assignment_targets_resolve_through_names_as_tlc_does() {
+    // TLC assigns `x'` through an operator parameter, a definition, a LET name, a label and
+    // a primed LET: each reaches x = 1
+    let named = [
+        ("SetArg", "Set(v, e) == v' = e", "Set(x, 1) \\/ UNCHANGED x"),
+        (
+            "InArg",
+            "In(v, S) == v' \\in S",
+            "In(x, {1}) \\/ UNCHANGED x",
+        ),
+        ("DefAlias", "V == x", "V' = 1 \\/ UNCHANGED x"),
+        ("LetAlias", "", "(LET v == x IN v' = 1) \\/ UNCHANGED x"),
+        ("LabelLhs", "A == L :: x'", "A = 1 \\/ UNCHANGED x"),
+        ("LetLhs", "", "(LET v == x IN v)' = 1"),
+    ];
+    for (name, defs, next) in named {
+        solved(
+            name,
+            &format!("EXTENDS Naturals\nVARIABLE x\n{defs}\nInit == x = 0\nNext == {next}"),
+            PLAIN,
+            |input, a, plan| {
+                assert_eq!(next_root(input, a), ExprClass::ValuePure, "{name}");
+                assert_eq!(var(plan, "x").bounds, closed(0, 1), "{name}");
+            },
+        );
+    }
+    solved(
+        "InitArg",
+        "EXTENDS Naturals\nVARIABLE x\nInitVar(v) == v = 0\nInit == InitVar(x)\n\
+         Next == x' = 1 \\/ UNCHANGED x",
+        PLAIN,
+        |_, _, plan| assert_eq!(var(plan, "x").bounds, closed(0, 1)),
+    );
+    solved(
+        "SubArg",
+        "EXTENDS Naturals\nVARIABLE x\nSub(v, S) == v' \\subseteq S\nInit == x = {}\n\
+         Next == Sub(x, {1}) \\/ UNCHANGED x",
+        PLAIN,
+        |_, _, plan| {
+            let x = var(plan, "x");
+            assert_eq!(x.sort, Sort::Set(Box::new(Sort::Int)));
+            match &x.repr {
+                VarRepr::BitSet { universe, .. } => assert_eq!(shown(universe), ["1"]),
+                other => panic!("expected a bitset, got {other:?}"),
+            }
+        },
+    );
+    // a bound value is no variable: `v' = 1` tests v's successor, which TLC cannot take,
+    // and the check deadlocks at x = 0
+    solved(
+        "ValueLhs",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == \\E v \\in {x} : v' = 1",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValuePure);
+            assert_eq!(var(plan, "x").bounds, closed(0, 0));
+        },
+    );
+}
+
+#[test]
+fn unchanged_resolves_names_and_compares_every_other_value() {
+    // TLC keeps `y` through a parameter, a LET name and a LET wrapper, and compares a
+    // constant, a kept definition and a bound value with themselves: x flips, y stays 0
+    let stays = [
+        (
+            "StayArg",
+            "Stay(v) == UNCHANGED v",
+            "(x = 0 /\\ x' = 1 /\\ Stay(y)) \\/ UNCHANGED <<x, y>>",
+        ),
+        (
+            "StayLet",
+            "",
+            "(x = 0 /\\ x' = 1 /\\ LET v == y IN UNCHANGED v) \\/ UNCHANGED <<x, y>>",
+        ),
+        ("UnchLet", "", "x' = 1 - x /\\ UNCHANGED (LET v == y IN v)"),
+        (
+            "UnchBound",
+            "",
+            "x' = 1 - x /\\ \\E v \\in {1} : UNCHANGED <<y, v>>",
+        ),
+        ("UnchKept", "K == 1", "x' = 1 - x /\\ UNCHANGED <<y, K>>"),
+        ("UnchConst", "", "x' = 1 - x /\\ UNCHANGED <<y, N>>"),
+    ];
+    for (name, defs, next) in stays {
+        solved(
+            name,
+            &format!(
+                "EXTENDS Naturals\nCONSTANT N\nVARIABLES x, y\n{defs}\n\
+                 Init == x = 0 /\\ y = 0\nNext == {next}"
+            ),
+            "CONSTANT N = 1\nINIT Init\nNEXT Next\n",
+            |input, a, plan| {
+                assert_eq!(next_root(input, a), ExprClass::ValuePure, "{name}");
+                assert_eq!(var(plan, "x").bounds, closed(0, 1), "{name}");
+                assert_eq!(var(plan, "y").bounds, closed(0, 0), "{name}");
+            },
+        );
+    }
+    // an operator applied to arguments is compared, not unfolded: `Pair(y, y)'` reads the
+    // unassigned `y'`, TLC's error
+    solved(
+        "UnchArgs",
+        "EXTENDS Naturals\nVARIABLES x, y\nPair(a, b) == <<a, b>>\nInit == x = 0 /\\ y = 0\n\
+         Next == x' = 1 - x /\\ UNCHANGED Pair(y, y)",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValueFault);
+            assert_eq!(var(plan, "x").bounds, closed(0, 0));
+        },
+    );
+    // `x + y` changes as x flips, so the step is disabled and TLC deadlocks at (0, 0)
+    solved(
+        "UnchExpr",
+        "EXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
+         Next == x' = 1 - x /\\ y' = y /\\ UNCHANGED (x + y)",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValuePure);
+            assert_eq!(var(plan, "x").bounds, closed(0, 0));
+        },
+    );
+}
+
+#[test]
+fn a_recursive_function_s_effects_belong_to_its_definition() {
+    // TLC prints `1  0` as it applies f
+    solved(
+        "RecPrint",
+        "EXTENDS Naturals, TLC\nVARIABLE x\n\
+         f[n \\in {0, 1, 2}] == IF n = 0 THEN Print(1, 0) ELSE f[n - 1]\n\
+         Init == x = 0\nNext == x' = f[2]",
+        PLAIN,
+        |input, a, plan| {
+            let f = op(input, "f").index();
+            assert_eq!(a.op_classes[f], ExprClass::Effectful);
+            assert!(a.op_effects[f].prints);
+            assert_eq!(next_root(input, a), ExprClass::Effectful);
+            assert_eq!(var(plan, "x").bounds, closed(0, 0));
+        },
+    );
+}
+
+#[test]
+fn cardinality_fails_wherever_a_size_may_pass_tlc_s_integers() {
+    // 3000000001 members: TLC's error
+    solved(
+        "BigCard",
+        "EXTENDS Integers, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = Cardinality((-1000000000)..2000000000)",
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValueFault);
+            assert_eq!(var(plan, "x").bounds, closed(0, 0));
+        },
+    );
+    // the set grows past what the search follows one by one, so its size is widened to
+    // TLC's limit and Cardinality may fail; TLC itself stops growing it at 300 members
+    // (601 generated, 600 distinct)
+    solved(
+        "Grow",
+        "EXTENDS Naturals, FiniteSets\nVARIABLES s, n\nInit == s = {} /\\ n = 0\n\
+         Next == s' = s \\cup {n} /\\ n' = (n + 1) % 300\nInv == Cardinality(s) >= 0",
+        WITH_INV,
+        |input, a, plan| {
+            assert_eq!(op_facts(input, a, "Inv").0, ExprClass::ValueFault);
+            assert_eq!(var(plan, "n").bounds, closed(0, 299));
+            let Bounds::SetCap { elem, .. } = &var(plan, "s").bounds else {
+                panic!("expected a set");
+            };
+            // an open side reaches TLC's limit past the seed it keeps
+            let Bounds::IntRange {
+                min,
+                max,
+                open_high,
+                ..
+            } = **elem
+            else {
+                panic!("expected integer members");
+            };
+            assert!(
+                min <= 0 && (open_high || max >= 299),
+                "{min}..{max} misses a member"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_huge_set_declines_at_its_layout() {
+    // TLC holds `1..150000000` as an interval; its packed members pass any state width
+    with_input(
+        &module(
+            "HugeSet",
+            "EXTENDS Naturals\nVARIABLE s\nInit == s = 1..150000000\nNext == UNCHANGED s",
+        ),
+        PLAIN,
+        |input| {
+            let solved = analyze(input, &probe()).expect("the analysis follows the interval");
+            match infer_schema(&solved, &probe()) {
+                Err(DeclineReason::LayoutLimit { var, .. }) => {
+                    assert_eq!(var.map(|v| v.index()), Some(0));
+                }
+                other => panic!("expected a layout decline, got {other:?}"),
+            }
+        },
+    );
+}
+
+#[test]
+fn fairness_leaves_its_effects_unproven() {
+    // TLC evaluates the fairness action in its liveness pass and prints "fair" six times
+    // (3 generated, 2 distinct); the search never evaluates it
+    let tla = module(
+        "FairPrint",
+        "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n\
+         Live == <>(x = 1)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next /\\ PrintT(\"fair\"))",
+    );
+    with_input(&tla, "SPECIFICATION Spec\nPROPERTY Live\n", |input| {
+        let (a, plan) = compile(input, &probe());
+        assert!(a.uses_runtime_effects);
+        assert!(!a.gpu_eligible);
+        assert!(plan.has_liveness);
+        assert_eq!(var(&plan, "x").bounds, closed(0, 1));
+        let gpu = with(|o| o.gpu_target = true);
+        let pure = with(|o| o.allow_effects = false);
+        for opts in [gpu, pure] {
+            match analyze(input, &opts) {
+                Err(DeclineReason::UnsupportedEffect { op, .. }) => assert_eq!(op, None),
+                other => panic!("expected an effect decline under {opts:?}, got {other:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn membership_in_an_infinite_set_fails_for_every_other_kind() {
+    // TLC stops with "Attempted to check if the value ... is an element of" for each, and
+    // with its comparison error for `"a" \in {1}`
+    for test in [
+        "<<1>> \\in Nat",
+        "{1} \\in Nat",
+        "TRUE \\in Nat",
+        "\"a\" \\in Int",
+        "1 \\in STRING",
+        "<<>> \\in STRING",
+        "{1} \\in STRING",
+        "1 \\in Seq({1})",
+        "{1} \\in Seq({1})",
+        "[a |-> 1] \\in Seq({1})",
+        "[i \\in {2, 3} |-> 1] \\in Seq({1})",
+        "<<\"a\">> \\in Seq({1})",
+    ] {
+        let next = format!("IF {test} THEN 1 ELSE 2");
+        solved("Member", &from_zero(&next), PLAIN, |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValueFault, "{test}");
+            assert_eq!(var(plan, "x").bounds, closed(0, 0), "{test}");
+        });
+    }
+    // the empty function is the empty sequence, which TLC finds in Seq({1})
+    solved(
+        "Member",
+        &from_zero("IF [i \\in {} |-> 1] \\in Seq({1}) THEN 1 ELSE 2"),
+        PLAIN,
+        |input, a, plan| {
+            assert_eq!(next_root(input, a), ExprClass::ValuePure);
+            assert_eq!(var(plan, "x").bounds, closed(0, 1));
+        },
+    );
+}

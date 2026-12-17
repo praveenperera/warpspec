@@ -77,8 +77,9 @@ impl Iv {
         Iv {
             lo: self.lo.min(o.lo),
             hi: self.hi.max(o.hi),
-            open_lo: (self.open_lo && o.min() >= self.min()) || o.open_lo,
-            open_hi: (self.open_hi && o.max() <= self.max()) || o.open_hi,
+            // an open side reaches TLC's limit, so no join can close it
+            open_lo: self.open_lo || o.open_lo,
+            open_hi: self.open_hi || o.open_hi,
         }
     }
 
@@ -361,7 +362,7 @@ fn generalize(vs: &[CanonValue]) -> Result<Cover, Lost> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cover, INT_MAX, Iv};
+    use super::{Cover, INT_MAX, INT_MIN, Iv};
 
     #[test]
     fn widening_opens_only_the_side_that_grew() {
@@ -377,5 +378,23 @@ mod tests {
         assert_eq!((further.hi, further.open_hi), (6, true));
         let c = Cover::Int(a).widen(&Cover::Int(b)).unwrap();
         assert_eq!(c, Cover::Int(w));
+    }
+
+    #[test]
+    fn a_join_never_closes_an_open_side() {
+        let open = Iv {
+            lo: 0,
+            hi: 6,
+            open_lo: true,
+            open_hi: true,
+        };
+        // a closed side past TLC's integers still leaves the open side open
+        let past = Iv::closed(INT_MIN - 5, INT_MAX + 5);
+        for j in [open.join(past), past.join(open)] {
+            assert!(j.open_lo && j.open_hi, "{j:?}");
+            assert_eq!((j.lo, j.hi), (INT_MIN - 5, INT_MAX + 5));
+        }
+        let closed = Iv::closed(1, 3).join(Iv::closed(-2, 2));
+        assert_eq!(closed, Iv::closed(-2, 3));
     }
 }
