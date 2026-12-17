@@ -433,7 +433,8 @@ impl Value {
     pub fn normalize_order(&self) -> R<()> {
         self.normalize_order_in(Budget::OUTSIDE_EVAL)
     }
-    pub(crate) fn normalize_order_in(&self, b: Budget<'_>) -> R<()> {
+    /// Normalizes this container in place as TLC's `normalize` does, under `b`
+    pub fn normalize_order_in(&self, b: Budget<'_>) -> R<()> {
         self.normalize_with(Normalizer::of(b), b)
     }
 

@@ -2,6 +2,7 @@
 //! plus pure-Rust RFC 1952 gzip (RFC 1951 deflate/inflate) for `IOUtils!IOSerialize` and
 //! `IOUtils!IODeserialize`.
 
+use warpspec_tlc_value::order::{self, Order};
 use warpspec_tlc_value::{LazySet, RecordForm};
 
 use crate::error::{Fault, R};
@@ -202,8 +203,15 @@ fn encode_val(
             let len = i32::try_from(fs.len())
                 .map_err(|_| Fault::eval("IOSerialize: record size exceeds 32 bits"))?;
             out.push(RECORD_VALUE);
-            out.extend_from_slice(&(-len).to_be_bytes());
-            for (k, val) in fs.iter() {
+            // TLC writes the names in the order it holds them, the length negated unless it
+            // normalized the record
+            let len = if matches!(fs.order(), Order::Written(w) if w.normalized()) {
+                len
+            } else {
+                -len
+            };
+            out.extend_from_slice(&len.to_be_bytes());
+            for (k, val) in order::fields_in_tlc_order(fs) {
                 write_unique_string(out, k.as_str(), k.rank())?;
                 encode_val(val, model_index, budget, depth + 1, out)?;
             }
@@ -434,7 +442,18 @@ impl<'a> Decoder<'a> {
                     let val = self.read_value(depth + 1)?;
                     fs.push((atom, val));
                 }
-                let val = Value::rec(fs, self.budget)?;
+                // TLC keeps the names in the order written; one marked normalized whose names
+                // are out of order here never sorts, unlike any record the interpreter holds
+                if raw_len >= 0 && !fs.is_sorted_by(|a, b| a.0 <= b.0) {
+                    return Err(Fault::unsupported(
+                        "IODeserialize of a record written as normalized whose names are not in TLC's order of them here",
+                    ));
+                }
+                let val = if fs.is_empty() {
+                    Value::empty_seq()
+                } else {
+                    Value::insertion_record(fs, self.budget)?
+                };
                 self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }

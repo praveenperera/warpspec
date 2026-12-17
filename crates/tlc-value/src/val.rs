@@ -1652,7 +1652,7 @@ impl Value {
                         .all(|(n, _)| warpspec_value::text::is_name(n.as_str())) =>
             {
                 out.push('[');
-                for (i, (n, v)) in fs.snapshot_iter().enumerate() {
+                for (i, (n, v)) in crate::order::fields_in_tlc_order(fs).enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -1666,7 +1666,7 @@ impl Value {
             }
             Value::Rec(fs, _) => {
                 out.push('(');
-                for (i, (n, v)) in fs.snapshot_iter().enumerate() {
+                for (i, (n, v)) in crate::order::fields_in_tlc_order(fs).enumerate() {
                     if i > 0 {
                         out.push_str(" @@ ");
                     }
@@ -4273,39 +4273,6 @@ pub fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-/// Whether a multi-field record occurs anywhere in the stored value
-pub fn holds_multi_field_record(v: &Value) -> bool {
-    any_record(v, |fs| fs.len() > 1)
-}
-
-fn any_record(v: &Value, test: fn(&Items<(Atom, Value)>) -> bool) -> bool {
-    let visit = |child: &Value| any_record(child, test);
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
-            false
-        }
-        Value::Rec(fs, _) => test(fs) || fs.iter().any(|(_, x)| visit(x)),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(visit),
-        Value::Fun(kv, _) => kv.iter().any(|(k, x)| visit(k) || visit(x)),
-        Value::Lazy(l) => match &**l {
-            Lazy::Any => false,
-            Lazy::Perms(base) => visit(base),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
-            // TLC sorts a record set's fields as it builds it (`SetOfRcdsValue`) and lists
-            // its members normalized
-            Lazy::RecSet(fs) => fs.iter().any(|(_, x)| visit(x)),
-            Lazy::Subset(x) | Lazy::Seq(x) | Lazy::Union(x) => visit(x),
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                visit(a) || visit(b)
-            }
-            Lazy::Product(xs) => xs.iter().any(visit),
-            Lazy::Unreduced(xs, ..) => xs.iter().any(visit),
-            Lazy::Held(xs, held) => xs.iter().any(visit) || visit(held),
-            Lazy::FailedFilter(base, passed, _) => visit(base) || passed.iter().any(visit),
-        },
     }
 }
 

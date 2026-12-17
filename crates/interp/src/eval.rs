@@ -1414,7 +1414,8 @@ impl<'p> Machine<'p> {
         all
     }
 
-    /// Builds a state record `[v1 |-> s[0], ...]` for `TLCExt!Trace`
+    /// Builds a state record `[v1 |-> s[0], ...]` for `TLCExt!Trace`, unnormalized in the
+    /// variables' order as TLC's `RecordValue(TLCState)` builds it
     pub(crate) fn state_record(&self, vals: &[Value]) -> R<Value> {
         let i = &self.prog.interner;
         let fields: Vec<(Atom, Value)> = self
@@ -1425,7 +1426,10 @@ impl<'p> Machine<'p> {
             .zip(vals)
             .map(|(name, v)| (i.atom(name), v.clone()))
             .collect();
-        Value::rec(fields, self.budget())
+        if fields.is_empty() {
+            return Ok(Value::empty_seq());
+        }
+        Value::insertion_record(fields, self.budget())
     }
 
     /// Time, set-size and memory limits for this machine, with its lazy-value evaluator attached

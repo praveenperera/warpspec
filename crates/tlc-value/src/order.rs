@@ -78,7 +78,17 @@ impl Slots {
 #[derive(Debug)]
 pub struct NormFlag(Cell<bool>);
 
-/// A list TLC holds as written until something normalizes it in place
+/// A list TLC holds as written until something normalizes it in place. Only
+/// [`Order::written`] makes one, unnormalized, so no caller can mark a list normalized that
+/// no [`Normalizer`] sorted:
+///
+/// ```compile_fail
+/// use std::rc::Rc;
+/// use warpspec_tlc_value::order::{NormFlag, Order, Slots, Written};
+/// fn forged(slots: Slots, flag: Rc<NormFlag>) -> Order {
+///     Order::Written(Written { slots, flag })
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Written {
     slots: Slots,
@@ -405,6 +415,19 @@ pub fn fields_in_tlc_order(
 /// lazy sets and functions too, so no later comparison can change what a printer shows. The
 /// seen set, the queue and the wire codec take only these, and only [`settle`] and
 /// [`settle_listed`] make one
+///
+/// ```
+/// use warpspec_tlc_value::{Budget, Value, order::settle};
+/// let kept = settle(Value::Int(1), Budget::OUTSIDE_EVAL).unwrap();
+/// assert_eq!(*kept, Value::Int(1));
+/// ```
+///
+/// A plain value is no `Settled`:
+///
+/// ```compile_fail
+/// use warpspec_tlc_value::{Value, order::Settled};
+/// let kept = Settled(Value::Int(1));
+/// ```
 #[derive(Clone, Debug)]
 pub struct Settled(Value);
 

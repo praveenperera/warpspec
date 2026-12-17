@@ -951,6 +951,17 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
         read(vec![s("a"), s("a")]),
         Err(Fault::Unsupported(_))
     ));
+    // TLC's rows share one array of names, so normalizing the first sorts the second's
+    // names under its values: TLC reads `Rows[2].a` as the file's `b` column
+    let two = |cols| formats::csv_read(&tuple(cols), ",", Some("x,y\nu,v"), &i, B);
+    assert!(matches!(
+        two(vec![s("b"), s("a")]),
+        Err(Fault::Unsupported(m)) if m.contains("sharing one array of names")
+    ));
+    assert_eq!(
+        formats::to_json(&two(vec![s("a"), s("b")]).unwrap(), B).unwrap(),
+        r#"[{"a":"x","b":"y"},{"a":"u","b":"v"}]"#
+    );
     let attrs = formats::json_file_value(r#"{"b":"1","a":"2"}"#, "attrs", &i, B).unwrap();
     let root = Value::rec(
         vec![
