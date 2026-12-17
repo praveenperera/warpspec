@@ -445,6 +445,154 @@ pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
     Ok(Settled(v))
 }
 
+/// What every order a value reaches looks like now: how many lists TLC may still normalize,
+/// and a hash of the order of each list TLC holds other than sorted, by its place in a fixed
+/// walk. A written list TLC has normalized is sorted for good, as a sorted list is. A
+/// comparison that normalizes a list in place changes the stamp of every value that shares
+/// it, so equal values with equal stamps make every evaluation take the same path,
+/// normalizations included
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderStamp {
+    pending: u64,
+    lazy: bool,
+    shape: u64,
+}
+
+impl OrderStamp {
+    /// The stamp of every value of `vs`, in order
+    pub fn of_all<'v>(vs: impl IntoIterator<Item = &'v Value>) -> Self {
+        let mut walk = StampWalk {
+            pending: 0,
+            lazy: false,
+            place: 0,
+            shape: std::hash::DefaultHasher::new(),
+        };
+        for v in vs {
+            walk.value(v);
+        }
+        Self {
+            pending: walk.pending,
+            lazy: walk.lazy,
+            shape: std::hash::Hasher::finish(&walk.shape),
+        }
+    }
+
+    /// How many lists TLC holds as written and has not normalized yet
+    pub fn pending(&self) -> u64 {
+        self.pending
+    }
+
+    /// Whether the value holds a lazy set or function, whose listing an evaluation can
+    /// change beyond what the stamp sees
+    pub fn holds_lazy(&self) -> bool {
+        self.lazy
+    }
+}
+
+/// The [`OrderStamp`] of `v`
+pub fn stamp(v: &Value) -> OrderStamp {
+    OrderStamp::of_all([v])
+}
+
+struct StampWalk {
+    pending: u64,
+    lazy: bool,
+    // each list's place in the walk, which equal values share
+    place: u64,
+    shape: std::hash::DefaultHasher,
+}
+
+impl StampWalk {
+    // a sorted list adds nothing to the hash, so the common stamp costs one walk
+    fn order(&mut self, o: &Order) {
+        self.place += 1;
+        let (tag, slots) = match o {
+            Order::Sorted => return,
+            Order::Written(w) if w.normalized() => return,
+            Order::Written(w) => {
+                self.pending = self.pending.saturating_add(1);
+                (1u8, Some(&w.slots))
+            }
+            Order::Observed(s) => (2, Some(s)),
+            Order::Unbuilt => (3, None),
+            Order::Unsortable(_) => (4, None),
+        };
+        (self.place, tag, slots).hash(&mut self.shape);
+    }
+
+    fn handle(&mut self, id: impl Hash) {
+        self.lazy = true;
+        self.place += 1;
+        (self.place, id).hash(&mut self.shape);
+    }
+
+    // every part a printer or a later normalization can reach, lazy sets' parts included; a
+    // lazy filter or function handle stands for itself, as its parts live in a machine
+    fn value(&mut self, v: &Value) {
+        match v {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+            Value::Set(xs) => {
+                self.order(xs.order());
+                xs.iter().for_each(|x| self.value(x));
+            }
+            Value::Seq(xs, _) => {
+                self.order(xs.order());
+                xs.iter().for_each(|x| self.value(x));
+            }
+            Value::Rec(fs, _) => {
+                self.order(fs.order());
+                fs.iter().for_each(|(_, x)| self.value(x));
+            }
+            Value::Fun(kv, _) => {
+                self.order(kv.order());
+                kv.iter().for_each(|(k, x)| {
+                    self.value(k);
+                    self.value(x);
+                });
+            }
+            Value::LazyFun(id) => self.handle(id),
+            Value::Lazy(l) => {
+                self.lazy = true;
+                match &**l {
+                    Lazy::Filter(id) => self.handle(id),
+                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Interval(..) => {}
+                    Lazy::Perms(x) | Lazy::Subset(x) | Lazy::Union(x) | Lazy::Seq(x) => {
+                        self.value(x)
+                    }
+                    Lazy::FunSet(x, y)
+                    | Lazy::Cup(x, y, _)
+                    | Lazy::Cap(x, y)
+                    | Lazy::Diff(x, y) => {
+                        self.value(x);
+                        self.value(y);
+                    }
+                    Lazy::Unreduced(xs, _, origin) => {
+                        xs.iter().for_each(|m| self.value(m));
+                        match origin {
+                            Origin::Enum => {}
+                            Origin::Filter(x, _) => self.value(x),
+                            Origin::Cap(x, y) | Origin::Diff(x, y) => {
+                                self.value(x);
+                                self.value(y);
+                            }
+                        }
+                    }
+                    Lazy::Product(ss) => ss.iter().for_each(|s| self.value(s)),
+                    Lazy::RecSet(fs) => fs.iter().for_each(|(_, s)| self.value(s)),
+                    Lazy::Held(xs, base) => {
+                        xs.iter().for_each(|m| self.value(m));
+                        self.value(base);
+                    }
+                    Lazy::FailedFilter(base, passed, _) => {
+                        passed.iter().for_each(|m| self.value(m));
+                        self.value(base);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// TLC's `deepNormalize()` of `v` in place, as the evaluation `b` runs it (logged in its
 /// scope): for a value a Java operator formats, such as CSVWrite's
 pub(crate) fn deep_normalize(v: &Value, b: Budget<'_>) -> R<()> {
@@ -808,7 +956,7 @@ fn corrupt(what: String) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Interner;
+    use crate::{Interner, Walk};
 
     #[test]
     fn speculative_normalization_preserves_observable_order() {
@@ -831,6 +979,109 @@ mod tests {
             crate::formats::to_json(&value, b).unwrap(),
             r#"{"z":1,"a":2}"#
         );
+    }
+
+    // the lazy variant a case wraps its record in, drawn from an exhaustive match so a new
+    // variant must say whether settling reaches into it
+    fn lazy_kind(v: &Value) -> &'static str {
+        let Value::Lazy(l) = v else {
+            return "strict";
+        };
+        match &**l {
+            Lazy::Perms(_) => "perms",
+            Lazy::Subset(_) => "subset",
+            Lazy::Union(_) => "union",
+            Lazy::FunSet(..) => "funset",
+            Lazy::RecSet(_) => "recset",
+            Lazy::Product(_) => "product",
+            Lazy::Cup(..) => "cup",
+            Lazy::Cap(..) => "cap",
+            Lazy::Diff(..) => "diff",
+            Lazy::Held(..) => "held",
+            Lazy::FailedFilter(..) => "failed filter",
+            Lazy::Unreduced(_, _, Origin::Enum) => "enum",
+            Lazy::Unreduced(_, _, Origin::Filter(..)) => "unreduced filter",
+            Lazy::Unreduced(_, _, Origin::Cap(..)) => "unreduced cap",
+            Lazy::Unreduced(_, _, Origin::Diff(..)) => "unreduced diff",
+            // a Java user value, which deepNormalize leaves as it is
+            Lazy::Seq(_) => "user value",
+            // a handle into the machine that built it, settled by the interpreter's tests
+            Lazy::Filter(_) => "machine handle",
+            // no part of these is a list
+            Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Interval(..) => "no parts",
+        }
+    }
+
+    #[test]
+    fn settle_reaches_a_written_record_under_every_lazy_set() {
+        let b = Budget::OUTSIDE_EVAL;
+        let names = Interner::default();
+        let (a, z) = (names.atom("a"), names.atom("z"));
+        let rec = || {
+            Value::insertion_record(
+                vec![(z.clone(), Value::Int(1)), (a.clone(), Value::Int(2))],
+                b,
+            )
+            .unwrap()
+        };
+        let set = |v: Value| Value::Set(b.items(vec![v]).unwrap());
+        let lazy = |l: Lazy| Value::Lazy(LazySet::new(l));
+        let ints = || lazy(Lazy::Interval(1, 2));
+        let cases = [
+            lazy(Lazy::Perms(set(rec()))),
+            lazy(Lazy::Subset(set(rec()))),
+            lazy(Lazy::Union(set(set(rec())))),
+            lazy(Lazy::FunSet(set(rec()), ints())),
+            lazy(Lazy::RecSet(vec![(a.clone(), set(rec()))])),
+            lazy(Lazy::Product(vec![ints(), set(rec())])),
+            lazy(Lazy::cup(set(rec()), ints())),
+            lazy(Lazy::Cap(ints(), set(rec()))),
+            lazy(Lazy::Diff(set(rec()), ints())),
+            lazy(Lazy::Held(
+                b.items(vec![Value::Int(1)]).unwrap(),
+                set(rec()),
+            )),
+            lazy(Lazy::FailedFilter(
+                set(rec()),
+                b.items(vec![]).unwrap(),
+                TlcError::Eval("e".into()),
+            )),
+            lazy(Lazy::Unreduced(
+                b.items(vec![rec()]).unwrap(),
+                Walk::Sorted,
+                Origin::Enum,
+            )),
+            lazy(Lazy::Unreduced(
+                b.items(vec![]).unwrap(),
+                Walk::Sorted,
+                Origin::Filter(set(rec()), Default::default()),
+            )),
+            lazy(Lazy::Unreduced(
+                b.items(vec![]).unwrap(),
+                Walk::Sorted,
+                Origin::Cap(set(rec()), ints()),
+            )),
+            lazy(Lazy::Unreduced(
+                b.items(vec![]).unwrap(),
+                Walk::Sorted,
+                Origin::Diff(set(rec()), ints()),
+            )),
+        ];
+        let mut kinds = Vec::new();
+        for v in cases {
+            let kind = lazy_kind(&v);
+            kinds.push(kind);
+            assert_eq!(stamp(&v).pending(), 1, "{kind} before");
+            let settled = settle(v.clone(), b).unwrap();
+            assert_eq!(stamp(&settled).pending(), 0, "{kind} settled");
+            // in place, as TLC sorts the one Java object every holder shares
+            assert_eq!(stamp(&v).pending(), 0, "{kind} shared");
+        }
+        assert_eq!(kinds.len(), 15);
+        // `Seq(S)` is a user value, which TLC does not normalize through
+        let user = lazy(Lazy::Seq(set(rec())));
+        assert_eq!(lazy_kind(&user), "user value");
+        assert_eq!(stamp(&settle(user, b).unwrap()).pending(), 1);
     }
 
     #[test]

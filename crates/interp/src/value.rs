@@ -63,26 +63,6 @@ pub(crate) fn can_reuse(v: &Value) -> bool {
     stable
 }
 
-/// Whether `v` can key a kept result: it holds no lazy value whose listing an evaluation can
-/// change. Its containers may keep an order a comparison can still normalize, which
-/// [`order_state`] tells apart
-pub(crate) fn can_key(v: &Value) -> bool {
-    let mut stable = true;
-    visit_values(v, &mut |x| {
-        stable &= !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
-    });
-    stable
-}
-
-/// A hash of the order every container in `v` iterates in now, which changes when an
-/// evaluation normalizes one of them in place
-pub(crate) fn order_state(v: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    visit_values(v, &mut |x| x.insertion_order().hash(&mut h));
-    h.finish()
-}
-
 /// Only reuse a completed walk with stable enumeration order and no lazy
 /// objects in its output. A union can lose duplicates when TLC lists it
 pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {

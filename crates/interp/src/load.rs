@@ -38,7 +38,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 use crate::bundled;
 use crate::check::Stop;
 use crate::error::{Fault, R};
-use crate::eval::{CachePlan, Env, OpCache};
+use crate::eval::{CachePlan, Env, MemoShape, OpCache};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
@@ -3278,15 +3278,9 @@ impl<'a> Loader<'a> {
                 && l == Level::State
                 && !read_vars[i].is_empty()
                 && read_vars[i].len() < total_vars
-                && matches!(
-                    op.body.kind,
-                    ExprKind::SetFilter(..)
-                        | ExprKind::SetMap(..)
-                        | ExprKind::FuncCons(..)
-                        | ExprKind::Quant(..)
-                )
+                && let Some(shape) = MemoShape::of(&op.body.kind)
             {
-                cache_plan[i].state_memo = Some(read_vars[i].iter().copied().collect());
+                cache_plan[i].state_memo = Some((read_vars[i].iter().copied().collect(), shape));
             }
         }
         for op in &mut ops {
