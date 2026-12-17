@@ -279,10 +279,20 @@ fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
     };
     let mut build = rustc();
     if module.intern.is_some() {
+        // the arena's crate and the value core it builds on, as the runner's tree holds them
+        run(rustc()
+            .args(["--crate-type=rlib", "--crate-name=warpspec_value"])
+            .arg(root.join("crates/value/src/lib.rs")));
         run(rustc()
             .args(["--crate-type=rlib", "--crate-name=warpspec_intern"])
+            .args(["--extern", "warpspec_value=libwarpspec_value.rlib"])
             .arg(root.join("crates/intern/src/lib.rs")));
-        build.args(["--extern", "warpspec_intern=libwarpspec_intern.rlib"]);
+        build.args([
+            "--extern",
+            "warpspec_intern=libwarpspec_intern.rlib",
+            "-L",
+            ".",
+        ]);
     }
     assert!(handles.is_empty() || module.intern.is_some());
     fs::write(dir.path().join("model.rs"), rust).unwrap();

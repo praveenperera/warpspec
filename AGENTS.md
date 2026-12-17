@@ -10,9 +10,8 @@ place left open somewhere else.
   each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
   runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
 - Anything that reads a value the generated model packs (`build`'s `(count << 2) | outcome`,
-  fault codes, invariant codes) has a reader in each of `crates/gen/src/emit.rs` (`successors`,
-  the inline ablation, the `trace` module), `crates/gen/src/direct_lir.rs` (slot builds, faults,
-  invariants and successors) and `crates/lir/src/traced.rs` (the trace walk every backend
+  fault codes, invariant codes) has a reader in each of `crates/gen/src/direct_lir.rs` (slot
+  builds, faults, invariants and successors) and `crates/lir/src/traced.rs` (the trace walk every backend
   compiles; `crates/cranelift/src/traced.rs`, `crates/ptx/src/trace.rs` and the MSL and CUDA
   trace functors only take its events). Change all of them together, and add a fixture
   (`crates/ptx/fixtures/`) so the trace-kernel parity test covers the new case.
@@ -115,8 +114,7 @@ place left open somewhere else.
   and resolving the finalizers, splicing prints, and the interpreter's host access). The
   typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
   rule to make a change pass; move the code to its owner instead.
-- The `build` readers in `crates/gen/src/emit.rs`, `crates/cranelift/src/traced.rs` and
-  `crates/ptx/src/trace.rs` named under Backend parity are legacy owners these rules retire.
+- The `build` readers in `crates/cranelift/src/traced.rs` and `crates/ptx/src/trace.rs` named under Backend parity are legacy owners these rules retire.
   While they exist, keep them in parity. Never add a new reader beside them; move their logic
   to the traced successors `warpspec-lir` lowers, and drop them from the parity list when they
   go.

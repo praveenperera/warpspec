@@ -22,7 +22,7 @@ use crate::{
     flush_init_prints, hinted, init_eval_error, init_failed, init_invariants_may_fail,
     later_init_acts, let_register_write,
 };
-use crate::{act, alias, const_eval, emit, liveness, rt, stage, sym, ty, univ};
+use crate::{act, alias, const_eval, direct_lir, liveness, rt, stage, sym, ty, univ};
 use act::{SpecParts, SpecTemporal};
 use color_eyre::eyre::{Result, bail, eyre};
 use stage::{Cx, Env, Gen, Raise, V};
@@ -3604,7 +3604,7 @@ fn intern_until_generated(
                 if let Some(why) = &loops_why {
                     out.1.notes.push(loops_note(why));
                 }
-                let src = emit::file(&out.0, &out.1);
+                let src = direct_lir::rust_model(&out.0, &out.1).src;
                 let size = limits.classify(src.len());
                 let Some(limit) = limits.soft.filter(|&l| src.len() > l) else {
                     return Ok((out.0, out.1, src));

@@ -16,37 +16,10 @@
 use super::expr::Collection;
 use super::*;
 use crate::univ::Staged;
+use warpspec_intern::gm::{SeedOp, seed_op};
+use warpspec_intern::{InternArena, NameOrder};
 use warpspec_lir::ir::LazySet;
 use warpspec_tlc_value::Items;
-
-fn lazy_code(s: &LazySet) -> String {
-    let boxed = |x| format!("Box::new({})", lazy_code(x));
-    let body = match s {
-        LazySet::Fin(h) => format!("Fin({h}u32)"),
-        LazySet::Int => "Int".into(),
-        LazySet::Nat => "Nat".into(),
-        LazySet::Str => "Str".into(),
-        LazySet::Any => "Any".into(),
-        LazySet::Subset(x) => format!("Subset({})", boxed(x)),
-        LazySet::Seq(x) => format!("Seq({})", boxed(x)),
-        LazySet::FuncSet(x, y) => format!("FuncSet({}, {})", boxed(x), boxed(y)),
-        LazySet::Cup(x, y) => format!("Cup({}, {})", boxed(x), boxed(y)),
-        LazySet::Product(xs) => format!(
-            "Product(vec![{}])",
-            xs.iter().map(lazy_code).collect::<Vec<_>>().join(", ")
-        ),
-        LazySet::RecSet(fs) => format!(
-            "RecSet(vec![{}])",
-            fs.iter()
-                .map(|(id, x)| format!("({id}u32, {})", lazy_code(x)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    format!("gm::Lazy::{body}")
-}
-use warpspec_intern::gm::{SeedOp, encode_seed, seed_op};
-use warpspec_intern::{InternArena, NameOrder};
 
 /// The constants a model interns, in the order its seed replays them
 pub struct Seeds {
@@ -128,91 +101,6 @@ impl Seeds {
             tables: self.tables.into_iter().map(|(_, t)| t).collect(),
             lazies: self.lazies.into_iter().map(|(_, c)| c).collect(),
         })
-    }
-
-    /// The model's arena, its seed and its lookup tables, as Rust
-    pub fn emit(p: &Prelude) -> String {
-        let mut o = String::from(
-            "
-#[allow(unused_imports)]
-use ::warpspec_intern::gm;
-#[allow(unused_imports)]
-use ::warpspec_intern::InternArena;
-
-/// The state holds handles into the model's interned arena, so a checkpoint saves the arena
-/// (its snapshot, and how to restore one) along with the states, and a run reads what the
-/// arena could not answer once it ends
-pub const INTERN_HOOKS: Option<(
-    fn() -> Vec<u8>,
-    fn(&[u8]) -> Result<(), String>,
-    fn() -> Option<String>,
-)> = Some((intern_export, intern_install, intern_unanswered));
-
-static ARENA: gm::Model = gm::Model::new(&ORDER);
-
-/// The model's interned values, seeded on first use
-#[inline]
-pub fn arena() -> &'static InternArena {
-    ARENA.get(seed)
-}
-
-/// The arena's contents, for a checkpoint
-pub fn intern_export() -> Vec<u8> {
-    ARENA.export(seed)
-}
-
-/// Restores a checkpoint's arena before the model first uses its own
-pub fn intern_install(bytes: &[u8]) -> Result<(), String> {
-    ARENA.install(bytes, seed)
-}
-
-/// The first operation the model asked of its arena that got neither a value nor TLC's
-/// error, which leaves the run with no verdict
-pub fn intern_unanswered() -> Option<String> {
-    ARENA.unanswered().map(|why| why.to_string())
-}
-
-/// Interns the constants the generator interned, in its order, so each gets the id the
-/// code below names it by
-fn seed(a: &InternArena) {
-    gm::seed_stream(a, &SEED, &SEED_STR);
-}
-",
-        );
-        let (stream, strs) = encode_seed(&p.ops);
-        let nums: Vec<String> = stream.iter().map(|x| x.to_string()).collect();
-        o.push_str(&format!(
-            "\n/// The seed's steps (`gm::encode_seed`)\nstatic SEED: [u32; {}] = [{}];\n",
-            nums.len(),
-            nums.join(", ")
-        ));
-        let names: Vec<String> = p.order.iter().map(|x| crate::text::str_lit(x)).collect();
-        o.push_str(&format!(
-            "/// The names TLC interns, in its order, which orders the arena's strings and model values\nstatic ORDER: [&str; {}] = [{}];\n",
-            names.len(),
-            names.join(", ")
-        ));
-        let lits: Vec<String> = strs.iter().map(|x| crate::text::str_lit(x)).collect();
-        o.push_str(&format!(
-            "/// The seed's strings\nstatic SEED_STR: [&str; {}] = [{}];\n",
-            lits.len(),
-            lits.join(", ")
-        ));
-        for (k, t) in p.tables.iter().enumerate() {
-            let xs: Vec<String> = t.iter().map(|x| x.to_string()).collect();
-            o.push_str(&format!(
-                "\n/// A universe's members as handles, by index\nstatic UH{k}: [u32; {}] = [{}];\n",
-                t.len(),
-                xs.join(", ")
-            ));
-        }
-        for (k, c) in p.lazies.iter().enumerate() {
-            let c = lazy_code(c);
-            o.push_str(&format!(
-                "\n/// A set tested for membership without listing it\nfn lazy{k}() -> &'static gm::Lazy {{\n    static L: std::sync::OnceLock<gm::Lazy> = std::sync::OnceLock::new();\n    L.get_or_init(|| {c})\n}}\n"
-            ));
-        }
-        o
     }
 
     fn run(&mut self, op: SeedOp) -> R<u32> {

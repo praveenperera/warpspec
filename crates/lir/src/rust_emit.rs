@@ -25,6 +25,14 @@ use crate::ir::{
 };
 use crate::verify::{Purpose, Verified};
 
+#[cfg(feature = "runner")]
+mod decode;
+#[cfg(feature = "runner")]
+mod runner;
+
+#[cfg(feature = "runner")]
+pub use runner::{RunnerSource, emit_runner};
+
 type R<T> = Result<T, String>;
 
 /// Name of the sink parameter in emitted functions that take a sink.
@@ -49,6 +57,9 @@ pub struct RustOptions {
     /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
     /// `Some(Err(..))` unless disabled.
     pub emit_pruned_trace: bool,
+    /// With `emit_pruned_trace`, return the pruned trace decoders apart, in
+    /// [`EmittedRust::pruned_trace`], for a caller that writes the `trace` module around them
+    pub detach_pruned_trace: bool,
     /// Allow emitting a module carrying `Module::intern` seed/lazy/permutation data without
     /// serializing that arena initializer. Defaults to `false` so interned arena data is never
     /// silently dropped.
@@ -72,6 +83,7 @@ impl Default for RustOptions {
             emit_sink_trait: true,
             emit_live_module: true,
             emit_pruned_trace: true,
+            detach_pruned_trace: false,
             allow_omitted_intern: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
@@ -100,6 +112,18 @@ pub struct EmittedFeatures {
 pub struct EmittedRust {
     pub code: String,
     pub features: EmittedFeatures,
+    /// The pruned trace decoders, when [`RustOptions::detach_pruned_trace`] asked for them apart
+    pub pruned_trace: Option<PrunedDecoders>,
+}
+
+/// A model's pruned-state trace decoders written apart from the `trace` module: functions
+/// `pruned_var` and `init_pruned_var` and the helpers they call, which name `Kind` and `Visit`
+/// and the model's items as the module around them brings them into scope
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrunedDecoders {
+    pub code: String,
+    /// Whether a decoder visits an interned value by its handle (`Visit::handle`)
+    pub uses_handle: bool,
 }
 
 /// Emits `m` as standalone Rust source with default [`RustOptions`]: its trace walks too. A
@@ -374,6 +398,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
 
     // Emit pruned-state trace decoders if present and enabled; refuse silently dropping errors.
     let mut trace_out = String::new();
+    let mut detached = None;
     if opts.emit_pruned_trace
         && let Some(pt_res) = &m.pruned_trace
     {
@@ -381,15 +406,19 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             Ok(pt) => {
                 features.uses_pruned_trace = true;
                 features.widest_int = features.widest_int.max(widest_int_in_funcs(&pt.funcs));
-                emit_pruned_trace_module(
+                let decoders = pruned_decoders(
                     pt,
                     &top_fn_passes,
                     &const_names,
                     &reserved_globals,
                     opts,
                     &mut features,
-                    &mut trace_out,
                 )?;
+                if opts.detach_pruned_trace {
+                    detached = Some(decoders);
+                } else {
+                    pruned_trace_module(&decoders, &mut trace_out);
+                }
             }
             Err(why) => {
                 return Err(format!(
@@ -481,6 +510,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     Ok(EmittedRust {
         code: out,
         features,
+        pruned_trace: detached,
     })
 }
 
@@ -1067,15 +1097,16 @@ fn emit_live_module(
     Ok(())
 }
 
-fn emit_pruned_trace_module(
+/// The pruned trace decoders of `pt`, written to sit in a module that brings `Kind`, `Visit`
+/// and the model's items into scope
+fn pruned_decoders(
     pt: &PrunedTrace,
     base_fn_passes: &HashMap<&str, Vec<Pass>>,
     const_names: &HashSet<&str>,
     reserved_globals: &HashSet<String>,
     opts: &RustOptions,
     features: &mut EmittedFeatures,
-    out: &mut String,
-) -> R<()> {
+) -> R<PrunedDecoders> {
     let mut fn_passes = base_fn_passes.clone();
     let mut trace_names: HashSet<&str> = HashSet::new();
     let mut trace_reserved = reserved_globals.clone();
@@ -1125,51 +1156,24 @@ fn emit_pruned_trace_module(
             opts,
             features,
         )?;
-        let mut buf = String::new();
-        fe.emit(&mut buf)
+        fe.emit(&mut decoders_out)
             .map_err(|e| format!("trace::{}: {e}", f.name))?;
         trace_uses_handle |= func_uses_visit_handle(f);
-        for line in buf.lines() {
-            if line.is_empty() {
-                decoders_out.push('\n');
-            } else {
-                writeln!(decoders_out, "    {line}").unwrap();
-            }
-        }
         decoders_out.push('\n');
     }
-
-    writeln!(out, "pub mod trace {{").unwrap();
-    writeln!(out, "    #[allow(unused_imports)]").unwrap();
-    writeln!(out, "    use super::*;").unwrap();
-    writeln!(
-        out,
-        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
-    )
-    .unwrap();
-    let handle_method = if trace_uses_handle {
-        "        fn handle(&mut self, h: u32);\n"
-    } else {
-        ""
-    };
-    writeln!(
-        out,
-        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n{handle_method}    }}\n"
-    )
-    .unwrap();
-    out.push_str(&decoders_out);
 
     let mut init_used = HashSet::new();
     let pj = fresh_param("ws_j", &trace_reserved, &mut init_used);
     let pi = fresh_param("ws_i", &trace_reserved, &mut init_used);
     let pv = fresh_param("ws_v", &trace_reserved, &mut init_used);
+    let out = &mut decoders_out;
     writeln!(
         out,
-        "    pub fn init_pruned_var<V: Visit>({pj}: usize, {pi}: usize, {pv}: &mut V) {{\n        match ({pj}, {pi}) {{"
+        "pub fn init_pruned_var<V: Visit>({pj}: usize, {pi}: usize, {pv}: &mut V) {{\n    match ({pj}, {pi}) {{"
     )
     .unwrap();
     for ((j, i), ops) in &pt.init {
-        write!(out, "            ({j}, {i}) => {{").unwrap();
+        write!(out, "        ({j}, {i}) => {{").unwrap();
         for op in ops {
             match op {
                 VisitOp::Int(n) => write!(out, " {pv}.int({n}i64);").unwrap(),
@@ -1188,8 +1192,42 @@ fn emit_pruned_trace_module(
         }
         writeln!(out, " }}").unwrap();
     }
-    writeln!(out, "            _ => {{}}\n        }}\n    }}\n}}").unwrap();
-    Ok(())
+    writeln!(out, "        _ => {{}}\n    }}\n}}").unwrap();
+    Ok(PrunedDecoders {
+        code: decoders_out,
+        uses_handle: trace_uses_handle,
+    })
+}
+
+/// The standalone `trace` module around `d`, whose `Visit` requires `handle` only where a
+/// decoder calls it, so a visitor never silently drops an interned value
+fn pruned_trace_module(d: &PrunedDecoders, out: &mut String) {
+    writeln!(out, "pub mod trace {{").unwrap();
+    writeln!(out, "    #[allow(unused_imports)]").unwrap();
+    writeln!(out, "    use super::*;").unwrap();
+    writeln!(
+        out,
+        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
+    )
+    .unwrap();
+    let handle_method = if d.uses_handle {
+        "        fn handle(&mut self, h: u32);\n"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n{handle_method}    }}\n"
+    )
+    .unwrap();
+    for line in d.code.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            writeln!(out, "    {line}").unwrap();
+        }
+    }
+    writeln!(out, "}}").unwrap();
 }
 
 fn visit_kind_ident(code: u32) -> R<&'static str> {

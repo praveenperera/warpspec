@@ -8,7 +8,8 @@
 //!
 //! The front end is `warpspec-syntax`, which parses and checks the spec as SANY does and
 //! lowers each module to the expression tree evaluated here. See `stage.rs` for values, `act.rs` for successor enumeration,
-//! `ty.rs` for types and layout, `plan.rs` for shared planning, and `emit.rs` for generated Rust
+//! `ty.rs` for types and layout, `plan.rs` for shared planning, and `direct_lir.rs` for the lowering
+//! to `warpspec-lir`, whose `rust_emit` writes the generated Rust
 
 // normalization flags and cached hashes never change structural equality, ordering or hashing
 #![allow(clippy::mutable_key_type)]
@@ -26,7 +27,6 @@ mod const_eval;
 pub use const_eval::{FinalizerWrites, StartupFiles};
 mod ctx;
 pub mod direct_lir;
-mod emit;
 mod explain;
 #[cfg(feature = "fixtures")]
 pub mod fixtures;

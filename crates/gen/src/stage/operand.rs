@@ -17,9 +17,6 @@ pub enum Wide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binding {
     Family,
-    TraceWord(usize),
-    TraceIndex(usize),
-    TraceKey(usize),
     Witness(usize),
     Scratch(usize),
 }
@@ -28,9 +25,6 @@ impl Binding {
     pub(super) fn name(self) -> String {
         match self {
             Self::Family => "it".into(),
-            Self::TraceWord(i) => format!("r{i}"),
-            Self::TraceIndex(i) => format!("i{i}"),
-            Self::TraceKey(i) => format!("k{i}"),
             Self::Witness(id) => format!("lc{id}"),
             Self::Scratch(id) => format!("rl{id}"),
         }

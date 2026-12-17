@@ -77,12 +77,6 @@ pub struct Block {
 }
 
 impl Block {
-    /// `stmt` with the dropped temps it reads renamed, or None where it is not written
-    pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
-        self.bind(stmt)
-            .map(|expr| format!("let {}: {} = {expr};", stmt.name(), stmt.ty()))
-    }
-
     pub(crate) fn alias(&self, t: Temp) -> Option<Temp> {
         self.ren.get(&t).copied()
     }
@@ -109,14 +103,6 @@ impl Block {
                 Some(rendered)
             }
         }
-    }
-
-    /// `code` reading the temps that hold the dropped temps' values
-    pub fn rename(&self, code: &str) -> String {
-        if self.ren.is_empty() {
-            return code.to_string();
-        }
-        temp::rename(code, |t| self.ren.get(&t).copied())
     }
 }
 
@@ -877,7 +863,7 @@ pub(crate) fn keys_of<'a>(t: &'a Ty, order: &crate::stage::TlcOrder) -> Vec<(Val
 #[cfg(test)]
 mod tests {
     use super::{Block, Body, FaultStage, SlotEnd, SlotStep, needed, slot_checks};
-    use crate::stage::temp::{Temp, spell};
+    use crate::stage::temp::Temp;
     use crate::stage::{CheckStage, Cond, Cx, GENERATED_SITE, Kind, Raise};
     use crate::stage::{StageExpr, Stmt, Stmts};
     use crate::text;
@@ -885,8 +871,6 @@ mod tests {
     #[test]
     fn block_reuses_pure_stmts_and_keeps_impure_ones() {
         let t: Vec<Temp> = (0..6).map(Temp).collect();
-        // a spec string that spells the names of dropped temps
-        let lit = text::str_lit("v1 v3");
         let mut block = Block::default();
         use crate::stage::{BindTy, Root, expr::RuntimeOp};
         use warpspec_lir::ir::HostFn;
@@ -907,34 +891,21 @@ mod tests {
                 vec![Root::u64(1).into(), true.into(), StageExpr::temp(t[2])],
             )),
         );
-        let pushed = |b: &mut Block, s: &Stmt| b.push(s).map(|x| spell(&x));
-
-        assert_eq!(
-            pushed(&mut block, &a).as_deref(),
-            Some("let v0: i64 = 42i64;")
-        );
+        assert_eq!(block.bind(&a), Some(a.expr().clone()));
         // repeated pure expression aliases v1 onto v0
-        assert_eq!(pushed(&mut block, &b), None);
+        assert_eq!(block.bind(&b), None);
+        assert_eq!(block.alias(t[1]), Some(t[0]));
         assert_eq!(
-            pushed(&mut block, &c).as_deref(),
-            Some("let v2: i64 = v0.wrapping_add(1);")
+            block.bind(&c),
+            Some(Root::from(t[0]).wrapping_add(1).into())
         );
         // identical impure statements are never deduplicated
-        assert_eq!(
-            pushed(&mut block, &d).as_deref(),
-            Some("let v3: u64 = rt::pr_begin(true, 1u64);")
-        );
-        assert_eq!(
-            pushed(&mut block, &e).as_deref(),
-            Some("let v4: u64 = rt::pr_begin(true, 1u64);")
-        );
-        // the literal's text is no temp, so it stays as it is
-        assert_eq!(
-            pushed(&mut block, &f).as_deref(),
-            Some(r#"let v5: u64 = rt::pr_int(1u64, true, v2);"#)
-        );
-        let root = format!("{} + {} + {} + {lit}", t[1], t[2], t[4]);
-        assert_eq!(spell(&block.rename(&root)), r#"v0 + v2 + v4 + "v1 v3""#);
+        assert_eq!(block.bind(&d), Some(d.expr().clone()));
+        assert_eq!(block.bind(&e), Some(e.expr().clone()));
+        assert_eq!(block.alias(t[4]), None);
+        assert_eq!(block.bind(&f), Some(f.expr().clone()));
+        // a temp is bound once
+        assert_eq!(block.bind(&a), None);
 
         let stmts = vec![a, b, c, d, e, f];
         let keep = needed(&stmts, &[&t[2].to_string()]);
@@ -951,6 +922,7 @@ mod tests {
         assert!(!v2.temp(&t[0].to_string()) && !v2.temp(&t[5].to_string()));
         // code that is no temp's token is read by nothing
         assert!(!v2.temp(&format!("{} + 1", t[1])));
+        let lit = text::str_lit("v1 v3");
         assert!(!of(&[&lit]).temp(&t[1].to_string()));
         // several roots read what each of them reads
         let both = of(&[&t[0].to_string(), &t[5].to_string()]);

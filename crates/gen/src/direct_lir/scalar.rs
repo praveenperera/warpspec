@@ -793,24 +793,13 @@ mod tests {
         let helpers = crate::stage::WordHelpers::default();
         let wide = fault.wide(&helpers, 3, Wide::Not, None);
         let guarded = Root::from(false).select(&wide, &zero);
-        assert_eq!(
-            crate::stage::temp::spell(guarded.as_str()),
-            "(if false { w3_not([(1u64 / v0); 3]) } else { [0u64; 3] })"
-        );
         let mut values = Values::default();
-        let cast = Root::from(3_000_000_000i64).cast(Int::U64);
-        let mut rust = helpers.source();
-        rust.push_str(&format!(
-            "fn main() {{ let v0=std::hint::black_box(0u64);assert_eq!({cast},3000000000u64);"
-        ));
         let rhs = wide.index(0).binary(BinOp::Eq, Root::u64(0));
-        for (name, expr, expected) in [
-            ("select", guarded.index(0).binary(BinOp::Ne, 0), false),
-            ("and", Root::from(false).binary(BinOp::And, &rhs), false),
-            ("or", Root::from(true).binary(BinOp::Or, rhs), true),
+        for (name, expr) in [
+            ("select", guarded.index(0).binary(BinOp::Ne, 0)),
+            ("and", Root::from(false).binary(BinOp::And, &rhs)),
+            ("or", Root::from(true).binary(BinOp::Or, rhs)),
         ] {
-            let code = crate::stage::temp::spell(expr.as_str());
-            rust.push_str(&format!("assert_eq!({code},{expected});"));
             module
                 .func(name, Ty::Bool, false, |f| {
                     let arg =
@@ -822,23 +811,6 @@ mod tests {
                 })
                 .unwrap();
         }
-        rust.push('}');
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("guards.rs");
-        let bin = dir.path().join("guards");
-        std::fs::write(&src, rust).unwrap();
-        let compiled = std::process::Command::new("rustc")
-            .arg(src)
-            .arg("-o")
-            .arg(&bin)
-            .output()
-            .unwrap();
-        assert!(
-            compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
-        assert!(std::process::Command::new(bin).status().unwrap().success());
         let module = module.finish().unwrap();
         let interp = Interp::new(&module).unwrap();
         for (name, expected) in [("select", false), ("and", false), ("or", true)] {

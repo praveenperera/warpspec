@@ -65,11 +65,6 @@ pub fn rename(code: &str, rename: impl Fn(Temp) -> Option<Temp>) -> String {
     out
 }
 
-/// The model file `code` with each temp's token spelled as the Rust identifier `v<n>`
-pub fn spell(code: &str) -> String {
-    code.replace(MARK, "v")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +81,13 @@ mod tests {
         assert_eq!(Temp::of(&format!("{a}[0]")), None);
         assert_eq!(Temp::of("v3"), None);
         let renamed = rename(&code, |t| (t == a).then_some(Temp(1)));
-        assert_eq!(spell(&renamed), r#"f(v1, "v3 \u{1}12", ev12, v12[0])"#);
+        assert_eq!(
+            renamed,
+            format!(
+                "f({}, {}, ev12, {b}[0])",
+                Temp(1),
+                text::str_lit("v3 \u{1}12")
+            )
+        );
     }
 }

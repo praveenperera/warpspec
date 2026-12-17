@@ -11,11 +11,17 @@ build = "build.rs"
 
 [dependencies]
 warpspec-abi = { workspace = true }
+# the state layout a generated runner decodes its counterexample states by
+warpspec-trace = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 # the IR nests as deeply as a model's expressions, past serde_json's default of 128 levels
 serde_json = { version = "1", features = ["unbounded_depth"] }
 # a module file identifies its companion output by SHA-256
 sha2 = "0.10"
+
+[features]
+# the Rust runner file, whose trace module decodes states by the generator's state layout
+runner = ["dep:warpspec-trace"]
 
 [dev-dependencies]
 warpspec-gen = { path = "../gen", features = ["fixtures"] }

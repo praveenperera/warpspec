@@ -4107,29 +4107,6 @@ impl Mult {
             Mult::Runtime(_, rt) => rt,
         }
     }
-
-    /// The statements that define `k: u32`, the packed count: each factor is capped at
-    /// `MULT_CAP` before it multiplies, so the u64 product never wraps, and a product past
-    /// `MULT_MAX` packs as 0
-    pub fn define(&self, ind: &str) -> String {
-        match self {
-            Mult::Const(c) => format!("{ind}let k: u32 = {c}u32;\n"),
-            Mult::Runtime(c, rt) => {
-                let mut o = format!("{ind}let km0: u64 = {c}u64;\n");
-                for (i, f) in rt.iter().enumerate() {
-                    o.push_str(&format!(
-                        "{ind}let km{}: u64 = (km{i} * (({f}) as u64).min({MULT_CAP}u64)).min({MULT_CAP}u64);\n",
-                        i + 1
-                    ));
-                }
-                o.push_str(&format!(
-                    "{ind}let k: u32 = if km{n} > {MULT_MAX}u64 {{ 0u32 }} else {{ km{n} as u32 }};\n",
-                    n = rt.len()
-                ));
-                o
-            }
-        }
-    }
 }
 
 /// How a TLC Java override takes an integer argument, which picks the exception a value that

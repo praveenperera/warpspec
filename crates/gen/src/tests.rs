@@ -1,6 +1,6 @@
 use super::{
-    Args, CodeSize, InitStop, Report, distinct_outputs, emit, refuse_shared_meta,
-    refuse_shared_outputs, too_large,
+    Args, CodeSize, InitStop, Report, distinct_outputs, refuse_shared_meta, refuse_shared_outputs,
+    too_large,
 };
 use crate::compile::{HARD_MAX_BYTES, SOFT_MAX_BYTES, compile, generate};
 use crate::ty::{Edge, Past, Reach, Ty};
@@ -596,21 +596,24 @@ fn a_filtered_record_set_init_lists_the_states_tlc_lists() {
 
 /// A CONSTRAINT that raises TLC's error on an initial state after the first stops the run
 /// once the states before it are checked, which the model's `INIT_CONSTRAINT_ERROR` says in
-/// TLC's words; an Init branch that raises after the first states is `INIT_EVAL_ERROR`. A
-/// model with neither writes no constant for them, so its code, and its checkpoints'
-/// identity, stay what they were
+/// TLC's words; an Init branch that raises after the first states is `INIT_EVAL_ERROR`. The
+/// lowered module carries the stop the runner reports, and a model with neither carries none
 #[test]
 fn init_constraint_errors_are_recorded_where_tlc_stops() {
     let model = |case: &str, body: &str, cfg: &str| {
-        let (m, r) = compile_model(case, &[("Main", body)], cfg).expect(case);
-        let src = emit::file(&m, &r);
-        (m, src)
+        let (m, _) = compile_model(case, &[("Main", body)], cfg).expect(case);
+        let stop = crate::direct_lir::lower(&m)
+            .expect("lowers")
+            .meta
+            .init_stop
+            .clone();
+        (m, stop)
     };
     let cfg = |rest: &str| format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
     let base = "EXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2\nNext == UNCHANGED x\n";
 
     // nothing fails before the CONSTRAINT's error on x = 2, which TLC reports in its words
-    let (m, src) = model(
+    let (m, stop) = model(
         "init-constraint-error",
         &format!("{base}Keep == IF x = 2 THEN Assert(FALSE, \"l\u{e9}te\") ELSE TRUE\nInv == TRUE"),
         &cfg("CONSTRAINT Keep\nINVARIANT Inv\n"),
@@ -621,15 +624,16 @@ fn init_constraint_errors_are_recorded_where_tlc_stops() {
         "{:?}",
         m.init_error
     );
-    let line = src
-        .lines()
-        .find(|l| l.starts_with("pub const INIT_CONSTRAINT_ERROR"))
-        .expect("the constant");
-    assert!(line.contains("Evaluating Init failed"), "{line}");
-    assert!(line.is_ascii(), "{line}");
+    let Some(warpspec_lir::ir::InitStop::Constraint(why)) = &stop else {
+        panic!("{stop:?}");
+    };
+    assert!(why.contains("Evaluating Init failed"), "{why}");
+    // the spec's string reaches the runner as a literal, escaped
+    let lit = crate::text::str_lit(why);
+    assert!(lit.is_ascii(), "{lit}");
 
     // the branch that raises TLC's error after x = 0 is Init's own error
-    let (m, src) = model(
+    let (m, stop) = model(
         "init-fault-order",
         "EXTENDS Naturals\nVARIABLE x\nInit == x = 0 \\/ x = (1 \\div 0)\nNext == UNCHANGED x\nInv == x # 0",
         &cfg("INVARIANT Inv\n"),
@@ -640,16 +644,19 @@ fn init_constraint_errors_are_recorded_where_tlc_stops() {
         "{:?}",
         m.init_error
     );
-    assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+    assert!(
+        matches!(stop, Some(warpspec_lir::ir::InitStop::Eval(_))),
+        "{stop:?}"
+    );
 
-    // an unchanged model writes none of the constants
-    let (m, src) = model(
+    // an unchanged model carries no stop
+    let (m, stop) = model(
         "init-unchanged",
         &format!("{base}Inv == x \\in 0..2"),
         &cfg("INVARIANT Inv\n"),
     );
     assert_eq!((m.init.len(), m.init_error.as_ref()), (3, None));
-    assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+    assert_eq!(stop, None);
 }
 
 /// Specs SANY accepts that the tla-mc front end refused now generate: SanyFront has a proof
@@ -1032,7 +1039,7 @@ fn failed_generation_preserves_prior_model_and_output() {
     ).expect("bounded counter");
     let sites = model.sites.clone();
     assert!(!sites.is_empty());
-    let source = crate::emit::file(&model, &report);
+    let source = crate::direct_lir::rust_model(&model, &report).src;
     let lir = crate::direct_lir::lower(&model).expect("counter lowers");
     let z = model.names.string("zeta".into());
     let a = model.names.string("alpha".into());
@@ -1049,7 +1056,7 @@ fn failed_generation_preserves_prior_model_and_output() {
     assert!(matches!(failed, Err(ref e) if e.downcast_ref::<crate::Rejected>().is_some()));
     assert!(z < a);
     assert_eq!(model.sites, sites);
-    assert_eq!(crate::emit::file(&model, &report), source);
+    assert_eq!(crate::direct_lir::rust_model(&model, &report).src, source);
     assert_eq!(crate::direct_lir::lower(&model).unwrap(), lir);
     let (other, _) = generate_with(
         "opposite",
@@ -1074,7 +1081,7 @@ fn failed_generation_preserves_prior_model_and_output() {
         }
     }
     assert!(z < a);
-    assert_eq!(crate::emit::file(&model, &report), source);
+    assert_eq!(crate::direct_lir::rust_model(&model, &report).src, source);
 }
 
 /// The spec generated with these generator flags, every round as the binary runs them
@@ -1163,11 +1170,17 @@ fn view_fingerprints_the_view_without_state_words() {
             (kept, 6, false),
             "{v}"
         );
-        let src = emit::file(&m, &r);
-        assert!(src.contains("let mut view = [0u64;"), "{v}");
+        let module = crate::direct_lir::lower(&m).expect("a VIEW model lowers");
+        assert!(module.meta.view, "{v}: the fingerprint hashes the view");
         // W[x] fails at x = 3, which the build checks before the successor is kept
+        let checked = m.slots.iter().any(|sl| {
+            let plan = crate::plan::slot_checks(&m, sl, crate::plan::Body::Build);
+            plan.steps
+                .iter()
+                .any(|s| matches!(s, crate::plan::SlotStep::View))
+        });
         if v == "Picky" {
-            assert!(src.contains("if !view_ok(t)"), "{v}");
+            assert!(checked, "{v}");
             assert!(vc.ok.code().contains("<= 2"), "{v}: {}", vc.ok);
         }
     }
@@ -3254,48 +3267,25 @@ fn wide_branch_counts_pack_as_zero_on_every_dialect() {
             "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    {forks}\n    /\\ x' = 1\nInv == x = 0"
         )
     };
-    // (case, spec, what `build` packs the count as, whether the count is noted as wide);
-    // `@` in a fork's body is its bound variable
+    // (case, spec, whether the count is noted as wide, packed by `build` as 0); `@` in a
+    // fork's body is its bound variable
     let cases = [
         // 1024^3 = 2^30, one past MULT_MAX
-        (
-            "const-wide",
-            spec(&fork(1024, "TRUE")),
-            "let k: u32 = 0u32;",
-            true,
-        ),
+        ("const-wide", spec(&fork(1024, "TRUE")), true),
         // 1023 * 1023 * 1023 fits
-        (
-            "const-fits",
-            spec(&fork(1023, "TRUE")),
-            "let k: u32 = 1070599167u32;",
-            false,
-        ),
+        ("const-fits", spec(&fork(1023, "TRUE")), false),
         // each count is known only at run time, up to 1024 each
-        (
-            "runtime",
-            spec(&fork(1024, "@ > x")),
-            "let k: u32 = if km3 > 1073741823u64 { 0u32 } else { km3 as u32 };",
-            true,
-        ),
+        ("runtime", spec(&fork(1024, "@ > x")), true),
         // 2^31 branches: past i32, still no integer overflow
         (
             "nested",
             spec("/\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)"),
-            "let k: u32 = 0u32;",
             true,
         ),
     ];
-    for (case, main, packed, noted) in cases {
+    for (case, main, noted) in cases {
         let (m, r) = compile_model(case, &[("Main", &main)], cfg)
             .unwrap_or_else(|e| panic!("{case}: {e}\n{main}"));
-        let src = emit::file(&m, &r);
-        assert!(src.contains(packed), "{case}: no `{packed}`\n{src}");
-        // the product `build` once packed, which wraps past u32
-        assert!(
-            !src.contains(") as u32) * (("),
-            "{case}: a wrapping u32 product"
-        );
         assert_eq!(
             r.notes.iter().any(|n| n.contains(crate::BRANCH_COUNT_NOTE)),
             noted,
@@ -3334,17 +3324,54 @@ fn sparse_stores_rekey_union_operands() {
         &format!("{dir}/SparseStoreWide.cfg"),
         out.to_str().unwrap(),
     ]);
-    let (model, report) =
+    let (model, _) =
         generate(&Default::default(), &Default::default(), &args).expect("SparseStoreWide");
-    let src = crate::emit::file(&model, &report);
-    let build =
-        &src[src.find("fn build(").expect("build")..src.find("pub fn fault(").expect("fault")];
-    // msgs has 6 slots: Send's union holds 7 members and Fan's 7, then 8
-    for wide in ["sp_build_7_7(", "sp_build_8_8("] {
-        assert!(!build.contains(wide), "a successor builds {wide}");
+    // msgs has 6 slots: Send's union holds 7 members and Fan's 7, then 8, each built into
+    // the variable's 6
+    let successors: BTreeSet<(usize, usize)> = model
+        .slots
+        .iter()
+        .flat_map(|sl| {
+            let plan = crate::plan::slot_checks(&model, sl, crate::plan::Body::Build);
+            sparse_builds(&plan.statements(&model, sl, &sl.copies)).collect::<Vec<_>>()
+        })
+        .collect();
+    for wide in [(7, 7), (8, 8)] {
+        assert!(!successors.contains(&wide), "a successor builds {wide:?}");
     }
-    assert!(build.contains("sp_build_6_7(") && build.contains("sp_build_6_8("));
-    assert!(src.contains("= sp_build_7_7("), "Inv builds its union");
+    assert!(
+        successors.contains(&(6, 7)) && successors.contains(&(6, 8)),
+        "{successors:?}"
+    );
+    let invariants: BTreeSet<_> = sparse_builds(&model.invariants.stmts).collect();
+    assert!(
+        invariants.contains(&(7, 7)),
+        "Inv builds its union: {invariants:?}"
+    );
+    // the typed set the backends read records every size some statement builds
+    assert!(
+        successors
+            .union(&invariants)
+            .all(|b| model.sparse.build.contains(b)),
+        "{:?}",
+        model.sparse.build
+    );
+}
+
+/// The (capacity, member count) of each sparse set the statements build, loop bodies included
+fn sparse_builds(stmts: &[crate::stage::Stmt]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    use crate::stage::expr::{ExprKind, RuntimeOp};
+    stmts.iter().flat_map(|s| {
+        let found: Vec<(usize, usize)> = match s.expr().kind() {
+            ExprKind::Runtime(op, _) => match &**op {
+                RuntimeOp::SparseBuild { cap, keys, .. } => vec![(*cap, keys.len())],
+                _ => Vec::new(),
+            },
+            ExprKind::Loop { search, .. } => sparse_builds(&search.statements).collect(),
+            _ => Vec::new(),
+        };
+        found
+    })
 }
 
 /// Sparse sets lower to MSL for Metal and to CUDA C++ for NVRTC: their helpers are spelled
@@ -3403,12 +3430,12 @@ fn sparse_sets_lower_to_every_dialect() {
         cfg.to_str().unwrap(),
         out.to_str().unwrap(),
     ]);
-    let (model, report) =
+    let (model, _) =
         generate(&Default::default(), &Default::default(), &args).expect("SparseMemberOrderNoView");
-    let src = crate::emit::file(&model, &report);
     assert!(
-        !src.contains("fn sp_build_"),
-        "a TLC-order key for strings in TLC's order"
+        model.sparse.build.is_empty(),
+        "a TLC-order key for strings in TLC's order: {:?}",
+        model.sparse.build
     );
     for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
         warpspec_lir::lower_module(
@@ -3457,15 +3484,16 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
         out.to_str().unwrap(),
     ]);
     let (model, report) = generate(&Default::default(), &Default::default(), &args).expect(name);
-    let src = crate::emit::file(&model, &report);
+    let built = &model.sparse.build;
     assert!(
-        src.contains("fn sp_build_14_14("),
-        "New is a sparse set of 14 slots"
+        built.contains(&(14, 14)),
+        "New is a sparse set of 14 slots: {built:?}"
     );
     assert!(
-        !src.contains("fn sp_build_260_"),
-        "a union listed msgs' members"
+        !built.iter().any(|&(k, _)| k == 260),
+        "a union listed msgs' members: {built:?}"
     );
+    let src = crate::direct_lir::rust_model(&model, &report).src;
     assert!(src.len() < 8 << 20, "{} bytes", src.len());
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), name, d)
@@ -4076,9 +4104,10 @@ fn sequences_span_up_to_sixteen_words() {
     }
     // an Append a guard keeps within the cap is stored as is, so it keeps its one-word
     // carrier rather than a u128 temporary, which MSL lacks
-    let (m, r) = compile_model("guarded5", &[("Main", &main(5))], cfg).expect("generates");
+    let (m, _) = compile_model("guarded5", &[("Main", &main(5))], cfg).expect("generates");
     assert_eq!(m.layout.words, 1);
-    assert!(!crate::emit::file(&m, &r).contains("u128"));
+    let module = crate::direct_lir::lower(&m).expect("lowers");
+    assert!(module.widest_int() <= 64, "{}", module.widest_int());
     let err = compile_main("wide102", &[("Main", &main(102))], cfg)
         .expect_err("a 1027-bit sequence is refused");
     assert!(
@@ -4437,7 +4466,7 @@ TypeOK == s \\subseteq 1..10 /\\ pc \\in {\"V0\", \"SE\", \"AC\"} /\\ rcvd \\sub
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
             let (m, rep) = compile_model("foldfam", &[("Main", body)], cfg).expect("generates");
-            let src = crate::emit::file(&m, &rep);
+            let src = crate::direct_lir::rust_model(&m, &rep).src;
             let max_levels = m.slots.iter().map(|s| s.cx.family.len()).max().unwrap_or(0);
             (m.slots.len(), max_levels, src.len())
         })

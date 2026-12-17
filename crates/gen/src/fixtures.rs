@@ -4,6 +4,10 @@ use std::env;
 use warpspec_lir::{Blocker, Dialect, Lowered, ProbeModule, VerifiedModule, verify};
 
 fn stage(name: &str) -> crate::Model {
+    stage_report(name).0
+}
+
+fn stage_report(name: &str) -> (crate::Model, crate::Report) {
     // the test checkout supplies the specs, not the installed generator package
     let cwd = env::current_dir().expect("read the backend test directory");
     let root = cwd
@@ -59,9 +63,7 @@ fn stage(name: &str) -> crate::Model {
             args.extend(["--int-bits".into(), "4".into()]);
         }
     }
-    direct_lir::stage_model(args)
-        .unwrap_or_else(|e| panic!("{name}: {e:#}"))
-        .0
+    direct_lir::stage_model(args).unwrap_or_else(|e| panic!("{name}: {e:#}"))
 }
 
 fn build<M: Send>(
@@ -83,6 +85,21 @@ fn build<M: Send>(
 /// Lower a fixture with the same checks as a verdict run
 pub fn module(name: &str) -> VerifiedModule {
     build(name, direct_lir::lower)
+}
+
+/// A fixture's generated model file, as `--out` writes it, with its verdict module
+pub fn rust_model(name: &str) -> direct_lir::RustModel {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn_scoped(s, || {
+                let (model, report) = stage_report(name);
+                direct_lir::rust_model(&model, &report)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
 }
 
 /// Lower a fixture for probes that omit discarded-state checks
@@ -263,11 +280,9 @@ pub fn width(w: u64) -> VerifiedModule {
     verify(m.finish().unwrap()).unwrap()
 }
 
-/// Generate a Rust reference and direct module from the same staged test model
+/// The generated model file and the verdict module of one staged test model
 pub fn differential(args: Vec<std::path::PathBuf>, handles: &[&str]) -> (String, VerifiedModule) {
     let (model, report) = direct_lir::stage_with_handles(args, handles).unwrap();
-    (
-        crate::emit::file(&model, &report),
-        direct_lir::lower(&model).unwrap(),
-    )
+    let out = direct_lir::rust_model(&model, &report);
+    (out.src, out.module.unwrap())
 }

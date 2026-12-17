@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use warpspec_gen::fixtures::{module, probe};
+use warpspec_gen::fixtures::{module, probe, rust_model};
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
@@ -1806,5 +1806,142 @@ fn main() {
     }
     assert!(events >= 200, "only {events} events");
     assert!(pruned >= 4, "only {pruned} pruned events");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model file `--out` writes and the rustc runner builds, compiled as the host includes
+/// it: a search through its host entry points reaches TLC's counts, and its `trace` module
+/// prints every reached state as the state layout every other backend decodes by prints it.
+/// The models cover records, functions, sets of strings, wide sequences, sparse sets and
+/// several variables of each
+#[test]
+fn runner_files_search_to_tlc_counts_and_print_states_as_the_layout_decodes() {
+    let dir = scratch("runner");
+    let driver = r#"#[path = "model.rs"]
+mod model;
+
+use std::collections::HashSet;
+
+struct Collect {
+    out: Vec<model::State>,
+    generated: u64,
+}
+
+impl model::Sink for Collect {
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
+    fn emit(&mut self, s: &model::State) {
+        self.out.push(*s);
+    }
+    fn overflow(&mut self) {}
+    fn pruned(&mut self, _code: u32) {}
+}
+
+fn main() {
+    let p = model::Params;
+    let mut seen = HashSet::new();
+    let mut order: Vec<model::State> = Vec::new();
+    for s in &model::INIT {
+        if seen.insert(model::fingerprint(s)) {
+            order.push(*s);
+        }
+    }
+    let mut generated = model::INIT_GENERATED;
+    let mut at = 0;
+    while at < order.len() && order.len() < 100_000 {
+        let s = order[at];
+        at += 1;
+        let mut k = Collect { out: Vec::new(), generated: 0 };
+        let _ = model::successors(&s, &p, &mut k);
+        generated += k.generated;
+        for t in k.out {
+            if seen.insert(model::fingerprint(&t)) {
+                order.push(t);
+            }
+        }
+    }
+    println!("{} {generated}", order.len());
+    for s in order.iter().take(20_000) {
+        let words: Vec<String> = s.iter().map(|w| format!("{w:x}")).collect();
+        let mut line = words.join(" ");
+        for i in 0..model::VAR_NAMES.len() {
+            line.push('\t');
+            model::trace::fmt_var(s, i, &mut line).unwrap();
+        }
+        println!("{line}");
+    }
+}
+"#;
+    let names = [
+        ("ewd998big_n2", Some("16354 83308")),
+        ("trace_rich", None),
+        ("trace_values", None),
+        ("trace_samelevel", None),
+        ("trace_missionaries", None),
+        ("trace_wideseq", None),
+        ("trace_familycut", None),
+        ("trace_pruned", None),
+        ("sym_sparse", None),
+        ("voting", None),
+    ];
+    let failures: Vec<String> = std::thread::scope(|sc| {
+        let runs: Vec<_> = names
+            .iter()
+            .map(|&(name, counts)| {
+                let dir = dir.join(name);
+                sc.spawn(move || -> Result<usize, String> {
+                    let rm = rust_model(name);
+                    let layout = rm.layout.map_err(|e| format!("{name}: no layout: {e}"))?;
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("model.rs"), &rm.src).unwrap();
+                    std::fs::write(dir.join("main.rs"), driver).unwrap();
+                    let out = compile_and_run_bin(
+                        &dir.join("main.rs"),
+                        &dir.join(name),
+                        &["-C", "opt-level=1", "-C", "overflow-checks=on"],
+                    );
+                    let mut lines = out.lines();
+                    let first = lines.next().ok_or(format!("{name}: no output"))?;
+                    if let Some(want) = counts
+                        && first != want
+                    {
+                        return Err(format!("{name}: searched to {first}, TLC to {want}"));
+                    }
+                    let mut states = 0;
+                    for line in lines {
+                        let mut cols = line.split('\t');
+                        let words: Vec<u64> = cols
+                            .next()
+                            .unwrap()
+                            .split(' ')
+                            .map(|w| u64::from_str_radix(w, 16).unwrap())
+                            .collect();
+                        for (i, got) in cols.enumerate() {
+                            let want = layout
+                                .decode_var(&words, i)
+                                .ok_or(format!("{name}: no variable {i}"))?
+                                .to_tla();
+                            if got != want {
+                                return Err(format!(
+                                    "{name}: variable {i} of {words:x?} prints as {got}, the layout decodes {want}"
+                                ));
+                            }
+                        }
+                        states += 1;
+                    }
+                    Ok(states)
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|h| match h.join().unwrap() {
+                Ok(n) if n > 0 => None,
+                Ok(_) => Some("a model printed no state".into()),
+                Err(e) => Some(e),
+            })
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }

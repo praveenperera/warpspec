@@ -19,7 +19,11 @@ pub use c::{Dialect, emit};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
-pub use rust_emit::{EmittedFeatures, EmittedRust, RustOptions, emit_rust, emit_rust_with};
+pub use rust_emit::{
+    EmittedFeatures, EmittedRust, PrunedDecoders, RustOptions, emit_rust, emit_rust_with,
+};
+#[cfg(feature = "runner")]
+pub use rust_emit::{RunnerSource, emit_runner};
 pub use verify::{
     GpuModule, Probe, ProbeModule, Purpose, VerdictReady, Verified, VerifiedModule, VerifyError,
     verify, verify_probe,

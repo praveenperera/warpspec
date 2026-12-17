@@ -1,8 +1,8 @@
-//! The state layout descriptor (`warpspec_trace::Layout`) the generator writes beside its MSL
-//! lowering, so a backend that compiles no Rust decodes and prints counterexample states
-//! exactly as the generated model's `trace` module does (`emit.rs`, `trace_module`): each
-//! choice below mirrors one of that module's decoders. A value held as a handle into the
-//! interned arena is a `Ty::Handle`, which the backend decodes from its own arena
+//! The state layout descriptor (`warpspec_trace::Layout`) every backend decodes and prints
+//! counterexample states by: the generated Rust runner's `trace` module is written from it
+//! (`warpspec_lir::rust_emit`), and a backend that compiles no Rust reads it as it is. A
+//! value held as a handle into the interned arena is a `Ty::Handle`, which the backend
+//! decodes from its own arena
 
 use crate::univ::Staged;
 use std::rc::Rc;
@@ -112,7 +112,7 @@ fn width(t: &Ty) -> u32 {
     t.width().unwrap_or(0)
 }
 
-/// How a value of type `t` decodes from its bits (`emit.rs`, `ty_calls`)
+/// How a value of type `t` decodes from its bits
 fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
     match t {
         // the decoder reads the value from the model's arena, as `dyn_visit` does
@@ -209,7 +209,7 @@ fn pos(p: &Pos) -> desc::Pos {
     }
 }
 
-/// How the part of the state `l` places decodes (`emit.rs`, `lay_calls`)
+/// How the part of the state `l` places decodes
 fn lay(l: &Lay, us: &mut Univs) -> desc::Lay {
     match l {
         Lay::Leaf(p, t) => desc::Lay::Leaf {
@@ -277,8 +277,7 @@ fn lay(l: &Lay, us: &mut Univs) -> desc::Lay {
     }
 }
 
-/// Which keys of a map over `keys` print as record fields, as the generated decoder decides
-/// (`emit.rs`, `map_calls`)
+/// Which keys of a map over `keys` print as record fields
 fn names(keys: &Univ) -> Vec<bool> {
     keys.list.iter().map(is_field).collect()
 }

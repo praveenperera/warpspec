@@ -1198,24 +1198,22 @@ mod tests {
         }
     }
     use crate::stage::Root;
-    use crate::stage::temp;
 
     #[test]
     fn renamed_arena_operands_keep_their_types() {
         use warpspec_lir::ir::ArenaFn;
         let a = Temp(4);
         let b = Temp(7);
-        let e = StageExpr::runtime(RuntimeOp::Call {
-            op: ArenaFn::Eq,
-            args: vec![Root::from(a).field(0).into(), StageExpr::temp(b)],
-            guard: Some(Root::from(a).field(1).into()),
-        });
-        let renamed = e.renamed(|t| (t == a).then_some(Temp(1)));
+        let eq = |x: Temp| {
+            StageExpr::runtime(RuntimeOp::Call {
+                op: ArenaFn::Eq,
+                args: vec![Root::from(x).field(0).into(), StageExpr::temp(b)],
+                guard: Some(Root::from(x).field(1).into()),
+            })
+        };
+        let renamed = eq(a).renamed(|t| (t == a).then_some(Temp(1)));
         assert_eq!(renamed.deps(), [Temp(1), b]);
-        assert_eq!(
-            temp::spell(&renamed.to_string()),
-            "if v1.1 { gm::eq(arena(), v1.0, v7) } else { (false, true) }"
-        );
+        assert_eq!(renamed, eq(Temp(1)));
         let ExprKind::Runtime(op, _) = renamed.kind() else {
             panic!()
         };
@@ -1235,7 +1233,9 @@ mod tests {
         assert_eq!(e.deps(), [a, b]);
         let r = e.renamed(|t| (t == a).then_some(Temp(1)));
         assert_eq!(r.deps(), [Temp(1), b]);
-        assert_eq!(temp::spell(&r.to_string()), "[v1, v12[0 as usize], v1]");
+        let one = Temp(1);
+        let want = Root::array(vec![one.into(), Root::from(b).index(0), one.into()]);
+        assert_eq!(r, StageExpr::from(want));
     }
 
     #[test]
