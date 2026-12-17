@@ -2942,3 +2942,71 @@ fn an_applied_function_assigns_in_next_but_not_in_init() {
         }
     );
 }
+
+#[test]
+fn a_lazy_left_union_keeps_left_to_right_evaluation_and_declines_unknown_filters() {
+    // 1. A lazy left operand that faults evaluates before the reducible right operand's Print:
+    // swapping enumeration order must not evaluate the right operand first
+    let fault_left = run(
+        "cup_lazy_left_fault",
+        r#"---- MODULE CupLazyLeftFault ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = <<0, 1>>
+Next == x' \in ({1 \div 0} \X {1}) \cup {Print(2, <<3, 3>>)}
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| {
+            vec![(
+                Sort::Tuple(vec![Sort::Int, Sort::Int]),
+                VarRepr::Tuple(vec![int(0, 2), int(0, 2)]),
+            )]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    let r = fault_left.reference.as_ref().expect("reference ran");
+    assert!(
+        r.report.prints.is_empty(),
+        "left fault stops before right prints: {:?}",
+        r.report.prints
+    );
+    let (found, prints) = both_printing(&fault_left);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+    assert!(
+        prints.iter().all(Vec::is_empty),
+        "compiled left fault must not run right operand Print: {prints:?}"
+    );
+
+    // 2. A SetFilter over an unknown base (a state variable) may reduce in TLC, so unioning
+    // it with a reducible set must decline as identity-sensitive rather than assuming Lazy
+    let filter_unknown = run(
+        "cup_filter_unknown",
+        r#"---- MODULE CupFilterUnknown ----
+EXTENDS Integers
+VARIABLES s, x
+Init == s = {1, 2} /\ x = 0
+Next == UNCHANGED s /\ x' \in {i \in s : i > 0} \cup {3}
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |tree| {
+            vec![
+                (
+                    Sort::Set(Box::new(Sort::Int)),
+                    VarRepr::BitSet {
+                        universe: ints(tree, 1..4),
+                        bits: Width::new(3),
+                    },
+                ),
+                (Sort::Int, int(0, 2)),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    assert!(
+        matches!(filter_unknown.core, Err(Declined::Identity)),
+        "unknown-base filter union must decline as identity-sensitive: {:?}",
+        filter_unknown.core
+    );
+}

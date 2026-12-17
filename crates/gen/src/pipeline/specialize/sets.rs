@@ -7,8 +7,9 @@
 //!   `ContextEnumerator` does; its contexts run with the first bound varying fastest, and a
 //!   tuple bound is destructured only when its context is reached.
 //! - `x' \in S` assigns the members of S in the order TLC's `elements()` gives them: a union
-//!   gives its left operand's and then its right one's, repeats included, while a quantifier
-//!   ranges over the normalized set.
+//!   of two reducible sets normalizes as any set does, one with a single reducible side puts
+//!   that side first (repeats included), and one with two lazy sides keeps written order,
+//!   while a quantifier ranges over the normalized set.
 //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
 //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
 //!   so a range or a field set with effects runs once; a filter over a set TLC reduces (an
@@ -236,14 +237,25 @@ impl<'a> Spec<'a> {
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         let id = Some(e.id());
         if let Some((a, b, aenv)) = self.union_of(e, env) {
-            // TLC's `\cup` asks the first side that reduces to take the other: two that reduce
-            // make one normalized set, enumerated as any set is; one that reduces goes first in
-            // a lazy union that enumerates each side in turn, duplicates included; neither
-            // does keeps the written order
-            let (first, second) = match (self.class(a, &aenv), self.class(b, &aenv)) {
+            // TLC evaluates `\cup`'s left operand before its right, then asks the first side
+            // that reduces to take the other: two that reduce make one normalized set; one
+            // that reduces goes first in a lazy union (duplicates included); neither keeps
+            // written order
+            let swapped = match (self.class(a, &aenv), self.class(b, &aenv)) {
                 (Class::Reducible, Class::Reducible) => return self.whole_stream(e, env, st),
-                (Class::Reducible | Class::Lazy, Class::Lazy) => (a, b),
-                (Class::Lazy, Class::Reducible) => (b, a),
+                (Class::Reducible | Class::Lazy, Class::Lazy) => false,
+                (Class::Lazy, Class::Reducible) => {
+                    if self.has_effects(a, &aenv) {
+                        return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                            op: None,
+                            expr: id,
+                            why: "an assignment from a union whose lazy left operand has effects \
+                                  that may interleave with enumerating the right operand"
+                                .into(),
+                        }));
+                    }
+                    true
+                }
                 (Class::Unknown, Class::Reducible | Class::Lazy | Class::Unknown)
                 | (Class::Reducible | Class::Lazy, Class::Unknown) => {
                     return Err(Halt::Decline(DeclineReason::IdentitySensitive {
@@ -255,15 +267,21 @@ impl<'a> Spec<'a> {
                     }));
                 }
             };
-            let x = self.stream(first, &aenv, st)?;
-            let y = self.stream(second, &aenv, st)?;
+            let x = self.stream(a, &aenv, st)?;
+            let y = self.stream(b, &aenv, st)?;
             return match (x, y) {
-                (Stream::Static(mut p), Stream::Static(q)) => {
-                    p.extend(q);
-                    if p.len() > MAX_UNROLL {
+                (Stream::Static(mut p), Stream::Static(mut q)) => {
+                    let out = if swapped {
+                        q.extend(p);
+                        q
+                    } else {
+                        p.extend(q);
+                        p
+                    };
+                    if out.len() > MAX_UNROLL {
                         return unsupported("a union too large to unroll");
                     }
-                    Ok(Stream::Static(p))
+                    Ok(Stream::Static(out))
                 }
                 (
                     Stream::Static(_) | Stream::Dynamic(_),
@@ -295,16 +313,26 @@ impl<'a> Spec<'a> {
     /// The operands of a union `e` stands for, through labels, LETs and definitions of no
     /// parameters, with the environment they are written in
     fn union_of(&self, e: &'a Expr, env: &Env<'a>) -> Option<(&'a Expr, &'a Expr, Env<'a>)> {
+        self.union_of_at(e, env, 32)
+    }
+
+    fn union_of_at(
+        &self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> Option<(&'a Expr, &'a Expr, Env<'a>)> {
+        let next = depth.checked_sub(1)?;
         match &e.kind {
             ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
                 Some((&args[0], &args[1], env.clone()))
             }
-            ExprKind::Label(x) => self.union_of(x, env),
-            ExprKind::Let(g, body) => self.union_of(body, &let_frame(g, env)),
+            ExprKind::Label(x) => self.union_of_at(x, env, next),
+            ExprKind::Let(g, body) => self.union_of_at(body, &let_frame(g, env), next),
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.union_of(x, &xenv),
+                Some((Bound::Lazy(x, xenv), _)) => self.union_of_at(x, &xenv, next),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.union_of(&def.body, &at)
+                    self.union_of_at(&def.body, &at, next)
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => None,
             },
@@ -312,7 +340,7 @@ impl<'a> Spec<'a> {
                 let def = &self.input.program.ops[*op];
                 // a definition with effects did them once at startup, where its value is kept
                 if def.params.is_empty() && !def.rec_fn && !self.has_effects(&def.body, &None) {
-                    self.union_of(&def.body, &None)
+                    self.union_of_at(&def.body, &None, next)
                 } else {
                     None
                 }
@@ -496,17 +524,24 @@ impl<'a> Spec<'a> {
 
     /// How TLC holds the set `e` evaluates to
     fn class(&self, e: &'a Expr, env: &Env<'a>) -> Class {
+        self.class_at(e, env, 32)
+    }
+
+    fn class_at(&self, e: &'a Expr, env: &Env<'a>, depth: usize) -> Class {
+        let Some(next) = depth.checked_sub(1) else {
+            return Class::Unknown;
+        };
         match &e.kind {
             ExprKind::SetEnum(_) | ExprKind::SetMap(..) => Class::Reducible,
             ExprKind::Builtin(BuiltinId::Range, _) => Class::Reducible,
-            ExprKind::SetFilter(b, _) => match self.class(&b.set, env) {
-                Class::Reducible => Class::Reducible,
-                Class::Lazy | Class::Unknown => Class::Lazy,
-            },
+            ExprKind::SetFilter(b, _) => self.class_at(&b.set, env, next),
             // TLC asks the side that reduces to compute these: `\cup` reduces only when both
             // sides do, `\cap` when either does, and `\` when its left side does
             ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
-                match (self.class(&args[0], env), self.class(&args[1], env)) {
+                match (
+                    self.class_at(&args[0], env, next),
+                    self.class_at(&args[1], env, next),
+                ) {
                     (Class::Reducible, Class::Reducible) => Class::Reducible,
                     (Class::Lazy, Class::Reducible | Class::Lazy | Class::Unknown)
                     | (Class::Reducible | Class::Unknown, Class::Lazy) => Class::Lazy,
@@ -515,7 +550,10 @@ impl<'a> Spec<'a> {
                 }
             }
             ExprKind::Builtin(BuiltinId::Intersect, args) if args.len() == 2 => {
-                match (self.class(&args[0], env), self.class(&args[1], env)) {
+                match (
+                    self.class_at(&args[0], env, next),
+                    self.class_at(&args[1], env, next),
+                ) {
                     (Class::Reducible, Class::Reducible | Class::Lazy | Class::Unknown)
                     | (Class::Lazy | Class::Unknown, Class::Reducible) => Class::Reducible,
                     (Class::Lazy, Class::Lazy) => Class::Lazy,
@@ -524,7 +562,7 @@ impl<'a> Spec<'a> {
                 }
             }
             ExprKind::Builtin(BuiltinId::SetMinus, args) if args.len() == 2 => {
-                self.class(&args[0], env)
+                self.class_at(&args[0], env, next)
             }
             ExprKind::Builtin(
                 BuiltinId::Subset
@@ -539,17 +577,19 @@ impl<'a> Spec<'a> {
             | ExprKind::FuncSet(..)
             | ExprKind::RecordSet(_)
             | ExprKind::Product(_) => Class::Lazy,
-            ExprKind::Label(x) => self.class(x, env),
-            ExprKind::Let(g, body) => self.class(body, &let_frame(g, env)),
+            ExprKind::Label(x) => self.class_at(x, env, next),
+            ExprKind::Let(g, body) => self.class_at(body, &let_frame(g, env), next),
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.class(x, &xenv),
-                Some((Bound::Let(def), at)) if def.params.is_empty() => self.class(&def.body, &at),
+                Some((Bound::Lazy(x, xenv), _)) => self.class_at(x, &xenv, next),
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.class_at(&def.body, &at, next)
+                }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => Class::Unknown,
             },
             ExprKind::Call(op, args) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
                 if def.params.is_empty() && !def.rec_fn {
-                    self.class(&def.body, &None)
+                    self.class_at(&def.body, &None, next)
                 } else {
                     Class::Unknown
                 }
