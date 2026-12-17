@@ -7,35 +7,12 @@
 //! kind of value holding them, as one list may be held as a set and as a sequence.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::fmt;
 use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
-
-/// Canonical slots indexed by insertion position
-pub(crate) struct InsertionOrder(Vec<usize>);
-
-impl InsertionOrder {
-    pub(crate) fn invert(indices: &[usize], b: crate::Budget<'_>) -> warpspec_value::R<Self> {
-        let mut slots = b.vec(indices.len())?;
-        slots.resize(indices.len(), usize::MAX);
-        for (slot, &index) in indices.iter().enumerate() {
-            let Some(target) = slots.get_mut(index).filter(|p| **p == usize::MAX) else {
-                return Err(warpspec_value::Fault::unsupported(
-                    "invalid insertion order",
-                ));
-            };
-            *target = slot;
-        }
-        Ok(Self(slots))
-    }
-
-    pub(crate) fn is_identity(&self) -> bool {
-        self.0.iter().enumerate().all(|(i, &slot)| i == slot)
-    }
-}
 
 /// What a part of a list contributes to the list's hash, model flag, and fingerprint flag.
 pub trait Part {
@@ -70,8 +47,8 @@ pub enum ExactErr<T, E> {
 /// What a list's allocation starts with; the parts follow at [`List::layout`]'s offset.
 #[repr(C)]
 struct Header {
-    // only unnormalized functions need a permutation of their canonical slots
-    order: OnceCell<Box<EntryOrder>>,
+    /// The order TLC holds the parts in, fixed when they are built
+    order: crate::order::OrderSlot,
     /// The parts' hash, [`UNKNOWN`] until computed.
     hash: Cell<u64>,
     len: usize,
@@ -139,7 +116,7 @@ impl<T> List<T> {
         // SAFETY: `raw` is a fresh allocation of `layout`, which holds a header at 0.
         unsafe {
             ptr.as_ptr().write(Header {
-                order: OnceCell::new(),
+                order: crate::order::OrderSlot::SORTED,
                 strong: Cell::new(1),
                 hash: Cell::new(UNKNOWN),
                 len,
@@ -541,264 +518,45 @@ impl Hasher for Prehashed {
         self.write_u64(n as u64);
     }
 }
-/// The insertion orders modified by nested probes in one evaluation
-#[derive(Debug, Default)]
-pub(crate) struct OrderLog(std::cell::RefCell<Vec<Vec<std::rc::Weak<Cell<bool>>>>>);
-impl OrderLog {
-    /// Isolate normalization of shared insertion orders in a speculative evaluation
-    pub(crate) fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
-        let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
-        value
-    }
-
-    /// Commit normalization only if the operation succeeds, including in an enclosing probe
-    pub(crate) fn try_order<T, E>(&self, evaluate: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-        struct Restore<'a> {
-            owner: &'a OrderLog,
-            committed: bool,
-        }
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                {
-                    let mut scopes = self.owner.0.borrow_mut();
-                    let log = scopes.pop().expect("active normalization");
-                    if self.committed {
-                        if let Some(parent) = scopes.last_mut() {
-                            parent.extend(log);
-                        }
-                    } else {
-                        for flag in log {
-                            if let Some(flag) = flag.upgrade() {
-                                flag.set(false);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.0.borrow_mut().push(Vec::new());
-        let mut restore = Restore {
-            owner: self,
-            committed: false,
-        };
-        let result = evaluate();
-        restore.committed = result.is_ok();
-        result
-    }
-}
-
-enum EntryOrder {
-    Unbuilt,
-    Normalized,
-    // the trace supplies TLC's normalized order when storage only knows text order
-    Observed(Vec<usize>),
-    Unsortable(warpspec_value::TlcError),
-    Insertion {
-        slots: Vec<usize>,
-        normalized: std::rc::Rc<Cell<bool>>,
-    },
-}
-
 impl<T> List<T> {
-    pub(crate) fn copy_order_to<U>(
-        &self,
-        target: &List<U>,
-        b: crate::Budget<'_>,
-    ) -> warpspec_value::R<()> {
-        match self.header().order.get().map(Box::as_ref) {
-            Some(EntryOrder::Insertion { slots, normalized }) => {
-                target.retain_order(InsertionOrder(b.vec_of(slots)?));
-                if normalized.get() {
-                    target.mark_normalized_unchecked();
-                }
-            }
-            Some(EntryOrder::Observed(slots)) => {
-                target.retain_observed(InsertionOrder(b.vec_of(slots)?))
-            }
-            Some(EntryOrder::Unsortable(f)) => target.defer_sort(f.clone()),
-            Some(EntryOrder::Normalized) => target.retain_normalized_order(),
-            Some(EntryOrder::Unbuilt) => target.retain_unbuilt(),
-            None => {}
-        }
-        Ok(())
+    /// The order TLC holds the parts in
+    pub(crate) fn order(&self) -> &crate::order::Order {
+        self.header().order.get()
     }
 
-    pub(crate) fn defer_sort(&self, fault: warpspec_value::TlcError) {
-        assert_eq!(self.header().strong.get(), 1);
-        assert!(
-            self.header()
-                .order
-                .set(Box::new(EntryOrder::Unsortable(fault)))
-                .is_ok()
+    /// This freshly built list, held in `order`
+    pub(crate) fn with_order(self, order: crate::order::Order) -> Self {
+        let h = self.header();
+        assert_eq!(
+            h.strong.get(),
+            1,
+            "an order is fixed only on a list being built"
         );
-    }
-
-    pub(crate) fn sort_fault(&self) -> Option<&warpspec_value::TlcError> {
-        match self.header().order.get()?.as_ref() {
-            EntryOrder::Unsortable(fault) => Some(fault),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn retain_unbuilt(&self) {
-        assert_eq!(self.header().strong.get(), 1);
         assert!(
-            self.header()
-                .order
-                .set(Box::new(EntryOrder::Unbuilt))
-                .is_ok()
+            matches!(h.order.get(), crate::order::Order::Sorted),
+            "a list's order is fixed once"
         );
-    }
-
-    pub(crate) fn unbuilt(&self) -> bool {
-        matches!(
-            self.header().order.get().map(Box::as_ref),
-            Some(EntryOrder::Unbuilt)
-        )
-    }
-
-    pub(crate) fn retain_order(&self, InsertionOrder(slots): InsertionOrder) {
-        assert_eq!(self.header().strong.get(), 1);
-        assert_eq!(self.len(), slots.len());
-        assert!(
-            self.header()
-                .order
-                .set(Box::new(EntryOrder::Insertion {
-                    slots,
-                    normalized: std::rc::Rc::new(Cell::new(false))
-                }))
-                .is_ok()
-        );
-    }
-
-    pub(crate) fn retain_observed(&self, InsertionOrder(slots): InsertionOrder) {
-        assert_eq!(self.header().strong.get(), 1);
-        assert_eq!(self.len(), slots.len());
-        assert!(
-            self.header()
-                .order
-                .set(Box::new(EntryOrder::Observed(slots)))
-                .is_ok()
-        );
-    }
-
-    pub(crate) fn has_observed_order(&self) -> bool {
-        matches!(
-            self.header().order.get().map(Box::as_ref),
-            Some(EntryOrder::Observed(_))
-        )
-    }
-
-    // normalization hides the original slots but preserves the evidence of field order
-    pub(crate) fn tracks_order(&self) -> bool {
-        matches!(
-            self.header().order.get().map(Box::as_ref),
-            Some(EntryOrder::Insertion { .. } | EntryOrder::Normalized | EntryOrder::Observed(_))
-        )
-    }
-
-    /// Keeps `source`'s evidence of a known order on this freshly built list once TLC has
-    /// normalized it for good
-    pub(crate) fn settle_from<U>(&self, source: &List<U>) {
-        if source.tracks_order()
-            && self.header().strong.get() == 1
-            && self.header().order.get().is_none()
-        {
-            self.retain_normalized_order();
+        if let Some(n) = order_len(&order) {
+            assert_eq!(n, h.len, "an order covers every part");
         }
-    }
-
-    pub(crate) fn retain_normalized_order(&self) {
-        assert_eq!(self.header().strong.get(), 1);
-        assert!(
-            self.header()
-                .order
-                .set(Box::new(EntryOrder::Normalized))
-                .is_ok()
-        );
-    }
-
-    // even a normalized insertion can revert at the end of a speculative comparison
-    pub(crate) fn has_mutable_order(&self) -> bool {
-        matches!(
-            self.header().order.get().map(Box::as_ref),
-            Some(EntryOrder::Insertion { .. })
-        )
-    }
-
-    pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
-        match self.header().order.get()?.as_ref() {
-            EntryOrder::Observed(slots) => Some(slots),
-            EntryOrder::Insertion { slots, normalized } if !normalized.get() => Some(slots),
-            _ => None,
-        }
-    }
-
-    fn mark_normalized_unchecked(&self) {
-        if let Some(EntryOrder::Insertion { normalized, .. }) =
-            self.header().order.get().map(Box::as_ref)
-        {
-            normalized.set(true);
-        }
-    }
-
-    pub(crate) fn mark_normalized(&self, b: crate::Budget<'_>) -> warpspec_value::R<()> {
-        if let Some(EntryOrder::Insertion { normalized, .. }) =
-            self.header().order.get().map(Box::as_ref)
-            && !normalized.get()
-        {
-            if b.immutable_order {
-                return Err(warpspec_value::Fault::unsupported(
-                    "function or record normalization depends on evaluation order",
-                ));
-            }
-            normalized.set(true);
-            if let Some(log) = b.order_log
-                && let Some(scope) = log.0.borrow_mut().last_mut()
-            {
-                scope.push(std::rc::Rc::downgrade(normalized));
-            }
-        }
-        Ok(())
+        // SAFETY: this is the only handle to the list, which nothing reads while it is set
+        unsafe { (*self.ptr.as_ptr()).order = crate::order::OrderSlot::of(order) };
+        self
     }
 }
+
+fn order_len(order: &crate::order::Order) -> Option<usize> {
+    use crate::order::Order;
+    match order {
+        Order::Written(w) => Some(w.slots().as_slice().len()),
+        Order::Observed(s) => Some(s.as_slice().len()),
+        Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn speculative_normalization_preserves_observable_order() {
-        let journal = OrderLog::default();
-        let b = crate::Budget::OUTSIDE_EVAL.with_order_log(&journal);
-        let names = crate::Interner::default();
-        let a = names.atom("a");
-        let z = names.atom("z");
-        let value = crate::Value::insertion_record(
-            vec![(z, crate::Value::Int(1)), (a, crate::Value::Int(2))],
-            b,
-        )
-        .unwrap();
-        let alias = value.clone();
-        journal.isolated(|| {
-            alias.deep_normalize(b).unwrap();
-            assert_eq!(
-                crate::formats::to_json(&value, b).unwrap(),
-                r#"{"a":2,"z":1}"#
-            );
-        });
-        assert_eq!(
-            crate::formats::to_json(&value, b).unwrap(),
-            r#"{"z":1,"a":2}"#
-        );
-    }
-
-    #[test]
-    fn insertion_slots_must_be_a_permutation() {
-        let b = crate::Budget::OUTSIDE_EVAL;
-        assert_eq!(InsertionOrder::invert(&[2, 0, 1], b).unwrap().0, [1, 2, 0]);
-        assert!(InsertionOrder::invert(&[1, 1], b).is_err());
-        assert!(InsertionOrder::invert(&[0, 2], b).is_err());
-    }
 
     struct P(u64, bool);
 

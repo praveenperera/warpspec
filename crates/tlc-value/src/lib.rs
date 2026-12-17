@@ -36,6 +36,7 @@ pub mod function;
 pub mod list;
 pub mod memory;
 pub mod obligation;
+pub mod order;
 mod runtime;
 pub mod stdlib;
 pub mod tlc_ext;
@@ -55,10 +56,10 @@ pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,
     Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic,
     cmp, definitely_non_enumerable, eq, failed_filter_error, fingerprinted, finite, finite_val,
-    fun_sorted, holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
-    is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same,
-    set_enum_items, set_len, sort_dedup_with, storage_sort_stops, strictly_sorted, subset_at,
-    subseteq, tlc_enumerable, tlc_is_empty, tlc_size, try_sort_by, union_finite,
-    union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
+    fun_sorted, holds_unlisted_union, holds_unsorted, is_empty_reducible, is_reducible,
+    is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same, set_enum_items,
+    set_len, sort_dedup_with, storage_sort_stops, strictly_sorted, subset_at, subseteq,
+    tlc_enumerable, tlc_is_empty, tlc_size, try_sort_by, union_finite, union_walk_refused,
+    unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_sema::{Atom, Interner};

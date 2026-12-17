@@ -38,7 +38,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 use crate::bundled;
 use crate::check::Stop;
 use crate::error::{Fault, R};
-use crate::eval::{CachePlan, Env, OpCache};
+use crate::eval::{CachePlan, Env, MemoShape, OpCache};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
@@ -239,8 +239,6 @@ pub struct FrozenProgram {
     /// How many strings and names were interned when the spec loaded, before evaluation
     /// made any
     pub(crate) interned_at_load: usize,
-    /// Whether a record TLC prints unnormalized may show another order than tier 0's
-    pub(crate) record_order: RecordOrder,
     pub(crate) check_deadlock: bool,
     /// The fixed fingerprint table the compiled checker would fill (`--slots`)
     pub(crate) slots: Option<SlotBound>,
@@ -3278,15 +3276,9 @@ impl<'a> Loader<'a> {
                 && l == Level::State
                 && !read_vars[i].is_empty()
                 && read_vars[i].len() < total_vars
-                && matches!(
-                    op.body.kind,
-                    ExprKind::SetFilter(..)
-                        | ExprKind::SetMap(..)
-                        | ExprKind::FuncCons(..)
-                        | ExprKind::Quant(..)
-                )
+                && let Some(shape) = MemoShape::of(&op.body.kind)
             {
-                cache_plan[i].state_memo = Some(read_vars[i].iter().copied().collect());
+                cache_plan[i].state_memo = Some((read_vars[i].iter().copied().collect(), shape));
             }
         }
         for op in &mut ops {
@@ -3953,22 +3945,6 @@ impl<'a> Loader<'a> {
         // parser met it
         let names = self.names.recorded();
         let atoms: Vec<Atom> = names.texts().map(|t| self.interner.atom(t)).collect();
-        let record_order = {
-            let mut all: Vec<&Expr> = ops
-                .iter()
-                .zip(&self.origins)
-                .filter(|(_, (om, on))| !MERGED_LITERALS.contains(&(om.as_str(), on.as_str())))
-                .map(|(op, _)| &op.body)
-                .collect();
-            all.extend(init.iter().chain([&next]));
-            for list in [&invariants, &assumes] {
-                all.extend(list.iter().map(|(_, e)| e));
-            }
-            all.extend(prop_parts.iter().map(PropPart::expr));
-            all.extend(constraints.iter().chain(&action_constraints));
-            all.extend(view.iter().chain(&symmetry));
-            record_order(&all, &self.interner, &atoms, &const_table)
-        };
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
         // each appended `_Track` call is a single unsplit conjunct
         let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
@@ -4192,7 +4168,6 @@ impl<'a> Loader<'a> {
         let frozen = FrozenProgram {
             cache_plan,
             action_source,
-            record_order,
             fp: opts.fp,
             seed: opts.seed,
             simulation_seed: match mode {
@@ -5492,17 +5467,6 @@ fn model_names(v: &cfg::Value, out: &mut HashSet<String>, order: &mut Vec<String
     }
 }
 
-/// Whether TLC holds every record of a spec with its fields in its order of their names,
-/// the only order tier 0 holds. TLC keeps a record as it was built until something
-/// normalizes it (Print, equality, a set of records, a state), and ToString, the JSON
-/// writers, CSVWrite and SVGElemToString print it as it is
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RecordOrder {
-    Interned,
-    /// A record literal or a Java operator may build one in another order, as named
-    MayDiffer(String),
-}
-
 /// TLC's module of the `_POSSIBLE` operators, which it loads beside the root module when the
 /// cfg names a predicate
 const POSSIBLE_MODULE: &str = "_Possible";
@@ -5513,135 +5477,6 @@ const POSSIBLE_TRACK: &str = "_Track";
 /// Non-LOCAL operators exported by [`POSSIBLE_MODULE`], which clash in TLC's synthetic module
 /// extending both the root module and `_Possible`
 const POSSIBLE_EXPORTS: [&str; 4] = [POSSIBLE_TRACK, "_Counts", "_CheckName", "_PrintCounts"];
-
-/// Bundled definitions whose records reach no caller as they were built: SVG's shapes pass
-/// their literals and `@@` chains to its Merge, which builds a function TLC holds normalized
-const MERGED_LITERALS: &[(&str, &str)] = &[
-    ("SVG", "Line"),
-    ("SVG", "Circle"),
-    ("SVG", "Rect"),
-    ("SVG", "Text"),
-    ("SVG", "Image"),
-    ("SVG", "SVGDoc"),
-];
-
-/// The [`RecordOrder`] of a spec whose expressions are `all`
-fn record_order(
-    all: &[&Expr],
-    interner: &Interner,
-    atoms: &[Atom],
-    consts: &[Value],
-) -> RecordOrder {
-    // `seen_whole` is false for a record literal its parent only compares, reads a field
-    // of, or gives a Java operator that normalizes it first, so its order never shows
-    fn find(
-        e: &Expr,
-        atoms: &[Atom],
-        consts: &[Value],
-        seen_whole: bool,
-        xy_reversed: bool,
-        den_num_reversed: bool,
-    ) -> Option<String> {
-        let ascending = |xs: &[Expr]| {
-            let stated: Option<Vec<&Atom>> = xs
-                .iter()
-                .map(|x| match &x.kind {
-                    ExprKind::Lit(Literal::Str(a)) => Some(&atoms[a.index()]),
-                    ExprKind::Const(c) => match &consts[c.index()] {
-                        Value::Str(a) => Some(a),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect();
-            stated.is_some_and(|a| a.windows(2).all(|w| w[0] < w[1]))
-        };
-        match &e.kind {
-            ExprKind::Record(fs)
-                if seen_whole
-                    && fs
-                        .windows(2)
-                        .any(|w| atoms[w[0].0.index()] >= atoms[w[1].0.index()]) =>
-            {
-                let names: Vec<&str> = fs.iter().map(|(a, _)| atoms[a.index()].as_str()).collect();
-                return Some(format!(
-                    "the record [{} |-> ...] written out of that order",
-                    names.join(" |-> ..., ")
-                ));
-            }
-            // TLC's f @@ g lists f's fields, then g's others
-            ExprKind::Builtin(BuiltinId::AtAt, _) if seen_whole => {
-                return Some("@@, whose record TLC lists with the left side's fields first".into());
-            }
-            // the Java builds these records in its own order of their fields: CSVRead's
-            // in the order of the columns it is given
-            ExprKind::Builtin(BuiltinId::Java(JavaNative::CsvRead), args) if matches!(args.first(), Some(Expr { kind: ExprKind::Tuple(cols), .. }) if ascending(cols)) =>
-                {}
-            ExprKind::Builtin(
-                BuiltinId::Java(
-                    j @ (JavaNative::CsvRead
-                    | JavaNative::JsonDeserialize
-                    | JavaNative::NdJsonDeserialize),
-                ),
-                _,
-            ) => {
-                return Some(format!(
-                    "{}, whose records keep the order the Java reads",
-                    j.name()
-                ));
-            }
-            ExprKind::Builtin(BuiltinId::Java(JavaNative::DyadicReduce), _) if den_num_reversed => {
-                return Some(
-                    "DyadicRationals!Reduce, whose records the Java builds as [den, num]".into(),
-                );
-            }
-            ExprKind::Builtin(
-                BuiltinId::Java(j @ (JavaNative::PointOnLine | JavaNative::NodeOfRingNetwork)),
-                _,
-            ) if xy_reversed => {
-                return Some(format!(
-                    "{}, whose records the Java builds as [x, y]",
-                    j.name()
-                ));
-            }
-            _ => {}
-        }
-        let consumes = matches!(
-            &e.kind,
-            ExprKind::Eq(..)
-                | ExprKind::Neq(..)
-                | ExprKind::In(..)
-                | ExprKind::NotIn(..)
-                | ExprKind::Field(..)
-                // TLC reads the domains of these normalized
-                | ExprKind::Builtin(BuiltinId::AtAt | BuiltinId::Domain, _)
-                | ExprKind::Builtin(
-                    BuiltinId::Java(
-                        JavaNative::ChiSquare | JavaNative::CsvWriteRecord | JavaNative::ToCbor | JavaNative::CborSerialize
-                    ),
-                    _
-                )
-        );
-        let mut found = None;
-        e.each_child(&mut |c| {
-            if found.is_none() {
-                found = find(c, atoms, consts, !consumes, xy_reversed, den_num_reversed);
-            }
-        });
-        found
-    }
-    let xy_reversed = matches!(
-        (interner.get("x"), interner.get("y")),
-        (Some(x), Some(y)) if x > y
-    );
-    let den_num_reversed = matches!(
-        (interner.get("den"), interner.get("num")),
-        (Some(d), Some(n)) if d > n
-    );
-    all.iter()
-        .find_map(|e| find(e, atoms, consts, true, xy_reversed, den_num_reversed))
-        .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
-}
 
 /// Why `e` reaches a part the interpreter does not evaluate (`ExprKind::Unsupported`), directly
 /// or through an operator already marked in `hit`

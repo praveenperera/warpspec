@@ -109,20 +109,60 @@ fn a_process_for_each_state_is_refused() {
     assert!(m.contains("for each state"), "{m}");
 }
 
-/// TLC prints a record as built until something normalizes it. Tier 0 keeps a record
-/// literal's written order, so its ToString follows TLC, but refuses ToString of a record it
-/// holds with no written order, such as a member of a record set or a function on strings
+/// TLC prints a record as built until something normalizes it, and builds a record set's
+/// members and a function's records in the order of their names (TLC 2026.11.28: 2 states
+/// generated, 1 distinct)
 #[test]
-fn tostring_of_a_record_of_several_fields_with_no_written_order_is_refused() {
-    let m = refusal(run("CommunityRecordInOrder", Recorded::default()));
-    assert!(
-        m.starts_with("ToString of a value holding a record of several fields"),
-        "{m}"
+fn tostring_of_records_in_names_order_prints_as_tlc_prints_it() {
+    let r = run("CommunityRecordInOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    let rec = r#""[a |-> 2, b |-> 1]""#;
+    let json = r#""{\"a\":2,\"b\":1}""#;
+    assert_eq!(
+        printed(&r),
+        [
+            r#"<<"a", "b">>"#,
+            rec,
+            rec,
+            json,
+            json,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            r#""<<[a |-> 2, b |-> 1]>>""#,
+            r#""[a |-> 2, b |-> 3]""#,
+            rec,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            rec,
+            r#""[a |-> 1, b |-> 1]""#,
+            // the invariant's, on the one state
+            rec,
+        ]
     );
-    // the ToString calls before it print as TLC's do, so the check stops at ToJson, whose
-    // field order tier 0 does not follow
-    let m = refusal(run("CommunityRecordOrder", Recorded::default()));
-    assert!(m.starts_with("Json!ToJson of a record"), "{m}");
+}
+
+/// A record written out of TLC's order of its names prints, and converts to JSON, as
+/// written until something normalizes it, while a record set's members and a state print
+/// normalized (TLC 2026.11.28: 2 states generated, 1 distinct)
+#[test]
+fn a_record_written_out_of_names_order_prints_as_tlc_prints_it() {
+    let r = run("CommunityRecordOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    assert_eq!(
+        printed(&r),
+        [
+            r#""[a |-> 2, b |-> 1]""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""{\"b\":1,\"a\":2}""#,
+            "[a |-> 2, b |-> 1]",
+            r#""{[b |-> 1, a |-> 2]}""#,
+            r#""<<[b |-> 1, a |-> 2]>>""#,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            r#""[b |-> 3, a |-> 2]""#,
+            // the invariant's, on the one state
+            r#""[a |-> 2, b |-> 1]""#,
+        ]
+    );
 }
 
 /// A record literal's written order survives comparisons, sets, sequences, EXCEPT and @@ as
@@ -158,12 +198,17 @@ fn tostring_of_a_written_record_prints_as_tlc_prints_it() {
     );
 }
 
-/// A record written out of TLC's order of its names is refused where ToJson shows it
+/// ToJson writes a record's fields in the order it was written, as TLC's does (TLC
+/// 2026.11.28: 2 states generated, 1 distinct)
 #[test]
-fn json_of_a_record_tlc_holds_as_written_is_refused() {
-    let m = refusal(run("CommunityRecordJsonOrder", Recorded::default()));
-    assert!(m.starts_with("Json!ToJson of a record"), "{m}");
-    assert!(m.contains("[b |-> ..., a |-> ...]"), "{m}");
+fn json_of_a_record_follows_its_written_order() {
+    let r = run("CommunityRecordJsonOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    assert_eq!(
+        printed(&r),
+        [r#""{\"a\":2,\"b\":1}""#, r#""{\"b\":1,\"a\":2}""#]
+    );
 }
 
 /// Records written in TLC's order of their names convert to JSON as TLC converts them, at

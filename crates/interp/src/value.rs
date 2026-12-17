@@ -6,10 +6,9 @@ pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, Items, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet, Listed,
     Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
     definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
-    holds_multi_field_record, holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted,
-    lazy_len, materialize, member, model_type, same, strictly_sorted, subset_at, subseteq,
-    tlc_is_empty, tlc_size, union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error,
-    walkable,
+    holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted, lazy_len, materialize,
+    member, model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
+    union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_value::LIST_LIMIT;
 /// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
@@ -21,17 +20,6 @@ pub(crate) fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&LazySet)) {
             f(l);
         }
     });
-}
-
-/// Function keys keep their original field order when TLC deep-normalizes the images
-pub(crate) fn holds_record_key(v: &Value) -> bool {
-    let mut found = false;
-    visit_values(v, &mut |v| {
-        if let Value::Fun(graph, _) = v {
-            found |= graph.iter().any(|(key, _)| holds_multi_field_record(key));
-        }
-    });
-    found
 }
 
 /// Check the original fields before TLC's unquoted record syntax loses their boundaries
@@ -61,26 +49,6 @@ pub(crate) fn can_reuse(v: &Value) -> bool {
         stable &= !x.has_mutable_order() && !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
     });
     stable
-}
-
-/// Whether `v` can key a kept result: it holds no lazy value whose listing an evaluation can
-/// change. Its containers may keep an order a comparison can still normalize, which
-/// [`order_state`] tells apart
-pub(crate) fn can_key(v: &Value) -> bool {
-    let mut stable = true;
-    visit_values(v, &mut |x| {
-        stable &= !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
-    });
-    stable
-}
-
-/// A hash of the order every container in `v` iterates in now, which changes when an
-/// evaluation normalizes one of them in place
-pub(crate) fn order_state(v: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    visit_values(v, &mut |x| x.insertion_order().hash(&mut h));
-    h.finish()
 }
 
 /// Only reuse a completed walk with stable enumeration order and no lazy

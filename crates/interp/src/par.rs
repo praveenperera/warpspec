@@ -21,17 +21,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use warpspec_tlc_value::RecordForm;
-use warpspec_value::ArithmeticFault;
 
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
 };
-use crate::check::{
-    Limits, NextCause, Pruner, Raised, check_view_symmetry_order, min_orbit, permutations_of,
-};
+use crate::check::{Limits, NextCause, Pruner, Raised, permutations_of};
 use crate::early::{self, Decided, Known};
-use crate::error::{Fault, R, TlcError};
+use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
+use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{FrozenProgram, Program};
@@ -40,6 +38,7 @@ use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
 };
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
+use warpspec_tlc_value::order::{self, Order};
 
 /// Minimum number of parents on a BFS level before spawning the parallel worker pool.
 pub(crate) const PAR_THRESHOLD: usize = 32;
@@ -185,26 +184,41 @@ const TAG_STR_FRESH: u8 = 5; // u32 len + bytes
 const TAG_MODEL_RANK: u8 = 6; // u32 LE
 const TAG_MODEL_FRESH: u8 = 7; // u32 len + bytes
 const TAG_SET: u8 = 8; // u32 len + values
-const TAG_SEQ: u8 = 9; // u8 dom + u32 len + values
-const TAG_REC: u8 = 10; // u32 len + (atom_tag + rank/str, value)
-const TAG_FUN: u8 = 11; // u8 dom + u32 len + (k, v)
+// each compound's entries go in storage order, after its order (`order::encode_order`)
+const TAG_SEQ: u8 = 9; // u8 dom + u32 len + order + values
+const TAG_REC: u8 = 10; // u8 form + u32 len + order + (atom_tag + rank/str, value)
+const TAG_FUN: u8 = 11; // u8 dom + u32 len + order + (k, v)
 const TAG_INTERVAL: u8 = 12; // i64 lo + i64 hi
 const TAG_HELD: u8 = 13; // u32 len + values + held value
 const TAG_LAZY_OTHER: u8 = 14; // subtag + payload
 const TAG_SAME_AS_PARENT: u8 = 15; // top-level variable slot identical to parent
 const TAG_VAR_REF: u8 = 16; // u8 var index referencing the successor state's own variable (e.g. VIEW)
-const TAG_STRING_FUNCTION: u8 = 17;
-const TAG_UNBUILT_STRING_FUNCTION: u8 = 18;
-const TAG_ORDERED_RECORD: u8 = 19;
-const TAG_ORDERED_FUNCTION: u8 = 20;
 
-fn record_tag(v: &Value, form: RecordForm) -> u8 {
+#[inline]
+fn form_to_u8(form: RecordForm) -> u8 {
     match form {
-        RecordForm::Record if v.insertion_order().is_some() => TAG_ORDERED_RECORD,
-        RecordForm::Function if v.unbuilt() => TAG_UNBUILT_STRING_FUNCTION,
-        RecordForm::Record => TAG_REC,
-        RecordForm::Function => TAG_STRING_FUNCTION,
+        RecordForm::Record => 0,
+        RecordForm::Function => 1,
     }
+}
+
+#[inline]
+fn u8_to_form(b: u8) -> RecordForm {
+    match b {
+        0 => RecordForm::Record,
+        _ => RecordForm::Function,
+    }
+}
+
+// a compound's header: its length, then its order
+fn write_compound<T>(buf: &mut Vec<u8>, xs: &Items<T>) {
+    write_u32(buf, wire_len(xs.len()));
+    order::encode_order(xs.order(), buf);
+}
+
+// a list of 2^32 entries or more would outgrow any machine the interpreter runs on
+fn wire_len(n: usize) -> u32 {
+    u32::try_from(n).expect("a list length fits in 32 bits")
 }
 
 const LAZY_NAT: u8 = 0;
@@ -223,17 +237,6 @@ const LAZY_FAILED_FILTER: u8 = 12;
 const LAZY_UNION: u8 = 13;
 const LAZY_ANY: u8 = 14;
 const LAZY_PERMS: u8 = 15;
-
-const DEFERRED_EVAL: u8 = 0;
-const DEFERRED_SOURCED: u8 = 1;
-const DEFERRED_MODULE: u8 = 2;
-const DEFERRED_OVERFLOW: u8 = 3;
-const DEFERRED_ASSERT: u8 = 4;
-const DEFERRED_UNDEFINED: u8 = 5;
-const DEFERRED_DIVISION_BY_ZERO: u8 = 6;
-const DEFERRED_POWER: u8 = 7;
-const DEFERRED_MODULO: u8 = 8;
-const DEFERRED_METHOD: u8 = 9;
 
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
@@ -332,50 +335,27 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
-        Value::Seq(xs, _) if let Some(slots) = v.insertion_order() => {
-            buf.push(TAG_ORDERED_FUNCTION);
-            write_u32(buf, u32::try_from(xs.len()).expect("bounded function"));
-            for &i in slots {
-                encode_value(buf, &Value::Int(i as i64 + 1), base_ranked, fresh);
-                encode_value(buf, &xs[i], base_ranked, fresh);
-            }
-        }
         Value::Seq(xs, dom) => {
             buf.push(TAG_SEQ);
             buf.push(dom_to_u8(*dom));
-            write_u32(buf, xs.len() as u32);
+            write_compound(buf, xs);
             for x in xs.iter() {
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
-        Value::Rec(fs, RecordForm::Function) if let Some(slots) = v.insertion_order() => {
-            buf.push(TAG_ORDERED_FUNCTION);
-            write_u32(buf, u32::try_from(fs.len()).expect("bounded function"));
-            for &i in slots {
-                encode_value(buf, &Value::Str(fs[i].0.clone()), base_ranked, fresh);
-                encode_value(buf, &fs[i].1, base_ranked, fresh);
-            }
-        }
         Value::Rec(fs, form) => {
-            buf.push(record_tag(v, *form));
-            write_u32(buf, fs.len() as u32);
-            for (k, x) in fs.snapshot_iter() {
+            buf.push(TAG_REC);
+            buf.push(form_to_u8(*form));
+            write_compound(buf, fs);
+            for (k, x) in fs.iter() {
                 write_atom(buf, k, base_ranked, fresh);
-                encode_value(buf, x, base_ranked, fresh);
-            }
-        }
-        Value::Fun(kv, _) if v.normalization() == warpspec_tlc_value::Normalization::Insertion => {
-            buf.push(TAG_ORDERED_FUNCTION);
-            write_u32(buf, u32::try_from(kv.len()).expect("bounded function"));
-            for (k, x) in kv.snapshot_iter() {
-                encode_value(buf, k, base_ranked, fresh);
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
         Value::Fun(kv, dom) => {
             buf.push(TAG_FUN);
             buf.push(dom_to_u8(*dom));
-            write_u32(buf, kv.len() as u32);
+            write_compound(buf, kv);
             for (k, x) in kv.iter() {
                 encode_value(buf, k, base_ranked, fresh);
                 encode_value(buf, x, base_ranked, fresh);
@@ -509,26 +489,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         for x in passed.iter() {
                             encode_value(buf, x, base_ranked, fresh);
                         }
-                        let (tag, msg) = match err {
-                            TlcError::Eval(m) => (DEFERRED_EVAL, m.as_str()),
-                            TlcError::Method(m) => (DEFERRED_METHOD, m.as_str()),
-                            TlcError::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
-                            TlcError::Undefined(m) => (DEFERRED_UNDEFINED, m.as_str()),
-                            TlcError::Module(m) => (DEFERRED_MODULE, m.as_str()),
-                            TlcError::Arithmetic(op, m) => (
-                                match op {
-                                    ArithmeticFault::DivisionByZero => DEFERRED_DIVISION_BY_ZERO,
-                                    ArithmeticFault::InvalidPower => DEFERRED_POWER,
-                                    ArithmeticFault::InvalidModulo => DEFERRED_MODULO,
-                                },
-                                m.as_str(),
-                            ),
-                            TlcError::Overflow(m) => (DEFERRED_OVERFLOW, m.as_str()),
-                            TlcError::Assert(m) => (DEFERRED_ASSERT, m.as_str()),
-                        };
-                        buf.push(tag);
-                        write_u32(buf, msg.len() as u32);
-                        buf.extend_from_slice(msg.as_bytes());
+                        order::encode_tlc_error(err, buf);
                     }
                     Lazy::Interval(..) | Lazy::Held(..) => unreachable!(),
                 }
@@ -565,16 +526,12 @@ fn encode_key_with_refs(
         buf.push(idx);
         return start..buf.len();
     }
-    if k.insertion_order().is_some() {
-        encode_value(buf, k, base_ranked, fresh);
-        return start..buf.len();
-    }
     if let Value::Seq(xs, dom) = k
         && xs.iter().any(|x| find_var_ref(x, succ).is_some())
     {
         buf.push(TAG_SEQ);
         buf.push(dom_to_u8(*dom));
-        write_u32(buf, xs.len() as u32);
+        write_compound(buf, xs);
         for x in xs.iter() {
             if let Some(idx) = find_var_ref(x, succ) {
                 buf.push(TAG_VAR_REF);
@@ -588,8 +545,9 @@ fn encode_key_with_refs(
     if let Value::Rec(fs, form) = k
         && fs.iter().any(|(_, x)| find_var_ref(x, succ).is_some())
     {
-        buf.push(record_tag(k, *form));
-        write_u32(buf, fs.len() as u32);
+        buf.push(TAG_REC);
+        buf.push(form_to_u8(*form));
+        write_compound(buf, fs);
         for (a, x) in fs.iter() {
             write_atom(buf, a, base_ranked, fresh);
             if let Some(idx) = find_var_ref(x, succ) {
@@ -639,6 +597,17 @@ fn encode_succ_state(
     start..buf.len()
 }
 
+// pools a decoded compound unless TLC may still normalize it: a list held as written is one
+// Java object whose normalization only its own holders see, so it is never shared with
+// another state's equal value
+fn pooled(v: Value, intern: &mut dyn FnMut(Value) -> R<Value>) -> R<Value> {
+    if v.order().is_some_and(Order::is_pending) {
+        Ok(v)
+    } else {
+        intern(v)
+    }
+}
+
 struct WireReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -678,6 +647,24 @@ impl<'a> WireReader<'a> {
             .expect("valid utf8 in wire buffer");
         self.pos += len;
         s
+    }
+
+    // reads with a decoder that advances a byte slice, such as the order codec's
+    fn cursor<T>(&mut self, read: impl FnOnce(&mut &'a [u8]) -> R<T>) -> R<T> {
+        let mut rest = &self.data[self.pos..];
+        let out = read(&mut rest)?;
+        self.pos = self.data.len() - rest.len();
+        Ok(out)
+    }
+
+    fn order(&mut self, len: usize, budget: Budget<'_>) -> R<Order> {
+        self.cursor(|rest| order::decode_order(rest, len, budget))
+    }
+
+    // skips a compound's order, telling whether it is sorted
+    fn skip_order(&mut self, len: usize) -> bool {
+        self.cursor(|rest| order::skip_order(rest, len))
+            .expect("the encoder wrote a valid order")
     }
 
     #[inline]
@@ -721,47 +708,36 @@ impl<'a> WireReader<'a> {
             TAG_SEQ => {
                 let dom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
+                let order = self.order(len, budget)?;
                 let mut out = budget.vec(len)?;
                 for _ in 0..len {
                     out.push(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?);
                 }
-                intern(Value::Seq(budget.items(out)?, dom))?
+                pooled(Value::Seq(budget.entries(out, order)?, dom), intern)?
             }
-            tag @ (TAG_REC
-            | TAG_STRING_FUNCTION
-            | TAG_UNBUILT_STRING_FUNCTION
-            | TAG_ORDERED_RECORD) => {
+            TAG_REC => {
+                let form = u8_to_form(self.u8());
                 let len = self.u32() as usize;
+                let order = self.order(len, budget)?;
                 let mut out = budget.vec(len)?;
                 for _ in 0..len {
                     let k = self.atom(atoms, interner);
                     let v = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                     out.push((k, v));
                 }
-                match tag {
-                    TAG_ORDERED_RECORD => Value::insertion_record(out, budget)?,
-                    TAG_UNBUILT_STRING_FUNCTION => intern(value::fun_sorted(
-                        budget.collect(out.into_iter().map(|(k, v)| (Value::Str(k), v)))?,
-                        Dom::Unbuilt,
-                        budget,
-                    )?)?,
-                    TAG_REC => intern(Value::Rec(budget.items(out)?, RecordForm::Record))?,
-                    _ => intern(Value::Rec(budget.items(out)?, RecordForm::Function))?,
-                }
+                pooled(Value::Rec(budget.entries(out, order)?, form), intern)?
             }
-            tag @ (TAG_FUN | TAG_ORDERED_FUNCTION) => {
-                let dom = (tag == TAG_FUN).then(|| u8_to_dom(self.u8()));
+            TAG_FUN => {
+                let dom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
+                let order = self.order(len, budget)?;
                 let mut out = budget.vec(len)?;
                 for _ in 0..len {
                     let k = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                     let v = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                     out.push((k, v));
                 }
-                match dom {
-                    Some(dom) => intern(value::fun_sorted(out, dom, budget)?)?,
-                    None => Value::insertion_function(out, budget)?,
-                }
+                pooled(Value::Fun(budget.entries(out, order)?, dom), intern)?
             }
             TAG_INTERVAL => {
                 let lo = self.i64();
@@ -909,26 +885,7 @@ impl<'a> WireReader<'a> {
                                 self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
                             );
                         }
-                        let tag = self.u8();
-                        let msg = self.str_bytes().to_string();
-                        let err = match tag {
-                            DEFERRED_EVAL => TlcError::Eval(msg),
-                            DEFERRED_METHOD => TlcError::Method(msg),
-                            DEFERRED_SOURCED => TlcError::Sourced(msg),
-                            DEFERRED_UNDEFINED => TlcError::Undefined(msg),
-                            DEFERRED_MODULE => TlcError::Module(msg),
-                            DEFERRED_DIVISION_BY_ZERO => {
-                                TlcError::Arithmetic(ArithmeticFault::DivisionByZero, msg)
-                            }
-                            DEFERRED_POWER => {
-                                TlcError::Arithmetic(ArithmeticFault::InvalidPower, msg)
-                            }
-                            DEFERRED_MODULO => {
-                                TlcError::Arithmetic(ArithmeticFault::InvalidModulo, msg)
-                            }
-                            DEFERRED_OVERFLOW => TlcError::Overflow(msg),
-                            _ => TlcError::Assert(msg),
-                        };
+                        let err = self.cursor(order::decode_tlc_error)?;
                         Lazy::FailedFilter(base, budget.items(passed)?, err)
                     }
                     other => unreachable!("invalid lazy subtag {other}"),
@@ -954,8 +911,9 @@ impl<'a> WireReader<'a> {
         exact_dom: bool,
     ) -> Option<bool> {
         let tag = self.u8();
-        if matches!(tag, TAG_ORDERED_FUNCTION | TAG_ORDERED_RECORD)
-            || (exact_dom && v.normalization() == warpspec_tlc_value::Normalization::Insertion)
+        if exact_dom
+            && (v.order().is_some_and(|o| !o.is_sorted())
+                || v.normalization() == warpspec_tlc_value::Normalization::Insertion)
         {
             return None;
         }
@@ -998,18 +956,26 @@ impl<'a> WireReader<'a> {
                 Some(true)
             }
             // empty records and sequences share a state key, but have distinct runtime classes
-            (TAG_SEQ, Value::Rec(fs, _)) if !exact_dom && fs.is_empty() => {
-                self.u8();
-                Some(self.u32() == 0)
-            }
-            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Seq(xs, _))
-                if !exact_dom && xs.is_empty() =>
+            (TAG_SEQ, Value::Rec(..)) | (TAG_REC, Value::Seq(..))
+                if !exact_dom
+                    && match v {
+                        Value::Rec(fs, _) => fs.is_empty(),
+                        Value::Seq(xs, _) => xs.is_empty(),
+                        _ => false,
+                    } =>
             {
-                Some(self.u32() == 0)
+                self.u8();
+                let len = self.u32() as usize;
+                self.skip_order(len);
+                Some(len == 0)
             }
+            // an order other than the sorted one takes the decoder to restore
             (TAG_SEQ, Value::Seq(xs, dom)) => {
                 let wdom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
+                if !self.skip_order(len) {
+                    return None;
+                }
                 if len != xs.len() || (exact_dom && wdom != *dom) {
                     return Some(false);
                 }
@@ -1020,12 +986,13 @@ impl<'a> WireReader<'a> {
                 }
                 Some(true)
             }
-            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Rec(fs, form)) => {
-                if exact_dom && tag != record_tag(v, *form) {
-                    return Some(false);
-                }
+            (TAG_REC, Value::Rec(fs, form)) => {
+                let wform = u8_to_form(self.u8());
                 let len = self.u32() as usize;
-                if len != fs.len() {
+                if !self.skip_order(len) {
+                    return None;
+                }
+                if len != fs.len() || (exact_dom && wform != *form) {
                     return Some(false);
                 }
                 for (k, x) in fs.iter() {
@@ -1043,6 +1010,9 @@ impl<'a> WireReader<'a> {
             (TAG_FUN, Value::Fun(kv, dom)) => {
                 let wdom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
+                if !self.skip_order(len) {
+                    return None;
+                }
                 if len != kv.len() || (exact_dom && wdom != *dom) {
                     return Some(false);
                 }
@@ -1069,12 +1039,7 @@ impl<'a> WireReader<'a> {
                 _ => None,
             },
             // the same graph can be encoded as a record or a string-keyed function
-            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Fun(..))
-            | (TAG_FUN, Value::Rec(..))
-                if !exact_dom =>
-            {
-                None
-            }
+            (TAG_REC, Value::Fun(..)) | (TAG_FUN, Value::Rec(..)) if !exact_dom => None,
             // lazy literals need the decoder to restore both written and listed order
             (TAG_HELD, _)
             | (TAG_LAZY_OTHER, _)
@@ -1292,20 +1257,24 @@ fn skip_value(r: &mut WireReader<'_>) {
         TAG_SEQ => {
             r.pos += 1;
             let len = r.u32() as usize;
+            r.skip_order(len);
             for _ in 0..len {
                 skip_value(r);
             }
         }
-        TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION | TAG_ORDERED_RECORD => {
+        TAG_REC => {
+            r.pos += 1;
             let len = r.u32() as usize;
+            r.skip_order(len);
             for _ in 0..len {
                 skip_atom(r);
                 skip_value(r);
             }
         }
-        tag @ (TAG_FUN | TAG_ORDERED_FUNCTION) => {
-            r.pos += usize::from(tag == TAG_FUN);
+        TAG_FUN => {
+            r.pos += 1;
             let len = r.u32() as usize;
+            r.skip_order(len);
             for _ in 0..len {
                 skip_value(r);
                 skip_value(r);
@@ -1369,9 +1338,8 @@ fn skip_value(r: &mut WireReader<'_>) {
                 for _ in 0..plen {
                     skip_value(r);
                 }
-                r.pos += 1;
-                let mlen = r.u32() as usize;
-                r.pos += mlen;
+                r.cursor(order::decode_tlc_error)
+                    .expect("the encoder wrote a valid error");
             }
             other => unreachable!("invalid lazy subtag {other}"),
         },
@@ -2292,89 +2260,6 @@ fn worker_judge<'a>(
     Ok(WorkerInModel::Kept)
 }
 
-fn worker_derived_key<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    perms: &[HashMap<Atom, Value>],
-    t: Succ<'_>,
-    level: u64,
-) -> R<(Option<Value>, Option<Vec<Value>>, u64)> {
-    let budget = m.budget();
-    let check_unsorted = |v: &Value| -> R<()> {
-        if let Some(err) = value::unsorted_error(v, budget) {
-            return Err(err);
-        }
-        Ok(())
-    };
-    let check_fp = |v: &Value| -> R<()> {
-        check_unsorted(v)?;
-        if let Some(err) = value::failed_filter_error(v) {
-            return Err(err);
-        }
-        Ok(())
-    };
-    // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable even
-    // under VIEW, which normalizes (sorts) any unsorted `SetEnumValue`
-    t.iter().try_for_each(check_unsorted)?;
-    if let Some(v) = &prog.plan.view
-        && perms.is_empty()
-    {
-        m.level.set(level);
-        let key = m
-            .eval(v, &None, &Ctx::succ(None, t.st()))?
-            .normalized_for_fingerprint(budget)?;
-        check_fp(&key)?;
-        value::fingerprinted(&key);
-        let h = key.hash64();
-        return Ok((Some(key), None, h));
-    }
-    t.iter().try_for_each(check_fp)?;
-    if perms.is_empty() {
-        if t.iter().any(Value::needs_fingerprint_norm) {
-            let mut norm = Vec::with_capacity(prog.hir.vars.len());
-            for v in t.iter() {
-                let nv = v.clone().normalized_for_fingerprint(budget)?;
-                check_fp(&nv)?;
-                value::fingerprinted(&nv);
-                norm.push(nv);
-            }
-            let h = Value::seq_hash(norm.iter());
-            return Ok((None, Some(norm), h));
-        }
-        t.iter().for_each(value::fingerprinted);
-        return Ok((None, None, t.hash64()));
-    }
-    let built = if t.iter().any(Value::needs_fingerprint_norm) {
-        let mut norm = Vec::with_capacity(prog.hir.vars.len());
-        for v in t.iter() {
-            let nv = v.clone().normalized_for_fingerprint(budget)?;
-            check_fp(&nv)?;
-            norm.push(nv);
-        }
-        List::from(norm)
-    } else {
-        t.to_list()
-    };
-    let orbit = min_orbit(&built, perms, budget)?;
-    if let Some(v) = &prog.plan.view {
-        check_view_symmetry_order(prog, &built, &orbit)?;
-        m.level.set(if orbit.changed { 1 } else { level });
-        let key_res = m
-            .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
-            .and_then(|val| val.normalized_for_fingerprint(budget));
-        m.level.set(level);
-        let key = key_res?;
-        check_fp(&key)?;
-        value::fingerprinted(&key);
-        let h = key.hash64();
-        return Ok((Some(key), Some(built.to_vec()), h));
-    }
-    built.iter().for_each(value::fingerprinted);
-    let best = Value::tuple(Items::small_shared(orbit.state));
-    let h = best.hash64();
-    Ok((Some(best), Some(built.to_vec()), h))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_expand_job<'p>(
     m: &Machine<'p>,
@@ -2599,8 +2484,9 @@ fn expand_one_parent<'p>(
             let action_lbl = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
             let mut stop_now = false;
             if kept {
-                let (derived, norm_t, hash) = worker_derived_key(m, prog, perms, t, depth + 1)?;
-                let eff_st = match &norm_t {
+                let derived = fingerprint::state_key(m, prog, perms, State::Held(t), depth + 1)?;
+                let hash = derived.hash(State::Held(t));
+                let eff_st = match &derived.state {
                     Some(v) => St::Full(v),
                     None => t.st(),
                 };
@@ -2618,7 +2504,7 @@ fn expand_one_parent<'p>(
                     stop_now = true;
                     stopped_early = true;
                 }
-                let state = match &norm_t {
+                let state = match &derived.state {
                     Some(v) => encode_state(&mut wbuf, v, base_ranked, &mut fresh),
                     None => encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh),
                 };
@@ -2627,6 +2513,7 @@ fn expand_one_parent<'p>(
                     return Ok(false);
                 }
                 let derived_key = derived
+                    .key
                     .as_ref()
                     .map(|k| encode_key_with_refs(&mut wbuf, k, t, base_ranked, &mut fresh));
                 entries.push(SuccEntry::Kept {
@@ -3058,7 +2945,9 @@ fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<Join
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::TlcError;
     use crate::value::visit_lazy_values;
+    use warpspec_value::ArithmeticFault;
 
     fn interval(lo: i64, hi: i64) -> Value {
         Value::Lazy(LazySet::new(Lazy::Interval(lo, hi)))
@@ -3279,6 +3168,7 @@ mod tests {
             // 3. Tuple VIEW `<<id, s>>` with TAG_VAR_REF inside TAG_SEQ.
             let mut seq_key = vec![TAG_SEQ, dom_to_u8(Dom::Tuple)];
             write_u32(&mut seq_key, 2);
+            order::encode_order(&Order::Sorted, &mut seq_key);
             encode_value(&mut seq_key, &Value::Int(5), base_ranked, &mut key_fresh);
             seq_key.push(TAG_VAR_REF);
             seq_key.push(1);
@@ -3310,8 +3200,9 @@ mod tests {
             );
 
             // 4. Record VIEW `[id |-> id, s |-> s]` with TAG_VAR_REF inside TAG_REC.
-            let mut rec_key = vec![TAG_REC];
+            let mut rec_key = vec![TAG_REC, form_to_u8(RecordForm::Record)];
             write_u32(&mut rec_key, 2);
+            order::encode_order(&Order::Sorted, &mut rec_key);
             write_atom(&mut rec_key, &id_field, base_ranked, &mut key_fresh);
             encode_value(&mut rec_key, &Value::Int(5), base_ranked, &mut key_fresh);
             write_atom(&mut rec_key, &s_field, base_ranked, &mut key_fresh);

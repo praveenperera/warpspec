@@ -42,6 +42,7 @@ mod error;
 mod eval;
 mod execution;
 mod finalize;
+mod fingerprint;
 mod host;
 use warpspec_tlc_value::formats;
 mod java;
