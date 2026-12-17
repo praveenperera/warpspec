@@ -454,8 +454,7 @@ impl Execution {
         ) = &mut draft.init_diagnostic
         {
             let lines = crate::interp::print_lines(&std::mem::take(prints));
-            draft.diagnostic_lines = lines.len();
-            self.search_prints(&mut draft.prints, lines)?;
+            self.search_prints(&mut draft.diagnostic_prints, lines)?;
         }
         Ok(())
     }

@@ -1386,6 +1386,27 @@ pub enum AliasRow<V, M> {
 }
 
 // ------------------------------------------------------------------------------------------
+// what TLC writes
+
+/// What TLC writes once its search ended, in the order it writes it: what the finalizers
+/// print, `P`, among the states of the trace its printer shows and the checks after it. An
+/// engine records each as the schedule reaches it, so a renderer places every print by its
+/// place among these events and never by a count
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputEvent<P> {
+    /// One `Print` or `PrintT`, from the recovery, an ALIAS or a check
+    Print(P),
+    /// The printer showed the next state of the trace, after the prints its ALIAS made
+    Row,
+    /// The printer stopped on the error it prints there, before the worker's walk
+    Interrupted,
+    /// TLC began its post-search checks: what prints after this the checks print
+    Checking,
+    /// One check ended
+    Checked,
+}
+
+// ------------------------------------------------------------------------------------------
 // the POSTCONDITIONs
 
 /// The POSTCONDITIONs once the search ended, with what they read

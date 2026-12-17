@@ -5993,7 +5993,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let printed = match printer {
             Some(mut printer) => {
                 if let Some(kind) = plan.printer_failure(first) {
-                    printer.failed(kind)?;
+                    printer.failed(m, kind)?;
                 }
                 made = printer.made();
                 Some(printer.end(m, plan.tlc_evaluates())?)

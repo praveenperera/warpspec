@@ -166,13 +166,71 @@ impl Rebuild {
     }
 }
 
+/// What the interpreter's finalizers printed, read off their transcript in TLC's order: the
+/// lines before each state the printer showed, before the printer's error, after the trace
+/// before the checks, and those the checks printed
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FinalOutput {
+    /// The lines printed before each state of the trace, the state's ALIAS's last
+    pub(crate) rows: Vec<Vec<String>>,
+    /// The lines printed after the last state shown, before the printer's error
+    pub(crate) interrupted: Vec<String>,
+    /// The lines the worker's walk of the counterexample printed, after the trace
+    pub(crate) walk: Vec<String>,
+    /// The lines the `_POSSIBLE` checks and POSTCONDITIONs printed
+    pub(crate) checks: Vec<String>,
+}
+
+impl FinalOutput {
+    /// The transcript's prints, each as the lines TLC writes for it, placed by the events
+    /// around them
+    pub(crate) fn of(transcript: &warpspec_interp::Transcript) -> Self {
+        use warpspec_abi::finalization::OutputEvent;
+        let mut out = FinalOutput::default();
+        let mut pending = Vec::new();
+        let mut checking = false;
+        for event in transcript.events() {
+            match event {
+                OutputEvent::Print(values) => {
+                    let lines = crate::interp::print_lines(std::slice::from_ref(values));
+                    match checking {
+                        true => out.checks.extend(lines),
+                        false => pending.extend(lines),
+                    }
+                }
+                OutputEvent::Row => out.rows.push(std::mem::take(&mut pending)),
+                OutputEvent::Interrupted => {
+                    out.interrupted = std::mem::take(&mut pending);
+                }
+                OutputEvent::Checking => checking = true,
+                OutputEvent::Checked => {}
+            }
+        }
+        out.walk = pending;
+        out
+    }
+
+    /// The lines printed before any check, in order
+    pub(crate) fn before_checks(&self) -> impl Iterator<Item = &String> {
+        self.rows
+            .iter()
+            .flatten()
+            .chain(&self.interrupted)
+            .chain(&self.walk)
+    }
+}
+
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
     pub(crate) pending_writes: warpspec_interp::PendingWrites,
     pub(crate) finalizer_writes: warpspec_gen::FinalizerWrites,
-    /// Suffix of prints that TLC emits at the diagnostic rather than before the error
-    pub(crate) diagnostic_lines: usize,
+    /// What TLC prints replaying the failing step for its call stack, which it prints at that
+    /// diagnostic rather than with the search's prints
+    pub(crate) diagnostic_prints: Vec<String>,
+    /// What the interpreter's finalizers printed, placed among the trace's states and checks
+    /// as TLC prints it
+    pub(crate) finalized_output: FinalOutput,
     /// The spec as given, until it resolves; `None` when the arguments did not parse
     pub spec_arg: Option<PathBuf>,
     pub spec: Option<PathBuf>,
@@ -289,7 +347,8 @@ impl Draft {
             prints: Vec::new(),
             pending_writes: Default::default(),
             finalizer_writes: Default::default(),
-            diagnostic_lines: 0,
+            diagnostic_prints: Vec::new(),
+            finalized_output: FinalOutput::default(),
             gpu_ineligible: None,
             model_summary: None,
             cache: None,
@@ -367,6 +426,21 @@ impl Draft {
         }
     }
 
+    /// Adds what the search printed after startup, which TLC prints before any verdict
+    pub(crate) fn push_search_prints(&mut self, lines: Vec<String>) {
+        self.prints.extend(lines);
+    }
+
+    /// Every line printed, in order, but what the checks after the search printed: startup's
+    /// and the search's, the interpreter's finalizers' before their checks, and the call
+    /// stack's replay
+    pub(crate) fn all_prints(&self) -> impl Iterator<Item = &String> {
+        self.prints
+            .iter()
+            .chain(self.finalized_output.before_checks())
+            .chain(&self.diagnostic_prints)
+    }
+
     /// Puts what startup printed before any search in `prints`, which a stopped report keeps
     /// as TLC prints it before any verdict
     pub fn set_startup_prints(&mut self, prints: Vec<String>) {
@@ -439,7 +513,8 @@ impl Draft {
             self.prints.truncate(self.startup_prints);
         }
         self.diagnostics.clear_outputs();
-        self.diagnostic_lines = 0;
+        self.diagnostic_prints.clear();
+        self.finalized_output = FinalOutput::default();
         self.rebuild = None;
         self.trace_dumps.clear();
     }
@@ -654,7 +729,7 @@ impl Report {
                 .iter()
                 .chain(&self.draft.pcal_warnings)
                 .collect::<Vec<_>>(),
-            "prints": self.draft.prints,
+            "prints": self.draft.all_prints().collect::<Vec<_>>(),
             "gpu_ineligible": self.draft.gpu_ineligible,
             "model": self.draft.model_summary,
             "cache": self.draft.cache.as_ref().map(|c| json!({ "key": c.key, "inputs_hit": c.inputs_hit, "hit": c.hit, "dir": c.dir.as_ref().map(|d| d.display().to_string()) })),
@@ -782,7 +857,7 @@ impl Report {
         }
         // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
         // before its result
-        for line in &self.draft.prints {
+        for line in self.draft.all_prints() {
             println!("{line}");
         }
         for line in &self.draft.runner_log {

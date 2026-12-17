@@ -81,7 +81,7 @@ pub use diag::{
 pub use eval::Draws;
 pub use finalize::{
     DisplayRow, Finalized, FinalizerDef, FoldEvidence, PostconditionHeld, PostconditionOutcome,
-    Postconditions, WitnessOutcome,
+    Postconditions, Transcript, WitnessOutcome,
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{

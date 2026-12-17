@@ -10,15 +10,16 @@
 // a new variant of a schedule enum must choose its arm in every match here
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
     DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
-    LassoNext, Lookup, NoValues, PendingRecovery, PostNext, ResolutionFailure, RowSink,
-    SearchCounts, ShowRequest, TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
+    LassoNext, Lookup, NoValues, OutputEvent, PendingRecovery, PostNext, ResolutionFailure,
+    RowSink, SearchCounts, ShowRequest, TraceSource, WitnessAliases, WitnessEnd,
+    reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::OpId;
@@ -42,9 +43,6 @@ pub struct DisplayRow {
     /// The ALIAS's record printed in place of the state, or the state itself where TLC
     /// prints it raw
     pub shown: ShownState,
-    /// How many of the run's prints precede this state's: TLC prints a state as soon as its
-    /// ALIAS is evaluated, after whatever the walk and the ALIAS printed
-    pub prints_before: usize,
 }
 
 /// The rows of a printed trace, which only the printer's schedule pushes
@@ -111,12 +109,8 @@ pub enum Postconditions {
     None,
     /// TLC does not run them after a check that ended so
     NotRun,
-    /// Those TLC evaluated, in the cfg's order, up to the first that did not hold, and how many
-    /// of the run's prints, its last, they made
-    Ran {
-        outcomes: Vec<PostconditionOutcome>,
-        prints: usize,
-    },
+    /// Those TLC evaluated, in its order, up to the first that did not hold
+    Ran { outcomes: Vec<PostconditionOutcome> },
     /// TLC could not resolve the one named `name` before evaluating any, which the thread
     /// running them handles as `disposition` says
     Unresolved {
@@ -145,6 +139,9 @@ pub struct Finalized {
     pub alias: Option<Vec<DisplayRow>>,
     pub witness: WitnessOutcome,
     pub postconditions: Postconditions,
+    /// What they printed, among the trace's states and the checks, in TLC's order; the run's
+    /// own prints hold none of it
+    pub transcript: Transcript,
 }
 
 impl Finalized {
@@ -154,7 +151,46 @@ impl Finalized {
             alias: None,
             witness: WitnessOutcome::NotScheduled,
             postconditions,
+            transcript: Transcript::default(),
         }
+    }
+}
+
+/// What TLC wrote as it finalized, in its order: each print as its values, which TLC writes
+/// on one line
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transcript(Vec<OutputEvent<Vec<String>>>);
+
+impl Transcript {
+    /// The events, in TLC's order
+    pub fn events(&self) -> &[OutputEvent<Vec<String>>] {
+        &self.0
+    }
+}
+
+/// The transcript as the finalizers write it: the machine's prints from where finalizing
+/// began are copied in as each event comes, so the search's own accounting of its prints
+/// still holds until the transcript is taken
+#[derive(Default)]
+struct Recorder {
+    /// Where the machine's prints stood when finalizing began, and how many of them the
+    /// transcript holds
+    from: Option<(usize, usize)>,
+    events: Vec<OutputEvent<Vec<String>>>,
+}
+
+impl Recorder {
+    /// Copies the prints made since the last event
+    fn sync(&mut self, m: &Machine<'_>) {
+        let prints = m.prints.borrow();
+        let (start, synced) = *self.from.get_or_insert((prints.len(), prints.len()));
+        let synced = synced.min(prints.len());
+        self.events.extend(
+            prints[synced..]
+                .iter()
+                .map(|p| OutputEvent::Print(p.clone())),
+        );
+        self.from = Some((start, prints.len()));
     }
 }
 
@@ -288,9 +324,35 @@ pub(crate) struct Finalizers {
     possible: bool,
     postconditions: Vec<CfgOp>,
     folds: fold::Folds,
+    output: RefCell<Recorder>,
 }
 
 impl Finalizers {
+    /// Begins the transcript where the machine's prints stand, unless it began already
+    fn begin(&self, m: &Machine<'_>) {
+        self.output.borrow_mut().sync(m);
+    }
+
+    /// Records `event` after whatever was printed before it
+    fn emit(&self, m: &Machine<'_>, event: OutputEvent<Vec<String>>) {
+        let mut output = self.output.borrow_mut();
+        output.sync(m);
+        output.events.push(event);
+    }
+
+    /// The transcript once finalizing is done, whose prints leave the machine's: those are
+    /// what the search printed
+    fn transcript(&self, m: &Machine<'_>) -> Transcript {
+        let mut output = self.output.borrow_mut();
+        let Some((start, _)) = output.from else {
+            return Transcript::default();
+        };
+        output.sync(m);
+        m.prints.borrow_mut().truncate(start);
+        output.from = None;
+        Transcript(std::mem::take(&mut output.events))
+    }
+
     /// The cfg's finalizers, where the check runs them itself ([`Program::finalizes`])
     pub(crate) fn of(prog: &Program) -> Option<Self> {
         prog.finalizes.then(|| Finalizers {
@@ -298,6 +360,7 @@ impl Finalizers {
             possible: prog.possible_checks.is_some(),
             postconditions: prog.plan.postconditions.clone(),
             folds: fold::Folds::default(),
+            output: RefCell::default(),
         })
     }
 
@@ -366,10 +429,7 @@ impl Finalizers {
                 ));
             }
         };
-        Ok(DisplayRow {
-            shown,
-            prints_before: m.prints.borrow().len(),
-        })
+        Ok(DisplayRow { shown })
     }
 
     /// TLC's `Tool.checkPostCondition` over `post`: every POSTCONDITION resolved, then each
@@ -383,7 +443,7 @@ impl Finalizers {
         let count = self.postconditions.len();
         let totals = post.totals();
         let slots = post.executor().register_slots();
-        let before = m.prints.borrow().len();
+        self.emit(m, OutputEvent::Checking);
         // TLC looks each name up as it collects them, refusing one startup replaced by its
         // value (one that failed to fold stays a definition)
         let mut ops = Vec::with_capacity(count);
@@ -476,15 +536,13 @@ impl Finalizers {
                     Held::Raised
                 }
             };
+            self.emit(m, OutputEvent::Checked);
             match evaluating.evaluated(held) {
                 PostNext::Evaluate(e) => evaluating = e,
                 PostNext::Done(_) => break,
             }
         }
-        Ok(Postconditions::Ran {
-            outcomes: out,
-            prints: m.prints.borrow().len() - before,
-        })
+        Ok(Postconditions::Ran { outcomes: out })
     }
 }
 
@@ -493,7 +551,6 @@ pub(crate) fn raw_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
     let (text, vars, tla) = show_state(m.prog, state.iter().map(Some))?;
     Ok(DisplayRow {
         shown: ShownState { text, vars, tla },
-        prints_before: m.prints.borrow().len(),
     })
 }
 
@@ -668,6 +725,7 @@ impl Finalizers {
             alias,
             witness,
             postconditions,
+            transcript: self.transcript(m),
         })
     }
 
@@ -682,11 +740,13 @@ impl Finalizers {
     ) -> R<Finalized> {
         let show = failure.show();
         let states = std::slice::from_ref(state);
+        self.begin(m);
         let row = match show.request() {
             Some(request) => self.show(m, request, states)?,
             None => raw_row(m, state)?,
         };
         let (row, witness) = show.shown(row);
+        self.emit(m, OutputEvent::Row);
         self.after_witness(m, Some(Rows(vec![row])), witness, states, counts)
     }
 
@@ -699,11 +759,13 @@ impl Finalizers {
         counts: SearchCounts,
     ) -> R<Finalized> {
         let mut display = lasso.display(Rows::default());
+        self.begin(m);
         loop {
             match display.next() {
                 LassoNext::Show(pending) => {
                     let row = self.row(m, pending.request(), states)?;
                     display = pending.shown(row);
+                    self.emit(m, OutputEvent::Row);
                 }
                 LassoNext::Done(rows, witness) => {
                     return self.after_witness(m, Some(rows), witness, states, counts);
@@ -791,6 +853,7 @@ impl<'f, 'p> Printer<'f, 'p> {
         states: &'f [List<Value>],
         display: Display<'p, Rows>,
     ) -> R<Self> {
+        finalizers.begin(m);
         let mut printer = Printer {
             finalizers,
             states,
@@ -815,10 +878,12 @@ impl<'f, 'p> Printer<'f, 'p> {
                         writes + (m.reg_writes.get() - before.1),
                     ));
                     display = pending.shown(row);
+                    self.finalizers.emit(m, OutputEvent::Row);
                 }
                 DisplayNext::Raw(pending) => {
                     let row = raw_row(m, &self.states[0])?;
                     display = pending.shown(row);
+                    self.finalizers.emit(m, OutputEvent::Row);
                 }
                 DisplayNext::Done(end) => return Ok(PrinterAt::Ended(end)),
             }
@@ -849,15 +914,19 @@ impl<'f, 'p> Printer<'f, 'p> {
     }
 
     /// The walk failed as TLC's does, with `kind`
-    pub(crate) fn failed(&mut self, kind: RecoveryFailureKind) -> R<()> {
+    pub(crate) fn failed(&mut self, m: &Machine<'_>, kind: RecoveryFailureKind) -> R<()> {
         let at = self.at.take().expect("the printer is between operations");
         self.at = Some(match at {
-            PrinterAt::Waiting(pending) => PrinterAt::Ended(pending.failed(kind).map_err(
-                |_| Fault::unsupported(format!(
-                    "a recovery failure ({kind:?}) after which TLC prints another state than the \
-                     search's"
-                )),
-            )?),
+            PrinterAt::Waiting(pending) => {
+                let ended = pending.failed(kind).map_err(|_| {
+                    Fault::unsupported(format!(
+                        "a recovery failure ({kind:?}) after which TLC prints another state than \
+                         the search's"
+                    ))
+                })?;
+                self.finalizers.emit(m, OutputEvent::Interrupted);
+                PrinterAt::Ended(ended)
+            }
             PrinterAt::Ended(_) => {
                 return Err(Fault::unsupported(
                     "a recovery failure after TLC's printer was done",
@@ -927,7 +996,10 @@ pub(crate) fn finish_search(
                 let postconditions = finalizers
                     .postconditions(m, post, Counterexample::Empty)
                     .map_err(stop)?;
-                Ok(Finalized::nothing(postconditions))
+                Ok(Finalized {
+                    transcript: finalizers.transcript(m),
+                    ..Finalized::nothing(postconditions)
+                })
             }
             Verdict::Violated { .. }
             | Verdict::InvariantError { .. }

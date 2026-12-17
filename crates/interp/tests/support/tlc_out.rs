@@ -27,6 +27,9 @@ pub struct Printed {
     pub errors: Vec<String>,
     /// States generated, distinct states found and states left on the queue
     pub counts: Option<(u64, u64, u64)>,
+    /// The prints and states in the order the run printed them: `P:` and a print's first
+    /// line, or `S` for a state other than a lasso's closing stutter
+    pub order: Vec<String>,
 }
 
 /// TLC's output and exit code for the fixture `name`
@@ -58,7 +61,8 @@ pub fn read(text: &str) -> Printed {
             out.errors.push(line.to_string());
         }
         if line.starts_with("State ") && line.ends_with(": Stuttering") {
-            // a lasso closing by stuttering prints no variables
+            // a lasso closing by stuttering prints no variables, and no ALIAS is evaluated
+            // for it
             out.states.push(Vec::new());
         } else if initial || (line.starts_with("State ") && line.contains(':')) {
             let mut vars = Vec::new();
@@ -66,6 +70,7 @@ pub fn read(text: &str) -> Printed {
                 vars.push(v.to_string());
             }
             out.states.push(vars);
+            out.order.push("S".into());
         } else if line == "Error: TLC threw an unexpected exception." {
             out.errors.push(line.to_string());
             // the exception's message, then the string an Assert gave it
@@ -85,6 +90,7 @@ pub fn read(text: &str) -> Printed {
             out.counts = Some(counts);
         } else if is_print(line) {
             out.prints.push(line.to_string());
+            out.order.push(format!("P:{line}"));
         }
     }
     out

@@ -6,6 +6,7 @@
 #[path = "support/tlc_out.rs"]
 mod tlc_out;
 
+use warpspec_abi::finalization::OutputEvent;
 use warpspec_interp::{FinalReport, Limits, Options, RunConfig, StartupOutcome, Stop, startup};
 
 /// The fixture `name` checked through the typed run
@@ -25,14 +26,27 @@ fn run(name: &str) -> Result<FinalReport, Stop> {
     )
 }
 
-/// What the typed run printed, read as TLC's output is: the first line of each print, and
-/// each ALIAS row's lines
-fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>) {
-    let prints = r
+/// What the typed run printed, read as TLC's output is: the first line of each print, the
+/// search's and then the finalizers', each ALIAS row's lines, and the order of the prints
+/// and the printed states
+fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
+    let first = |p: &Vec<String>| p.join("  ").lines().next().unwrap_or_default().to_string();
+    let mut order: Vec<String> = r
         .report
         .prints
         .iter()
-        .map(|p| p.join("  ").lines().next().unwrap_or_default().to_string())
+        .map(|p| format!("P:{}", first(p)))
+        .collect();
+    for e in r.finalized.transcript.events() {
+        match e {
+            OutputEvent::Print(p) => order.push(format!("P:{}", first(p))),
+            OutputEvent::Row => order.push("S".into()),
+            OutputEvent::Interrupted | OutputEvent::Checking | OutputEvent::Checked => {}
+        }
+    }
+    let prints = order
+        .iter()
+        .filter_map(|o| o.strip_prefix("P:").map(str::to_string))
         .collect();
     let rows = r
         .finalized
@@ -41,7 +55,7 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>) {
         .flatten()
         .map(|row| row.shown.text.lines().map(str::to_string).collect())
         .collect();
-    (prints, rows)
+    (prints, rows, order)
 }
 
 /// The fixtures the interpreter finalizes as TLC does
@@ -82,8 +96,10 @@ fn each_fixture_prints_shows_and_counts_what_tlc_does() {
     for name in MATCHED {
         let (tlc, _) = tlc_out::tlc(name);
         let r = run(name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let (prints, rows) = printed(&r);
+        let (prints, rows, order) = printed(&r);
         assert_eq!(prints, tlc.prints, "{name}: prints");
+        // each print comes where TLC printed it among the states of the trace
+        assert_eq!(order, tlc.order, "{name}: order");
         // the ALIAS rows are the first states TLC printed, each in the ALIAS's field order
         assert_eq!(
             rows,

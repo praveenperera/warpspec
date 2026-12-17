@@ -1844,10 +1844,9 @@ fn run_ready(
     effects
         .lock()
         .search_prints(&mut report.prints, parsed.prints)?;
-    report.diagnostic_lines = parsed.stack_prints.len();
     effects
         .lock()
-        .search_prints(&mut report.prints, parsed.stack_prints)?;
+        .search_prints(&mut report.diagnostic_prints, parsed.stack_prints)?;
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
     report.verification_trace = parsed.verification_trace;

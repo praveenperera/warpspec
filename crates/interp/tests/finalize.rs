@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use warpspec_abi::RaisedKind;
-use warpspec_abi::finalization::{CheckKind, Disposition, ResolutionFailure};
+use warpspec_abi::finalization::{CheckKind, Disposition, OutputEvent, ResolutionFailure};
 use warpspec_interp::{
     FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
     Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -76,9 +76,42 @@ fn rows(r: &FinalReport) -> Vec<&str> {
         .collect()
 }
 
-/// Each print as TLC writes it on one line
+/// Each print as TLC writes it on one line: the search's, then the finalizers'
 fn prints(r: &FinalReport) -> Vec<String> {
-    r.report.prints.iter().map(|p| p.join("  ")).collect()
+    let finalized = r
+        .finalized
+        .transcript
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            OutputEvent::Print(p) => Some(p),
+            OutputEvent::Row
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => None,
+        });
+    r.report
+        .prints
+        .iter()
+        .chain(finalized)
+        .map(|p| p.join("  "))
+        .collect()
+}
+
+/// The finalizers' transcript, a print as `P:` and its line, a row as `Row`
+fn transcript(r: &FinalReport) -> Vec<String> {
+    r.finalized
+        .transcript
+        .events()
+        .iter()
+        .map(|e| match e {
+            OutputEvent::Print(p) => format!("P:{}", p.join("  ")),
+            OutputEvent::Row => "Row".into(),
+            OutputEvent::Interrupted => "Interrupted".into(),
+            OutputEvent::Checking => "Checking".into(),
+            OutputEvent::Checked => "Checked".into(),
+        })
+        .collect()
 }
 
 /// Each POSTCONDITION TLC evaluated, by name, with what it came to
@@ -229,16 +262,24 @@ fn the_witness_pass_evaluates_the_alias_again_after_the_display() {
             "<<[n |-> 0], [n |-> 1]>>"
         ]
     );
-    // TLC prints each state right after its ALIAS printed
-    let before: Vec<usize> = r
-        .finalized
-        .alias
-        .as_ref()
-        .expect("rows")
-        .iter()
-        .map(|row| row.prints_before)
-        .collect();
-    assert_eq!(before, [1, 2]);
+    // TLC prints each state right after its ALIAS printed, then the worker's walk evaluates
+    // the ALIAS again before the POSTCONDITION
+    assert_eq!(
+        transcript(&r),
+        [
+            "P:\"A\"  0",
+            "Row",
+            "P:\"A\"  1",
+            "Row",
+            "P:\"A\"  0",
+            "P:\"A\"  1",
+            "Checking",
+            "P:<<[n |-> 0], [n |-> 1]>>",
+            "Checked"
+        ]
+    );
+    // and the run's own prints hold only the search's
+    assert!(r.report.prints.is_empty());
     assert_eq!(rows(&r), ["n = 0", "n = 1"]);
 }
 
@@ -278,7 +319,6 @@ fn a_false_postcondition_stops_the_chain() {
                 at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
                 held: PostconditionHeld::False,
             }],
-            prints: 1,
         }
     );
 }
@@ -351,9 +391,24 @@ fn tlc_spec(spec: &str, cfg: &str, workers: u32) -> Result<warpspec_interp::Repo
     )
 }
 
-/// What PrintT printed, one value a line
+/// What PrintT printed, one value a line: the search's, then the finalizers'
 fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
-    r.prints.iter().map(|p| p[0].as_str()).collect()
+    let finalized = r
+        .finalized
+        .iter()
+        .flat_map(|f| f.transcript.events())
+        .filter_map(|e| match e {
+            OutputEvent::Print(p) => Some(p),
+            OutputEvent::Row
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => None,
+        });
+    r.prints
+        .iter()
+        .chain(finalized)
+        .map(|p| p[0].as_str())
+        .collect()
 }
 
 /// `TLCGet("all:named")` in a POSTCONDITION gives each named register a tuple of its value on
