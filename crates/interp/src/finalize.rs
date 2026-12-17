@@ -11,15 +11,17 @@ use std::cell::Cell;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
-    self as fin, AliasNext, ConstantPostcondition, CounterexampleKind, Display, DisplayEnd,
-    DisplayNext, Held, InitialFailure, Lasso, LassoClose, LassoNext, Lookup, NoValues,
-    PendingRecovery, PostNext, Resolved, RowSink, ShowRequest, Totals, TraceSource, WitnessAliases,
-    WitnessEnd,
+    self as fin, AliasNext, CheckEnd, ConstantPostcondition, CounterexampleKind, Display,
+    DisplayEnd, DisplayNext, ExactTotals, Held, InitialFailure, Lasso, LassoClose, LassoNext,
+    Lookup, NoValues, PendingRecovery, PostNext, Resolved, RowSink, ShowRequest, Totals,
+    TraceSource, WitnessAliases, WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::OpId;
 
-use crate::check::{Raised, Stop};
+use warpspec_abi::check_order::CheckMode;
+
+use crate::check::{Ending, Raised, Stats, Stop, Verdict, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Context, Counterexample, Final, Frame, TraceBinding};
@@ -102,8 +104,12 @@ pub enum Postconditions {
     None,
     /// TLC does not run them after a check that ended so
     NotRun,
-    /// Those TLC evaluated, in the cfg's order, up to the first that did not hold
-    Ran(Vec<PostconditionOutcome>),
+    /// Those TLC evaluated, in the cfg's order, up to the first that did not hold, and how many
+    /// of the run's prints, its last, they made
+    Ran {
+        outcomes: Vec<PostconditionOutcome>,
+        prints: usize,
+    },
     /// One of them is constant, which TLC's worker resolving them after a failure catches and
     /// reports nothing of, so none is evaluated and the check keeps its verdict
     Swallowed { constant: String },
@@ -261,15 +267,19 @@ impl Finalizers {
             None => Resolved::Definitions,
         };
         let totals = post.totals();
+        let before = m.prints.borrow().len();
         let mut evaluating = match post.resolve(count, resolved) {
             Ok(e) => e,
             Err(ConstantPostcondition::Raised(k)) => {
                 let (name, _, at) = &self.postconditions[k];
-                return Ok(Postconditions::Ran(vec![PostconditionOutcome {
-                    name: name.clone(),
-                    at: at.clone(),
-                    held: PostconditionHeld::Constant,
-                }]));
+                return Ok(Postconditions::Ran {
+                    outcomes: vec![PostconditionOutcome {
+                        name: name.clone(),
+                        at: at.clone(),
+                        held: PostconditionHeld::Constant,
+                    }],
+                    prints: 0,
+                });
             }
             Err(ConstantPostcondition::Swallowed(k)) => {
                 return Ok(Postconditions::Swallowed {
@@ -322,7 +332,10 @@ impl Finalizers {
                 PostNext::Done(_) => break,
             }
         }
-        Ok(Postconditions::Ran(out))
+        Ok(Postconditions::Ran {
+            outcomes: out,
+            prints: m.prints.borrow().len() - before,
+        })
     }
 }
 
@@ -682,5 +695,96 @@ impl<'f, 'p> Printer<'f, 'p> {
                 }
             }
         }
+    }
+}
+
+/// TLC's finalizers that follow the search's end: the ALIAS on a temporal property's lasso
+/// and the POSTCONDITIONs after it, or after a search that found no failure, reading the
+/// search's totals. A failure's finalizers already ran where its trace was printed
+pub(crate) fn finish_search(
+    m: &Machine<'_>,
+    verdict: &Verdict,
+    stats: &Stats,
+    ending: Ending,
+) -> Result<Finalized, Stop> {
+    let finalizers = Finalizers::of(m)?.ok_or_else(|| {
+        Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
+    })?;
+    let totals = Totals::Exact(ExactTotals::verified(
+        stats.generated,
+        stats.distinct,
+        stats.queue,
+        reporting_diameter(m.diameter.get().unwrap_or(1)),
+    ));
+    let follow =
+        |end| finalizers.has_postconditions() && fin::finalizers_follow(CheckMode::Bfs, end);
+    match ending {
+        Ending::Failure(finalized) => Ok(finalized),
+        Ending::Lasso(LassoStates {
+            states,
+            stem,
+            close,
+        }) => {
+            let lasso = Lasso::new(
+                stem,
+                states.len(),
+                close,
+                follow(CheckEnd::LivenessViolated),
+            )
+            .ok_or_else(|| {
+                Stop::Unsupported("a lasso TLC's liveness printer cannot show".into())
+            })?;
+            finalizers.lasso(m, lasso, &states, totals).map_err(stop)
+        }
+        Ending::NoTrace => match verdict {
+            Verdict::Passed if follow(CheckEnd::Answered) => {
+                let post = fin::Postconditions::after_success(totals);
+                let postconditions = finalizers
+                    .postconditions(m, post, Counterexample::Empty)
+                    .map_err(stop)?;
+                Ok(Finalized::nothing(postconditions))
+            }
+            v if follow(verdict_end(v)) && !matches!(v, Verdict::Passed) => Err(Stop::Unsupported(
+                "POSTCONDITIONs after a failure that printed no trace".into(),
+            )),
+            _ => Ok(Finalized::nothing(finalizers.not_run())),
+        },
+    }
+}
+
+/// How the interpreter's search ended, as TLC's finalizer rule reads it
+fn verdict_end(verdict: &Verdict) -> CheckEnd {
+    match verdict {
+        Verdict::Passed
+        | Verdict::Violated { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. } => CheckEnd::Answered,
+        Verdict::LivenessViolated { .. } => CheckEnd::LivenessViolated,
+        Verdict::InitError {
+            at: crate::check::InitStep::Incomplete,
+            ..
+        } => CheckEnd::InitIncomplete,
+        Verdict::NextError {
+            cause,
+            then_deadlocked,
+            ..
+        } => CheckEnd::Raised {
+            before_deadlock: cause.raised_before_deadlock(),
+            then_deadlocked: *then_deadlocked,
+        },
+        Verdict::InvariantError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. } => CheckEnd::Raised {
+            before_deadlock: false,
+            then_deadlocked: false,
+        },
+        // a continued search is refused before it finalizes
+        Verdict::Continued(_) => CheckEnd::Unanswered,
     }
 }

@@ -73,7 +73,10 @@ fn prints(r: &FinalReport) -> Vec<String> {
 /// Each POSTCONDITION TLC evaluated, by name, with what it came to
 fn ran(r: &FinalReport) -> Vec<(&str, &PostconditionHeld)> {
     match &r.finalized.postconditions {
-        Postconditions::Ran(out) => out.iter().map(|o| (o.name.as_str(), &o.held)).collect(),
+        Postconditions::Ran { outcomes, .. } => outcomes
+            .iter()
+            .map(|o| (o.name.as_str(), &o.held))
+            .collect(),
         other => panic!("no POSTCONDITION ran: {other:?}"),
     }
 }
@@ -257,11 +260,14 @@ fn a_false_postcondition_stops_the_chain() {
     // TLC names it by where its definition's right-hand side is written
     assert_eq!(
         r.finalized.postconditions,
-        Postconditions::Ran(vec![PostconditionOutcome {
-            name: "Post".into(),
-            at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
-            held: PostconditionHeld::False,
-        }])
+        Postconditions::Ran {
+            outcomes: vec![PostconditionOutcome {
+                name: "Post".into(),
+                at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
+                held: PostconditionHeld::False,
+            }],
+            prints: 1,
+        }
     );
 }
 

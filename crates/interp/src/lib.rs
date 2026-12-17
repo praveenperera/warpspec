@@ -79,7 +79,10 @@ pub use finalize::{
     DisplayRow, Finalized, PostconditionHeld, PostconditionOutcome, Postconditions, WitnessOutcome,
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
-pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
+pub use load::{
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options,
+    SymmetryLiveness,
+};
 pub use render::ShownState;
 pub use run::{
     FinalReport, Lookup, LookupRequirement, MachineRegisters, MachineSeenStates, Phase, Ready,

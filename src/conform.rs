@@ -378,6 +378,7 @@ fn run_interp(
     let effects = warpspec_interp::RunEffects::Live(generator.effects.clone());
     let iopts = warpspec_interp::Options {
         counterexample: false,
+        finalizers: warpspec_interp::FinalizerOwner::Caller,
         lib_first: opts.generator.lib_first.clone(),
         libs: opts.generator.libs.clone(),
         skip_liveness: opts.generator.skip_liveness,

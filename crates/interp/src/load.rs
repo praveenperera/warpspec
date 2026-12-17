@@ -249,6 +249,8 @@ pub struct FrozenProgram {
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub(crate) max_set_size: u64,
     pub(crate) observe_counterexample: warpspec_abi::trace_recovery::WorkerObservers,
+    /// Whether the check runs the cfg's ALIAS and POSTCONDITIONs itself ([`FinalizerOwner`])
+    pub(crate) finalizes: bool,
     /// Collect per-action coverage counts (`--coverage`)
     pub(crate) coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
@@ -505,6 +507,8 @@ pub struct Options {
     /// counterexample or its register writes ([`LoadMode::Bfs`]; a run that finalizes in the
     /// interpreter reads its cfg instead)
     pub counterexample: bool,
+    /// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
+    pub finalizers: FinalizerOwner,
     /// What the check may do outside its evaluation: write files, start processes and read
     /// the host through its caller's gate, or keep its prints and read only what the caller
     /// captured
@@ -560,6 +564,7 @@ impl Default for Options {
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
             counterexample: false,
+            finalizers: FinalizerOwner::Interpreter,
             effects: RunEffects::default(),
             symmetry_liveness: SymmetryLiveness::default(),
             fp: None,
@@ -4101,6 +4106,18 @@ impl<'a> Loader<'a> {
                 .iter()
                 .chain(&action_constraints)
                 .any(calls_runtime);
+        // the check runs the cfg's ALIAS and POSTCONDITIONs itself, in TLC's order, where its
+        // caller leaves them to it and its search stops at its first failure
+        let finalizes = !finalizer_roots.is_empty()
+            && !opts.continue_search
+            // TLC checks the `_POSSIBLE` predicates before the POSTCONDITIONs, in the caller's
+            // finalizer
+            && cfg.possible.is_empty()
+            && match mode {
+                LoadMode::Finalized => true,
+                LoadMode::Bfs => opts.finalizers == FinalizerOwner::Interpreter,
+                LoadMode::Simulate { .. } | LoadMode::Conform => false,
+            };
         let observe_counterexample = {
             let visible = |bi: &BuiltinId| {
                 matches!(bi, BuiltinId::Print | BuiltinId::PrintT)
@@ -4109,14 +4126,8 @@ impl<'a> Loader<'a> {
             let hit = ops_reaching(&ops, visible);
             let observed = |e: &Expr| expr_reaches(e, &hit, visible);
             let walk = init.iter().chain([&next]).chain(&view).any(observed);
-            let finalizer = match mode {
-                LoadMode::Bfs | LoadMode::Simulate { .. } | LoadMode::Conform => {
-                    opts.counterexample
-                }
-                // the worker evaluates the ALIAS on its counterexample even with no
-                // POSTCONDITION
-                LoadMode::Finalized => !finalizer_roots.is_empty(),
-            };
+            // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION
+            let finalizer = finalizes || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
         let live_runtime = {
@@ -4256,6 +4267,7 @@ impl<'a> Loader<'a> {
             after_assigned: opts.after_assigned,
             max_set_size: opts.max_set_size,
             observe_counterexample,
+            finalizes,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
             continue_search: opts.continue_search,
@@ -6264,4 +6276,14 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FinalizerOwner {
+    /// The check, on its own machine, in TLC's order ([`crate::finalize`])
+    #[default]
+    Interpreter,
+    /// The caller, which orders them after finalizers of its own (`_POSSIBLE`, `-dumpTrace`)
+    Caller,
 }

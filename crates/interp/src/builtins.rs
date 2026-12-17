@@ -245,6 +245,25 @@ impl Machine<'_> {
         Value::set(set, budget, false)
     }
 
+    /// Field `name` of `TLCGet("stats")` in a POSTCONDITION: one of the finished search's totals
+    pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
+        let total = match &*self.context() {
+            Context::Postcondition(f) => f.total(name),
+            Context::Running | Context::Alias(_) => None,
+        };
+        match total {
+            Some(Ok(n)) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                format!("the value of TLCGet(\"stats\").{name}")
+            }),
+            Some(Err(why)) => Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name} after a search without TLC's totals ({why:?})"
+            ))),
+            None => Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name}, a field the interpreter does not report"
+            ))),
+        }
+    }
+
     /// Field `name` of `TLCGet("spec")`, matching `TLCGetSet.TLCGetStringValue` (`SPEC`).
     /// Without `--coverage`, each entry carries `[name, location]` (no `coverage` field).
     pub(crate) fn spec_field(&self, name: &str) -> R<Value> {

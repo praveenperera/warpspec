@@ -28,7 +28,7 @@ use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
-use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, Values};
+use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, Values, finish_search};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
 use crate::load::{OnFull, Program};
@@ -592,6 +592,9 @@ pub struct Report {
     /// Final values of numeric TLC registers (`TLCSet`/`TLCGet`) as TLA+ text, for
     /// `POSTCONDITION` evaluation after the search finishes
     pub regs: BTreeMap<i64, String>,
+    /// What TLC's ALIAS and POSTCONDITIONs did, where the check ran them itself
+    /// ([`crate::FinalizerOwner`])
+    pub finalized: Option<Finalized>,
 }
 
 /// `_POSSIBLE`'s register `"s:_possible"` on TLC's workers once the search is done, in
@@ -1028,8 +1031,11 @@ pub(crate) fn run<'p, F: FnMut(Progress)>(
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let r = run_with(&m, prog, limits.clone(), &mut notes, progress).map(|found| (found, ()));
-    conclude(&m, prog, &limits, notes, r).map(|(report, ())| report)
+    let r = run_with(&m, prog, limits.clone(), &mut notes, progress);
+    conclude(&m, prog, &limits, notes, r).map(|(mut report, finalized)| {
+        report.finalized = finalized;
+        report
+    })
 }
 
 /// The report of a check on `m` that ended with `r`, the search's findings and what followed
@@ -1086,6 +1092,7 @@ pub(crate) fn conclude<T>(
         dump,
         possible: prog.possible.then(|| possible_registers(m)),
         regs,
+        finalized: None,
     };
     Ok((report, after))
 }
@@ -1178,20 +1185,28 @@ fn run_with<'a, F: FnMut(Progress)>(
     limits: Limits,
     notes: &mut Vec<String>,
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
-) -> Result<Found, Stop> {
+) -> Result<(Found, Option<Finalized>), Stop> {
     let start = Instant::now();
+    let finalizers = match prog.finalizes {
+        true => Finalizers::of(m)?,
+        false => None,
+    };
     let failed = |verdict, under_symmetry| {
+        let finalized = finalizers.as_ref().map(|f| Finalized::nothing(f.not_run()));
         Ok((
-            verdict,
-            Stats::default(),
-            None,
-            under_symmetry,
-            None,
-            prog.dump
-                .as_ref()
-                .map(crate::diag::empty_dump)
-                .transpose()
-                .map_err(stop)?,
+            (
+                verdict,
+                Stats::default(),
+                None,
+                under_symmetry,
+                None,
+                prog.dump
+                    .as_ref()
+                    .map(crate::diag::empty_dump)
+                    .transpose()
+                    .map_err(stop)?,
+            ),
+            finalized,
         ))
     };
     let started = match run_startup(m, notes)? {
@@ -1201,7 +1216,12 @@ fn run_with<'a, F: FnMut(Progress)>(
             under_symmetry,
         } => return failed(verdict, under_symmetry),
     };
-    search_started(m, prog, started, limits, start, progress, None).map(|(found, _)| found)
+    let finalizing = finalizers.map(Finalizing::new);
+    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)?;
+    let finalized = ending
+        .map(|ending| finish_search(m, &found.0, &found.1, ending))
+        .transpose()?;
+    Ok((found, finalized))
 }
 
 /// The search that follows a startup that left it `started`, timed from `start`, when the

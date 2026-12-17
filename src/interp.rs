@@ -199,6 +199,15 @@ impl Replays {
         }
     }
 
+    /// What is left once the check ran the ALIAS and POSTCONDITIONs itself, which it does
+    /// only with no VIEW printed and no `_POSSIBLE` predicate
+    fn interpreted(self) -> Self {
+        Self {
+            trace: false,
+            finalizers: false,
+        }
+    }
+
     fn plan(
         &self,
         opts: &CheckOptions,
@@ -1315,6 +1324,16 @@ fn run(
         slots: opts.slots,
         after_assigned: opts.generator.after_assigned,
         counterexample: opts.diagnostics.counterexample,
+        // the check runs the ALIAS and POSTCONDITIONs itself, except where the trace dumps,
+        // differences or VIEW they order with are this command's to print
+        finalizers: if !opts.trace_output.no_dumps()
+            || opts.trace_output.diff
+            || opts.trace_output.view
+        {
+            warpspec_interp::FinalizerOwner::Caller
+        } else {
+            warpspec_interp::FinalizerOwner::Interpreter
+        },
         max_set_size: opts
             .generator
             .max_set_size
@@ -1544,7 +1563,7 @@ fn run(
         report.tier0 = Some(tier0(outcome, Some(why)));
         Ok(None)
     };
-    let r = match (res, how) {
+    let mut r = match (res, how) {
         (Ok(r), _) => r,
         (Err(warpspec_interp::Stop::Limit(_)), Use::SpeculativeRace) => {
             return declined(
@@ -1630,6 +1649,8 @@ fn run(
         }
         (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
     };
+    // what the check's own ALIAS and POSTCONDITIONs did, which nothing after it runs again
+    let finalized = r.finalized.take();
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
     // has it, except for a standard-module exception computing a successor (TLC's exit 255),
     // which the interpreter reports where it stops, an error a CONSTRAINT or
@@ -1773,7 +1794,11 @@ fn run(
         || (!opts.no_trace && !past_limit && r.trace.is_some())
         || stop_trace.as_ref().is_some_and(Option::is_some)
         || found_traced;
-    let replay = replays.plan(opts, trace, &v, totals.as_ref(), then_deadlocked);
+    let replay = match finalized {
+        Some(_) => replays.interpreted(),
+        None => replays,
+    }
+    .plan(opts, trace, &v, totals.as_ref(), then_deadlocked);
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");
@@ -1925,7 +1950,11 @@ fn run(
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
         *t = format!("{}\n{rest}", crate::report::describe(&v));
     }
+    let mut v = v;
     pending.commit(report, opts)?;
+    if let Some(finalized) = finalized {
+        apply_finalized(finalized, inputs, report, &mut v)?;
+    }
     Ok(Some(v))
 }
 
@@ -2445,4 +2474,32 @@ mod tests {
         assert!(!report.then_deadlocked);
         assert!(report.rebuild.is_none());
     }
+}
+
+/// The ALIAS rows and POSTCONDITIONs the interpreter ran itself, into the report: the rows
+/// replace the states of the trace it printed, and what the POSTCONDITIONs printed, the run's
+/// last prints, follows the check's output as TLC prints it
+fn apply_finalized(
+    finalized: warpspec_interp::Finalized,
+    inputs: &Inputs,
+    report: &mut Draft,
+    v: &mut Verdict,
+) -> Result<(), Stop> {
+    report.interpreted_finalizers = true;
+    if let Some(rows) = &finalized.alias
+        && (report.trace.is_some() || report.lasso_trace.is_some())
+    {
+        let name = crate::alias::configured(&inputs.cfg)
+            .ok_or_else(|| Stop::unsupported("ALIAS rows for a cfg that names no ALIAS"))?;
+        crate::alias::apply_interpreted(name, rows, report, v)?;
+    }
+    let printed = match &finalized.postconditions {
+        warpspec_interp::Postconditions::Ran { prints, .. } => {
+            let n = report.prints.len();
+            report.prints.split_off(n - (*prints).min(n))
+        }
+        _ => Vec::new(),
+    };
+    crate::postcondition::apply_interpreted(&finalized.postconditions, printed, report, v);
+    Ok(())
 }

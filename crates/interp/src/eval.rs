@@ -1711,6 +1711,13 @@ impl<'p> Machine<'p> {
                     {
                         return self.config_field(a.as_str());
                     }
+                    // one total of the finished search a POSTCONDITION reads, where the record's
+                    // other fields (its duration) are not TLC's to reproduce
+                    ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "stats"))
+                        && matches!(&*self.context(), crate::execution::Context::Postcondition(_)) =>
+                    {
+                        return self.stats_field(a.as_str());
+                    }
                     // one field of TLCGet("spec"), so known fields evaluate even when another
                     // field (such as split actions or coverage counts) is not modeled
                     ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "spec")) =>

@@ -1329,3 +1329,68 @@ mod tests {
         );
     }
 }
+
+/// The POSTCONDITIONs the interpreter ran itself, in TLC's schedule, into the report: what
+/// each came to, the lines they printed, and the verdict TLC gives a clean finish whose
+/// POSTCONDITION does not hold
+pub(crate) fn apply_interpreted(
+    post: &warpspec_interp::Postconditions,
+    printed: Vec<String>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) {
+    use warpspec_interp::{PostconditionHeld, Postconditions};
+    let outcomes = match post {
+        // TLC ran none, or swallowed a constant one after a failure, printing nothing
+        Postconditions::None | Postconditions::NotRun | Postconditions::Swallowed { .. } => {
+            return;
+        }
+        Postconditions::Ran { outcomes, .. } => outcomes,
+    };
+    let checked: Vec<Checked> = outcomes
+        .iter()
+        .map(|o| Checked {
+            kind: AfterKind::Postcondition,
+            name: o.name.clone(),
+            location: o.at.clone(),
+            holds: match &o.held {
+                PostconditionHeld::True => Holds::True,
+                PostconditionHeld::False => Holds::False,
+                PostconditionHeld::Failed { message, .. } => Holds::Failed(message.clone()),
+                PostconditionHeld::Constant => Holds::Constant(format!(
+                    "The post condition {} cannot be a constant.",
+                    o.name
+                )),
+            },
+        })
+        .collect();
+    let report = PostconditionReport {
+        checked,
+        printed,
+        error: None,
+    };
+    if matches!(verdict, Verdict::Passed(_)) {
+        let stats = verdict.stats().cloned().map(Box::new);
+        if let Some(c) = report.constant_error() {
+            let Holds::Constant(message) = &c.holds else {
+                unreachable!("constant_error finds a constant")
+            };
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: message.clone(),
+                constant: true,
+                stats,
+            };
+        } else if let Some(c) = report.failed() {
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: c.tlc_error().unwrap_or_default(),
+                constant: false,
+                stats,
+            };
+        }
+    }
+    draft.postcondition = Some(report);
+}

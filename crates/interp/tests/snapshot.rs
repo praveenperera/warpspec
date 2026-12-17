@@ -118,8 +118,9 @@ fn startup_runs_once_and_the_run_continues_on_its_machine() {
     // the register startup set is the search's and the POSTCONDITION's
     assert!(matches!(
         &report.finalized.postconditions,
-        Postconditions::Ran(o) if o.len() == 1
-            && matches!(&o[0], warpspec_interp::PostconditionOutcome::Held { name } if name == "Post")
+        Postconditions::Ran { outcomes: o, .. } if o.len() == 1
+            && o[0].name == "Post"
+            && o[0].held == warpspec_interp::PostconditionHeld::True
     ));
 }
 

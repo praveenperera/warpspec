@@ -242,6 +242,9 @@ pub struct Draft {
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
     pub postcondition: Option<PostconditionReport>,
+    /// Whether the interpreter ran the cfg's ALIAS and POSTCONDITIONs itself, on the check's
+    /// own machine, so nothing after the check runs them again
+    pub interpreted_finalizers: bool,
     /// Where a `_POSSIBLE` predicate replayed after the search stopped TLC before the check's
     /// own answer, which decides what TLC wrote to `-dump`
     pub possible_stop: Option<crate::postcondition::PossibleStop>,
@@ -311,6 +314,7 @@ impl Draft {
             tier0: None,
             trace_dumps: Vec::new(),
             postcondition: None,
+            interpreted_finalizers: false,
             possible_stop: None,
             possible_registers: None,
             symmetry_liveness: None,

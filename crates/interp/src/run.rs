@@ -60,19 +60,12 @@ use std::time::Instant;
 use warpspec_sema::hir::{BuiltinId, ExprKind, JavaNative};
 
 use crate::capability::{RunGrant, host_of};
-use warpspec_abi::check_order::CheckMode;
-use warpspec_abi::finalization::{
-    self, CheckEnd, ExactTotals, Lasso, Postconditions as PostconditionsAfter, Totals,
-    reporting_diameter,
-};
-
 use crate::check::{
-    Ending, Finalizing, Found, Limits, Report, Stats, Stop, UnderSymmetry, Verdict, conclude,
-    search_started, settle, stop,
+    Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, conclude,
+    search_started, settle,
 };
 use crate::eval::{Machine, Stage};
-use crate::execution::Counterexample;
-use crate::finalize::{Finalized, Finalizers, LassoStates, Postconditions};
+use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 use crate::load::{LoadMode, Options, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::snapshot::{CompileDecline, StartupSnapshot};
@@ -417,104 +410,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
         } = exit;
         answers(&registers, Lookup::Registers)?;
         answers(&seen_states, Lookup::SeenStates)?;
-        let finalized = finish_search(&self.m, &found.0, &found.1, ending);
+        let finalized = match ending {
+            Some(ending) => finish_search(&self.m, &found.0, &found.1, ending),
+            None => Ok(Finalized::nothing(Postconditions::None)),
+        };
         let r = finalized.map(|f| (found, f));
         let (report, finalized) = conclude(&self.m, self.prog, &self.limits, self.notes, r)?;
         Ok(FinalReport { report, finalized })
-    }
-}
-
-/// TLC's finalizers that follow the search's end: the ALIAS on a temporal property's lasso
-/// and the POSTCONDITIONs after it, or after a search that found no failure, reading the
-/// search's totals. A failure's finalizers already ran where its trace was printed
-fn finish_search(
-    m: &Machine<'_>,
-    verdict: &Verdict,
-    stats: &Stats,
-    ending: Option<Ending>,
-) -> Result<Finalized, Stop> {
-    let Some(ending) = ending else {
-        return Ok(Finalized::nothing(Postconditions::None));
-    };
-    let finalizers = Finalizers::of(m)?.ok_or_else(|| {
-        Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
-    })?;
-    let totals = Totals::Exact(ExactTotals::verified(
-        stats.generated,
-        stats.distinct,
-        stats.queue,
-        reporting_diameter(m.diameter.get().unwrap_or(1)),
-    ));
-    let follow = |end| {
-        finalizers.has_postconditions() && finalization::finalizers_follow(CheckMode::Bfs, end)
-    };
-    match ending {
-        Ending::Failure(finalized) => Ok(finalized),
-        Ending::Lasso(LassoStates {
-            states,
-            stem,
-            close,
-        }) => {
-            let lasso = Lasso::new(
-                stem,
-                states.len(),
-                close,
-                follow(CheckEnd::LivenessViolated),
-            )
-            .ok_or_else(|| {
-                Stop::Unsupported("a lasso TLC's liveness printer cannot show".into())
-            })?;
-            finalizers.lasso(m, lasso, &states, totals).map_err(stop)
-        }
-        Ending::NoTrace => match verdict {
-            Verdict::Passed if follow(CheckEnd::Answered) => {
-                let post = PostconditionsAfter::after_success(totals);
-                let postconditions = finalizers
-                    .postconditions(m, post, Counterexample::Empty)
-                    .map_err(stop)?;
-                Ok(Finalized::nothing(postconditions))
-            }
-            v if follow(verdict_end(v)) && !matches!(v, Verdict::Passed) => Err(Stop::Unsupported(
-                "POSTCONDITIONs after a failure that printed no trace".into(),
-            )),
-            _ => Ok(Finalized::nothing(finalizers.not_run())),
-        },
-    }
-}
-
-/// How the interpreter's search ended, as TLC's finalizer rule reads it
-fn verdict_end(verdict: &Verdict) -> CheckEnd {
-    match verdict {
-        Verdict::Passed
-        | Verdict::Violated { .. }
-        | Verdict::Deadlock
-        | Verdict::PropertyViolated { .. } => CheckEnd::Answered,
-        Verdict::LivenessViolated { .. } => CheckEnd::LivenessViolated,
-        Verdict::InitError {
-            at: crate::check::InitStep::Incomplete,
-            ..
-        } => CheckEnd::InitIncomplete,
-        Verdict::NextError {
-            cause,
-            then_deadlocked,
-            ..
-        } => CheckEnd::Raised {
-            before_deadlock: cause.raised_before_deadlock(),
-            then_deadlocked: *then_deadlocked,
-        },
-        Verdict::InvariantError { .. }
-        | Verdict::LivenessError { .. }
-        | Verdict::InitError { .. }
-        | Verdict::Assumption { .. }
-        | Verdict::InitPropertyError { .. }
-        | Verdict::InitTemporalError { .. }
-        | Verdict::ActionPropertyError { .. }
-        | Verdict::TemporalError { .. }
-        | Verdict::SpecError { .. } => CheckEnd::Raised {
-            before_deadlock: false,
-            then_deadlocked: false,
-        },
-        // a continued search is refused before it finalizes
-        Verdict::Continued(_) => CheckEnd::Unanswered,
     }
 }
