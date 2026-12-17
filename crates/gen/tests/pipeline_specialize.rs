@@ -38,6 +38,7 @@ enum Declined {
     Identity,
     Layout,
     Effect,
+    Feature,
     Other(String),
 }
 
@@ -47,6 +48,7 @@ impl From<&DeclineReason> for Declined {
             DeclineReason::IdentitySensitive { .. } => Declined::Identity,
             DeclineReason::LayoutLimit { .. } => Declined::Layout,
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
+            DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             other => Declined::Other(format!("{other:?}")),
         }
     }
@@ -90,19 +92,31 @@ impl Drop for Dir {
     }
 }
 
-fn width(r: &VarRepr) -> u32 {
-    match r {
-        VarRepr::Bool => 1,
-        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
-            bits.bits()
+/// The bit just past `r`'s leaves placed from bit `at`, each leaf that would span two words
+/// starting the next, in the order analysis places them
+fn place(r: &VarRepr, at: u64) -> u64 {
+    let leaf = |bits: u32| {
+        let bits = u64::from(bits);
+        assert!(bits <= 64, "a leaf fits one word");
+        match bits {
+            0 => at,
+            _ if at % 64 + bits > 64 => at.next_multiple_of(64) + bits,
+            _ => at + bits,
         }
-        VarRepr::Tuple(xs) => xs.iter().map(width).sum(),
-        VarRepr::Record(fs) => fs.iter().map(|(_, x)| width(x)).sum(),
-        VarRepr::Function { keys, range } => keys.len() as u32 * width(range),
+    };
+    let repeat = |elem: &VarRepr, n: u32, from: u64| (0..n).fold(from, |end, _| place(elem, end));
+    match r {
+        VarRepr::Bool => leaf(1),
+        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
+            leaf(bits.bits())
+        }
+        VarRepr::Interned => leaf(64),
+        VarRepr::Tuple(xs) => xs.iter().fold(at, |end, x| place(x, end)),
+        VarRepr::Record(fs) => fs.iter().fold(at, |end, (_, x)| place(x, end)),
+        VarRepr::Function { keys, range } => repeat(range, keys.len() as u32, at),
         // a length or count, then the slots
-        VarRepr::Seq { max_len, elem, .. } => count_bits(*max_len) + max_len * width(elem),
-        VarRepr::SparseSet { cap, elem } => count_bits(*cap) + cap * width(elem),
-        VarRepr::Interned => 64,
+        VarRepr::Seq { max_len, elem, .. } => repeat(elem, *max_len, leaf(count_bits(*max_len))),
+        VarRepr::SparseSet { cap, elem } => repeat(elem, *cap, leaf(count_bits(*cap))),
     }
 }
 
@@ -110,32 +124,28 @@ fn count_bits(max: u32) -> u32 {
     u32::BITS - max.leading_zeros()
 }
 
-/// Places each variable after the last, starting a new word where it would cross one
+/// Places each variable after the last as analysis does, in a state of at least one word
 fn schema(names: &[String], vars: Vec<(Sort, VarRepr)>) -> StateSchema {
-    let mut at = 0u32;
+    let mut at = 0u64;
     let mut out = Vec::new();
     for (i, ((sort, repr), name)) in vars.into_iter().zip(names).enumerate() {
-        let w = width(&repr);
-        assert!(w <= 64, "{name} fits one word");
-        if at % 64 + w > 64 {
-            at = at.div_ceil(64) * 64;
-        }
+        let end = place(&repr, at);
         out.push(VarLayout {
             var: VarId::from_index(i),
             name: name.clone(),
             sort,
             bounds: Bounds::None,
             repr,
-            bit_offset: Width::new(at),
-            bit_width: Width::new(w),
+            bit_offset: Width::new(at as u32),
+            bit_width: Width::new((end - at) as u32),
         });
-        at += w;
+        at = end;
     }
     StateSchema {
+        uses_intern: out.iter().any(|v| v.repr == VarRepr::Interned),
         vars: out,
-        state_words: u64::from(at.div_ceil(64).max(1)),
-        total_bits: Width::new(at),
-        uses_intern: false,
+        state_words: at.div_ceil(64).max(1),
+        total_bits: Width::new(at as u32),
     }
 }
 
@@ -952,7 +962,11 @@ fn layouts_the_lowering_cannot_hold_decline() {
             },
         )]
     };
-    for (what, vars) in [("interned", interned), ("mismatched", mismatched)] {
+    // an interned layout uses the arena the lowering does not reach yet
+    for (what, vars, why) in [
+        ("interned", interned, Declined::Feature),
+        ("mismatched", mismatched, Declined::Layout),
+    ] {
         let ran = run(
             &format!("decline_{what}"),
             HOUR_CLOCK,
@@ -964,11 +978,120 @@ fn layouts_the_lowering_cannot_hold_decline() {
             ran.core.is_ok(),
             "{what}: the specializer needs no layout form"
         );
-        assert!(
-            matches!(ran.compiled, Some(Err(Declined::Layout))),
+        assert_eq!(
+            ran.compiled.map(|c| c.map(|_| ())),
+            Some(Err(why)),
             "{what}: the lowering declines"
         );
     }
+}
+
+const SINGLETON: &str = r#"---- MODULE Singleton ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 7 /\ y \in 0..2
+Next == x' = x /\ y' = (y + 1) % 3
+Inv == x = 7
+====
+"#;
+
+#[test]
+fn variables_of_one_value_take_no_bits_in_a_state_of_one_word() {
+    let only: Vars = |_| vec![(Sort::Int, int(7, 0))];
+    let both_vars: Vars = |_| vec![(Sort::Int, int(7, 0)), (Sort::Int, int(0, 2))];
+    for (what, spec, vars) in [
+        (
+            "only",
+            SINGLETON
+                .replace("VARIABLES x, y", "VARIABLE x")
+                .replace(" /\\ y \\in 0..2", "")
+                .replace(" /\\ y' = (y + 1) % 3", ""),
+            only,
+        ),
+        ("beside", SINGLETON.to_string(), both_vars),
+    ] {
+        let ran = run(
+            &format!("singleton_{what}"),
+            &spec,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            vars,
+            ModelPurpose::VerdictReady,
+        );
+        let (distinct, generated) = passed(&ran);
+        assert_eq!(
+            (distinct, generated),
+            if what == "only" { (1, 2) } else { (3, 6) },
+            "{what}"
+        );
+        assert_eq!(verdict(&ran).meta.words, 1, "{what}");
+        assert_eq!(
+            both(&ran),
+            Found {
+                distinct,
+                generated,
+                stop: None
+            },
+            "{what}"
+        );
+    }
+}
+
+const STRADDLE: &str = r#"---- MODULE Straddle ----
+EXTENDS Naturals, Sequences
+VARIABLES r, q
+Init == r = [a |-> FALSE, b |-> 0, c |-> 0] /\ q = <<>>
+Next == /\ r.c < 3
+        /\ r' = [r EXCEPT !.a = ~@, !.b = @ + 2, !.c = @ + 1]
+        /\ q' = Append(q, r.c)
+Inv == r.b # 6
+====
+"#;
+
+#[test]
+fn a_part_that_would_span_two_words_starts_the_next() {
+    let ran = run(
+        "straddle",
+        STRADDLE,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        |_| {
+            vec![
+                (
+                    Sort::Record(BTreeMap::from([
+                        ("a".to_string(), Sort::Bool),
+                        ("b".to_string(), Sort::Int),
+                        ("c".to_string(), Sort::Int),
+                    ])),
+                    // the bit and the first part fill 33 bits, so the second starts at 64
+                    VarRepr::Record(vec![
+                        ("a".into(), VarRepr::Bool),
+                        ("b".into(), int(0, 32)),
+                        ("c".into(), int(0, 32)),
+                    ]),
+                ),
+                (
+                    Sort::Seq(Box::new(Sort::Int)),
+                    // 40-bit elements: one word each, so their stride is no element's width
+                    VarRepr::Seq {
+                        max_len: 3,
+                        elem: Box::new(int(0, 40)),
+                        word_bits: Width::new(40),
+                    },
+                ),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    let reference = reference(&ran);
+    assert_eq!(
+        reference.report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(verdict(&ran).meta.words, 5);
+    let found = both(&ran);
+    assert_eq!(found.stop.as_deref(), Some("invariant 1"));
+    assert_eq!(found.distinct, reference.report.stats.distinct);
 }
 
 const ISSUE_200: &str = r#"---- MODULE LetTuple ----
@@ -1336,7 +1459,7 @@ fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
         ModelPurpose::VerdictReady,
     );
     // the module models no stop among the initial states, so the interpreter checks it
-    assert!(matches!(ran.compiled, Some(Err(Declined::Other(_)))));
+    assert!(matches!(ran.compiled, Some(Err(Declined::Feature))));
 }
 
 const QUEUE: &str = r#"---- MODULE Queue ----

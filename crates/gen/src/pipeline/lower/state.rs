@@ -83,10 +83,12 @@ impl Alloc {
         if width > 64 {
             return Err(limit(self.var, format!("a {width}-bit part")));
         }
-        let (word, off) = (self.at / 64, (self.at % 64) as u32);
-        if off + width > 64 {
-            return Err(limit(self.var, "a part crossing a word"));
+        // the layout starts a leaf that would span two words on the next one, as analysis
+        // places it
+        if self.at % 64 + u64::from(width) > 64 {
+            self.at = self.at.next_multiple_of(64);
         }
+        let (word, off) = (self.at / 64, (self.at % 64) as u32);
         let end = self.at + u64::from(width);
         if end > self.end {
             return Err(limit(self.var, "parts wider than the layout's width"));
@@ -138,25 +140,13 @@ impl Alloc {
                     .map(|_| self.field(range))
                     .collect::<Result<_, _>>()?,
             },
-            VarRepr::Seq {
-                max_len,
-                elem,
-                word_bits,
-            } => {
-                let len = self.leaf(count_bits(*max_len))?;
-                let mut elems = Vec::with_capacity(*max_len as usize);
-                for _ in 0..*max_len {
-                    let start = self.at;
-                    elems.push(self.field(elem)?);
-                    if word_bits.bits() != 0 && self.at - start != u64::from(word_bits.bits()) {
-                        return Err(limit(
-                            self.var,
-                            "a sequence whose element width is not its layout's",
-                        ));
-                    }
-                }
-                Field::Seq { len, elems }
-            }
+            // each element's leaves follow the last, so a word boundary can change the stride
+            VarRepr::Seq { max_len, elem, .. } => Field::Seq {
+                len: self.leaf(count_bits(*max_len))?,
+                elems: (0..*max_len)
+                    .map(|_| self.field(elem))
+                    .collect::<Result<_, _>>()?,
+            },
             VarRepr::SparseSet { cap, elem } => Field::Sparse {
                 count: self.leaf(count_bits(*cap))?,
                 elems: (0..*cap)
@@ -185,7 +175,12 @@ impl Field {
             at,
             end: at + u64::from(v.bit_width.bits()),
         };
-        a.field(&v.repr)
+        let f = a.field(&v.repr)?;
+        // a width past the last leaf means the plan placed the parts by another rule
+        if a.at != a.end {
+            return Err(limit(v.var, "a layout width that is not its parts'"));
+        }
+        Ok(f)
     }
 
     /// Whether the packed form and the register form `rep` agree on every value's shape
