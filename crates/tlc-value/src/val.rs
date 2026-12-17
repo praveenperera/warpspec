@@ -4470,42 +4470,6 @@ pub(crate) fn mark_union_listed(v: &Value) {
     }
 }
 
-/// Records that TLC has listed each filter or union it lists to fingerprint `v`, a value of a
-/// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
-/// set it lists, but not one a held set was built from, which TLC walks without listing
-pub fn fingerprinted(v: &Value) {
-    let _ = v.mark_normalized(Budget::OUTSIDE_EVAL);
-    mark_union_listed(v);
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
-        Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
-        Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
-            fingerprinted(k);
-            fingerprinted(x);
-        }),
-        Value::Lazy(l) => match &**l {
-            Lazy::Held(xs, held) => {
-                mark_union_listed(held);
-                l.list_permutations(Budget::OUTSIDE_EVAL);
-                if let Value::Lazy(h) = held
-                    && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
-                {
-                    listed.set();
-                }
-                xs.iter().for_each(fingerprinted);
-            }
-            Lazy::Unreduced(xs, _, origin) => {
-                if let Origin::Filter(_, listed) = origin {
-                    listed.set();
-                }
-                xs.iter().for_each(fingerprinted);
-            }
-            _ => {}
-        },
-    }
-}
-
 /// How many members a lazy set has, or None when infinite or too many to count
 pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
     Ok(match l {
@@ -5912,6 +5876,7 @@ fn interval_within(p: i64, q: i64, s: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::order::fingerprinted;
     use warpspec_sema::Interner;
 
     const B: Budget<'static> = Budget::OUTSIDE_EVAL;

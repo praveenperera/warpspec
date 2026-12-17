@@ -178,6 +178,23 @@ pub(crate) fn state_key<'p>(
     })
 }
 
+/// The members of lazy set `v` as TLC lists them when it fingerprints a state holding it,
+/// which is the enumeration SYMMETRY permutes
+pub(crate) fn listed_members(v: &Value, budget: Budget<'_>) -> R<Items<Value>> {
+    let listed = order::settle_listed(v.clone(), budget)?;
+    Ok(listed
+        .listed()
+        .expect("a set kept in a state is listed")
+        .clone())
+}
+
+/// State `state` as one tuple, as TLC holds it once it fingerprinted it, so trace recovery
+/// compares a recovered successor by the equality `Tool.getState` uses
+pub(crate) fn kept_tuple(state: &List<Value>, budget: Budget<'_>) -> R<Value> {
+    order::settle_listed(Value::tuple(Items::small_shared(state.clone())), budget)
+        .map(Settled::into_value)
+}
+
 /// The VIEW's value as TLC fingerprints it
 fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
     let key = order::settle_listed(v, budget)?;

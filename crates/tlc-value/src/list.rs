@@ -536,21 +536,12 @@ impl<T> List<T> {
             matches!(h.order.get(), crate::order::Order::Sorted),
             "a list's order is fixed once"
         );
-        if let Some(n) = order_len(&order) {
+        if let Some(n) = order.placed_len() {
             assert_eq!(n, h.len, "an order covers every part");
         }
         // SAFETY: this is the only handle to the list, which nothing reads while it is set
         unsafe { (*self.ptr.as_ptr()).order = crate::order::OrderSlot::of(order) };
         self
-    }
-}
-
-fn order_len(order: &crate::order::Order) -> Option<usize> {
-    use crate::order::Order;
-    match order {
-        Order::Written(w) => Some(w.slots().as_slice().len()),
-        Order::Observed(s) => Some(s.as_slice().len()),
-        Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => None,
     }
 }
 

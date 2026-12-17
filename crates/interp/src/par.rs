@@ -124,15 +124,8 @@ fn search_initializes_io_utils(prog: &Program) -> bool {
 fn search_reaches(prog: &Program, pred: &impl Fn(&Expr) -> bool) -> bool {
     let op_hit = ops_reaching_pred(prog.hir.ops.defs(), pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, pred);
-    prog.plan.init.iter().any(check_expr)
-        || check_expr(&prog.plan.next)
-        || prog.plan.invariants.iter().any(|(_, e)| check_expr(e))
+    prog.plan.checked_exprs().any(check_expr)
         || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
-        || prog.plan.constraints.iter().any(check_expr)
-        || prog.plan.action_constraints.iter().any(check_expr)
-        || prog.plan.view.iter().any(check_expr)
-        || prog.plan.symmetry.iter().any(check_expr)
-        || prog.plan.fairness.iter().any(check_expr)
 }
 
 pub(crate) fn ops_reaching_pred(

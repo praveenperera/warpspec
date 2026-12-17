@@ -235,6 +235,34 @@ impl Order {
         }
     }
 
+    /// Whether TLC normalized the entries it holds as built, which it never reverts
+    pub fn is_normalized(&self) -> bool {
+        match self {
+            Order::Written(w) => w.normalized(),
+            Order::Sorted | Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_) => false,
+        }
+    }
+
+    /// How many entries the order places, None where it places them by storage order
+    pub(crate) fn placed_len(&self) -> Option<usize> {
+        match self {
+            Order::Written(w) => Some(w.slots.as_slice().len()),
+            Order::Observed(s) => Some(s.as_slice().len()),
+            Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => None,
+        }
+    }
+
+    /// What a function graph's lookups may assume of its domain under this order
+    pub(crate) fn domain_order(&self) -> crate::DomainOrder {
+        use crate::DomainOrder;
+        match self {
+            Order::Unsortable(_) => DomainOrder::Failed,
+            Order::Written(w) if w.normalized() => DomainOrder::Normalized,
+            Order::Written(_) | Order::Observed(_) => DomainOrder::Insertion,
+            Order::Sorted | Order::Unbuilt => DomainOrder::Unchecked,
+        }
+    }
+
     // a list without its own history keeps no allocation for it
     fn boxed(self) -> Option<Box<Order>> {
         match self {
@@ -466,6 +494,61 @@ pub fn settle(v: Value, b: Budget<'_>) -> R<Settled> {
 pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
     listed(&mut v, Normalizer::permanent(), b)?;
     Ok(Settled(v))
+}
+
+/// Records that TLC has listed each filter or union it lists to fingerprint `v`, a value of a
+/// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
+/// set it lists, but not one a held set was built from, which TLC walks without listing
+pub fn fingerprinted(v: &Value) {
+    let _ = v.order().map_or(Ok(()), |order| {
+        Normalizer::of(Budget::OUTSIDE_EVAL).normalize(order)
+    });
+    crate::val::mark_union_listed(v);
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
+        Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
+        Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
+            fingerprinted(k);
+            fingerprinted(x);
+        }),
+        Value::Lazy(l) => match &**l {
+            Lazy::Held(xs, held) => {
+                crate::val::mark_union_listed(held);
+                l.list_permutations(Budget::OUTSIDE_EVAL);
+                if let Value::Lazy(h) = held
+                    && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
+                {
+                    listed.set();
+                }
+                xs.iter().for_each(fingerprinted);
+            }
+            Lazy::Unreduced(xs, _, origin) => {
+                if let Origin::Filter(_, listed) = origin {
+                    listed.set();
+                }
+                xs.iter().for_each(fingerprinted);
+            }
+            // TLC lists none of these to fingerprint the state, so none holds a listing to mark
+            Lazy::Any
+            | Lazy::Perms(_)
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Subset(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Seq(_)
+            | Lazy::Cup(..)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Union(_)
+            | Lazy::Filter(_)
+            | Lazy::FailedFilter(..) => {}
+        },
+    }
 }
 
 /// What every order a value reaches looks like now: how many lists TLC may still normalize,

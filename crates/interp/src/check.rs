@@ -39,7 +39,6 @@ use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use warpspec_sema::hir::Expr;
-use warpspec_tlc_value::order::{self, Settled};
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -1901,9 +1900,8 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
         // TLC permutes the set enumeration it lists any other set to
         Value::Lazy(_) => {
-            let listed = order::settle_listed(v.clone(), budget)?;
-            let xs = listed.listed().expect("a set kept in a state is listed");
-            permute(&Value::set_sorted(xs.clone()), p, budget)?
+            let xs = fingerprint::listed_members(v, budget)?;
+            permute(&Value::set_sorted(xs), p, budget)?
         }
     })
 }
@@ -6056,9 +6054,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     && counterexample == Some(tr::CounterexampleRecovery::HeldParent));
             // either side may still hold lazy sets, especially under VIEW or after pruning
             let listed = |state: &List<Value>| {
-                order::settle_listed(Value::tuple(Items::small_shared(state.clone())), m.budget())
-                    .map(Settled::into_value)
-                    .map_err(recovered_fault)
+                fingerprint::kept_tuple(state, m.budget()).map_err(recovered_fault)
             };
             let mut problem = None;
             let want = match next {

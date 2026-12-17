@@ -456,11 +456,6 @@ impl Value {
         }
     }
 
-    pub(crate) fn mark_normalized(&self, b: Budget<'_>) -> R<()> {
-        self.order()
-            .map_or(Ok(()), |order| Normalizer::of(b).normalize(order))
-    }
-
     /// TLC's toFcnRcd normalizes records in place but keeps a function's current order
     pub fn to_fcn_rcd(&self, b: Budget<'_>) -> R<Option<Self>> {
         Ok(Some(match self {

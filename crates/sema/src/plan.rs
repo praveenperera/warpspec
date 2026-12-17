@@ -75,6 +75,22 @@ pub struct CheckPlan {
     pub postconditions: Vec<CfgOp>,
 }
 
+impl CheckPlan {
+    /// Every expression the search evaluates on states: Init, Next, the invariants, both
+    /// kinds of constraint, the VIEW, the SYMMETRY and the fairness conjuncts
+    pub fn checked_exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.init
+            .iter()
+            .chain(std::iter::once(&self.next))
+            .chain(self.invariants.iter().map(|(_, e)| e))
+            .chain(&self.constraints)
+            .chain(&self.action_constraints)
+            .chain(&self.view)
+            .chain(&self.symmetry)
+            .chain(&self.fairness)
+    }
+}
+
 /// A definition the cfg names that TLC looks up only when it evaluates it, so a name
 /// nothing defines is no error until then
 #[derive(Clone, Debug, PartialEq, Eq)]

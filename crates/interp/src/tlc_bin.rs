@@ -2,7 +2,7 @@
 //! plus pure-Rust RFC 1952 gzip (RFC 1951 deflate/inflate) for `IOUtils!IOSerialize` and
 //! `IOUtils!IODeserialize`.
 
-use warpspec_tlc_value::order::{self, Order};
+use warpspec_tlc_value::order;
 use warpspec_tlc_value::{LazySet, RecordForm};
 
 use crate::error::{Fault, R};
@@ -205,7 +205,7 @@ fn encode_val(
             out.push(RECORD_VALUE);
             // TLC writes the names in the order it holds them, the length negated unless it
             // normalized the record
-            let len = if matches!(fs.order(), Order::Written(w) if w.normalized()) {
+            let len = if fs.order().is_normalized() {
                 len
             } else {
                 -len

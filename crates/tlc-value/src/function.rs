@@ -194,12 +194,7 @@ impl<T> Items<T> {
 
     /// The evidence this graph carries about its domain order
     pub fn domain_order(&self) -> DomainOrder {
-        match self.order() {
-            Order::Unsortable(_) => DomainOrder::Failed,
-            Order::Written(w) if w.normalized() => DomainOrder::Normalized,
-            Order::Written(_) | Order::Observed(_) => DomainOrder::Insertion,
-            Order::Sorted | Order::Unbuilt => DomainOrder::Unchecked,
-        }
+        self.order().domain_order()
     }
 }
 
