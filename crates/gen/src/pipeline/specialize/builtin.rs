@@ -155,10 +155,11 @@ impl<'a> Spec<'a> {
                         id,
                     )?;
                     let s = sorts::of(&v);
+                    // a tuple's tail is shorter than it, so it is a sequence of its parts
                     let (op, sort) = if b == B::Head {
                         (CoreUnOp::Head, sorts::apply(&s))
                     } else {
-                        (CoreUnOp::Tail, s)
+                        (CoreUnOp::Tail, Sort::Seq(Box::new(sorts::apply(&s))))
                     };
                     Ok(self.b.bind(CoreExpr::Unary(op, v), sort))
                 }
@@ -173,12 +174,17 @@ impl<'a> Spec<'a> {
                     self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static)
                 }
                 (x, y) => {
+                    // the result's length is the operands' together, so it is a sequence of
+                    // the elements of both
                     let sort = match b {
                         B::Append => Sort::Seq(Box::new(sorts::join(
                             &sorts::apply(&sorts::of(&x)),
                             &sorts::of(&y),
                         ))),
-                        _ => sorts::join(&sorts::of(&x), &sorts::of(&y)),
+                        _ => Sort::Seq(Box::new(sorts::join(
+                            &sorts::apply(&sorts::of(&x)),
+                            &sorts::apply(&sorts::of(&y)),
+                        ))),
                     };
                     let op = if b == B::Append {
                         CoreBinOp::Append

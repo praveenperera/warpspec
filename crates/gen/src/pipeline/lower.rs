@@ -102,6 +102,7 @@ pub fn lower(
         fields: &fields,
         var_reps: &var_reps,
         sites: &model.fault_sites,
+        tree: &input.startup.tree,
         view,
         decline: Default::default(),
     };

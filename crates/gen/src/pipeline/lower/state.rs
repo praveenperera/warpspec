@@ -5,10 +5,15 @@
 //! A variable's parts are laid out in order from its layout's bit offset, each scalar leaf
 //! inside one word. A write first checks that the value has the layout's form (an integer in
 //! its range, a member of its enumeration, a set inside its universe, a function on its
-//! keys); a value without it stops the search with an encoding error
+//! keys, a sequence or sparse set within its capacity); a value without it stops the search
+//! with an encoding error
+//!
+//! A sequence is its length then `max_len` element slots, and a sparse set its member count
+//! then `cap` member slots holding its members in TLC's order; every slot past the length or
+//! count holds zero bits, so equal values pack to equal words
 
 use warpspec_lir::build::state::{Leaf, read, write};
-use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal};
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal, TypedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -43,6 +48,16 @@ pub enum Field {
     Fun {
         keys: Vec<CanonValue>,
         range: Vec<Field>,
+    },
+    /// The length, then one slot per position up to the capacity
+    Seq {
+        len: Option<Leaf>,
+        elems: Vec<Field>,
+    },
+    /// The member count, then the members in TLC's order, one slot each up to the capacity
+    Sparse {
+        count: Option<Leaf>,
+        elems: Vec<Field>,
     },
 }
 
@@ -123,11 +138,41 @@ impl Alloc {
                     .map(|_| self.field(range))
                     .collect::<Result<_, _>>()?,
             },
-            VarRepr::SparseSet { .. } | VarRepr::Seq { .. } | VarRepr::Interned => {
-                return Err(limit(self.var, "a sparse set, sequence or interned value"));
+            VarRepr::Seq {
+                max_len,
+                elem,
+                word_bits,
+            } => {
+                let len = self.leaf(count_bits(*max_len))?;
+                let mut elems = Vec::with_capacity(*max_len as usize);
+                for _ in 0..*max_len {
+                    let start = self.at;
+                    elems.push(self.field(elem)?);
+                    if word_bits.bits() != 0 && self.at - start != u64::from(word_bits.bits()) {
+                        return Err(limit(
+                            self.var,
+                            "a sequence whose element width is not its layout's",
+                        ));
+                    }
+                }
+                Field::Seq { len, elems }
+            }
+            VarRepr::SparseSet { cap, elem } => Field::Sparse {
+                count: self.leaf(count_bits(*cap))?,
+                elems: (0..*cap)
+                    .map(|_| self.field(elem))
+                    .collect::<Result<_, _>>()?,
+            },
+            VarRepr::Interned => {
+                return Err(limit(self.var, "an interned value"));
             }
         })
     }
+}
+
+/// Bits for a count from 0 to `max`
+fn count_bits(max: u32) -> u32 {
+    u32::BITS - max.leading_zeros()
 }
 
 impl Field {
@@ -169,7 +214,73 @@ impl Field {
                     Kind::of_value(key) == Some(*k) && u.index(key).is_some() && f.fits_rep(r, u)
                 })
             }
+            (Field::Seq { elems, .. }, Rep::Seq(e, cap)) => {
+                elems.len() <= *cap as usize && elems.iter().all(|f| f.fits_rep(e, u))
+            }
+            (Field::Sparse { elems, .. }, Rep::Set(k)) => {
+                elems.iter().all(|f| f.fits_rep(&scalar_rep(*k), u))
+            }
             _ => false,
+        }
+    }
+
+    /// The universe positions of kind `k` whose value a sparse set's slot `slot` can hold,
+    /// with the value in the slot's register form
+    fn sparse_members(
+        slot: &Field,
+        k: Kind,
+        u: &Universes,
+    ) -> BuildResult<Vec<(u64, CanonValue, StagedVal)>> {
+        let scalar = scalar_rep(k);
+        let mut out = Vec::new();
+        for (g, v) in u.values(k).iter().enumerate() {
+            let mut scratch = vec![0u64; slot.words()];
+            if slot.pack(v, u, &mut scratch).is_ok()
+                && let Some(x) = scalar.konst(v, u)?
+            {
+                out.push((g as u64, v.clone(), x));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The words of the state the part lies in
+    fn words(&self) -> usize {
+        match self {
+            Field::Bool(l) => l.state_words() as usize,
+            Field::Int { leaf, .. } | Field::Enum { leaf, .. } | Field::BitSet { leaf, .. } => {
+                leaf.map_or(1, |l| l.state_words() as usize)
+            }
+            Field::Tuple(fs) => fs.iter().map(Field::words).max().unwrap_or(1),
+            Field::Record(fs) => fs.iter().map(|(_, f)| f.words()).max().unwrap_or(1),
+            Field::Fun { range, .. } => range.iter().map(Field::words).max().unwrap_or(1),
+            Field::Seq { len: n, elems } | Field::Sparse { count: n, elems } => elems
+                .iter()
+                .map(Field::words)
+                .chain(n.map(|l| l.state_words() as usize))
+                .max()
+                .unwrap_or(1),
+        }
+    }
+
+    /// Writes zero bits into every leaf of this part of the state at `place`
+    fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
+        let zero = |b: &mut BlockBuilder<'_, '_>, l: &Option<Leaf>| match l {
+            Some(l) => write(b, place.clone(), *l, StagedVal::u64(0)),
+            None => Ok(()),
+        };
+        match self {
+            Field::Bool(l) => zero(b, &Some(*l)),
+            Field::Int { leaf, .. } | Field::Enum { leaf, .. } | Field::BitSet { leaf, .. } => {
+                zero(b, leaf)
+            }
+            Field::Tuple(fs) => fs.iter().try_for_each(|f| f.clear(b, place)),
+            Field::Record(fs) => fs.iter().try_for_each(|(_, f)| f.clear(b, place)),
+            Field::Fun { range, .. } => range.iter().try_for_each(|f| f.clear(b, place)),
+            Field::Seq { len: n, elems } | Field::Sparse { count: n, elems } => {
+                zero(b, n)?;
+                elems.iter().try_for_each(|f| f.clear(b, place))
+            }
         }
     }
 
@@ -243,6 +354,41 @@ impl Field {
                     StagedVal::array(r.ty(u), elems)?,
                 ]))
             }
+            (Field::Seq { len, elems }, Rep::Seq(e, cap)) => {
+                let n = raw(len)?;
+                let mut parts = Vec::with_capacity(*cap as usize);
+                for j in 0..*cap as usize {
+                    parts.push(match elems.get(j) {
+                        // a slot past the length reads as the zero its register form pads with
+                        Some(f) => StagedVal::select(
+                            StagedVal::u64(j as u64).lt(n.clone())?,
+                            f.read(state, e, u)?,
+                            e.zero(u)?,
+                        )?,
+                        None => e.zero(u)?,
+                    });
+                }
+                Ok(StagedVal::tuple(vec![n, StagedVal::array(e.ty(u), parts)?]))
+            }
+            (Field::Sparse { count, elems }, Rep::Set(k)) => {
+                let n = raw(count)?;
+                let scalar = scalar_rep(*k);
+                let mut mask = StagedVal::u64(0);
+                for (j, f) in elems.iter().enumerate() {
+                    let x = f.read(state, &scalar, u)?;
+                    let mut bit = StagedVal::u64(0);
+                    for (g, _, c) in Field::sparse_members(f, *k, u)? {
+                        bit = StagedVal::select(
+                            eq(&scalar, &x, &c, u)?,
+                            StagedVal::u64(1 << g),
+                            bit,
+                        )?;
+                    }
+                    let live = StagedVal::u64(j as u64).lt(n.clone())?;
+                    mask = mask.bit_or(StagedVal::select(live, bit, StagedVal::u64(0))?)?;
+                }
+                Ok(mask)
+            }
             _ => unreachable!("a field read in a form it was checked against"),
         }
     }
@@ -301,6 +447,32 @@ impl Field {
                     all = all.and(f.fits(&at, r, u)?)?;
                 }
                 Ok(all)
+            }
+            (Field::Seq { elems, .. }, Rep::Seq(e, _)) => {
+                let n = v.clone().field(0)?;
+                let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
+                for (j, f) in elems.iter().enumerate() {
+                    let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
+                    let past = StagedVal::u64(j as u64).ge(n.clone())?;
+                    all = all.and(past.or(f.fits(&at, e, u)?)?)?;
+                }
+                Ok(all)
+            }
+            (Field::Sparse { elems, .. }, Rep::Set(k)) => {
+                // every member is a value a slot holds, and no more members than slots
+                let allowed = match elems.first() {
+                    Some(f) => Field::sparse_members(f, *k, u)?
+                        .iter()
+                        .fold(0u64, |m, (g, _, _)| m | 1 << g),
+                    None => 0,
+                };
+                let members = TypedVal::<u64>::from_val(v.clone())?
+                    .count_ones()
+                    .into_val();
+                v.clone()
+                    .bit_and(StagedVal::u64(!allowed))?
+                    .eq(StagedVal::u64(0))?
+                    .and(members.le(StagedVal::u32(elems.len() as u32))?)
             }
             _ => unreachable!("a field written in a form it was checked against"),
         }
@@ -377,6 +549,52 @@ impl Field {
                     )?;
                 }
                 Ok(())
+            }
+            (Field::Seq { len, elems }, Rep::Seq(e, _)) => {
+                let n = v.clone().field(0)?;
+                if let Some(l) = len {
+                    write(b, place.clone(), *l, n.clone())?;
+                }
+                for (j, f) in elems.iter().enumerate() {
+                    let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
+                    b.if_else(
+                        StagedVal::u64(j as u64).lt(n.clone())?,
+                        |b| f.store(b, place, &at, e, u),
+                        |b| f.clear(b, place),
+                    )?;
+                }
+                Ok(())
+            }
+            (Field::Sparse { count, elems }, Rep::Set(k)) => {
+                let scalar = scalar_rep(*k);
+                // the members fill the slots in the universe's order, which is TLC's
+                let filled = b.let_val("filled", StagedVal::u64(0))?;
+                for f in elems {
+                    f.clear(b, place)?;
+                }
+                let members = match elems.first() {
+                    Some(f) => Field::sparse_members(f, *k, u)?,
+                    None => Vec::new(),
+                };
+                for (g, _, c) in members {
+                    let on = v
+                        .clone()
+                        .shift_right(StagedVal::u64(g))?
+                        .bit_and(StagedVal::u64(1))?
+                        .ne(StagedVal::u64(0))?;
+                    b.if_then(on, |b| {
+                        for (j, f) in elems.iter().enumerate() {
+                            b.if_then(filled.get().eq(StagedVal::u64(j as u64))?, |b| {
+                                f.store(b, place, &c, &scalar, u)
+                            })?;
+                        }
+                        b.assign_local(&filled, filled.get().wrapping_add(StagedVal::u64(1))?)
+                    })?;
+                }
+                match count {
+                    Some(l) => write(b, place.clone(), *l, filled.get()),
+                    None => Ok(()),
+                }
             }
             _ => unreachable!("a field written in a form it was checked against"),
         }
@@ -470,7 +688,51 @@ impl Field {
                 }
                 Ok(())
             }
+            Field::Seq { len, elems } => {
+                let Node::Seq(xs) = v.node() else {
+                    return Err(format!("{v} is no sequence"));
+                };
+                if xs.len() > elems.len() {
+                    return Err(format!("{v} is longer than the variable's capacity"));
+                }
+                put(out, len, xs.len() as u64);
+                elems
+                    .iter()
+                    .zip(xs)
+                    .try_for_each(|(f, x)| f.pack(x, u, out))
+            }
+            Field::Sparse { count, elems } => {
+                let Node::Set(xs) = v.node() else {
+                    return Err(format!("{v} is no set"));
+                };
+                if xs.len() > elems.len() {
+                    return Err(format!("{v} has more members than the variable's capacity"));
+                }
+                // the run time fills the slots in the universe's order
+                let mut members: Vec<(usize, &CanonValue)> = Vec::with_capacity(xs.len());
+                for x in xs {
+                    let g = u
+                        .index(x)
+                        .ok_or_else(|| format!("{x} is outside the set's universe"))?;
+                    members.push((g, x));
+                }
+                members.sort_by_key(|(g, _)| *g);
+                put(out, count, xs.len() as u64);
+                elems
+                    .iter()
+                    .zip(members)
+                    .try_for_each(|(f, (_, x))| f.pack(x, u, out))
+            }
         }
+    }
+}
+
+/// The register form of a scalar of kind `k`
+fn scalar_rep(k: Kind) -> Rep {
+    match k {
+        Kind::Bool => Rep::Bool,
+        Kind::Int => Rep::Int,
+        Kind::Str | Kind::Model => Rep::Atom(k),
     }
 }
 
@@ -491,6 +753,16 @@ pub fn eq(rep: &Rep, a: &StagedVal, b: &StagedVal, u: &Universes) -> BuildResult
             for (i, (_, r)) in fs.iter().enumerate() {
                 let i = i as u32;
                 all = all.and(eq(r, &a.clone().field(i)?, &b.clone().field(i)?, u)?)?;
+            }
+            Ok(all)
+        }
+        Rep::Seq(e, cap) => {
+            // positions past the length hold the zero, so the elements compare whole
+            let mut all = a.clone().field(0)?.eq(b.clone().field(0)?)?;
+            for i in 0..u64::from(*cap) {
+                let x = a.clone().field(1)?.index(StagedVal::u64(i))?;
+                let y = b.clone().field(1)?.index(StagedVal::u64(i))?;
+                all = all.and(eq(e, &x, &y, u)?)?;
             }
             Ok(all)
         }

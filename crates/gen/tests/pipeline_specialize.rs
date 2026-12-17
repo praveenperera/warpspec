@@ -99,8 +99,15 @@ fn width(r: &VarRepr) -> u32 {
         VarRepr::Tuple(xs) => xs.iter().map(width).sum(),
         VarRepr::Record(fs) => fs.iter().map(|(_, x)| width(x)).sum(),
         VarRepr::Function { keys, range } => keys.len() as u32 * width(range),
-        VarRepr::SparseSet { .. } | VarRepr::Seq { .. } | VarRepr::Interned => 64,
+        // a length or count, then the slots
+        VarRepr::Seq { max_len, elem, .. } => count_bits(*max_len) + max_len * width(elem),
+        VarRepr::SparseSet { cap, elem } => count_bits(*cap) + cap * width(elem),
+        VarRepr::Interned => 64,
     }
+}
+
+fn count_bits(max: u32) -> u32 {
+    u32::BITS - max.leading_zeros()
 }
 
 /// Places each variable after the last, starting a new word where it would cross one
@@ -708,7 +715,8 @@ fn functions_records_tuples_sets_and_model_values_count_as_tlc() {
 #[test]
 fn layouts_the_lowering_cannot_hold_decline() {
     let interned: Vars = |_| vec![(Sort::Int, VarRepr::Interned)];
-    let sparse: Vars = |_| {
+    // a sparse set's layout holds no integer
+    let mismatched: Vars = |_| {
         vec![(
             Sort::Int,
             VarRepr::SparseSet {
@@ -717,7 +725,7 @@ fn layouts_the_lowering_cannot_hold_decline() {
             },
         )]
     };
-    for (what, vars) in [("interned", interned), ("sparse", sparse)] {
+    for (what, vars) in [("interned", interned), ("mismatched", mismatched)] {
         let ran = run(
             &format!("decline_{what}"),
             HOUR_CLOCK,
@@ -1102,4 +1110,116 @@ fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
     );
     // the module models no stop among the initial states, so the interpreter checks it
     assert!(matches!(ran.compiled, Some(Err(Declined::Other(_)))));
+}
+
+const QUEUE: &str = r#"---- MODULE Queue ----
+EXTENDS Naturals, Sequences
+VARIABLES q, n
+Init == q = <<>> /\ n = 0
+Send == /\ Len(q) < 3
+        /\ q' = Append(q, n)
+        /\ n' = (n + 1) % 3
+Recv == /\ q # <<>>
+        /\ q' = Tail(q)
+        /\ UNCHANGED n
+Bump == /\ q # <<>>
+        /\ q' = [q EXCEPT ![1] = (q[1] + 1) % 3]
+        /\ UNCHANGED n
+Twice == /\ Len(q) = 1
+         /\ q' = q \o q
+         /\ UNCHANGED n
+Next == Send \/ Recv \/ Bump \/ Twice
+Inv == /\ Len(q) <= 3
+       /\ \A i \in DOMAIN q : q[i] \in 0..2
+       /\ (q # <<>>) => Head(q) \in 0..2
+====
+"#;
+
+fn queue_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
+    vec![
+        (
+            Sort::Seq(Box::new(Sort::Int)),
+            VarRepr::Seq {
+                max_len: 3,
+                elem: Box::new(int(0, 2)),
+                word_bits: Width::new(2),
+            },
+        ),
+        (Sort::Int, int(0, 2)),
+    ]
+}
+
+#[test]
+fn bounded_sequences_count_as_tlc() {
+    let ran = run(
+        "queue",
+        QUEUE,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        queue_vars,
+        ModelPurpose::VerdictReady,
+    );
+    let (distinct, generated) = passed(&ran);
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
+
+    // a sequence longer than the layout holds stops the search, never a wrong count
+    let ran = run(
+        "queue_long",
+        &QUEUE
+            .replace("Len(q) < 3", "Len(q) < 4")
+            .replace("Len(q) <= 3", "Len(q) <= 4"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        queue_vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert!(passed(&ran).0 > distinct);
+    assert_eq!(both(&ran).stop.as_deref(), Some("fault"));
+}
+
+const SPARSE: &str = r#"---- MODULE Sparse ----
+EXTENDS Naturals, FiniteSets
+VARIABLE s
+Init == s = {}
+Next == \/ \E i \in 1..4 : /\ i \notin s
+                           /\ Cardinality(s) < 3
+                           /\ s' = s \cup {i}
+        \/ \E i \in s : s' = s \ {i}
+Inv == Cardinality(s) <= 3 /\ s \subseteq 1..4
+====
+"#;
+
+#[test]
+fn sparse_sets_count_as_tlc() {
+    let ran = run(
+        "sparse",
+        SPARSE,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        |_| {
+            vec![(
+                Sort::Set(Box::new(Sort::Int)),
+                VarRepr::SparseSet {
+                    cap: 3,
+                    elem: Box::new(int(0, 3)),
+                },
+            )]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    // the subsets of 1..4 with at most three members
+    let (distinct, generated) = passed(&ran);
+    assert_eq!(distinct, 15);
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
 }

@@ -23,7 +23,7 @@ use warpspec_lir::build::{
     BlockBuilder, BuildError, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
 use warpspec_lir::ir::Int;
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::rep::{Kind, Rep, Universes};
 use super::state::{Field, eq};
@@ -58,6 +58,8 @@ pub struct Lowering<'m> {
     pub fields: &'m [Field],
     pub var_reps: &'m [Rep],
     pub sites: &'m [FaultSite],
+    /// The startup store the universes' values live in
+    pub tree: &'m Tree,
     /// The cfg's VIEW, which keys each state the search keeps
     pub view: Option<ViewKey<'m>>,
     /// Why the lowering declined, once it has
@@ -517,13 +519,21 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// `v` in the register form `rep`
+    /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
     fn operand(&self, v: &CoreVal, rep: &Rep) -> BuildResult<StagedVal> {
         match v {
-            CoreVal::Dynamic(t, _) => match self.temps.get(t) {
-                Some((l, r)) if r == rep => Ok(l.get()),
-                Some(_) => self.l.no("an operand whose form differs from its use"),
-                None => self.l.no("a temporary read before it is bound"),
+            CoreVal::Dynamic(t, _) => match (self.temps.get(t), rep) {
+                (Some((l, r)), _) if r == rep => Ok(l.get()),
+                (Some((l, Rep::Tuple(rs))), Rep::Seq(e, cap))
+                    if rs.len() <= *cap as usize && rs.iter().all(|r| r == &**e) =>
+                {
+                    let parts = (0..rs.len())
+                        .map(|i| l.get().field(i as u32))
+                        .collect::<BuildResult<_>>()?;
+                    Rep::seq(e, *cap, parts, self.u())
+                }
+                (Some(_), _) => self.l.no("an operand whose form differs from its use"),
+                (None, _) => self.l.no("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
                 Some(x) => Ok(x),
@@ -639,23 +649,78 @@ impl<'m> Ctx<'m> {
                     let m = TypedVal::<u64>::from_val(self.operand(v, &r)?)?;
                     Ok(m.count_ones().cast::<i64>().into_val())
                 }
-                CoreUnOp::Domain => {
-                    let r = self.rep_of(v)?;
-                    let Rep::Fun(..) = r else {
-                        return self
-                            .l
-                            .no("DOMAIN of a value that is no represented function");
-                    };
-                    self.operand(v, &r)?.field(0)
-                }
+                CoreUnOp::Domain => match self.rep_of(v)? {
+                    r @ Rep::Fun(..) => self.operand(v, &r)?.field(0),
+                    r @ Rep::Seq(_, cap) => {
+                        // the positions up to the length, as a set of integers
+                        let n = self.operand(v, &r)?.field(0)?;
+                        let mut mask = u64v(0);
+                        for j in 1..=u64::from(cap) {
+                            let Some(g) = i32::try_from(j)
+                                .ok()
+                                .and_then(|j| self.u().index(&self.l.tree.int(j)))
+                            else {
+                                return self.l.no("DOMAIN of a sequence past the integers held");
+                            };
+                            let bit =
+                                StagedVal::select(u64v(j).le(n.clone())?, u64v(1 << g), u64v(0))?;
+                            mask = mask.bit_or(bit)?;
+                        }
+                        Ok(mask)
+                    }
+                    _ => self
+                        .l
+                        .no("DOMAIN of a value that is no represented function"),
+                },
                 CoreUnOp::Len => match self.rep_of(v)? {
                     Rep::Tuple(xs) => Ok(StagedVal::i64(xs.len() as i64)),
-                    _ => self.l.no("Len of a sequence of varying length"),
+                    r @ Rep::Seq(..) => self.operand(v, &r)?.field(0)?.cast(Int::I64),
+                    _ => self.l.no("Len of a value that is no represented sequence"),
                 },
-                CoreUnOp::Union | CoreUnOp::Subset | CoreUnOp::Head | CoreUnOp::Tail => {
+                CoreUnOp::Head => {
+                    let r = self.seq_rep(v)?;
+                    let Rep::Seq(e, cap) = &r else {
+                        unreachable!("a sequence form")
+                    };
+                    if *cap == 0 {
+                        return e.zero(u);
+                    }
+                    // the specializer's check rules out the empty sequence
+                    self.operand(v, &r)?.field(1)?.index(u64v(0))
+                }
+                CoreUnOp::Tail => {
+                    let r = self.seq_rep(v)?;
+                    let Rep::Seq(e, cap) = &r else {
+                        unreachable!("a sequence form")
+                    };
+                    let s = b.let_val("tail_of", self.operand(v, &r)?)?;
+                    let n = s.get().field(0)?;
+                    let mut parts = Vec::with_capacity(*cap as usize);
+                    for j in 0..u64::from(*cap) {
+                        parts.push(if j + 1 < u64::from(*cap) {
+                            s.get().field(1)?.index(u64v(j + 1))?
+                        } else {
+                            e.zero(u)?
+                        });
+                    }
+                    // the empty sequence's tail, which only an arm not taken computes, is
+                    // itself
+                    let len = StagedVal::select(
+                        n.clone().eq(u64v(0))?,
+                        u64v(0),
+                        n.wrapping_sub(u64v(1))?,
+                    )?;
+                    Ok(StagedVal::tuple(vec![
+                        len,
+                        StagedVal::array(e.ty(u), parts)?,
+                    ]))
+                }
+                CoreUnOp::Union | CoreUnOp::Subset => {
                     self.l.no(format!("{op:?} of a value computed at run time"))
                 }
             },
+            CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
+            CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
             CoreExpr::Binary(op, x, y) => self.binary(*op, x, y, rep),
             CoreExpr::Select {
                 cond,
@@ -686,6 +751,13 @@ impl<'m> Ctx<'m> {
                         .map(|(v, r)| self.operand(v, r))
                         .collect::<BuildResult<_>>()?,
                 )),
+                Rep::Seq(e, cap) if vs.len() <= *cap as usize => {
+                    let parts = vs
+                        .iter()
+                        .map(|v| self.operand(v, e))
+                        .collect::<BuildResult<_>>()?;
+                    Rep::seq(e, *cap, parts, u)
+                }
                 _ => self.l.no("a tuple built in another form"),
             },
             CoreExpr::MakeRecord(fs) => match rep {
@@ -859,6 +931,27 @@ impl<'m> Ctx<'m> {
                     Ok(acc)
                 }
             },
+            Rep::Seq(e, cap) => {
+                if **e != *rep {
+                    return self.l.no("a sequence's element in another form");
+                }
+                // the specializer's domain check rules out a position past the length; an
+                // arm not taken may still compute one, which must not trap
+                let i = self.int(k)?;
+                let inside = i
+                    .clone()
+                    .ge(StagedVal::i64(1))?
+                    .and(i.clone().le(StagedVal::i64(i64::from(*cap)))?)?;
+                let idx = StagedVal::select(
+                    inside,
+                    i.wrapping_sub(StagedVal::i64(1))?.cast(Int::U64)?,
+                    u64v(0),
+                )?;
+                if *cap == 0 {
+                    return rep.zero(u);
+                }
+                fv.field(1)?.index(idx)
+            }
             Rep::Record(fs) => match k {
                 CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
                     (_, Some(j)) => {
@@ -934,6 +1027,23 @@ impl<'m> Ctx<'m> {
                     Ok(StagedVal::tuple(parts))
                 }
             },
+            Rep::Seq(e, cap) => {
+                // a position outside the domain leaves the sequence as it is
+                let s = b.let_val("ex", fv)?;
+                let i = self.int(key)?;
+                let n = s.get().field(0)?.cast(Int::I64)?;
+                let inside = i.clone().ge(StagedVal::i64(1))?.and(i.clone().le(n)?)?;
+                let v = self.operand(value, e)?;
+                if *cap > 0 {
+                    let idx = StagedVal::select(
+                        inside.clone(),
+                        i.wrapping_sub(StagedVal::i64(1))?.cast(Int::U64)?,
+                        u64v(0),
+                    )?;
+                    b.if_then(inside, |b| b.assign(s.place().field(1)?.index(idx)?, v))?;
+                }
+                Ok(s.get())
+            }
             Rep::Record(fs) => match key {
                 CoreVal::Static(c) => match field_index(fs, c) {
                     Some(j) => {
@@ -957,6 +1067,92 @@ impl<'m> Ctx<'m> {
                 .l
                 .no("EXCEPT on a value that is no represented function"),
         }
+    }
+}
+
+impl Ctx<'_> {
+    /// The sequence form of a sequence operand, a tuple's taken as the sequence of its parts
+    fn seq_rep(&self, v: &CoreVal) -> BuildResult<Rep> {
+        match self.rep_of(v)? {
+            r @ Rep::Seq(..) => Ok(r),
+            Rep::Tuple(rs) if rs.windows(2).all(|w| w[0] == w[1]) && !rs.is_empty() => {
+                let cap = self.u().seq_cap;
+                if rs.len() > cap as usize {
+                    return self.l.no("a tuple longer than every sequence held");
+                }
+                Ok(Rep::Seq(Box::new(rs[0].clone()), cap))
+            }
+            _ => self
+                .l
+                .no("a sequence operation on a value that is no represented sequence"),
+        }
+    }
+
+    /// `Append(x, y)`: a sequence one longer, which stops with an encoding error past the
+    /// longest a register holds
+    fn append(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &CoreVal,
+        y: &CoreVal,
+        rep: &Rep,
+    ) -> BuildResult<StagedVal> {
+        let Rep::Seq(e, cap) = rep else {
+            return self.l.no("Append in another form");
+        };
+        let s = b.let_val("app", self.operand(x, rep)?)?;
+        let n = s.get().field(0)?;
+        let me = self.clone();
+        b.guard(n.clone().lt(u64v(u64::from(*cap)))?, |b| me.fail(b, None))?;
+        let v = self.operand(y, e)?;
+        for j in 0..u64::from(*cap) {
+            b.if_then(n.clone().eq(u64v(j))?, |b| {
+                b.assign(s.place().field(1)?.index(u64v(j))?, v.clone())
+            })?;
+        }
+        b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?;
+        Ok(s.get())
+    }
+
+    /// `x \o y`: both sequences' elements, which stop with an encoding error past the longest
+    /// a register holds
+    fn concat(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &CoreVal,
+        y: &CoreVal,
+        rep: &Rep,
+    ) -> BuildResult<StagedVal> {
+        let Rep::Seq(e, cap) = rep else {
+            return self.l.no("\\o in another form");
+        };
+        let p = b.let_val("cat_l", self.operand(x, rep)?)?;
+        let q = b.let_val("cat_r", self.operand(y, rep)?)?;
+        let (m, n) = (p.get().field(0)?, q.get().field(0)?);
+        let me = self.clone();
+        let total = m.clone().wrapping_add(n)?;
+        b.guard(total.clone().le(u64v(u64::from(*cap)))?, |b| {
+            me.fail(b, None)
+        })?;
+        let mut parts = Vec::with_capacity(*cap as usize);
+        for j in 0..u64::from(*cap) {
+            // past the left sequence, the right one's element at `j - m`, every position past
+            // its length already its zero
+            let from_right = StagedVal::select(
+                u64v(j).ge(m.clone())?,
+                u64v(j).wrapping_sub(m.clone())?,
+                u64v(0),
+            )?;
+            parts.push(StagedVal::select(
+                u64v(j).lt(m.clone())?,
+                p.get().field(1)?.index(u64v(j))?,
+                q.get().field(1)?.index(from_right)?,
+            )?);
+        }
+        Ok(StagedVal::tuple(vec![
+            total,
+            StagedVal::array(e.ty(self.u()), parts)?,
+        ]))
     }
 }
 

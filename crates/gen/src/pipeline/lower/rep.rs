@@ -20,7 +20,8 @@ use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use crate::pipeline::types::{
-    CoreEffect, CoreExpr, CoreModel, CoreStmt, CoreVal, DeclineReason, LayoutPlan, Sort, VarRepr,
+    CoreEffect, CoreExpr, CoreModel, CoreStmt, CoreUnOp, CoreVal, DeclineReason, LayoutPlan, Sort,
+    VarRepr,
 };
 
 /// The most members a represented set or function domain may have: one mask word
@@ -59,24 +60,30 @@ impl Kind {
     }
 }
 
-/// The values of each scalar kind the model names, in TLC's order
+/// The values of each scalar kind the model names, in TLC's order, and the longest sequence
+/// a register holds
 pub struct Universes {
     bools: Vec<CanonValue>,
     ints: Vec<CanonValue>,
     strs: Vec<CanonValue>,
     models: Vec<CanonValue>,
+    /// The longest sequence the layout or the model names; a longer one computed at run time
+    /// stops the search with an encoding error
+    pub seq_cap: u32,
 }
 
 impl Universes {
     /// The scalars a represented set or function can hold: every string, model value and
     /// part of a compound constant in `model`, every integer in a key position (a set member,
-    /// a membership test, a function key), and a layout's finite domains
+    /// a membership test, a function key), and a layout's finite domains; with the positions
+    /// `1..cap` of a sequence whose domain the model takes
     pub fn collect(
         model: &CoreModel,
         layout: &LayoutPlan,
         tree: &Tree,
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
+        let mut cap = 0u32;
         for var in layout
             .schema
             .vars
@@ -84,20 +91,36 @@ impl Universes {
             .chain(layout.view.iter().flat_map(|v| &v.vars))
         {
             repr_values(&var.repr, &mut |v| scalars(v, &mut seen));
+            cap = cap.max(repr_seq_cap(&var.repr));
         }
-        visit_model(model, &mut |v, keyish| {
-            if let CoreVal::Static(c) = v {
-                // a bare integer elsewhere (a bound, an addend) is no member of any set
-                if keyish || !matches!(c.node(), Node::Int(_)) {
-                    scalars(c, &mut seen);
+        let mut seq_domains = false;
+        visit_model(model, &mut |seen_now| match seen_now {
+            Seen::Val(v, keyish) => {
+                if let CoreVal::Static(c) = v {
+                    cap = cap.max(value_seq_cap(c));
+                    // a bare integer elsewhere (a bound, an addend) is no member of any set
+                    if keyish || !matches!(c.node(), Node::Int(_)) {
+                        scalars(c, &mut seen);
+                    }
                 }
             }
+            Seen::Expr(CoreExpr::MakeSeq(vs)) => {
+                cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
+            }
+            Seen::Expr(CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_)))) => {
+                seq_domains = true;
+            }
+            Seen::Expr(_) => {}
         });
+        if seq_domains {
+            seen.extend((1..=cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))));
+        }
         let mut u = Universes {
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
             strs: Vec::new(),
             models: Vec::new(),
+            seq_cap: cap,
         };
         // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
@@ -175,6 +198,38 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
     Ok(xs)
 }
 
+/// The longest sequence a layout representation holds
+fn repr_seq_cap(r: &VarRepr) -> u32 {
+    match r {
+        VarRepr::Seq { max_len, elem, .. } => (*max_len).max(repr_seq_cap(elem)),
+        VarRepr::SparseSet { elem, .. } => repr_seq_cap(elem),
+        VarRepr::Function { range, .. } => repr_seq_cap(range),
+        VarRepr::Tuple(xs) => xs.iter().map(repr_seq_cap).max().unwrap_or(0),
+        VarRepr::Record(fs) => fs.iter().map(|(_, x)| repr_seq_cap(x)).max().unwrap_or(0),
+        VarRepr::Bool
+        | VarRepr::Int { .. }
+        | VarRepr::Enum { .. }
+        | VarRepr::BitSet { .. }
+        | VarRepr::Interned => 0,
+    }
+}
+
+/// The longest sequence inside the constant `v`
+fn value_seq_cap(v: &CanonValue) -> u32 {
+    let len = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    match v.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => 0,
+        Node::Seq(xs) => xs.iter().map(value_seq_cap).fold(len(xs.len()), u32::max),
+        Node::Set(xs) => xs.iter().map(value_seq_cap).max().unwrap_or(0),
+        Node::Rec(fs) => fs.iter().map(|(_, x)| value_seq_cap(x)).max().unwrap_or(0),
+        Node::Fun(kv) => kv
+            .iter()
+            .map(|(k, x)| value_seq_cap(k).max(value_seq_cap(x)))
+            .max()
+            .unwrap_or(0),
+    }
+}
+
 /// Every scalar inside `v`, record field names aside
 fn scalars(v: &CanonValue, out: &mut Vec<CanonValue>) {
     match v.node() {
@@ -204,9 +259,16 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
     }
 }
 
-/// Calls `f` on every operand of every statement of `model`, with whether it stands where a
-/// set member or function key does
-pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(&CoreVal, bool)) {
+/// What a walk over a model's statements meets: a bound expression, or an operand with whether
+/// it stands where a set member or function key does
+pub enum Seen<'a> {
+    Expr(&'a CoreExpr),
+    Val(&'a CoreVal, bool),
+}
+
+/// Calls `f` on every bound expression and every operand of every statement of `model`, with
+/// whether an operand stands where a set member or function key does
+pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(Seen<'_>)) {
     // the results the lists end in are Booleans, never keys or atoms a statement does not
     // name too; a VIEW value is stored, so a constant one needs its atoms
     visit_stmts(&model.init, f);
@@ -222,79 +284,82 @@ pub fn visit_model(model: &CoreModel, f: &mut impl FnMut(&CoreVal, bool)) {
     }
     if let Some((stmts, values)) = &model.view {
         visit_stmts(stmts, f);
-        values.iter().for_each(|v| f(v, false));
+        values.iter().for_each(|v| f(Seen::Val(v, false)));
     }
 }
 
-fn visit_stmts(stmts: &[CoreStmt], f: &mut impl FnMut(&CoreVal, bool)) {
+fn visit_stmts(stmts: &[CoreStmt], f: &mut impl FnMut(Seen<'_>)) {
     for s in stmts {
         match s {
-            CoreStmt::Let { expr, .. } => visit_expr(expr, f),
-            CoreStmt::Check { cond, .. } | CoreStmt::Prune { cond } => f(cond, false),
+            CoreStmt::Let { expr, .. } => {
+                f(Seen::Expr(expr));
+                visit_expr(expr, f);
+            }
+            CoreStmt::Check { cond, .. } | CoreStmt::Prune { cond } => f(Seen::Val(cond, false)),
             CoreStmt::Effect(e) => match e {
                 CoreEffect::Print { value, label } => {
-                    f(value, false);
-                    f(label, false);
+                    f(Seen::Val(value, false));
+                    f(Seen::Val(label, false));
                 }
-                CoreEffect::PrintT { value } => f(value, false),
+                CoreEffect::PrintT { value } => f(Seen::Val(value, false)),
                 CoreEffect::ReadRegister { default, .. } => {
-                    default.iter().for_each(|v| f(v, false))
+                    default.iter().for_each(|v| f(Seen::Val(v, false)))
                 }
-                CoreEffect::WriteRegister { value, .. } => f(value, false),
-                CoreEffect::RandomElement { set, .. } => f(set, false),
+                CoreEffect::WriteRegister { value, .. } => f(Seen::Val(value, false)),
+                CoreEffect::RandomElement { set, .. } => f(Seen::Val(set, false)),
             },
             CoreStmt::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                f(cond, false);
+                f(Seen::Val(cond, false));
                 visit_stmts(then_branch, f);
                 visit_stmts(else_branch, f);
             }
             CoreStmt::Fork { branches } => branches.iter().for_each(|b| visit_stmts(b, f)),
             CoreStmt::Loop { domain, body, .. } => {
-                f(domain, false);
+                f(Seen::Val(domain, false));
                 visit_stmts(body, f);
             }
             CoreStmt::Thunk { body, result, .. } => {
                 visit_stmts(body, f);
-                f(result, false);
+                f(Seen::Val(result, false));
             }
             CoreStmt::Force { .. } => {}
-            CoreStmt::AssignVar { value, .. } => f(value, false),
-            CoreStmt::Emit { copies } => copies.iter().for_each(|v| f(v, false)),
+            CoreStmt::AssignVar { value, .. } => f(Seen::Val(value, false)),
+            CoreStmt::Emit { copies } => copies.iter().for_each(|v| f(Seen::Val(v, false))),
         }
     }
 }
 
-fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(&CoreVal, bool)) {
+fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
     use crate::pipeline::types::CoreBinOp;
     match e {
-        CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(v, false),
+        CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(Seen::Val(v, false)),
         CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
         CoreExpr::Binary(op, a, b) => {
-            f(a, *op == CoreBinOp::In);
-            f(b, *op == CoreBinOp::Apply);
+            f(Seen::Val(a, *op == CoreBinOp::In));
+            f(Seen::Val(b, *op == CoreBinOp::Apply));
         }
         CoreExpr::Select {
             cond,
             then_val,
             else_val,
         } => {
-            f(cond, false);
-            f(then_val, false);
-            f(else_val, false);
+            f(Seen::Val(cond, false));
+            f(Seen::Val(then_val, false));
+            f(Seen::Val(else_val, false));
         }
-        CoreExpr::MakeSet(vs) => vs.iter().for_each(|v| f(v, true)),
-        CoreExpr::MakeSeq(vs) => vs.iter().for_each(|v| f(v, false)),
-        CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(v, false)),
+        CoreExpr::MakeSet(vs) => vs.iter().for_each(|v| f(Seen::Val(v, true))),
+        CoreExpr::MakeSeq(vs) => vs.iter().for_each(|v| f(Seen::Val(v, false))),
+        CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(Seen::Val(v, false))),
         CoreExpr::Except { base, key, value } => {
-            f(base, false);
-            f(key, true);
-            f(value, false);
+            f(Seen::Val(base, false));
+            f(Seen::Val(key, true));
+            f(Seen::Val(value, false));
         }
-        CoreExpr::InternOp { args, .. } => args.iter().for_each(|v| f(v, false)),
+        CoreExpr::InternOp { args, .. } => args.iter().for_each(|v| f(Seen::Val(v, false))),
     }
 }
 
@@ -312,6 +377,9 @@ pub enum Rep {
     Record(Vec<(String, Rep)>),
     /// The keys' mask over the domain kind's universe and the value at each
     Fun(Kind, Box<Rep>),
+    /// A sequence of at most `cap` elements: its length and its elements, every position past
+    /// the length holding the element form's zero, so plain equality is the value's
+    Seq(Box<Rep>, u32),
 }
 
 impl Rep {
@@ -351,6 +419,7 @@ impl Rep {
                 small(k)?;
                 Rep::Fun(k, Box::new(Rep::of(range, u)?))
             }
+            Sort::Seq(e) => Rep::Seq(Box::new(Rep::of(e, u)?), u.seq_cap),
             other => return Err(unsupported(format!("a value of sort {other:?}"))),
         })
     }
@@ -367,6 +436,10 @@ impl Rep {
             Rep::Fun(k, r) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(r.ty(u)), u.values(*k).len() as u64),
+            ]),
+            Rep::Seq(e, cap) => Ty::Tuple(vec![
+                Ty::Int(Int::U64),
+                Ty::Array(Box::new(e.ty(u)), u64::from(*cap)),
             ]),
         }
     }
@@ -390,7 +463,24 @@ impl Rep {
                 StagedVal::u64(0),
                 StagedVal::fill(r.zero(u)?, u.values(*k).len() as u64),
             ]),
+            Rep::Seq(e, cap) => StagedVal::tuple(vec![
+                StagedVal::u64(0),
+                StagedVal::fill(e.zero(u)?, u64::from(*cap)),
+            ]),
         })
+    }
+
+    /// A sequence of the register values `elems`, padded with the element form's zero
+    pub fn seq(e: &Rep, cap: u32, elems: Vec<StagedVal>, u: &Universes) -> BuildResult<StagedVal> {
+        let n = elems.len() as u64;
+        let mut all = elems;
+        while (all.len() as u64) < u64::from(cap) {
+            all.push(e.zero(u)?);
+        }
+        Ok(StagedVal::tuple(vec![
+            StagedVal::u64(n),
+            StagedVal::array(e.ty(u), all)?,
+        ]))
     }
 
     /// The constant `v` in this representation, or none when it has no such form (an
@@ -422,6 +512,19 @@ impl Rep {
                     parts.push(p);
                 }
                 Some(StagedVal::tuple(parts))
+            }
+            (Rep::Seq(e, cap), Node::Seq(xs)) => {
+                if xs.len() > *cap as usize {
+                    return Ok(None);
+                }
+                let mut parts = Vec::with_capacity(xs.len());
+                for x in xs {
+                    let Some(p) = e.konst(x, u)? else {
+                        return Ok(None);
+                    };
+                    parts.push(p);
+                }
+                Some(Rep::seq(e, *cap, parts, u)?)
             }
             (Rep::Record(fs), Node::Rec(xs)) if fs.len() == xs.len() => {
                 let by: BTreeMap<&str, &CanonValue> =
