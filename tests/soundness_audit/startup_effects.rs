@@ -484,15 +484,12 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
 }
 
 /// The compiled search overflows after startup has appended a row. The interpreter
-/// inherits that write and owns the postcondition
+/// inherits that write and owns the postcondition, whose print and write the fallback's
+/// report and output keep: TLC 2026.11.28 (`-workers 1`) prints `"done"` after its search and
+/// before its verdict, exits 0 with 41 distinct states, and leaves `events.csv` with both rows
 #[test]
 fn a_fallback_after_overflow_withholds_the_committed_write() {
-    let dir = tempdir().unwrap();
-    let d = dir.path();
-    write_spec(
-        d,
-        "Once",
-        r#"---- MODULE Once ----
+    let spec = r#"---- MODULE Once ----
 EXTENDS Naturals, TLC, CSV, Json
 VARIABLE x
 ASSUME PrintT("begin") /\ Print("ready", TRUE)
@@ -502,9 +499,21 @@ Init == x = 0
 Next == x < 40 /\ x' = x + 1
 Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")
 ====
-"#,
-        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
-    );
+"#;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    let files = |d: &Path| {
+        assert_eq!(
+            std::fs::read_to_string(d.join("events.csv")).unwrap(),
+            "1\n2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("out.json")).unwrap(),
+            "[1,2]"
+        );
+    };
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    write_spec(d, "Once", spec, cfg);
     let (code, v) = check_in(d, "Once", crate::harness::AUTO_COLD, &["--no-auto-widen"]);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
@@ -515,16 +524,39 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
     );
     assert_eq!(
         v["postcondition"]["printed"],
-        serde_json::json!([r#""done""#])
+        serde_json::json!([r#""done""#]),
+        "{v}"
     );
-    assert_eq!(
-        std::fs::read_to_string(d.join("events.csv")).unwrap(),
-        "1\n2\n"
+    files(d);
+
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    write_spec(d, "Once", spec, cfg);
+    let (tla, cfg) = (d.join("Once.tla"), d.join("Once.cfg"));
+    let out = warpspec(&[
+        "check",
+        arg(&tla),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        crate::harness::AUTO_COLD,
+        "--no-auto-widen",
+    ])
+    .current_dir(d)
+    .output()
+    .expect("run warpspec");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |line: &str| lines.iter().position(|l| *l == line);
+    let done = at(r#""done""#).expect(&text);
+    let verdict = at("Model checking completed. No error has been found.").expect(&text);
+    assert!(done < verdict, "{text}");
+    assert!(
+        text.contains("41 states generated, 41 distinct states found, 0 states left on queue."),
+        "{text}"
     );
-    assert_eq!(
-        std::fs::read_to_string(d.join("out.json")).unwrap(),
-        "[1,2]"
-    );
+    files(d);
 }
 
 /// A refused postcondition cannot publish its prefix or the search's staged graph

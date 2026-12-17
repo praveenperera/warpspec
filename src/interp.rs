@@ -1067,34 +1067,110 @@ fn refusal(message: &str) -> String {
     )
 }
 
-/// What a fallback's check found, in place of what the compiled pipeline left
+/// What a fallback's check found, in place of what the compiled pipeline left. Every field of
+/// the attempt is named, so a new one fails to compile until it says whose it is
 fn adopt(report: &mut Draft, tried: Draft) {
-    report.spec = tried.spec;
-    report.cfg = tried.cfg;
-    report.backend = tried.backend;
-    report.cpu_backend = tried.cpu_backend;
-    report.threads = tried.threads;
+    let Draft {
+        pending_writes,
+        // the check stages its own finalizer writes once the attempt it adopts returns
+        finalizer_writes: _,
+        diagnostic_prints,
+        finalized_output,
+        // the command line's, which no attempt changes
+        spec_arg: _,
+        spec,
+        cfg,
+        backend,
+        cpu_backend,
+        threads,
+        // the interpreter runs on no device
+        device: _,
+        // the command line's, which no attempt changes
+        mode: _,
+        simulation,
+        notes,
+        // the loader's, which no attempt changes
+        pcal_warnings: _,
+        prints,
+        startup_prints,
+        // the compiled pipeline's own account of why it ran where it did
+        gpu_ineligible: _,
+        // the compiled model's
+        model_summary: _,
+        // the compiled model's
+        cache: _,
+        timings,
+        // the compiled runner's
+        runner_log: _,
+        // the compiled runner's
+        runner: _,
+        trace,
+        // the compiled runner's private recovery path, which the fallback took already
+        verification_trace: _,
+        lasso_trace,
+        trace_text,
+        trace_bare_end,
+        view_error,
+        rebuild,
+        then_deadlocked,
+        // the command line's, which no attempt changes
+        continue_search: _,
+        // only a compiled `--dfid` search counts it
+        stopped_dfid: _,
+        stopped_bfs,
+        init_diagnostic,
+        diagnostics,
+        alias,
+        tier0,
+        // the check writes these after the attempt it adopts returns
+        trace_dumps: _,
+        postcondition,
+        interpreted_finalizers,
+        // the check replays `_POSSIBLE` after the attempt it adopts returns
+        possible_stop: _,
+        possible_registers,
+        symmetry_liveness,
+        // the compiled generation's, which the layout widens by
+        overflow_sites: _,
+        // the compiled search's, which the layout widens by
+        level_overflow: _,
+        // the compiled generation's
+        no_next_action: _,
+        // set once the check is done
+        auto_widen: _,
+    } = tried;
+    report.pending_writes = pending_writes;
+    report.diagnostic_prints = diagnostic_prints;
+    report.finalized_output = finalized_output;
+    report.spec = spec;
+    report.cfg = cfg;
+    report.backend = backend;
+    report.cpu_backend = cpu_backend;
+    report.threads = threads;
     report.device = None;
-    report.prints = tried.prints;
-    report.diagnostic_prints = tried.diagnostic_prints;
-    report.finalized_output = tried.finalized_output;
-    report.pending_writes = tried.pending_writes;
-    report.startup_prints = tried.startup_prints;
-    report.trace = tried.trace;
-    report.lasso_trace = tried.lasso_trace;
-    report.trace_text = tried.trace_text;
-    report.rebuild = tried.rebuild;
-    report.then_deadlocked = tried.then_deadlocked;
-    report.stopped_bfs = tried.stopped_bfs;
-    report.init_diagnostic = tried.init_diagnostic;
-    report.timings.run_s = tried.timings.run_s;
-    report.timings.search_s = tried.timings.search_s;
-    report.diagnostics = tried.diagnostics;
-    report.possible_registers = tried.possible_registers;
-    report.symmetry_liveness = tried.symmetry_liveness;
-    report.simulation = tried.simulation;
-    report.notes.extend(tried.notes);
-    report.tier0 = tried.tier0;
+    report.simulation = simulation;
+    report.notes.extend(notes);
+    report.prints = prints;
+    report.startup_prints = startup_prints;
+    // the compiled pipeline's generation and build still took their time
+    report.timings.run_s = timings.run_s;
+    report.timings.search_s = timings.search_s;
+    report.trace = trace;
+    report.lasso_trace = lasso_trace;
+    report.trace_text = trace_text;
+    report.trace_bare_end = trace_bare_end;
+    report.view_error = view_error;
+    report.rebuild = rebuild;
+    report.then_deadlocked = then_deadlocked;
+    report.stopped_bfs = stopped_bfs;
+    report.init_diagnostic = init_diagnostic;
+    report.diagnostics = diagnostics;
+    report.alias = alias;
+    report.tier0 = tier0;
+    report.postcondition = postcondition;
+    report.interpreted_finalizers = interpreted_finalizers;
+    report.possible_registers = possible_registers;
+    report.symmetry_liveness = symmetry_liveness;
 }
 
 /// What an interpreter attempt found that depends on its verdict. The report takes it only
