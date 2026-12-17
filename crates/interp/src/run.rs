@@ -95,8 +95,8 @@ use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, conclude,
-    search_started, settle,
+    Ending, Finalizing, Found, Limits, Report, Stop, UnderSymmetry, Verdict, after_startup,
+    conclude, search_started, settle,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -406,10 +406,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     }
 
     /// Proof that no finalizer of this run makes the lookup `K`, where none does: what the
-    /// ALIAS and the POSTCONDITIONs reach, and the Init, Next and constraints the trace
-    /// recovery before them evaluates, through every operator, reference and wrapper. A name
-    /// the cfg gives that defines nothing, or a built-in the call graph cannot follow, proves
-    /// nothing
+    /// ALIAS, the `_POSSIBLE` checks and the POSTCONDITIONs reach, and what the trace recovery
+    /// before them evaluates ([`warpspec_sema::plan::CheckPlan::recovery_reads`]), through every operator,
+    /// reference and wrapper. A name the cfg gives that defines nothing, or a built-in the
+    /// call graph cannot follow, proves nothing
     pub fn prove_unused<K: LookupKind>(&self) -> Option<UnusedProof<'run, K>> {
         let prog = self.prog;
         let plan = &prog.plan;
@@ -417,7 +417,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             brand: PhantomData,
             kind: PhantomData,
         };
-        if plan.alias.is_none() && plan.postconditions.is_empty() {
+        if !prog.finalizes {
             return Some(proof);
         }
         let makes = |e: &Expr| match &e.kind {
@@ -430,12 +430,14 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let mut roots = Vec::new();
         for root in plan.alias.iter().chain(&plan.postconditions) {
             // a name the cfg gives that defines nothing proves nothing
-            roots.push(&prog.hir.ops[root.op?].body);
+            roots.push(&prog.hir.ops[root.op()?].body);
         }
-        roots.extend(plan.init.iter());
-        roots.push(&plan.next);
-        roots.extend(&plan.constraints);
-        roots.extend(&plan.action_constraints);
+        roots.extend(
+            prog.possible_checks
+                .iter()
+                .map(|p| &prog.hir.ops[p.check].body),
+        );
+        roots.extend(plan.recovery_reads());
         roots
             .into_iter()
             .all(|e| !expr_reaches_pred(e, &hit, &makes))
@@ -445,15 +447,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         let prog = self.prog;
-        let finalizes = prog.plan.alias.is_some() || !prog.plan.postconditions.is_empty();
-        if prog.continue_search && finalizes {
-            return Err(Stop::Unsupported(
-                "an ALIAS or POSTCONDITION after a search that continues past its failures".into(),
-            ));
-        }
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
-        let finalizing = Finalizers::of(&self.m)?.map(Finalizing::new);
+        let finalizing = Finalizers::of(prog).map(Finalizing::new);
         let r = search_started(
             &self.m,
             prog,
@@ -463,7 +459,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             |_, _| |_| {},
             finalizing,
         );
-        let (found, ending) = r.map_err(|e| settle(&self.m, &self.limits, e))?;
+        let (found, ending) =
+            r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {

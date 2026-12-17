@@ -4,7 +4,7 @@ use warpspec_abi::effect_gate::{
     AfterSearch, EffectEvent, EffectGate, FirstOwner, LiveStartup, ProcessPermit, StartupHandle,
     WorldWritePermit,
 };
-use warpspec_interp::{EffectObserver, LiveEffects, StartupWrite};
+use warpspec_interp::{EffectObserver, LiveEffects, ProcessGrant, StartupWrite};
 
 #[derive(Debug)]
 struct Startup {
@@ -23,7 +23,11 @@ impl EffectObserver for Startup {
         apply(gate.authorize_write(start).unwrap());
         Ok(())
     }
-    fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
+    fn process(
+        &self,
+        _: ProcessGrant,
+        launch: &mut dyn FnMut(ProcessPermit<'_>),
+    ) -> Result<(), String> {
         let (gate, start) = &mut *self.state.lock().unwrap();
         launch(gate.authorize_process(start).unwrap());
         Ok(())

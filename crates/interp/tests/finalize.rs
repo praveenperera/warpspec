@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use warpspec_abi::RaisedKind;
+use warpspec_abi::finalization::{CheckKind, Disposition, OutputEvent, ResolutionFailure};
 use warpspec_interp::{
     FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
     Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -22,6 +23,11 @@ impl Drop for Dir {
 /// The module `name` with `body` after its one variable `x`, checked under `cfg` through the
 /// typed run, recorded, to its final report
 fn check(name: &str, body: &str, cfg: &str) -> Result<FinalReport, Stop> {
+    check_on(name, body, cfg, 1)
+}
+
+/// [`check`] on `workers` of TLC's workers
+fn check_on(name: &str, body: &str, cfg: &str, workers: u32) -> Result<FinalReport, Stop> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_interp_finalize_{}_{name}",
         std::process::id()
@@ -44,7 +50,10 @@ fn check(name: &str, body: &str, cfg: &str) -> Result<FinalReport, Stop> {
         RunConfig {
             grant: Recorded::default(),
             limits: Limits::default(),
-            options: Options::default(),
+            options: Options {
+                workers,
+                ..Options::default()
+            },
         },
         |outcome| match outcome {
             StartupOutcome::Ready(run) => {
@@ -67,9 +76,44 @@ fn rows(r: &FinalReport) -> Vec<&str> {
         .collect()
 }
 
-/// Each print as TLC writes it on one line
+/// Each print as TLC writes it on one line: the search's, then the finalizers'
 fn prints(r: &FinalReport) -> Vec<String> {
-    r.report.prints.iter().map(|p| p.join("  ")).collect()
+    let finalized = r
+        .finalized
+        .transcript
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            OutputEvent::Print(p) => Some(p),
+            OutputEvent::Header
+            | OutputEvent::Row
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => None,
+        });
+    r.report
+        .prints
+        .iter()
+        .chain(finalized)
+        .map(|p| p.join("  "))
+        .collect()
+}
+
+/// The finalizers' transcript, a print as `P:` and its line, a row as `Row`
+fn transcript(r: &FinalReport) -> Vec<String> {
+    r.finalized
+        .transcript
+        .events()
+        .iter()
+        .map(|e| match e {
+            OutputEvent::Print(p) => format!("P:{}", p.join("  ")),
+            OutputEvent::Header => "Header".into(),
+            OutputEvent::Row => "Row".into(),
+            OutputEvent::Interrupted => "Interrupted".into(),
+            OutputEvent::Checking => "Checking".into(),
+            OutputEvent::Checked => "Checked".into(),
+        })
+        .collect()
 }
 
 /// Each POSTCONDITION TLC evaluated, by name, with what it came to
@@ -79,6 +123,22 @@ fn ran(r: &FinalReport) -> Vec<(&str, &PostconditionHeld)> {
             .iter()
             .map(|o| (o.name.as_str(), &o.held))
             .collect(),
+        other => panic!("no POSTCONDITION ran: {other:?}"),
+    }
+}
+
+/// Why the interpreter refused `name`, the last POSTCONDITION it evaluated, which leaves the
+/// check with no answer
+fn refused<'a>(p: &'a Postconditions, name: &str) -> &'a str {
+    match p {
+        Postconditions::Ran { outcomes } => match outcomes.last() {
+            Some(PostconditionOutcome {
+                name: n,
+                held: PostconditionHeld::Refused(why),
+                ..
+            }) if n == name => why,
+            other => panic!("expected {name} refused, got {other:?}"),
+        },
         other => panic!("no POSTCONDITION ran: {other:?}"),
     }
 }
@@ -220,16 +280,25 @@ fn the_witness_pass_evaluates_the_alias_again_after_the_display() {
             "<<[n |-> 0], [n |-> 1]>>"
         ]
     );
-    // TLC prints each state right after its ALIAS printed
-    let before: Vec<usize> = r
-        .finalized
-        .alias
-        .as_ref()
-        .expect("rows")
-        .iter()
-        .map(|row| row.prints_before)
-        .collect();
-    assert_eq!(before, [1, 2]);
+    // TLC prints each state right after its ALIAS printed, then the worker's walk evaluates
+    // the ALIAS again before the POSTCONDITION
+    assert_eq!(
+        transcript(&r),
+        [
+            "Header",
+            "P:\"A\"  0",
+            "Row",
+            "P:\"A\"  1",
+            "Row",
+            "P:\"A\"  0",
+            "P:\"A\"  1",
+            "Checking",
+            "P:<<[n |-> 0], [n |-> 1]>>",
+            "Checked"
+        ]
+    );
+    // and the run's own prints hold only the search's
+    assert!(r.report.prints.is_empty());
     assert_eq!(rows(&r), ["n = 0", "n = 1"]);
 }
 
@@ -264,11 +333,11 @@ fn a_false_postcondition_stops_the_chain() {
         r.finalized.postconditions,
         Postconditions::Ran {
             outcomes: vec![PostconditionOutcome {
+                kind: CheckKind::Postcondition,
                 name: "Post".into(),
                 at: "line 7, col 9 to line 7, col 52 of module PPost".into(),
                 held: PostconditionHeld::False,
             }],
-            prints: 1,
         }
     );
 }
@@ -301,7 +370,14 @@ fn a_constant_postcondition_is_refused_as_tlc_refuses_it() {
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .expect("a report");
-    assert_eq!(ran(&r), [("Post", &PostconditionHeld::Constant)]);
+    assert_eq!(
+        r.finalized.postconditions,
+        Postconditions::Unresolved {
+            name: "Post".into(),
+            failure: ResolutionFailure::Constant,
+            disposition: Disposition::Exit255,
+        }
+    );
 }
 
 #[test]
@@ -334,9 +410,25 @@ fn tlc_spec(spec: &str, cfg: &str, workers: u32) -> Result<warpspec_interp::Repo
     )
 }
 
-/// What PrintT printed, one value a line
+/// What PrintT printed, one value a line: the search's, then the finalizers'
 fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
-    r.prints.iter().map(|p| p[0].as_str()).collect()
+    let finalized = r
+        .finalized
+        .iter()
+        .flat_map(|f| f.transcript.events())
+        .filter_map(|e| match e {
+            OutputEvent::Print(p) => Some(p),
+            OutputEvent::Header
+            | OutputEvent::Row
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => None,
+        });
+    r.prints
+        .iter()
+        .chain(finalized)
+        .map(|p| p[0].as_str())
+        .collect()
 }
 
 /// `TLCGet("all:named")` in a POSTCONDITION gives each named register a tuple of its value on
@@ -362,13 +454,309 @@ fn all_named_reads_each_workers_register_as_tlc_does() {
         [r#"("s:demo" :> <<17>> @@ "s:step" :> <<0>>)"#]
     );
     // and depends on which of several workers took the step
-    match tlc_spec("PostNamed", "PostNamedSearch", 2) {
-        Err(Stop::Unsupported(m)) => {
-            assert!(
-                m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION"),
-                "{m}"
-            )
-        }
-        other => panic!("expected a refusal, got {other:?}"),
+    let r = tlc_spec("PostNamed", "PostNamedSearch", 2).expect("a report");
+    assert_eq!(r.verdict, Verdict::Passed);
+    let f = r.finalized.as_ref().expect("finalized");
+    let m = refused(&f.postconditions, "Show");
+    assert!(
+        m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION"),
+        "{m}"
+    );
+}
+
+/// A passing check never looks its ALIAS up, so a name that defines nothing or a definition
+/// with parameters passes (TLC's `PassMissingAlias` and `PassParamAlias`: exit 0)
+#[test]
+fn a_passing_check_never_looks_its_alias_up() {
+    for (name, cfg) in [
+        ("PassMissingAlias", "INIT Init\nNEXT Next\nALIAS Missing\n"),
+        ("PassParamAlias", "INIT Init\nNEXT Next\nALIAS A\n"),
+    ] {
+        let r = check(
+            name,
+            "Init == x = 0\nNext == UNCHANGED x\nA(p) == [x |-> x]",
+            cfg,
+        )
+        .expect("a report");
+        assert_eq!(r.report.verdict, Verdict::Passed, "{name}");
+        assert_eq!(r.finalized.alias, None, "{name}");
     }
+}
+
+/// A constant-level POSTCONDITION whose fold at startup raised stays a definition, which TLC
+/// evaluates and reports failing (`FailingConstPost`: exit 10), even after a worker's failure
+/// (`FailingConstPostW`: the error, then exit 12)
+#[test]
+fn a_postcondition_whose_fold_raised_is_evaluated() {
+    let failed = PostconditionHeld::Failed {
+        message: "The second argument of \\div is 0.".into(),
+        raised: RaisedKind::Module,
+    };
+    let r = check(
+        "FailingConstPost",
+        "Init == x = 0\nNext == UNCHANGED x\nPost == 1 \\div 0 = 0",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(r.report.verdict, Verdict::Passed);
+    assert_eq!(ran(&r), [("Post", &failed)]);
+    let r = check(
+        "FailingConstPostW",
+        "Init == x = 0\nNext == x' = x + 1\nInv == x < 2\nPost == 1 \\div 0 = 0",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        r.report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(ran(&r), [("Post", &failed)]);
+}
+
+/// An ALIAS TLC cannot resolve or evaluate on a state shows the state with the error in an
+/// `_ALIASEvalError` field, and the counterexample keeps that record (`ConstAlias`,
+/// `FailMissingAlias`, `FailingConstAlias`)
+#[test]
+fn an_alias_that_fails_shows_its_error_beside_the_state() {
+    const BODY: &str = "Init == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 0";
+    let cfg = |alias: &str| format!("INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS {alias}\n");
+    let shown = |error: &str| {
+        [0, 1]
+            .map(|x| format!("/\\ x = {x}\n/\\ _ALIASEvalError = \"{error}\""))
+            .to_vec()
+    };
+    let r = check(
+        "ConstAlias",
+        &format!(
+            "{BODY}\nA == [z |-> 1, a |-> 2]\n\
+             Post == ToTrace(CounterExample)[1] = [z |-> 1, a |-> 2]"
+        ),
+        &format!("{}POSTCONDITION Post\n", cfg("A")),
+    )
+    .expect("a report");
+    assert_eq!(rows(&r), shown("The alias A cannot be a constant."));
+    assert_eq!(ran(&r), [("Post", &PostconditionHeld::False)]);
+    let r = check("FailMissingAlias", BODY, &cfg("Missing")).expect("a report");
+    assert_eq!(
+        rows(&r),
+        shown(
+            "The alias Missing specified in the configuration file\\nis not defined in the \
+             specification."
+        )
+    );
+    let r = check(
+        "FailingConstAlias",
+        &format!("{BODY}\nA == [z |-> 1 \\div 0]"),
+        &cfg("A"),
+    )
+    .expect("a report");
+    assert_eq!(rows(&r), shown("The second argument of \\\\div is 0."));
+}
+
+/// A POSTCONDITION TLC cannot resolve ends the check as the thread running it decides: the
+/// main thread after a clean finish exits 255 (`PassMissingPost`), after an initial state's
+/// failure 151 (`InitConstPost`), a liveness thread exits 1 (`LassoConstPost`), and a
+/// failing worker swallows it (`WorkerConstPost`, `DeadConstPost`)
+#[test]
+fn an_unresolved_postcondition_ends_as_its_thread_decides() {
+    let unresolved = |r: &FinalReport| match &r.finalized.postconditions {
+        Postconditions::Unresolved {
+            failure,
+            disposition,
+            ..
+        } => (*failure, *disposition),
+        other => panic!("an unresolved POSTCONDITION, not {other:?}"),
+    };
+    let r = check(
+        "PassMissingPost",
+        "Init == x = 0\nNext == UNCHANGED x",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Missing\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        unresolved(&r),
+        (ResolutionFailure::Undefined, Disposition::Exit255)
+    );
+    let r = check(
+        "InitConstPost",
+        "Init == x = 0\nNext == x' = x\nInv == x # 0\nPost == TRUE",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        unresolved(&r),
+        (ResolutionFailure::Constant, Disposition::Exit151)
+    );
+    let r = check(
+        "LassoConstPost",
+        "Init == x = 0\nNext == x' = x\nLive == <>(x = 1)\nPost == TRUE",
+        "INIT Init\nNEXT Next\nPROPERTY Live\nPOSTCONDITION Post\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        unresolved(&r),
+        (ResolutionFailure::Constant, Disposition::Exit1)
+    );
+    for (name, cfg) in [
+        (
+            "WorkerConstPost",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+        ),
+        (
+            "DeadConstPost",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        ),
+    ] {
+        let r = check(
+            name,
+            "Init == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == x < 2\nPost == TRUE",
+            cfg,
+        )
+        .expect("a report");
+        assert_eq!(
+            unresolved(&r),
+            (ResolutionFailure::Constant, Disposition::Swallow),
+            "{name}"
+        );
+    }
+}
+
+/// A Next error on a state that generated no successor yet is checked for a deadlock too, and
+/// the failing worker runs the POSTCONDITIONs (`NextErrDeadPost` prints from one), so it looks
+/// a missing one up and swallows the error, printing nothing (`NextErrMissingPost`: exit 255
+/// for the Next error alone)
+#[test]
+fn a_next_error_swallows_a_missing_postcondition() {
+    let r = check(
+        "NextErrMissingPost",
+        "Init == x = 0\nNext == x' = 1 \\div x\nA == [x |-> x]",
+        "INIT Init\nNEXT Next\nALIAS A\nPOSTCONDITION Missing\n",
+    )
+    .expect("a report");
+    assert!(
+        matches!(r.report.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.report.verdict
+    );
+    assert_eq!(
+        r.finalized.postconditions,
+        Postconditions::Unresolved {
+            name: "Missing".into(),
+            failure: ResolutionFailure::Undefined,
+            disposition: Disposition::Swallow,
+        }
+    );
+}
+
+/// A POSTCONDITION's `TLCSet` writes the copies of the thread that runs it: every worker's
+/// from the main thread after an initial failure (TLC's `PostNamedInit2`, two workers:
+/// `<<20, 20>>`), only the failing worker's from that worker (TLC's `PostNamedAssume`, two
+/// workers: `<<20, 10>>`, which worker failed being the race's to decide)
+#[test]
+fn a_postconditions_register_write_lands_where_its_thread_writes() {
+    let post = "Post == TLCSet(\"s:a\", 20) /\\ PrintT(TLCGet(\"all:named\")) /\\ \
+                TLCGet(\"all:named\")[\"s:a\"] = <<20, 20>>";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
+    let init = format!(
+        "Init == x = 0 /\\ TLCSet(\"s:a\", 10)\nNext == x = 0 /\\ x' = 1\nInv == x = 1\n{post}"
+    );
+    let r = check_on("PostNamedInit2", &init, cfg, 2).expect("a report");
+    assert_eq!(
+        r.report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(prints(&r), [r#"("s:a" :> <<20, 20>>)"#]);
+    assert_eq!(ran(&r), held(&["Post"]));
+    let assume = format!(
+        "ASSUME TLCSet(\"s:a\", 10)\nInit == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 0\n{post}"
+    );
+    // on one worker the failing worker's copy is the only one
+    let r = check_on("PostNamedAssume1", &assume, cfg, 1).expect("a report");
+    assert_eq!(prints(&r), [r#"("s:a" :> <<20>>)"#]);
+    let r = check_on("PostNamedAssume", &assume, cfg, 2).expect("a report");
+    let m = refused(&r.finalized.postconditions, "Post");
+    assert!(
+        m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION: the POSTCONDITION wrote s:a"),
+        "{m}"
+    );
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
+}
+
+/// The totals a worker's POSTCONDITION reads are TLC's only on one worker: on more, the
+/// other workers race on (TLC's `ParStopStats`: `<<"STATS", 5100, 4900>>` on one worker,
+/// 6174 and 8033 generated on four)
+#[test]
+fn a_workers_postcondition_reads_totals_only_on_one_worker() {
+    let body = "Init == x \\in 1..5000\n\
+                Next == x' = IF x = 100 THEN 9999 ELSE x + 1\n\
+                Inv == x # 9999\n\
+                Post == PrintT(<<\"STATS\", TLCGet(\"stats\").generated, TLCGet(\"stats\").queue>>)";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
+    let r = check_on("ParStopStats", body, cfg, 1).expect("a report");
+    assert_eq!(prints(&r), [r#"<<"STATS", 5100, 4900>>"#]);
+    let r = check_on("ParStopStats4", body, cfg, 4).expect("a report");
+    let m = refused(&r.finalized.postconditions, "Post");
+    assert!(m.contains("TLCGet(\"stats\").generated"), "{m}");
+    assert!(prints(&r).is_empty(), "{:?}", prints(&r));
+}
+
+/// Inside ENABLED an ALIAS reads the next state's level as 1, as the search does (TLC's
+/// `AliasEnabledLevel`: `en = TRUE`, `en2 = FALSE` on every state)
+#[test]
+fn enabled_in_an_alias_reads_the_next_level_as_one() {
+    let r = check(
+        "AliasEnabledLevel",
+        "Init == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 2\n\
+         A == [x |-> x, lvl |-> TLCGet(\"level\"), \
+         en |-> ENABLED (Next /\\ TLCGet(\"level\")' = 1), \
+         en2 |-> ENABLED (Next /\\ TLCGet(\"level\")' = TLCGet(\"level\") + 1)]",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        rows(&r),
+        (1..=3)
+            .map(|k| format!(
+                "/\\ x = {}\n/\\ lvl = {k}\n/\\ en = TRUE\n/\\ en2 = FALSE",
+                k - 1
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// TLC's liveness printer evaluates the ALIAS on every state of the lasso, printing what it
+/// prints, before its error and the states
+#[test]
+fn a_lasso_evaluates_every_alias_before_its_error() {
+    let r = check(
+        "LassoAliasPrint",
+        "Init == x = 0\nNext == x' = (x + 1) % 3\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+         Prop == <>(x = 9)\nShow == [x |-> x, p |-> Print(<<\"alias\", x>>, TRUE)]",
+        "SPECIFICATION Spec\nALIAS Show\nPROPERTY Prop\n",
+    )
+    .expect("a report");
+    assert_eq!(
+        transcript(&r),
+        [
+            "P:<<\"alias\", 0>>  TRUE",
+            "P:<<\"alias\", 1>>  TRUE",
+            "P:<<\"alias\", 2>>  TRUE",
+            "Header",
+            "Row",
+            "Row",
+            "Row"
+        ]
+    );
+    assert_eq!(
+        rows(&r),
+        [
+            "/\\ x = 0\n/\\ p = TRUE",
+            "/\\ x = 1\n/\\ p = TRUE",
+            "/\\ x = 2\n/\\ p = TRUE"
+        ]
+    );
 }

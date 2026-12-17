@@ -21,6 +21,8 @@
 - CPU, JIT, PTX and Metal checks now use the same rules to recover counterexamples. If a check cannot confirm TLC's trace, it stops without a verdict. A stopped JSON report no longer presents a partial search as a result.
 - With `--continue`, checks now report invariant violations in discovery order and stop at the first deadlock or error in TLC's order. Counts, `ALIAS` traces and `POSTCONDITION` values reflect that point. The JSON field `invariants_before_stop` lists earlier violations.
 - The interpreter replaces a state dump only after a successful write. Simulation checks assumptions and generates traces even when a temporal property simplifies to true.
+- `CounterExample` in a `POSTCONDITION` now includes each action's name and location, and `console |-> FALSE` after an evaluation error, as in TLC. A `POSTCONDITION` after an incomplete `Init` stops the check without a verdict. When the interpreter cannot evaluate a `POSTCONDITION`, it keeps the lines startup printed and reports that postcondition as refused.
+- File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories. Long `Print` and `PrintT` lines wrap at 80 columns in postconditions and at startup on compiled backends, as TLC wraps them.
 
 ### Other fixes and tools
 

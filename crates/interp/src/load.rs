@@ -45,7 +45,8 @@ use warpspec_sema::hir::{
     Ops, VarId,
 };
 use warpspec_sema::plan::{
-    CfgOp, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep, SubstituteFailure,
+    CfgOp, CfgTarget, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep,
+    SubstituteFailure,
 };
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
@@ -190,6 +191,9 @@ pub struct FrozenProgram {
     /// Where each POSTCONDITION's definition is written, in the cfg's order, as TLC names it in
     /// its errors; none where the cfg names no definition
     pub(crate) postcondition_locations: Vec<Option<String>>,
+    /// The `_POSSIBLE` checks TLC evaluates before the POSTCONDITIONs, none where the cfg
+    /// names no `_POSSIBLE` predicate
+    pub(crate) possible_checks: Option<PossibleChecks>,
     /// Source names of `CallLocal` / `Local` sites reachable from `PropPart::Opaque` (operator
     /// parameter names as TLC's `processConfigProps` threads them), keyed by the node's [`ExprId`]
     pub(crate) prop_call_names: HashMap<ExprId, String>,
@@ -2284,6 +2288,25 @@ impl<'a> Loader<'a> {
     }
 
     /// The definition the cfg names `n`, which is never another module's LOCAL one
+    /// What the name `n` a cfg finalizer field gives stands for, as TLC's lookup finds it
+    fn cfg_target(&self, n: &str) -> CfgTarget {
+        if let Some((id, d)) = self.cfg_def(n) {
+            return match d.params.is_empty() {
+                true => CfgTarget::Definition(id),
+                false => CfgTarget::Parameterized,
+            };
+        }
+        let known = self.hidden.contains(n)
+            || self.consts.contains_key(n)
+            || self.ambiguous.contains_key(n)
+            || self.replace.contains_key(n)
+            || self.var_names.iter().any(|v| v == n);
+        match known {
+            true => CfgTarget::Unclassified,
+            false => CfgTarget::Undefined,
+        }
+    }
+
     fn cfg_def(&self, n: &str) -> Option<(OpId, &Arc<Def>)> {
         if self.hidden.contains(n) {
             return None;
@@ -3713,7 +3736,8 @@ impl<'a> Loader<'a> {
         }
         let user_constraints = constraints.len();
         let user_action_constraints = action_constraints.len();
-        self.possible(cfg, &levels, &mut constraints, &mut action_constraints)?;
+        let possible_checks =
+            self.possible(cfg, &levels, &mut constraints, &mut action_constraints)?;
         let view = cfg
             .view
             .as_ref()
@@ -3822,17 +3846,14 @@ impl<'a> Loader<'a> {
         // reports the alias error in `_ALIASEvalError` on each state (handled by the ALIAS pass).
         let cfg_op = |n: &cfg::Name| CfgOp {
             name: n.as_str().to_string(),
-            op: self
-                .cfg_def(n.as_str())
-                .filter(|(_, d)| d.params.is_empty())
-                .map(|(id, _)| id),
+            target: self.cfg_target(n.as_str()),
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
         let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
         let postcondition_locations = postconditions
             .iter()
             .map(|c| {
-                let (m, n) = self.origins.get(c.op?.index())?;
+                let (m, n) = self.origins.get(c.op()?.index())?;
                 lower::body_location(self.parsed.get(m)?, n)
             })
             .collect();
@@ -3840,7 +3861,8 @@ impl<'a> Loader<'a> {
         let finalizer_roots: Vec<OpId> = alias
             .iter()
             .chain(&postconditions)
-            .filter_map(|c| c.op)
+            .filter_map(CfgOp::op)
+            .chain(possible_checks.as_ref().map(|p| p.check))
             .collect();
         if init.as_ref().is_some_and(|i| level(i) > Level::State) {
             return Err(unsupported(
@@ -4068,16 +4090,21 @@ impl<'a> Loader<'a> {
                 .iter()
                 .chain(&action_constraints)
                 .any(calls_runtime);
-        // the check runs the cfg's ALIAS and POSTCONDITIONs itself, in TLC's order, where its
-        // caller leaves them to it and its search stops at its first failure
-        let finalizes = !finalizer_roots.is_empty()
-            && !opts.continue_search
-            // TLC checks the `_POSSIBLE` predicates before the POSTCONDITIONs, in the caller's
-            // finalizer
-            && cfg.possible.is_empty()
+        // the check runs the cfg's ALIAS, `_POSSIBLE` checks and POSTCONDITIONs itself, in
+        // TLC's order, where its caller leaves them to it and its search stops at its first
+        // failure; a name that defines nothing is still TLC's to look up, as it uses it
+        let named = alias.is_some() || !postconditions.is_empty() || possible_checks.is_some();
+        let finalizes = named
             && match mode {
+                LoadMode::Finalized if opts.continue_search => {
+                    return Err(unsupported(
+                        "an ALIAS or POSTCONDITION after a search that continues past its failures",
+                    ));
+                }
                 LoadMode::Finalized => true,
-                LoadMode::Bfs => opts.finalizers == FinalizerOwner::Interpreter,
+                LoadMode::Bfs => {
+                    !opts.continue_search && opts.finalizers == FinalizerOwner::Interpreter
+                }
                 LoadMode::Simulate { .. } | LoadMode::Conform => false,
             };
         let observe_counterexample = {
@@ -4212,6 +4239,7 @@ impl<'a> Loader<'a> {
             prop_parts,
             prop_locs,
             postcondition_locations,
+            possible_checks,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
             conjuncts,
@@ -4316,16 +4344,17 @@ impl<'a> Loader<'a> {
     /// them: each P, an operator without parameters below temporal level, becomes
     /// `_Track(P, "P")` of TLC's `_Possible` module, which counts where P held in the named
     /// register `"s:_possible"`, appended to the CONSTRAINTs when P is at most a state
-    /// predicate and to the ACTION_CONSTRAINTs otherwise, so it is evaluated where those are
+    /// predicate and to the ACTION_CONSTRAINTs otherwise, so it is evaluated where those are,
+    /// and `_CheckName("P")` is checked once the search ended
     fn possible(
         &self,
         cfg: &Config,
         levels: &[Level],
         constraints: &mut Vec<Expr>,
         action_constraints: &mut Vec<Expr>,
-    ) -> L<()> {
+    ) -> L<Option<PossibleChecks>> {
         if cfg.possible.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // the loader loads `_Possible` beside the root module whenever the cfg names a
         // predicate, so its exported operators must belong to `_Possible` alone; otherwise
@@ -4344,6 +4373,11 @@ impl<'a> Loader<'a> {
             .def_named(POSSIBLE_TRACK)
             .expect("checked in POSSIBLE_EXPORTS")
             .0;
+        let check = self
+            .def_named(POSSIBLE_CHECK)
+            .expect("checked in POSSIBLE_EXPORTS")
+            .0;
+        let mut preds = Vec::with_capacity(cfg.possible.len());
         let root_locals: HashSet<&str> = self
             .modules
             .iter()
@@ -4397,10 +4431,9 @@ impl<'a> Loader<'a> {
                 )));
             }
             let pred = Expr::new(ExprKind::Call(id, Vec::new()));
-            let name = Expr::new(ExprKind::Lit(Literal::Str(
-                self.names.name(&self.interner, &n.name),
-            )));
-            let tracked = Expr::new(ExprKind::Call(track, vec![pred, name]));
+            let literal = self.names.name(&self.interner, &n.name);
+            let name = || Expr::new(ExprKind::Lit(Literal::Str(literal)));
+            let tracked = Expr::new(ExprKind::Call(track, vec![pred, name()]));
             match levels[id.index()] {
                 Level::Constant => {
                     return Err(unsupported(format!(
@@ -4415,8 +4448,17 @@ impl<'a> Loader<'a> {
                     )));
                 }
             }
+            let at = self
+                .origins
+                .get(id.index())
+                .and_then(|(m, d)| lower::body_location(self.parsed.get(m)?, d));
+            preds.push(PossibleCheck {
+                name: n.as_str().to_string(),
+                literal: name(),
+                at,
+            });
         }
-        Ok(())
+        Ok(Some(PossibleChecks { check, preds }))
     }
 
     /// The ordered items (initial predicates and `[][Next]_v`), the next-state action, and the
@@ -5474,9 +5516,32 @@ const POSSIBLE_MODULE: &str = "_Possible";
 /// The operator of [`POSSIBLE_MODULE`] that counts where a predicate held
 const POSSIBLE_TRACK: &str = "_Track";
 
+/// The operator of [`POSSIBLE_MODULE`] that checks a predicate held somewhere
+const POSSIBLE_CHECK: &str = "_CheckName";
+
+/// The cfg's `_POSSIBLE` predicates as TLC checks them once its search ended
+#[derive(Debug)]
+pub(crate) struct PossibleChecks {
+    /// `_Possible!_CheckName`
+    pub(crate) check: OpId,
+    /// Each predicate, in the cfg's order
+    pub(crate) preds: Vec<PossibleCheck>,
+}
+
+/// One `_POSSIBLE` predicate
+#[derive(Debug)]
+pub(crate) struct PossibleCheck {
+    /// Its name as the cfg gives it
+    pub(crate) name: String,
+    /// The string literal of its name that `_Track` and `_CheckName` read
+    pub(crate) literal: Expr,
+    /// Where its definition is written, as TLC names it in its error
+    pub(crate) at: Option<String>,
+}
+
 /// Non-LOCAL operators exported by [`POSSIBLE_MODULE`], which clash in TLC's synthetic module
 /// extending both the root module and `_Possible`
-const POSSIBLE_EXPORTS: [&str; 4] = [POSSIBLE_TRACK, "_Counts", "_CheckName", "_PrintCounts"];
+const POSSIBLE_EXPORTS: [&str; 4] = [POSSIBLE_TRACK, "_Counts", POSSIBLE_CHECK, "_PrintCounts"];
 
 /// Why `e` reaches a part the interpreter does not evaluate (`ExprKind::Unsupported`), directly
 /// or through an operator already marked in `hit`

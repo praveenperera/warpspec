@@ -1,0 +1,21 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at DATE.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+"len"  0
+State 1: <Initial predicate>
+/\ x0 = 0
+/\ len = 0
+
+"len"  0
+State 2: <Next line 5, col 9 to line 5, col 34 of module R>
+/\ x0 = 1
+/\ len = 0
+
+"len"  1
+{<<1, [x0 |-> 0, len |-> 1]>>, <<2, [x |-> 1, _ALIASEvalError |-> "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.TupleValue tlc2.module.TLCExt.getTrace(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel) throws java.io.IOException,\nbut it produced the following error:\nIndex 32767 out of bounds for length 4"]>>}
+2 states generated, 2 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 2.
+Finished in 00s at (DATE)
+Trace exploration spec path: ./R_TTrace_1797490845.tla

@@ -15,6 +15,7 @@ use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
+use warpspec_abi::finalization::SlotWriter;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
 
 /// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
@@ -222,34 +223,40 @@ impl Machine<'_> {
     /// `{[name |-> ..., location |-> [beginLine |-> ..., beginColumn |-> ..., endLine |-> ...,
     /// endColumn |-> ..., module |-> ...]], ...}` as returned by `TLCGet("spec")`.
     fn spec_entries_value(&self, entries: &[crate::load::SpecEntry]) -> R<Value> {
-        let i = &self.prog.interner;
         let budget = self.budget();
         let mut set = Vec::with_capacity(entries.len());
         for e in entries {
-            // the Java builds both records unnormalized, in these orders
-            let loc = Value::insertion_record(
-                vec![
-                    (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
-                    (
-                        i.atom("beginColumn"),
-                        Value::Int(i64::from(e.loc.begin_col)),
-                    ),
-                    (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
-                    (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
-                    (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
-                ],
-                budget,
-            )?;
-            let rec = Value::insertion_record(
-                vec![
-                    (i.atom("name"), Value::Str(i.atom(&e.name))),
-                    (i.atom("location"), loc),
-                ],
-                budget,
-            )?;
-            budget.push(&mut set, rec)?;
+            budget.push(&mut set, self.spec_entry_record(e)?)?;
         }
         Value::set(set, budget, false)
+    }
+
+    /// TLC's `RecordValue(Action)` of an action without parameters, `[name |-> ...,
+    /// location |-> [...]]`, as `TLCGet("spec")` and `CounterExample` hold it
+    pub(crate) fn spec_entry_record(&self, e: &crate::load::SpecEntry) -> R<Value> {
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        // the Java builds both records unnormalized, in these orders
+        let loc = Value::insertion_record(
+            vec![
+                (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
+                (
+                    i.atom("beginColumn"),
+                    Value::Int(i64::from(e.loc.begin_col)),
+                ),
+                (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
+                (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
+                (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
+            ],
+            budget,
+        )?;
+        Value::insertion_record(
+            vec![
+                (i.atom("name"), Value::Str(i.atom(&e.name))),
+                (i.atom("location"), loc),
+            ],
+            budget,
+        )
     }
 
     /// Field `name` of `TLCGet("stats")` in a POSTCONDITION: one of the finished search's totals
@@ -271,13 +278,33 @@ impl Machine<'_> {
         }
     }
 
-    /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on every
-    /// worker, and one the search makes once Init's states were checked lands only on the
-    /// worker that took the step
+    /// The level `TLCGet("level")` reads: the state's, primed the next state's, which
+    /// defaults to `level + 1` and which ENABLED (1) and action composition override. An
+    /// ALIAS runs at the levels of the trace state it shows, and a POSTCONDITION, evaluated
+    /// on no state, reads 0
+    fn frame_level(&self, cx: &Ctx) -> u64 {
+        match &*self.context() {
+            Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
+            Context::Running | Context::Alias(_) => self.level.get(),
+            Context::Postcondition(_) => 0,
+        }
+    }
+
+    /// Notes the write of `v` to the named register `r`: a POSTCONDITION's lands on the
+    /// copies its thread writes, and one the search makes once Init's states were checked
+    /// lands only on the worker that took the step
     fn note_named_write(&self, r: &Register, name: &Atom, v: &Value) {
         match &*self.context() {
-            Context::Postcondition(_) => {
+            Context::Postcondition(last) => {
                 self.post_named.borrow_mut().insert(r.clone(), v.clone());
+                match last.slots.writer() {
+                    SlotWriter::All => {
+                        last.caller_only.borrow_mut().remove(r);
+                    }
+                    SlotWriter::CallerOnly => {
+                        last.caller_only.borrow_mut().insert(r.clone());
+                    }
+                }
             }
             Context::Running
                 if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER =>
@@ -289,8 +316,8 @@ impl Machine<'_> {
     }
 
     /// `TLCGet("all:named")` in a POSTCONDITION: each named register, a tuple of its value on
-    /// each of TLC's workers. The ASSUMEs, Init and a POSTCONDITION set them on every worker,
-    /// and `_POSSIBLE`'s counts are told in the schedule where the first worker took every
+    /// each of TLC's workers. The ASSUMEs, Init and a POSTCONDITION the main thread runs set
+    /// them on every worker, one the failing worker runs sets only that worker's, and `_POSSIBLE`'s counts are told in the schedule where the first worker took every
     /// step, one TLC's workers may run, as the generator reads them. With one worker the
     /// search's own registers are TLC's; with more, any other register the search writes
     /// depends on which worker took the step, so it is refused
@@ -335,8 +362,20 @@ impl Machine<'_> {
                 named.len()
             )));
         }
+        let caller_only = match &*self.context() {
+            Context::Postcondition(last) => last.caller_only.borrow().clone(),
+            Context::Running | Context::Alias(_) => std::collections::HashSet::new(),
+        };
         let mut entries = Vec::with_capacity(named.len());
         for (r, name, explorer) in named {
+            // the failing worker's thread wrote only its own copy, and which of TLC's
+            // workers failed is the race's to decide
+            if workers > 1 && caller_only.contains(r) {
+                return Err(unknown(&format!(
+                    "the POSTCONDITION wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
+                    name = name.as_str()
+                )));
+            }
             let mut values = Vec::with_capacity(workers as usize);
             match post.get(r) {
                 Some(v) => values.extend(std::iter::repeat_n(v.clone(), workers as usize)),
@@ -1005,18 +1044,8 @@ impl<'p> Machine<'p> {
                         Fault::eval(format!("TLCGet({name}) was undefined."))
                     })
                 }
-                // primed, it is the level of the next state (`s1`), which defaults to `level + 1`
-                // and is overridden inside ENABLED (1) and action composition (`\cdot`)
-                // an ALIAS reads the levels of the trace state it shows, and a POSTCONDITION,
-                // evaluated on no state, reads 0
                 Value::Str(s) if s.as_str() == "level" => {
-                    let level = match &*self.context() {
-                        Context::Running if cx.primed => self.next_state_level(),
-                        Context::Running => self.level.get(),
-                        Context::Alias(f) if cx.primed => f.successor_level,
-                        Context::Alias(f) => f.level,
-                        Context::Postcondition(_) => 0,
-                    };
+                    let level = self.frame_level(cx);
                     int(i64::try_from(level).unwrap_or(i64::MAX), || {
                         "the value of TLCGet(\"level\")".to_string()
                     })

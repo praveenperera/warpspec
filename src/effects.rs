@@ -72,8 +72,28 @@ impl warpspec_interp::EffectObserver for CheckEffects {
         Ok(())
     }
 
-    fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
+    fn process(
+        &self,
+        grant: warpspec_interp::ProcessGrant,
+        launch: &mut dyn FnMut(ProcessPermit<'_>),
+    ) -> Result<(), String> {
         let mut state = self.lock();
+        if grant == warpspec_interp::ProcessGrant::Finalizer {
+            // a POSTCONDITION's process runs once the search ended, as a search effect the
+            // gate refuses past a reserved write or before a startup that is evaluated again
+            if state.probe.is_some() {
+                return Err("an effect this speculative interpreter check does not perform".into());
+            }
+            state
+                .accept_interpreter(StartupOutcome::Evaluated)
+                .map_err(|e| e.message)?;
+            let Execution { gate, live, .. } = &mut *state;
+            let Some(RunHandle::Search(search)) = live else {
+                return Err("no interpreter search owns this process".into());
+            };
+            launch(gate.authorize_process(search).map_err(|e| e.to_string())?);
+            return Ok(());
+        }
         let (gate, start, _) = state.world(WorldEffect::ProcessRun)?;
         start
             .observe(gate, Observation::Nondeterministic)
@@ -454,8 +474,7 @@ impl Execution {
         ) = &mut draft.init_diagnostic
         {
             let lines = crate::interp::print_lines(&std::mem::take(prints));
-            draft.diagnostic_lines = lines.len();
-            self.search_prints(&mut draft.prints, lines)?;
+            self.search_prints(&mut draft.diagnostic_prints, lines)?;
         }
         Ok(())
     }

@@ -14,8 +14,8 @@ use warpspec_abi::check_order::{
     CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
 use warpspec_abi::finalization::{
-    self, CheckEnd, ExactTotals, FiniteEnd, FiniteTrace, InitialFailure, Totals, WalkEnd, Witness,
-    WitnessPlan, WorkerFailure, reporting_diameter,
+    self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, SearchCounts, WalkEnd, Witness,
+    WitnessPlan, WorkerFailure,
 };
 use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
@@ -28,7 +28,9 @@ use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
-use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, Values, finish_search};
+use crate::finalize::{
+    Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values, finish_search,
+};
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
@@ -634,6 +636,14 @@ pub enum Stop {
     MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
+    /// The search, its finalizers or their writes need what the interpreter does not
+    /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
+    /// printed it and which is never empty: a refusal after a silent startup is
+    /// [`Stop::Unsupported`]
+    UnsupportedAfterStartup {
+        why: String,
+        startup: Vec<Vec<String>>,
+    },
     /// SANY rejects the spec, with its messages
     Spec(String),
     /// The cfg does not parse, or names what the spec does not define
@@ -666,6 +676,7 @@ impl Stop {
             | Stop::Spec(m)
             | Stop::Config(m)
             | Stop::Memory(m) => m,
+            Stop::UnsupportedAfterStartup { why, .. } => why,
             Stop::TableFull(_) => "table full",
         }
     }
@@ -1004,9 +1015,16 @@ pub(crate) fn conclude<T>(
     }
     let ((verdict, stats, trace, under_symmetry, coverage, dump), after) =
         r.map_err(|e| settle(m, limits, e))?;
-    if !m.pending_writes.borrow().is_empty() && !matches!(verdict, Verdict::Passed) {
-        return Err(Stop::Unsupported(
-            "runtime file writes with a trace that TLC may reconstruct".into(),
+    // the finalizers' writes follow the trace TLC printed, once each
+    let searched = m
+        .pending_writes
+        .borrow()
+        .iter()
+        .any(crate::java::PendingWrite::by_search);
+    if searched && !matches!(verdict, Verdict::Passed) {
+        return Err(after_startup(
+            m,
+            Stop::Unsupported("runtime file writes with a trace that TLC may reconstruct".into()),
         ));
     }
     let regs = m
@@ -1025,7 +1043,7 @@ pub(crate) fn conclude<T>(
     let report = Report {
         pending_writes: m
             .prepare_writes()
-            .map_err(|f| Stop::Unsupported(f.message().into()))?,
+            .map_err(|f| after_startup(m, Stop::Unsupported(f.message().into())))?,
         verdict,
         stats,
         trace,
@@ -1047,6 +1065,23 @@ pub(crate) fn conclude<T>(
     Ok((report, after))
 }
 
+/// The stop for `e`, met once `m`'s startup was done, where a refusal keeps what startup
+/// printed
+pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
+    match e {
+        Stop::Unsupported(why) => {
+            let startup = m.prints.borrow()[..m.startup_prints()].to_vec();
+            // a startup that printed nothing leaves nothing to keep, so the refusal stays
+            // the one shape every caller already reads
+            if startup.is_empty() {
+                return Stop::Unsupported(why);
+            }
+            Stop::UnsupportedAfterStartup { why, startup }
+        }
+        e => e,
+    }
+}
+
 /// The stop a check on `m` under `limits` reports for `e`, whatever caught it
 pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
@@ -1060,7 +1095,11 @@ pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
     // an unseeded RandomElement draw can steer execution onto a branch the compiled pipeline's
     // own independent draw does not take, so do not record a cross-backend dispute there
     match e {
-        Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
+        Stop::Unsupported(_) | Stop::MaybeEval(_) | Stop::UnsupportedAfterStartup { .. }
+            if m.expired() =>
+        {
+            Stop::Limit(limits.passed())
+        }
         Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
         e => e,
     }
@@ -1138,7 +1177,7 @@ fn run_with<'a, F: FnMut(Progress)>(
 ) -> Result<(Found, Option<Finalized>), Stop> {
     let start = Instant::now();
     let finalizers = match prog.finalizes {
-        true => Finalizers::of(m)?,
+        true => Finalizers::of(prog),
         false => None,
     };
     let failed = |verdict, under_symmetry| {
@@ -1173,7 +1212,8 @@ fn run_with<'a, F: FnMut(Progress)>(
         } => return failed(verdict, under_symmetry),
     };
     let finalizing = finalizers.map(Finalizing::new);
-    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)?;
+    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)
+        .map_err(|e| after_startup(m, e))?;
     let finalized = ending
         .map(|ending| finish_search(m, &found.0, &found.1, ending))
         .transpose()?;
@@ -5702,14 +5742,9 @@ impl<'m, 'p> Search<'m, 'p> {
         self.recover_path(path, failure, None, end)
     }
 
-    /// The search's totals as TLC's POSTCONDITIONs read them once it stopped here
-    fn totals(&self) -> Totals {
-        Totals::Exact(ExactTotals::verified(
-            self.stats.generated,
-            self.stats.distinct,
-            self.stats.queue,
-            reporting_diameter(self.m.diameter.get().unwrap_or(1)),
-        ))
+    /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
+    fn stop_counts(&self) -> SearchCounts {
+        crate::finalize::search_counts(self.m, &self.stats)
     }
 
     /// TLC's recovery of the trace `path` to `failure`, a check that ends at `end`. On the
@@ -5728,9 +5763,14 @@ impl<'m, 'p> Search<'m, 'p> {
             .as_ref()
             .filter(|f| f.done.borrow().is_none());
         let fin = finalizing.map(|f| &f.finalizers);
-        let follow = fin.is_some_and(Finalizers::has_postconditions)
+        let follow = fin.is_some_and(Finalizers::has_checks)
             && finalization::finalizers_follow(CheckMode::Bfs, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
+        let actions: Vec<Option<Label>> = path.iter().skip(1).map(|step| step.1.clone()).collect();
+        let steps = TraceSteps {
+            actions: &actions,
+            reported: end.counterexample_on_console(),
+        };
         let initial = matches!(
             (&failure, partial, path),
             (
@@ -5820,7 +5860,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let printed = match printer {
             Some(mut printer) => {
                 if let Some(kind) = plan.printer_failure(first) {
-                    printer.failed(kind)?;
+                    printer.failed(m, kind)?;
                 }
                 made = printer.made();
                 Some(printer.end(m, plan.tlc_evaluates())?)
@@ -5888,10 +5928,10 @@ impl<'m, 'p> Search<'m, 'p> {
                                 )));
                             }
                         };
-                        fin.after_witness(m, rows, end, &states, self.totals())?
+                        fin.after_witness(m, rows, end, (&states, steps), self.stop_counts())?
                     }
                     Witness::NotScheduled(end) => {
-                        fin.after_witness(m, rows, end, &states, self.totals())?
+                        fin.after_witness(m, rows, end, (&states, steps), self.stop_counts())?
                     }
                 };
                 *finalizing.done.borrow_mut() = Some(finalized);
@@ -5901,7 +5941,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let fin = &finalizing.finalizers;
                 let finalized = if initial {
                     let failure = InitialFailure::new(fin.has_alias(), follow);
-                    fin.initial(m, failure, &states[0], self.totals())?
+                    fin.initial(m, failure, &states[0], self.stop_counts())?
                 } else {
                     // an incomplete successor, which TLC's finalizers read nothing of here
                     if let Some(walk) = walk {

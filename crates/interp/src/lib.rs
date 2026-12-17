@@ -64,6 +64,7 @@ use std::path::Path;
 
 use config::AdmittedStack;
 
+pub use capability::ProcessGrant;
 pub use capability::{
     Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
@@ -81,7 +82,8 @@ pub use diag::{
 };
 pub use eval::Draws;
 pub use finalize::{
-    DisplayRow, Finalized, PostconditionHeld, PostconditionOutcome, Postconditions, WitnessOutcome,
+    DisplayRow, Finalized, FinalizerDef, FoldEvidence, PostconditionHeld, PostconditionOutcome,
+    Postconditions, Transcript, WitnessOutcome,
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::{
@@ -99,6 +101,7 @@ pub use snapshot::{CheckerOptions, CompileDecline, CompilerInput, StartupOutput,
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_tlc_value::draw::DrawRecord;
+pub use warpspec_tlc_value::formats::print_text;
 
 /// Values and name ranks a finalizer cannot infer from the specification
 #[derive(Clone, Debug, PartialEq, Eq)]

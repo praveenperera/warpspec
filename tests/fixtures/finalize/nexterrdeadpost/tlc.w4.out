@@ -1,0 +1,23 @@
+Starting... (DATE)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at DATE.
+<<"next", 0>>
+<<"next", 1>>
+Error: The second argument of \div is 0.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+<<"post", 2>>
+<<"next", 0>>
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 5, column 9 to line 5, column 46 in R
+1. Line 5, column 9 to line 5, column 29 in R
+2. Line 5, column 34 to line 5, column 46 in R
+3. Line 5, column 39 to line 5, column 46 in R
+
+
+3 states generated, 2 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+Finished in 00s at (DATE)

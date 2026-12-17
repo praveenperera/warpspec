@@ -471,3 +471,109 @@ mod tests {
         assert_eq!(view(&root.join("Sub/other.json")), FileWas::Missing);
     }
 }
+
+/// A CommunityModules operator that writes the bytes it encodes to a file, as its Java opens
+/// that file and reports what stops it (TLC 2026.11.28 with CommunityModules-deps)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileWriter {
+    /// `Json!JsonSerialize`
+    Json,
+    /// `Json!ndJsonSerialize`
+    NdJson,
+    /// `CBOR!CBORSerialize`
+    Cbor,
+    /// `IOUtils!IOSerialize`
+    IoSerialize,
+    /// `CSV!CSVWrite`
+    CsvWrite,
+    /// `CSV!CSVWriteRecord`
+    CsvWriteRecord,
+}
+
+/// Why a writer's Java cannot open the file it names
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unopened {
+    /// The name is a directory, on disk or made by a write the check holds
+    Directory,
+    /// The directory the name is in is missing, and the writer makes none
+    NoParent,
+}
+
+impl FileWriter {
+    /// Whether it adds its bytes to the end of the file rather than replacing it
+    pub const fn appends(self) -> bool {
+        matches!(self, Self::CsvWrite | Self::CsvWriteRecord)
+    }
+
+    /// Whether it makes the directories its path names; `IOUtils.ioSerialize` opens a
+    /// `FileOutputStream` and the CSV writers call `Files.write`, which make none
+    pub const fn creates_parents(self) -> bool {
+        match self {
+            Self::Json | Self::NdJson | Self::Cbor => true,
+            Self::IoSerialize | Self::CsvWrite | Self::CsvWriteRecord => false,
+        }
+    }
+
+    /// The error TLC evaluates the operator to when Java cannot open `shown`, the path as the
+    /// spec spells it
+    pub fn unopened(self, shown: &str, why: Unopened) -> String {
+        const STRING: &str = "tlc2.value.impl.StringValue";
+        const VALUE: &str = "tlc2.value.impl.Value";
+        const THROWS: &str = "throws java.io.IOException";
+        let (method, detail) = match (self, why) {
+            (Self::Cbor, Unopened::Directory) => {
+                return format!(
+                    "CBORSerialize could not write {shown}: java.nio.file.FileSystemException: {shown}: Is a directory."
+                );
+            }
+            (Self::Json | Self::NdJson | Self::Cbor, Unopened::NoParent) => {
+                unreachable!("{self:?} makes the directories its path names")
+            }
+            (Self::Json, Unopened::Directory) => (
+                format!(
+                    "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize({STRING},{VALUE}) {THROWS}"
+                ),
+                format!("{shown} (Is a directory)"),
+            ),
+            (Self::NdJson, Unopened::Directory) => (
+                format!(
+                    "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.ndSerialize({STRING},{VALUE}) {THROWS}"
+                ),
+                format!("{shown} (Is a directory)"),
+            ),
+            (Self::IoSerialize, why) => (
+                format!(
+                    "public static final tlc2.value.IValue tlc2.overrides.IOUtils.ioSerialize(tlc2.value.IValue,{STRING},tlc2.value.impl.BoolValue) {THROWS}"
+                ),
+                match why {
+                    Unopened::Directory => format!("{shown} (Is a directory)"),
+                    Unopened::NoParent => format!("{shown} (No such file or directory)"),
+                },
+            ),
+            (Self::CsvWrite, why) => (
+                format!(
+                    "public static {VALUE} tlc2.overrides.CSV.write({STRING},{VALUE},{STRING}) {THROWS}"
+                ),
+                csv_unopened(shown, why),
+            ),
+            (Self::CsvWriteRecord, why) => (
+                format!(
+                    "public static {VALUE} tlc2.overrides.CSV.writeRecord({VALUE},{STRING},tlc2.value.impl.BoolValue,{STRING}) {THROWS}"
+                ),
+                csv_unopened(shown, why),
+            ),
+        };
+        format!(
+            "Attempted to apply the operator overridden by the Java method\n{method},\nbut it produced the following error:\n{detail}"
+        )
+    }
+}
+
+/// What `Files.write` says when it cannot open `shown`: a `FileSystemException`, or a
+/// `NoSuchFileException`, whose message is the path alone
+fn csv_unopened(shown: &str, why: Unopened) -> String {
+    match why {
+        Unopened::Directory => format!("{shown}: Is a directory"),
+        Unopened::NoParent => shown.to_string(),
+    }
+}

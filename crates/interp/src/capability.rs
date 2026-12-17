@@ -32,6 +32,38 @@ use warpspec_abi::effect_gate::{AfterSearch, EffectEvent, EffectGate, Speculativ
 use crate::host::{HostReads, HostServices, OutputPermit};
 use crate::java::EffectObserver;
 
+/// When a spec's file write happens, which decides where it goes: startup's effects happen
+/// once per check, so its writes reach disk at once, while every later write the check holds
+/// until it publishes its verdict, so a check that stops writes none of them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteGrant {
+    /// The constant definitions, constant checks and ASSUMEs
+    Startup,
+    /// A write the check holds, made by `HeldBy`
+    Held(HeldBy),
+}
+
+/// When a spec's process runs: once at startup, or in a POSTCONDITION once nothing the check
+/// holds is left for it to miss, so it sees the files TLC's would
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessGrant {
+    /// The constant definitions, constant checks and ASSUMEs
+    Startup,
+    /// A POSTCONDITION of a check that found nothing, with no write held and no dump staged
+    Finalizer,
+}
+
+/// What made a write the check holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldBy {
+    /// The ordered search, whose writes TLC repeats when it rebuilds a trace, so only a
+    /// passing check may publish them
+    Search,
+    /// An ALIAS in one of TLC's passes over a counterexample, or a POSTCONDITION, which TLC
+    /// evaluates once each, in the order the check made them
+    Finalizer,
+}
+
 /// A machine's authority over effects, as one of the [`Capability`] types grants it
 pub(crate) enum Authority<'run> {
     /// Every effect fails the evaluation that reaches it

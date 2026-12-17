@@ -6,7 +6,9 @@
 #[path = "support/tlc_out.rs"]
 mod tlc_out;
 
+use warpspec_abi::finalization::OutputEvent;
 use warpspec_interp::{FinalReport, Limits, Options, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_tlc_value::formats::print_text;
 
 /// The fixture `name` checked through the typed run
 fn run(name: &str) -> Result<FinalReport, Stop> {
@@ -25,14 +27,30 @@ fn run(name: &str) -> Result<FinalReport, Stop> {
     )
 }
 
-/// What the typed run printed, read as TLC's output is: the first line of each print, and
-/// each ALIAS row's lines
-fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>) {
-    let prints = r
+/// What the typed run printed, read as TLC's output is: the first line of each print as TLC
+/// lays it out, the search's and then the finalizers', each ALIAS row's lines, and the order
+/// of the prints and the printed states
+fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
+    let first = |p: &Vec<String>| print_text(p).lines().next().unwrap_or_default().to_string();
+    let mut order: Vec<String> = r
         .report
         .prints
         .iter()
-        .map(|p| p.join("  ").lines().next().unwrap_or_default().to_string())
+        .map(|p| format!("P:{}", first(p)))
+        .collect();
+    for e in r.finalized.transcript.events() {
+        match e {
+            OutputEvent::Print(p) => order.push(format!("P:{}", first(p))),
+            OutputEvent::Row => order.push("S".into()),
+            OutputEvent::Header
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => {}
+        }
+    }
+    let prints = order
+        .iter()
+        .filter_map(|o| o.strip_prefix("P:").map(str::to_string))
         .collect();
     let rows = r
         .finalized
@@ -41,7 +59,7 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>) {
         .flatten()
         .map(|row| row.shown.text.lines().map(str::to_string).collect())
         .collect();
-    (prints, rows)
+    (prints, rows, order)
 }
 
 /// The fixtures the interpreter finalizes as TLC does
@@ -61,6 +79,7 @@ const MATCHED: &[&str] = &[
     "live",
     "long2",
     "never",
+    "noninitdead",
     "ok",
     "once",
     "order2",
@@ -75,6 +94,7 @@ const MATCHED: &[&str] = &[
     "storedview",
     "totals",
     "twopost",
+    "viol",
 ];
 
 #[test]
@@ -82,8 +102,10 @@ fn each_fixture_prints_shows_and_counts_what_tlc_does() {
     for name in MATCHED {
         let (tlc, _) = tlc_out::tlc(name);
         let r = run(name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let (prints, rows) = printed(&r);
+        let (prints, rows, order) = printed(&r);
         assert_eq!(prints, tlc.prints, "{name}: prints");
+        // each print comes where TLC printed it among the states of the trace
+        assert_eq!(order, tlc.order, "{name}: order");
         // the ALIAS rows are the first states TLC printed, each in the ALIAS's field order
         assert_eq!(
             rows,
@@ -102,18 +124,17 @@ fn each_fixture_prints_shows_and_counts_what_tlc_does() {
 }
 
 /// The fixtures whose finalizers read what the interpreter does not keep: TLCExt's
-/// CounterExample records name each action's location, an ALIAS raised on a state TLC
-/// rebuilt reads a Trace TLC cannot look up, and PickSuccessor with a FALSE guard asks
-/// interactively. Each stops the check instead of answering unlike TLC
+/// CounterExample of a lasso ends in a closing step the interpreter does not keep, an ALIAS
+/// raised on a state TLC rebuilt reads a Trace TLC cannot look up, and PickSuccessor with a
+/// FALSE guard asks interactively. Each leaves the check with no answer instead of answering
+/// unlike TLC: the search stops, or the POSTCONDITION that reads it is refused
 #[test]
 fn what_the_interpreter_cannot_finalize_as_tlc_stops_the_check() {
     for (name, why) in [
-        ("cycle", "action records"),
-        ("stem", "action records"),
-        ("stemstut", "action records"),
-        ("live3", "action records"),
-        ("viol", "action records"),
-        ("noninitdead", "action records"),
+        ("cycle", "lasso"),
+        ("stem", "lasso"),
+        ("stemstut", "lasso"),
+        ("live3", "lasso"),
         ("solo", "_ALIASEvalError"),
         ("long", "_ALIASEvalError"),
         ("triple", "_ALIASEvalError"),
@@ -121,6 +142,10 @@ fn what_the_interpreter_cannot_finalize_as_tlc_stops_the_check() {
     ] {
         match run(name) {
             Err(Stop::Unsupported(m)) => assert!(m.contains(why), "{name}: {m}"),
+            Ok(r) => match r.finalized.postconditions.refusal() {
+                Some(m) => assert!(m.contains(why), "{name}: {m}"),
+                None => panic!("{name}: expected a refusal naming {why}, got {r:?}"),
+            },
             other => panic!("{name}: expected a refusal naming {why}, got {other:?}"),
         }
     }

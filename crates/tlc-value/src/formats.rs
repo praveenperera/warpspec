@@ -1018,6 +1018,17 @@ pub fn ppr(v: &str) -> String {
     pprint::mypp(v, 80)
 }
 
+/// What TLC writes for one `Print` or `PrintT` of the values whose text is `values`
+/// (`TLC.Print`, `TLC.PrintT`): each laid out by [`ppr`], two spaces apart, so a value wider
+/// than TLC's line takes several lines
+pub fn print_text<S: AsRef<str>>(values: &[S]) -> String {
+    values
+        .iter()
+        .map(|v| ppr(v.as_ref()))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
 /// Port of TLC's `tlc2.pprint` (MIT License, Copyright (c) Microsoft Corporation)
 mod pprint {
     #[derive(Clone, Copy, PartialEq, Eq)]

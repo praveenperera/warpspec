@@ -19,6 +19,7 @@ use std::sync::Arc;
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_tlc_value::file::{FileWas, Identity};
 
+use crate::capability::ProcessGrant;
 use crate::java::{EffectObserver, StartupWrite};
 
 warpspec_abi::effect_io!();
@@ -45,14 +46,38 @@ pub(crate) struct ProcessOutput {
     pub(crate) stderr: Vec<u8>,
 }
 
-/// One write the gate granted: the host it happens on and the permit for it, which writing
+/// One write the run allowed: the host it happens on and where its bytes go, which writing
 /// consumes, so a grant writes once
 pub(crate) struct GrantedWrite<'w> {
     host: &'w HostServices,
-    permit: WorldWritePermit<'w>,
+    sink: Sink<'w>,
+}
+
+/// Where a granted write's bytes go
+enum Sink<'w> {
+    /// To disk now, under the gate's permit
+    Now(WorldWritePermit<'w>),
+    /// Into the slot the check takes them from, to publish with its verdict
+    Held(&'w mut Option<HeldBytes>),
+}
+
+/// The bytes of a write the check holds until it publishes its verdict
+pub(crate) struct HeldBytes {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) data: Vec<u8>,
+    pub(crate) mode: WriteMode,
+    pub(crate) create_parents: bool,
 }
 
 impl<'w> GrantedWrite<'w> {
+    /// A write whose bytes go into `slot` rather than to disk
+    pub(crate) fn held(host: &'w HostServices, slot: &'w mut Option<HeldBytes>) -> Self {
+        GrantedWrite {
+            host,
+            sink: Sink::Held(slot),
+        }
+    }
+
     /// The host the write happens on, for what it reads before writing
     pub(crate) fn host(&self) -> &'w HostServices {
         self.host
@@ -66,7 +91,20 @@ impl<'w> GrantedWrite<'w> {
         mode: WriteMode,
         create_parents: bool,
     ) -> std::io::Result<()> {
-        effect_io::write_with_options(self.permit, p, data, mode, create_parents)
+        match self.sink {
+            Sink::Now(permit) => {
+                effect_io::write_with_options(permit, p, data, mode, create_parents)
+            }
+            Sink::Held(slot) => {
+                *slot = Some(HeldBytes {
+                    path: p.to_path_buf(),
+                    data: data.to_vec(),
+                    mode,
+                    create_parents,
+                });
+                Ok(())
+            }
+        }
     }
 }
 
@@ -116,8 +154,12 @@ impl HostServices {
         p: &Path,
         apply: &mut dyn FnMut(GrantedWrite<'_>),
     ) -> Result<(), String> {
-        self.owner
-            .write(p, &mut |permit| apply(GrantedWrite { host: self, permit }))
+        self.owner.write(p, &mut |permit| {
+            apply(GrantedWrite {
+                host: self,
+                sink: Sink::Now(permit),
+            })
+        })
     }
 
     /// Whether this user may not open file `p` to write, which Java fails on
@@ -154,28 +196,31 @@ impl HostServices {
     }
 
     /// Runs `program` with `args` in the working directory, with the environment plus `env`,
-    /// holding the gate's process permit, calling `granted` once the gate grants it; `Err`
-    /// from the gate where it refuses, and the inner `Err` where the program did not start
+    /// holding the gate's process permit for `grant`, calling `granted` once the gate grants
+    /// it; `Err` from the gate where it refuses, and the inner `Err` where the program did not
+    /// start
     pub(crate) fn run(
         &self,
+        grant: ProcessGrant,
         program: &OsStr,
         args: &[OsString],
         env: &[(OsString, Option<OsString>)],
         granted: &mut dyn FnMut(),
     ) -> Result<std::io::Result<ProcessOutput>, String> {
         let mut result = None;
-        self.owner.process(&mut |permit: ProcessPermit<'_>| {
-            granted();
-            result = Some(effect_io::process(
-                permit,
-                effect_io::Process {
-                    program,
-                    args,
-                    env,
-                    cwd: None,
-                },
-            ));
-        })?;
+        self.owner
+            .process(grant, &mut |permit: ProcessPermit<'_>| {
+                granted();
+                result = Some(effect_io::process(
+                    permit,
+                    effect_io::Process {
+                        program,
+                        args,
+                        env,
+                        cwd: None,
+                    },
+                ));
+            })?;
         let out = result.ok_or_else(|| "missing process permit".to_string())?;
         Ok(out.map(|o| ProcessOutput {
             exit: exit_value(&o.status),
