@@ -315,3 +315,60 @@ fn registers_carry_from_one_postcondition_to_the_next() {
     assert_eq!(prints(&r), ["22"]);
     assert_eq!(ran(&r), held(&["Post", "Second"]));
 }
+
+/// `spec` with `cfg` from the command line's TLC specs, checked recorded on `workers` of
+/// TLC's workers
+fn tlc_spec(spec: &str, cfg: &str, workers: u32) -> Result<warpspec_interp::Report, Stop> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/specs/tlc");
+    warpspec_interp::check_with(
+        &dir.join(format!("{spec}.tla")),
+        &dir.join(format!("{cfg}.cfg")),
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options: Options {
+                workers,
+                ..Options::default()
+            },
+        },
+    )
+}
+
+/// What PrintT printed, one value a line
+fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
+    r.prints.iter().map(|p| p[0].as_str()).collect()
+}
+
+/// `TLCGet("all:named")` in a POSTCONDITION gives each named register a tuple of its value on
+/// each of TLC's workers (TLC's output, tla2tools.jar)
+#[test]
+fn all_named_reads_each_workers_register_as_tlc_does() {
+    // the ASSUMEs' writes, through a helper and an INSTANCE, land on every worker
+    for (workers, named) in [
+        (1, r#"("s:helper" :> <<17>> @@ "s:instance" :> <<2>>)"#),
+        (
+            2,
+            r#"("s:helper" :> <<17, 17>> @@ "s:instance" :> <<2, 2>>)"#,
+        ),
+    ] {
+        let r = tlc_spec("PostNamedHelper", "PostNamedHelper", workers).expect("a report");
+        assert_eq!(r.verdict, Verdict::Passed, "{workers}");
+        assert_eq!(printed(&r), [named], "{workers}");
+    }
+    // a register the search writes is TLC's on its one worker
+    let r = tlc_spec("PostNamed", "PostNamedSearch", 1).expect("a report");
+    assert_eq!(
+        printed(&r),
+        [r#"("s:demo" :> <<17>> @@ "s:step" :> <<0>>)"#]
+    );
+    // and depends on which of several workers took the step
+    match tlc_spec("PostNamed", "PostNamedSearch", 2) {
+        Err(Stop::Unsupported(m)) => {
+            assert!(
+                m.starts_with("TLCGet(\"all:named\") in a POSTCONDITION"),
+                "{m}"
+            )
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}

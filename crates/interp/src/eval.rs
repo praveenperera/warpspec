@@ -836,6 +836,11 @@ pub(crate) struct Machine<'p> {
     /// The registers once Init's states were all checked: TLC computes them on its main
     /// thread, whose writes land on every worker, so a worker that took no step holds these
     pub init_regs: RefCell<Option<HashMap<Register, Value>>>,
+    /// Whether the search wrote a named register other than `_POSSIBLE`'s once Init's states
+    /// were checked, which lands on whichever of TLC's workers took that step
+    pub(crate) named_after_init: Cell<bool>,
+    /// The named registers a POSTCONDITION wrote, which TLC holds on every worker
+    pub(crate) post_named: RefCell<HashMap<Register, Value>>,
     /// Count of writes to `regs` (`TLCSet` / `TLCGetAndSet`), for O(1) mutation detection
     pub reg_writes: Cell<u64>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
@@ -1116,6 +1121,8 @@ impl<'p> Machine<'p> {
             authority,
             regs: RefCell::new(HashMap::new()),
             init_regs: RefCell::new(None),
+            named_after_init: Cell::new(false),
+            post_named: RefCell::new(HashMap::new()),
             reg_writes: Cell::new(0),
             level: Cell::new(0),
             next_level: Cell::new(None),
