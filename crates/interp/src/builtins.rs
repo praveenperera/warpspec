@@ -1200,11 +1200,6 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::ToString => {
                 let v = ev(0)?;
-                if warpspec_tlc_value::val::has_unknown_record_order(&v) {
-                    return Err(Fault::unsupported(
-                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
-                    ));
-                }
                 Ok(Value::Str(
                     self.prog.interner.atom(&v.to_tla_string(self.budget())?),
                 ))

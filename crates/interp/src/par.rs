@@ -26,18 +26,17 @@ use warpspec_value::ArithmeticFault;
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
 };
-use crate::check::{
-    Limits, NextCause, Pruner, Raised, check_view_symmetry_order, min_orbit, permutations_of,
-};
+use crate::check::{Limits, NextCause, Pruner, Raised, permutations_of};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Machine, St, Stage};
+use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{FrozenProgram, Program};
 use crate::snapshot::FrozenSemanticStore;
 use crate::value::{
-    self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
+    self, Atom, Budget, Cutoff, Dom, Interner, Lazy, LazySet, Listed, Origin, Value, Walk,
 };
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
 
@@ -2292,89 +2291,6 @@ fn worker_judge<'a>(
     Ok(WorkerInModel::Kept)
 }
 
-fn worker_derived_key<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    perms: &[HashMap<Atom, Value>],
-    t: Succ<'_>,
-    level: u64,
-) -> R<(Option<Value>, Option<Vec<Value>>, u64)> {
-    let budget = m.budget();
-    let check_unsorted = |v: &Value| -> R<()> {
-        if let Some(err) = value::unsorted_error(v, budget) {
-            return Err(err);
-        }
-        Ok(())
-    };
-    let check_fp = |v: &Value| -> R<()> {
-        check_unsorted(v)?;
-        if let Some(err) = value::failed_filter_error(v) {
-            return Err(err);
-        }
-        Ok(())
-    };
-    // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable even
-    // under VIEW, which normalizes (sorts) any unsorted `SetEnumValue`
-    t.iter().try_for_each(check_unsorted)?;
-    if let Some(v) = &prog.plan.view
-        && perms.is_empty()
-    {
-        m.level.set(level);
-        let key = m
-            .eval(v, &None, &Ctx::succ(None, t.st()))?
-            .normalized_for_fingerprint(budget)?;
-        check_fp(&key)?;
-        value::fingerprinted(&key);
-        let h = key.hash64();
-        return Ok((Some(key), None, h));
-    }
-    t.iter().try_for_each(check_fp)?;
-    if perms.is_empty() {
-        if t.iter().any(Value::needs_fingerprint_norm) {
-            let mut norm = Vec::with_capacity(prog.hir.vars.len());
-            for v in t.iter() {
-                let nv = v.clone().normalized_for_fingerprint(budget)?;
-                check_fp(&nv)?;
-                value::fingerprinted(&nv);
-                norm.push(nv);
-            }
-            let h = Value::seq_hash(norm.iter());
-            return Ok((None, Some(norm), h));
-        }
-        t.iter().for_each(value::fingerprinted);
-        return Ok((None, None, t.hash64()));
-    }
-    let built = if t.iter().any(Value::needs_fingerprint_norm) {
-        let mut norm = Vec::with_capacity(prog.hir.vars.len());
-        for v in t.iter() {
-            let nv = v.clone().normalized_for_fingerprint(budget)?;
-            check_fp(&nv)?;
-            norm.push(nv);
-        }
-        List::from(norm)
-    } else {
-        t.to_list()
-    };
-    let orbit = min_orbit(&built, perms, budget)?;
-    if let Some(v) = &prog.plan.view {
-        check_view_symmetry_order(prog, &built, &orbit)?;
-        m.level.set(if orbit.changed { 1 } else { level });
-        let key_res = m
-            .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
-            .and_then(|val| val.normalized_for_fingerprint(budget));
-        m.level.set(level);
-        let key = key_res?;
-        check_fp(&key)?;
-        value::fingerprinted(&key);
-        let h = key.hash64();
-        return Ok((Some(key), Some(built.to_vec()), h));
-    }
-    built.iter().for_each(value::fingerprinted);
-    let best = Value::tuple(Items::small_shared(orbit.state));
-    let h = best.hash64();
-    Ok((Some(best), Some(built.to_vec()), h))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_expand_job<'p>(
     m: &Machine<'p>,
@@ -2599,8 +2515,9 @@ fn expand_one_parent<'p>(
             let action_lbl = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
             let mut stop_now = false;
             if kept {
-                let (derived, norm_t, hash) = worker_derived_key(m, prog, perms, t, depth + 1)?;
-                let eff_st = match &norm_t {
+                let derived = fingerprint::state_key(m, prog, perms, State::Held(t), depth + 1)?;
+                let hash = derived.hash(State::Held(t));
+                let eff_st = match &derived.state {
                     Some(v) => St::Full(v),
                     None => t.st(),
                 };
@@ -2618,7 +2535,7 @@ fn expand_one_parent<'p>(
                     stop_now = true;
                     stopped_early = true;
                 }
-                let state = match &norm_t {
+                let state = match &derived.state {
                     Some(v) => encode_state(&mut wbuf, v, base_ranked, &mut fresh),
                     None => encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh),
                 };
@@ -2627,6 +2544,7 @@ fn expand_one_parent<'p>(
                     return Ok(false);
                 }
                 let derived_key = derived
+                    .key
                     .as_ref()
                     .map(|k| encode_key_with_refs(&mut wbuf, k, t, base_ranked, &mut fresh));
                 entries.push(SuccEntry::Kept {

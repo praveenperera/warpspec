@@ -29,6 +29,7 @@ use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
 use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, Values, finish_search};
+use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
 use crate::load::{OnFull, Program};
@@ -38,6 +39,7 @@ use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use warpspec_sema::hir::Expr;
+use warpspec_tlc_value::order::{self, Settled};
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -718,57 +720,6 @@ enum At {
         state: List<Value>,
         action: Label,
     },
-}
-
-/// A state the search checks: one it built, or a successor where the enumeration holds it,
-/// which it builds only to keep it or show it in a trace
-#[derive(Clone, Copy)]
-enum State<'a> {
-    Built(&'a List<Value>),
-    Held(Succ<'a>),
-}
-
-impl<'a> State<'a> {
-    fn st(self) -> St<'a> {
-        match self {
-            State::Built(t) => St::Full(t),
-            State::Held(t) => t.st(),
-        }
-    }
-
-    /// The values, in variable order
-    fn values(self) -> impl Iterator<Item = &'a Value> {
-        let (built, held) = match self {
-            State::Built(t) => (Some(t.iter()), None),
-            State::Held(t) => (None, Some(t.iter())),
-        };
-        built
-            .into_iter()
-            .flatten()
-            .chain(held.into_iter().flatten())
-    }
-
-    /// The hash of the state as a sequence, which keys it without a VIEW or SYMMETRY
-    fn hash64(self) -> u64 {
-        match self {
-            State::Built(t) => Value::seq_hash(t.iter()),
-            State::Held(t) => t.hash64(),
-        }
-    }
-
-    fn same_as(self, u: &[Value]) -> bool {
-        match self {
-            State::Built(t) => t[..] == *u,
-            State::Held(t) => t.same_as(u),
-        }
-    }
-
-    fn to_list(self) -> List<Value> {
-        match self {
-            State::Built(t) => t.clone(),
-            State::Held(t) => t.to_list(),
-        }
-    }
 }
 
 /// The compound values of the kept states, each held once: a kept state takes the value
@@ -1950,7 +1901,7 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
         // TLC permutes the set enumeration it lists any other set to
         Value::Lazy(_) => {
-            let listed = v.clone().normalized_for_fingerprint(budget)?;
+            let listed = order::settle_listed(v.clone(), budget)?;
             let xs = listed.listed().expect("a set kept in a state is listed");
             permute(&Value::set_sorted(xs.clone()), p, budget)?
         }
@@ -2088,135 +2039,11 @@ enum InModel {
     NotBoolean(Pruner, String),
 }
 
-/// Result of fingerprinting a state in [`Search::derived_key`]: an optional separate
-/// deduplication key (`VIEW` or `SYMMETRY` orbit) and an optional normalized copy of the
-/// state's variables when fingerprinting listed lazy values in place
-struct DerivedKey {
-    key: Option<Value>,
-    state: Option<List<Value>>,
-}
-
 impl<'m, 'p> Search<'m, 'p> {
-    /// The key state `t`, at TLC level `level`, is told apart by when it is not the state
-    /// itself: its VIEW, which reads that level, or under SYMMETRY the least of its
-    /// permutations, with the state when building the key built it. TLC fingerprints the
-    /// value the key is taken from, listing any lazy values it holds
-    fn derived_key(&self, t: State<'_>, level: u64) -> R<DerivedKey> {
-        let budget = self.m.budget();
-        let check_unsorted = |v: &Value| -> R<()> {
-            if let Some(err) = value::unsorted_error(v, budget) {
-                return Err(err);
-            }
-            Ok(())
-        };
-        let check_fp = |v: &Value| -> R<()> {
-            check_unsorted(v)?;
-            if let Some(err) = value::failed_filter_error(v) {
-                return Err(err);
-            }
-            Ok(())
-        };
-        // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable
-        // even under VIEW, normalizing (sorting) any unsorted `SetEnumValue`
-        t.values().try_for_each(check_unsorted)?;
-        if let Some(v) = &self.prog.plan.view
-            && self.perms.is_empty()
-        {
-            // the state TLC keeps and evaluates the VIEW on holds its records, sequences and
-            // functions in normalized order, though only the VIEW is fingerprinted
-            let settled = if t.values().any(Value::contains_mutable_order) {
-                let values = t
-                    .values()
-                    .map(|x| x.clone().settled_order(budget))
-                    .collect::<R<Vec<_>>>()?;
-                Some(List::from(values))
-            } else {
-                None
-            };
-            self.m.level.set(level);
-            let st = settled.as_ref().map_or_else(|| t.st(), |s| St::Full(s));
-            let key = self
-                .m
-                .eval(v, &None, &Ctx::succ(None, st))?
-                .normalized_for_fingerprint(budget)?;
-            check_fp(&key)?;
-            value::fingerprinted(&key);
-            return Ok(DerivedKey {
-                key: Some(key),
-                state: settled,
-            });
-        }
-        t.values().try_for_each(check_fp)?;
-        if self.perms.is_empty() {
-            if t.values().any(Value::needs_fingerprint_norm) {
-                let mut norm = Vec::with_capacity(self.prog.hir.vars.len());
-                for v in t.values() {
-                    let nv = v.clone().normalized_for_fingerprint(budget)?;
-                    check_fp(&nv)?;
-                    value::fingerprinted(&nv);
-                    norm.push(nv);
-                }
-                return Ok(DerivedKey {
-                    key: None,
-                    state: Some(List::from(norm)),
-                });
-            }
-            // TLC fingerprints the state, which lists the filters it holds
-            t.values().for_each(value::fingerprinted);
-            return Ok(DerivedKey {
-                key: None,
-                state: None,
-            });
-        }
-        let built = if t.values().any(Value::needs_fingerprint_norm) {
-            let mut norm = Vec::with_capacity(self.prog.hir.vars.len());
-            for v in t.values() {
-                let nv = v.clone().normalized_for_fingerprint(budget)?;
-                check_fp(&nv)?;
-                norm.push(nv);
-            }
-            List::from(norm)
-        } else {
-            t.to_list()
-        };
-        let orbit = min_orbit(&built, &self.perms, budget)?;
-        if let Some(v) = &self.prog.plan.view {
-            check_view_symmetry_order(self.prog, &built, &orbit)?;
-            // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
-            // and `Trace`) and on `new TLCStateMut(minvals)` otherwise (whose default
-            // `TLCState.level` is 1 and whose `TLCExt!Trace` is a singleton of `minvals`)
-            self.m.level.set(if orbit.changed { 1 } else { level });
-            let saved_trace = if orbit.changed && self.prog.uses_trace {
-                let rec = self.m.state_record(&orbit.state)?;
-                Some(self.m.trace_prefix.replace(Some(vec![rec])))
-            } else {
-                None
-            };
-            let key_res = self
-                .m
-                .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
-                .and_then(|val| val.normalized_for_fingerprint(budget));
-            if let Some(prev) = saved_trace {
-                *self.m.trace_prefix.borrow_mut() = prev;
-            }
-            self.m.level.set(level);
-            let key = key_res?;
-            check_fp(&key)?;
-            value::fingerprinted(&key);
-            return Ok(DerivedKey {
-                key: Some(key),
-                state: Some(built),
-            });
-        }
-        // Without a VIEW, TLC fingerprints every variable of `minvals`, listing filters held
-        // in the state
-        built.iter().for_each(value::fingerprinted);
-        // one entry a variable
-        let best = Value::tuple(Items::small_shared(orbit.state));
-        Ok(DerivedKey {
-            key: Some(best),
-            state: Some(built),
-        })
+    /// The key state `t`, at TLC level `level`, is told apart by, and the state TLC keeps
+    /// ([`fingerprint::state_key`])
+    fn derived_key(&self, t: State<'_>, level: u64) -> R<StateKey> {
+        fingerprint::state_key(self.m, self.prog, &self.perms, t, level)
     }
 
     /// The whole key built state `t` at TLC level `level` is told apart by (its
@@ -2226,7 +2053,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn key_and_state(&self, t: &List<Value>, level: u64) -> R<(Value, Option<List<Value>>)> {
         let dk = self.derived_key(State::Built(t), level)?;
         let key = match dk.key {
-            Some(k) => k,
+            Some(k) => k.into_value(),
             // one entry a variable
             None => Value::tuple(Items::small_shared(
                 dk.state.clone().unwrap_or_else(|| t.clone()),
@@ -2241,7 +2068,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn admit(
         &mut self,
         t: State<'_>,
-        derived: DerivedKey,
+        derived: StateKey,
         parent: Option<u32>,
         action: impl FnOnce() -> Option<Label>,
         level: u64,
@@ -2250,13 +2077,10 @@ impl<'m, 'p> Search<'m, 'p> {
             Some(built) => State::Built(built),
             None => t,
         };
-        let hash = match &derived.key {
-            Some(k) => k.hash64(),
-            None => effective.hash64(),
-        };
+        let hash = derived.hash(t);
         let (nodes, seen) = (&self.nodes, &self.seen);
         let found = match &derived.key {
-            Some(k) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
+            Some(k) => seen.table.find(hash, |&j| seen.keys[j as usize] == **k),
             None => seen
                 .table
                 .find(hash, |&j| effective.same_as(&nodes[j as usize].state)),
@@ -2272,7 +2096,7 @@ impl<'m, 'p> Search<'m, 'p> {
             level,
         })?;
         if let Some(k) = derived.key {
-            self.seen.keys.push_within_capacity(k);
+            self.seen.keys.push_within_capacity(k.into_value());
         }
         let Search { nodes, seen, .. } = self;
         let Seen { table, keys } = seen;
@@ -6232,8 +6056,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     && counterexample == Some(tr::CounterexampleRecovery::HeldParent));
             // either side may still hold lazy sets, especially under VIEW or after pruning
             let listed = |state: &List<Value>| {
-                Value::tuple(Items::small_shared(state.clone()))
-                    .normalized_for_fingerprint(m.budget())
+                order::settle_listed(Value::tuple(Items::small_shared(state.clone())), m.budget())
+                    .map(Settled::into_value)
                     .map_err(recovered_fault)
             };
             let mut problem = None;

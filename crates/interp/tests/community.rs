@@ -109,15 +109,34 @@ fn a_process_for_each_state_is_refused() {
     assert!(m.contains("for each state"), "{m}");
 }
 
-/// TLC prints a record as built until something normalizes it. Tier 0 keeps a record
-/// literal's written order, so its ToString follows TLC, but refuses ToString of a record it
-/// holds with no written order, such as a member of a record set or a function on strings
+/// TLC prints a record as built until something normalizes it, and builds a record set's
+/// members and a function's records in the order of their names (TLC 2026.11.28: 2 states
+/// generated, 1 distinct)
 #[test]
-fn tostring_of_a_record_of_several_fields_with_no_written_order_is_refused() {
-    let m = refusal(run("CommunityRecordInOrder", Recorded::default()));
-    assert!(
-        m.starts_with("ToString of a value holding a record of several fields"),
-        "{m}"
+fn tostring_of_records_in_names_order_prints_as_tlc_prints_it() {
+    let r = run("CommunityRecordInOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    let rec = r#""[a |-> 2, b |-> 1]""#;
+    let json = r#""{\"a\":2,\"b\":1}""#;
+    assert_eq!(
+        printed(&r),
+        [
+            r#"<<"a", "b">>"#,
+            rec,
+            rec,
+            json,
+            json,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            r#""<<[a |-> 2, b |-> 1]>>""#,
+            r#""[a |-> 2, b |-> 3]""#,
+            rec,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            rec,
+            r#""[a |-> 1, b |-> 1]""#,
+            // the invariant's, on the one state
+            rec,
+        ]
     );
     // the ToString calls before it print as TLC's do, so the check stops at ToJson, whose
     // field order tier 0 does not follow

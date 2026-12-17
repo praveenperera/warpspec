@@ -36,6 +36,7 @@ pub mod function;
 pub mod list;
 pub mod memory;
 pub mod obligation;
+pub mod order;
 mod runtime;
 pub mod stdlib;
 pub mod tlc_ext;
