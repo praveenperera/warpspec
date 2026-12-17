@@ -19,7 +19,7 @@ use std::hash::Hash;
 use std::rc::{Rc, Weak};
 
 use warpspec_sema::Atom;
-use warpspec_value::{Fault, R, TlcError};
+use warpspec_value::{ArithmeticFault, Fault, R, TlcError};
 
 use crate::{Budget, Items, Lazy, LazySet, Origin, Value};
 use warpspec_value::LIST_LIMIT;
@@ -646,6 +646,165 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
     Ok(())
 }
 
+// the wire form of an order, one tag byte then its payload; a list's length precedes it, so
+// slots carry no count of their own
+const WIRE_SORTED: u8 = 0;
+const WIRE_WRITTEN: u8 = 1;
+const WIRE_WRITTEN_NORMALIZED: u8 = 2;
+const WIRE_OBSERVED: u8 = 3;
+const WIRE_UNBUILT: u8 = 4;
+const WIRE_UNSORTABLE: u8 = 5;
+
+const ERR_EVAL: u8 = 0;
+const ERR_METHOD: u8 = 1;
+const ERR_SOURCED: u8 = 2;
+const ERR_UNDEFINED: u8 = 3;
+const ERR_MODULE: u8 = 4;
+const ERR_DIVISION_BY_ZERO: u8 = 5;
+const ERR_POWER: u8 = 6;
+const ERR_MODULO: u8 = 7;
+const ERR_OVERFLOW: u8 = 8;
+const ERR_ASSERT: u8 = 9;
+
+/// Appends the wire form of `order`, which [`decode_order`] reads back as the same order: a
+/// written list keeps whether TLC has normalized it, though not which other holders share
+/// its flag, as a decoded value is a new object in the machine that decodes it
+pub fn encode_order(order: &Order, out: &mut Vec<u8>) {
+    let slots = |out: &mut Vec<u8>, s: &Slots| {
+        for &slot in s.as_slice() {
+            out.extend_from_slice(&wire_u32(slot).to_le_bytes());
+        }
+    };
+    match order {
+        Order::Sorted => out.push(WIRE_SORTED),
+        Order::Written(w) if w.normalized() => out.push(WIRE_WRITTEN_NORMALIZED),
+        Order::Written(w) => {
+            out.push(WIRE_WRITTEN);
+            slots(out, &w.slots);
+        }
+        Order::Observed(s) => {
+            out.push(WIRE_OBSERVED);
+            slots(out, s);
+        }
+        Order::Unbuilt => out.push(WIRE_UNBUILT),
+        Order::Unsortable(fault) => {
+            out.push(WIRE_UNSORTABLE);
+            encode_tlc_error(fault, out);
+        }
+    }
+}
+
+/// Reads the order [`encode_order`] wrote for a list of `len` entries, advancing `input` past
+/// it
+pub fn decode_order(input: &mut &[u8], len: usize, b: Budget<'_>) -> R<Order> {
+    let slots = |input: &mut &[u8]| -> R<Slots> {
+        let mut out = b.vec(len)?;
+        for _ in 0..len {
+            out.push(read_u32(input)? as usize);
+        }
+        Slots::visiting(out)
+    };
+    Ok(match read_u8(input)? {
+        WIRE_SORTED => Order::Sorted,
+        WIRE_WRITTEN => Order::written(slots(input)?),
+        WIRE_WRITTEN_NORMALIZED => Order::written_normalized(len),
+        WIRE_OBSERVED => Order::Observed(slots(input)?),
+        WIRE_UNBUILT => Order::Unbuilt,
+        WIRE_UNSORTABLE => Order::Unsortable(decode_tlc_error(input)?),
+        tag => return Err(corrupt(format!("order tag {tag}"))),
+    })
+}
+
+/// Advances `input` past the order [`encode_order`] wrote for a list of `len` entries, and
+/// tells whether it is [`Order::Sorted`]
+pub fn skip_order(input: &mut &[u8], len: usize) -> R<bool> {
+    let tag = read_u8(input)?;
+    match tag {
+        WIRE_SORTED | WIRE_WRITTEN_NORMALIZED | WIRE_UNBUILT => {}
+        WIRE_WRITTEN | WIRE_OBSERVED => {
+            take(input, len.saturating_mul(4))?;
+        }
+        WIRE_UNSORTABLE => {
+            decode_tlc_error(input)?;
+        }
+        tag => return Err(corrupt(format!("order tag {tag}"))),
+    }
+    Ok(tag == WIRE_SORTED)
+}
+
+/// Appends the wire form of a TLC error a value defers, which [`decode_tlc_error`] reads back
+pub fn encode_tlc_error(err: &TlcError, out: &mut Vec<u8>) {
+    let (tag, msg) = match err {
+        TlcError::Eval(m) => (ERR_EVAL, m),
+        TlcError::Method(m) => (ERR_METHOD, m),
+        TlcError::Sourced(m) => (ERR_SOURCED, m),
+        TlcError::Undefined(m) => (ERR_UNDEFINED, m),
+        TlcError::Module(m) => (ERR_MODULE, m),
+        TlcError::Arithmetic(op, m) => (
+            match op {
+                ArithmeticFault::DivisionByZero => ERR_DIVISION_BY_ZERO,
+                ArithmeticFault::InvalidPower => ERR_POWER,
+                ArithmeticFault::InvalidModulo => ERR_MODULO,
+            },
+            m,
+        ),
+        TlcError::Overflow(m) => (ERR_OVERFLOW, m),
+        TlcError::Assert(m) => (ERR_ASSERT, m),
+    };
+    out.push(tag);
+    out.extend_from_slice(&wire_u32(msg.len()).to_le_bytes());
+    out.extend_from_slice(msg.as_bytes());
+}
+
+/// Reads the TLC error [`encode_tlc_error`] wrote, advancing `input` past it
+pub fn decode_tlc_error(input: &mut &[u8]) -> R<TlcError> {
+    let tag = read_u8(input)?;
+    let len = read_u32(input)? as usize;
+    let msg = std::str::from_utf8(take(input, len)?)
+        .map_err(|_| corrupt("error message".into()))?
+        .to_owned();
+    Ok(match tag {
+        ERR_EVAL => TlcError::Eval(msg),
+        ERR_METHOD => TlcError::Method(msg),
+        ERR_SOURCED => TlcError::Sourced(msg),
+        ERR_UNDEFINED => TlcError::Undefined(msg),
+        ERR_MODULE => TlcError::Module(msg),
+        ERR_DIVISION_BY_ZERO => TlcError::Arithmetic(ArithmeticFault::DivisionByZero, msg),
+        ERR_POWER => TlcError::Arithmetic(ArithmeticFault::InvalidPower, msg),
+        ERR_MODULO => TlcError::Arithmetic(ArithmeticFault::InvalidModulo, msg),
+        ERR_OVERFLOW => TlcError::Overflow(msg),
+        ERR_ASSERT => TlcError::Assert(msg),
+        tag => return Err(corrupt(format!("error tag {tag}"))),
+    })
+}
+
+// a list of 2^32 entries or more would outgrow any machine the interpreter runs on
+fn wire_u32(n: usize) -> u32 {
+    u32::try_from(n).expect("a list length or slot fits in 32 bits")
+}
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> R<&'a [u8]> {
+    if input.len() < n {
+        return Err(corrupt("truncated input".into()));
+    }
+    let (head, rest) = input.split_at(n);
+    *input = rest;
+    Ok(head)
+}
+
+fn read_u8(input: &mut &[u8]) -> R<u8> {
+    Ok(take(input, 1)?[0])
+}
+
+fn read_u32(input: &mut &[u8]) -> R<u32> {
+    let b = take(input, 4)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn corrupt(what: String) -> Fault {
+    Fault::unsupported(format!("corrupt wire encoding: {what}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +839,87 @@ mod tests {
         assert_eq!(Slots::invert(&[2, 0, 1], b).unwrap().as_slice(), [1, 2, 0]);
         assert!(Slots::invert(&[1, 1], b).is_err());
         assert!(Slots::invert(&[0, 2], b).is_err());
+    }
+
+    // what a holder of the order can observe of it
+    fn observable(o: &Order) -> (Option<Vec<usize>>, bool, bool, bool, bool, bool, String) {
+        (
+            o.visiting().map(<[usize]>::to_vec),
+            o.is_sorted(),
+            o.is_written(),
+            o.is_pending(),
+            o.is_observed(),
+            o.is_unbuilt(),
+            format!("{:?}", o.sort_fault()),
+        )
+    }
+
+    #[test]
+    fn every_order_survives_the_wire() {
+        let b = Budget::OUTSIDE_EVAL;
+        let slots = || Slots::visiting(vec![2, 0, 1]).unwrap();
+        let normalized = Order::written(slots());
+        Normalizer::permanent().normalize(&normalized).unwrap();
+        let arithmetic = [
+            ArithmeticFault::DivisionByZero,
+            ArithmeticFault::InvalidPower,
+            ArithmeticFault::InvalidModulo,
+        ];
+        let mut orders = vec![
+            Order::Sorted,
+            Order::written(slots()),
+            normalized,
+            Order::Observed(slots()),
+            Order::Unbuilt,
+        ];
+        orders.extend(
+            [
+                TlcError::Eval("e".into()),
+                TlcError::Method("m".into()),
+                TlcError::Sourced("s".into()),
+                TlcError::Undefined("u".into()),
+                TlcError::Module("d".into()),
+                TlcError::Overflow("o".into()),
+                TlcError::Assert("a".into()),
+            ]
+            .into_iter()
+            .chain(arithmetic.map(|op| TlcError::Arithmetic(op, "x".into())))
+            .map(Order::Unsortable),
+        );
+        // each variant, and each state of a written order, is among the samples
+        let mut kinds = orders
+            .iter()
+            .map(|o| match o {
+                Order::Sorted => 0,
+                Order::Written(w) if w.normalized() => 1,
+                Order::Written(_) => 2,
+                Order::Observed(_) => 3,
+                Order::Unbuilt => 4,
+                Order::Unsortable(_) => 5,
+            })
+            .collect::<Vec<_>>();
+        kinds.dedup();
+        assert_eq!(kinds, [0, 2, 1, 3, 4, 5]);
+        let mut wire = Vec::new();
+        for o in &orders {
+            encode_order(o, &mut wire);
+        }
+        let mut skipped = wire.as_slice();
+        let mut input = wire.as_slice();
+        for o in &orders {
+            let sorted = skip_order(&mut skipped, 3).unwrap();
+            let back = decode_order(&mut input, 3, b).unwrap();
+            assert_eq!(observable(&back), observable(o));
+            assert_eq!(sorted, o.is_sorted());
+            assert_eq!(input.len(), skipped.len());
+        }
+        assert!(input.is_empty());
+        // a decoded order is checked to be a permutation
+        let mut bad = vec![WIRE_OBSERVED];
+        for slot in [0u32, 0, 1] {
+            bad.extend_from_slice(&slot.to_le_bytes());
+        }
+        assert!(decode_order(&mut bad.as_slice(), 3, b).is_err());
+        assert!(decode_order(&mut [9u8].as_slice(), 0, b).is_err());
     }
 }
