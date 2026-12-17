@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use warpspec_tlc_value::{RecordForm, draw::DrawCall};
 use warpspec_tlc_value::{bags, stdlib};
 
+use crate::capability::WriteGrant;
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
@@ -48,9 +49,14 @@ pub enum StartupWrite {
 
 /// The caller that owns the run and decides whether a startup operation can proceed
 pub trait EffectObserver: std::fmt::Debug + Send + Sync {
-    /// Execute one startup write while the owner holds its permit
-    fn write(&self, path: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>))
-    -> Result<(), String>;
+    /// Execute one write, at startup or in an ALIAS pass as `grant` says, while the owner
+    /// holds its permit
+    fn write(
+        &self,
+        path: &Path,
+        grant: WriteGrant,
+        apply: &mut dyn FnMut(WorldWritePermit<'_>),
+    ) -> Result<(), String>;
 
     /// Launch one startup command while the owner holds its permit
     fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String>;
@@ -639,8 +645,8 @@ impl<'p> Machine<'p> {
         })
     }
 
-    /// The host that performs a world effect of `op`, which runs once at startup, never for
-    /// each state nor in a run the caller may discard
+    /// The host that runs a process for `op`, which runs once at startup, never for each
+    /// state nor in a run the caller may discard
     fn world_host(&self, op: JavaNative, what: &str) -> R<&'p HostServices> {
         if self.stage.get() != Stage::Startup || self.cancellable() {
             return Err(Fault::unsupported(format!(
@@ -651,6 +657,24 @@ impl<'p> Machine<'p> {
         self.host(&op.name(), what)
     }
 
+    /// The grant for a file write of `op`: startup's, which runs once, or an ALIAS's in one
+    /// of TLC's passes over a counterexample; never one for each state, in a POSTCONDITION or
+    /// in a run the caller may discard
+    fn write_grant(&self, op: JavaNative, what: &str) -> R<(&'p HostServices, WriteGrant)> {
+        let grant = match &*self.context() {
+            Context::Alias(frame) => Some(WriteGrant::Alias(frame.pass)),
+            Context::Running if self.stage.get() == Stage::Startup => Some(WriteGrant::Startup),
+            Context::Running | Context::Postcondition(_) => None,
+        };
+        match grant {
+            Some(grant) if !self.cancellable() => Ok((self.host(&op.name(), what)?, grant)),
+            Some(_) | None => Err(Fault::unsupported(format!(
+                "{} {what}, which cannot run for each state outside ordered evaluation",
+                op.name()
+            ))),
+        }
+    }
+
     fn write_with<T>(
         &self,
         op: JavaNative,
@@ -658,14 +682,14 @@ impl<'p> Machine<'p> {
         shown: &str,
         mut apply: impl FnMut(GrantedWrite<'_>) -> R<T>,
     ) -> R<T> {
-        let host = self.world_host(op, &format!("writes {shown}"))?;
+        let (host, grant) = self.write_grant(op, &format!("writes {shown}"))?;
         let mut result = None;
-        host.write(path, &mut |granted| {
+        host.write(path, grant, &mut |granted| {
             self.changed_world.set(true);
             result = Some(apply(granted));
         })
         .map_err(|why| Fault::unsupported(format!("{} writes {shown}, {why}", op.name())))?;
-        result.ok_or_else(|| Fault::unsupported("missing startup write permit"))?
+        result.ok_or_else(|| Fault::unsupported("missing write permit"))?
     }
 
     /// The value of the environment variable `name` as the run reads the host; IOUtils interned

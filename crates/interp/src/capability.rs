@@ -28,9 +28,22 @@ use std::sync::Arc;
 
 use warpspec_abi::SpeculativeLedger;
 use warpspec_abi::effect_gate::{AfterSearch, EffectEvent, EffectGate, SpeculativeRun};
+use warpspec_abi::finalization::AliasPass;
 
 use crate::host::{HostReads, HostServices, OutputPermit};
 use crate::java::EffectObserver;
+
+/// When a spec's file write happens, which decides what may grant it: startup, whose
+/// effects happen once per check, or an ALIAS on a counterexample's state in one of TLC's
+/// passes over it. No other evaluation writes a file at once: an ordered check holds its
+/// writes until it publishes its verdict
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteGrant {
+    /// The constant definitions, constant checks and ASSUMEs
+    Startup,
+    /// An ALIAS, in the pass the finalizer schedule stamped on its request
+    Alias(AliasPass),
+}
 
 /// A machine's authority over effects, as one of the [`Capability`] types grants it
 pub(crate) enum Authority<'run> {

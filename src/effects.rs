@@ -9,7 +9,7 @@ use warpspec_abi::effect_gate::{
     can_reuse_speculative,
 };
 
-use warpspec_interp::StartupWrite;
+use warpspec_interp::{StartupWrite, WriteGrant};
 
 use crate::generator::{Effect, Effects};
 use crate::outcome::{EvalError, Stop, StopKind, Verdict};
@@ -59,16 +59,42 @@ impl warpspec_interp::EffectObserver for CheckEffects {
     fn write(
         &self,
         path: &std::path::Path,
+        grant: WriteGrant,
         apply: &mut dyn FnMut(WorldWritePermit<'_>),
     ) -> Result<(), String> {
         let mut state = self.lock();
-        let (gate, start, files) = state.world(WorldEffect::FileWrite)?;
-        let save = gate.after_search() != AfterSearch::Nothing;
-        let permit = gate.authorize_write(start).map_err(replay_conflict)?;
-        if save {
-            files.before_write(path);
+        match grant {
+            WriteGrant::Startup => {
+                let (gate, start, files) = state.world(WorldEffect::FileWrite)?;
+                let save = gate.after_search() != AfterSearch::Nothing;
+                let permit = gate.authorize_write(start).map_err(replay_conflict)?;
+                if save {
+                    files.before_write(path);
+                }
+                apply(permit);
+            }
+            // TLC writes an ALIAS's files in each of its passes over a counterexample, after
+            // the search, so the write is one of the search's effects
+            WriteGrant::Alias(_) => {
+                if let Some(probe) = &mut state.probe {
+                    probe.begin_search();
+                    probe.record(EffectEvent::External(ExternalEffect::World(
+                        WorldEffect::FileWrite,
+                    )));
+                    return Err(
+                        "an effect this speculative interpreter check does not perform".into(),
+                    );
+                }
+                state
+                    .accept_interpreter(StartupOutcome::Evaluated)
+                    .map_err(|e| e.message)?;
+                let Execution { gate, live, .. } = &mut *state;
+                let Some(RunHandle::Search(search)) = live else {
+                    return Err("no interpreter search owns this ALIAS".into());
+                };
+                apply(gate.authorize_write(search).map_err(|e| e.to_string())?);
+            }
         }
-        apply(permit);
         Ok(())
     }
 

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_tlc_value::file::{FileWas, Identity};
 
+use crate::capability::WriteGrant;
 use crate::java::{EffectObserver, StartupWrite};
 
 warpspec_abi::effect_io!();
@@ -110,14 +111,17 @@ impl HostServices {
         self.owner.startup_write(p)
     }
 
-    /// Runs `apply` with the gate's grant to write `p`, which the write itself consumes
+    /// Runs `apply` with the gate's grant to write `p` under `grant`, which the write itself
+    /// consumes
     pub(crate) fn write(
         &self,
         p: &Path,
+        grant: WriteGrant,
         apply: &mut dyn FnMut(GrantedWrite<'_>),
     ) -> Result<(), String> {
-        self.owner
-            .write(p, &mut |permit| apply(GrantedWrite { host: self, permit }))
+        self.owner.write(p, grant, &mut |permit| {
+            apply(GrantedWrite { host: self, permit })
+        })
     }
 
     /// Whether this user may not open file `p` to write, which Java fails on

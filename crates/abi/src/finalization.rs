@@ -443,6 +443,7 @@ impl<'r> InitialShow<'r> {
                 lookup: Lookup::Initial,
                 brand: PhantomData,
             }),
+            pass: AliasPass::Display,
             brand: PhantomData,
         })
     }
@@ -573,12 +574,24 @@ pub enum TraceSource<'r> {
     WorkerLookup(RecoveredState<'r>),
 }
 
+/// Which of TLC's passes over a counterexample evaluates an ALIAS. Each pass performs
+/// the ALIAS's effects, its file writes too: the printer showing the trace, then the
+/// worker building the counterexample a POSTCONDITION reads, even with no POSTCONDITION
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AliasPass {
+    /// The printer, showing a row of the trace
+    Display,
+    /// The worker, building its counterexample after the printer is done
+    Witness,
+}
+
 /// One ALIAS evaluation the schedule asks the engine for
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShowRequest<'r> {
     state: usize,
     pair: Pair,
     trace: TraceSource<'r>,
+    pass: AliasPass,
     brand: Brand<'r>,
 }
 
@@ -604,6 +617,11 @@ impl<'r> ShowRequest<'r> {
     /// What `Trace` reads
     pub const fn trace(&self) -> TraceSource<'r> {
         self.trace
+    }
+
+    /// The pass that evaluates it
+    pub const fn pass(&self) -> AliasPass {
+        self.pass
     }
 }
 
@@ -732,6 +750,7 @@ impl<'r, B: RowSink> Display<'r, B> {
                     state: k,
                     pair: self.pair(k),
                     trace: self.supplied(k),
+                    pass: AliasPass::Display,
                     brand: PhantomData,
                 };
                 DisplayNext::Show(PendingShow {
@@ -960,6 +979,7 @@ impl<'r, B: RowSink> LassoDisplay<'r, B> {
                 len,
                 brand: PhantomData,
             }),
+            pass: AliasPass::Display,
             brand: PhantomData,
         };
         LassoNext::Show(PendingLassoShow {
@@ -1131,6 +1151,7 @@ impl<'r, C: RowSink> WitnessAliases<'r, C> {
                 lookup,
                 brand: PhantomData,
             }),
+            pass: AliasPass::Witness,
             brand: PhantomData,
         };
         AliasNext::Evaluate(PendingAlias {
@@ -1651,6 +1672,7 @@ mod tests {
                         TraceSource::Supplied(p) => Some(p.len()),
                         TraceSource::WorkerLookup(_) => None,
                     };
+                    assert_eq!(q.pass(), AliasPass::Display);
                     ops.push(std::format!("S{}", q.state()));
                     d = s.shown((q.state(), q.paired(), len));
                 }
@@ -1751,7 +1773,7 @@ mod tests {
                     let TraceSource::WorkerLookup(s) = q.trace() else {
                         panic!("a worker lookup")
                     };
-                    lookups.push((s.lookup(), q.paired()));
+                    lookups.push((s.lookup(), q.paired(), q.pass()));
                     a = p.evaluated((q.state(), q.paired(), None));
                 }
                 AliasNext::Done(WitnessEnd::Ready(cx)) => break cx,
@@ -1761,9 +1783,9 @@ mod tests {
         assert_eq!(
             lookups,
             [
-                (Lookup::Initial, 1),
-                (Lookup::Stored, 2),
-                (Lookup::Rebuilt, 2)
+                (Lookup::Initial, 1, AliasPass::Witness),
+                (Lookup::Stored, 2, AliasPass::Witness),
+                (Lookup::Rebuilt, 2, AliasPass::Witness)
             ]
         );
         assert_eq!(cx.kind(), CounterexampleKind::Aliased(3));
@@ -1780,6 +1802,7 @@ mod tests {
                     let TraceSource::Supplied(p) = q.trace() else {
                         panic!("supplied")
                     };
+                    assert_eq!(q.pass(), AliasPass::Display);
                     d = s.shown((q.state(), q.paired(), Some(p.len())));
                 }
                 LassoNext::Done(rows, _) => break rows,
@@ -1795,12 +1818,16 @@ mod tests {
                     let TraceSource::Supplied(p) = q.trace() else {
                         panic!("supplied")
                     };
+                    assert_eq!(q.pass(), AliasPass::Display);
                     d = s.shown((q.state(), q.paired(), Some(p.len())));
                 }
                 LassoNext::Done(rows, _) => break rows,
             }
         };
         assert_eq!(rows.0, [(0, 1, Some(1)), (1, 0, Some(2))]);
+        // an initial state prints its one row on the main thread, which builds no witness
+        let shown = InitialFailure::new(true, false).show().request();
+        assert_eq!(shown.map(|q| q.pass()), Some(AliasPass::Display));
     }
 
     /// The disposition of a resolution failure on each search end, through the constructors
