@@ -17,7 +17,7 @@ mod rep;
 mod state;
 mod walk;
 
-use warpspec_lir::build::abi::{build_outcome, build_raw_count, saturating_add_u32};
+use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
     BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
@@ -27,7 +27,7 @@ use warpspec_sema::startup::CompilerInput;
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
-use self::walk::{Ctx, Cursor, Lowering, Role, one};
+use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, one};
 use super::types::{
     CompileOptions, CompiledArtifact, CoreModel, CoreStmt, DeclineReason, LayoutPlan, ModelPurpose,
 };
@@ -277,7 +277,7 @@ fn module(
             b.ret(code)
         })?;
     }
-    successors_fn(&mut out, words, slots, checking)?;
+    successors_fn(&mut out, l, model, words, checking)?;
     fingerprints(&mut out, words, layout.schema.total_bits.bits())?;
     out.finish()
 }
@@ -308,80 +308,35 @@ fn invariants_fn(
     })
 }
 
+/// `successors`: every slot walked once in order, each emission point calling the sink
 fn successors_fn(
     out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    model: &CoreModel,
     words: u64,
-    slots: u32,
     checking: bool,
 ) -> BuildResult<()> {
     out.func("successors", U32, true, |f| {
         let s = f.param("s", words_ty(words), Pass::Ref)?;
         let mut b = f.body();
         let count = b.let_typed("count", TypedVal::lit(0u32))?;
-        b.for_range("k", TypedVal::lit(0u32), TypedVal::lit(slots), |b, k| {
-            let k = k.into_val();
-            let it = b.let_val("it", StagedVal::fill(StagedVal::u64(0), 1))?;
+        for slot in &model.slots {
+            let t = b.let_val("t", s.get())?;
+            let stop = b.let_val("stop", StagedVal::bool(false))?;
+            let sink = SinkWalk {
+                count: count.clone(),
+                stop,
+                checking,
+            };
+            let mut cx = Ctx::search(l, s.clone(), t, sink);
+            // the slot runs inside a loop of one pass, which a failing check leaves early
             b.infinite_loop(|b| {
-                let t = b.let_val("t", s.get())?;
-                let from = b.let_val("from", it.get())?;
-                let r = b.let_val(
-                    "r",
-                    b.call(
-                        "build",
-                        vec![
-                            StagedArg::local_ref(&s),
-                            StagedArg::local_ref(&t),
-                            StagedArg::value(k.clone()),
-                            StagedArg::local_ref(&it),
-                        ],
-                    )?,
-                )?;
-                let outcome = build_outcome(TypedVal::from_val(r.get())?).into_val();
-                b.if_then(
-                    outcome.clone().ne(StagedVal::u32(warpspec_abi::DISABLED))?,
-                    |b| {
-                        let copies = build_raw_count(TypedVal::from_val(r.get())?);
-                        let total = saturating_add_u32(b, count.get(), copies)?;
-                        b.assign_typed(&count, total)?;
-                        b.sink_generated()?;
-                        b.if_then(
-                            outcome.clone().eq(StagedVal::u32(warpspec_abi::BUILT))?,
-                            |b| b.sink_emit(t.get()),
-                        )?;
-                        b.if_then(
-                            outcome.clone().eq(StagedVal::u32(warpspec_abi::OVERFLOW))?,
-                            |b| b.sink_overflow(),
-                        )?;
-                        if checking {
-                            b.if_then(
-                                outcome
-                                    .clone()
-                                    .eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
-                                |b| {
-                                    let code = b.let_val(
-                                        "code",
-                                        b.call(
-                                            "pruned",
-                                            vec![
-                                                StagedArg::local_ref(&s),
-                                                StagedArg::value(k.clone()),
-                                                StagedArg::local_ref(&from),
-                                            ],
-                                        )?,
-                                    )?;
-                                    b.if_then(code.get().ne(StagedVal::u32(0))?, |b| {
-                                        b.sink_pruned(code.get())
-                                    })
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                let done = b.call("cursor_done", vec![StagedArg::local_ref(&it)])?;
-                b.if_then(done, |b| b.break_loop())
-            })
-        })?;
+                cx.stmts(b, &slot.guard)?;
+                let ok = cx.guard_value(&slot.guard_val)?;
+                b.if_then(ok, |b| cx.stmts(b, &slot.body))?;
+                b.break_loop()
+            })?;
+        }
         b.ret(count.get())
     })
 }

@@ -290,14 +290,19 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Writes an ordered effect, declining one inside speculative evaluation, where TLC may
-    /// not run it
+    /// Writes an ordered effect where the walk stands, which runs exactly where TLC evaluates
+    /// it: conditional arms are statements, never speculative
     fn effect(&mut self, effect: CoreEffect, id: Option<ExprId>) -> R<()> {
-        if !self.guards.is_empty() {
+        // Init's registers are followed at compile time, which an arm taken only at run time
+        // would leave unknown
+        if self.arms > 0
+            && self.regs.is_some()
+            && matches!(effect, CoreEffect::WriteRegister { .. })
+        {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!(
-                    "an effect inside a conditional value (expression {:?})",
+                    "TLCSet inside a conditional value of Init (expression {:?})",
                     id.map(ExprId::get)
                 ),
             }));

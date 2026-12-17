@@ -16,6 +16,11 @@
 //! A temporary is bound once, except a mutable scalar accumulator ([`CoreBuilder::declare_mut`]),
 //! which a later `Let` of the same id assigns, as a quantifier over a set only known at run time
 //! folds its members into one Boolean. No node that reads an accumulator is ever shared
+//!
+//! A conditional value's arm is an `If` with no else branch on the arm's path condition. Its
+//! bindings stay readable after the `If`, by the `Select` on the same condition that joins the
+//! arms and by nothing else: where the arm was not taken they hold an unspecified value of
+//! their sort, which that `Select` never picks
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};

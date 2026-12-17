@@ -46,21 +46,33 @@ impl From<&DeclineReason> for Declined {
     }
 }
 
-/// What one case produced: the interpreter's report, the specialized Init's two-way forks,
-/// and the lowered module
+/// What one case produced: the interpreter's report, the specialized model's shape, and the
+/// lowered module
 struct Ran {
     /// The interpreter's report, or how it stopped short of one
     reference: Result<FinalReport, String>,
-    core: Result<usize, Declined>,
+    core: Result<Shape, Declined>,
     compiled: Option<Result<CompiledArtifact, Declined>>,
 }
 
-/// The two-way forks at the top of Init
-fn init_forks(core: &CoreModel) -> usize {
-    core.init
-        .iter()
-        .filter(|s| matches!(s, CoreStmt::Fork { branches } if branches.len() == 2))
-        .count()
+/// The parts of a specialized model a case asserts
+#[derive(Debug, PartialEq, Eq)]
+struct Shape {
+    /// The two-way forks at the top of Init
+    init_forks: usize,
+    /// Next's slots, one per TLC action
+    slots: usize,
+}
+
+fn shape(core: &CoreModel) -> Shape {
+    Shape {
+        init_forks: core
+            .init
+            .iter()
+            .filter(|s| matches!(s, CoreStmt::Fork { branches } if branches.len() == 2))
+            .count(),
+        slots: core.slots.len(),
+    }
 }
 
 /// A directory of its own for the spec, removed when the test ends
@@ -188,10 +200,7 @@ fn run(name: &str, spec: &str, cfg: &str, vars: Vars, purpose: ModelPurpose) -> 
                     .as_ref()
                     .ok()
                     .map(|m| lower(m, &input, &plan, &opts).map_err(|d| Declined::from(&d)));
-                (
-                    core.as_ref().map(init_forks).map_err(Declined::from),
-                    compiled,
-                )
+                (core.as_ref().map(shape).map_err(Declined::from), compiled)
             };
             let reference = ready
                 .search()
@@ -367,6 +376,103 @@ fn both(ran: &Ran) -> Found {
         assert_eq!(lir, jit, "the LIR interpreter and Cranelift count alike");
     }
     jit
+}
+
+/// The verdict module a case lowered
+fn verdict(ran: &Ran) -> &warpspec_lir::VerifiedModule {
+    match ran.compiled.as_ref() {
+        Some(Ok(CompiledArtifact::Verdict(m))) => m,
+        other => panic!(
+            "a verdict module, not {:?}",
+            other.map(|r| r.as_ref().err())
+        ),
+    }
+}
+
+/// The functions `name` calls in `m`, in any statement or expression of its body
+fn callees(m: &Module, name: &str) -> Vec<String> {
+    use warpspec_lir::ir::{Arg, Block, Expr, ExprKind, Place, Stmt};
+    fn place(p: &Place, out: &mut Vec<String>) {
+        match p {
+            Place::Local(_) => {}
+            Place::Index(b, i) => {
+                place(b, out);
+                expr(i, out);
+            }
+            Place::Field(b, _) => place(b, out),
+        }
+    }
+    fn expr(e: &Expr, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x) => expr(x, out),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
+            ExprKind::Select(c, a, b) => {
+                expr(c, out);
+                expr(a, out);
+                expr(b, out);
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| expr(x, out)),
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| expr(x, out)),
+            ExprKind::Call { func, args, .. } => {
+                out.push(func.clone());
+                for a in args {
+                    match a {
+                        Arg::Value(x) => expr(x, out),
+                        Arg::Place(p) => place(p, out),
+                    }
+                }
+            }
+            ExprKind::Block { body, .. } => block(body, out),
+        }
+    }
+    fn block(b: &Block, out: &mut Vec<String>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { init, .. } => expr(init, out),
+                Stmt::LetRef { place: p, .. } => place(p, out),
+                Stmt::Assign { place: p, value } => {
+                    place(p, out);
+                    expr(value, out);
+                }
+                Stmt::Expr(e) | Stmt::Return(Some(e)) => expr(e, out),
+                Stmt::Exit { value, .. } => value.iter().for_each(|e| expr(e, out)),
+                Stmt::If { cond, then, els } => {
+                    expr(cond, out);
+                    block(then, out);
+                    els.iter().for_each(|b| block(b, out));
+                }
+                Stmt::While { cond, body } => {
+                    expr(cond, out);
+                    block(body, out);
+                }
+                Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                    block(body, out)
+                }
+                Stmt::Switch { scrutinee, arms } => {
+                    expr(scrutinee, out);
+                    arms.iter().for_each(|a| block(&a.body, out));
+                }
+                Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+            }
+        }
+    }
+    let f = m
+        .func(name)
+        .unwrap_or_else(|| panic!("the module has {name}"));
+    let mut out = Vec::new();
+    block(&f.body, &mut out);
+    out
 }
 
 fn reference(ran: &Ran) -> &FinalReport {
@@ -640,7 +746,7 @@ fn init_disjunction_of_register_writes_forks_in_tlc_order() {
     // TLC generates both initial states, one distinct, and the one successor of it
     assert_eq!(passed(&ran), (1, 3));
     assert_eq!(
-        ran.core,
+        ran.core.as_ref().map(|c| c.init_forks),
         Ok(1),
         "Init forks once, as TLC splits the disjunction"
     );
@@ -780,4 +886,101 @@ fn the_pipeline_sources_hold_no_heap_value_or_thread_local() {
         }
     }
     assert!(files >= 10, "the walk found the pipeline's sources");
+}
+
+#[test]
+fn next_splits_into_tlc_actions_each_walked_once() {
+    let ran = run(
+        "die_hard_slots",
+        DIE_HARD,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        die_hard_vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        ran.core.as_ref().map(|c| c.slots),
+        Ok(6),
+        "one slot per disjunct of Next"
+    );
+    let m = verdict(&ran);
+    assert_eq!(
+        callees(m, "successors"),
+        Vec::<String>::new(),
+        "successors walks every slot inline, with no build re-walk per successor"
+    );
+    let (distinct, generated) = passed(&ran);
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct,
+            generated,
+            stop: None
+        }
+    );
+
+    // a static existential splits into one action per binding, after the disjunction's own
+    let ran = run(
+        "exists_slots",
+        r#"---- MODULE ExistsSlots ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \/ \E i \in 1..3 : x' = (x + i) % 5
+        \/ x' = 0
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 3))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(ran.core.as_ref().map(|c| c.slots), Ok(4));
+    assert_eq!(passed(&ran), (5, 21));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 5,
+            generated: 21,
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn a_set_built_in_an_arm_not_taken_stops_nothing() {
+    // `{x + 100}` holds an integer no represented set can: only the arm TLC never takes
+    // builds it, so the search must not stop on it
+    let ran = run(
+        "untaken_arm",
+        r#"---- MODULE UntakenArm ----
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = {}
+Next == /\ x' = (x + 1) % 3
+        /\ s' = IF x < 5 THEN {x} ELSE {x + 100}
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |tree| {
+            vec![
+                (Sort::Int, int(0, 2)),
+                (
+                    Sort::Set(Box::new(Sort::Int)),
+                    VarRepr::BitSet {
+                        universe: ints(tree, 0..3),
+                        bits: Width::new(3),
+                    },
+                ),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (4, 5));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 4,
+            generated: 5,
+            stop: None
+        }
+    );
 }

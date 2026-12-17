@@ -96,27 +96,13 @@ impl Universes {
         };
         // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
-            let mut xs: Vec<CanonValue> = seen
-                .iter()
-                .filter(|v| Kind::of_value(v) == Some(k))
-                .cloned()
-                .collect();
-            let mut bad = false;
-            xs.sort_by(|a, b| {
-                tree.cmp(a, b).unwrap_or_else(|_| {
-                    bad = true;
-                    Ordering::Equal
-                })
-            });
-            if bad {
-                return Err(DeclineReason::IdentitySensitive {
-                    op: None,
-                    expr: None,
-                    why: "model values TLC cannot order against each other".into(),
-                });
+            let mut xs: Vec<CanonValue> = Vec::new();
+            for v in seen.iter().filter(|v| Kind::of_value(v) == Some(k)) {
+                if !xs.contains(v) {
+                    xs.push(v.clone());
+                }
             }
-            xs.dedup();
-            *u.values_mut(k) = xs;
+            *u.values_mut(k) = canonical(xs, tree)?;
         }
         Ok(u)
     }
@@ -156,6 +142,32 @@ impl Universes {
             })
             .collect()
     }
+}
+
+/// Distinct scalars of one kind in TLC's order, strictly increasing so a position names one
+/// value and a mask walk meets each member once; values TLC cannot order decline
+fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, DeclineReason> {
+    let unordered = || DeclineReason::IdentitySensitive {
+        op: None,
+        expr: None,
+        why: "values TLC cannot order against each other".into(),
+    };
+    let mut bad = false;
+    xs.sort_by(|a, b| {
+        tree.cmp(a, b).unwrap_or_else(|_| {
+            bad = true;
+            Ordering::Equal
+        })
+    });
+    if bad {
+        return Err(unordered());
+    }
+    for w in xs.windows(2) {
+        if tree.cmp(&w[0], &w[1]).map_err(|_| unordered())? != Ordering::Less {
+            return Err(unordered());
+        }
+    }
+    Ok(xs)
 }
 
 /// Every scalar inside `v`, record field names aside

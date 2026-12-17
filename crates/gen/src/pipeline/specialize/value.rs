@@ -1,9 +1,9 @@
 //! Value expressions: specialized to a [`CoreVal`], never branching statements
 //!
-//! A condition known only at run time evaluates the arms it guards speculatively, each with its
-//! path condition pushed on [`Spec::guards`], so every check an arm writes fires only where TLC
-//! would evaluate that arm; the arms' values are joined with a total `Select`. `/\`, `\/`, `=>`,
-//! quantifiers and CHOOSE short-circuit the same way, as TLC does
+//! A condition known only at run time evaluates each arm it guards inside a [`CoreStmt::If`] on
+//! the arm's path condition ([`Spec::arm`]), so the checks and effects an arm writes happen only
+//! where TLC evaluates that arm; the arms' values are joined with a total `Select` on the same
+//! condition. `/\`, `\/`, `=>`, quantifiers and CHOOSE short-circuit the same way, as TLC does
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{
@@ -458,6 +458,24 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Evaluates `f` only where `on` holds: its statements become a [`CoreStmt::If`] arm, whose
+    /// bindings a later choice on `on` reads and nothing else does, as its scope closes for CSE
+    pub(super) fn arm<T>(&mut self, on: CoreVal, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.arms += 1;
+        self.b.open();
+        let r = f(self);
+        let stmts = self.b.close();
+        self.arms -= 1;
+        if !stmts.is_empty() {
+            self.b.push(CoreStmt::If {
+                cond: on,
+                then_branch: stmts,
+                else_branch: Vec::new(),
+            });
+        }
+        r
+    }
+
     /// `a /\ rest` (`and`) or `a \/ rest`, evaluating `rest` only where `a` does not decide
     /// it, as TLC short-circuits: its checks fire only on that path
     pub(super) fn short(
@@ -472,9 +490,7 @@ impl<'a> Spec<'a> {
             None => {}
         }
         let on = if and { a.clone() } else { self.not(a.clone()) };
-        self.guards.push(on);
-        let r = rest(self);
-        self.guards.pop();
+        let r = self.arm(on, rest);
         match r {
             Ok(b) => Ok(self.connect(and, a, b)),
             // the rest is unreachable past a failed check, so only `a` deciding is left
@@ -510,13 +526,9 @@ impl<'a> Spec<'a> {
             Some(false) => return b(self),
             None => {}
         }
-        self.guards.push(c.clone());
-        let x = a(self);
-        self.guards.pop();
+        let x = self.arm(c.clone(), a);
         let nc = self.not(c.clone());
-        self.guards.push(nc);
-        let y = b(self);
-        self.guards.pop();
+        let y = self.arm(nc, b);
         match (x, y) {
             (Ok(x), Ok(y)) => self.select(c, x, y),
             (Ok(x), Err(Halt::Fault)) => Ok(x),
@@ -1258,11 +1270,10 @@ impl<'a> Spec<'a> {
             self.b
                 .bind(CoreExpr::Unary(CoreUnOp::Not, accv.clone()), Sort::Bool)
         };
-        self.guards.push(undecided);
-        let r = self
-            .value(body, &benv, st)
-            .and_then(|v| self.boolean(v, "a quantifier's body", Some(body.id())));
-        self.guards.pop();
+        let r = self.arm(undecided, |s| {
+            s.value(body, &benv, st)
+                .and_then(|v| s.boolean(v, "a quantifier's body", Some(body.id())))
+        });
         match r {
             Ok(v) => {
                 let op = if forall {

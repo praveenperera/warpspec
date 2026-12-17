@@ -17,16 +17,16 @@
 //! Actions are walked in continuation-passing style ([`action`]): the conjuncts after a branch
 //! point are specialized inside each branch, so which primed variables a path has assigned is
 //! always known statically. Value expressions ([`value`]) never branch statements: a condition
-//! known only at run time evaluates both arms speculatively, each under its path condition, so
-//! a check in the arm TLC does not take never fires, and joins them with a `Select`.
+//! known only at run time evaluates each arm inside a [`CoreStmt::If`] on its path condition, so
+//! nothing in the arm TLC does not take runs, and joins their values with a `Select`.
 //!
 //! Whatever the walk cannot compile exactly is a [`DeclineReason`] for the whole check, which
 //! `warpspec-interp` then runs: a value whose TLC behavior depends on its Java form (a
 //! `canon::Decline`), an argument or LET definition with effects that TLC's call-by-need would
 //! run a different number of times, recursion with no static bound, or a construct this pass
 //! does not lower. The per-walk state is small and explicit: the environment of local names
-//! ([`Env`]), the successor under construction ([`St`]) and the path conditions of speculative
-//! evaluation; there is no ambient mode flag and no shared mutable cache
+//! ([`Env`]), the successor under construction ([`St`]) and how many conditional arms enclose
+//! the point; there is no ambient mode flag and no shared mutable cache
 
 mod action;
 mod builtin;
@@ -43,8 +43,8 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, Node, OpError, 
 
 use super::core_ir::{CoreBuilder, CoreParts};
 use super::types::{
-    Analysis, CompileOptions, CoreBinOp, CoreExpr, CoreModel, CoreSlot, CoreStmt, CoreUnOp,
-    CoreVal, DeclineReason, FaultSiteId, LayoutPlan, Sort,
+    Analysis, CompileOptions, CoreModel, CoreSlot, CoreStmt, CoreVal, DeclineReason, FaultSiteId,
+    LayoutPlan, Sort,
 };
 
 pub use env::Env;
@@ -87,12 +87,12 @@ pub fn specialize(
     }
     let mut s = Spec::new(input, analysis, layout, opts);
     let init = s.init()?;
-    let next = s.next()?;
+    let slots = s.next()?;
     let invariants = s.invariants()?;
     let view = s.view()?;
     let parts = CoreParts {
         init,
-        slots: vec![next],
+        slots,
         invariants,
         // CONSTRAINT and ACTION_CONSTRAINT are specialized into each path that emits a state, as
         // ordered `Prune`s over the successor the path built, so no standalone form is needed
@@ -101,6 +101,33 @@ pub fn specialize(
         view,
     };
     Ok(s.b.finish(parts))
+}
+
+/// Splits a slot body at a leading disjunction or static existential into one body per
+/// branch, recursively, in branch order: the slots then emit what the one body would, in the
+/// same order. Only pure bindings may stand before the branch point, as every branch repeats
+/// them; a check or effect there keeps the body whole
+fn split_actions(mut body: Vec<CoreStmt>, out: &mut Vec<Vec<CoreStmt>>) {
+    let branch_point = matches!(body.last(), Some(CoreStmt::Fork { .. }))
+        && body[..body.len() - 1]
+            .iter()
+            .all(|s| matches!(s, CoreStmt::Let { .. }));
+    if !branch_point {
+        out.push(body);
+        return;
+    }
+    let Some(CoreStmt::Fork { branches }) = body.pop() else {
+        unreachable!("a body ending in a fork")
+    };
+    for br in branches {
+        let mut b = body.clone();
+        b.extend(br);
+        split_actions(b, out);
+    }
+}
+
+fn unsupported_reason(why: &str) -> DeclineReason {
+    DeclineReason::UnsupportedFeature { why: why.into() }
 }
 
 /// Why a walk stopped before giving a value
@@ -158,9 +185,9 @@ pub(crate) struct Spec<'a> {
     layout: &'a LayoutPlan,
     opts: &'a CompileOptions,
     b: CoreBuilder,
-    /// Path conditions of the speculative evaluation in progress, outermost first: a check
-    /// written now fires only where all of them hold
-    guards: Vec<CoreVal>,
+    /// How many conditional arms enclose the current point: each is a [`CoreStmt::If`] that
+    /// runs only where TLC evaluates it, so what it writes happens only there
+    arms: u32,
     /// The check stage faults are raised in now
     stage: FaultStage,
     /// Operator calls unfolded around the current point
@@ -187,7 +214,7 @@ impl<'a> Spec<'a> {
             layout,
             opts,
             b: CoreBuilder::new(),
-            guards: Vec::new(),
+            arms: 0,
             stage: FaultStage::Next,
             depth: 0,
             typed_models: input
@@ -233,19 +260,33 @@ impl<'a> Spec<'a> {
         Ok(self.b.take_root())
     }
 
-    fn next(&mut self) -> Result<CoreSlot, DeclineReason> {
+    /// Next as TLC's actions, one slot each in TLC's order
+    fn next(&mut self) -> Result<Vec<CoreSlot>, DeclineReason> {
         let st = St {
             mode: Mode::Next,
             primed: vec![None; self.vars()],
         };
         self.action_root(&self.input.plan.next, st)?;
-        Ok(CoreSlot {
-            index: 0,
-            name: "Next".into(),
-            guard: Vec::new(),
-            guard_val: CoreVal::Static(self.tree.bool(true)),
-            body: self.b.take_root(),
-        })
+        let mut bodies = Vec::new();
+        split_actions(self.b.take_root(), &mut bodies);
+        let one = bodies.len() == 1;
+        bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| {
+                Ok(CoreSlot {
+                    index: u32::try_from(i).map_err(|_| unsupported_reason("too many actions"))?,
+                    name: if one {
+                        "Next".into()
+                    } else {
+                        format!("Next[{i}]")
+                    },
+                    guard: Vec::new(),
+                    guard_val: CoreVal::Static(self.tree.bool(true)),
+                    body,
+                })
+            })
+            .collect()
     }
 
     fn invariants(&mut self) -> Result<Invariants, DeclineReason> {
@@ -289,19 +330,8 @@ impl<'a> Spec<'a> {
         self.b.site(FaultKind::new(cause, self.stage), label, expr)
     }
 
-    /// The conjunction of the current path conditions, none outside speculation
-    fn path(&mut self) -> Option<CoreVal> {
-        let gs = self.guards.clone();
-        let mut it = gs.into_iter();
-        let first = it.next()?;
-        Some(it.fold(first, |acc, g| {
-            self.b
-                .bind(CoreExpr::Binary(CoreBinOp::And, acc, g), Sort::Bool)
-        }))
-    }
-
-    /// Writes a check that `ok` holds wherever the current path is reached; a check that
-    /// certainly fails ends the path
+    /// Writes a check that `ok` holds where the current point is reached, which the enclosing
+    /// statements decide; a check that certainly fails ends the path
     fn check(
         &mut self,
         ok: CoreVal,
@@ -314,20 +344,7 @@ impl<'a> Spec<'a> {
             return Ok(());
         }
         let site = self.site(cause, label, expr);
-        let cond = match self.path() {
-            None => ok,
-            Some(path) => {
-                let unreached = self
-                    .b
-                    .bind(CoreExpr::Unary(CoreUnOp::Not, path), Sort::Bool);
-                match known {
-                    Some(_) => unreached,
-                    None => self
-                        .b
-                        .bind(CoreExpr::Binary(CoreBinOp::Or, unreached, ok), Sort::Bool),
-                }
-            }
-        };
+        let cond = ok;
         self.b.check(cond, site);
         if known == Some(false) {
             return Err(Halt::Fault);

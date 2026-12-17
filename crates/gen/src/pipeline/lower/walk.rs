@@ -1,6 +1,9 @@
 //! Lowering one ANF statement list into an LIR block, once per function that walks it
 //!
-//! A slot's body is lowered for `build` and for `fault` alike, both walking the same paths:
+//! `successors` walks each slot once, front to back, calling the search's sink at every
+//! emission point and leaving the slot at the first failing check, so a state's expansion
+//! costs one walk. A slot's body is lowered again for `build` and for `fault`, which the trace
+//! walks replay one successor at a time, all three walking the same paths in the same order:
 //! each emission point (an `Emit`, or a `Prune` whose condition fails, which TLC counts as a
 //! generated successor it then drops) has an ordinal in walk order, and a call with cursor `c`
 //! returns at emission `c`, leaving `c + 1` in the cursor, or reports that none is left with
@@ -15,8 +18,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
-    BlockBuilder, BuildError, BuildResult, StagedLocal, StagedVal, TypedVal,
+    BlockBuilder, BuildError, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
@@ -25,8 +29,23 @@ use super::rep::{Kind, Rep, Universes};
 use super::state::{Field, eq};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{
-    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite, FaultSiteId, TempId,
+    CoreBinOp, CoreExpr, CoreStmt, CoreUnOp, CoreVal, DeclineReason, FaultSite, FaultSiteId, Sort,
+    TempId,
 };
+
+/// The temporaries `stmts` bind at its own level or inside its `If` arms, which outlive it
+fn arm_bindings(stmts: &[CoreStmt]) -> Box<dyn Iterator<Item = (TempId, &Sort)> + '_> {
+    Box::new(stmts.iter().flat_map(|s| match s {
+        CoreStmt::Let { dst, sort, .. } => Box::new(std::iter::once((*dst, sort)))
+            as Box<dyn Iterator<Item = (TempId, &Sort)> + '_>,
+        CoreStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => Box::new(arm_bindings(then_branch).chain(arm_bindings(else_branch))),
+        _ => Box::new(std::iter::empty()),
+    }))
+}
 
 /// The packed result of a build that made one successor with `outcome`
 pub fn one(outcome: u32) -> u32 {
@@ -61,6 +80,9 @@ impl Lowering<'_> {
 /// Which function a walk lowers into
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// `successors`: each emission point calls the sink, and a failing check reports an
+    /// overflow and leaves the slot
+    Search,
     /// `build`: a failing check leaves its site in `t[0]` and answers an overflow
     Build,
     /// `fault`: a failing check answers its fault code
@@ -77,6 +99,16 @@ pub struct Cursor {
     pub at: StagedLocal,
 }
 
+/// What a `successors` walk of one slot keeps: the successors generated so far and whether a
+/// failing check left the slot, which every loop around the failure reads to leave too
+#[derive(Clone)]
+pub struct SinkWalk {
+    pub count: TypedLocal<u32>,
+    pub stop: StagedLocal,
+    /// Whether a pruned successor is checked against the invariants, as TLC does
+    pub checking: bool,
+}
+
 /// One walk's view of the function it lowers into
 #[derive(Clone)]
 pub struct Ctx<'m> {
@@ -85,6 +117,7 @@ pub struct Ctx<'m> {
     pub s: StagedLocal,
     pub t: Option<StagedLocal>,
     pub cursor: Option<Cursor>,
+    pub sink: Option<SinkWalk>,
     temps: HashMap<TempId, (StagedLocal, Rep)>,
 }
 
@@ -106,8 +139,16 @@ impl<'m> Ctx<'m> {
             s,
             t,
             cursor,
+            sink: None,
             temps: HashMap::new(),
         }
+    }
+
+    /// A `successors` walk of one slot into the successor `t`
+    pub fn search(l: &'m Lowering<'m>, s: StagedLocal, t: StagedLocal, sink: SinkWalk) -> Self {
+        let mut cx = Ctx::new(l, Role::Search, s, Some(t), None);
+        cx.sink = Some(sink);
+        cx
     }
 
     fn u(&self) -> &'m Universes {
@@ -154,6 +195,22 @@ impl<'m> Ctx<'m> {
                     else_branch,
                 } => {
                     let c = self.operand(cond, &Rep::Bool)?;
+                    // an arm's bindings stay readable after it (`core_ir`), so each is
+                    // declared here holding its form's zero and assigned inside the arm
+                    for (dst, sort) in arm_bindings(then_branch).chain(arm_bindings(else_branch)) {
+                        if self.temps.contains_key(&dst) {
+                            continue;
+                        }
+                        let rep = match Rep::of(sort, self.u()) {
+                            Ok(r) => r,
+                            Err(d) => {
+                                self.l.decline.borrow_mut().get_or_insert(d);
+                                return Err(BuildError::InvalidMeta("declined".into()));
+                            }
+                        };
+                        let local = b.let_val(&format!("v{}", dst.0), rep.zero(self.u())?)?;
+                        self.temps.insert(dst, (local, rep));
+                    }
                     let (mut x, mut y) = (self.clone(), self.clone());
                     b.if_else(c, |b| x.stmts(b, then_branch), |b| y.stmts(b, else_branch))?;
                 }
@@ -168,7 +225,10 @@ impl<'m> Ctx<'m> {
                     elem_sort,
                     domain,
                     body,
-                } => self.lower_loop(b, *elem, elem_sort, domain, body)?,
+                } => {
+                    self.lower_loop(b, *elem, elem_sort, domain, body)?;
+                    self.leave_if_stopped(b)?;
+                }
                 CoreStmt::AssignVar { var, value } => {
                     let (Some(t), Some(field), Some(rep)) = (
                         self.t.clone(),
@@ -205,8 +265,12 @@ impl<'m> Ctx<'m> {
         Ok(())
     }
 
-    /// An emission point: the build returns here when the cursor names it
+    /// An emission point: the build returns here when the cursor names it, and the search
+    /// hands the successor to its sink
     fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> BuildResult<()> {
+        if self.role == Role::Search {
+            return self.sink_emission(b, outcome);
+        }
         let Some(c) = &self.cursor else {
             return self.l.no("a successor outside a slot walk");
         };
@@ -225,6 +289,39 @@ impl<'m> Ctx<'m> {
         b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)
     }
 
+    /// One generated successor of the search, counted and given to the sink as `outcome`
+    fn sink_emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> BuildResult<()> {
+        let (Some(sink), Some(t)) = (&self.sink, &self.t) else {
+            return self.l.no("a search walk without a successor");
+        };
+        let total = saturating_add_u32(b, sink.count.get(), TypedVal::lit(1u32))?;
+        b.assign_typed(&sink.count, total)?;
+        b.sink_generated()?;
+        match outcome {
+            warpspec_abi::BUILT => b.sink_emit(t.get()),
+            warpspec_abi::CONSTRAINED if sink.checking => {
+                // TLC checks the invariants on a successor the constraints prune
+                let code = b.let_val(
+                    "pruned_code",
+                    b.call("invariants_hold", vec![StagedArg::local_ref(t)])?,
+                )?;
+                b.if_then(code.get().ne(StagedVal::u32(0))?, |b| {
+                    b.sink_pruned(code.get())
+                })
+            }
+            warpspec_abi::CONSTRAINED => Ok(()),
+            _ => b.sink_overflow(),
+        }
+    }
+
+    /// Leaves the loop around a search walk's failure too, up to the slot's own
+    fn leave_if_stopped(&self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<()> {
+        match &self.sink {
+            Some(sink) => b.if_then(sink.stop.get(), |b| b.break_loop()),
+            None => Ok(()),
+        }
+    }
+
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> BuildResult<()> {
         let (at, kind) = match site {
@@ -238,6 +335,14 @@ impl<'m> Ctx<'m> {
             ),
         };
         match self.role {
+            Role::Search => {
+                let Some(sink) = &self.sink else {
+                    return self.l.no("a search walk without a sink");
+                };
+                self.sink_emission(b, warpspec_abi::OVERFLOW)?;
+                b.assign_local(&sink.stop, StagedVal::bool(true))?;
+                b.break_loop()
+            }
             Role::Build => {
                 let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
                     return self.l.no("a build without a successor");
@@ -552,7 +657,8 @@ impl<'m> Ctx<'m> {
             O::Mul => self.int(x)?.wrapping_mul(self.int(y)?),
             O::Div => {
                 // total on every input: the specializer's checks rule out a zero divisor
-                // where TLC divides, and a speculative division must not trap
+                // where TLC divides, and a hoisted arm binding read where its arm was not
+                // taken must not trap
                 let p = self.int(x)?;
                 let q = self.int(y)?;
                 let q = StagedVal::select(
