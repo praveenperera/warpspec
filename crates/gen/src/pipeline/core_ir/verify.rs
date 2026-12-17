@@ -1,0 +1,745 @@
+//! The Core verifier: the checks every [`CoreProgram`] passes before lowering
+//!
+//! A program verifies when every temporary is defined once, by a statement that dominates each
+//! use and with the sort each use claims; nothing an arm, branch or loop body binds is read
+//! outside it; every partial operation follows the check that guards it or is total on its
+//! operands; no Init or constraint reads a state it has no access to, and nothing reads the
+//! successor through a primed read; every fault site exists and belongs to the stage of the
+//! region that raises it; every effect carries the phase of its region, and the successor
+//! effects are numbered 1, 2, ... in walk order with none inside a run-time loop; every
+//! candidate has one value per variable; and every code the ABI packs fits its field
+
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use std::collections::{HashMap, HashSet};
+
+use warpspec_abi::FaultStage;
+use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
+use warpspec_value::canon::{Node, Read, Reader};
+
+use super::{
+    Action, Block, CHECK_EFFECT, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
+    EffectPhase, EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId,
+    each_operand,
+};
+use crate::pipeline::specialize::sorts;
+
+/// The highest invariant count whose codes stay clear of every flag `invariants_hold` and the
+/// pruned checks pack beside them
+const MAX_INVARIANTS: usize = (warpspec_abi::PRUNED_TRUNCATED as usize) - 1;
+
+/// Why a program fails verification: a defect of the specializer, never a decline
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreVerifyError {
+    /// A temporary read where no statement before it, in a scope that encloses the read,
+    /// defines it: an undefined one, or one an arm or loop body defined
+    NotInScope(TempId),
+    /// A temporary defined twice
+    Redefined(TempId),
+    /// A temporary past the program's temporaries
+    UnknownTemp(TempId),
+    /// A use claims a sort other than the temporary's own
+    SortMismatch {
+        temp: TempId,
+        declared: Sort,
+        used: Sort,
+    },
+    /// A condition, check, quantifier body or invariant whose value is no Boolean
+    NotBoolean(String),
+    /// A value yielded to a join of another sort
+    YieldSort { want: Sort, found: Sort },
+    /// A check whose condition is known to be false, which must be a raise ending its block
+    KnownFailure(FaultSiteId),
+    /// A partial operation with no check before it and no proof it is total on its operands
+    UnguardedPartial(TempId),
+    /// A primed read: a successor's values are operands, never read back from a state
+    PrimedRead,
+    /// A read of the current state where there is none (Init and its constraints)
+    StateRead,
+    /// A fault site past the program's sites
+    UnknownSite(FaultSiteId),
+    /// A fault raised in a region of another stage
+    WrongStage {
+        site: FaultSiteId,
+        stage: FaultStage,
+    },
+    /// An effect or register read of a phase other than its region's
+    WrongPhase {
+        expected: EffectPhase,
+        found: EffectPhase,
+    },
+    /// A successor effect whose number is not the next in walk order, or a number where the
+    /// runtime counts none
+    EffectNumber {
+        expected: Option<u64>,
+        found: Option<u64>,
+    },
+    /// A candidate with another number of values than the state has variables, or an
+    /// incomplete one that assigns every variable
+    Candidate(String),
+    /// A loop plan with no bound, or a domain that is no set
+    Plan(String),
+    /// A count past what the ABI's fields hold
+    AbiRange(String),
+}
+
+impl std::fmt::Display for CoreVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Core verification failed: {self:?}")
+    }
+}
+
+impl std::error::Error for CoreVerifyError {}
+
+/// A [`CoreProgram`] that passed [`verify_core`], with the facts lowering reads from it
+#[derive(Clone, Debug)]
+pub struct VerifiedCore {
+    program: CoreProgram,
+    effect_cuts: Vec<u64>,
+}
+
+impl VerifiedCore {
+    /// The verified program
+    pub fn program(&self) -> &CoreProgram {
+        &self.program
+    }
+
+    /// The number of the last successor effect through each slot, in slot order, 0 before
+    /// any
+    pub fn effect_cuts(&self) -> &[u64] {
+        &self.effect_cuts
+    }
+}
+
+/// Which part of the program a region belongs to, which decides its stage, phase and reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Region {
+    InitBody,
+    InitJudge,
+    NextBody,
+    NextJudge,
+    State,
+}
+
+impl Region {
+    fn phase(self) -> EffectPhase {
+        match self {
+            Region::InitBody => EffectPhase::Init,
+            Region::InitJudge => EffectPhase::InitCheck,
+            Region::NextBody | Region::NextJudge => EffectPhase::Successor,
+            Region::State => EffectPhase::State,
+        }
+    }
+
+    fn stage_ok(self, stage: FaultStage) -> bool {
+        match self {
+            Region::InitBody | Region::NextBody | Region::State => stage == FaultStage::Next,
+            Region::InitJudge => stage == FaultStage::Constraint,
+            Region::NextJudge => {
+                matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
+            }
+        }
+    }
+
+    fn reads_state(self) -> bool {
+        match self {
+            Region::InitBody | Region::InitJudge => false,
+            Region::NextBody | Region::NextJudge | Region::State => true,
+        }
+    }
+
+    fn judge(self) -> Region {
+        match self {
+            Region::InitBody | Region::InitJudge => Region::InitJudge,
+            Region::NextBody | Region::NextJudge | Region::State => Region::NextJudge,
+        }
+    }
+}
+
+type V<T = ()> = Result<T, CoreVerifyError>;
+
+struct Verifier<'p> {
+    p: &'p CoreProgram,
+    defined: HashSet<TempId>,
+    /// The node each pure temporary binds, which a guard is read through
+    defs: HashMap<TempId, CoreExpr>,
+    scopes: Vec<HashSet<TempId>>,
+    /// The number of the last successor effect met in walk order
+    effects: u64,
+    /// How many run-time loops enclose the point
+    loops: u32,
+}
+
+/// Verifies `p`, giving the only form lowering accepts
+pub fn verify_core(p: CoreProgram) -> Result<VerifiedCore, CoreVerifyError> {
+    let mut v = Verifier {
+        p: &p,
+        defined: HashSet::new(),
+        defs: HashMap::new(),
+        scopes: vec![HashSet::new()],
+        effects: 0,
+        loops: 0,
+    };
+    if p.invariants.len() > MAX_INVARIANTS {
+        return Err(CoreVerifyError::AbiRange(format!(
+            "{} invariants, past the {MAX_INVARIANTS} an invariant code holds",
+            p.invariants.len()
+        )));
+    }
+    if u32::try_from(p.sites.len()).is_err() || u32::try_from(p.temps.len()).is_err() {
+        return Err(CoreVerifyError::AbiRange(
+            "more fault sites or temporaries than a u32 counts".into(),
+        ));
+    }
+    v.scoped(|v| v.action(&p.init, Region::InitBody))?;
+    let mut effect_cuts = Vec::with_capacity(p.next.len());
+    for slot in &p.next {
+        v.scoped(|v| v.action(&slot.body, Region::NextBody))?;
+        effect_cuts.push(v.effects);
+    }
+    for inv in &p.invariants {
+        v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::State))?;
+    }
+    if let Some(view) = &p.view {
+        v.scoped(|v| v.block_any(view, Region::State))?;
+    }
+    drop(v);
+    Ok(VerifiedCore {
+        program: p,
+        effect_cuts,
+    })
+}
+
+impl Verifier<'_> {
+    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> V<T>) -> V<T> {
+        self.scopes.push(HashSet::new());
+        let r = f(self);
+        self.scopes.pop();
+        r
+    }
+
+    fn sort_of(&self, t: TempId) -> V<&Sort> {
+        self.p
+            .temps
+            .get(t.0 as usize)
+            .ok_or(CoreVerifyError::UnknownTemp(t))
+    }
+
+    fn define(&mut self, t: TempId, sort: &Sort) -> V {
+        let declared = self.sort_of(t)?;
+        if declared != sort {
+            return Err(CoreVerifyError::SortMismatch {
+                temp: t,
+                declared: declared.clone(),
+                used: sort.clone(),
+            });
+        }
+        if !self.defined.insert(t) {
+            return Err(CoreVerifyError::Redefined(t));
+        }
+        self.scopes
+            .last_mut()
+            .expect("a scope stays open")
+            .insert(t);
+        Ok(())
+    }
+
+    fn operand(&self, v: &CoreVal) -> V<Sort> {
+        match v {
+            CoreVal::Static(c) => Ok(sorts::of_value(c)),
+            CoreVal::Dynamic(t, s) => {
+                let declared = self.sort_of(*t)?;
+                if declared != s {
+                    return Err(CoreVerifyError::SortMismatch {
+                        temp: *t,
+                        declared: declared.clone(),
+                        used: s.clone(),
+                    });
+                }
+                if !self.scopes.iter().any(|sc| sc.contains(t)) {
+                    return Err(CoreVerifyError::NotInScope(*t));
+                }
+                Ok(s.clone())
+            }
+        }
+    }
+
+    fn boolean(&self, v: &CoreVal, what: &str) -> V {
+        match self.operand(v)? {
+            Sort::Bool => Ok(()),
+            other @ Sort::Bottom
+            | other @ Sort::Int
+            | other @ Sort::Str
+            | other @ Sort::Model
+            | other @ Sort::Set(_)
+            | other @ Sort::Seq(_)
+            | other @ Sort::Tuple(_)
+            | other @ Sort::Record(_)
+            | other @ Sort::Function { .. }
+            | other @ Sort::Dynamic => Err(CoreVerifyError::NotBoolean(format!(
+                "{what} of sort {other:?}"
+            ))),
+        }
+    }
+
+    fn site(&self, site: FaultSiteId, r: Region) -> V {
+        let s = self
+            .p
+            .sites
+            .get(site.0 as usize)
+            .ok_or(CoreVerifyError::UnknownSite(site))?;
+        if s.id != site {
+            return Err(CoreVerifyError::UnknownSite(site));
+        }
+        let stage = s.fault.stage();
+        if !r.stage_ok(stage) {
+            return Err(CoreVerifyError::WrongStage { site, stage });
+        }
+        Ok(())
+    }
+
+    fn effect_site(&mut self, site: EffectSite, r: Region) -> V {
+        if site.phase != r.phase() {
+            return Err(CoreVerifyError::WrongPhase {
+                expected: r.phase(),
+                found: site.phase,
+            });
+        }
+        let expected =
+            (site.phase == EffectPhase::Successor && self.loops == 0).then_some(self.effects + 1);
+        if site.number != expected {
+            return Err(CoreVerifyError::EffectNumber {
+                expected,
+                found: site.number,
+            });
+        }
+        if let Some(n) = expected {
+            if n >= CHECK_EFFECT || n >= u64::from(ALL_NUMBERED_EFFECTS) {
+                return Err(CoreVerifyError::AbiRange(format!(
+                    "effect number {n} past the runtime's"
+                )));
+            }
+            self.effects = n;
+        }
+        Ok(())
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt], r: Region) -> V {
+        for (i, s) in stmts.iter().enumerate() {
+            match s {
+                Stmt::Let { dst, sort, def } => {
+                    match def {
+                        Def::Expr(e) => {
+                            self.expr(e, r)?;
+                            // the check just before must prove the operation's own condition
+                            // on its own operands
+                            let guarded = i.checked_sub(1).is_some_and(|j| {
+                                if let Stmt::Check { cond, .. } = &stmts[j] {
+                                    self.proves(cond, e)
+                                } else {
+                                    false
+                                }
+                            });
+                            if partial(e) && !guarded && !total_on(e) {
+                                return Err(CoreVerifyError::UnguardedPartial(*dst));
+                            }
+                            self.defs.insert(*dst, e.clone());
+                        }
+                        Def::ReadRegister { site, .. } => {
+                            self.effect_site(*site, r)?;
+                            if *sort != Sort::Int {
+                                return Err(CoreVerifyError::SortMismatch {
+                                    temp: *dst,
+                                    declared: sort.clone(),
+                                    used: Sort::Int,
+                                });
+                            }
+                        }
+                    }
+                    self.define(*dst, sort)?;
+                }
+                Stmt::Check { cond, site } => {
+                    self.boolean(cond, "a check")?;
+                    self.site(*site, r)?;
+                    if known_bool(cond) == Some(false) {
+                        return Err(CoreVerifyError::KnownFailure(*site));
+                    }
+                }
+                Stmt::Effect { effect, site } => {
+                    match effect {
+                        super::Effect::Print { label, value } => {
+                            self.operand(label)?;
+                            self.operand(value)?;
+                        }
+                        super::Effect::PrintT { value }
+                        | super::Effect::WriteRegister { value, .. } => {
+                            self.operand(value)?;
+                        }
+                    }
+                    self.effect_site(*site, r)?;
+                }
+                Stmt::If {
+                    cond,
+                    join,
+                    sort,
+                    then,
+                    els,
+                } => {
+                    self.boolean(cond, "a conditional")?;
+                    self.scoped(|v| v.block(then, sort, r))?;
+                    self.scoped(|v| v.block(els, sort, r))?;
+                    self.define(*join, sort)?;
+                }
+                Stmt::Fold {
+                    acc, plan, body, ..
+                } => {
+                    self.scoped(|v| {
+                        v.plan(plan)?;
+                        v.loops += 1;
+                        let res = v.block(body, &Sort::Bool, r);
+                        v.loops -= 1;
+                        res
+                    })?;
+                    self.define(*acc, &Sort::Bool)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `cond` holding proves the partial `e` cannot fail: `q # 0` before `p \div q`,
+    /// `q > 0` before `p % q`, `Len(s) > 0` before `Head(s)` or `Tail(s)`, and
+    /// `k \in DOMAIN f` before `f[k]`, each on the operation's own operands
+    fn proves(&self, cond: &CoreVal, e: &CoreExpr) -> bool {
+        let CoreVal::Dynamic(t, _) = cond else {
+            return false;
+        };
+        let Some(CoreExpr::Binary(op, a, b)) = self.defs.get(t) else {
+            return false;
+        };
+        let zero = |v: &CoreVal| static_int(v) == Some(0);
+        match e {
+            CoreExpr::Binary(CoreBinOp::Div, _, q) => {
+                *op == CoreBinOp::Ne && ((a == q && zero(b)) || (b == q && zero(a)))
+            }
+            CoreExpr::Binary(CoreBinOp::Mod, _, q) => {
+                (*op == CoreBinOp::Gt && a == q && zero(b))
+                    || (*op == CoreBinOp::Lt && b == q && zero(a))
+            }
+            CoreExpr::Unary(CoreUnOp::Head | CoreUnOp::Tail, s) => {
+                (*op == CoreBinOp::Gt && zero(b) && self.is_len(a, s))
+                    || (*op == CoreBinOp::Lt && zero(a) && self.is_len(b, s))
+            }
+            CoreExpr::Binary(CoreBinOp::Apply, f, k) => {
+                *op == CoreBinOp::In && a == k && self.within_domain(b, f)
+            }
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::MakeSet(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::InternOp { .. } => false,
+        }
+    }
+
+    /// Whether `l` is `Len(s)`
+    fn is_len(&self, l: &CoreVal, s: &CoreVal) -> bool {
+        match l {
+            CoreVal::Dynamic(t, _) => {
+                matches!(self.defs.get(t), Some(CoreExpr::Unary(CoreUnOp::Len, x)) if x == s)
+            }
+            CoreVal::Static(_) => false,
+        }
+    }
+
+    /// Whether every member of the set `d` is in `DOMAIN f`: `d` is `DOMAIN f` itself, or the
+    /// static domain a tuple's or record's sort fixes
+    fn within_domain(&self, d: &CoreVal, f: &CoreVal) -> bool {
+        match d {
+            CoreVal::Dynamic(t, _) => {
+                matches!(self.defs.get(t), Some(CoreExpr::Unary(CoreUnOp::Domain, x)) if x == f)
+            }
+            CoreVal::Static(c) => {
+                let Node::Set(ks) = c.node() else {
+                    return false;
+                };
+                match sorts::of(f) {
+                    Sort::Tuple(xs) => ks.iter().all(
+                        |k| matches!(k.node(), Node::Int(i) if i >= 1 && (i as usize) <= xs.len()),
+                    ),
+                    Sort::Record(fs) => ks.iter().all(
+                        |k| matches!(k.node(), Node::Str(s) if fs.contains_key(Reader.str_text(s))),
+                    ),
+                    Sort::Bottom
+                    | Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Model
+                    | Sort::Set(_)
+                    | Sort::Seq(_)
+                    | Sort::Function { .. }
+                    | Sort::Dynamic => false,
+                }
+            }
+        }
+    }
+
+    fn expr(&self, e: &CoreExpr, r: Region) -> V {
+        match e {
+            CoreExpr::ReadPrime(_) => return Err(CoreVerifyError::PrimedRead),
+            CoreExpr::ReadVar(_) if !r.reads_state() => return Err(CoreVerifyError::StateRead),
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::MakeSet(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::InternOp { .. } => {}
+        }
+        let mut res = Ok(());
+        each_operand(e, &mut |v| {
+            if res.is_ok() {
+                res = self.operand(v).map(|_| ());
+            }
+        });
+        res
+    }
+
+    /// A block yielding a value of `want`
+    fn block(&mut self, b: &Block, want: &Sort, r: Region) -> V {
+        self.stmts(&b.stmts, r)?;
+        match &b.end {
+            End::Yield(v) => {
+                let found = self.operand(v)?;
+                if sorts::join(&found, want) != *want {
+                    return Err(CoreVerifyError::YieldSort {
+                        want: want.clone(),
+                        found,
+                    });
+                }
+                Ok(())
+            }
+            End::Raise(site) => self.site(*site, r),
+            End::If { cond, then, els } => {
+                self.boolean(cond, "a conditional end")?;
+                self.scoped(|v| v.block(then, want, r))?;
+                self.scoped(|v| v.block(els, want, r))
+            }
+        }
+    }
+
+    /// A block yielding a value of any one sort (the VIEW)
+    fn block_any(&mut self, b: &Block, r: Region) -> V {
+        let want = yielded_sort(b);
+        self.block(b, &want, r)
+    }
+
+    fn plan(&mut self, plan: &IterPlan) -> V {
+        if plan.bounds.is_empty() {
+            return Err(CoreVerifyError::Plan("a loop with no bound".into()));
+        }
+        for b in &plan.bounds {
+            match self.operand(&b.domain)? {
+                Sort::Set(e) if *e == b.sort || *e == Sort::Bottom => {}
+                other @ Sort::Bottom
+                | other @ Sort::Bool
+                | other @ Sort::Int
+                | other @ Sort::Str
+                | other @ Sort::Model
+                | other @ Sort::Set(_)
+                | other @ Sort::Seq(_)
+                | other @ Sort::Tuple(_)
+                | other @ Sort::Record(_)
+                | other @ Sort::Function { .. }
+                | other @ Sort::Dynamic => {
+                    return Err(CoreVerifyError::Plan(format!(
+                        "a bound of sort {:?} over a domain of sort {other:?}",
+                        b.sort
+                    )));
+                }
+            }
+        }
+        for b in &plan.bounds {
+            self.define(b.elem, &b.sort)?;
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, a: &Action, r: Region) -> V {
+        match a {
+            Action::Disabled => Ok(()),
+            Action::Raise(site) => self.site(*site, r),
+            Action::Do(stmts, rest) => {
+                self.stmts(stmts, r)?;
+                self.action(rest, r)
+            }
+            Action::Choose(xs) => {
+                for x in xs {
+                    self.scoped(|v| v.action(x, r))?;
+                }
+                Ok(())
+            }
+            Action::If { cond, then, els } => {
+                self.boolean(cond, "an action's condition")?;
+                self.scoped(|v| v.action(then, r))?;
+                self.scoped(|v| v.action(els, r))
+            }
+            Action::ForEach { plan, body } => self.scoped(|v| {
+                v.plan(plan)?;
+                v.loops += 1;
+                let res = v.action(body, r);
+                v.loops -= 1;
+                res
+            }),
+            Action::Generate(Generated::Incomplete { assigned, site }) => {
+                if assigned.len() != self.p.vars || assigned.iter().all(Option::is_some) {
+                    return Err(CoreVerifyError::Candidate(format!(
+                        "an incomplete candidate of {} values, {} assigned, for {} variables",
+                        assigned.len(),
+                        assigned.iter().flatten().count(),
+                        self.p.vars
+                    )));
+                }
+                for x in assigned.iter().flatten() {
+                    self.operand(x)?;
+                }
+                self.site(*site, r)
+            }
+            Action::Generate(Generated::Complete { state, judge }) => {
+                if state.len() != self.p.vars {
+                    return Err(CoreVerifyError::Candidate(format!(
+                        "a candidate of {} values for {} variables",
+                        state.len(),
+                        self.p.vars
+                    )));
+                }
+                for x in state {
+                    self.operand(x)?;
+                }
+                self.judge(judge, r.judge())
+            }
+        }
+    }
+
+    fn judge(&mut self, j: &Judge, r: Region) -> V {
+        match j {
+            Judge::Keep | Judge::Prune => Ok(()),
+            Judge::Raise(site) => self.site(*site, r),
+            Judge::Do(stmts, rest) => {
+                self.stmts(stmts, r)?;
+                self.judge(rest, r)
+            }
+            Judge::If { cond, then, els } => {
+                self.boolean(cond, "a constraint")?;
+                self.scoped(|v| v.judge(then, r))?;
+                self.scoped(|v| v.judge(els, r))
+            }
+        }
+    }
+}
+
+/// The sort the yields of `b` join to
+fn yielded_sort(b: &Block) -> Sort {
+    match &b.end {
+        End::Yield(v) => sorts::of(v),
+        End::Raise(_) => Sort::Bottom,
+        End::If { then, els, .. } => sorts::join(&yielded_sort(then), &yielded_sort(els)),
+    }
+}
+
+fn known_bool(v: &CoreVal) -> Option<bool> {
+    match v {
+        CoreVal::Static(c) => match c.node() {
+            Node::Bool(b) => Some(b),
+            Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        },
+        CoreVal::Dynamic(..) => None,
+    }
+}
+
+/// Whether `e` can fail on some operands of its sorts
+fn partial(e: &CoreExpr) -> bool {
+    match e {
+        CoreExpr::Binary(op, ..) => {
+            matches!(op, CoreBinOp::Div | CoreBinOp::Mod | CoreBinOp::Apply)
+        }
+        CoreExpr::Unary(op, _) => matches!(op, CoreUnOp::Head | CoreUnOp::Tail),
+        CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Select { .. }
+        | CoreExpr::MakeSet(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::InternOp { .. } => false,
+    }
+}
+
+/// The integer `v` is, when known
+fn static_int(v: &CoreVal) -> Option<i32> {
+    match v {
+        CoreVal::Static(c) => match c.node() {
+            Node::Int(i) => Some(i),
+            Node::Bool(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        },
+        CoreVal::Dynamic(..) => None,
+    }
+}
+
+/// Whether a partial `e` is total on its operands, as their sorts and known values show
+fn total_on(e: &CoreExpr) -> bool {
+    let int = static_int;
+    match e {
+        CoreExpr::Binary(CoreBinOp::Div, _, q) => int(q).is_some_and(|q| q != 0 && q != -1),
+        CoreExpr::Binary(CoreBinOp::Mod, _, q) => int(q).is_some_and(|q| q > 0),
+        CoreExpr::Binary(CoreBinOp::Apply, f, k) => match (sorts::of(f), k) {
+            (Sort::Tuple(xs), _) => int(k).is_some_and(|i| i >= 1 && (i as usize) <= xs.len()),
+            (Sort::Record(fs), CoreVal::Static(c)) => match c.node() {
+                Node::Str(s) => fs.contains_key(Reader.str_text(s)),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => false,
+            },
+            _ => false,
+        },
+        CoreExpr::Unary(CoreUnOp::Head | CoreUnOp::Tail, s) => {
+            matches!(sorts::of(s), Sort::Tuple(xs) if !xs.is_empty())
+        }
+        CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Binary(..)
+        | CoreExpr::Select { .. }
+        | CoreExpr::MakeSet(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::InternOp { .. } => false,
+    }
+}

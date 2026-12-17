@@ -1,0 +1,117 @@
+//! Why a lowering stops: a capability the compiled path lacks, which another engine can check,
+//! kept apart from a defect in the lowering or a module the LIR builder refuses, which no
+//! fallback may hide
+//!
+//! The LIR builder's closures return only a [`BuildError`], so a walk inside one hands any
+//! other [`Stop`] to the [`Carry`] of that one builder call, which gives it back once the
+//! builder has unwound
+
+use std::cell::Cell;
+use std::fmt;
+
+use warpspec_lir::build::{BuildError, BuildResult};
+
+use crate::pipeline::types::DeclineReason;
+
+/// Why a lowering walk stopped
+#[derive(Debug)]
+pub enum Stop {
+    /// The model needs what the compiled path cannot do as TLC does
+    Decline(DeclineReason),
+    /// The lowering broke one of its own invariants
+    Bug(String),
+    /// The LIR builder refused what the lowering emitted
+    Build(BuildError),
+}
+
+/// The result of a lowering step
+pub type LR<T> = Result<T, Stop>;
+
+impl From<BuildError> for Stop {
+    fn from(e: BuildError) -> Self {
+        Stop::Build(e)
+    }
+}
+
+impl From<DeclineReason> for Stop {
+    fn from(d: DeclineReason) -> Self {
+        Stop::Decline(d)
+    }
+}
+
+/// A defect in the lowering, which stops the check rather than choose another engine
+pub fn bug<T>(why: impl Into<String>) -> LR<T> {
+    Err(Stop::Bug(why.into()))
+}
+
+/// Why [`lower`](super::lower) gave no module
+#[derive(Debug)]
+pub enum LowerError {
+    /// A capability the compiled path lacks or a layout limit: another engine checks the model
+    Declined(DeclineReason),
+    /// A defect in the compiler: a plan that breaks the layout contract, a broken lowering
+    /// invariant, or a module the LIR builder or verifier refuses
+    Internal(String),
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Declined(d) => write!(f, "{d}"),
+            Self::Internal(why) => write!(f, "internal compiler error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for LowerError {}
+
+impl From<DeclineReason> for LowerError {
+    fn from(d: DeclineReason) -> Self {
+        LowerError::Declined(d)
+    }
+}
+
+impl From<Stop> for LowerError {
+    fn from(s: Stop) -> Self {
+        match s {
+            Stop::Decline(d) => LowerError::Declined(d),
+            Stop::Bug(why) => LowerError::Internal(why),
+            Stop::Build(e) => LowerError::Internal(format!("the LIR module does not build: {e}")),
+        }
+    }
+}
+
+/// Holds the [`Stop`] a closure of one builder call ends with while the builder unwinds
+#[derive(Default)]
+pub struct Carry(Cell<Option<Stop>>);
+
+impl Carry {
+    /// The closure's answer to the builder: a build error passes through, any other stop waits
+    /// here and the builder unwinds on a stand-in error it never reports
+    pub fn hold<T>(&self, r: LR<T>) -> BuildResult<T> {
+        r.map_err(|s| match s {
+            Stop::Build(e) => e,
+            s => {
+                // the builder runs no closure after one fails, so the first stop is the one
+                let first = self.0.take().unwrap_or(s);
+                self.0.set(Some(first));
+                BuildError::UnsupportedExpression("a lowering stop the carry holds".into())
+            }
+        })
+    }
+
+    /// The builder's answer, with the stop a closure handed over in place of its stand-in
+    fn give<T>(self, r: BuildResult<T>) -> LR<T> {
+        match self.0.into_inner() {
+            Some(s) => Err(s),
+            None => r.map_err(Stop::Build),
+        }
+    }
+}
+
+/// Runs one builder call whose closures answer through `k.hold`
+pub fn carry<T>(call: impl FnOnce(&Carry) -> BuildResult<T>) -> LR<T> {
+    let k = Carry::default();
+    let r = call(&k);
+    k.give(r)
+}
