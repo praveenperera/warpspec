@@ -84,6 +84,26 @@ pub struct ViewKey<'m> {
 }
 
 impl Lowering<'_> {
+    /// The positions of record `fs`'s fields (in name order) in TLC's field order, none for
+    /// names TLC cannot order
+    pub fn record_order(&self, fs: &[(String, Rep)]) -> Option<Vec<usize>> {
+        let tree = self.tree;
+        let names = tree.names();
+        let probe = tree
+            .record(
+                fs.iter()
+                    .map(|(n, _)| (names.name(n), tree.bool(false)))
+                    .collect(),
+            )
+            .ok()?;
+        let Node::Rec(xs) = probe.node() else {
+            return None;
+        };
+        xs.iter()
+            .map(|(n, _)| fs.iter().position(|(m, _)| m == n.as_str()))
+            .collect()
+    }
+
     /// Declines a construct the walk cannot lower
     pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
         Err(Stop::Decline(DeclineReason::UnsupportedFeature {
@@ -154,7 +174,7 @@ pub struct Ctx<'m> {
     fx: Option<Rc<Cell<u64>>>,
 }
 
-fn u64v(v: u64) -> StagedVal {
+pub(super) fn u64v(v: u64) -> StagedVal {
     StagedVal::u64(v)
 }
 

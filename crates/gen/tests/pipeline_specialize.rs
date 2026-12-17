@@ -19,7 +19,8 @@ use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
-use warpspec_lir::ir::{HostFn, Int, Module};
+use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
+use warpspec_lir::pruned::Decoder;
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
 
@@ -1761,6 +1762,9 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
     assert_eq!(m.meta.init_pruned, vec![1]);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
     assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
+    // the counterexample ends at the pruned x = 5, which the decoder gives
+    let d = Decoder::new(m).expect("a pruned trace");
+    assert_eq!(d.init_var(0, 0), [VisitOp::Int(5)]);
 }
 
 const GUARD_FAULT: &str = r#"---- MODULE GuardFault ----
@@ -1986,4 +1990,124 @@ fn a_plan_that_breaks_the_layout_contract_is_a_compiler_defect_not_a_decline() {
             ran.compiled.map(|c| c.map(|_| ()))
         );
     }
+}
+
+const PRUNED_SHAPES: &str = r#"---- MODULE PrunedShapes ----
+EXTENDS Naturals, Sequences
+VARIABLES n, s, r, q, f, g
+Init == /\ n = 0
+        /\ s = {}
+        /\ r = [b |-> "u", a |-> 0]
+        /\ q = <<>>
+        /\ f = [i \in {1, 2} |-> FALSE]
+        /\ g = [i \in {2, 3} |-> FALSE]
+Next == /\ n' = n + 1
+        /\ s' = s \cup {n}
+        /\ r' = [r EXCEPT !.a = n + 1]
+        /\ q' = Append(q, n)
+        /\ f' = [f EXCEPT ![1] = TRUE]
+        /\ g' = [g EXCEPT ![3] = TRUE]
+Small == n < 1
+Inv == n # 1
+====
+"#;
+
+#[test]
+fn a_pruned_successor_decodes_as_tlc_prints_it() {
+    let ran = run(
+        "pruned_shapes",
+        PRUNED_SHAPES,
+        "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
+        |tree| {
+            let fun = |keys| {
+                (
+                    Sort::Function {
+                        dom: Box::new(Sort::Int),
+                        range: Box::new(Sort::Bool),
+                    },
+                    VarRepr::Function {
+                        keys,
+                        range: Box::new(VarRepr::Bool),
+                    },
+                )
+            };
+            vec![
+                (Sort::Int, int(0, 2)),
+                (
+                    Sort::Set(Box::new(Sort::Int)),
+                    VarRepr::BitSet {
+                        universe: ints(tree, 0..=1),
+                        bits: Width::new(2),
+                    },
+                ),
+                (
+                    Sort::Record(BTreeMap::from([
+                        ("a".to_string(), Sort::Int),
+                        ("b".to_string(), Sort::Str),
+                    ])),
+                    VarRepr::Record(vec![
+                        ("a".into(), int(0, 2)),
+                        (
+                            "b".into(),
+                            VarRepr::Enum {
+                                values: vec![s(tree, "u")],
+                                bits: Width::new(0),
+                            },
+                        ),
+                    ]),
+                ),
+                (
+                    Sort::Seq(Box::new(Sort::Int)),
+                    VarRepr::Seq {
+                        max_len: 2,
+                        elem: Box::new(int(0, 1)),
+                        word_bits: Width::new(1),
+                    },
+                ),
+                fun(ints(tree, 1..=2)),
+                fun(ints(tree, 2..=3)),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        reference(&ran).report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
+    // the pruned successor of the initial state, built by slot 0 at its first emission
+    let m = verdict(&ran);
+    let d = Decoder::new(m).expect("a pruned trace");
+    let from = &m.meta.init[..m.meta.words as usize];
+    let var = |i| d.successor_var(from, 0, &[0], i).expect("the decoder runs");
+    use VisitOp::{Bool, Close, Field, Int as I, Open, String as S};
+    let (set, seq, rec, fun) = (
+        warpspec_abi::KIND_SET,
+        warpspec_abi::KIND_SEQ,
+        warpspec_abi::KIND_REC,
+        warpspec_abi::KIND_FUN,
+    );
+    assert_eq!(var(0), [I(1)]);
+    assert_eq!(var(1), [Open(set), I(0), Close]);
+    // TLC orders fields by when it first met each name, and the spec names b first
+    assert_eq!(
+        var(2),
+        [
+            Open(rec),
+            Field("b".into()),
+            S("u".into()),
+            Field("a".into()),
+            I(1),
+            Close
+        ]
+    );
+    assert_eq!(var(3), [Open(seq), I(0), Close]);
+    // a function on 1..2 prints as a sequence, one on 2..3 as a function
+    assert_eq!(var(4), [Open(seq), Bool(true), Bool(false), Close]);
+    assert_eq!(
+        var(5),
+        [Open(fun), I(2), Bool(false), I(3), Bool(true), Close]
+    );
 }

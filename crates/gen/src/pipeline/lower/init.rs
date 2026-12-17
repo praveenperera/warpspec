@@ -27,9 +27,20 @@ pub struct InitStates {
     pub start: Vec<(u64, Start)>,
     /// The place in Init's order of each kept state: how many states Init generated before it
     pub at: Vec<u32>,
-    /// The states the CONSTRAINT prunes, each at its place in Init's order and packed when the
-    /// layout holds it, which TLC counts as generated and still checks the invariants on
-    pub pruned: Vec<(u32, Option<Vec<u64>>)>,
+    /// The states the CONSTRAINT prunes, which TLC counts as generated and still checks the
+    /// invariants on
+    pub pruned: Vec<PrunedInit>,
+}
+
+/// An initial state the CONSTRAINT prunes
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrunedInit {
+    /// Its place in Init's order
+    pub at: u32,
+    /// Its words, when the layout holds it
+    pub words: Option<Vec<u64>>,
+    /// Its variables' values, which a counterexample ending at it prints
+    pub vals: Vec<CanonValue>,
 }
 
 /// One of Init's effects, as a run does it again
@@ -206,7 +217,13 @@ impl Walk<'_> {
     fn prune(&mut self, p: &Path) -> Result<(), DeclineReason> {
         let words = self.pack(p)?.ok();
         let at = self.place()?;
-        self.out.pruned.push((at, words));
+        let vals = p
+            .vars
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| unsupported("a pruned initial state leaving a variable unset"))?;
+        self.out.pruned.push(PrunedInit { at, words, vals });
         self.out.generated = self.out.generated.saturating_add(1);
         Ok(())
     }

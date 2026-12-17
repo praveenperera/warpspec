@@ -4,8 +4,9 @@
 //! runs: Init's states enumerated at compile time ([`init`]), one `build` per slot whose
 //! cursor names the emission it returns at ([`walk`]), `fault` over the same walk,
 //! `invariants_hold`, `pruned` for a verdict model that drops states a CONSTRAINT prunes, and
-//! `successors` and the fingerprints over them. The module is then verified for its purpose:
-//! a verdict module must keep the pruned checks, a probe may leave them out
+//! `successors` and the fingerprints over them, with the decoders of pruned states a
+//! counterexample prints ([`decode`]). The module is then verified for its purpose: a verdict
+//! module must keep the pruned checks, a probe may leave them out
 //!
 //! Values live in registers in the forms [`rep`] gives each sort, and state variables in
 //! the bits their layout gives ([`state`]). A VIEW keys each state the search keeps through its
@@ -13,8 +14,11 @@
 //! effects where the walk meets them, each numbered so the runtime does it once per state
 //! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
 //! these forms cannot hold (symmetry, liveness, interned values, a random draw) is declined,
-//! for the interpreter to check
+//! for the interpreter to check; a broken invariant of the lowering, a plan that breaks the
+//! layout contract or a module the builder refuses is a defect ([`LowerError::Internal`]),
+//! never a decline
 
+mod decode;
 mod init;
 mod rep;
 mod state;
@@ -35,7 +39,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
-use self::stop::{LR, Stop, carry};
+use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::core_ir::{needs_runtime, walk_stmts};
 use super::types::{
@@ -242,20 +246,29 @@ enum PrunedChecks {
     None,
     /// Left out of a probe, which reports no verdict
     Dropped,
-    /// Kept, as a verdict needs them, with the place in Init's order and the invariant code of
-    /// each pruned initial state that fails one
-    Kept { init: Vec<(u32, u32)> },
+    /// Kept, as a verdict needs them, with each pruned initial state that fails an invariant
+    Kept { init: Vec<FailingInit> },
 }
 
-/// The place and invariant code of each initial state the CONSTRAINT prunes that fails an
-/// invariant, which TLC still checks there, evaluated on the LIR interpreter through the
+/// A pruned initial state that fails an invariant
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailingInit {
+    /// Its place in Init's order
+    at: u32,
+    /// The code of the invariant it fails
+    code: u32,
+    /// Its position among `InitStates::pruned`
+    pruned: usize,
+}
+
+/// Each initial state the CONSTRAINT prunes that fails an invariant, which TLC still checks there, evaluated on the LIR interpreter through the
 /// `invariants_hold` the search runs. A pruned state the layout cannot hold is declined
 fn initial_pruned(
     l: &Lowering<'_>,
     model: &CoreModel,
     init: &init::InitStates,
     words: u64,
-) -> Result<Vec<(u32, u32)>, LowerError> {
+) -> Result<Vec<FailingInit>, LowerError> {
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
@@ -264,8 +277,8 @@ fn initial_pruned(
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the invariants", e))?;
     let mut failing = Vec::new();
-    for (at, s) in &init.pruned {
-        let Some(s) = s else {
+    for (j, p) in init.pruned.iter().enumerate() {
+        let Some(s) = &p.words else {
             return Err(DeclineReason::LayoutLimit {
                 var: None,
                 why: "an initial state the CONSTRAINT prunes, whose invariants TLC checks, does \
@@ -281,7 +294,11 @@ fn initial_pruned(
             .and_then(|c| u32::try_from(c).ok())
             .ok_or_else(|| LowerError::Internal("an invariant code out of range".into()))?;
         if code != 0 {
-            failing.push((*at, code));
+            failing.push(FailingInit {
+                at: p.at,
+                code,
+                pruned: j,
+            });
         }
     }
     Ok(failing)
@@ -333,16 +350,16 @@ fn module(
         meta.pruned_checks = pruned_checks;
         if !init.pruned.is_empty() {
             // the places of the kept states, then of the pruned ones that fail a check
-            let failing: &[(u32, u32)] = match pruned {
+            let failing: &[FailingInit] = match pruned {
                 PrunedChecks::Kept { init } => init,
                 PrunedChecks::None | PrunedChecks::Dropped => &[],
             };
-            meta.init_pruned = failing.iter().map(|&(_, code)| code).collect();
+            meta.init_pruned = failing.iter().map(|p| p.code).collect();
             meta.init_at = init
                 .at
                 .iter()
                 .copied()
-                .chain(failing.iter().map(|&(at, _)| at))
+                .chain(failing.iter().map(|p| p.at))
                 .collect();
         }
         meta.view = l.view.is_some();
@@ -358,10 +375,16 @@ fn module(
             meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
         }
     }
-    if checking {
-        out.set_pruned_trace(Err(
-            "a pruned state prints through the interpreter's replay".into(),
-        ));
+    if let PrunedChecks::Kept { init: failing } = pruned {
+        let vals = failing
+            .iter()
+            .map(|p| init.pruned.get(p.pruned).map(|q| q.vals.as_slice()))
+            .collect::<Option<Vec<_>>>()
+            .map_or_else(
+                || bug("a failing pruned initial state past the pruned ones"),
+                Ok,
+            )?;
+        out.set_pruned_trace(decode::pruned_trace(l, model, words, rt.is_some(), &vals)?);
     }
     out.add_abi_model_consts()?;
     out.add_u64_const("W", words)?;
@@ -405,46 +428,7 @@ fn module(
         } else {
             "fault"
         };
-        carry(|held| {
-            out.func(name, U32, false, |f| {
-                let s = f.param("s", words_ty(words), Pass::Ref)?;
-                let t = f.param("t", words_ty(words), Pass::RefMut)?;
-                let k = f.param("k", U32, Pass::Value)?;
-                let it = f.param("it", words_ty(1), Pass::RefMut)?;
-                f.body().switch(k.get(), |sw| {
-                    for (i, slot) in model.slots.iter().enumerate() {
-                        let (s, t, it) = (s.clone(), t.clone(), it.clone());
-                        sw.arm(&[i as i128], |b| {
-                            let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
-                            let at = b.let_val("at", StagedVal::u64(0))?;
-                            let cursor = Cursor {
-                                it: it.clone(),
-                                want,
-                                at,
-                            };
-                            let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor)).numbering(i);
-                            held.hold(cx.stmts(b, &slot.guard))?;
-                            let ok = held.hold(cx.guard_value(&slot.guard_val))?;
-                            b.if_then(ok, |b| held.hold(cx.stmts(b, &slot.body)))?;
-                            held.hold(cx.numbered(i))?;
-                            if role == Role::Build {
-                                b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
-                                b.ret(StagedVal::u32(warpspec_abi::DISABLED))
-                            } else {
-                                b.ret(StagedVal::u32(0))
-                            }
-                        })?;
-                    }
-                    sw.default(|b| {
-                        b.ret(StagedVal::u32(if role == Role::Build {
-                            one(warpspec_abi::OVERFLOW)
-                        } else {
-                            warpspec_abi::FAULT_OVERFLOW
-                        }))
-                    })
-                })
-            })
-        })?;
+        slot_fn(&mut out, l, model, words, role, name)?;
     }
     if checking {
         out.func("pruned", U32, false, |f| {
@@ -477,6 +461,58 @@ fn module(
     successors_fn(&mut out, l, model, words, checking, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
     Ok(out.finish()?)
+}
+
+/// `build` or `fault` (by `role`) under `name`: slot `k`'s walk from `s` into `t`, returning at
+/// the emission the cursor `it` names
+fn slot_fn(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    model: &CoreModel,
+    words: u64,
+    role: Role,
+    name: &str,
+) -> LR<()> {
+    carry(|held| {
+        out.func(name, U32, false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let t = f.param("t", words_ty(words), Pass::RefMut)?;
+            let k = f.param("k", U32, Pass::Value)?;
+            let it = f.param("it", words_ty(1), Pass::RefMut)?;
+            f.body().switch(k.get(), |sw| {
+                for (i, slot) in model.slots.iter().enumerate() {
+                    let (s, t, it) = (s.clone(), t.clone(), it.clone());
+                    sw.arm(&[i as i128], |b| {
+                        let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
+                        let at = b.let_val("at", StagedVal::u64(0))?;
+                        let cursor = Cursor {
+                            it: it.clone(),
+                            want,
+                            at,
+                        };
+                        let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor)).numbering(i);
+                        held.hold(cx.stmts(b, &slot.guard))?;
+                        let ok = held.hold(cx.guard_value(&slot.guard_val))?;
+                        b.if_then(ok, |b| held.hold(cx.stmts(b, &slot.body)))?;
+                        held.hold(cx.numbered(i))?;
+                        if role == Role::Build {
+                            b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
+                            b.ret(StagedVal::u32(warpspec_abi::DISABLED))
+                        } else {
+                            b.ret(StagedVal::u32(0))
+                        }
+                    })?;
+                }
+                sw.default(|b| {
+                    b.ret(StagedVal::u32(if role == Role::Build {
+                        one(warpspec_abi::OVERFLOW)
+                    } else {
+                        warpspec_abi::FAULT_OVERFLOW
+                    }))
+                })
+            })
+        })
+    })
 }
 
 fn invariants_fn(

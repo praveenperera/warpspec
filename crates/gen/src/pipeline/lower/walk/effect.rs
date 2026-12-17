@@ -15,7 +15,7 @@
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_lir::ir::HostFn;
 use warpspec_sema::startup::StartupRegister;
-use warpspec_value::canon::{Node, Reader, to_tlc_string};
+use warpspec_value::canon::{Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Lowering, Role, u64v};
@@ -228,7 +228,9 @@ impl Ctx<'_> {
                 Ok(())
             }
             Rep::Record(fs) => {
-                let order = self.record_order(fs)?;
+                let Some(order) = self.l.record_order(fs) else {
+                    return self.l.no_effect("a record whose fields TLC cannot order");
+                };
                 let names = fs.iter().all(|(n, _)| is_name(n));
                 out.text.push(if names { '[' } else { '(' });
                 for (i, &j) in order.iter().enumerate() {
@@ -275,30 +277,5 @@ impl Ctx<'_> {
             // the key mask alone does not tell apart
             Rep::Fun(..) => self.l.no_effect("a print of a function"),
         }
-    }
-
-    /// The positions of `fs` in the order TLC prints the record's fields
-    fn record_order(&self, fs: &[(String, Rep)]) -> LR<Vec<usize>> {
-        let tree = self.l.tree;
-        let names = tree.names();
-        let probe = tree.record(
-            fs.iter()
-                .map(|(n, _)| (names.name(n), tree.bool(false)))
-                .collect(),
-        );
-        let Ok(probe) = probe else {
-            return self.l.no_effect("a record whose fields TLC cannot order");
-        };
-        let Node::Rec(xs) = probe.node() else {
-            return self.l.no_effect("a record whose fields TLC cannot order");
-        };
-        xs.iter()
-            .map(
-                |(n, _)| match fs.iter().position(|(m, _)| m == n.as_str()) {
-                    Some(j) => Ok(j),
-                    None => self.l.no_effect("a record whose fields TLC cannot order"),
-                },
-            )
-            .collect()
     }
 }
