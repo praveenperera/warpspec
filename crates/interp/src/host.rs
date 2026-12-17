@@ -10,7 +10,7 @@
 //! [`warpspec_abi::effect_gate::EffectGate`], which grants each permit before the operation
 //! runs
 //!
-//! `tests/host_boundary.rs` keeps every other module of the crate free of direct host access
+//! `cargo xtask check-arch` keeps every other module of the crate free of direct host access
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

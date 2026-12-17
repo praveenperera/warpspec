@@ -110,9 +110,11 @@ place left open somewhere else.
 
 - `cargo xtask check-arch` (required in CI) fails on a forbidden or missing crate edge, a
   retired module, a compiled backend that walks slots or decodes `build`'s packed result
-  itself, or a legacy staging mechanism in `crates/gen/src`. The typed rule tables live in
-  `xtask/src/arch.rs`, each with a regression test. Never narrow a rule to make a change pass;
-  move the code to its owner instead.
+  itself, a legacy staging mechanism in `crates/gen/src`, or a job done outside its single
+  owner (`SINGLE_OWNERS`: record normalization, settling kept states, the VIEW key, calling
+  and resolving the finalizers, splicing prints, and the interpreter's host access). The
+  typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
+  rule to make a change pass; move the code to its owner instead.
 - The `build` readers in `crates/gen/src/emit.rs`, `crates/cranelift/src/traced.rs` and
   `crates/ptx/src/trace.rs` named under Backend parity are legacy owners these rules retire.
   While they exist, keep them in parity. Never add a new reader beside them; move their logic

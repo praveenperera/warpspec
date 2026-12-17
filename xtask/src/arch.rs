@@ -17,6 +17,9 @@
 //!   name counts in any string, byte string or C string literal (a trailing NUL aside) and
 //!   in attributes such as `link_name`, but not in doc comments or `cfg` attributes
 //! - legacy staging mechanisms ([`Legacy`]) anywhere in [`GEN_SRC`], tests included
+//! - single owners ([`SINGLE_OWNERS`]): a job one module does, such as normalizing record
+//!   order, settling kept states, calling the finalizers or reaching the host, matched by token
+//!   shape in the production code of the crates a rule reads, so a second owner fails
 //!
 //! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
 //! comments never match, and only the slot-name rule reads string literals. A rule whose subject is missing (a crate that was renamed,
@@ -58,6 +61,7 @@ pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
         from: "warpspec-value",
         to: &[
             "warpspec-intern",
+            "warpspec-tlc-value",
             "warpspec-gen",
             "warpspec-interp",
             "warpspec-lir",
@@ -70,6 +74,7 @@ pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
     ForbiddenEdges {
         from: "warpspec-sema",
         to: &[
+            "warpspec-tlc-value",
             "warpspec-gen",
             "warpspec-interp",
             "warpspec-lir",
@@ -98,6 +103,47 @@ pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
     ForbiddenEdges {
         from: "warpspec-intern",
         to: &["warpspec-gen", "warpspec-interp"],
+    },
+    ForbiddenEdges {
+        from: "warpspec-tlc-value",
+        to: &[
+            "warpspec-interp",
+            "warpspec-gen",
+            "warpspec-lir",
+            "warpspec-host",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gpu",
+            "warpspec-metal",
+            "warpspec-ptx",
+        ],
+    },
+    // the finalization schedule and the other shared encodings are a leaf every engine reads
+    ForbiddenEdges {
+        from: "warpspec-abi",
+        to: &[
+            "warpspec",
+            "warpspec-cachefile",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gen",
+            "warpspec-gpu",
+            "warpspec-host",
+            "warpspec-intern",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-metal",
+            "warpspec-modules",
+            "warpspec-pcal",
+            "warpspec-ptx",
+            "warpspec-sema",
+            "warpspec-store",
+            "warpspec-syntax",
+            "warpspec-tableau",
+            "warpspec-tlc-value",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
     },
 ];
 
@@ -154,6 +200,12 @@ pub const RETIRED_MODULES: &[RetiredModule] = &[
         module: "fmt",
         owner: "TLC value formatting belongs to warpspec-value",
     },
+    RetiredModule {
+        crate_dir: "crates/interp",
+        module: "ir",
+        owner: "the interpreter evaluates warpspec-sema's resolved HIR, the one name \
+                resolution every engine shares",
+    },
 ];
 
 /// The compiled backends, which run what `warpspec-lir` lowers and never walk a model's
@@ -177,7 +229,9 @@ pub const BUILD_DECODERS: &[&str] = &["COUNT_SHIFT", "OUTCOME_MASK", "PACKING", 
 /// The generator's sources, scanned for [`Legacy`] mechanisms
 pub const GEN_SRC: &str = "crates/gen/src";
 
-/// The lattices that tried to track TLC's Java heap history inside the stager
+/// The lattices that tried to track TLC's Java heap history inside the stager. `OrderLog` is
+/// the retired warpspec-value journal; warpspec-tlc-value's order module keeps a crate-private
+/// one of that name, which the generator cannot name
 pub const HEAP_LATTICES: &[&str] = &[
     "AssignedSet",
     "GlobalNorm",
@@ -236,6 +290,183 @@ impl Legacy {
     }
 }
 
+/// Which sources a [`SingleOwner`] rule reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The CLI's `src` and every `crates/*/src`
+    Workspace,
+    /// One crate's `src`, by the crate's directory relative to the checkout (`.` for the CLI)
+    Crate(&'static str),
+}
+
+/// A token shape a [`SingleOwner`] rule looks for in production code
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    /// The identifier, as code rather than a literal or comment
+    Ident(&'static str),
+    /// `a::b`, including `a::{.., b, ..}` in a use tree
+    Path(&'static str, &'static str),
+    /// `a::` followed by any name
+    PathFrom(&'static str),
+    /// A read of field `field` on `base` (`base.field`), unless only one of the `presence`
+    /// methods is called on it, which asks whether it is there without reading it
+    Field {
+        /// The value the field is read from, by its last name
+        base: &'static str,
+        /// The field
+        field: &'static str,
+        /// Methods that only test presence
+        presence: &'static [&'static str],
+    },
+    /// A call of one of `methods` on `receiver` (`receiver.method(`)
+    Method {
+        /// The receiver, by its last name
+        receiver: &'static str,
+        /// The methods
+        methods: &'static [&'static str],
+    },
+    /// A call of the macro `name!`
+    Macro(&'static str),
+}
+
+/// A job exactly one module does, so a second owner cannot drift from it: no production
+/// file in `scope` but the `owners` may match any of `patterns`
+#[derive(Clone, Copy, Debug)]
+pub struct SingleOwner {
+    /// The job, for the report
+    pub job: &'static str,
+    /// The sources the rule reads
+    pub scope: Scope,
+    /// The files that own the job, relative to the checkout
+    pub owners: &'static [&'static str],
+    /// What doing the job looks like
+    pub patterns: &'static [Pattern],
+    /// Why the owner alone does it
+    pub why: &'static str,
+}
+
+/// The jobs one module owns
+pub const SINGLE_OWNERS: &[SingleOwner] = &[
+    SingleOwner {
+        job: "record-order",
+        scope: Scope::Workspace,
+        owners: &["crates/tlc-value/src/order.rs"],
+        patterns: &[
+            Pattern::Path("Order", "Written"),
+            Pattern::Ident("NormFlag"),
+            Pattern::Ident("mark_normalized"),
+        ],
+        why: "TLC's mutable normalization flag and the order a list was built in belong to \
+              warpspec-tlc-value's order module; everything else asks it through its methods",
+    },
+    SingleOwner {
+        job: "state-settle",
+        scope: Scope::Workspace,
+        owners: &[
+            "crates/interp/src/fingerprint.rs",
+            "crates/tlc-value/src/order.rs",
+        ],
+        patterns: &[
+            Pattern::Path("order", "settle"),
+            Pattern::Path("order", "settle_listed"),
+        ],
+        why: "the interpreter's fingerprint module alone settles the states TLC keeps, as \
+              TLCStateMut.fingerPrint does; the order module defines settling",
+    },
+    SingleOwner {
+        job: "view-keys",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/fingerprint.rs"],
+        patterns: &[Pattern::Field {
+            base: "plan",
+            field: "view",
+            presence: &["is_some", "is_none"],
+        }],
+        why: "the fingerprint module alone evaluates the VIEW for a state's key; elsewhere \
+              only whether there is a VIEW may be asked",
+    },
+    SingleOwner {
+        job: "finalizer-call",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/eval.rs", "crates/interp/src/finalize.rs"],
+        patterns: &[Pattern::Ident("call_global")],
+        why: "the evaluator calls definitions, and the finalizer alone calls the ALIAS and \
+              POSTCONDITION definitions, when and where TLC's executor does",
+    },
+    SingleOwner {
+        job: "finalizer-names",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/finalize.rs"],
+        patterns: &[
+            Pattern::Field {
+                base: "plan",
+                field: "alias",
+                presence: &["is_some", "is_none"],
+            },
+            Pattern::Field {
+                base: "plan",
+                field: "postconditions",
+                presence: &["is_empty"],
+            },
+        ],
+        why: "the finalizer alone resolves the cfg's ALIAS and POSTCONDITION names, lazily as \
+              TLC does; elsewhere only whether the cfg names any may be asked",
+    },
+    SingleOwner {
+        job: "print-order",
+        scope: Scope::Crate("."),
+        owners: &["src/report.rs"],
+        patterns: &[Pattern::Method {
+            receiver: "prints",
+            methods: &[
+                "append", "drain", "extend", "insert", "retain", "splice", "split_off",
+                "truncate",
+            ],
+        }],
+        why: "the report places every print by TLC's output events; the CLI never splices \
+              print lists to reorder them",
+    },
+    SingleOwner {
+        job: "host-access",
+        scope: Scope::Crate("crates/interp"),
+        owners: &[
+            "crates/interp/src/host.rs",
+            "crates/interp/src/load.rs",
+            "crates/interp/src/diag.rs",
+        ],
+        patterns: &[
+            Pattern::Path("std", "env"),
+            Pattern::Path("std", "fs"),
+            Pattern::Path("std", "net"),
+            Pattern::Path("std", "process"),
+            Pattern::PathFrom("fs"),
+            Pattern::Path("env", "args"),
+            Pattern::Path("env", "current_dir"),
+            Pattern::Path("env", "remove_var"),
+            Pattern::Path("env", "set_var"),
+            Pattern::Path("env", "var"),
+            Pattern::Path("env", "var_os"),
+            Pattern::Path("env", "vars"),
+            Pattern::Path("File", "create"),
+            Pattern::Path("File", "open"),
+            Pattern::Ident("OpenOptions"),
+            Pattern::Path("Command", "new"),
+            Pattern::Path("io", "stderr"),
+            Pattern::Path("io", "stdin"),
+            Pattern::Path("io", "stdout"),
+            Pattern::Macro("dbg"),
+            Pattern::Macro("eprint"),
+            Pattern::Macro("eprintln"),
+            Pattern::Macro("print"),
+            Pattern::Macro("println"),
+        ],
+        why: "every read or change of the host goes through the host adapter, which only a \
+              live authority reaches, so a machine with no host cannot reach one; load.rs \
+              reads the spec and cfg before any evaluation, and diag.rs writes the dump its \
+              caller asks for",
+    },
+];
+
 /// Which rule a violation breaks, with the rule's subject
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
@@ -277,6 +508,11 @@ pub enum RuleKind {
     },
     /// A legacy staging mechanism in [`GEN_SRC`]
     LegacyMechanism(Legacy),
+    /// A file other than the owners of a [`SingleOwner`] job does it
+    SingleOwner {
+        /// The job
+        job: &'static str,
+    },
     /// A source root or module file a rule reads is missing or unreadable
     MissingSource,
     /// A source file a rule reads does not parse as Rust
@@ -294,6 +530,7 @@ impl RuleKind {
             RuleKind::BackendSlotWalk { .. } => "backend-slot-walk",
             RuleKind::BackendBuildDecode { .. } => "backend-build-decode",
             RuleKind::LegacyMechanism(_) => "legacy-mechanism",
+            RuleKind::SingleOwner { .. } => "single-owner",
             RuleKind::MissingSource => "missing-source",
             RuleKind::UnparsableSource => "unparsable-source",
         }
@@ -606,6 +843,7 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     check_retired(root, &mut found);
     check_backends(root, &mut found);
     check_gen(root, &mut found);
+    check_single_owners(root, &mut found);
     found.into_report()
 }
 
@@ -1741,6 +1979,188 @@ fn context_chain(start: usize, index: &GenIndex) -> Option<Vec<String>> {
     None
 }
 
+/// The `src` directories `scope` reads, each with crate roots, relative paths reported
+/// missing where a crate the rule names is gone
+fn scope_sources(root: &Path, rule: &SingleOwner, found: &mut Found) -> Vec<PathBuf> {
+    let missing = |found: &mut Found, src: &Path, what: String| {
+        found.at_path(RuleKind::MissingSource, &rel(root, src), None, what);
+    };
+    match rule.scope {
+        Scope::Crate(dir) => {
+            let src = if dir == "." {
+                root.join("src")
+            } else {
+                root.join(dir).join("src")
+            };
+            if crate_roots(&src).is_empty() {
+                missing(
+                    found,
+                    &src,
+                    format!(
+                        "has no lib.rs or main.rs, so the {} rule reads nothing; update \
+                         SINGLE_OWNERS in xtask/src/arch.rs if the crate moved",
+                        rule.job
+                    ),
+                );
+                return Vec::new();
+            }
+            vec![src]
+        }
+        Scope::Workspace => {
+            let mut out = Vec::new();
+            let cli = root.join("src");
+            if !crate_roots(&cli).is_empty() {
+                out.push(cli);
+            }
+            let crates = root.join("crates");
+            match fs::read_dir(&crates) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let src = entry.path().join("src");
+                        if !crate_roots(&src).is_empty() {
+                            out.push(src);
+                        }
+                    }
+                }
+                Err(e) => missing(
+                    found,
+                    &crates,
+                    format!("cannot list the crates, so the {} rule reads none: {e}", rule.job),
+                ),
+            }
+            out.sort();
+            out
+        }
+    }
+}
+
+/// What `pattern` looks like, for the report
+fn shown(pattern: Pattern) -> String {
+    match pattern {
+        Pattern::Ident(name) => format!("`{name}`"),
+        Pattern::Path(a, b) => format!("`{a}::{b}`"),
+        Pattern::PathFrom(a) => format!("a path through `{a}::`"),
+        Pattern::Field { base, field, .. } => format!("a read of `{base}.{field}`"),
+        Pattern::Method { receiver, methods } => {
+            format!("`{receiver}.{}(..)`", methods.join("|"))
+        }
+        Pattern::Macro(name) => format!("`{name}!`"),
+    }
+}
+
+fn punct_at(toks: &[Tok], i: usize, c: char) -> bool {
+    matches!(toks.get(i), Some(Tok::Punct(p, _)) if *p == c)
+}
+
+fn paren_at(toks: &[Tok], i: usize) -> bool {
+    matches!(toks.get(i), Some(Tok::Open(Delimiter::Parenthesis)))
+}
+
+/// The lines where `pattern` matches `toks`
+fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
+    let ident_is = |i: usize, name: &str| ident_at(toks, i).filter(|(s, _)| *s == name);
+    let one_of = |i: usize, names: &[&str]| ident_at(toks, i).is_some_and(|(s, _)| names.contains(&s));
+    match pattern {
+        Pattern::Path(a, b) => path_pairs(toks, a, b),
+        Pattern::Ident(name) => (0..toks.len())
+            .filter_map(|i| ident_is(i, name).map(|(_, line)| line))
+            .collect(),
+        Pattern::PathFrom(a) => (0..toks.len())
+            .filter_map(|i| {
+                let (_, line) = ident_is(i, a)?;
+                let next = toks.get(i + 3);
+                (path_sep_at(toks, i + 1)
+                    && matches!(next, Some(Tok::Ident(..) | Tok::Open(Delimiter::Brace))))
+                .then_some(line)
+            })
+            .collect(),
+        Pattern::Field {
+            base,
+            field,
+            presence,
+        } => (0..toks.len())
+            .filter_map(|i| {
+                ident_is(i, base)?;
+                let (_, line) = ident_is(i + 2, field).filter(|_| punct_at(toks, i + 1, '.'))?;
+                let tests_presence =
+                    punct_at(toks, i + 3, '.') && one_of(i + 4, presence) && paren_at(toks, i + 5);
+                (!tests_presence).then_some(line)
+            })
+            .collect(),
+        Pattern::Method { receiver, methods } => (0..toks.len())
+            .filter_map(|i| {
+                let (_, line) = ident_is(i, receiver)?;
+                (punct_at(toks, i + 1, '.') && one_of(i + 2, methods) && paren_at(toks, i + 3))
+                    .then_some(line)
+            })
+            .collect(),
+        Pattern::Macro(name) => (0..toks.len())
+            .filter_map(|i| {
+                let (_, line) = ident_is(i, name)?;
+                let called = punct_at(toks, i + 1, '!')
+                    && matches!(toks.get(i + 2), Some(Tok::Open(_)));
+                called.then_some(line)
+            })
+            .collect(),
+    }
+}
+
+fn check_single_owners(root: &Path, found: &mut Found) {
+    let mut tokens: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<Tok>>> = BTreeMap::new();
+    for rule in SINGLE_OWNERS {
+        let kind = RuleKind::SingleOwner { job: rule.job };
+        for owner in rule.owners {
+            if !root.join(owner).is_file() {
+                found.at_path(
+                    RuleKind::MissingSource,
+                    Path::new(owner),
+                    None,
+                    format!(
+                        "owns the {} job but is gone; update SINGLE_OWNERS in \
+                         xtask/src/arch.rs if the job moved",
+                        rule.job
+                    ),
+                );
+            }
+        }
+        for src in scope_sources(root, rule, found) {
+            if !tokens.contains_key(&src) {
+                let files = production_tokens(root, &src, found)
+                    .into_iter()
+                    .map(|(path, streams)| {
+                        let mut toks = Vec::new();
+                        for ts in streams {
+                            flatten(ts, &mut toks, true);
+                        }
+                        (path, toks)
+                    })
+                    .collect();
+                tokens.insert(src.clone(), files);
+            }
+            for (path, toks) in &tokens[&src] {
+                if rule.owners.iter().any(|o| path == Path::new(o)) {
+                    continue;
+                }
+                for &pattern in rule.patterns {
+                    for line in pattern_lines(toks, pattern) {
+                        found.at_path(
+                            kind,
+                            path,
+                            Some(line),
+                            format!(
+                                "{} outside {}: {}",
+                                shown(pattern),
+                                rule.owners.join(", "),
+                                rule.why
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,10 +2184,27 @@ mod tests {
             ("warpspec-cranelift", "warpspec-lir"),
             ("warpspec-ptx", "warpspec-lir"),
             ("warpspec-host", "warpspec-intern"),
+            ("warpspec-tlc-value", "warpspec-value"),
+            ("warpspec-tlc-value", "warpspec-sema"),
+            ("warpspec-interp", "warpspec-tlc-value"),
+            ("warpspec-interp", "warpspec-abi"),
+            ("warpspec", "warpspec-gen"),
         ] {
             deps.add_edge(from, to, DepKind::Normal);
         }
-        for leaf in ["warpspec-modules", "warpspec-syntax", "warpspec-abi"] {
+        for leaf in [
+            "warpspec-modules",
+            "warpspec-syntax",
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-cuda",
+            "warpspec-gpu",
+            "warpspec-metal",
+            "warpspec-pcal",
+            "warpspec-store",
+            "warpspec-tableau",
+            "warpspec-trace",
+        ] {
             deps.add_crate(leaf);
         }
         // tests may build models through the generator without layering the crate on it
@@ -1855,6 +2292,113 @@ mod tests {
                     "#,
                 );
             }
+            // the owners of each single-owner job, doing it, and other files asking only
+            // whether there is anything to do
+            f.write(
+                "crates/tlc-value/src/lib.rs",
+                "pub mod order;\npub mod list;\n",
+            );
+            f.write(
+                "crates/tlc-value/src/order.rs",
+                r#"
+                pub struct NormFlag(bool);
+                pub enum Order { Written(NormFlag), Sorted }
+                impl Order {
+                    pub fn is_written(&self) -> bool { matches!(self, Order::Written(_)) }
+                }
+                pub fn mark_normalized(o: &Order) -> bool { o.is_written() }
+                pub fn settle(v: u8) -> u8 { v }
+                pub fn settle_listed(v: u8) -> u8 { settle(v) }
+                "#,
+            );
+            f.write(
+                "crates/tlc-value/src/list.rs",
+                r#"
+                /// Order::Written, NormFlag and mark_normalized in a doc comment never match
+                pub fn written(o: &crate::order::Order) -> bool { o.is_written() }
+                pub const NOTE: &str = "Order::Written NormFlag";
+                "#,
+            );
+            f.write(
+                "crates/interp/src/lib.rs",
+                r#"
+                mod check;
+                mod diag;
+                mod eval;
+                mod finalize;
+                mod fingerprint;
+                mod host;
+                mod load;
+                #[cfg(test)]
+                mod tests {
+                    fn probe() { println!("{:?}", std::env::var("X")); }
+                }
+                "#,
+            );
+            f.write(
+                "crates/interp/src/eval.rs",
+                "pub fn call_global(id: u32) -> u32 { if id > 0 { call_global(id - 1) } else { 0 } }\n",
+            );
+            f.write(
+                "crates/interp/src/finalize.rs",
+                r#"
+                pub fn finalize(plan: &crate::Plan) -> u32 {
+                    let alias = plan.alias.map(crate::eval::call_global);
+                    let posts: Vec<u32> = plan.postconditions.iter().map(|p| *p).collect();
+                    alias.unwrap_or(0) + posts.len() as u32
+                }
+                "#,
+            );
+            f.write(
+                "crates/interp/src/fingerprint.rs",
+                r#"
+                use warpspec_tlc_value::order;
+                pub fn key(plan: &crate::Plan, v: u8) -> u8 {
+                    match &plan.view { Some(_) => order::settle(v), None => order::settle_listed(v) }
+                }
+                "#,
+            );
+            f.write(
+                "crates/interp/src/host.rs",
+                r#"
+                use std::fs;
+                pub fn read(p: &str) -> String { eprintln!("reading {p}"); fs::read_to_string(p).unwrap() }
+                "#,
+            );
+            f.write(
+                "crates/interp/src/load.rs",
+                "pub fn spec(p: &str) -> String { std::fs::read_to_string(p).unwrap() }\n",
+            );
+            f.write(
+                "crates/interp/src/diag.rs",
+                "pub fn dump(p: &str) { std::fs::write(p, \"\").unwrap() }\n",
+            );
+            f.write(
+                "crates/interp/src/check.rs",
+                r#"
+                // plan.view.clone(), call_global and println! in a comment never match
+                pub fn shape(plan: &crate::Plan, env: &crate::Env) -> bool {
+                    plan.view.is_some()
+                        || plan.alias.is_none()
+                        || !plan.postconditions.is_empty()
+                        || env.vars.len() > 1
+                }
+                "#,
+            );
+            f.write("src/main.rs", "mod interp;\nmod report;\nfn main() {}\n");
+            f.write(
+                "src/report.rs",
+                r#"
+                pub struct Report { pub prints: Vec<String> }
+                impl Report {
+                    pub fn push(&mut self, lines: Vec<String>) { self.prints.extend(lines); }
+                }
+                "#,
+            );
+            f.write(
+                "src/interp.rs",
+                "pub fn count(r: &crate::report::Report) -> usize { r.prints.len() }\n",
+            );
             f
         }
 
@@ -1936,8 +2480,8 @@ mod tests {
         let mut deps = clean_deps();
         deps.add_edge("warpspec-modules", "warpspec-cranelift", DepKind::Build);
         let report = f.check(&deps);
-        // warpspec-interp reaches the backend through warpspec-value, and the backend's own
-        // warpspec-lir comes along
+        // warpspec-interp and warpspec-tlc-value reach the backend through warpspec-value, and
+        // the backend's own warpspec-lir comes along
         let forbidden = |from, to| RuleKind::ForbiddenDependency { from, to };
         assert_eq!(
             report.kinds(),
@@ -1946,6 +2490,8 @@ mod tests {
                 forbidden("warpspec-value", "warpspec-lir"),
                 forbidden("warpspec-interp", "warpspec-cranelift"),
                 forbidden("warpspec-interp", "warpspec-lir"),
+                forbidden("warpspec-tlc-value", "warpspec-cranelift"),
+                forbidden("warpspec-tlc-value", "warpspec-lir"),
             ]),
             "{report}"
         );
@@ -2672,6 +3218,137 @@ mod tests {
         assert_eq!(f.kinds(), only(RuleKind::BackendSlotWalk { slot: "build" }));
     }
 
+
+    /// Code doing what `pattern` matches, which parses as an item
+    fn doing(pattern: Pattern) -> String {
+        let body = match pattern {
+            Pattern::Ident(name) => format!("let _ = {name};"),
+            Pattern::Path(a, b) => format!("let _ = {a}::{b};"),
+            Pattern::PathFrom(a) => format!("let _ = {a}::anything(1);"),
+            Pattern::Field { base, field, .. } => format!("let _ = {base}.{field}.clone();"),
+            Pattern::Method { receiver, methods } => format!("{receiver}.{}(1);", methods[0]),
+            Pattern::Macro(name) => format!("{name}!(\"x\");"),
+        };
+        format!("pub fn doing() {{ {body} }}\n")
+    }
+
+    /// A production file in `scope` that owns no job
+    fn bystander(scope: Scope) -> &'static str {
+        match scope {
+            Scope::Workspace => "crates/intern/src/arena.rs",
+            Scope::Crate("crates/interp") => "crates/interp/src/check.rs",
+            Scope::Crate(".") => "src/interp.rs",
+            Scope::Crate(other) => panic!("no bystander file in {other}"),
+        }
+    }
+
+    #[test]
+    fn each_single_owner_pattern_fails_outside_its_owners_only() {
+        for rule in SINGLE_OWNERS {
+            let expected = only(RuleKind::SingleOwner { job: rule.job });
+            for &pattern in rule.patterns {
+                let code = doing(pattern);
+                let file = bystander(rule.scope);
+                let f = Fixture::clean();
+                f.append(file, &code);
+                let report = f.check(&clean_deps());
+                assert_eq!(report.kinds(), expected, "{} {pattern:?}: {report}", rule.job);
+                assert_eq!(
+                    report.violations()[0].at,
+                    Location::Path(PathBuf::from(file)),
+                    "{} {pattern:?}",
+                    rule.job
+                );
+                // the same code in a test module is no production code
+                let f = Fixture::clean();
+                f.append(file, &format!("#[cfg(test)]\nmod probe {{ {code} }}"));
+                assert!(f.check(&clean_deps()).is_clean(), "{} {pattern:?} in a test", rule.job);
+                for owner in rule.owners {
+                    let f = Fixture::clean();
+                    f.append(owner, &code);
+                    let report = f.check(&clean_deps());
+                    assert!(
+                        !report.kinds().contains(&RuleKind::SingleOwner { job: rule.job }),
+                        "{} {pattern:?} in its owner {owner}: {report}",
+                        rule.job
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_owner_cases_the_assessment_names_fail() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "record-order",
+                "crates/tlc-value/src/list.rs",
+                "pub fn w(o: &Order) -> bool { matches!(o, Order::Written(_)) }",
+            ),
+            (
+                "state-settle",
+                "crates/interp/src/check.rs",
+                "use warpspec_tlc_value::order::{self, settle_listed};",
+            ),
+            (
+                "view-keys",
+                "crates/interp/src/check.rs",
+                "pub fn v(plan: &P) { if let Some(e) = &plan.view { let _ = e; } }",
+            ),
+            (
+                "finalizer-call",
+                "crates/interp/src/check.rs",
+                "pub fn c(m: &M) { let _ = m.call_global(1); }",
+            ),
+            (
+                "finalizer-names",
+                "crates/interp/src/check.rs",
+                "pub fn n(plan: &P) -> usize { plan.alias.iter().chain(&plan.postconditions).count() }",
+            ),
+            (
+                "print-order",
+                "src/interp.rs",
+                "pub fn p(r: &mut R, n: usize) -> Vec<String> { r.prints.split_off(n) }",
+            ),
+            (
+                "host-access",
+                "crates/interp/src/check.rs",
+                "use std::{fs, io};\npub fn w() { let _ = fs::write(\"x\", \"\"); }",
+            ),
+        ];
+        for &(job, file, code) in cases {
+            let f = Fixture::clean();
+            f.append(file, code);
+            let report = f.check(&clean_deps());
+            assert_eq!(report.kinds(), only(RuleKind::SingleOwner { job }), "{job}: {report}");
+            assert_eq!(report.violations()[0].at, Location::Path(PathBuf::from(file)));
+        }
+    }
+
+    #[test]
+    fn presence_tests_are_not_reads() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/interp/src/check.rs",
+            "pub fn p(plan: &P) -> bool { plan.view.is_none() && plan.alias.is_some() }",
+        );
+        assert!(f.check(&clean_deps()).is_clean());
+    }
+
+    #[test]
+    fn a_missing_single_owner_fails() {
+        let f = Fixture::clean();
+        fs::remove_file(f.root().join("crates/interp/src/fingerprint.rs")).unwrap();
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), only(RuleKind::MissingSource), "{report}");
+        // the module walk misses the declared file too, but the owner is named on its own
+        let owner = Location::Path(PathBuf::from("crates/interp/src/fingerprint.rs"));
+        let v = report.violations().iter().find(|v| v.at == owner);
+        assert!(
+            v.is_some_and(|v| v.reason.contains("owns the state-settle job")),
+            "{report}"
+        );
+    }
     #[test]
     fn retired_module_rule_fails_when_its_crate_is_gone() {
         let f = Fixture::clean();
@@ -2787,6 +3464,26 @@ mod tests {
             crate_dir: r.crate_dir,
             module: r.module,
         }));
+        // the crate that owns TLC record order did not exist yet, nor did the finalizer, the
+        // fingerprint module or the host adapter, and their jobs were done in several places
+        expected.extend([
+            RuleKind::UnknownCrate {
+                name: "warpspec-tlc-value",
+            },
+            RuleKind::MissingSource,
+            RuleKind::SingleOwner {
+                job: "record-order",
+            },
+            RuleKind::SingleOwner {
+                job: "finalizer-call",
+            },
+            RuleKind::SingleOwner {
+                job: "print-order",
+            },
+            RuleKind::SingleOwner {
+                job: "host-access",
+            },
+        ]);
         // every lattice but OrderLog, which lived in warpspec-value rather than the stager
         expected.extend(
             HEAP_LATTICES
