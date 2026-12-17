@@ -631,3 +631,45 @@ fn given_ranks_leave_room_for_made_names() {
     let made = names.name("fresh");
     assert!(made.rank() > top.rank());
 }
+
+/// TLC measures and slices strings in Java's UTF-16 code units: a supplementary character
+/// outside the BMP has length 2, slicing along a surrogate boundary returns the valid string,
+/// and cutting inside a surrogate pair is declined rather than losing TLC's lone surrogate
+#[test]
+fn string_ops_follow_tlc_utf16_units() {
+    let t = tree();
+    let v = V(&t);
+    let emoji = v.str("😀");
+    let wrapped = v.str("a😀b");
+
+    assert_eq!(ops::len(&t, &emoji), Ok(2));
+    assert_eq!(ops::len(&t, &wrapped), Ok(4));
+
+    assert_eq!(ops::tail::<_, OpError>(&t, &wrapped), Ok(v.str("😀b")));
+    assert!(matches!(
+        ops::tail::<_, OpError>(&t, &emoji),
+        Err(OpError::Decline(Decline::Refused(_)))
+    ));
+
+    assert_eq!(
+        ops::subseq::<_, OpError>(&t, &emoji, 1, 2),
+        Ok(emoji.clone())
+    );
+    assert_eq!(
+        ops::subseq::<_, OpError>(&t, &wrapped, 2, 3),
+        Ok(emoji.clone())
+    );
+    assert_eq!(ops::subseq::<_, OpError>(&t, &emoji, 2, 1), Ok(v.str("")));
+    assert!(matches!(
+        ops::subseq::<_, OpError>(&t, &emoji, 1, 1),
+        Err(OpError::Decline(Decline::Refused(_)))
+    ));
+    assert!(matches!(
+        ops::subseq::<_, OpError>(&t, &wrapped, 1, 2),
+        Err(OpError::Decline(Decline::Refused(_)))
+    ));
+    assert!(matches!(
+        ops::subseq::<_, OpError>(&t, &emoji, 1, 3),
+        Err(OpError::Tlc(OpFault::IndexOutOfBounds { index: 3, len: 2 }))
+    ));
+}

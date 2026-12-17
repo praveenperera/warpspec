@@ -19,7 +19,7 @@ use super::{
     Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpFault, Read, SortId,
     Store, to_tlc_string,
 };
-use crate::error::ResourceStop;
+use crate::error::{Refusal, ResourceStop};
 use crate::kind::MAX_SUBSET_BASE;
 use crate::text::str_lit;
 
@@ -197,10 +197,10 @@ pub fn seq<S: Build + ?Sized, E: OpErr>(s: &S, xs: Vec<S::Child>) -> Result<S::C
     Ok(CheckedSeq::new(s, xs)?.build()?)
 }
 
-/// `Len(s)`, of a sequence or a string
+/// `Len(s)`, of a sequence or a string (in Java's UTF-16 code units, as TLC counts them)
 pub fn len<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFault> {
     if let Some(text) = as_str(s, v) {
-        return Ok(text.chars().count());
+        return Ok(text.encode_utf16().count());
     }
     Ok(seq_elems(s, v, "Len")?.len())
 }
@@ -213,14 +213,20 @@ pub fn head<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Result<
     }
 }
 
-/// `Tail(s)`, of a sequence or a string, an error on `<<>>` or `""`
+/// `Tail(s)`, of a sequence or a string, an error on `<<>>` or `""`; declines when slicing
+/// splits a UTF-16 surrogate pair, which TLC keeps as a lone surrogate
 pub fn tail<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Result<S::Child, E> {
     if let Some(text) = as_str(s, v) {
-        let mut cs = text.chars();
-        return match cs.next() {
-            None => Err(OpFault::EmptySeq { op: "Tail" }.into()),
-            Some(_) => Ok(s.make_str(cs.as_str())?),
-        };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if units.is_empty() {
+            return Err(OpFault::EmptySeq { op: "Tail" }.into());
+        }
+        let sub = String::from_utf16(&units[1..]).map_err(|_| {
+            Decline::Refused(Refusal::Unsupported(
+                "a string Tail cuts inside a character outside the BMP, which TLC keeps as a lone UTF-16 surrogate".into(),
+            ))
+        })?;
+        return Ok(s.make_str(&sub)?);
     }
     match seq_elems(s, v, "Tail")? {
         [] => Err(OpFault::EmptySeq { op: "Tail" }.into()),
@@ -273,8 +279,9 @@ fn check_bounds(m: i64, n: i64, len: usize) -> Result<(), OpFault> {
     Ok(())
 }
 
-/// `SubSeq(s, m, n)`, of a sequence or a string: `<<>>` (or `""`) when `m > n`, otherwise
-/// both bounds must lie in `1..Len(s)`
+/// `SubSeq(s, m, n)`, of a sequence or a string (indexed by Java's UTF-16 code units):
+/// `<<>>` (or `""`) when `m > n`, otherwise both bounds must lie in `1..Len(s)`; declines
+/// when a string slice splits a UTF-16 surrogate pair
 pub fn subseq<'s, S: Build + ?Sized, E: OpErr>(
     s: &'s S,
     v: S::Ref<'s>,
@@ -285,12 +292,13 @@ pub fn subseq<'s, S: Build + ?Sized, E: OpErr>(
         if m > n {
             return Ok(s.make_str("")?);
         }
-        check_bounds(m, n, text.chars().count())?;
-        let sub: String = text
-            .chars()
-            .skip(m as usize - 1)
-            .take((n - m + 1) as usize)
-            .collect();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        check_bounds(m, n, units.len())?;
+        let sub = String::from_utf16(&units[m as usize - 1..n as usize]).map_err(|_| {
+            Decline::Refused(Refusal::Unsupported(
+                "a string SubSeq cuts inside a character outside the BMP, which TLC keeps as a lone UTF-16 surrogate".into(),
+            ))
+        })?;
         return Ok(s.make_str(&sub)?);
     }
     let xs = seq_elems(s, v, "SubSeq")?;
