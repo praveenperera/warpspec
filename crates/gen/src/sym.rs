@@ -1151,15 +1151,6 @@ impl Tables {
     }
 }
 
-/// The images of `group`'s elements over `layout`, or why some element has none
-#[cfg(test)]
-fn canon_images(layout: &Layout, group: &[Perm]) -> R<Vec<Image>> {
-    let mut tables = HashMap::new();
-    let mut flat = Vec::new();
-    let mut cache = SymCache::default();
-    images(layout, group, &mut tables, &mut flat, &mut cache)
-}
-
 /// The images of the elements of `group` over `layout`, their remap tables added to `tables`
 /// and `flat`
 fn images(
@@ -1789,10 +1780,19 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{canon_images, generators};
+    use super::{Image, Perm, R, SymCache, generators, images};
     use crate::ty::{Lay, Layout, Pos, Ty};
     use crate::univ::Value;
+    use std::collections::HashMap;
     use std::rc::Rc;
+
+    /// The images of `group`'s elements over `layout`, or why some element has none
+    fn canon_images(layout: &Layout, group: &[Perm]) -> R<Vec<Image>> {
+        let mut tables = HashMap::new();
+        let mut flat = Vec::new();
+        let mut cache = SymCache::default();
+        images(layout, group, &mut tables, &mut flat, &mut cache)
+    }
 
     /// f[a] and f[b] are sparse sets of integers with different bounds, so their slot keys
     /// encode a member differently; copying keys between them would give symmetric states

@@ -192,7 +192,10 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/gen/src/direct_lir/runtime",
         &["membership_eval", "stored_sets", "sorted_domains"],
     ),
-    ("crates/gen/src/emit", &["emitted_stop", "trace_rebuild"]),
+    (
+        "crates/lir/src/rust_emit",
+        &["emitted_stop", "trace_rebuild"],
+    ),
     ("crates/gen/src/fp64", &["fingerprint", "lazy_fingerprint"]),
     ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
     ("crates/gen/src/level", &["level_bounds"]),
@@ -559,7 +562,10 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/tlc-value/src/obligation",
         &["lazy_filter_errors", "lazy_fingerprint", "lazy_union"],
     ),
-    ("crates/tlc-value/src/order", &["record_order", "value_order"]),
+    (
+        "crates/tlc-value/src/order",
+        &["record_order", "value_order"],
+    ),
     (
         "crates/tlc-value/src/bags",
         &["bag_dispatch", "evaluation_order"],
@@ -807,7 +813,7 @@ impl Inventory {
 fn needs_parity(change: &Change<'_>) -> bool {
     let (Change::Present(path) | Change::Deleted(path)) = change;
     [
-        "crates/gen/src/emit",
+        "crates/lir/src/rust_emit",
         "crates/gen/src/plan",
         "crates/gen/src/sym",
         "crates/gen/src/direct_lir",
@@ -913,15 +919,15 @@ mod tests {
     #[test]
     fn generator_changes_require_both_parity_suites() {
         for path in [
-            "emit.rs",
-            "plan.rs",
-            "sym/direct.rs",
-            "direct_lir.rs",
-            "direct_lir/live.rs",
+            "crates/lir/src/rust_emit.rs",
+            "crates/lir/src/rust_emit/runner.rs",
+            "crates/gen/src/plan.rs",
+            "crates/gen/src/sym/direct.rs",
+            "crates/gen/src/direct_lir.rs",
+            "crates/gen/src/direct_lir/live.rs",
         ] {
-            let path = format!("crates/gen/src/{path}");
-            assert!(needs_parity(&Change::Present(&path)));
-            assert!(needs_parity(&Change::Deleted(&path)));
+            assert!(needs_parity(&Change::Present(path)));
+            assert!(needs_parity(&Change::Deleted(path)));
         }
         assert!(!needs_parity(&Change::Present("README.md")));
     }

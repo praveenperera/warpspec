@@ -1,9 +1,11 @@
-//! Spec-derived text in the generated Rust source
+//! Spec-derived comments in the generated Rust source
 //!
-//! Labels, notes, type descriptions, names, and string and model values all come from the
-//! spec or the cfg. They reach the generated file only through these helpers, so no spec can
-//! end a comment or a string literal and have the rest of its text compiled, and no
-//! text-direction control can reach rustc, which refuses them even inside comments
+//! Labels, notes, type descriptions and names all come from the spec or the cfg. Doc-header
+//! comments reach the generated file through [`comment`] (and `warpspec_lir::rust_emit`
+//! neutralizes non-ASCII and control characters on headers again), while string literals reach
+//! generated code through `warpspec_lir::rust_emit::rust_str_lit`, so no spec can end a comment
+//! or a string literal and have the rest of its text compiled, and no text-direction control can
+//! reach rustc, which refuses them even inside comments
 
 use std::fmt::Write;
 

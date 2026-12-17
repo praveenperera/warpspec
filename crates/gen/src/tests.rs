@@ -1101,8 +1101,12 @@ fn a_model_the_lowering_refuses_gets_no_rust_model_file() {
         .spawn(move || {
             let (mut model, report) =
                 compile_model("refused-live", &[("Main", body)], cfg).expect("stages");
-            let lowered = crate::direct_lir::rust_model(&model, &report)
-                .map(|r| r.src.contains("pub mod live"));
+            let lowered = crate::direct_lir::rust_model(&model, &report).map(|r| {
+                matches!(
+                    r.module.module().live,
+                    warpspec_lir::ir::Liveness::Lowered(_)
+                )
+            });
             // a liveness atom that runs an effect each time TLC's liveness checker evaluates
             // it, in an order no lowered backend keeps
             model.live.effectful = Some("Live".into());

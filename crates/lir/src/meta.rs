@@ -157,8 +157,8 @@ pub enum Liveness {
     Unsupported(String),
 }
 
-/// The `live` module's tables (gen/src/emit.rs `live`), as the liveness kernels read them;
-/// [`crate::ir::Live`] serializes as this
+/// The `live` module's tables (`crates/lir/src/rust_emit/runner.rs` `live`), as the liveness
+/// kernels read them; [`crate::ir::Live`] serializes as this
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveMeta {
     /// Atoms over one state, then atoms over a step `s -> t`

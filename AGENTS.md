@@ -22,7 +22,8 @@ place left open somewhere else.
 - Never scan emitted Rust, MSL, CUDA or PTX text to find which helpers, features or names
   it uses. Record them in typed sets when the call is emitted (see
   `SparseHelpers` in `crates/gen/src/stage/sparse.rs`). Spec text reaches generated code only through
-  `crates/gen/src/text.rs`.
+  `crates/gen/src/text.rs` (doc comments) and `warpspec_lir::rust_emit` (`rust_str_lit` and header
+  sanitization).
 - Counters and packed fields saturate or have a sentinel: no silent `u32` wrap, no
   `as u32` of a product that can pass the field's width.
 

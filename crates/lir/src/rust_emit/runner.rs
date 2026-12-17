@@ -15,19 +15,20 @@ use std::fmt::Write as _;
 
 use warpspec_trace::Layout;
 
-use super::{EmittedRust, PrunedDecoders, R, RustOptions, emit_module, fmt_ty, rust_str_lit};
+use super::{
+    EmittedRust, PrunedDecoders, R, RunnerMeta, RustOptions, emit_meta_consts, emit_module, fmt_ty,
+    rust_str_lit,
+};
 use crate::gpu::Blocker;
-use crate::ir::{ArenaFn, Func, InitStop, Intern, LazySet, Live, Liveness, Module, Pass, Ty};
+use crate::ir::{ArenaFn, Func, Intern, LazySet, Live, Liveness, Module, Pass, Ty};
 use crate::traced::SlotShape;
 use crate::verify::VerifiedModule;
-
-/// The most initial states `INIT` lists one by one; past this it is written as runs
-const INIT_LISTED: usize = 1 << 16;
 
 /// What the runner file says beside the module: its doc header and how its states decode
 pub struct RunnerSource<'a> {
     /// The lines of the file's doc comment, such as the spec and cfg it came from and its
-    /// types, layout and slots
+    /// types, layout and slots; non-ASCII and control characters (including bidi controls and
+    /// line breaks) are escaped so untrusted spec text cannot escape the comment or trip rustc
     pub header: &'a [String],
     /// How the model's states decode, which also names its variables and its slots' actions
     pub layout: &'a Layout,
@@ -38,34 +39,23 @@ pub fn emit_runner(m: &VerifiedModule, src: &RunnerSource<'_>) -> Result<Emitted
     runner(m.module(), m.shape(), src).map_err(|why| Blocker::construct("Rust", why))
 }
 
-/// `states` as runs `(first, step, n)`, in order: the `n` states from `first` on, each `step`
-/// past the one before it, word by word with wrapping
-fn init_runs(states: &[Vec<u64>]) -> Vec<(&[u64], Vec<u64>, u64)> {
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < states.len() {
-        let first = &states[i];
-        let step: Vec<u64> = match states.get(i + 1) {
-            Some(next) => next
-                .iter()
-                .zip(first)
-                .map(|(b, a)| b.wrapping_sub(*a))
-                .collect(),
-            None => vec![0; first.len()],
-        };
-        let mut n = 1;
-        while let Some(s) = states.get(i + n)
-            && s.iter()
-                .zip(&states[i + n - 1])
-                .zip(&step)
-                .all(|((b, a), d)| b.wrapping_sub(*a) == *d)
-        {
-            n += 1;
+/// Escapes any character outside printable ASCII so a `//!` doc-comment line cannot contain
+/// line breaks, text-direction controls, or other characters rustc rejects
+fn sanitize_header_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => write!(out, "\\u{{{:x}}}", c as u32).unwrap(),
+            }
         }
-        runs.push((first.as_slice(), step, n as u64));
-        i += n;
     }
-    runs
+    out
 }
 
 fn runner(m: &Module, shape: Option<&SlotShape>, src: &RunnerSource<'_>) -> R<EmittedRust> {
@@ -102,10 +92,7 @@ fn runner(m: &Module, shape: Option<&SlotShape>, src: &RunnerSource<'_>) -> R<Em
 
     let mut o = String::new();
     for line in src.header {
-        let line: String = line
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
+        let line = sanitize_header_line(line);
         let line = line.trim_end();
         if line.is_empty() {
             o.push_str("//!\n");
@@ -336,213 +323,15 @@ fn lazy(l: &LazySet) -> String {
     }
 }
 
-/// The metadata the runner reports from, each constant the module does not already define
+/// The metadata the runner reports from, emitted through the shared metadata owner
 fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
-    let meta = &m.meta;
     let have: HashSet<&str> = m.consts.iter().map(|c| c.name.as_str()).collect();
-    let mut put = |name: &str, doc: &str, ty: &str, val: String| {
-        if !have.contains(name) {
-            writeln!(o, "/// {doc}\npub const {name}: {ty} = {val};").unwrap();
-        }
+    let runner = RunnerMeta {
+        var_names: layout.var_names().collect(),
+        slot_names: layout.slot_names(),
     };
-    let strs = |xs: &mut dyn Iterator<Item = &str>| {
-        format!("&[{}]", xs.map(rust_str_lit).collect::<Vec<_>>().join(", "))
-    };
-    let nums = |xs: &[u32]| {
-        format!(
-            "&[{}]",
-            xs.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
-        )
-    };
-    put(
-        "INIT_GENERATED",
-        "Init's states as TLC counts them generated, before the CONSTRAINT",
-        "u64",
-        meta.init_generated.to_string(),
-    );
-    put(
-        "CHECK_DEADLOCK",
-        "The cfg's CHECK_DEADLOCK",
-        "bool",
-        meta.check_deadlock.to_string(),
-    );
-    put(
-        "SYMMETRY",
-        "Whether `fingerprint` reduces by the cfg's SYMMETRY",
-        "bool",
-        meta.symmetry.to_string(),
-    );
-    put(
-        "VIEW",
-        "Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several",
-        "bool",
-        meta.view.to_string(),
-    );
-    put(
-        "INIT_ERROR",
-        "Whether TLC stops with an error evaluating the VIEW of the initial state after the last of `INIT`",
-        "bool",
-        meta.view_init_error().to_string(),
-    );
-    put(
-        "INV_EVAL_ERROR",
-        "The flag an invariant code carries when evaluating it raised TLC's error",
-        "u32",
-        meta.inv_eval_error.to_string(),
-    );
-    put(
-        "INV_OVERFLOW",
-        "The flag an invariant code carries when it gave a value outside the encoding",
-        "u32",
-        meta.inv_overflow.to_string(),
-    );
-    put(
-        "INV_ONE_CODE",
-        "Whether `invariants_hold` fails with one code only",
-        "bool",
-        meta.inv_one_code.to_string(),
-    );
-    put(
-        "HAS_PRUNED_CHECKS",
-        "Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks",
-        "bool",
-        meta.pruned_checks.to_string(),
-    );
-    if meta.dense_key_bits != 0 {
-        put(
-            "DENSE_KEY_BITS",
-            "Used bits of the one packed word that is each state's own key",
-            "u32",
-            meta.dense_key_bits.to_string(),
-        );
-    }
-    let (eval, constraint) = match &meta.init_stop {
-        Some(InitStop::Eval(why)) => (why.to_string(), None),
-        Some(InitStop::Constraint(why)) => (String::new(), Some(why.to_string())),
-        Some(InitStop::View) | None => (String::new(), None),
-    };
-    put(
-        "INIT_EVAL_ERROR",
-        "TLC's error the branch of Init after the last of `INIT` raises, or empty where none does",
-        "&str",
-        rust_str_lit(&eval),
-    );
-    if let Some(why) = constraint {
-        put(
-            "INIT_CONSTRAINT_ERROR",
-            "TLC's error evaluating a CONSTRAINT on the initial state after the last of `INIT`",
-            "&str",
-            rust_str_lit(&why),
-        );
-    }
-    put(
-        "INVARIANT_NAMES",
-        "The cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order `invariants_hold` checks them",
-        "&[&str]",
-        strs(&mut meta.invariant_names.iter().map(String::as_str)),
-    );
-    put(
-        "VAR_NAMES",
-        "The state variables, in the order `trace::var` numbers them",
-        "&[&str]",
-        strs(&mut layout.var_names()),
-    );
-    put(
-        "SLOT_NAMES",
-        "The TLC action each slot belongs to, which a counterexample prints as its operator",
-        "&[&str]",
-        strs(&mut layout.slot_names().iter().map(String::as_str)),
-    );
-    put(
-        "TLC_ACTION_IDS",
-        "Ordered TLC action index of each slot",
-        "&[u32]",
-        nums(&meta.tlc_action_ids),
-    );
-    put(
-        "INIT_PRUNED",
-        "Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code each",
-        "&[u32]",
-        nums(&meta.init_pruned),
-    );
-    put(
-        "INIT_AT",
-        "The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry; empty when the places are the states' own indices",
-        "&[u32]",
-        nums(&meta.init_at),
-    );
-    if meta.runtime {
-        put(
-            "RT_ONE_WORKER",
-            "Whether the search runs on one worker, as a model that writes TLC's registers must",
-            "bool",
-            meta.one_worker.to_string(),
-        );
-        put(
-            "RT_PRINTS",
-            "Whether the model prints as it searches, so one worker checks in TLC's order",
-            "bool",
-            meta.prints.to_string(),
-        );
-        let recovery = match &meta.recovery {
-            Some(r) => format!(
-                "Some(({}, {}, {}))",
-                r.seeds,
-                r.init_reads,
-                nums(&r.through)
-            ),
-            None => "None".into(),
-        };
-        put(
-            "RT_RECOVERY",
-            "Effects evaluated again when TLC recovers a behavior",
-            "Option<(usize, bool, &[u32])>",
-            recovery,
-        );
-    }
-    if !have.contains("INIT") {
-        init(m, o)?;
-    }
+    emit_meta_consts(m, &have, Some(&runner), o)?;
     o.push('\n');
-    Ok(())
-}
-
-/// `INIT`: Init's states that satisfy the CONSTRAINT, listed, or as runs past [`INIT_LISTED`]
-fn init(m: &Module, o: &mut String) -> R<()> {
-    let w = usize::try_from(m.meta.words).map_err(|_| "meta.words does not fit usize")?;
-    if w == 0 || !m.meta.init.len().is_multiple_of(w) {
-        return Err(format!(
-            "meta.init length {} is not a multiple of meta.words {}",
-            m.meta.init.len(),
-            m.meta.words
-        ));
-    }
-    let words = |s: &[u64]| {
-        s.iter()
-            .map(|x| format!("{x:#x}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let states: Vec<Vec<u64>> = m.meta.init.chunks(w).map(<[u64]>::to_vec).collect();
-    // millions of initial states listed one per line would be too much code to compile, while
-    // the states a product of ranges lists step through its last range a word at a time
-    if states.len() > INIT_LISTED {
-        o.push_str("/// Init's states that satisfy the CONSTRAINT, too many to list: each run `(first, step, n)`\n/// stands for the `n` states `first + i * step`, word by word with wrapping, for `i` in `0..n`\npub const INIT: &[(State, State, u64)] = &[\n");
-        for (first, step, n) in init_runs(&states) {
-            writeln!(o, "    ([{}], [{}], {n}),", words(first), words(&step)).unwrap();
-        }
-    } else {
-        writeln!(
-            o,
-            "/// Init's states that satisfy the CONSTRAINT\npub const INIT: [State; {}] = [",
-            states.len()
-        )
-        .unwrap();
-        for s in &states {
-            writeln!(o, "    [{}],", words(s)).unwrap();
-        }
-    }
-    o.push_str("];\n");
     Ok(())
 }
 
@@ -1080,3 +869,17 @@ impl<V: Visit> ::warpspec_intern::compiled::Visit<'static> for ArenaVisit<'_, V>
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_header_line;
+
+    #[test]
+    fn header_neutralizes_line_breaks_and_bidi_controls() {
+        assert_eq!(sanitize_header_line("Send(p1, \"ok\")"), "Send(p1, \"ok\")");
+        assert_eq!(
+            sanitize_header_line("x\u{2028}pub fn evil(){}\u{202e}\n\r\t"),
+            "x\\u{2028}pub fn evil(){}\\u{202e}\\n\\r\\t"
+        );
+    }
+}
