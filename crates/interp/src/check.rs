@@ -528,11 +528,21 @@ impl PropertyKind {
     }
 }
 
+/// A completed trace recovery, with TLC's error where it fails rebuilding the trace's last
+/// step
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveredTrace {
+    pub decided: tr::DecidedRecovery,
+    /// The error TLC raises evaluating the last step's action again, exactly where the
+    /// recovery fails like TLC with an evaluation fault
+    pub rebuild_error: Option<String>,
+}
+
 /// A counterexample: TLC's text, and the runner's JSON (`violation` and `trace`)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
     /// The completed recovery for a BFS failure, absent for a directly held behavior
-    pub recovery: Option<tr::DecidedRecovery>,
+    pub recovery: Option<RecoveredTrace>,
     pub text: String,
     pub json: Json,
 }
@@ -3123,7 +3133,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 buf,
                 Diagnostic {
                     failure: &broken,
-                    decision: &decision,
+                    decision: &decision.decided,
                     stack: replay,
                 },
             )?;
@@ -3173,7 +3183,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 buf,
                 Diagnostic {
                     failure: &f,
-                    decision: &decision,
+                    decision: &decision.decided,
                     stack,
                 },
             )?;
@@ -4417,7 +4427,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         buf,
                         Diagnostic {
                             failure: &f,
-                            decision: &decision,
+                            decision: &decision.decided,
                             stack,
                         },
                     )?;
@@ -5414,7 +5424,7 @@ impl<'m, 'p> Search<'m, 'p> {
             tr::ReplayOrigin::BeforeAdmission {
                 recover_again: true
             }
-        ) && self.recover_failure(failure, false)?.outcome() != decision.outcome()
+        ) && self.recover_failure(failure, false)?.decided.outcome() != decision.outcome()
         {
             return Err(recovery("a different trace during the call-stack replay"));
         }
@@ -5585,7 +5595,7 @@ impl<'m, 'p> Search<'m, 'p> {
         &self,
         f: Failure,
         replay: Replay,
-        decision: tr::DecidedRecovery,
+        decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
         let (verdict, mut trace) = match f {
             Failure::Deadlock(i) => {
@@ -5748,7 +5758,7 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     /// Recover before the call-stack replay reads the worker's registers
-    fn recover_failure(&self, f: &Failure, empty: bool) -> R<tr::DecidedRecovery> {
+    fn recover_failure(&self, f: &Failure, empty: bool) -> R<RecoveredTrace> {
         let mut path = match f {
             Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
             Failure::Next(b) => self.path(&At::Kept(b.from)),
@@ -5817,7 +5827,7 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     /// Only TLC's own walk can change the registers and print stream
-    fn recovered(&self, path: &[Step], failure: TraceFailure) -> R<tr::DecidedRecovery> {
+    fn recovered(&self, path: &[Step], failure: TraceFailure) -> R<RecoveredTrace> {
         self.recover_path(path, failure, None)
     }
 
@@ -5826,7 +5836,7 @@ impl<'m, 'p> Search<'m, 'p> {
         path: &[Step],
         failure: TraceFailure,
         partial: Option<(&[Option<Value>], &Label)>,
-    ) -> R<tr::DecidedRecovery> {
+    ) -> R<RecoveredTrace> {
         // the first walk of the first trace shows each state under the ALIAS as it recovers
         // it, which a run that finalizes in the interpreter keeps with the trace's states
         let keep = self
@@ -5876,8 +5886,17 @@ impl<'m, 'p> Search<'m, 'p> {
         let next_level = m.next_level.get();
         let writes = m.reg_writes.get();
         let prints = m.prints.borrow().len();
+        // each pass fails on the same step, so the last error raised is TLC's
+        let raised = RefCell::new(None);
         let pass = |counterexample, display: Option<&mut Display<'_>>| {
-            let result = self.recover(path, &plan, partial, counterexample, display);
+            let result = self.recover(
+                path,
+                &plan,
+                partial,
+                counterexample,
+                display,
+                &mut raised.borrow_mut(),
+            );
             m.level.set(level);
             m.next_level.set(next_level);
             result
@@ -5915,19 +5934,25 @@ impl<'m, 'p> Search<'m, 'p> {
         } else {
             decided
         };
+        let recovered = |rebuild_error| RecoveredTrace {
+            decided,
+            rebuild_error,
+        };
         match decided.outcome() {
-            TraceRecoveryOutcome::Succeeded => Ok(decided),
+            TraceRecoveryOutcome::Succeeded => Ok(recovered(None)),
             TraceRecoveryOutcome::FailedLikeTlc(f)
-                if f.phase() == RecoveryPhase::FinalActionRebuild
-                    && matches!(
-                        f.kind(),
-                        tr::RecoveryFailureKind::EvalFault(_)
-                            | tr::RecoveryFailureKind::TooManyNextStates
-                            | tr::RecoveryFailureKind::NullSuccessor
-                            | tr::RecoveryFailureKind::RecoveredNull
-                    ) =>
+                if f.phase() == RecoveryPhase::FinalActionRebuild =>
             {
-                Ok(decided)
+                match f.kind() {
+                    tr::RecoveryFailureKind::EvalFault(_) => match raised.into_inner() {
+                        Some(message) => Ok(recovered(Some(message))),
+                        None => Err(recovery("a rebuild fault without its error")),
+                    },
+                    tr::RecoveryFailureKind::TooManyNextStates
+                    | tr::RecoveryFailureKind::NullSuccessor
+                    | tr::RecoveryFailureKind::RecoveredNull => Ok(recovered(None)),
+                    other => Err(recovery(&format!("a failed recovery ({other:?})"))),
+                }
             }
             TraceRecoveryOutcome::FailedLikeTlc(f) => {
                 Err(recovery(&format!("a failed recovery ({:?})", f.kind())))
@@ -5945,6 +5970,7 @@ impl<'m, 'p> Search<'m, 'p> {
         partial: Option<(&[Option<Value>], &Label)>,
         counterexample: Option<tr::CounterexampleRecovery>,
         mut display: Option<&mut Display<'_>>,
+        raised: &mut Option<String>,
     ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
         let mut evidence = PassEvidence::NOT_REQUIRED;
@@ -6166,6 +6192,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
                         return Err(recovered_fault(f.fault));
                     };
+                    *raised = Some(f.fault.to_string());
                     evidence.final_step =
                         StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault(kind));
                     return Ok(evidence);

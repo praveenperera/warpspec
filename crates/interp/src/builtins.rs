@@ -977,6 +977,12 @@ impl<'p> Machine<'p> {
                     Value::Int(i) if i < 0 => Err(Fault::module(format!(
                         "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                     ))),
+                    // TLC sets the Java system property the key names, which TLCGet("-D...")
+                    // then reads, process-wide and across workers; the interpreter reads
+                    // only the properties the command line gives
+                    Value::Str(ref name) if name.as_str().starts_with("-D") => Err(
+                        Fault::unsupported(format!("TLCSet({k}, ..) of a Java system property")),
+                    ),
                     // in Init, TLC's main thread sets every worker's register; here one search
                     // stands for them all, as one worker that took every step
                     k if let Some(r) = Register::of(&k) => {

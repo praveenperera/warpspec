@@ -238,3 +238,19 @@ fn a_startup_draw_declines_the_compiler_input() {
         Err(e) => panic!("stopped: {e:?}"),
     }
 }
+
+/// TLC's `TLCSet("-Dk", v)` sets the Java system property k, which `TLCGet("-Dk")` then reads
+/// as a string (TLC 2026.11.28: exit 0 with x = "42"), so a run that holds only the command
+/// line's properties refuses the write rather than fail the ASSUME
+#[test]
+fn a_java_property_write_is_refused() {
+    let text = "---- MODULE Prop ----\nEXTENDS TLC\nVARIABLE x\n\
+                ASSUME TLCSet(\"-Dws.probe\", 42)\nInit == x = TLCGet(\"-Dws.probe\")\n\
+                Next == UNCHANGED x\n====\n";
+    match run("property", "Prop", text, PLAIN_CFG, Recorded::default()) {
+        Err(Stop::Unsupported(why)) => assert!(why.contains("Java system property"), "{why}"),
+        Err(e) => panic!("stopped otherwise: {e:?}"),
+        Ok(Ran::Settled(s)) => panic!("settled: {:?}", s.verdict),
+        Ok(Ran::Finished { report, .. }) => panic!("finished: {:?}", report.report.verdict),
+    }
+}

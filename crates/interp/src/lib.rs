@@ -66,7 +66,8 @@ pub use capability::{
 pub use check::{
     Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
     Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
-    PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
+    Verdict,
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
