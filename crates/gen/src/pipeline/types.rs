@@ -483,17 +483,24 @@ pub struct CompiledPackage {
 
 impl CompiledPackage {
     /// The package of `artifact`, compiled for `request`, whose states pack by `plan`; an
-    /// internal error for a module that calls the checker's runtime under a request that grants
-    /// no effects, which the passes before lowering decline
+    /// internal error for a module of another purpose than the request's, or one that calls
+    /// the checker's runtime under a request that grants no effects, which the passes before
+    /// lowering decline
     pub(crate) fn new(
         artifact: CompiledArtifact,
         request: CompileRequest,
         plan: LayoutPlan,
     ) -> Result<Self, LowerError> {
-        let module = match &artifact {
-            CompiledArtifact::Verdict(m) => m.module(),
-            CompiledArtifact::Probe(m) => m.module(),
+        let (module, purpose) = match &artifact {
+            CompiledArtifact::Verdict(m) => (m.module(), ModelPurpose::VerdictReady),
+            CompiledArtifact::Probe(m) => (m.module(), ModelPurpose::Probe),
         };
+        if purpose != request.purpose() {
+            return Err(LowerError::Internal(format!(
+                "a {purpose:?} module under a request for {:?}",
+                request.purpose()
+            )));
+        }
         if module.meta.runtime && request.target().effects() == EffectGrant::Denied {
             return Err(LowerError::Internal(
                 "the module calls the checker's runtime, and its request grants no effects".into(),
@@ -528,7 +535,8 @@ mod tests {
 
     use super::{
         CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, DeclineReason,
-        EffectGrant, EffectSummary, ExprClass, LayoutPlan, LowerError, StateSchema, Width,
+        EffectGrant, EffectSummary, ExprClass, LayoutPlan, LowerError, ProbePlatform, StateSchema,
+        Width,
     };
     use crate::fixtures::width;
 
@@ -581,6 +589,33 @@ mod tests {
         assert_eq!(
             granted.request().target(),
             CompileTarget::Cpu(EffectGrant::Runtime)
+        );
+        // a module is packaged only for a request of its own purpose
+        let mismatched = [
+            CompiledPackage::new(
+                CompiledArtifact::Verdict(pure.clone()),
+                CompileRequest::probe(ProbePlatform::Cpu),
+                plan.clone(),
+            ),
+            CompiledPackage::new(
+                CompiledArtifact::Probe(pure.clone().into()),
+                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
+                plan.clone(),
+            ),
+        ];
+        let whys: Vec<String> = mismatched
+            .into_iter()
+            .map(|p| match p {
+                Err(LowerError::Internal(why)) => why,
+                other => panic!("expected an internal error, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            whys,
+            [
+                "a VerdictReady module under a request for Probe",
+                "a Probe module under a request for VerdictReady",
+            ]
         );
     }
 

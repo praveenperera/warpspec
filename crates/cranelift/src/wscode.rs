@@ -73,8 +73,8 @@ impl Artifact {
     }
 
     /// The verdict artifact `encode` wrote stamped with `key`; an error for a probe's file, an
-    /// image without the checks on pruned states, or one of another format, CPU target or key,
-    /// or one cut short or corrupted
+    /// image without the checks on pruned states or another check TLC makes, or one of another
+    /// format, CPU target or key, or one cut short or corrupted
     ///
     /// # Safety
     ///
@@ -90,6 +90,9 @@ impl Artifact {
         // the module the image was compiled from
         if parts.meta.pruned_checks && !parts.meta.pruned_lowered {
             return Err("a verdict image without the checks on pruned states".into());
+        }
+        if parts.meta.dropped_checks {
+            return Err("a verdict image without a check TLC makes".into());
         }
         let model = ModelImage::from_parts(parts);
         let live = if flag(&mut r)? {
@@ -109,6 +112,7 @@ impl Artifact {
 /// [`crate::CompiledProbe`]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeArtifact {
+    /// The compiled probe
     pub probe: ProbeImage,
 }
 
@@ -272,7 +276,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 mod tests {
     use warpspec_gen::fixtures::width;
 
-    use super::*;
+    use super::{Artifact, ImageParts, ImagePurpose, ModelImage, ProbeArtifact, body, frame};
 
     /// `parts` written as a file of `purpose`, as a writer that skipped the compilers' checks would
     fn forged(purpose: ImagePurpose, parts: &ImageParts) -> Vec<u8> {
@@ -296,6 +300,8 @@ mod tests {
         unpruned.meta.pruned_lowered = false;
         let mut effects = intact.clone();
         effects.meta.runtime = true;
+        let mut dropped = intact.clone();
+        dropped.meta.dropped_checks = true;
         // SAFETY: each file holds this build's encoding of an image it compiled, its metadata
         // changed; none is loaded
         unsafe {
@@ -313,6 +319,12 @@ mod tests {
                 Err("a probe image that calls the checker's runtime".into())
             );
             assert!(Artifact::decode(&forged(ImagePurpose::Verdict, &effects), b"key").is_ok());
+            // a probe may leave out a PROPERTY or INVARIANT; a verdict keeps every check
+            assert_eq!(
+                Artifact::decode(&forged(ImagePurpose::Verdict, &dropped), b"key"),
+                Err("a verdict image without a check TLC makes".into())
+            );
+            assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &dropped), b"key").is_ok());
         }
     }
 }

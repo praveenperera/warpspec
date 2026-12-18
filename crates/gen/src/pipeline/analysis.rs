@@ -439,7 +439,7 @@ fn effects(
 }
 
 /// Only unscoped state predicates have a compiled evaluator
-fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
+pub(super) fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
     if let Some((kind, check)) = input
         .checks
         .all()

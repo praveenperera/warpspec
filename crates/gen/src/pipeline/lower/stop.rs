@@ -123,9 +123,11 @@ pub fn carry<T>(call: impl FnOnce(&Carry) -> BuildResult<T>) -> LR<T> {
 
 #[cfg(test)]
 mod tests {
+    use warpspec_lir::build::{BuildError, BuildResult};
     use warpspec_value::ResourceStop;
 
-    use super::*;
+    use super::{LR, Stop, carry};
+    use crate::pipeline::types::DeclineReason;
 
     fn limit() -> DeclineReason {
         DeclineReason::ResourceLimit {

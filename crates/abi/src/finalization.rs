@@ -249,8 +249,11 @@ pub enum TotalsUnavailable {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Totals {
+    /// TLC's own totals, taken at its stop point
     Exact(ExactTotals),
+    /// Counts taken at the start of the level the search stopped in, short of TLC's totals
     LevelStart(LevelStartCounts),
+    /// No totals a finalizer may read, and why
     Unavailable(TotalsUnavailable),
 }
 

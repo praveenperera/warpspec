@@ -3378,6 +3378,46 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
     );
 }
 
+const WATCHED: &str = r#"---- MODULE Watched ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Never == [](x # 2)
+====
+"#;
+
+/// A probe may leave out a PROPERTY the compiled search does not make, and its module says so:
+/// unwrapped and verified again for a verdict, it is refused, and a verdict's compile declines
+/// the check rather than leave it out
+#[test]
+fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Never\n";
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
+    let probe = run("dropped_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
+    let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+        panic!("a probe module");
+    };
+    assert!(p.meta.dropped_checks);
+    assert_eq!(
+        warpspec_lir::verify(p.clone().into_module()).err(),
+        Some(warpspec_lir::VerifyError::DroppedChecks)
+    );
+    let verdict = run(
+        "dropped_verdict",
+        WATCHED,
+        cfg,
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        verdict.compiled.and_then(Result::err),
+        Some(Declined::Other(
+            "UncompiledCheck { kind: Invariant, name: \"Never\" }".into()
+        ))
+    );
+}
+
 const LARGE_SUBSET: &str = r#"---- MODULE LargeSubset ----
 EXTENDS Naturals, FiniteSets
 VARIABLE x
@@ -3391,14 +3431,26 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 /// still checks the model as TLC does
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
-    let large_interval = LARGE_SUBSET.replace("SUBSET (1 .. 17)", "1 .. 5000");
+    let large = |set: &str| LARGE_SUBSET.replace("SUBSET (1 .. 17)", set);
+    let (interval, records, product) = (
+        large("1 .. 5000"),
+        large("[a : 1 .. 100, b : 1 .. 100]"),
+        large("(1 .. 100) \\X (1 .. 100)"),
+    );
     for (name, spec, what, size) in [
         ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
+        ("large_interval", interval.as_str(), "an interval", 5000),
         (
-            "large_interval",
-            large_interval.as_str(),
-            "an interval",
-            5000,
+            "large_records",
+            records.as_str(),
+            "a set of records",
+            10_000,
+        ),
+        (
+            "large_product",
+            product.as_str(),
+            "a product of sets",
+            10_000,
         ),
     ] {
         let ran = run(
