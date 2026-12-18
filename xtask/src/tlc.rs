@@ -293,6 +293,76 @@ fn parse_probe_counts(stdout: &str) -> Option<(u64, u64)> {
         .and_then(|caps| Some((caps[1].parse().ok()?, caps[2].parse().ok()?)))
 }
 
+fn resolve_probe_spec_cfg(
+    spec_path: &Path,
+    raw_cfg: Option<&str>,
+    caller_cwd: &Path,
+    scratch_dir: &Path,
+) -> Result<String> {
+    match raw_cfg {
+        Some(raw) if raw.starts_with('@') => {
+            let target = Path::new(&raw[1..]);
+            let full = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                caller_cwd.join(target)
+            };
+            let cfg_text = fs::read_to_string(&full)
+                .wrap_err_with(|| format!("could not read {}", full.display()))?;
+            let cfg_path = scratch_dir.join("probe.cfg");
+            fs::write(&cfg_path, cfg_text).wrap_err("could not write probe .cfg")?;
+            Ok(cfg_path.to_string_lossy().into_owned())
+        }
+        Some(raw) => {
+            if !raw.contains('\n') {
+                let candidate = Path::new(raw);
+                let caller_path = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    caller_cwd.join(candidate)
+                };
+                if caller_path.is_file() {
+                    return Ok(caller_path
+                        .canonicalize()
+                        .wrap_err_with(|| {
+                            format!("could not resolve cfg {}", caller_path.display())
+                        })?
+                        .to_string_lossy()
+                        .into_owned());
+                }
+                let beside_spec = spec_dir(spec_path).join(candidate);
+                if beside_spec.is_file() {
+                    return Ok(beside_spec
+                        .canonicalize()
+                        .wrap_err_with(|| {
+                            format!("could not resolve cfg {}", beside_spec.display())
+                        })?
+                        .to_string_lossy()
+                        .into_owned());
+                }
+            }
+            let cfg_path = scratch_dir.join("probe.cfg");
+            fs::write(&cfg_path, raw).wrap_err("could not write probe .cfg")?;
+            Ok(cfg_path.to_string_lossy().into_owned())
+        }
+        None => {
+            let stem = spec_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| eyre!("spec path has no valid stem"))?;
+            let default_cfg = spec_dir(spec_path).join(format!("{stem}.cfg"));
+            if !default_cfg.is_file() {
+                bail!("no {stem}.cfg beside {}; pass --cfg", spec_path.display());
+            }
+            Ok(default_cfg
+                .canonicalize()
+                .wrap_err_with(|| format!("could not resolve cfg {}", default_cfg.display()))?
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+}
+
 fn probe(root: &RepoRoot, args: &ProbeArgs) -> Result<()> {
     let tools = crate::verify::trace_validate::tools_dir(root.path(), None)?;
     let jar = tools.join("tla2tools.jar");
@@ -325,40 +395,10 @@ fn probe(root: &RepoRoot, args: &ProbeArgs) -> Result<()> {
             let spec_path = spec
                 .canonicalize()
                 .wrap_err_with(|| format!("could not resolve spec {}", spec.display()))?;
-            let cfg_arg = match &args.cfg {
-                Some(raw_cfg) if raw_cfg.starts_with('@') => {
-                    let cfg_text = resolve_inline_or_file(raw_cfg)?;
-                    let cfg_path = tmp.path().join("probe.cfg");
-                    fs::write(&cfg_path, cfg_text).wrap_err("could not write probe .cfg")?;
-                    cfg_path.to_string_lossy().into_owned()
-                }
-                Some(raw_cfg) => {
-                    let candidate = Path::new(raw_cfg);
-                    if !raw_cfg.contains('\n')
-                        && (candidate.is_file() || spec_dir(&spec_path).join(candidate).is_file())
-                    {
-                        raw_cfg.clone()
-                    } else {
-                        let cfg_path = tmp.path().join("probe.cfg");
-                        fs::write(&cfg_path, raw_cfg).wrap_err("could not write probe .cfg")?;
-                        cfg_path.to_string_lossy().into_owned()
-                    }
-                }
-                None => {
-                    let stem = spec_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .ok_or_else(|| eyre!("spec path has no valid stem"))?;
-                    let default_cfg = format!("{stem}.cfg");
-                    if !spec_dir(&spec_path).join(&default_cfg).is_file() {
-                        bail!(
-                            "no {default_cfg} beside {}; pass --cfg",
-                            spec_path.display()
-                        );
-                    }
-                    default_cfg
-                }
-            };
+            let caller_cwd = std::env::current_dir()
+                .wrap_err("could not determine current working directory")?;
+            let cfg_arg =
+                resolve_probe_spec_cfg(&spec_path, args.cfg.as_deref(), &caller_cwd, tmp.path())?;
             (spec_path, cfg_arg)
         }
         _ => unreachable!("clap group requires exactly one of --tla or --spec"),
@@ -1109,5 +1149,52 @@ mod tests {
             "INIT Init\n"
         );
         assert_eq!(resolve_inline_or_file("INIT A\n").unwrap(), "INIT A\n");
+    }
+
+    #[test]
+    fn probe_spec_cfg_resolves_relative_paths_across_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec_dir = tmp.path().join("specs");
+        let caller_dir = tmp.path().join("caller");
+        let cfg_dir = caller_dir.join("cfgs");
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir_all(&spec_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+
+        let spec = spec_dir.join("Foo.tla");
+        let default_cfg = spec_dir.join("Foo.cfg");
+        let sibling_cfg = spec_dir.join("Sibling.cfg");
+        let caller_cfg = cfg_dir.join("Alt.cfg");
+        fs::write(&spec, "---- MODULE Foo ----\n====\n").unwrap();
+        fs::write(&default_cfg, "INIT Init\n").unwrap();
+        fs::write(&sibling_cfg, "INIT InitS\n").unwrap();
+        fs::write(&caller_cfg, "INIT InitC\n").unwrap();
+
+        let from_caller =
+            resolve_probe_spec_cfg(&spec, Some("cfgs/Alt.cfg"), &caller_dir, &scratch).unwrap();
+        assert_eq!(
+            PathBuf::from(&from_caller),
+            caller_cfg.canonicalize().unwrap()
+        );
+        assert!(Path::new(&from_caller).is_absolute());
+
+        let from_spec =
+            resolve_probe_spec_cfg(&spec, Some("Sibling.cfg"), &caller_dir, &scratch).unwrap();
+        assert_eq!(
+            PathBuf::from(&from_spec),
+            sibling_cfg.canonicalize().unwrap()
+        );
+        assert!(Path::new(&from_spec).is_absolute());
+
+        let from_default = resolve_probe_spec_cfg(&spec, None, &caller_dir, &scratch).unwrap();
+        assert_eq!(
+            PathBuf::from(&from_default),
+            default_cfg.canonicalize().unwrap()
+        );
+
+        let from_at =
+            resolve_probe_spec_cfg(&spec, Some("@cfgs/Alt.cfg"), &caller_dir, &scratch).unwrap();
+        assert_eq!(fs::read_to_string(&from_at).unwrap(), "INIT InitC\n");
     }
 }

@@ -199,7 +199,9 @@ mod outlined;
 #[path = "differential/walk.rs"]
 mod walk;
 
-use std::{fs, path::Path, process::Command};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use warpspec_cranelift::{FirstFailure, Hosts, LiveModel, TracedModel};
 use warpspec_lir::ir::Module;
 
@@ -259,6 +261,42 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn find_dep_rlib(crate_name: &str, pkg_name: &str) -> PathBuf {
+    let prefix = format!("lib{crate_name}-");
+    let exe = std::env::current_exe().expect("current test executable path");
+    for ancestor in exe.ancestors().skip(1) {
+        for dir in [ancestor.join("deps"), ancestor.join("build").join(pkg_name)] {
+            if !dir.is_dir() {
+                continue;
+            }
+            let candidates: Vec<PathBuf> = if dir.ends_with("deps") {
+                vec![dir]
+            } else {
+                fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path().join("out"))
+                    .collect()
+            };
+            for candidate in candidates {
+                if let Ok(entries) = fs::read_dir(&candidate) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else {
+                            continue;
+                        };
+                        if name.starts_with(&prefix) && name.ends_with(".rlib") {
+                            return entry.path();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panic!("could not find {prefix}*.rlib near {}", exe.display());
+}
+
 fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -279,10 +317,19 @@ fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
     };
     let mut build = rustc();
     if module.intern.is_some() {
+        let ugc = find_dep_rlib("unicode_general_category", "unicode-general-category");
+        let ugc_dir = ugc.parent().expect("rlib parent directory");
         run(rustc()
             .args(["--crate-type=rlib", "--crate-name=warpspec_intern"])
+            .arg("--extern")
+            .arg(format!("unicode_general_category={}", ugc.display()))
+            .arg("-L")
+            .arg(format!("dependency={}", ugc_dir.display()))
             .arg(root.join("crates/intern/src/lib.rs")));
-        build.args(["--extern", "warpspec_intern=libwarpspec_intern.rlib"]);
+        build
+            .args(["--extern", "warpspec_intern=libwarpspec_intern.rlib"])
+            .arg("-L")
+            .arg(format!("dependency={}", ugc_dir.display()));
     }
     assert!(handles.is_empty() || module.intern.is_some());
     fs::write(dir.path().join("model.rs"), rust).unwrap();

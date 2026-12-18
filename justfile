@@ -22,13 +22,49 @@ clippy:
     cargo clippy --locked --manifest-path xtask/modal/Cargo.toml --all-targets -- -D warnings
 
 # Run fast static and script gates (mirrors CI lint job)
-gates:
+gates base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
     cargo xtask check-internal-ids
     PYTHONPATH=scripts python3 -m unittest discover -s scripts
-    if command -v actionlint >/dev/null 2>&1; then
-      actionlint .github/workflows/ci.yml
+    workflows_changed=$(
+      { git diff --name-only "{{base}}...HEAD" -- .github/workflows/ || true
+        git diff --name-only -- .github/workflows/ || true
+        git ls-files --others --exclude-standard -- .github/workflows/ || true; } | sort -u
+    )
+    existing_workflows=()
+    while IFS= read -r wf; do
+      [ -n "$wf" ] && [ -f "$wf" ] && existing_workflows+=("$wf")
+    done <<< "$workflows_changed"
+    if [ "${#existing_workflows[@]}" -gt 0 ]; then
+      if ! command -v actionlint >/dev/null 2>&1; then
+        echo "error: .github/workflows changed vs {{base}} but actionlint is not installed" >&2
+        exit 1
+      fi
+      actionlint "${existing_workflows[@]}"
+    fi
+
+# Run library unit tests for workspace crates and xtask touched vs base ref
+touched-crates base="origin/master":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    changed=$(git diff --name-only "{{base}}...HEAD"; git diff --name-only; git ls-files --others --exclude-standard)
+    pkgs=()
+    while IFS= read -r crate_dir; do
+      [ -z "$crate_dir" ] && continue
+      toml="${crate_dir}/Cargo.toml"
+      [ -f "$toml" ] || continue
+      name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
+      [ -n "$name" ] && pkgs+=("-p" "$name")
+    done < <(printf '%s\n' "$changed" | sed -n 's|^\(crates/[^/]*\)/.*|\1|p' | sort -u)
+    if printf '%s\n' "$changed" | grep -q '^src/'; then
+      pkgs+=("-p" "warpspec")
+    fi
+    if [ "${#pkgs[@]}" -gt 0 ]; then
+      cargo test --locked "${pkgs[@]}" --lib
+    fi
+    if printf '%s\n' "$changed" | grep -q '^xtask/'; then
+      cargo test --locked --manifest-path xtask/Cargo.toml --lib
     fi
 
 # Run affected soundness_audit modules relative to base ref
@@ -44,8 +80,8 @@ audit base="origin/master":
       echo "no affected soundness_audit modules"
     fi
 
-# Single local pre-push gate (fmt, clippy, static gates, affected audit)
-pre-push base="origin/master": fmt-check clippy gates (audit base)
+# Single local pre-push gate (fmt, clippy, static gates, touched crates, affected audit)
+pre-push base="origin/master": fmt-check clippy (gates base) (touched-crates base) (audit base)
 
 # Run a quick TLC oracle probe against tools/tla2tools.jar
 [positional-arguments]
