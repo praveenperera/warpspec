@@ -66,6 +66,10 @@ pub struct ModelMeta {
     /// the lowered code makes them; [`Pruned::None`] for a model without any, and absent then
     #[serde(default, skip_serializing_if = "Pruned::is_none")]
     pub pruned: Pruned,
+    /// Whether the lowering left out an INVARIANT or PROPERTY TLC checks, as only a probe's
+    /// may, so that no verdict search takes the model; absent for every other model
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_checks: bool,
     /// The place in Init's order of each kept initial state, then each entry of `pruned`'s
     /// `init`; omitted on the wire when the places are the entries' own indices
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -591,6 +595,7 @@ impl ModelMeta {
                     cursor_words: module.shape().map_or(1, |s| s.famw as usize),
                 }),
             },
+            dropped_checks: m.dropped_checks,
             init_at: m.init_at.clone(),
             tlc_action_ids: m.tlc_action_ids.clone(),
         }
@@ -729,6 +734,7 @@ mod tests {
 
     fn meta() -> ModelMeta {
         ModelMeta {
+            dropped_checks: false,
             name: "m".into(),
             words: 1,
             init: vec![0],
@@ -750,6 +756,20 @@ mod tests {
             dense_key_bits: 0,
             int_bits: 64,
         }
+    }
+
+    /// A probe's mark that it left out a check survives the metadata's wire form, which omits
+    /// it for every other model
+    #[test]
+    fn a_dropped_check_survives_the_metadata_wire() {
+        let mut m = meta();
+        let plain = serde_json::to_value(&m).expect("serialize");
+        assert_eq!(plain.get("dropped_checks"), None);
+        assert!(!ModelMeta::parse(plain).expect("parse").dropped_checks);
+        m.dropped_checks = true;
+        let wire = serde_json::to_value(&m).expect("serialize");
+        assert_eq!(wire["dropped_checks"], serde_json::Value::Bool(true));
+        assert!(ModelMeta::parse(wire).expect("parse").dropped_checks);
     }
 
     /// TLC reports its totals after an error inside Init, but none after a false invariant

@@ -812,6 +812,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     fn stepper() -> Model {
         Model {
             meta: ModelMeta {
+                dropped_checks: false,
                 name: "stepper".into(),
                 words: 1,
                 init: vec![1],
@@ -890,6 +891,19 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
             )
         };
         (read_stats(&stats), len, used)
+    }
+
+    #[test]
+    fn a_model_that_left_out_a_check_never_reaches_the_search() {
+        let mut m = stepper();
+        m.meta.dropped_checks = true;
+        let Err(err) = run(&m, &Options::fixed(MIN_SLOTS_LOG2, 64)) else {
+            panic!("a verdict search of a probe's model");
+        };
+        assert_eq!(
+            err.to_string(),
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        );
     }
 
     #[test]

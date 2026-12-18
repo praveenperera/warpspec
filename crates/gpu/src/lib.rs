@@ -123,13 +123,19 @@ impl From<InitError> for SearchError {
     }
 }
 
-/// Refuses models lowered without the checks TLC makes on CONSTRAINT- or
-/// ACTION_CONSTRAINT-pruned states.
+/// Refuses models lowered without a check TLC makes: those on CONSTRAINT- or
+/// ACTION_CONSTRAINT-pruned states, or an INVARIANT or PROPERTY a probe's lowering left out.
+/// Every verdict search calls it before it runs a kernel
 pub fn checks_pruned(meta: &ModelMeta) -> Result<(), SearchError> {
     meta.init_evidence()?;
     if matches!(meta.pruned, Pruned::Skipped) {
         return Err(SearchError::Load(
             "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec".into(),
+        ));
+    }
+    if meta.dropped_checks {
+        return Err(SearchError::Load(
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it".into(),
         ));
     }
     Ok(())

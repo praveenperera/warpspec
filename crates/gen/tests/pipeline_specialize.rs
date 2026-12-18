@@ -17,7 +17,7 @@ use warpspec_gen::pipeline::lower::{LowerError, lower};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
+    Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     DeclineReason, EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
     VarLayout, VarRepr, Width,
 };
@@ -26,6 +26,7 @@ use warpspec_interp::{
 };
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
+use warpspec_lir::meta::ModelMeta;
 use warpspec_lir::pruned::Decoder;
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
@@ -60,6 +61,11 @@ enum Declined {
     Feature,
     /// A limit of the engine, with its typed cause
     Resource(ResourceStop),
+    /// An active check the compiled search does not make, by its set and name
+    Uncompiled {
+        kind: CheckKind,
+        name: String,
+    },
     Other(String),
     /// A defect the compiler reports, which no case expects
     Internal(String),
@@ -73,6 +79,10 @@ impl From<&DeclineReason> for Declined {
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             DeclineReason::ResourceLimit { stop, .. } => Declined::Resource(stop.clone()),
+            DeclineReason::UncompiledCheck { kind, name } => Declined::Uncompiled {
+                kind: *kind,
+                name: name.clone(),
+            },
             other => Declined::Other(format!("{other:?}")),
         }
     }
@@ -3399,6 +3409,8 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
         panic!("a probe module");
     };
     assert!(p.meta.dropped_checks);
+    // the metadata a GPU search reads keeps the mark, which its search refuses
+    assert!(ModelMeta::new("Watched", p, None).dropped_checks);
     assert_eq!(
         warpspec_lir::verify(p.clone().into_module()).err(),
         Some(warpspec_lir::VerifyError::DroppedChecks)
@@ -3412,9 +3424,10 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
     );
     assert_eq!(
         verdict.compiled.and_then(Result::err),
-        Some(Declined::Other(
-            "UncompiledCheck { kind: Invariant, name: \"Never\" }".into()
-        ))
+        Some(Declined::Uncompiled {
+            kind: CheckKind::Invariant,
+            name: "Never".into()
+        })
     );
 }
 

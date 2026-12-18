@@ -30,6 +30,7 @@ fn golden(n: u32) -> Model {
     let init = ewd998_init(n);
     Model {
         meta: ModelMeta {
+            dropped_checks: false,
             name: format!("golden_ewd998_n{n}"),
             words: 1,
             init_generated: init.len() as u64,

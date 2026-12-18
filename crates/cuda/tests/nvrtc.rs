@@ -92,6 +92,7 @@ fn targets(nvrtc: &Nvrtc) -> (String, String) {
 fn toy() -> Model {
     Model {
         meta: ModelMeta {
+            dropped_checks: false,
             name: "toy".into(),
             words: 2,
             init: vec![0, 0],

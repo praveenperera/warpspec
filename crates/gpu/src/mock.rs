@@ -130,6 +130,7 @@ impl GpuDevice for MockGpu {
 
 pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
     ModelMeta {
+        dropped_checks: false,
         name: "MockModel".into(),
         words: 1,
         init_generated: init.len() as u64,
@@ -3311,6 +3312,20 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
             crate::checks_pruned(&meta),
             Err(SearchError::Load(_))
         ));
+    }
+}
+
+#[test]
+fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
+    let mut meta = base_meta(vec![1], vec!["Safe"]);
+    assert!(crate::checks_pruned(&meta).is_ok());
+    meta.dropped_checks = true;
+    match crate::checks_pruned(&meta) {
+        Err(SearchError::Load(why)) => assert_eq!(
+            why,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        ),
+        other => panic!("expected a refusal to load, got {other:?}"),
     }
 }
 
