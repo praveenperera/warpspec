@@ -388,6 +388,10 @@ impl<'p> LevelHost for IrLevels<'p> {
                 args: nodes(args, c),
                 unfold: Some(self.call(*id, Some((args, c)), sem)),
             },
+            // TLC's getLevelBound returns zero for an OpArgNode, including a LAMBDA
+            ExprKind::OpRef(_) | ExprKind::Lambda(_) if sem == LevelSemantics::TlcBound => {
+                Form::Constant
+            }
             ExprKind::OpRef(id) => Form::Use {
                 least: self.least(*id),
                 args: Vec::new(),

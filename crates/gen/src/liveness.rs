@@ -451,6 +451,8 @@ pub struct LiveCode {
     pub state: Vec<StateAtom>,
     /// each step atom
     pub step: Vec<StepAtom>,
+    /// ENABLED guards for weak fairness steps in the plan's numbering
+    pub step_guards: Vec<Option<usize>>,
     /// labels of the state atoms, then the step atoms
     pub names: Vec<String>,
     pub fair: Vec<Fair>,
@@ -1139,13 +1141,6 @@ impl<'a> Live<'a> {
     ) -> R<Vec<Env<'a>>> {
         // TLC computes every domain on no state before it enumerates any, so one that reads
         // a variable fails even past an empty one
-        let host = GenHost::new(g, []);
-        if bounds
-            .iter()
-            .any(|b| !frontend::is_constant(&host, &b.set, env))
-        {
-            return Err("a quantifier over a domain that is not constant".into());
-        }
         let mut cx = Cx::default();
         let combos = g.bindings(&mut cx, env, bounds)?;
         let mut out = Vec::new();
@@ -1696,13 +1691,7 @@ impl<'a> Live<'a> {
                 ))
             }
             Ast::Temporal(kind @ ("WF" | "SF"), xs) if xs.len() == 2 => {
-                let taken = Tf::always(Tf::eventually(Tf::Step(0, true)));
-                let off = if *kind == "WF" {
-                    Tf::always(Tf::eventually(Tf::State(0, false)))
-                } else {
-                    Tf::eventually(Tf::always(Tf::State(0, false)))
-                };
-                Ok((None, Level::Temporal, Tf::or(vec![off, taken])))
+                Ok((None, Level::Temporal, Tf::fairness(*kind == "SF", 0, 0)))
             }
             Ast::Temporal("<<>>_", _) => Ok((None, Level::Action, Tf::Step(0, true))),
             // TLC builds what `[]`, `<>` and `~>` hold, evaluating its constant parts, and keeps
@@ -2042,7 +2031,7 @@ impl<'a> Live<'a> {
         let plan = frontend::assemble(
             &PlanInput {
                 state_atoms: self.state.len(),
-                step_atoms: self.step.len(),
+                step_atoms: &self.step,
                 temporal: &temporal,
                 assume: &assume,
                 fair: &fair,
@@ -2163,6 +2152,7 @@ impl<'a> Live<'a> {
             tableau_atoms: plan.tableau_atoms,
             init_only,
             solutions: plan.schedule.solutions,
+            step_guards: plan.step_guards,
             real_only: plan
                 .step_order
                 .iter()

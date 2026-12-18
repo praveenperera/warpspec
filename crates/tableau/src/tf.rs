@@ -32,6 +32,20 @@ pub(crate) fn push_uniq<T: PartialEq>(out: &mut Vec<T>, v: T) {
 }
 
 impl Tf {
+    /// TLC's fairness expansion before adjacent boxes collapse and action forms are checked
+    pub fn fairness(strong: bool, enabled: usize, step: usize) -> Tf {
+        let disabled = Tf::State(enabled, false);
+        let taken = Tf::Step(step, true);
+        if strong {
+            Tf::Or(vec![
+                Self::eventually(Self::always(disabled)),
+                Self::always(Self::eventually(taken)),
+            ])
+        } else {
+            Self::always(Self::eventually(Tf::Or(vec![disabled, taken])))
+        }
+    }
+
     /// The conjunction of `xs`, flattened in operand order and with constants folded
     pub fn and(xs: Vec<Tf>) -> Tf {
         Self::junction(xs, true)

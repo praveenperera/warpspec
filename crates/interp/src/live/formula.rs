@@ -331,9 +331,7 @@ fn const_quant_instances<'p>(
 ) -> Result<Option<Vec<Env<'p>>>, Stop> {
     let mut sets = Vec::with_capacity(binds.len());
     for b in binds {
-        if !m.prog.is_constant(&b.set, env) {
-            return Ok(None);
-        }
+        // SpecProcessor tries the domain on the empty state, including lazy branches
         match m.eval(&b.set, env, &Ctx::CONSTANT) {
             Ok(v) => sets.push(v),
             Err(
@@ -1180,11 +1178,10 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         PlanError::Fault(refuse(why))
     }
 
-    /// TLC's error building a tableau: `StackOverflow` has TLC's fixed message and exit 255
-    /// directly, while errors with source locations stay refused for the compiled pipeline
+    /// Fixed tableau errors need no source locations from the compiled pipeline
     fn tableau_error(&self, name: &str, error: TableauError) -> PlanError {
         match error {
-            TableauError::StackOverflow => PlanError::Temporal {
+            TableauError::StackOverflow | TableauError::ActionForm => PlanError::Temporal {
                 property: name.to_string(),
                 error,
             },
@@ -1307,9 +1304,7 @@ impl<'m, 'p> Build<'m, 'p> {
         }
         for (name, f) in &self.temporal {
             if f.neg().has_illegal_step() {
-                return Err(PlanError::Fault(refuse(format!(
-                    "PROPERTY {name}: temporal formulas containing actions must be of forms <>[]A or []<>A"
-                ))));
+                return Err(self.host.tableau_error(name, TableauError::ActionForm));
             }
         }
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
@@ -1319,7 +1314,7 @@ impl<'m, 'p> Build<'m, 'p> {
         let plan = frontend::assemble(
             &PlanInput {
                 state_atoms: self.atoms.state.len(),
-                step_atoms: self.atoms.step.len(),
+                step_atoms: &self.atoms.step,
                 temporal: &self.temporal,
                 assume: &assume,
                 fair: &fair,
@@ -1377,7 +1372,14 @@ impl<'m, 'p> Build<'m, 'p> {
         let step: Vec<Atom<'p>> = plan
             .step_order
             .iter()
-            .map(|&k| self.atoms.step[k].clone())
+            .zip(&plan.step_guards)
+            .map(|(&k, &guard)| {
+                let mut atom = self.atoms.step[k].clone();
+                if let AtomKind::Angle { enabled, .. } = &mut atom.kind {
+                    *enabled = guard;
+                }
+                atom
+            })
             .collect();
         let live_effects = prog.live_runtime
             && prog.plan.view.is_none()

@@ -272,7 +272,20 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                     check(b, &vars, checks, Some(k))?;
                     set(b, &bits, k, vars.cond(h)?)
                 };
-                if l.real_only.get(k) == Some(&true) {
+                if let Some(enabled) = l.step_guards[k] {
+                    // live_state owns the guard's faults; a failed guard cannot reach the step
+                    let (h, checks) = &l.state[enabled];
+                    let roots: Vec<_> = std::iter::once(h.as_str())
+                        .chain(checks.iter().map(|(c, _)| c.as_str()))
+                        .collect();
+                    let vars =
+                        Values::bind(&mut b, s.get(), &plan::needed(&l.state_stmts, &roots))?;
+                    let mut reached = vars.cond(h)?;
+                    for (ok, _) in checks {
+                        reached = reached.and(vars.cond(ok)?)?;
+                    }
+                    b.if_then(reached, body)?
+                } else if l.real_only.get(k) == Some(&true) {
                     b.if_then(real.get(), body)?
                 } else {
                     b.block(body)?

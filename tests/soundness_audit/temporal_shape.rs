@@ -22,6 +22,16 @@ fn a_recursive_specification_or_property_is_refused_on_every_backend() {
 
 #[test]
 fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
+    check_temporal_case(r"[]WF_x(FALSE)", "", Expected::Pass);
+    check_temporal_case(r"[]WF_x(x' = x + 1)", "", Expected::Stutter);
+    check_temporal_case(
+        r"[](WF_x(CASE FALSE -> TRUE))",
+        "",
+        Expected::InitialInvariant,
+    );
+    check_temporal_case(r"[]SF_x(x' = x + 1)", "", Expected::ActionForm);
+    check_temporal_case(r"[](WF_x(x' = x + 1) /\ x >= 0)", "", Expected::ActionForm);
+    check_temporal_case(r"WF_x(x' = x + 1)", "", Expected::Stutter);
     let box_deadlock = [json!({ "x": 0 }), json!({ "x": 1 })];
     for backend in ["auto", "interp", "jit"] {
         assert_tlc("BoxBox", backend, &Tlc::Deadlock(&box_deadlock));
@@ -1882,5 +1892,124 @@ fn fairness_does_not_renumber_property_errors() {
             .map(|s| s["vars"]["x"].as_i64().unwrap())
             .collect();
         assert_eq!(xs, [0, 1], "{backend}: {v}");
+    }
+}
+
+pub(super) enum Expected {
+    Pass,
+    InitialInvariant,
+    LaterInvariant,
+    InitialProperty,
+    Stutter,
+    Config,
+    ActionForm,
+    WitnessError,
+}
+
+pub(super) fn check_temporal_case(prop: &str, fair: &str, expected: Expected) {
+    use Expected::*;
+    let (exit, result, inv) = match expected {
+        Pass => (0, "ok", ""),
+        InitialInvariant => (12, "violation", "x = 1"),
+        LaterInvariant => (12, "violation", "x < 2"),
+        InitialProperty | Stutter => (13, "violation", ""),
+        Config => (151, "stopped", ""),
+        ActionForm | WitnessError => (255, "error", ""),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (inv_def, inv_cfg) = if inv.is_empty() {
+        (String::new(), "")
+    } else {
+        (format!("Inv == {inv}"), "INVARIANT Inv")
+    };
+    let tla = format!(
+        r"---- MODULE Probe ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x {fair}
+Op(P(_)) == FALSE
+L(p) == x
+LC(p) == 1
+Never(v) == FALSE
+Pick(a,b) == b
+{inv_def}
+Prop == {prop}
+====
+"
+    );
+    let cfg = format!("SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n{inv_cfg}\n");
+    let (p, f) = write_spec(dir.path(), "Probe", &tla, &cfg);
+    for backend in ["interp"].into_iter().chain(BACKENDS) {
+        let out = run(&[
+            "check",
+            arg(&p),
+            arg(&f),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{prop} {backend}: {v}");
+        assert_eq!(out.status.code(), Some(exit), "{at}");
+        assert_eq!(v["exit_code"], exit, "{at}");
+        assert_eq!(v["result"], result, "{at}");
+        let stopped = crate::support::stop_totals(&v);
+        match expected {
+            Pass => assert_eq!(counts(&v), (3, 3, 3), "{at}"),
+            Stutter => {
+                assert_eq!(counts(&v), (3, 3, 3), "{at}");
+                assert_eq!(v["violation"]["property"], "Prop", "{at}");
+                let lasso = &v["lasso_trace"];
+                assert_eq!(lasso["stem"], json!([]), "{at}");
+                assert_eq!(lasso["cycle"].as_array().map(Vec::len), Some(1), "{at}");
+                assert_eq!(lasso["cycle"][0]["vars"]["x"], 0, "{at}");
+                assert_eq!(lasso["back_to"]["state"], 1, "{at}");
+            }
+            InitialInvariant | LaterInvariant | InitialProperty => {
+                let (name, states) = match expected {
+                    InitialProperty => {
+                        assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                        ("Prop", vec![0])
+                    }
+                    LaterInvariant => {
+                        assert_eq!(stopped["generated"], 3, "{at}");
+                        assert_eq!(stopped["distinct"], 3, "{at}");
+                        ("Inv", vec![0, 1, 2])
+                    }
+                    _ => ("Inv", vec![0]),
+                };
+                assert_eq!(v["violation"]["property"], name, "{at}");
+                let trace: Vec<_> = v["trace"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["vars"]["x"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(trace, states, "{at}");
+            }
+            Config | ActionForm => {
+                assert!(v["stats"].is_null() && stopped.is_null(), "{at}");
+                assert_eq!(
+                    v["error"]["kind"],
+                    if matches!(expected, Config) {
+                        "config"
+                    } else {
+                        "temporal_evaluation"
+                    },
+                    "{at}"
+                );
+            }
+            WitnessError => {
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
+                assert_eq!(stopped["generated"], 2, "{at}");
+                assert_eq!(stopped["distinct"], 2, "{at}");
+                assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
+            }
+        }
     }
 }

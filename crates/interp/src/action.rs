@@ -938,10 +938,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }) => {
                 let enabled = self.sink.witness();
                 let next_lvl = self.m.next_state_level();
-                let partial = *refuse_partial
-                    && (self.next.iter().any(Option::is_none)
-                        || matches!(self.s, St::Partial(p) if p.iter().any(Option::is_none)));
-                let map_partial = |f: Fault| match f {
+                // Tool.enabled reads each state separately before comparing the two values
+                let map_partial = |state: St<'_>, f: Fault| match f {
                     Fault::Eval(why)
                     | Fault::Method(why)
                     | Fault::Sourced(why)
@@ -950,7 +948,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     | Fault::Arithmetic(_, why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why)
-                        if partial =>
+                        if *refuse_partial
+                            && matches!(state, St::Partial(p) if p.iter().any(Option::is_none)) =>
                     {
                         Fault::unsupported(format!(
                             "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words the interpreter does not give"
@@ -964,7 +963,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     primed: false,
                     enabled,
                 };
-                let v0 = self.m.eval(sub, env, &cx0).map_err(map_partial)?;
+                let v0 = self
+                    .m
+                    .eval(sub, env, &cx0)
+                    .map_err(|f| map_partial(cx0.cur, f))?;
                 let cx1 = Ctx {
                     cur: St::Partial(self.next),
                     next: St::None,
@@ -974,8 +976,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 let v1 = self
                     .m
                     .with_levels(next_lvl, None, || self.m.eval(sub, env, &cx1))
-                    .map_err(map_partial)?;
-                if value::eq(&v0, &v1, self.m.budget()).map_err(map_partial)? {
+                    .map_err(|f| map_partial(cx1.cur, f))?;
+                if value::eq(&v0, &v1, self.m.budget())? {
                     Ok(true)
                 } else {
                     self.proceed(*next, act)

@@ -17,6 +17,13 @@ fn spec(defs: &str) -> String {
 /// it violated at `x = 2` (exit 12), never reading the primed variable
 #[test]
 fn an_invariant_is_refused_only_by_what_its_body_reads() {
+    use super::temporal_shape::{Expected, check_temporal_case};
+    check_temporal_case(r"Op(L) ~> []<><<x' # x>>_x", "", Expected::Pass);
+    check_temporal_case(r"Op(LAMBDA p : x) ~> []<><<x' # x>>_x", "", Expected::Pass);
+    check_temporal_case(r"Op(L) ~> WF_x(x' = x)", "", Expected::Pass);
+    check_temporal_case(r"Op(LC) ~> []<><<x' # x>>_x", "", Expected::Pass);
+    check_temporal_case(r"FALSE ~> []<><<x' # x>>_x", "", Expected::Pass);
+    check_temporal_case(r"Op(L) ~> []<>(x = 1)", "", Expected::Pass);
     for defs in ["Inv == Ignore(x') /\\ x < 2", "Inv == LET u == x' IN x < 2"] {
         assert_verdict(
             defs,

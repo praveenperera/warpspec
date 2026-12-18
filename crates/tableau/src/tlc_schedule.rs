@@ -81,6 +81,22 @@ pub struct Schedule {
     pub compounds: Vec<Compound>,
 }
 
+impl Schedule {
+    /// Keep a weak fairness pair together when a property puts it in an action check
+    pub fn guard_step(&mut self, enabled: usize, step: usize) {
+        for solution in &mut self.solutions {
+            solution.action_checks.retain_mut(|check| match *check {
+                ActionCheck::State(k) if k == enabled => {
+                    *check = ActionCheck::Wf { enabled, step };
+                    true
+                }
+                ActionCheck::Step(k) if k == step => false,
+                _ => true,
+            });
+        }
+    }
+}
+
 /// DNF expansion of `f` (`LNConj.toDNF` / `LNDisj.toDNF`), keeping operand order, the first
 /// conjunct's disjuncts varying slowest, with a cap so pathological formulas fail cleanly
 /// instead of exhausting memory. `tick` is called at each node and each disjunct it builds,
