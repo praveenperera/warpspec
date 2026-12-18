@@ -33,7 +33,7 @@ fn binary() -> &'static PathBuf {
 fn run(extra: &str, cfg: &str, backend: &str, exit: i32) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Cut.tla");
-    std::fs::write(&spec,format!("---- MODULE Cut ----\nEXTENDS Naturals, TLC\n{extra}\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP == [](x < 2)\nKeep == x < 2\nStep == x' < 2\nInv == x < 2\nLive == <> (x = 2)\nShow == [count |-> x]\nPost == PrintT(TLCGet(\"distinct\"))\n====\n")).unwrap();
+    std::fs::write(&spec,format!("---- MODULE Cut ----\nEXTENDS Naturals, TLC, TLCExt\n{extra}\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP == [](x < 2)\nKeep == x < 2\nStep == x' < 2\nInv == x < 2\nLive == <> (x = 2)\nShow == [count |-> x]\nPost == PrintT(TLCGet(\"distinct\"))\n====\n")).unwrap();
     std::fs::write(
         spec.with_extension("cfg"),
         format!("INIT Init\nNEXT Next\n{cfg}\n"),
@@ -128,4 +128,24 @@ fn postcondition_cannot_replace_the_first_failure() {
     assert_eq!(earlier["violation"]["property"], "Inv");
     let missing = run("", "POSTCONDITION Missing", "jit", 255);
     assert_eq!(missing["result"], "error");
+}
+
+#[test]
+fn stopped_without_snapshot_preserves_startup_output() {
+    for backend in ["jit", "rustc", "gpu"] {
+        let r = run(
+            "ASSUME PrintT(42)\nF(k) == TLCCache(k + 1, k)\nASSUME F(1) = 2",
+            "",
+            backend,
+            1,
+        );
+        assert_eq!(r["prints"], json!(["42"]));
+        assert_eq!(r["result"], "stopped");
+    }
+}
+
+#[test]
+fn liveness_counterexample_shows_alias() {
+    let r = run("", "PROPERTY Live\nALIAS Show", "auto", 13);
+    assert_eq!(r["lasso_trace"]["cycle"][0]["vars"], json!({"count":0}));
 }

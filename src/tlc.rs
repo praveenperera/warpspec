@@ -13,7 +13,13 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm: &JvmProperties) -> ExitCo
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("-deadlock") => opts.no_deadlock = true,
-            Some("-config") => cfg = args.next().map(PathBuf::from),
+            Some("-config") => {
+                let Some(file) = args.next() else {
+                    eprintln!("-config requires a file");
+                    return ExitCode::FAILURE;
+                };
+                cfg = Some(PathBuf::from(file));
+            }
             Some("-workers") => match args
                 .next()
                 .and_then(|v| v.to_str()?.parse::<std::num::NonZeroU32>().ok())

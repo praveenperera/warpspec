@@ -176,9 +176,7 @@ fn check(
         |outcome| match outcome {
             StartupOutcome::Settled(r) => Ok(report::Answer::settled(r)),
             StartupOutcome::Ready(ready) => {
-                if let Ok(s) = ready.snapshot() {
-                    startup_prints.clone_from(&s.output().prints);
-                }
+                startup_prints = ready.startup_prints();
                 execute(ready, cpu, gpu, bounded, compile)
             }
         },
@@ -202,15 +200,7 @@ fn execute(
                 Some(why),
             ));
         }
-        let startup = ready
-            .snapshot()
-            .map(|s| s.output().prints.clone())
-            .unwrap_or_default();
-        Err(if startup.is_empty() {
-            Stop::Unsupported(why)
-        } else {
-            Stop::UnsupportedAfterStartup { why, startup }
-        })
+        Err(Stop::Unsupported(why))
     };
     if gpu {
         return fallback(ready, "GPU execution".into());

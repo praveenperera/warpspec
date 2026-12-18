@@ -5755,6 +5755,30 @@ impl<'m, 'p> Search<'m, 'p> {
         self.recovered(&path, failure, failure_end(f))
     }
 
+    // recovery can execute ALIAS and POSTCONDITION before the trace is rendered
+    fn verify_path(&self, path: &[Step], last: Option<&[Option<Value>]>) -> R<()> {
+        let Some(expected) = &self.expected_path else {
+            return Ok(());
+        };
+        if expected.len() != path.len() + usize::from(last.is_some())
+            || path
+                .iter()
+                .zip(expected)
+                .any(|(step, state)| !step.0.iter().eq(state))
+            || last.is_some_and(|vars| {
+                !vars
+                    .iter()
+                    .map(Option::as_ref)
+                    .eq(expected[path.len()].iter().map(Some))
+            })
+        {
+            return Err(Fault::Unsupported(
+                "compiled path differs from the first interpreter failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Only TLC's own walk can change the registers and print stream
     fn recovered(&self, path: &[Step], failure: TraceFailure, end: CheckEnd) -> R<RecoveredTrace> {
         self.recover_path(path, failure, None, end)
@@ -5778,6 +5802,7 @@ impl<'m, 'p> Search<'m, 'p> {
         partial: Option<(&[Option<Value>], &Label)>,
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
+        self.verify_path(path, partial.map(|(vars, _)| vars))?;
         let finalizing = self
             .finalizing
             .as_ref()
@@ -6522,6 +6547,7 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
+        self.verify_path(path, last.map(|step| step.0.as_ref()))?;
         let rows: Vec<Row<'_>> = path
             .iter()
             .map(|(s, label, pruned, _)| Row {
@@ -6535,17 +6561,6 @@ impl<'m, 'p> Search<'m, 'p> {
                 pruned: *pruned,
             }))
             .collect();
-        if let Some(expected) = &self.expected_path
-            && (expected.len() != rows.len()
-                || rows
-                    .iter()
-                    .zip(expected)
-                    .any(|(row, state)| !row.vars.iter().copied().eq(state.iter().map(Some))))
-        {
-            return Err(Fault::Unsupported(
-                "compiled path differs from the first interpreter failure".into(),
-            ));
-        }
         let n = path.len();
         let (kind, name, mut text) = match head {
             Head::Deadlock => (

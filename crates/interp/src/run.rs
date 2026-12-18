@@ -522,6 +522,11 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
+    /// Output already produced on this machine, even when a snapshot cannot be exported
+    pub fn startup_prints(&self) -> Vec<Vec<String>> {
+        self.m.prints.borrow().clone()
+    }
+
     /// What startup left, frozen for other threads, or why it cannot leave this machine
     pub fn snapshot(&self) -> Result<&Arc<StartupSnapshot>, &CompileDecline> {
         self.phase.snapshot.as_ref()
