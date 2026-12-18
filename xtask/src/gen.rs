@@ -20,7 +20,7 @@ pub use catalog::{GEN_MODELS, GenModel};
 /// Builds `warpspec-gen` from `root/gen` into `target` and returns the binary
 pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {
     let mut cmd = util::cargo();
-    cmd.args(["build", "-q", "--release"])
+    cmd.args(["build", "-q", "--release", "--bin", "warpspec-gen"])
         .current_dir(root.join("crates/gen"))
         .env("CARGO_TARGET_DIR", target);
     util::run_checked(&mut cmd)?;

@@ -83,16 +83,22 @@ fn decoder(plan: &LayoutPlan) -> Result<Layout, LowerError> {
         .vars
         .iter()
         .map(|v| {
-            let ty = match v.repr {
-                VarRepr::Bool => Ty::Bool,
-                VarRepr::Int { min, .. } => Ty::Int { lo: min },
+            let (ty, width) = match v.repr {
+                VarRepr::Bool => (Ty::Bool, 1),
+                VarRepr::Int { min, bits } => (Ty::Int { lo: min }, bits.bits()),
                 _ => return Err(unsupported()),
             };
-            let offset = v.bit_offset.bits();
+            // a field includes any padding before the scalar, never after it
+            let end = v.bit_offset.try_add(v.bit_width, Some(v.var))?.bits();
+            let offset = if width == 0 {
+                0
+            } else {
+                end.checked_sub(width).ok_or_else(unsupported)?
+            };
             let at = Pos {
                 word: (offset / 64) as usize,
                 off: offset % 64,
-                width: v.bit_width.bits(),
+                width,
             };
             if at.width > 64 - at.off {
                 return Err(unsupported());

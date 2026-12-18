@@ -103,7 +103,7 @@ struct Ran {
 struct Shape {
     /// The choices among alternatives anywhere in Init
     init_choices: usize,
-    /// Next's slots: one, as the actions TLC splits Next into are not the compiler's input
+    /// Next has one slot with its alternatives in startup order
     slots: usize,
     /// The label of each fault site, in site order
     fault_labels: Vec<String>,

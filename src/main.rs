@@ -254,19 +254,38 @@ fn execute(
     {
         return fallback(ready, "unsupported initial states or VIEW".into());
     }
-    let (Some(registers), Some(seen)) = (ready.prove_unused(), ready.prove_unused()) else {
-        return fallback(ready, "finalizer needs search lookups".into());
-    };
-    let found = zero_rustc::run(&model, cpu == Cpu::Rustc)?;
+    let seen = ready.prove_unused();
+    let found = zero_rustc::run(&model, cpu == Cpu::Rustc, seen.is_none())?;
     let name = if cpu == Cpu::Rustc { "rustc" } else { "jit" };
     let result = if found.end == End::Passed {
+        let registers = match ready.prove_unused() {
+            Some(proof) => CompiledRegisters::Unused(proof),
+            None => {
+                let Ok(entries) = input
+                    .startup
+                    .registers
+                    .into_iter()
+                    .map(|(k, v)| v.map(|v| (k, v)))
+                    .collect::<Result<Vec<_>, _>>()
+                else {
+                    return fallback(ready, "noncanonical startup register".into());
+                };
+                CompiledRegisters::Supplied(entries)
+            }
+        };
+        let seen_states = match seen {
+            Some(proof) => CompiledSeenStates::Unused(proof),
+            None => {
+                CompiledSeenStates::Supplied(found.canonical_states(&layout, &input.startup.tree)?)
+            }
+        };
         let exit = CompiledSearchExit {
             diameter: Some(found.stats.depth),
             counts: CompiledCounts::AtStop(found.stats),
             outcome: CompiledOutcome::Passed,
             search_prints: vec![],
-            registers: CompiledRegisters::Unused(registers),
-            seen_states: CompiledSeenStates::Unused(seen),
+            registers,
+            seen_states,
             under_symmetry: None,
         };
         let (run, verified) = ready.accept_compiled_exit(exit)?;

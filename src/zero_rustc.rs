@@ -11,6 +11,7 @@ pub struct Found {
     pub stats: Stats,
     pub end: End,
     pub path: Vec<Vec<u64>>,
+    seen: Vec<Vec<u64>>,
 }
 struct Jit(CompiledModel);
 impl Model for Jit {
@@ -48,11 +49,11 @@ impl Model for Jit {
 fn error(e: impl Display) -> Stop {
     Stop::Unsupported(e.to_string())
 }
-pub fn run(m: &VerifiedModule, rustc: bool) -> Result<Found, Stop> {
+pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, Stop> {
     let meta = &m.meta;
     let words = meta.words as usize;
     let (generated, distinct, depth, initial, widest_level, end, mut path) = if rustc {
-        let result = rust(m)?;
+        let result = rust(m, keep_seen)?;
         let mut lines = result.lines();
         let fields = lines
             .next()
@@ -101,6 +102,9 @@ pub fn run(m: &VerifiedModule, rustc: bool) -> Result<Found, Stop> {
             meta.check_deadlock,
         );
         let mut path = vec![];
+        if keep_seen && r.end == End::Passed {
+            path.extend(r.states.iter().map(|(s, _)| s.clone()));
+        }
         let mut last = r.last;
         while let Some(j) = last {
             let (s, p) = &r.states[j];
@@ -118,7 +122,13 @@ pub fn run(m: &VerifiedModule, rustc: bool) -> Result<Found, Stop> {
         )
     };
     path.reverse();
+    let seen = if end == End::Passed {
+        std::mem::take(&mut path)
+    } else {
+        vec![]
+    };
     Ok(Found {
+        seen,
         stats: Stats {
             generated,
             distinct,
@@ -135,7 +145,7 @@ pub fn run(m: &VerifiedModule, rustc: bool) -> Result<Found, Stop> {
     })
 }
 
-fn rust(m: &VerifiedModule) -> Result<String, Stop> {
+fn rust(m: &VerifiedModule, keep_seen: bool) -> Result<String, Stop> {
     let source = warpspec_lir::rust_emit::emit_rust_with(
         m,
         &warpspec_lir::rust_emit::RustOptions {
@@ -149,7 +159,7 @@ fn rust(m: &VerifiedModule) -> Result<String, Stop> {
     let driver = include_str!("rust_model.inc");
     let search = include_str!("zero_rustc/search.rs");
     let code = format!(
-        "{source}\nmod search {{\n{search}\n}}\n{driver}\nfn main(){{driver::run(&{:?},{},{},{});}}",
+        "{source}\nmod search {{\n{search}\n}}\n{driver}\nfn main(){{driver::run(&{:?},{},{},{},{keep_seen});}}",
         meta.init, meta.words, meta.init_generated, meta.check_deadlock
     );
     let temp = crate::download::TempDir(
@@ -178,4 +188,31 @@ fn rust(m: &VerifiedModule) -> Result<String, Stop> {
         String::from_utf8(out.stdout).map_err(error)
     };
     run()
+}
+
+impl Found {
+    pub fn canonical_states(
+        &self,
+        layout: &warpspec_trace::Layout,
+        tree: &warpspec_value::canon::Tree,
+    ) -> Result<Vec<Vec<warpspec_value::canon::CanonValue>>, Stop> {
+        use warpspec_trace::Val;
+        if self.seen.len() as u64 != self.stats.distinct {
+            return Err(error("incomplete compiled seen states"));
+        }
+        self.seen
+            .iter()
+            .map(|s| {
+                layout
+                    .decode(s)
+                    .into_iter()
+                    .map(|(_, v)| match v {
+                        Val::Int(i) => Ok(tree.int(i.try_into().map_err(error)?)),
+                        Val::Bool(b) => Ok(tree.bool(b)),
+                        _ => Err(error("non-scalar compiled state")),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }

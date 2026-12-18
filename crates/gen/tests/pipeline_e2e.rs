@@ -33,7 +33,7 @@ fn binary() -> &'static PathBuf {
 fn run(extra: &str, cfg: &str, backend: &str, exit: i32) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Cut.tla");
-    std::fs::write(&spec,format!("---- MODULE Cut ----\nEXTENDS Naturals, TLC\n{extra}\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP == [](x < 2)\nKeep == x < 2\nStep == x' < 2\nInv == x < 2\nLive == <> (x = 2)\n====\n")).unwrap();
+    std::fs::write(&spec,format!("---- MODULE Cut ----\nEXTENDS Naturals, TLC\n{extra}\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP == [](x < 2)\nKeep == x < 2\nStep == x' < 2\nInv == x < 2\nLive == <> (x = 2)\nShow == [count |-> x]\nPost == PrintT(TLCGet(\"distinct\"))\n====\n")).unwrap();
     std::fs::write(
         spec.with_extension("cfg"),
         format!("INIT Init\nNEXT Next\n{cfg}\n"),
@@ -68,7 +68,7 @@ fn packed_verdict_and_first_failure() {
             assert_eq!(r["violation"]["property"], name);
             assert_eq!(r["stats"]["generated"], 3);
             assert_eq!(r["stats"]["distinct"], distinct);
-            let rows = r["trace"]["trace"].as_array().unwrap();
+            let rows = r["trace"].as_array().unwrap();
             assert_eq!(
                 rows.iter().map(|s| &s["vars"]["x"]).collect::<Vec<_>>(),
                 vec![&json!(0), &json!(1), &json!(2)]
@@ -82,7 +82,7 @@ fn packed_verdict_and_first_failure() {
 fn startup_print_is_not_repeated_on_decline() {
     for (backend, exit) in [("auto", 13), ("jit", 1), ("rustc", 1), ("gpu", 1)] {
         let r = run("ASSUME PrintT(\"once\")", "PROPERTY Live", backend, exit);
-        assert_eq!(r["prints"], json!([["\"once\""]]));
+        assert_eq!(r["prints"], json!(["\"once\""]));
         if backend == "auto" {
             assert_eq!(r["cpu_backend"], "interp");
             assert_eq!(r["stats"]["generated"], 4);
@@ -92,5 +92,29 @@ fn startup_print_is_not_repeated_on_decline() {
             assert_eq!(r["error"]["reason"], "unsupported");
             assert!(r.get("stats").is_none());
         }
+    }
+}
+
+#[test]
+fn failure_replay_finishes_alias_and_postcondition_once() {
+    for backend in ["jit", "rustc"] {
+        let pass = run("", "POSTCONDITION Post", backend, 0);
+        assert_eq!(pass["cpu_backend"], backend);
+        assert_eq!(pass["prints"], json!(["3"]));
+        let r = run(
+            "",
+            "PROPERTY P\nALIAS Show\nPOSTCONDITION Post",
+            backend,
+            12,
+        );
+        assert_eq!(r["cpu_backend"], backend);
+        assert_eq!(r["prints"], json!(["3"]));
+        let rows = r["trace"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["vars"].clone())
+                .collect::<Vec<_>>(),
+            [json!({"count":0}), json!({"count":1}), json!({"count":2})]
+        );
     }
 }

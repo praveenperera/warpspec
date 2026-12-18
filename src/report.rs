@@ -137,11 +137,11 @@ pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> Exi
             if json_output {
                 println!(
                     "{}",
-                    json!({"result":"stopped","exit_code":kind.exit_code(),"error":{"kind":kind.as_wire(),"reason":reason,"message":msg},"prints":prints})
+                    json!({"result":"stopped","exit_code":kind.exit_code(),"error":{"kind":kind.as_wire(),"reason":reason,"message":msg},"prints":lines(&prints)})
                 )
             } else {
                 for p in prints {
-                    println!("{}", p.join("  "))
+                    println!("{}", warpspec_interp::print_text(&p))
                 }
                 eprintln!("{reason}: {msg}")
             }
@@ -165,14 +165,17 @@ pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> Exi
         message = format!("Postcondition {}: {:?}", p.name, p.held);
     }
     if json_output {
-        let mut out = json!({"tool":"warpspec","schema_version":1,"result":verdict,"exit_code":code,"cpu_backend":a.backend,"decline":a.decline,"prints":a.prints,"message":message});
+        let mut out = json!({"tool":"warpspec","schema_version":1,"result":verdict,"exit_code":code,"cpu_backend":a.backend,"decline":a.decline,"prints":lines(&a.prints),"message":message});
         if let Some(s) = a.stats {
             out["stats"] = json!({"generated":s.generated,"distinct":s.distinct,"depth":s.depth});
         }
         if !no_trace && let Some(t) = a.trace {
-            out["trace"] = t.json
+            out["trace"] = t.json["trace"].clone()
         }
-        if let Verdict::LivenessViolated { property, .. } = &a.verdict {
+        if let Verdict::LivenessViolated { property, lasso } = &a.verdict {
+            if !no_trace {
+                out["lasso_trace"] = lasso.json.clone()
+            }
             out["violation"] = json!({"kind":"temporal","property":property})
         }
         if let Verdict::PropertyViolated { kind, property } = &a.verdict {
@@ -197,9 +200,12 @@ pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> Exi
         println!("{out}");
     } else {
         for p in a.prints {
-            println!("{}", p.join("  "))
+            println!("{}", warpspec_interp::print_text(&p))
         }
         println!("{message}");
+        if !no_trace && let Verdict::LivenessViolated { lasso, .. } = &a.verdict {
+            println!("{}", lasso.text)
+        }
         if !no_trace && let Some(t) = a.trace {
             println!("{}", t.text)
         }
@@ -211,4 +217,16 @@ pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> Exi
         }
     }
     ExitCode::from(code)
+}
+
+fn lines(prints: &[Vec<String>]) -> Vec<String> {
+    prints
+        .iter()
+        .flat_map(|p| {
+            warpspec_interp::print_text(p)
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
