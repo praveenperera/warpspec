@@ -28,7 +28,7 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of_len, fp128_refused, grown, in_order, over_budget, par_over, parse_inv_failure, spill_order, summary};
+use crate::generated::{Auto, Beside, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of_len, fp128_refused, grown, in_order, over_budget, par_over, parse_inv_failure, spill_order, summary};
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -1086,7 +1086,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
             let done = if single { cursor.0 == cur.len() } else { from == chunks.len() };
             // the last parent or worker chunk may take both frontiers past the budget after its
             // last check, so a finished level still spills or stops on it
-            if done && !part.waiting() && !over_budget(auto, &table, (width + part.added).saturating_mul(st_bytes)) {
+            if done && !part.waiting() && !over_budget(auto, &table, Beside::default(), (width + part.added).saturating_mul(st_bytes)) {
                 break;
             }
 
@@ -1095,7 +1095,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 // the level being expanded stays in memory until it ends
                 let frontier = (width + part.added + part.pending.len() as u64).saturating_mul(st_bytes);
                 let held = tot.distinct + part.added;
-                match Room::of(a, &table, held, frontier, part.waiting()) {
+                // the --continue search keeps its keys in its table, never in the compact set
+                match Room::of(a, &table, Beside::default(), held, frontier, part.waiting()) {
                     Room::Spill(why) => {
                         if let Some(order) = in_order::<P>(threads) {
                             bail!("checker error: {why} at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", tot.depth);
@@ -1141,6 +1142,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         part.take(sink)?;
                         continue;
                     }
+                    Room::Compact => bail!("checker error: the --continue search's table moved its keys to the compact set"),
                     // its states are whole
                     Room::Fill { states, bytes } => trip = states.min(bytes / st_bytes.max(1)),
                 }
@@ -1152,7 +1154,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
 
             if single {
                 let base_bytes = (width + part.added + part.pending.len() as u64).saturating_mul(st_bytes);
-                let t_ref = TableRef::unique(&mut table, auto, tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
+                let t_ref = TableRef::unique(&mut table, auto, Beside::default(), tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
                 let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
                 let (mut g, mut j) = cursor;
                 let mut stop_now = false;
@@ -1313,7 +1315,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 batch.sort_by_key(|(k, _)| *k);
 
                 let base_bytes = (width + part.added + part.pending.len() as u64).saturating_mul(st_bytes);
-                let t_ref = TableRef::unique(&mut table, auto, tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
+                let t_ref = TableRef::unique(&mut table, auto, Beside::default(), tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
                 let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
                 for (k, chunk) in batch {
                     sink.gen_all += chunk.gen_all;

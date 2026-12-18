@@ -12,6 +12,7 @@ use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses,
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
 use crate::generated::{Auto, CSet, FpTable, GenSink, Halts, Inserted, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
+use crate::shards::Shards;
 use warpspec_store::dense::DenseKey;
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
@@ -494,6 +495,74 @@ pub(crate) fn resume<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpT
         ck.set_mode(Mode::Spill);
     }
     let (tot, spill, paused) = super::resume::<P, _>(&mut eng, store, ram, threads, r, ck.as_mut())?;
+    let secs = start.elapsed().as_secs_f64();
+    tier_extra(&eng, spill, &mut extra);
+    Ok(crate::checkpoint::reported(ck, summary::<P>("cpu", &tot, secs, extra), paused))
+}
+
+/// `resume` for a search whose table's keys moved into the sharded compact set
+/// (`Room::Compact`), and which then reached the budget: the table's keys and the set's become
+/// sorted runs, the set's a shard at a time in ascending order, each shard given back as its
+/// keys move, so the runs may take the memory the set gave back before they go to files under
+/// `a.dir`. The search then carries on in the spill tier as `resume` does once a table's keys
+/// are runs (`auto_engine`, `tier_budget`)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_compact<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpTable<u64>, hot: Shards, mut r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
+    let sizing = a.ram / 4;
+    let front = r.frontier_bytes();
+    let mut left = table.bytes() + hot.bytes();
+    // the runs held in memory may take what the set and the table give back, but no more than
+    // the level loop leaves them once it starts (`tier_budget`): a run stays in memory once there
+    let slots = level_slots(a);
+    let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
+    let after = a.ram.saturating_sub(working(slots, nb, chunk_len::<P>(slots) as u64, P::W, sizing)).max(sizing);
+    let room = |left: u64| a.ram.saturating_sub(left.saturating_add(front)).min(after).max(sizing);
+    let mut store = Store::new(&Config { dir: a.dir.clone(), ram: room(left) }, threads)?;
+    let piece = (sizing / 4 / 8).max(MIN_PIECE) as usize;
+    let t_runs = Instant::now();
+    // the table's keys, which the set lacks, each at most once, so the pieces need no dedup
+    for slots in table.slots().chunks(piece) {
+        let mut keys: Vec<u64> = par_over(&[slots], threads, Vec::new, |v, s| {
+            let k = s.load(Ordering::Relaxed);
+            if k != 0 {
+                v.push(k);
+            }
+        })
+        .concat();
+        par_sort(&mut keys, |&k| k, threads);
+        store.add_run(keys)?;
+    }
+    left -= table.bytes();
+    drop(table);
+
+    // each shard's keys lie below the next one's, so shards sorted one by one and laid end to
+    // end make a sorted run
+    let mut run: Vec<u64> = Vec::new();
+    hot.drain(|mut keys, freed| {
+        par_sort(&mut keys, |&k| k, threads);
+        if run.is_empty() {
+            run = Vec::with_capacity(piece.max(keys.len()) + keys.len());
+        }
+        run.extend_from_slice(&keys);
+        drop(keys);
+        left -= freed;
+        if run.len() >= piece {
+            store.set_budget(room(left));
+            store.add_run(std::mem::take(&mut run))?;
+        }
+        Ok(())
+    })?;
+    if !run.is_empty() {
+        store.add_run(run)?;
+    }
+    let (_, mut eng) = auto_engine::<P>(inline, threads, a)?;
+    tier_budget(&mut store, &eng, a, sizing);
+    r.held = 0;
+    extra["auto"]["table_to_runs_s"] = json!(t_runs.elapsed().as_secs_f64());
+    if let Some(ck) = &mut ck {
+        ck.set_mode(Mode::Spill);
+    }
+    let (tot, spill, paused) = super::resume::<P, _>(&mut eng, store, sizing, threads, r, ck.as_mut())?;
     let secs = start.elapsed().as_secs_f64();
     tier_extra(&eng, spill, &mut extra);
     Ok(crate::checkpoint::reported(ck, summary::<P>("cpu", &tot, secs, extra), paused))
