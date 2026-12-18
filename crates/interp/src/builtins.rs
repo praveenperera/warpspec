@@ -18,7 +18,7 @@ use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, LocalSlot};
 
 /// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
 /// each worker
@@ -752,12 +752,7 @@ impl<'p> Machine<'p> {
                 match check {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
-                        let literal = match &op {
-                            Closure::Global(id) => self.prog.hir.ops[*id].literal_body,
-                            Closure::Let(d, _) => d.literal_body,
-                            Closure::Lambda(l, _) => l.literal_body,
-                        };
-                        if literal {
+                        if self.operator_literal_class(&op).is_some() {
                             return Err(Fault::module("BagOfAll expects an operator"));
                         }
                         return self.combine_bags(&values, Some(&op), cx);
@@ -1317,44 +1312,21 @@ impl<'p> Machine<'p> {
             BuiltinId::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
                 let s = ev(0)?;
                 let mut stream = self.enumerable.get();
-                let value = match &s {
-                    Value::Lazy(l)
-                        if let Lazy::Interval(lo, hi) = **l
-                            && hi >= lo =>
-                    {
-                        let n =
-                            i32::try_from(i128::from(hi) - i128::from(lo) + 1).map_err(|_| {
-                                Fault::unsupported("RandomElement of an oversized interval")
-                            })?;
-                        Value::Int(lo + stream.index(n as usize) as i64)
-                    }
-                    Value::Set(_)
-                        if self.prog.seed.is_some()
-                            && !s
-                                .members(self.budget())?
+                if self.prog.seed.is_some() {
+                    match &s {
+                        Value::Set(_)
+                            if s.members(self.budget())?
                                 .iter()
-                                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_))) =>
-                    {
-                        return Err(Fault::unsupported(
-                            "seeded RandomElement requires TLC's enumeration order",
-                        ));
-                    }
-                    Value::Set(_) => {
-                        let xs = s.members(self.budget())?;
-                        if xs.is_empty() {
-                            return Err(Fault::unsupported("RandomElement of the empty set"));
+                                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_))) => {}
+                        Value::Lazy(l) if matches!(l.as_ref(), Lazy::Interval(..)) => {}
+                        _ => {
+                            return Err(Fault::unsupported(
+                                "seeded RandomElement requires TLC's enumeration order",
+                            ));
                         }
-                        xs[stream.index(xs.len())].clone()
                     }
-                    _ if self.prog.seed.is_none() && s.is_set() => {
-                        self.draw_random(&s, &mut stream)?
-                    }
-                    _ => {
-                        return Err(Fault::unsupported(format!(
-                            "RandomElement of {s}, whose draw order is unknown"
-                        )));
-                    }
-                };
+                }
+                let value = self.draw_random(&s, &mut stream)?;
                 self.enumerable.set(stream);
                 if self.prog.seed.is_none() {
                     self.record_choice(match self.stage.get() {
@@ -1465,6 +1437,8 @@ impl<'p> Machine<'p> {
         let g = self.eval(&args[0], env, cx)?;
         let vl = self.closure_of(&args[1], env)?;
         let el = self.closure_of(&args[2], env)?;
+        self.check_java_operator(BuiltinId::DotDiGraph, &vl)?;
+        self.check_java_operator(BuiltinId::DotDiGraph, &el)?;
         let budget = self.budget();
         let i = &self.prog.interner;
         let graph = crate::eval::concrete_function(&g, budget)?;
@@ -1523,6 +1497,23 @@ impl<'p> Machine<'p> {
         Ok(Value::Str(i.atom(&out)))
     }
 
+    /// Java class of a literal that Tool.lookup supplies in place of an operator
+    fn operator_literal_class(&self, op: &Closure<'p>) -> Option<&'static str> {
+        let (literal, body) = match op {
+            Closure::Global(id) => {
+                let d = &self.prog.hir.ops[*id];
+                (d.literal_body, &d.body)
+            }
+            Closure::Let(d, _) => (d.literal_body, &d.body),
+            Closure::Lambda(l, _) => (l.literal_body, &l.body),
+        };
+        literal.then(|| match self.prog.literal_value(body) {
+            Some(Value::Int(_)) => "IntValue",
+            Some(Value::Str(_)) => "StringValue",
+            _ => unreachable!("startup literals are numerals or strings"),
+        })
+    }
+
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
     /// evaluates each argument, left to right, then runs the method, which calls the operator
     /// on each element in its own order and stops where it stops. `MethodValue` passes an
@@ -1539,13 +1530,24 @@ impl<'p> Machine<'p> {
             }
         }
         let op = op.expect("every Java override with an operator takes one");
+        self.check_java_operator(bi, &op)?;
         self.java_run(bi, &op, vals, cx).map_err(|f| match f {
-            Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
-                "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
-                java_signature(bi)
-            )),
+            Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => {
+                java_exception(bi, &m)
+            }
             other => other,
         })
+    }
+
+    /// Checks the Java OpValue cast before the method can iterate its input
+    pub(crate) fn check_java_operator(&self, bi: BuiltinId, op: &Closure<'p>) -> R<()> {
+        if let Some(class) = self.operator_literal_class(op) {
+            return Err(java_exception(
+                bi,
+                &format!("Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"),
+            ));
+        }
+        Ok(())
     }
 
     /// The body of the Java method `bi`, on its operator and its other arguments' values
@@ -2076,7 +2078,14 @@ fn java_name(bi: BuiltinId) -> &'static str {
     }
 }
 
-/// The Java signature of the override `bi`, as TLC's `MethodValue` prints it (`Method.toString`)
+fn java_exception(bi: BuiltinId, message: &str) -> Fault {
+    Fault::eval(format!(
+        "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{message}",
+        java_signature(bi)
+    ))
+}
+
+/// The Java signature of the override as TLC prints it
 fn java_signature(bi: BuiltinId) -> String {
     const V: &str = "tlc2.value.impl.Value";
     const OP: &str = "tlc2.value.impl.OpValue";
@@ -2100,11 +2109,22 @@ fn java_signature(bi: BuiltinId) -> String {
         BuiltinId::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
         BuiltinId::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
         BuiltinId::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
+        BuiltinId::DotDiGraph => ("GraphViz", "dotDiGraph", &[V, OP, OP]),
+        BuiltinId::Java(JavaNative::CausalOrder) => (
+            "VectorClocks",
+            "causalOrder",
+            &["tlc2.value.impl.TupleValue", OP, OP, OP],
+        ),
         _ => return format!("{bi:?}"),
     };
     format!(
-        "public static {V} tlc2.overrides.{class}.{method}({})",
-        params.join(",")
+        "public static {V} tlc2.overrides.{class}.{method}({}){}",
+        params.join(","),
+        if bi == BuiltinId::DotDiGraph {
+            " throws java.lang.Exception"
+        } else {
+            ""
+        }
     )
 }
 

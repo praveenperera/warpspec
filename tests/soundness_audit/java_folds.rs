@@ -209,6 +209,56 @@ fn a_java_fold_runs_its_operator_in_the_methods_order() {
 
 #[test]
 fn a_java_select_stops_at_the_first_match() {
+    let dir = tempfile::tempdir().unwrap();
+    for (module, expr) in [
+        ("GraphViz", "DotDiGraph([node |-> {}, edge |-> {}], Op, Op)"),
+        ("VectorClocks", "CausalOrder(<<>>, Op, Op, Op)"),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, {module}\nVARIABLE x\nOp(a) == 1\nInit == x = {expr}\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, cfg) =
+            crate::support::write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp"].into_iter().chain(
+            crate::support::BACKENDS
+                .into_iter()
+                .filter(|_| module == "GraphViz"),
+        ) {
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+            let want = if backend != "interp" && code == Some(1) {
+                Tlc::Refused
+            } else {
+                Tlc::InitEvaluation
+            };
+            crate::support::assert_report(module, code, v, &want);
+        }
+    }
+    for (method, body, want) in [
+        ("RemoveFirstMatch", "1", Tlc::InitEvaluation),
+        ("RemoveFirstMatch", r#""bad""#, Tlc::InitEvaluation),
+        ("RemoveFirstMatch", "TRUE", Tlc::Passed((1, 2, 1))),
+        ("RemoveFirstMatch", "a + 1", Tlc::Passed((1, 2, 1))),
+        ("SelectSeq", "1", Tlc::Passed((1, 2, 1))),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, SequencesExt\nVARIABLE x\nOp(a) == {body}\nInit == x = {method}(<<>>, Op)\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, cfg) =
+            crate::support::write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        let (code, v) = crate::support::check(&spec, &cfg, "interp", &[]);
+        if code == Some(75) {
+            assert_eq!(v["stopped_bfs"]["generated"], 0);
+            assert_eq!(v["stopped_bfs"]["distinct"], 0);
+            assert!(v["trace"].is_null());
+        }
+        crate::support::assert_report(method, code, v, &want);
+        if matches!(want, Tlc::Passed(_)) {
+            for backend in crate::support::BACKENDS {
+                let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+                crate::support::assert_report(method, code, v, &want);
+            }
+        }
+    }
     // a later element the test cannot evaluate is never tested. The generator evaluates
     // these operators and an INSTANCE's folds through their definitions as written, so only
     // the runs tier 0 answers are TLC's here

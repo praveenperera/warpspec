@@ -1756,6 +1756,35 @@ const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[
 /// Lambda functions `[t \in S |-> body]` whose body fails, held in tuples, records,
 /// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
 fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
+    // preserve the random stream for the existing families
+    match rng.clone().below(32) {
+        0 => {
+            return small_case(
+                ", Sequences",
+                r#"Variant(tag, val) == [t \in {tag} |-> val]
+Get(tag, v, d) == IF tag \in DOMAIN v THEN v[tag] ELSE d
+V == Get("A", Variant("B", CASE FALSE -> <<1>>), <<1,2,3>>)
+Init == x = LET r[t \in {V}] == Len(t) IN r[<<1,2,3>>]
+Next == UNCHANGED x"#
+                    .into(),
+                "",
+                true,
+                "let_function_domain",
+            );
+        }
+        2 => {
+            return small_case(
+                "",
+                r"Init == [i \in {1} |-> x = i][1]
+Next == UNCHANGED x"
+                    .into(),
+                "",
+                true,
+                "applied_init",
+            );
+        }
+        _ => {}
+    }
     let mut features = BTreeSet::from(["lazy_function"]);
     if rng.chance(1, 12) {
         features.insert("function_forms");
@@ -2062,6 +2091,30 @@ fn subseq_bound(rng: &mut Rng) -> &'static str {
 /// `SubSeq` with bounds from the state, which TLC's Sequences module fails on outside the
 /// sequence, in `Init`, actions and invariants (#460)
 fn subseq_spec(rng: &mut Rng) -> TextSpec {
+    match rng.clone().below(32) {
+        0 => {
+            return small_case(
+                ", Sequences, SequencesExt",
+                "Op(a) == 1\nInit == x = RemoveFirstMatch(<<>>, Op)\nNext == UNCHANGED x".into(),
+                "",
+                true,
+                "literal_operator",
+            );
+        }
+        2 => {
+            return small_case(
+                ", Sequences",
+                r#"Init == x = <<Len("😀"), Tail("a😀"), SubSeq("😀", 1, 2)>>
+Next == UNCHANGED x
+Inv == x = <<2, "😀", "😀">>"#
+                    .into(),
+                "INVARIANT Inv\n",
+                true,
+                "utf16_units",
+            );
+        }
+        _ => {}
+    }
     let mut features = BTreeSet::from(["subseq"]);
     if rng.chance(1, 6) {
         features.insert("sequence_predicate");
@@ -2868,6 +2921,17 @@ Inv == n <= {steps}
 
 /// The first bound advances before the second, so swapping them changes which event wins
 fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
+    if rng.clone().chance(1, 16) {
+        return small_case(
+            "",
+            r"Init == x = 0
+Next == (\E <<a,b>> \in {[i \in 1..2 |-> (x % 2) + i]} : TRUE) /\ x' = (x+1)%3"
+                .into(),
+            "",
+            true,
+            "tuple_binder",
+        );
+    }
     let (width, storage) = if rng.chance(1, 2) {
         (200, "packed")
     } else {
@@ -3569,6 +3633,8 @@ mod tests {
                     "lazy_sequence",
                     "lazy_mixed_domain",
                     "domain_in_target",
+                    "let_function_domain",
+                    "applied_init",
                     "lambda_sort",
                     "asymmetric_literal",
                     "unlisted_membership",
@@ -3600,6 +3666,8 @@ mod tests {
                 Template::Subseq,
                 &[
                     "subseq_init",
+                    "literal_operator",
+                    "utf16_units",
                     "subseq_next",
                     "subseq_inv",
                     "subseq_ne",
@@ -3719,6 +3787,7 @@ mod tests {
                     "decide_first",
                     "fault_first",
                     "lazy_before_store",
+                    "tuple_binder",
                 ][..],
             ),
             (
