@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- The CPU search's compact set (past 2^27 slots without `--slots`) takes 4.5 to 5 bytes a state where it took 6.8 to 7.2: each of its 2,048 shards holds most of its keys sorted, in Elias-Fano code (a key's low bits packed, its high bits counted in unary, with an index entry per 256 counts, `crates/host/src/ef.rs`), and the keys of the last few passes in a warm tier of the compact tables the shards used to be, which is folded into the sorted shards once it holds a quarter as many keys, so a pass does not rebuild the whole set. A successor is looked up in the fingerprint table first, where a state found since the last pass sits, and only then in the set. On Realm's MCDeepSwitch (634 million states) the set took 3.0 GB instead of 4.2, and on MCGiven2 (1.28 billion) 6.3 GB instead of 8.7, with the same counts and search times, and passes of 13 and 44 s instead of 22 and 75. `--json`'s `extra.auto.compact_set` adds `folds` and `warm_keys`.
+- A CPU search without `--slots` takes about a third of the memory on large models: past 2^27 slots (1 GiB) its fingerprint table no longer doubles, and each time it is half full its keys move into a compact set split into 2,048 shards by their top bits, at 6 to 7 bytes a state where the doubling table took 16 to 32 (and up to 48 while a doubling held both tables). Each shard grows on its own, by as little as it needs, so nothing is held twice but the few shards growing. Realm's MCDeepSwitch (634 million states) peaked at 11.5 GB instead of 31.6, and MCGiven2 (1.28 billion) at 17.7 GB instead of 60.0, with the same counts, and the states a run holds in memory before it spills are bounded by the budget at about 7 bytes each, rather than by the table's 3.65 billion at 2^32 slots. The hidden runner flag `--auto-compact-slots` sets the size (0 doubles as before), and `--json`'s `extra.auto.compact_set` reports the set.
+
 ## [0.5.0] - 2026-12-13
 
 ### Model support

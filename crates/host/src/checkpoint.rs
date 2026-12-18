@@ -1348,6 +1348,26 @@ pub(crate) fn put_table<K: FpKey>(st: &mut Stage, t: &FpTable<K>) -> Result<()> 
     })
 }
 
+/// Saves the keys of the sharded compact set an auto-sized table's keys moved into, as one
+/// more segment of keys beside the table's
+pub(crate) fn put_shards(st: &mut Stage, h: &crate::shards::Shards) -> Result<()> {
+    st.visited(Kind::Keys, |out| {
+        let mut buf = Vec::with_capacity(BLOCK);
+        let mut err = Ok(());
+        h.each(|k| {
+            if err.is_ok() {
+                buf.push(k);
+                if buf.len() == BLOCK {
+                    err = out.put(&buf);
+                    buf.clear();
+                }
+            }
+        });
+        err?;
+        out.put(&buf)
+    })
+}
+
 /// Saves the compact set's buckets as they are, as one segment
 pub(crate) fn put_cset(st: &mut Stage, v: &CSet) -> Result<()> {
     st.visited(Kind::Buckets(v.g.nb), |out| {

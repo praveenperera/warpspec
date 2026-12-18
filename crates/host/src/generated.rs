@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE, Totals, check_err, cset, err_message};
 use crate::checkpoint::{self, CheckpointArgs, Mode, Session};
+use crate::shards::Shards;
 pub(crate) use crate::spill::first_failure;
 use crate::spill::Faults;
 use crate::trace;
@@ -2688,11 +2689,12 @@ impl<K: FpKey> FpTable<K> {
     }
 
     /// What it may do within the auto-sized run `a`'s budget beside a frontier of `frontier`
-    /// bytes: a dense set never fills or grows, so it only meets the budget
-    fn limits(&self, a: &Auto, frontier: u64) -> Limits {
+    /// bytes and the compact set `hot` its keys may move into: a dense set never fills or
+    /// grows, so it only meets the budget
+    fn limits(&self, a: &Auto, frontier: u64, hot: Beside) -> Limits {
         match self {
-            Self::Hashed { .. } => Limits::of(a, self.cap(), Self::SLOT_BYTES, frontier),
-            Self::Dense(b) => Limits { can_grow: false, fill: u64::MAX, over: b.bytes().saturating_add(frontier) >= a.ram },
+            Self::Hashed { .. } => Limits::of(a, self.cap(), Self::SLOT_BYTES, frontier, hot),
+            Self::Dense(b) => Limits { can_grow: false, fill: u64::MAX, over: b.bytes().saturating_add(frontier) >= a.ram, compact: false },
         }
     }
 
@@ -2738,6 +2740,20 @@ impl<K: FpKey> FpTable<K> {
         for w in &self.words()[i * K::WORDS..(i + 1) * K::WORDS] {
             w.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// The slots of a hashed table of one-word keys, each a key or 0 for none, as `slots` gives
+    /// a 64-bit table's: the keys the compact set (`shards`) takes, which only such a table's
+    /// keys move into. No insert may run concurrently
+    pub(crate) fn one_word_slots(&self) -> &[AtomicU64] {
+        assert_eq!(K::WORDS, 1, "checker error: the compact set holds 64-bit keys");
+        self.words()
+    }
+
+    /// Empties every slot of a hashed table across `threads` workers; no insert may run
+    /// concurrently
+    pub(crate) fn clear_all(&self, threads: usize) {
+        par_over(&[self.words()], threads, || (), |_, w| w.store(0, Ordering::Relaxed));
     }
 
     /// 0 = present, 1 = added, 2 = full
@@ -3760,6 +3776,10 @@ const FULL_LOAD: f64 = 0.85;
 const AUTO_PROBES: u32 = 1 << 10;
 /// Most slots an auto-sized table grows to: `slot_of`'s multiply-shift takes 32 bits
 const MAX_AUTO_SLOTS: u64 = 1 << 32;
+/// Slots past which an auto-sized table no longer doubles: its keys move into the sharded
+/// compact set (`shards`), at 4 to 5 bytes a key where the table takes 16 to 32 a key, and it
+/// stays this size, holding the states found since its keys last moved
+pub const AUTO_COMPACT_SLOTS: u64 = 1 << 27;
 /// States per chunk in legacy wide-level unit tests (`FullTableMock`)
 #[cfg(test)]
 const CHUNK: usize = 1024;
@@ -3771,6 +3791,9 @@ pub struct Auto {
     pub start: u64,
     /// Slots the table grows to at most
     pub max_slots: u64,
+    /// Slots past which the table's keys move into the compact set rather than double it; 0
+    /// never
+    pub compact_slots: u64,
     /// Bytes the table and the frontier may take before the search spills
     pub ram: u64,
     /// Where the spill tier keeps its files once it does
@@ -3797,11 +3820,16 @@ pub struct AutoArgs {
     /// can fill it at its most slots with memory to spare
     #[arg(long, value_name = "SLOTS", default_value_t = MAX_AUTO_SLOTS, hide = true, conflicts_with_all = ["slots", "compact"])]
     pub auto_max_slots: u64,
+    /// Slots past which the auto-sized table stops doubling and its keys move into the
+    /// sharded compact set, a power of two from 16 to 2^32, or 0 to double up to
+    /// --auto-max-slots and the budget as before
+    #[arg(long, value_name = "SLOTS", default_value_t = AUTO_COMPACT_SLOTS, hide = true, conflicts_with_all = ["slots", "compact"])]
+    pub auto_compact_slots: u64,
 }
 
 impl Default for AutoArgs {
     fn default() -> Self {
-        AutoArgs { auto_ram: None, auto_spill_dir: None, auto_start: AUTO_START, auto_max_slots: MAX_AUTO_SLOTS }
+        AutoArgs { auto_ram: None, auto_spill_dir: None, auto_start: AUTO_START, auto_max_slots: MAX_AUTO_SLOTS, auto_compact_slots: AUTO_COMPACT_SLOTS }
     }
 }
 
@@ -3814,10 +3842,14 @@ impl AutoArgs {
         if !(16..=MAX_AUTO_SLOTS).contains(&self.auto_max_slots) || !self.auto_max_slots.is_power_of_two() {
             bail!("--auto-max-slots takes a power of two from 16 to 2^32");
         }
+        let c = self.auto_compact_slots;
+        if c != 0 && (!(16..=MAX_AUTO_SLOTS).contains(&c) || !c.is_power_of_two()) {
+            bail!("--auto-compact-slots takes 0 or a power of two from 16 to 2^32");
+        }
 
         let ram = self.auto_ram.or_else(|| crate::memory::available().map(|a| a / 2)).unwrap_or(AUTO_RAM_FALLBACK);
         let start = self.auto_start.min(self.auto_max_slots);
-        Ok(Auto { start, max_slots: self.auto_max_slots, ram, dir: self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir) })
+        Ok(Auto { start, max_slots: self.auto_max_slots, compact_slots: self.auto_compact_slots, ram, dir: self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir) })
     }
 }
 
@@ -3957,6 +3989,9 @@ pub(crate) enum TableRef<'a, K: FpKey> {
     Unique {
         table: &'a mut FpTable<K>,
         auto: Option<&'a Auto>,
+        /// The compact set beside the table, which holds the run's other states: the table
+        /// does not double once its keys move there, and the set's bytes count to the budget
+        hot: Beside<'a>,
         /// Distinct states already in `table` before this sink started
         base_distinct: u64,
         /// Bytes of the frontier beside the sink's own: this level's states not yet expanded
@@ -3980,22 +4015,23 @@ pub(crate) enum TableRef<'a, K: FpKey> {
 
 impl<'a, K: FpKey> TableRef<'a, K> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn unique(table: &'a mut FpTable<K>, auto: Option<&'a Auto>, base_distinct: u64, base_bytes: u64, depth: u64, grows: &'a mut u32, grow_s: &'a mut f64) -> Self {
-        let (grow_at, fill_at, room_at) = Self::thresholds(auto, table, base_distinct, base_bytes, 0);
-        Self::Unique { table, auto, base_distinct, base_bytes, depth, grows, grow_s, grow_at, fill_at, room_at, grow_err: None }
+    pub(crate) fn unique(table: &'a mut FpTable<K>, auto: Option<&'a Auto>, hot: Beside<'a>, base_distinct: u64, base_bytes: u64, depth: u64, grows: &'a mut u32, grow_s: &'a mut f64) -> Self {
+        let (grow_at, fill_at, room_at) = Self::thresholds(auto, table, hot, base_distinct, base_bytes, 0);
+        Self::Unique { table, auto, hot, base_distinct, base_bytes, depth, grows, grow_s, grow_at, fill_at, room_at, grow_err: None }
     }
 
     /// The sink's `grow_at`, `fill_at` and `room_at` once it holds `front` bytes of frontier of
     /// its own
-    fn thresholds(auto: Option<&Auto>, table: &FpTable<K>, base_distinct: u64, base_bytes: u64, front: u64) -> (u64, u64, u64) {
+    fn thresholds(auto: Option<&Auto>, table: &FpTable<K>, hot: Beside, base_distinct: u64, base_bytes: u64, front: u64) -> (u64, u64, u64) {
         let Some(a) = auto else {
             return (u64::MAX, u64::MAX, u64::MAX);
         };
-        let Limits { can_grow, fill, over } = table.limits(a, base_bytes.saturating_add(front));
+        let Limits { can_grow, fill, over, .. } = table.limits(a, base_bytes.saturating_add(front), hot);
         let fill_at = fill.saturating_sub(base_distinct);
         let grow_at = if can_grow && !over { fill_at } else { u64::MAX };
-        // the table and the frontier reach the budget once the sink's own frontier takes the rest
-        let room_at = a.ram.saturating_sub(table.bytes()).saturating_sub(base_bytes);
+        // the table, the compact set and the frontier reach the budget once the sink's own
+        // frontier takes the rest
+        let room_at = a.ram.saturating_sub(table.bytes()).saturating_sub(hot.bytes()).saturating_sub(base_bytes);
         (grow_at, fill_at, room_at)
     }
 
@@ -4040,7 +4076,7 @@ impl<'a, K: FpKey> TableRef<'a, K> {
     /// its sink having added `added` states and `front` bytes of frontier; returns whether the
     /// table grew
     pub(crate) fn try_grow<P: Spec<Fp = K>>(&mut self, added: u64, front: u64, probes: &mut u64, room: NoRoom) -> bool {
-        let Self::Unique { table, auto: Some(a), base_distinct, base_bytes, depth, grows, grow_s, grow_at, fill_at, room_at, grow_err } = self else {
+        let Self::Unique { table, auto: Some(a), hot, base_distinct, base_bytes, depth, grows, grow_s, grow_at, fill_at, room_at, grow_err } = self else {
             return false;
         };
         if grow_err.is_some() {
@@ -4048,9 +4084,9 @@ impl<'a, K: FpKey> TableRef<'a, K> {
         }
         let held = *base_distinct + added;
         let frontier = base_bytes.saturating_add(front);
-        let Limits { can_grow, over, .. } = table.limits(a, frontier);
+        let Limits { can_grow, over, .. } = table.limits(a, frontier, *hot);
         if over || !can_grow {
-            (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *base_distinct, *base_bytes, front);
+            (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *hot, *base_distinct, *base_bytes, front);
             return false;
         }
 
@@ -4061,7 +4097,7 @@ impl<'a, K: FpKey> TableRef<'a, K> {
                 **grow_s += t.elapsed().as_secs_f64();
                 **grows += 1;
                 *probes = room.probes(table);
-                (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *base_distinct, *base_bytes, front);
+                (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *hot, *base_distinct, *base_bytes, front);
                 true
             }
             Err(e) => {
@@ -4075,10 +4111,11 @@ impl<'a, K: FpKey> TableRef<'a, K> {
 
     /// After expanding one state on a single worker whose sink has added `added` states and
     /// `front` bytes of frontier, returns whether the table cannot grow further and must hand
-    /// off to `Room::Spill` (growing in place first if `Room::Grow`)
+    /// off to `Room::Spill`, or its keys to the compact set (`Room::Compact`), between passes
+    /// (growing in place first if `Room::Grow`)
     #[inline(always)]
     pub(crate) fn must_spill<P: Spec<Fp = K>>(&mut self, added: u64, front: u64, waiting: bool, probes: &mut u64, room: NoRoom) -> bool {
-        let Self::Unique { table, auto: Some(a), base_distinct, base_bytes, grow_at, fill_at, room_at, grow_err, .. } = self else {
+        let Self::Unique { table, auto: Some(a), hot, base_distinct, base_bytes, grow_at, fill_at, room_at, grow_err, .. } = self else {
             return false;
         };
         if grow_err.is_some() {
@@ -4089,11 +4126,11 @@ impl<'a, K: FpKey> TableRef<'a, K> {
         }
         let held = *base_distinct + added;
         let frontier = base_bytes.saturating_add(front);
-        match Room::of(a, table, held, frontier, waiting) {
-            Room::Spill(_) => true,
+        match Room::of(a, table, *hot, held, frontier, waiting) {
+            Room::Spill(_) | Room::Compact => true,
             Room::Grow => !self.try_grow::<P>(added, front, probes, room),
             Room::Fill { .. } => {
-                (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *base_distinct, *base_bytes, front);
+                (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *hot, *base_distinct, *base_bytes, front);
                 false
             }
         }
@@ -4112,6 +4149,9 @@ impl<'a, K: FpKey> TableRef<'a, K> {
 
 struct CpuSink<'a, P: Spec> {
     table: TableRef<'a, P::Fp>,
+    /// The compact set the table's keys moved into, which a state's fingerprint is looked up
+    /// in before the table
+    hot: Option<&'a Shards>,
     /// Probes after which an insert finds no room
     probes: u64,
     room: NoRoom,
@@ -4175,13 +4215,13 @@ enum Site {
 }
 
 impl<'a, P: Spec> CpuSink<'a, P> {
-    fn shared(table: &'a FpTable<P::Fp>, room: NoRoom, defer: bool) -> Self {
-        Self::with_table(TableRef::Shared(table), room, defer)
+    fn shared(table: &'a FpTable<P::Fp>, hot: Option<&'a Shards>, room: NoRoom, defer: bool) -> Self {
+        Self::with_table(TableRef::Shared(table), hot, room, defer)
     }
 
-    fn with_table(table: TableRef<'a, P::Fp>, room: NoRoom, defer: bool) -> Self {
+    fn with_table(table: TableRef<'a, P::Fp>, hot: Option<&'a Shards>, room: NoRoom, defer: bool) -> Self {
         let probes = room.probes(table.table());
-        Self { table, probes, room, defer, next: Packer::new(P::W), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), ordered: false, cut: None, open: false, steps: Vec::new() }
+        Self { table, hot, probes, room, defer, next: Packer::new(P::W), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), ordered: false, cut: None, open: false, steps: Vec::new() }
     }
 
     /// The sink, keeping TLC's one-worker order when `ordered` (`CpuSink::ordered`)
@@ -4239,7 +4279,22 @@ impl<'a, P: Spec> CpuSink<'a, P> {
             self.pending.push(*s);
             return;
         }
-        let (r, fp) = self.table.table().insert_state::<P>(s, self.probes);
+        let (r, fp) = match self.hot {
+            // the compact set takes no inserts while states expand, and shares no key with the
+            // table; only a table of 64-bit keys moves them there. A state seen since the set's
+            // last pass is in the table, which is cheaper to look in, so the set is looked in
+            // only for a key the table lacks. Other workers insert as this one looks, so the
+            // look may miss a key being inserted: that costs a look in the set, and the insert
+            // below settles it
+            Some(h) => {
+                let fp = P::fp(s);
+                if !self.table.table().contains_within::<P>(fp, self.probes) && h.has(fp.lo()) {
+                    return;
+                }
+                (self.table.table().insert_within::<P>(fp, self.probes), Some(fp))
+            }
+            None => self.table.table().insert_state::<P>(s, self.probes),
+        };
         self.admitted(s, fp, how, r);
     }
 
@@ -4263,6 +4318,9 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 
     #[inline(always)]
     fn admit_fp_inner(&mut self, s: &P::St, fp: P::Fp, how: Admit) {
+        if self.hot.is_some_and(|h| !self.table.table().contains_within::<P>(fp, self.probes) && h.has(fp.lo())) {
+            return;
+        }
         let r = self.table.table().insert_within::<P>(fp, self.probes);
         self.admitted(s, Some(fp), how, r);
     }
@@ -4608,6 +4666,10 @@ pub(crate) enum Room {
     Spill(String),
     /// The table reached its load, or a state waits for room: it doubles
     Grow,
+    /// The table reached its load, or a state waits for room, and it may not double, past
+    /// `Auto::compact_slots` or within the budget: its keys move into the sharded compact set
+    /// (`shards`), if the set they make fits the budget, and it is cleared
+    Compact,
     /// The workers may add `states` more states before the table reaches its load, and
     /// `bytes` more bytes of frontier before the table and the frontier reach the budget
     Fill { states: u64, bytes: u64 },
@@ -4615,17 +4677,21 @@ pub(crate) enum Room {
 
 impl Room {
     /// What the table `table` of the auto-sized run `a` does holding `held` states, beside a
-    /// frontier of `frontier` bytes, `waiting` when a state found no room in it
-    pub(crate) fn of<K: FpKey>(a: &Auto, table: &FpTable<K>, held: u64, frontier: u64, waiting: bool) -> Room {
-        let Limits { can_grow, fill, over } = table.limits(a, frontier);
+    /// frontier of `frontier` bytes and the compact set `hot` its keys may move into, which
+    /// holds the run's other states, `waiting` when a state found no room in it
+    pub(crate) fn of<K: FpKey>(a: &Auto, table: &FpTable<K>, hot: Beside, held: u64, frontier: u64, waiting: bool) -> Room {
+        let Limits { can_grow, fill, over, compact } = table.limits(a, frontier, hot);
         let need = held >= fill || waiting;
         let budget = human_bytes(a.ram);
         if over {
             let set = match table {
-                FpTable::Hashed { .. } => "fingerprint table",
-                FpTable::Dense(_) => "dense bitmap",
+                _ if hot.set.is_some() => "compact set, the fingerprint table and the",
+                FpTable::Hashed { .. } => "fingerprint table and",
+                FpTable::Dense(_) => "dense bitmap and",
             };
-            Room::Spill(format!("the {set} and frontier reached the {budget} memory budget"))
+            Room::Spill(format!("the {set} frontier reached the {budget} memory budget"))
+        } else if need && compact {
+            Room::Compact
         } else if need && !can_grow {
             // a table full at the most slots it may grow to may have memory to spare; a dense
             // set never fills, so it only meets the budget above
@@ -4640,38 +4706,76 @@ impl Room {
         } else {
             Room::Fill {
                 states: fill.saturating_sub(held),
-                bytes: a.ram.saturating_sub(table.bytes()).saturating_sub(frontier),
+                bytes: a.ram.saturating_sub(table.bytes()).saturating_sub(hot.bytes()).saturating_sub(frontier),
             }
         }
     }
 }
 
-/// Whether `table` and a frontier of `frontier` bytes have reached the budget of the
-/// auto-sized run `a`, if any. A finished level inserts nothing more, so only that overrun
-/// counts there: a table too full to grow beside both frontiers may grow at the next level,
-/// once the old one is freed
-pub(crate) fn over_budget<K: FpKey>(a: Option<&Auto>, table: &FpTable<K>, frontier: u64) -> bool {
-    a.is_some_and(|a| table.limits(a, frontier).over)
+/// Whether `table`, the compact set `hot` beside it and a frontier of `frontier` bytes have
+/// reached the budget of the auto-sized run `a`, if any. A finished level inserts nothing
+/// more, so only that overrun counts there: a table too full to grow beside both frontiers may
+/// grow at the next level, once the old one is freed
+pub(crate) fn over_budget<K: FpKey>(a: Option<&Auto>, table: &FpTable<K>, hot: Beside, frontier: u64) -> bool {
+    a.is_some_and(|a| table.limits(a, frontier, hot).over)
+}
+
+/// The sharded compact set an auto-sized table's keys move into (`Room::Compact`), as the
+/// table's limits weigh it: whether this run's keys may move into one at all, the set they
+/// moved into so far, and the threads a first move would grow its shards on. The default is
+/// a run whose keys never move
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Beside<'a> {
+    /// Whether the table's keys may move into the compact set: a table of 64-bit keys, as the
+    /// set holds, in the plain search
+    pub(crate) allowed: bool,
+    pub(crate) set: Option<&'a Shards>,
+    pub(crate) threads: usize,
+}
+
+impl<'a> Beside<'a> {
+    pub(crate) fn of(allowed: bool, set: Option<&'a Shards>, threads: usize) -> Self {
+        Self { allowed, set, threads }
+    }
+
+    /// Bytes the set takes
+    fn bytes(&self) -> u64 {
+        self.set.map_or(0, Shards::bytes)
+    }
 }
 
 /// What an auto-sized table of `cap` slots of `slot` bytes beside a frontier of `frontier` bytes
 /// may do within its budget, which the search and a resumed checkpoint size it by alike
 struct Limits {
     /// Whether it may double: the old table stays until the doubled one holds its keys, and
-    /// `slot_of` takes at most 2^32 slots (or `a.max_slots` when capped)
+    /// `slot_of` takes at most 2^32 slots (or `a.max_slots` when capped). Past
+    /// `a.compact_slots`, or once its keys have moved into the compact set, it no longer doubles
     can_grow: bool,
-    /// The states it holds before it doubles or, when it cannot, before the search spills
+    /// The states it holds before it doubles or, when it cannot, before its keys move into the
+    /// compact set or the search spills
     fill: u64,
-    /// Whether it and the frontier have reached the budget
+    /// Whether it, the compact set and the frontier have reached the budget
     over: bool,
+    /// Whether, once it reaches `fill`, its keys move into the compact set
+    compact: bool,
 }
 
 impl Limits {
-    fn of(a: &Auto, cap: u64, slot: u64, frontier: u64) -> Self {
+    fn of(a: &Auto, cap: u64, slot: u64, frontier: u64, hot: Beside) -> Self {
         let bytes = cap.saturating_mul(slot);
-        let can_grow = bytes.saturating_mul(3).saturating_add(frontier) <= a.ram && cap.saturating_mul(2) <= a.max_slots;
-        let fill = (cap as f64 * if can_grow { GROW_LOAD } else { FULL_LOAD }) as u64;
-        Self { can_grow, fill, over: bytes.saturating_add(frontier) >= a.ram }
+        let compacting = hot.allowed && a.compact_slots != 0;
+        let moved = hot.set.is_some();
+        let can_grow = !moved && bytes.saturating_mul(3).saturating_add(frontier) <= a.ram && cap.saturating_mul(2) <= a.max_slots && (!compacting || cap.saturating_mul(2) <= a.compact_slots);
+        // a table that may not double moves its keys into the compact set instead, unless
+        // --auto-max-slots alone holds it below `compact_slots`, where it fills and spills as
+        // before, as the tests of the spill tier's hand-over ask, or the set its keys would
+        // make has no room beside it, under a budget of a few megabytes
+        let mut compact = compacting && !can_grow && (moved || cap.saturating_mul(2) > a.compact_slots || cap.saturating_mul(2) <= a.max_slots);
+        if compact && !moved && bytes.saturating_add(Shards::new_bytes_for(cap / 2, hot.threads)).saturating_add(frontier) > a.ram {
+            compact = false;
+        }
+        let fill = (cap as f64 * if can_grow || compact { GROW_LOAD } else { FULL_LOAD }) as u64;
+        Self { can_grow, fill, over: bytes.saturating_add(hot.bytes()).saturating_add(frontier) >= a.ram, compact }
     }
 }
 
@@ -4965,6 +5069,8 @@ struct SpillHandOff<'a, P: Spec> {
     inline: bool,
     threads: usize,
     table: FpTable<P::Fp>,
+    /// The compact set the table's keys moved into, if they did
+    hot: Option<Shards>,
     handed: crate::spill::Handed<P>,
     auto: &'a Auto,
     start: Instant,
@@ -4979,8 +5085,11 @@ impl<P: Spec> Narrow<P> for SpillHandOff<'_, P> {
     where
         P: Spec<Fp = u64>,
     {
-        let Self { inline, threads, table, handed, auto, start, extra, ck } = self;
-        crate::spill::cpu::resume::<P>(inline, threads, table, handed, auto, start, extra, ck)
+        let Self { inline, threads, table, hot, handed, auto, start, extra, ck } = self;
+        match hot {
+            Some(h) => crate::spill::cpu::resume_compact::<P>(inline, threads, table, h, handed, auto, start, extra, ck),
+            None => crate::spill::cpu::resume::<P>(inline, threads, table, handed, auto, start, extra, ck),
+        }
     }
 }
 
@@ -5288,7 +5397,7 @@ impl WithModel for Simulate<'_> {
 fn recover_slots(a: &Auto, slot: u64, distinct: u64, frontier: u64) -> Option<u64> {
     let mut cap = a.start_for(slot);
     loop {
-        let l = Limits::of(a, cap, slot, frontier);
+        let l = Limits::of(a, cap, slot, frontier, Beside::default());
         if l.over || cap > a.max_slots {
             return None;
         }
@@ -5299,6 +5408,16 @@ fn recover_slots(a: &Auto, slot: u64, distinct: u64, frontier: u64) -> Option<u6
 
         cap = cap.checked_mul(2)?;
     }
+}
+
+/// [`FpTable::lacks`] of `table` and the compact set `hot` its keys moved into: the first of
+/// `states` with each key neither holds, in `states`'s order
+fn lacks_beside<'s, P: Spec>(table: &FpTable<P::Fp>, hot: Option<&Shards>, states: &'s [P::St], threads: usize) -> Vec<&'s P::St> {
+    let mut v = table.lacks::<P>(states, threads);
+    if let Some(h) = hot {
+        v.retain(|s| !h.has(P::fp(s).lo()));
+    }
+    v
 }
 
 /// The plain CPU search: level by level, each level's states expanded across `threads` into one
@@ -5374,14 +5493,23 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
     let mut grow_s = 0.0;
     // the most bytes the packed frontier was seen to take, at the checks between passes
     let mut peak_front = 0u64;
-    let extra = |table: &FpTable<P::Fp>, grows: u32, grow_s: f64, peak_front: u64| {
+    let extra = |table: &FpTable<P::Fp>, hot: Option<&Shards>, grows: u32, grow_s: f64, peak_front: u64| {
         let mut x = json!({"threads": threads, "alloc_s": alloc_s, "inline": inline, "peak_rss": peak_rss()});
         table.describe(&mut x);
         if let Some(a) = auto {
             x["auto"] = json!({"start_slots": a.start_for(slot_bytes), "grows": grows, "grow_s": grow_s, "ram_budget": a.ram, "spilled": false, "frontier_peak_bytes": peak_front});
+            if let Some(h) = hot {
+                x["auto"]["compact_set"] = json!({"keys": h.len(), "bytes": h.bytes(), "shards": 1u64 << crate::shards::SHARD_BITS, "shard_grows": h.grows(), "passes": h.passes, "pass_s": h.pass_s, "folds": h.folds, "warm_keys": h.warm_len()});
+            }
         }
         x
     };
+    // the sharded compact set the table's keys move into once it may not double
+    // (`Room::Compact`): only a hashed table of 64-bit keys, as the set holds
+    let mut hot: Option<Shards> = None;
+    let compactable = P::Fp::BITS == 64 && matches!(sizing, Sizing::Auto(_));
+    // the compact set's bytes when the search last reported them
+    let mut told_hot = 0u64;
 
     // Init is level 0, put through the emit site, unless the search resumes from a checkpoint
     // with the next level to expand. A level is kept packed in blocks (`packed`), each the
@@ -5478,6 +5606,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             && let Some(ck) = &mut ck
             && ck.boundary(&tot, |st| {
                 checkpoint::put_table(st, &table)?;
+                // the compact set's keys are saved beside the table's, and a resumed run puts
+                // them all in its table (`recover_slots`)
+                if let Some(h) = &hot {
+                    checkpoint::put_shards(st, h)?;
+                }
                 checkpoint::put_packed::<P>(st, &cur)
             })?
         {
@@ -5537,11 +5670,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             if done {
                 // the last parent or worker chunk may take both frontiers past the budget after
                 // its last check, so a finished level still spills or stops on it
-                if !part.waiting() && !over_budget(auto.filter(|_| !stops), &table, part.next_bytes) {
+                if !part.waiting() && !over_budget(auto.filter(|_| !stops), &table, Beside::of(compactable, hot.as_ref(), threads), part.next_bytes) {
                     break;
                 }
                 if part.err != 0 {
-                    for s in table.lacks::<P>(&part.pending, threads) {
+                    for s in lacks_beside::<P>(&table, hot.as_ref(), &part.pending, threads) {
                         if halted::<P>() {
                             break;
                         }
@@ -5574,13 +5707,53 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 let frontier = cur_bytes.saturating_add(part.next_bytes).saturating_add((part.pending.len() as u64).saturating_mul(st_bytes));
                 peak_front = peak_front.max(frontier);
                 let held = tot.distinct + part.added;
-                match Room::of(a, &table, held, frontier, part.waiting()) {
+                // the states in the table; the rest are in the compact set
+                let in_table = held - hot.as_ref().map_or(0, Shards::len);
+                let mut next = Room::of(a, &table, Beside::of(compactable, hot.as_ref(), threads), in_table, frontier, part.waiting());
+                // the table's keys move into the compact set, a few shards growing at a time, if
+                // the set fits beside the table and the frontier as they do; else the search spills
+                let mut moved = false;
+                if let Room::Compact = next {
+                    let t = Instant::now();
+                    let counts = Shards::counts(table.one_word_slots(), threads);
+                    let mut h = match hot.take() {
+                        Some(h) => h,
+                        None => Shards::new()?,
+                    };
+                    let (after, peak) = h.bytes_taking(&counts, threads);
+                    if table.bytes().saturating_add(peak).saturating_add(frontier) <= a.ram {
+                        let first = h.passes == 0;
+                        h.take(table.one_word_slots(), &counts, threads)?;
+                        table.clear_all(threads);
+                        grow_s += t.elapsed().as_secs_f64();
+                        if first || after >= 2 * told_hot {
+                            told_hot = after;
+                            let what = if first { "fingerprint table moved to the compact set" } else { "compact set grown" };
+                            eprintln!("{what}: {} keys in {} at depth {} with {held} states, beside a table of {} slots", h.len(), human_bytes(after), tot.depth, pow2(table.cap()));
+                        }
+                        hot = Some(h);
+                        moved = true;
+                    } else {
+                        let budget = human_bytes(a.ram);
+                        let why = if h.passes > 0 {
+                            format!("the compact set, the fingerprint table and the frontier reached the {budget} memory budget")
+                        } else {
+                            format!("the fingerprint table, the compact set its keys would move into and the frontier would pass the {budget} memory budget")
+                        };
+                        // a set that never took a key stays out of it: the table spills as before
+                        if h.passes > 0 {
+                            hot = Some(h);
+                        }
+                        next = Room::Spill(why);
+                    }
+                }
+                match next {
                     Room::Spill(why) => {
                         let cannot_spill = P::meta().view || spill_order::<P>(threads).is_some() || props == Props::Checked || P::Fp::BITS != 64;
                         // a finished level that cannot spill still reports a violation among
                         // its waiting states rather than stopping on the memory budget
                         if cannot_spill && done && !part.pending.is_empty() {
-                            for s in table.lacks::<P>(&part.pending, threads) {
+                            for s in lacks_beside::<P>(&table, hot.as_ref(), &part.pending, threads) {
                                 if halted::<P>() {
                                     break;
                                 }
@@ -5634,20 +5807,23 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                         let acc = crate::spill::Counts { gen_all: part.gen_all, gen_in: part.gen_in, expand: crate::spill::Faults { err: part.err, inv: part.inv }, ..Default::default() };
                         // a growth checks the waiting states, so none waits here checked
                         let r = crate::spill::Handed::<P> { tot, seed, cur: cur.into_rest(from), next: part.next, pending: part.pending, checked: Vec::new(), acc, deadlock, held: 0 };
-                        let mut x = extra(&table, grows, grow_s, peak_front);
+                        let mut x = extra(&table, hot.as_ref(), grows, grow_s, peak_front);
                         x["auto"]["spilled"] = json!(true);
                         x["auto"]["spill_depth"] = json!(r.tot.depth);
                         x["auto"]["spill_states"] = json!(held);
-                        return P::narrow(SpillHandOff { inline, threads, table, handed: r, auto: a, start, extra: x, ck }).unwrap_or_else(|| Err(fp128_refused("the spill tier")));
+                        return P::narrow(SpillHandOff { inline, threads, table, hot, handed: r, auto: a, start, extra: x, ck }).unwrap_or_else(|| Err(fp128_refused("the spill tier")));
                     }
-                    Room::Grow => {
-                        let t = Instant::now();
-                        table = grown::<P>(&table, threads, held, tot.depth)?;
-                        grow_s += t.elapsed().as_secs_f64();
-                        grows += 1;
+                    Room::Grow | Room::Compact => {
+                        // a table whose keys moved into the compact set stays as it is, emptied
+                        if !moved {
+                            let t = Instant::now();
+                            table = grown::<P>(&table, threads, held, tot.depth)?;
+                            grow_s += t.elapsed().as_secs_f64();
+                            grows += 1;
+                        }
                         // the states that found no room go in now, as if their inserts had waited
                         std::mem::take(&mut part.owed).pay::<P>(&table)?;
-                        let mut sink = CpuSink::<P>::shared(&table, room, false).in_order(ordered);
+                        let mut sink = CpuSink::<P>::shared(&table, hot.as_ref(), room, false).in_order(ordered);
                         // Init's walk checked the waiting initial states
                         let how = if seed { Admit::Seed } else { Admit::Check };
                         for s in std::mem::take(&mut part.pending) {
@@ -5698,8 +5874,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 } else {
                     0
                 };
-                let t_ref = TableRef::unique(&mut table, grow_auto, tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
-                let mut sink = CpuSink::<P>::with_table(t_ref, room, !part.pending.is_empty()).in_order(ordered);
+                let in_table = tot.distinct + part.added - hot.as_ref().map_or(0, Shards::len);
+                let t_ref = TableRef::unique(&mut table, grow_auto, Beside::of(compactable, hot.as_ref(), threads), in_table, base_bytes, tot.depth, &mut grows, &mut grow_s);
+                let mut sink = CpuSink::<P>::with_table(t_ref, hot.as_ref(), room, !part.pending.is_empty()).in_order(ordered);
                 // the states of the block being expanded, whole
                 let mut states: Vec<P::St> = Vec::with_capacity(packed::BLOCK);
                 let mut buf = vec![0u64; P::W];
@@ -5841,6 +6018,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 // commit) so wide high-fanout states never overshoot host memory while normal
                 // blocks finish without mid-block repacking
                 let per_block_cand_cap = usize::try_from((mem_budget / workers as u64).max(1)).unwrap_or(usize::MAX);
+                let hot_set = hot.as_ref();
                 let mut batch: Vec<(usize, SymChunkOf<P>, usize, usize)> = std::thread::scope(|sc| {
                     let table = &table;
                     let cur = &cur;
@@ -5861,7 +6039,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                                     block_states.clear();
                                     cur.each_block(k, P::W, &mut buf, |w| block_states.push(P::load(w)));
                                     let mut sink = SymChunkSink::<P, _>::budgeted(
-                                        |fp| table.contains_within::<P>(fp, probes),
+                                        // the table first, where a state found since the set's last pass sits
+                                        |fp| table.contains_within::<P>(fp, probes) || hot_set.is_some_and(|h| h.has(fp.lo())),
                                         &mut seen,
                                         fixed_cap,
                                         per_block_cand_cap,
@@ -5931,16 +6110,18 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 } else {
                     0
                 };
+                let in_table = tot.distinct + part.added - hot.as_ref().map_or(0, Shards::len);
                 let t_ref = TableRef::unique(
                     &mut table,
                     grow_auto,
-                    tot.distinct + part.added,
+                    Beside::of(compactable, hot.as_ref(), threads),
+                    in_table,
                     base_bytes,
                     tot.depth,
                     &mut grows,
                     &mut grow_s,
                 );
-                let mut sink = CpuSink::<P>::with_table(t_ref, room, !part.pending.is_empty());
+                let mut sink = CpuSink::<P>::with_table(t_ref, hot.as_ref(), room, !part.pending.is_empty());
                 for (k, chunk, done_in_block, total_in_block) in batch {
                     debug_assert_eq!(k, from);
                     if sink.table.failed() || sink.done() {
@@ -6065,7 +6246,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 grow_err?;
             } else {
                 let defer = !part.pending.is_empty();
-                let sink = || CpuSink::<P>::shared(&table, room, defer);
+                let sink = || CpuSink::<P>::shared(&table, hot.as_ref(), room, defer);
                 let (sinks, at) = expand_packed::<P, _>(&cur, from, threads, trip, trip_bytes, sink, |sink, s| {
                     let n = match props {
                         Props::Off => P::successors(s, inline, sink),
@@ -6131,14 +6312,14 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // from Init so worker chunk order cannot change the stop
             check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
                 if let Some(mut er) = err_replay.take().filter(|er| er.has_spec_err) {
-                    er.new_fps.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fp));
+                    er.new_fps.extend(lacks_beside::<P>(&table, hot.as_ref(), &part.pending, threads).into_iter().map(P::fp));
                     // a full fixed table dropped successors after it filled, and a model with
                     // TLC's runtime operators halts at its first failure, so the successors after
                     // either are absent from both `er.new_fps` and `table`; every earlier level's
-                    // and earlier block's states are in `table`, so a fingerprint absent from
-                    // `table` is new in this replay window too
+                    // and earlier block's states are in `table` or the compact set, so a
+                    // fingerprint absent from both is new in this replay window too
                     let open = err & ERR_TABLE_FULL != 0 || P::meta().runtime.is_some();
-                    let is_new = |fp| er.new_fps.contains(&fp) || (open && !table.contains_within::<P>(fp, MAX_PROBE.into()));
+                    let is_new = |fp: P::Fp| er.new_fps.contains(&fp) || (open && !table.contains_within::<P>(fp, MAX_PROBE.into()) && !hot.as_ref().is_some_and(|h| h.has(fp.lo())));
                     let level_start = (tot.depth, tot.gen_all, tot.distinct);
                     let run = || run_level::<P>(PackedBlockIter::<P>::new(&er.blocks), er.states_count + er.rem_after, level_start, &is_new, false, deadlock);
                     match replay_quietly::<P, _>(er.regs.as_ref(), run) {
@@ -6171,7 +6352,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
     }
 
     let secs = start.elapsed().as_secs_f64();
-    let out = summary::<P>("cpu", &tot, secs, extra(&table, grows, grow_s, peak_front));
+    let out = summary::<P>("cpu", &tot, secs, extra(&table, hot.as_ref(), grows, grow_s, peak_front));
     Ok(checkpoint::reported(ck, out, paused))
 }
 
@@ -6597,21 +6778,21 @@ mod tests {
     fn a_resumed_table_takes_the_load_the_search_would_fill_it_to() {
         // a 16-slot table beside 72 bytes of frontier cannot double within 230 bytes, so the
         // search fills it to 13 states before it spills: a checkpoint of 9 resumes in it
-        let a = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, ram: 230, dir: std::env::temp_dir() };
+        let a = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, compact_slots: AUTO_COMPACT_SLOTS, ram: 230, dir: std::env::temp_dir() };
         let table = FpTable::<u64>::new(16).unwrap();
-        assert!(matches!(Room::of(&a, &table, 9, 72, false), Room::Fill { .. }));
+        assert!(matches!(Room::of(&a, &table, Beside::default(), 9, 72, false), Room::Fill { .. }));
         assert_eq!(recover_slots(&a, 8, 9, 72), Some(16));
         // 14 states pass that fill, and 32 slots do not fit, so the run resumes spilled
-        assert!(matches!(Room::of(&a, &table, 14, 72, false), Room::Spill(_)));
+        assert!(matches!(Room::of(&a, &table, Beside::default(), 14, 72, false), Room::Spill(_)));
         assert_eq!(recover_slots(&a, 8, 14, 72), None);
         // with room to double, a table holds states below half load
-        let roomy = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, ram: 1 << 20, dir: std::env::temp_dir() };
+        let roomy = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, compact_slots: AUTO_COMPACT_SLOTS, ram: 1 << 20, dir: std::env::temp_dir() };
         assert_eq!(recover_slots(&roomy, 8, 7, 72), Some(16));
         assert_eq!(recover_slots(&roomy, 8, 8, 72), Some(32));
         assert_eq!(recover_slots(&roomy, 8, 1000, 72), Some(2048));
         // a table capped at max_slots names its cap when full with memory to spare
-        let capped = Auto { start: 16, max_slots: 16, ram: 1 << 20, dir: std::env::temp_dir() };
-        match Room::of(&capped, &table, 14, 72, false) {
+        let capped = Auto { start: 16, max_slots: 16, compact_slots: AUTO_COMPACT_SLOTS, ram: 1 << 20, dir: std::env::temp_dir() };
+        match Room::of(&capped, &table, Beside::default(), 14, 72, false) {
             Room::Spill(why) => assert!(why.contains("full at its most slots"), "{why}"),
             _ => panic!("expected Room::Spill at max_slots"),
         }
@@ -6919,7 +7100,7 @@ mod tests {
         let spill = std::env::temp_dir().join(format!("warpspec-pending-grow-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&spill);
         for ram in [420u64, 460, 480, 500, 520, 540, 560, 600, 640, 1024] {
-            let a = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, ram, dir: spill.clone() };
+            let a = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, compact_slots: AUTO_COMPACT_SLOTS, ram, dir: spill.clone() };
             let e = cpu_bfs_of::<FullTableMock<false, false, true, false>>(false, 1, &Sizing::Auto(a), &ck, true, Props::Off).unwrap_err();
             let stop = e.downcast_ref::<Stopped>().unwrap_or_else(|| panic!("ram={ram}: expected Stopped, got {e:#}"));
             assert_eq!(
@@ -7128,7 +7309,7 @@ mod tests {
     #[test]
     fn wide_keys_keep_apart_states_whose_64_bit_fingerprints_collide() {
         let ck = CheckpointArgs::default();
-        let auto = |start| Sizing::Auto(Auto { start, max_slots: MAX_AUTO_SLOTS, ram: 1 << 30, dir: std::env::temp_dir() });
+        let auto = |start| Sizing::Auto(Auto { start, max_slots: MAX_AUTO_SLOTS, compact_slots: AUTO_COMPACT_SLOTS, ram: 1 << 30, dir: std::env::temp_dir() });
         // a 64-bit run keeps one state of each colliding pair: the root and one child a level,
         // each generating two successors; 128 bits keep all 2^7 - 1 nodes of the tree
         let plain = (TREE_LEVELS + 1, 1 + 2 * TREE_LEVELS, TREE_LEVELS + 1);
