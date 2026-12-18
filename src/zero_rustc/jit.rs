@@ -371,6 +371,15 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
     }
     let (module, artifact) =
         build(&src, &lir, &desc).wrap_err("compile the model with Cranelift")?;
+    // everything the compile built but the module and the code is dropped, but glibc keeps the
+    // heap it grew to, which for a large model is tens of GB the search would run beside: in
+    // this process, as `warpspec check` searches here, in a runner that compiles before it
+    // searches, or in a check that waits on a runner child
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns free memory to the system
+    unsafe {
+        libc::malloc_trim(0);
+    }
     if let (Some(code), Some(key)) = (code, &key) {
         // only spares the next check this compile, so failing to file it fails nothing
         let _ = code.put(key, &artifact);
@@ -669,6 +678,14 @@ fn install_ready(ready: Ready) -> Result<()> {
         live_init: jit._live.as_ref().and_then(LiveModel::init_entry),
         live_atom_fault: jit._live.as_ref().and_then(LiveModel::atom_fault_entry),
     };
+    // what the process freed before the search, and glibc kept, goes back to the system: the
+    // generator's and tier 0's heaps in a check that searches in its own process, a compile's
+    // in a process that compiled, and the file a model read from the code cache came in
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns free memory to the system
+    unsafe {
+        libc::malloc_trim(0);
+    }
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
     unsafe { model_abi::install_with(vt, None, code, extras) }
