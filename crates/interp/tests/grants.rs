@@ -8,12 +8,10 @@ mod effects;
 mod tlc_out;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use warpspec_interp::{
-    DumpFormat, DumpOption, Limits, MemoryLimit, NoEffects, Options, Recorded, Registers,
-    Requirement, RunConfig, RunGrant, SeenStates, StartupOutcome, Stop, Verdict, check_with,
-    startup,
+    DumpFormat, DumpOption, Limits, NoEffects, Options, Recorded, Registers, Requirement,
+    RunConfig, RunGrant, SeenStates, StartupOutcome, Stop, Verdict, check_with, startup,
 };
 
 /// A directory of its own for one spec, removed when the test ends
@@ -163,6 +161,9 @@ fn ending_the_search_with_tlcset_exit_is_an_effect_of_the_run() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stack_the_limits_leave_no_room_for_stops_before_startup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use warpspec_interp::MemoryLimit;
+
     let dir = Dir::spec(
         "stack",
         "ASSUME PrintT(\"startup\")\nInit == x = 0\nNext == x' = x",

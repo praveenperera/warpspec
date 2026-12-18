@@ -582,7 +582,7 @@ fn live(
             use warpspec_abi::wire::{Property, PropertyStatus};
             PropertyStatus::PropertyViolated {
                 kind: Property::Initial,
-                property: property.into(),
+                property,
             }
             .attach(&mut summary);
             ran.stdout = summary.to_string();
@@ -596,7 +596,7 @@ fn live(
             use warpspec_abi::wire::{Lasso, PropertyStatus, Temporal};
             PropertyStatus::LivenessViolated {
                 kind: Temporal::Temporal,
-                property: property.into(),
+                property,
                 lasso: Lasso {
                     stem: lasso.stem_steps(),
                     cycle: lasso.cycle_steps(),
