@@ -768,10 +768,12 @@ impl<
                 return Ok(());
             };
             let mut o = Out {
+                op,
                 tok: Root::u64(0),
                 text: String::new(),
                 on: true.into(),
                 muted: true,
+                interval_free: false,
             };
             for (_, v) in vals {
                 self.print_value(cx, &mut o, &on, v)?;
@@ -785,9 +787,9 @@ impl<
             }
             let mut parts = Vec::new();
             for (ast, v) in vals {
-                match self.const_cv_ref(v) {
+                match self.const_for_format(v) {
                     Some(c) => {
-                        self.check_int_set_format(env, ast, &c, op)?;
+                        let c = self.resolve_int_set_format(Some(cx), env, ast, &c, op)?;
                         parts.push(self.read_builtins(|b| b.normalized_string(&c))?);
                     }
                     None => {
@@ -812,10 +814,12 @@ impl<
         let fx = self.effect_id(cx);
         let tok = self.host(cx, HostFn::PrBegin, [on.into(), fx]);
         let mut o = Out {
+            op,
             tok,
             text: String::new(),
             on: true.into(),
             muted: false,
+            interval_free: false,
         };
         for (i, (ast, v)) in vals.iter().enumerate() {
             if i > 0 {
@@ -944,7 +948,7 @@ impl<
     }
 
     /// Appends `s` to the print, printed where `on` holds
-    fn put(&self, cx: &mut Cx, o: &mut Out, on: &Root, s: &str) {
+    fn put(&self, cx: &mut Cx, o: &mut Out<'_>, on: &Root, s: &str) {
         if o.muted || s.is_empty() {
             return;
         }
@@ -956,7 +960,7 @@ impl<
     }
 
     /// Passes the text gathered so far to the runtime, eight bytes a call
-    fn flush(&self, cx: &mut Cx, o: &mut Out) {
+    fn flush(&self, cx: &mut Cx, o: &mut Out<'_>) {
         if o.muted {
             o.text.clear();
             return;
@@ -994,10 +998,10 @@ impl<
 
     // a failing alternative is excluded by check_print at run time. It
     // must not prevent other alternatives from producing their own text
-    fn print_constant(&self, cx: &mut Cx, o: &mut Out, on: &Root, c: &Value) -> R<()> {
+    fn print_constant(&self, cx: &mut Cx, o: &mut Out<'_>, on: &Root, c: &Value) -> R<()> {
         if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
-            if !o.muted {
-                crate::stage::check_constant_int_set_format(c, "Print")?;
+            if !o.muted && !o.interval_free {
+                crate::stage::check_constant_int_set_format(c, o.op)?;
             }
             let text = self.read_builtins(|b| b.normalized_string(c))?;
             self.put(cx, o, on, &text);
@@ -1005,22 +1009,45 @@ impl<
         Ok(())
     }
 
-    /// Appends a top-level printed argument `v` whose source expression is `ast`: a top-level
-    /// listed-set expression is known to format as `{...}` rather than an interval
+    /// Appends a top-level printed argument `v` whose source expression is `ast`: proven
+    /// intervals format as `a..b`, proven listed sets format as `{...}`, and unproved integer
+    /// sets are refused cleanly
     fn print_root_value(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        o: &mut Out,
+        o: &mut Out<'_>,
         on: &Root,
         ast: &'a Ast,
         v: &V,
     ) -> R<()> {
-        let top_listed = self.is_listed_set_expr(env, ast);
+        let prev_free = o.interval_free;
+        if !prev_free && self.expr_free_of_intervals(env, ast) {
+            o.interval_free = true;
+        }
+        let res = self.print_root_value_inner(cx, env, o, on, ast, v);
+        o.interval_free = prev_free;
+        res
+    }
+
+    fn print_root_value_inner(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        o: &mut Out<'_>,
+        on: &Root,
+        ast: &'a Ast,
+        v: &V,
+    ) -> R<()> {
         match v {
-            V::C(c) if o.muted || !self.ambiguous_int_set_for_format(env, ast, c) => {
+            V::C(c) => {
                 if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
-                    let text = self.read_builtins(|b| b.normalized_string(c))?;
+                    let text = if o.muted {
+                        self.read_builtins(|b| b.normalized_string(c))?
+                    } else {
+                        let c = self.resolve_int_set_format(Some(cx), env, ast, c, o.op)?;
+                        self.read_builtins(|b| b.normalized_string(&c))?
+                    };
                     self.put(cx, o, on, &text);
                 }
                 Ok(())
@@ -1037,21 +1064,34 @@ impl<
                     for (j, x) in u.list.iter().enumerate() {
                         let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
                         if !crate::univ::Formatting::Print.raises_core(x, &self.order)? {
-                            self.check_int_set_format(env, ast, x, "Print")?;
-                            let text = self.read_builtins(|b| b.normalized_string(x))?;
+                            let x = self.resolve_int_set_format(Some(cx), env, ast, x, o.op)?;
+                            let text = self.read_builtins(|b| b.normalized_string(&x))?;
                             self.put(cx, o, &g, &text);
                         }
                     }
                 }
                 Ok(())
             }
-            V::Set(u, ws) if top_listed => self.print_set(cx, o, on, u, ws, true),
-            V::Elems(_) | V::X(_) if top_listed => {
+            V::Set(u, ws) => {
+                if !o.muted
+                    && let Some(c) = self.const_bitset(u, ws)
+                {
+                    if !crate::univ::Formatting::Print.raises_core(&c, &self.order)? {
+                        let c = self.resolve_int_set_format(Some(cx), env, ast, &c, o.op)?;
+                        let text = self.read_builtins(|b| b.normalized_string(&c))?;
+                        self.put(cx, o, on, &text);
+                    }
+                    return Ok(());
+                }
+                let rep = self.set_rep_for_format(Some(cx), env, ast);
+                self.print_set(cx, o, on, u, ws, rep)
+            }
+            V::Elems(_) | V::X(_) => {
                 let m = self.materialize(cx, v)?;
                 self.print_root_value(cx, env, o, on, ast, &m)
             }
             V::Tup(xs)
-                if let Ast::Tuple(asts) = ast
+                if let Some((Ast::Tuple(asts), e2)) = self.set_form_env(env, ast)
                     && xs.len() == asts.len() =>
             {
                 self.put(cx, o, on, "<<");
@@ -1059,9 +1099,31 @@ impl<
                     if i > 0 {
                         self.put(cx, o, on, ", ");
                     }
-                    self.print_root_value(cx, env, o, on, a, x)?;
+                    self.print_root_value(cx, &e2, o, on, a, x)?;
                 }
                 self.put(cx, o, on, ">>");
+                Ok(())
+            }
+            V::Rec(fs)
+                if let Some((Ast::Record(field_asts), e2)) = self.set_form_env(env, ast)
+                    && fs.len() == field_asts.len()
+                    && fs
+                        .iter()
+                        .all(|(k, _)| field_asts.iter().any(|(fk, _)| fk == k)) =>
+            {
+                self.put(cx, o, on, "[");
+                for (i, (k, x)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        self.put(cx, o, on, ", ");
+                    }
+                    let (_, fa) = field_asts
+                        .iter()
+                        .find(|(fk, _)| fk == k)
+                        .expect("matched record field");
+                    self.put(cx, o, on, &format!("{k} |-> "));
+                    self.print_root_value(cx, &e2, o, on, fa, x)?;
+                }
+                self.put(cx, o, on, "]");
                 Ok(())
             }
             _ => self.print_value(cx, o, on, v),
@@ -1069,7 +1131,7 @@ impl<
     }
 
     /// Appends value `v` as TLC prints it, where `on` holds
-    fn print_value(&self, cx: &mut Cx, o: &mut Out, on: &Root, v: &V) -> R<()> {
+    fn print_value(&self, cx: &mut Cx, o: &mut Out<'_>, on: &Root, v: &V) -> R<()> {
         match v {
             V::C(c) => self.print_constant(cx, o, on, c)?,
             V::I(c) => {
@@ -1146,7 +1208,7 @@ impl<
                 }
                 self.put(cx, o, on, ">>");
             }
-            V::Set(u, ws) => self.print_set(cx, o, on, u, ws, false)?,
+            V::Set(u, ws) => self.print_set(cx, o, on, u, ws, None)?,
             V::Elems(_) | V::X(_) => {
                 let m = self.materialize(cx, v)?;
                 self.print_value(cx, o, on, &m)?;
@@ -1193,7 +1255,7 @@ impl<
     fn print_fun(
         &self,
         cx: &mut Cx,
-        o: &mut Out,
+        o: &mut Out<'_>,
         on: &Root,
         kv: &[(Value, V)],
         sh: Shape,
@@ -1213,8 +1275,8 @@ impl<
                 (Shape::Rec, Value::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
                 _ => {
                     if kv.len() == 1 {
-                        if !o.muted {
-                            crate::stage::check_constant_int_set_format(k, "Print")?;
+                        if !o.muted && !o.interval_free {
+                            crate::stage::check_constant_int_set_format(k, o.op)?;
                         }
                         let text = self.read_builtins(|b| b.singleton_key_string(k))?;
                         self.put(cx, o, on, &text);
@@ -1234,11 +1296,11 @@ impl<
     fn print_set(
         &self,
         cx: &mut Cx,
-        o: &mut Out,
+        o: &mut Out<'_>,
         on: &Root,
         u: &Rc<Univ>,
         ws: &[(Root, u64)],
-        top_listed: bool,
+        rep: Option<warpspec_value::kind::SetRep>,
     ) -> R<()> {
         let n = ws
             .iter()
@@ -1253,7 +1315,9 @@ impl<
         if o.muted {
             return Ok(());
         }
-        crate::stage::check_runtime_int_set_format(u, top_listed)?;
+        if !o.interval_free {
+            crate::stage::check_runtime_int_set_format(u, rep, o.op)?;
+        }
         self.put(cx, o, on, "{");
         // whether a member before this one is present, so this one follows a separator
         let mut before: Option<Root> = None;
@@ -1349,11 +1413,14 @@ pub fn blockers(ops: &[RtOp], spec: &std::path::Path, backend: &str) -> Vec<Bloc
 
 /// A print being staged: the temp of its last call, and text not yet passed with the
 /// condition it prints under
-struct Out {
+struct Out<'o> {
+    op: &'o str,
     tok: Root,
     text: String,
     on: Root,
     muted: bool,
+    /// When true, the top-level argument is positively proven never to hold a TLC `IntervalValue`
+    interval_free: bool,
 }
 
 /// Constant `c` on one line, as TLC's `toString` writes it

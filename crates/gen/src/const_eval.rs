@@ -4208,6 +4208,7 @@ impl Builtins {
                     Value::Str(s) => Ok((k, s.to_string())),
                     v => {
                         self.require_print_order(&v, HeldFields::UNKNOWN)?;
+                        crate::stage::check_constant_int_set_format(&v, op)?;
                         Ok((k, self.tlc_string_strict(&v, HeldFields::UNKNOWN)?))
                     }
                 })

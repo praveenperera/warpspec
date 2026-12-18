@@ -82,9 +82,12 @@ Next == x' = x\n\
     }
 }
 
-/// TLC prints `DOMAIN <<x, 2>>` and `1..2` as `1..2`, never `{1, 2}`. Tier 0 and `interp` match
-/// TLC's exact prints and counts (`(2, 3, 2)`), while explicit compiled backends either match TLC
-/// or stop cleanly with an unsupported generation refusal
+/// TLC distinguishes interval (`1..2`) and listed (`{1, 2}`) integer sets in `PrintT`, `Print`,
+/// and `ToString` across `1..2`, `{1, 2}`, `TLCEval(1..2)`, `DOMAIN` of tuples and functions,
+/// unions with `{}`, tuples, records, and singleton sets of sets (`(2, 3, 2)`). Proven forms
+/// match TLC on every backend (`AUTO_COLD`, `jit`, `rustc`, `interp`), while ambiguous forms
+/// (`IF x = 0 THEN 1..2 ELSE {1, 2}` and `TLCEval({1..2})`) match TLC on `AUTO_COLD` and
+/// `interp` and refuse cleanly with an unsupported generation stop on explicit compiled backends
 #[test]
 fn print_of_domain_and_interval_never_diverges_from_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -92,11 +95,45 @@ fn print_of_domain_and_interval_never_diverges_from_tlc() {
 EXTENDS Integers, TLC\n\
 VARIABLE x\n\
 Init == x = 0\n\
-Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(1..2) /\\ PrintT({1, 2})\n\
+Next ==\n\
+  /\\ x' = 1 - x\n\
+  /\\ PrintT(DOMAIN <<x, 2>>)\n\
+  /\\ PrintT(1..2)\n\
+  /\\ PrintT({1, 2})\n\
+  /\\ PrintT(TLCEval(1..2))\n\
+  /\\ PrintT(DOMAIN [i \\in 1..2 |-> x])\n\
+  /\\ PrintT(DOMAIN [i \\in {1, 2} |-> x])\n\
+  /\\ PrintT({} \\cup (1..2))\n\
+  /\\ PrintT((1..2) \\cup {})\n\
+  /\\ PrintT(<<1..2, {1, 2}, DOMAIN <<x, 2>>, TLCEval(1..2)>>)\n\
+  /\\ PrintT([a |-> 1..2, b |-> {1, 2}])\n\
+  /\\ PrintT({1..2})\n\
+  /\\ PrintT({{1, 2}})\n\
+  /\\ Print(1..2, {1, 2}) = {1, 2}\n\
+  /\\ ToString(TLCEval(1..2)) = \"{1, 2}\"\n\
+  /\\ ToString(1..2) = \"1..2\"\n\
+  /\\ ToString(DOMAIN <<x, 2>>) = \"1..2\"\n\
+  /\\ ToString(DOMAIN [i \\in 1..2 |-> x]) = \"1..2\"\n\
+  /\\ ToString(DOMAIN [i \\in {1, 2} |-> x]) = \"{1, 2}\"\n\
 ====\n";
     let cfg = "INIT Init\nNEXT Next\n";
     let (spec, conf) = write_spec(dir.path(), "PrintIntSetFormAudit", tla, cfg);
-    let want_prints = json!(["1..2", "1..2", "{1, 2}", "1..2", "1..2", "{1, 2}"]);
+    let step = [
+        "1..2",
+        "1..2",
+        "{1, 2}",
+        "{1, 2}",
+        "1..2",
+        "{1, 2}",
+        "1..2",
+        "{1, 2}",
+        "<<1..2, {1, 2}, 1..2, {1, 2}>>",
+        "[a |-> 1..2, b |-> {1, 2}]",
+        "{1..2}",
+        "{{1, 2}}",
+        "1..2  {1, 2}",
+    ];
+    let want_prints: Vec<&str> = step.iter().chain(step.iter()).copied().collect();
     for b in BACKENDS.into_iter().chain(["interp"]) {
         let out = run(&[
             "check",
@@ -110,22 +147,45 @@ Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(1..2) /\\ PrintT({1, 2
             "--json",
         ]);
         let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
+        assert_eq!(v["prints"], json!(want_prints), "{b}: {v}");
+    }
+
+    let amb_tla = "---- MODULE PrintAmbiguousIntSetAudit ----\n\
+EXTENDS Integers, TLC\n\
+VARIABLE x\n\
+Init == x = 0\n\
+Next == x' = 1 - x /\\ PrintT(IF x = 0 THEN 1..2 ELSE {1, 2}) /\\ PrintT(TLCEval({1..2}))\n\
+====\n";
+    let (amb_spec, amb_conf) = write_spec(dir.path(), "PrintAmbiguousIntSetAudit", amb_tla, cfg);
+    let amb_prints = json!(["1..2", "{1..2}", "{1, 2}", "{1..2}"]);
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&amb_spec),
+            arg(&amb_conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
         if b == AUTO_COLD || b == "interp" {
-            assert_eq!(out.status.code(), Some(0), "{b}: {v}");
-            assert_eq!(v["result"], "ok", "{b}: {v}");
-            assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
-            assert_eq!(v["prints"], want_prints, "{b}: {v}");
-        } else if v["result"] == "ok" {
-            assert_eq!(out.status.code(), Some(0), "{b}: {v}");
-            assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
-            assert_eq!(v["prints"], want_prints, "{b}: {v}");
+            assert_eq!(out.status.code(), Some(0), "ambiguous {b}: {v}");
+            assert_eq!(v["result"], "ok", "ambiguous {b}: {v}");
+            assert_eq!(counts(&v), (2, 3, 2), "ambiguous {b}: {v}");
+            assert_eq!(v["prints"], amb_prints, "ambiguous {b}: {v}");
         } else {
-            assert_eq!(out.status.code(), Some(1), "{b}: {v}");
-            assert_eq!(v["result"], "stopped", "{b}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
-            assert!(v["stats"].is_null(), "{b}: {v}");
-            assert_eq!(v["prints"], json!([]), "{b}: {v}");
+            assert_eq!(out.status.code(), Some(1), "ambiguous {b}: {v}");
+            assert_eq!(v["result"], "stopped", "ambiguous {b}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "ambiguous {b}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "ambiguous {b}: {v}");
+            assert!(v["stats"].is_null(), "ambiguous {b}: {v}");
+            assert_eq!(v["prints"], json!([]), "ambiguous {b}: {v}");
         }
     }
 }

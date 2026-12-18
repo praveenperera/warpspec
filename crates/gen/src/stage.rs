@@ -6577,17 +6577,50 @@ fn classes<'c>(
     by.into_iter().collect()
 }
 
+/// The inclusive integer bounds `(lo, hi)` of a nonempty contiguous integer `Value::Set`
+fn contiguous_int_bounds(xs: &[Value]) -> Option<(i64, i64)> {
+    let first = match xs.first()? {
+        Value::Int(lo) => *lo,
+        _ => return None,
+    };
+    let last = match xs.last()? {
+        Value::Int(hi) => *hi,
+        _ => return None,
+    };
+    if xs.iter().all(|e| matches!(e, Value::Int(_)))
+        && xs
+            .windows(2)
+            .all(|w| matches!(w, [Value::Int(a), Value::Int(b)] if a.checked_add(1) == Some(*b)))
+    {
+        Some((first, last))
+    } else {
+        None
+    }
+}
+
+/// Whether `c` contains a nonempty contiguous integer `Value::Set` or a lazy value that may
+/// hold an `IntervalValue`
+fn has_contiguous_or_interval(c: &Value) -> bool {
+    match c {
+        Value::Set(xs) => {
+            contiguous_int_bounds(xs).is_some() || xs.iter().any(has_contiguous_or_interval)
+        }
+        Value::Seq(xs, _) => xs.iter().any(has_contiguous_or_interval),
+        Value::Rec(fs, _) => fs.iter().any(|(_, v)| has_contiguous_or_interval(v)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, v)| has_contiguous_or_interval(k) || has_contiguous_or_interval(v)),
+        Value::Lazy(l) => !matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings),
+        _ => false,
+    }
+}
+
 /// Whether `c` contains a nonempty contiguous integer `Value::Set`, which TLC prints as `a..b`
 /// or `{a, ..., b}` depending on whether it was built as an interval or a set literal
 fn has_contiguous_int_set(c: &Value) -> bool {
     match c {
         Value::Set(xs) => {
-            let contiguous = !xs.is_empty()
-                && xs.iter().all(|e| matches!(e, Value::Int(_)))
-                && xs.windows(2).all(
-                    |w| matches!(w, [Value::Int(a), Value::Int(b)] if a.checked_add(1) == Some(*b)),
-                );
-            contiguous || xs.iter().any(has_contiguous_int_set)
+            contiguous_int_bounds(xs).is_some() || xs.iter().any(has_contiguous_int_set)
         }
         Value::Seq(xs, _) => xs.iter().any(has_contiguous_int_set),
         Value::Rec(fs, _) => fs.iter().any(|(_, v)| has_contiguous_int_set(v)),
@@ -6616,26 +6649,17 @@ pub(crate) fn check_constant_int_set_format(c: &Value, op: &str) -> crate::univ:
     Ok(())
 }
 
-/// Refuses a runtime bitset over universe `u` unless `top_listed` proves TLC builds it as a
-/// listed `SetEnumValue`
+/// Refuses a runtime bitset over universe `u` unless `rep` proves TLC builds it as a listed
+/// `SetEnumValue`
 pub(crate) fn check_runtime_int_set_format(
     u: &crate::univ::Univ,
-    top_listed: bool,
+    rep: Option<SetRep>,
+    op: &str,
 ) -> crate::univ::R<()> {
-    if !top_listed && u.list.iter().any(|x| matches!(x, Value::Int(_))) {
-        return Err(refuse_ambiguous_int_set_format("Print"));
+    if rep != Some(SetRep::Enum) && u.list.iter().any(|x| matches!(x, Value::Int(_))) {
+        return Err(refuse_ambiguous_int_set_format(op));
     }
     Ok(())
-}
-
-/// Whether `ast` is syntactically guaranteed to produce a listed `SetEnumValue` (never an
-/// `IntervalValue`) when it evaluates to a set in TLC
-fn is_listed_set_ast(ast: &Ast) -> bool {
-    match ast {
-        Ast::SetEnum(_) | Ast::Bin("\\cap", _, _) => true,
-        Ast::If(_, a, b) => is_listed_set_ast(a) && is_listed_set_ast(b),
-        _ => false,
-    }
 }
 
 /// Pairs of two classes of values whose signatures leave it to their values whether TLC
@@ -22577,41 +22601,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             "ToString" if args.len() == 1 => {
                 let v = self.ev(cx, env, &args[0])?;
                 let held = self.how_held(env, &args[0]);
-                if self.interval_set(env, &args[0])
-                    && let V::C(ref c) = v
-                {
-                    let s = match c {
-                        Value::Set(xs) if xs.is_empty() => "{}".to_string(),
-                        Value::Set(xs)
-                            if let (Some(Value::Int(lo)), Some(Value::Int(hi))) =
-                                (xs.first(), xs.last()) =>
-                        {
-                            format!("{lo}..{hi}")
-                        }
-                        Value::Lazy(sym) if let Lazy::Interval(lo, hi) = **sym => {
-                            if hi < lo {
-                                "{}".to_string()
-                            } else {
-                                format!("{lo}..{hi}")
-                            }
-                        }
-                        _ => self.read_builtins(|b| b.tlc_string_strict(c, &held))?,
-                    };
-                    if let Some(at) = self.read_builtins(|b| b.made_at()) {
-                        if B::IS_PURE
-                            && at != crate::univ::MadeAt::AfterSearch
-                            && self.order.rank(&s).is_none()
-                        {
-                            return Err(crate::univ::Fault::EffectRequired);
-                        }
-                        self.order.intern(&s, at)?;
-                    }
-                    return Ok(V::C(self.order.string(s)));
-                }
-                return match v {
-                    V::C(c) => {
-                        self.check_int_set_format(env, &args[0], &c, "ToString")?;
-                        self.with_effects(|b| {
+                if let Some(c) = self.const_for_format(&v) {
+                    let c = self.resolve_int_set_format(Some(cx), env, &args[0], &c, "ToString")?;
+                    return self
+                        .with_effects(|b| {
                             b.tlc(
                                 "ToString",
                                 std::slice::from_ref(&c),
@@ -22628,27 +22621,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             })
                         })
                         .expect("ToString is a TLC builtin")
-                        .map(V::C)
-                    }
+                        .map(V::C);
+                }
+                return match v {
                     x if let Some(vals) = self.ty_of(&x).as_ref().and_then(Self::values_of) => {
-                        if vals.iter().any(has_contiguous_int_set) {
-                            return Err(
-                                "ToString of a runtime integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                                    .into(),
-                            );
-                        }
                         // a value TLC fails to write may be one the run never holds, so it is
                         // refused rather than raised
                         let mut graph = Vec::with_capacity(vals.len());
                         for v in vals {
+                            let fmt_v = self.resolve_int_set_format(
+                                Some(cx),
+                                env,
+                                &args[0],
+                                &v,
+                                "ToString",
+                            )?;
                             let s = self
-                                .read_builtins(|b| b.tlc_string_strict(&v, &held))
+                                .read_builtins(|b| b.tlc_string_strict(&fmt_v, &held))
                                 .map_err(|e| {
-                                format!(
-                                    "ToString of a runtime value that may be {v}, which TLC fails to write: {}",
-                                    e.message()
-                                )
-                            })?;
+                                    format!(
+                                        "ToString of a runtime value that may be {v}, which TLC fails to write: {}",
+                                        e.message()
+                                    )
+                                })?;
                             graph.push((v, self.order.string(s)));
                         }
                         let table = self.order.tracker.stage_fun(graph);
@@ -22667,11 +22662,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(V::C(Value::Bool(true)));
                 }
                 if self.read_builtins(|b| b.prints_here())
-                    && let Some(v) = self.const_cv(&v)
+                    && let Some(v) = self.const_for_format(&v)
                 {
-                    self.check_int_set_format(env, &args[0], &v, "PrintT")?;
+                    let fmt_v =
+                        self.resolve_int_set_format(Some(cx), env, &args[0], &v, "PrintT")?;
                     return self
-                        .with_effects(|b| b.print_t(&v))
+                        .with_effects(|b| b.print_t(&fmt_v))
                         .ok_or(crate::univ::Fault::EffectRequired)?
                         .map(V::C);
                 }
@@ -22693,14 +22689,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(v);
                 }
                 let res = if self.read_builtins(|b| b.prints_here())
-                    && let (Some(out), Some(vc)) = (self.const_cv(&out), self.const_cv(&v))
+                    && let (Some(out), Some(vc)) =
+                        (self.const_for_format(&out), self.const_for_format(&v))
                 {
-                    self.check_int_set_format(env, &args[0], &out, "Print")?;
-                    self.check_int_set_format(env, &args[1], &vc, "Print")?;
-                    V::C(
-                        self.with_effects(|b| b.print2(&out, &vc))
-                            .ok_or(crate::univ::Fault::EffectRequired)??,
-                    )
+                    let out_fmt =
+                        self.resolve_int_set_format(Some(cx), env, &args[0], &out, "Print")?;
+                    let vc_fmt =
+                        self.resolve_int_set_format(Some(cx), env, &args[1], &vc, "Print")?;
+                    self.with_effects(|b| b.print2(&out_fmt, &vc_fmt))
+                        .ok_or(crate::univ::Fault::EffectRequired)??;
+                    // preserve the staged value `v` so downstream staging keeps its original form
+                    v
                 } else {
                     self.with_effects(|b| b.print_skipped("Print"))
                         .ok_or(crate::univ::Fault::EffectRequired)??;
@@ -31482,12 +31481,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
-    /// Whether set expression `s` is an interval `a..b`, possibly named through definitions
-    /// without parameters, which TLC keeps as the domain of a function built on it
-    fn interval_set(&self, env: &Env<'a>, s: &'a Ast) -> bool {
-        matches!(self.set_form(env, s), Some(Ast::Bin("..", ..)))
-    }
-
     /// The expression set `s` names through definitions without parameters (`nullary_body`),
     /// or `s` itself; None where a name is no such definition or the chain is too long
     pub(crate) fn set_form(&self, env: &Env<'a>, s: &'a Ast) -> Option<&'a Ast> {
@@ -31525,7 +31518,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// `set_form` with the environment the resolved expression is evaluated in
-    fn set_form_env(&self, env: &Env<'a>, s: &'a Ast) -> Option<(&'a Ast, Env<'a>)> {
+    pub(crate) fn set_form_env(&self, env: &Env<'a>, s: &'a Ast) -> Option<(&'a Ast, Env<'a>)> {
         /// The most names followed
         const MAX_NAMES: usize = 32;
         let (mut s, mut env) = (s, env.clone());
@@ -31544,13 +31537,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub(crate) fn set_rep(&self, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
         /// The most expressions followed into
         const MAX_DEPTH: u32 = 32;
-        self.set_rep_at(None, env, s, MAX_DEPTH)
+        self.set_rep_at_mode(None, env, s, MAX_DEPTH, false)
     }
 
-    /// Whether `ast` in `env` is guaranteed to build a listed `SetEnumValue` (never an
-    /// `IntervalValue`) when it evaluates to a set in TLC
-    pub(crate) fn is_listed_set_expr(&self, env: &Env<'a>, ast: &'a Ast) -> bool {
-        self.set_rep(env, ast) == Some(SetRep::Enum) || is_listed_set_ast(ast)
+    /// How TLC holds `s` for formatting: like [`Gen::set_rep_in`], but never relies on an
+    /// unsettled state-variable default or on `var_set_reps` during `Init`
+    pub(crate) fn set_rep_for_format(
+        &self,
+        cx: Option<&Cx>,
+        env: &Env<'a>,
+        s: &'a Ast,
+    ) -> Option<SetRep> {
+        const MAX_DEPTH: u32 = 32;
+        self.set_rep_at_mode(cx, env, s, MAX_DEPTH, true)
+    }
+
+    /// Whether `ast` in `env` resolves to an unshadowed `TLC!TLCEval(x)` call
+    fn is_unshadowed_tlc_eval(&self, env: &Env<'a>, ast: &'a Ast) -> bool {
+        let Some((Ast::Apply(n, args), e)) = self.set_form_env(env, ast) else {
+            return false;
+        };
+        if args.len() != 1 {
+            return false;
+        }
+        let plain = n.strip_prefix(STANDARD).unwrap_or(n);
+        plain == "TLCEval"
+            && matches!(self.user_call(&e, n, args), Ok(None))
+            && lookup(&e, n).is_none()
+            && matches!(self.replaced(n), Replaced::Not)
     }
 
     /// Whether `ast` in `env` resolves to the bundled `Randomization!RandomSetOfSubsets` Java
@@ -31573,46 +31587,308 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         )
     }
 
-    /// Refuses `c` when formatting it for `op` depends on whether TLC built a contiguous integer
-    /// set as an interval or a listed set
-    pub(crate) fn check_int_set_format(
+    /// Extracts the exact constant `Value::Set` when every word of a staged bitset is constant
+    pub(crate) fn const_bitset(&self, u: &Univ, ws: &[(Root, u64)]) -> Option<Value> {
+        let mut xs = Vec::new();
+        for (w, (word, m)) in ws.iter().enumerate() {
+            let bits = word.constant_word()? & *m;
+            for i in 0..64.min(u.list.len().saturating_sub(64 * w)) {
+                if (bits >> i) & 1 != 0 {
+                    xs.push(u.list[64 * w + i].clone());
+                }
+            }
+        }
+        Some(self.order.tracker.stage_set(xs))
+    }
+
+    /// Folds `v` to a constant value for formatting (`Print`, `PrintT`, `ToString`), including
+    /// constant bitsets such as `DOMAIN [i \in 1..2 |-> x]`
+    pub(crate) fn const_for_format<'v>(&self, v: &'v V) -> Option<std::borrow::Cow<'v, Value>> {
+        if let Some(c) = self.const_cv_ref(v) {
+            return Some(c);
+        }
+        match v {
+            V::Set(u, ws) => self.const_bitset(u, ws).map(std::borrow::Cow::Owned),
+            V::Tup(xs) => {
+                let vals = xs
+                    .iter()
+                    .map(|x| self.const_for_format(x).map(std::borrow::Cow::into_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(std::borrow::Cow::Owned(Value::tuple_entries(vals)))
+            }
+            V::Rec(fs) => {
+                let vals = fs
+                    .iter()
+                    .map(|(k, x)| Some((k.clone(), self.const_for_format(x)?.into_owned())))
+                    .collect::<Option<Vec<_>>>()?;
+                self.order
+                    .try_record(vals)
+                    .ok()
+                    .map(std::borrow::Cow::Owned)
+            }
+            V::Elems(xs) => {
+                let vals = xs
+                    .iter()
+                    .map(|x| self.const_for_format(x).map(std::borrow::Cow::into_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(std::borrow::Cow::Owned(self.order.tracker.stage_set(vals)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `ast` in `env` is positively proven never to yield a TLC `IntervalValue` at any
+    /// nesting depth (no `..`, no `DOMAIN`, no state variables, and no opaque/recursive calls)
+    pub(crate) fn expr_free_of_intervals(&self, env: &Env<'a>, ast: &'a Ast) -> bool {
+        const MAX_DEPTH: u32 = 32;
+        self.expr_free_of_intervals_at(env, ast, MAX_DEPTH)
+    }
+
+    fn expr_free_of_intervals_at(&self, env: &Env<'a>, ast: &'a Ast, depth: u32) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let walk = |x: &'a Ast| self.expr_free_of_intervals_at(env, x, depth);
+        match ast {
+            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Neg(_) => true,
+            Ast::Prefix("~" | "-", _) => true,
+            Ast::Bin(
+                "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | ">" | "<=" | ">=" | "=" | "/="
+                | "/\\" | "\\/" | "=>" | "<=>" | "\\in" | "\\notin" | "\\subseteq",
+                ..,
+            ) => true,
+            Ast::Bin("\\cup" | "\\cap" | "\\" | "\\o" | ":>" | "@@", a, b) => walk(a) && walk(b),
+            Ast::Prefix("SUBSET" | "UNION", x) | Ast::Label(x) => walk(x),
+            Ast::SetEnum(xs) | Ast::Tuple(xs) | Ast::Product(xs) => xs.iter().all(walk),
+            Ast::Record(fs) | Ast::RecordSet(fs) => fs.iter().all(|(_, x)| walk(x)),
+            Ast::FuncSet(a, b) => walk(a) && walk(b),
+            Ast::FuncCons(bounds, body) => {
+                if !bounds.iter().all(|b| walk(&b.set)) {
+                    return false;
+                }
+                let mut e2 = env.clone();
+                for b in bounds {
+                    for name in &b.names {
+                        e2 = self
+                            .round
+                            .frames
+                            .bind(&e2, name, Bind::Val(V::C(Value::Bool(false))));
+                    }
+                }
+                self.expr_free_of_intervals_at(&e2, body, depth)
+            }
+            Ast::SetMap(body, bounds) => {
+                if !bounds.iter().all(|b| walk(&b.set)) {
+                    return false;
+                }
+                let mut e2 = env.clone();
+                for b in bounds {
+                    for name in &b.names {
+                        e2 = self
+                            .round
+                            .frames
+                            .bind(&e2, name, Bind::Val(V::C(Value::Bool(false))));
+                    }
+                }
+                self.expr_free_of_intervals_at(&e2, body, depth)
+            }
+            Ast::SetFilter(b, _) | Ast::Choose(b, _) => walk(&b.set),
+            Ast::If(_, a, b) => walk(a) && walk(b),
+            Ast::Case(arms, other) => {
+                arms.iter().all(|(_, b)| walk(b)) && other.as_deref().is_none_or(walk)
+            }
+            Ast::Let(defs, body) => {
+                let e2 = self.bind_let(env, defs);
+                self.expr_free_of_intervals_at(&e2, body, depth)
+            }
+            Ast::App(f, _) | Ast::Field(f, _) => walk(f),
+            Ast::Except(base, ups) => {
+                if !walk(base) {
+                    return false;
+                }
+                let e2 = self
+                    .round
+                    .frames
+                    .bind(env, "@", Bind::Val(V::C(Value::Bool(false))));
+                ups.iter()
+                    .all(|(_, rhs)| self.expr_free_of_intervals_at(&e2, rhs, depth))
+            }
+            Ast::At => match lookup_frame(env, "@").map(|fr| fr.b.value()) {
+                Some(Bind::Val(V::C(c))) => !has_contiguous_or_interval(c),
+                Some(Bind::Val(V::I(_) | V::B(_))) => true,
+                Some(Bind::Lazy(a, e, _)) => self.expr_free_of_intervals_at(e, a, depth),
+                _ => false,
+            },
+            Ast::Ident(n) => {
+                if let Some(fr) = lookup_frame(env, n) {
+                    return match fr.b.value() {
+                        Bind::Val(V::C(c)) => !has_contiguous_or_interval(c),
+                        Bind::Val(V::I(_) | V::B(_)) => true,
+                        Bind::Lazy(a, e, _) | Bind::Op([], _, a, e) => {
+                            self.expr_free_of_intervals_at(e, a, depth)
+                        }
+                        _ => false,
+                    };
+                }
+                let Some(r) = self.resolve_subst(n) else {
+                    return false;
+                };
+                if matches!(r, "BOOLEAN" | "Nat" | "Int" | "STRING") {
+                    return true;
+                }
+                if self.vars.iter().any(|v| v == r) {
+                    return false;
+                }
+                // `.cfg` constant values and operator tables contain only listed sets, never intervals
+                if self.consts.contains_key(r) {
+                    return true;
+                }
+                self.nullary_body(env, n)
+                    .is_some_and(|(body, e)| self.expr_free_of_intervals_at(&e, body, depth))
+            }
+            Ast::Apply(n, args) => {
+                if self.is_recursive_name(env, n) {
+                    return false;
+                }
+                if let Ok(Some((body, call_env))) = self.user_call(env, n, args) {
+                    return self.expr_free_of_intervals_at(&call_env, body, depth);
+                }
+                if lookup(env, n).is_some() || !matches!(self.replaced(n), Replaced::Not) {
+                    return false;
+                }
+                let plain = n.strip_prefix(STANDARD).unwrap_or(n);
+                match (plain, args.as_slice()) {
+                    (
+                        "Len" | "Cardinality" | "IsFiniteSet" | "ToString" | "PrintT" | "Assert",
+                        _,
+                    ) => true,
+                    (
+                        "RandomElement" | "Head" | "Tail" | "Permutations" | "Range" | "TLCEval"
+                        | "Seq",
+                        [x],
+                    ) => walk(x),
+                    ("Append", [s, x]) => walk(s) && walk(x),
+                    ("SubSeq", [s, _, _]) | ("SelectSeq" | "SortSeq", [s, _]) => walk(s),
+                    ("Print", [_, val]) => walk(val),
+                    _ => false,
+                }
+            }
+            Ast::Intrinsic(Intrinsic::JavaOverride, args) => match args.as_slice() {
+                [Ast::Str(s), rest @ ..]
+                    if matches!(
+                        s.as_str(),
+                        "Randomization!RandomSubset" | "Randomization!RandomSetOfSubsets"
+                    ) =>
+                {
+                    rest.iter().all(walk)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Resolves `c` (produced by `ast` in `env`) into the exact `Value` form TLC formats for
+    /// `op`: proven intervals are rewritten to `Lazy::Interval(lo, hi)`, proven listed sets
+    /// remain `Value::Set`, and any unproved integer-set representation is refused cleanly
+    pub(crate) fn resolve_int_set_format(
         &self,
+        cx: Option<&Cx>,
         env: &Env<'a>,
         ast: &'a Ast,
         c: &Value,
         op: &str,
-    ) -> R<()> {
-        if self.ambiguous_int_set_for_format(env, ast, c) {
-            return Err(refuse_ambiguous_int_set_format(op));
+    ) -> R<Value> {
+        if !has_contiguous_int_set(c) || self.expr_free_of_intervals(env, ast) {
+            return Ok(c.clone());
         }
-        Ok(())
-    }
-
-    /// Whether formatting `c` from source `ast` in `env` is ambiguous in legacy staging because it
-    /// holds a nonempty contiguous integer `Value::Set` (`a..b` vs `{a, ..., b}`); a listed set
-    /// expression is known to format as `{...}` unless one of its members holds a nested
-    /// contiguous set, and a tuple literal checks each element against its source expression
-    pub(crate) fn ambiguous_int_set_for_format(
-        &self,
-        env: &Env<'a>,
-        ast: &'a Ast,
-        c: &Value,
-    ) -> bool {
-        match (ast, c) {
-            (_, Value::Set(xs)) if self.is_random_set_of_subsets(env, ast) => {
-                xs.iter().any(|m| match m {
-                    Value::Set(inner) => inner.iter().any(has_contiguous_int_set),
-                    other => has_contiguous_int_set(other),
-                })
+        match c {
+            Value::Set(xs) => {
+                if self.is_random_set_of_subsets(env, ast) {
+                    let safe = xs.iter().all(|m| match m {
+                        Value::Set(inner) => inner.iter().all(|e| !has_contiguous_int_set(e)),
+                        other => !has_contiguous_int_set(other),
+                    });
+                    return if safe {
+                        Ok(c.clone())
+                    } else {
+                        Err(refuse_ambiguous_int_set_format(op))
+                    };
+                }
+                // a concrete finite `Value::Set` returned by unshadowed `TLCEval` is always a
+                // listed `SetEnumValue` in TLC (never an `IntervalValue`)
+                let rep = if self.is_unshadowed_tlc_eval(env, ast) {
+                    Some(SetRep::Enum)
+                } else {
+                    self.set_rep_for_format(cx, env, ast)
+                };
+                match rep {
+                    Some(SetRep::Interval) => {
+                        let Some((lo, hi)) = contiguous_int_bounds(xs) else {
+                            return Err(refuse_ambiguous_int_set_format(op));
+                        };
+                        Ok(self.order.tracker.describe(Lazy::Interval(lo, hi)))
+                    }
+                    Some(SetRep::Enum) => {
+                        if xs.iter().all(|m| !has_contiguous_int_set(m)) {
+                            return Ok(c.clone());
+                        }
+                        // a singleton set literal has no deduplication-order ambiguity
+                        if xs.len() == 1
+                            && let Some((Ast::SetEnum(elem_asts), e2)) = self.set_form_env(env, ast)
+                            && elem_asts.len() == 1
+                        {
+                            let inner =
+                                self.resolve_int_set_format(cx, &e2, &elem_asts[0], &xs[0], op)?;
+                            return Ok(Value::stage_listed(vec![inner]));
+                        }
+                        Err(refuse_ambiguous_int_set_format(op))
+                    }
+                    Some(SetRep::Lazy | SetRep::EnumOrInterval) | None => {
+                        Err(refuse_ambiguous_int_set_format(op))
+                    }
+                }
             }
-            (_, Value::Set(xs)) if self.is_listed_set_expr(env, ast) => {
-                xs.iter().any(has_contiguous_int_set)
+            Value::Seq(xs, dom) => {
+                let Some((Ast::Tuple(elem_asts), e2)) = self.set_form_env(env, ast) else {
+                    return Err(refuse_ambiguous_int_set_format(op));
+                };
+                if elem_asts.len() != xs.len() {
+                    return Err(refuse_ambiguous_int_set_format(op));
+                }
+                let mut resolved = Vec::with_capacity(xs.len());
+                for (a, x) in elem_asts.iter().zip(xs.iter()) {
+                    resolved.push(self.resolve_int_set_format(cx, &e2, a, x, op)?);
+                }
+                Ok(Value::Seq(
+                    warpspec_tlc_value::Budget::OUTSIDE_EVAL
+                        .items(resolved)
+                        .expect("constant list allocation"),
+                    *dom,
+                ))
             }
-            (Ast::Tuple(asts), Value::Seq(xs, _)) if asts.len() == xs.len() => asts
-                .iter()
-                .zip(xs.iter())
-                .any(|(a, x)| self.ambiguous_int_set_for_format(env, a, x)),
-            _ => has_contiguous_int_set(c),
+            Value::Rec(fs, form) => {
+                let Some((Ast::Record(field_asts), e2)) = self.set_form_env(env, ast) else {
+                    return Err(refuse_ambiguous_int_set_format(op));
+                };
+                if field_asts.len() != fs.len() {
+                    return Err(refuse_ambiguous_int_set_format(op));
+                }
+                let mut resolved = Vec::with_capacity(fs.len());
+                for (k, v) in fs.iter() {
+                    let Some((_, fa)) = field_asts.iter().find(|(fk, _)| fk == k.as_str()) else {
+                        return Err(refuse_ambiguous_int_set_format(op));
+                    };
+                    resolved.push((k.clone(), self.resolve_int_set_format(cx, &e2, fa, v, op)?));
+                }
+                Ok(Value::Rec(
+                    warpspec_tlc_value::Budget::OUTSIDE_EVAL
+                        .items(resolved)
+                        .expect("constant list allocation"),
+                    *form,
+                ))
+            }
+            _ => Err(refuse_ambiguous_int_set_format(op)),
         }
     }
 
@@ -31620,28 +31896,41 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// `DOMAIN v` on an already-fingerprinted state variable `v`
     pub(crate) fn set_rep_in(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
         const MAX_DEPTH: u32 = 32;
-        self.set_rep_at(Some(cx), env, s, MAX_DEPTH)
+        self.set_rep_at_mode(Some(cx), env, s, MAX_DEPTH, false)
     }
 
     fn set_rep_at(&self, cx: Option<&Cx>, env: &Env<'a>, s: &'a Ast, depth: u32) -> Option<SetRep> {
+        self.set_rep_at_mode(cx, env, s, depth, false)
+    }
+
+    fn set_rep_at_mode(
+        &self,
+        cx: Option<&Cx>,
+        env: &Env<'a>,
+        s: &'a Ast,
+        depth: u32,
+        settled_only: bool,
+    ) -> Option<SetRep> {
         let depth = depth.checked_sub(1)?;
         let Some((s, env)) = self.set_form_env(env, s) else {
-            return self.cfg_set_rep(env, s);
+            return self.cfg_set_rep(cx, env, s, settled_only);
         };
-        let rep = |x: &'a Ast| self.set_rep_at(cx, &env, x, depth);
+        let rep = |x: &'a Ast| self.set_rep_at_mode(cx, &env, x, depth, settled_only);
         Some(match s {
             Ast::SetEnum(_) | Ast::SetMap(..) => SetRep::Enum,
             Ast::Bin("..", ..) => SetRep::Interval,
             Ast::Prefix("SUBSET", _) | Ast::Product(_) | Ast::RecordSet(_) | Ast::FuncSet(..) => {
                 SetRep::Lazy
             }
-            Ast::Prefix("DOMAIN", f) => self.fn_dom_rep_at(cx, &env, f, depth)?,
+            Ast::Prefix("DOMAIN", f) => {
+                self.fn_dom_rep_at_mode(cx, &env, f, depth, settled_only)?
+            }
             // UnionValue.union lists a literal of literals, and keeps any other set lazily
             Ast::Prefix("UNION", ss) => match self.set_form_env(&env, ss)? {
                 (Ast::SetEnum(xs), e) => {
                     let reps: Vec<_> = xs
                         .iter()
-                        .map(|x| self.set_rep_at(cx, &e, x, depth))
+                        .map(|x| self.set_rep_at_mode(cx, &e, x, depth, settled_only))
                         .collect();
                     if reps.iter().all(|r| *r == Some(SetRep::Enum)) {
                         SetRep::Enum
@@ -31666,7 +31955,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             );
                         }
                     }
-                    match self.set_rep_at(cx, &e, x, depth)? {
+                    match self.set_rep_at_mode(cx, &e, x, depth, settled_only)? {
                         SetRep::Enum => SetRep::Enum,
                         SetRep::Interval | SetRep::Lazy => SetRep::Lazy,
                         SetRep::EnumOrInterval => return None,
@@ -31693,7 +31982,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::If(_, x, y) => rep(x)?.join(rep(y)?)?,
             Ast::Let(defs, body) => {
                 let e2 = self.bind_let(&env, defs);
-                return self.set_rep_at(cx, &e2, body, depth);
+                return self.set_rep_at_mode(cx, &e2, body, depth, settled_only);
             }
             Ast::Case(arms, other) => {
                 let mut out: Option<SetRep> = None;
@@ -31715,15 +32004,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Apply(n, args) => {
                 if let Ok(Some((body, call_env))) = self.user_call(&env, n, args) {
-                    return self.set_rep_at(cx, &call_env, body, depth);
+                    return self.set_rep_at_mode(cx, &call_env, body, depth, settled_only);
                 }
                 let plain = n.strip_prefix(STANDARD).unwrap_or(n);
-                if lookup(&env, n).is_none()
-                    && matches!(self.replaced(n), Replaced::Not)
-                    && args.len() == 1
-                    && (plain == "Permutations" || (plain == "Range" && self.builtin(n)))
-                {
-                    SetRep::Enum
+                if lookup(&env, n).is_none() && matches!(self.replaced(n), Replaced::Not) {
+                    match (plain, args.as_slice()) {
+                        ("Permutations", [_]) => SetRep::Enum,
+                        ("Range", [_]) if self.builtin(n) => SetRep::Enum,
+                        // `TLCEval` lists any reducible set into a `SetEnumValue`
+                        ("TLCEval", [inner]) if rep(inner).is_some_and(SetRep::reducible) => {
+                            SetRep::Enum
+                        }
+                        // `Print(out, v)` returns `v` with its original representation
+                        ("Print", [_, val]) => return rep(val),
+                        _ => return None,
+                    }
                 } else {
                     return None;
                 }
@@ -31752,18 +32047,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             );
                         }
                     }
-                    return self.set_rep_at(cx, &fenv, body, depth);
+                    return self.set_rep_at_mode(cx, &fenv, body, depth, settled_only);
                 }
                 (Ast::Tuple(xs), tenv) if let [Ast::Num(k)] = args.as_slice() => {
                     let idx = usize::try_from(*k - 1).ok()?;
-                    return self.set_rep_at(cx, &tenv, xs.get(idx)?, depth);
+                    return self.set_rep_at_mode(cx, &tenv, xs.get(idx)?, depth, settled_only);
                 }
                 _ => return None,
             },
             Ast::Field(r, field) => match self.set_form_env(&env, r)? {
                 (Ast::Record(fs), renv) => {
                     let (_, rhs) = fs.iter().find(|(n, _)| n == field)?;
-                    return self.set_rep_at(cx, &renv, rhs, depth);
+                    return self.set_rep_at_mode(cx, &renv, rhs, depth, settled_only);
                 }
                 _ => return None,
             },
@@ -31919,7 +32214,43 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         f: &'a Ast,
         depth: u32,
     ) -> Option<SetRep> {
+        self.fn_dom_rep_at_mode(cx, env, f, depth, false)
+    }
+
+    fn fn_dom_rep_at_mode(
+        &self,
+        cx: Option<&Cx>,
+        env: &Env<'a>,
+        f: &'a Ast,
+        depth: u32,
+        settled_only: bool,
+    ) -> Option<SetRep> {
         let depth = depth.checked_sub(1)?;
+        let val_dom_rep = |v: &V, no_obs: bool| match v {
+            V::Rec(..) | V::C(Value::Rec(..)) => Some(SetRep::Enum),
+            V::Tup(..)
+            | V::Seq(_, _, Repr::Tuple | Repr::Interval)
+            | V::C(Value::Seq(
+                _,
+                warpspec_tlc_value::Dom::Tuple | warpspec_tlc_value::Dom::Interval,
+            ))
+            | V::C(Value::Fun(
+                _,
+                warpspec_tlc_value::Dom::Tuple | warpspec_tlc_value::Dom::Interval,
+            )) => Some(SetRep::Interval),
+            V::Seq(_, _, Repr::Listed) => Some(SetRep::Enum),
+            V::Seq(_, _, Repr::Mixed(_))
+            | V::C(Value::Seq(
+                _,
+                warpspec_tlc_value::Dom::Listed | warpspec_tlc_value::Dom::Unbuilt,
+            ))
+            | V::C(Value::Fun(
+                _,
+                warpspec_tlc_value::Dom::Listed | warpspec_tlc_value::Dom::Unbuilt,
+            )) => Some(SetRep::EnumOrInterval),
+            _ if no_obs => Some(SetRep::EnumOrInterval),
+            _ => None,
+        };
         let Some((f, env)) = self.set_form_env(env, f) else {
             const MAX_NAMES: usize = 32;
             let (mut cur, mut cur_env) = (f, env.clone());
@@ -31927,16 +32258,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if matches!(cur, Ast::At) {
                     let fr = lookup_frame(&cur_env, "@")?;
                     match fr.b.value() {
-                        Bind::Val(v) => {
-                            return match v {
-                                V::Rec(..) | V::C(Value::Rec(..)) => Some(SetRep::Enum),
-                                V::Seq(..) | V::Tup(..) | V::C(Value::Seq(..)) => {
-                                    Some(SetRep::Interval)
-                                }
-                                _ if fr.b.obligations().is_empty() => Some(SetRep::EnumOrInterval),
-                                _ => None,
-                            };
-                        }
+                        Bind::Val(v) => return val_dom_rep(v, fr.b.obligations().is_empty()),
                         Bind::Lazy(a, e, _) => {
                             cur = a;
                             cur_env = e.clone();
@@ -31949,7 +32271,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                 }
                 let Ast::Ident(n) = cur else {
-                    return self.fn_dom_rep_at(cx, &cur_env, cur, depth);
+                    return self.fn_dom_rep_at_mode(cx, &cur_env, cur, depth, settled_only);
                 };
                 if let Some(fr) = lookup_frame(&cur_env, n) {
                     // checking counts forces the outer bag, not the functions in its domain
@@ -31957,16 +32279,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Some(SetRep::EnumOrInterval);
                     }
                     match fr.b.value() {
-                        Bind::Val(v) => {
-                            return match v {
-                                V::Rec(..) | V::C(Value::Rec(..)) => Some(SetRep::Enum),
-                                V::Seq(..) | V::Tup(..) | V::C(Value::Seq(..)) => {
-                                    Some(SetRep::Interval)
-                                }
-                                _ if fr.b.obligations().is_empty() => Some(SetRep::EnumOrInterval),
-                                _ => None,
-                            };
-                        }
+                        Bind::Val(v) => return val_dom_rep(v, fr.b.obligations().is_empty()),
                         Bind::Lazy(a, e, _) => {
                             cur = a;
                             cur_env = e.clone();
@@ -31992,8 +32305,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if let Some(c) = self.consts.get(r) {
                     return match c {
                         Value::Rec(_, _) => Some(SetRep::Enum),
-                        Value::Seq(_, _) => Some(SetRep::Interval),
-                        Value::Fun(_, _) => Some(SetRep::EnumOrInterval),
+                        Value::Seq(
+                            _,
+                            warpspec_tlc_value::Dom::Tuple | warpspec_tlc_value::Dom::Interval,
+                        )
+                        | Value::Fun(
+                            _,
+                            warpspec_tlc_value::Dom::Tuple | warpspec_tlc_value::Dom::Interval,
+                        ) => Some(SetRep::Interval),
+                        Value::Seq(_, _) | Value::Fun(_, _) => Some(SetRep::EnumOrInterval),
                         _ => None,
                     };
                 }
@@ -32005,13 +32325,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::At => {
                 let fr = lookup_frame(&env, "@")?;
                 match fr.b.value() {
-                    Bind::Val(v) => match v {
-                        V::Rec(..) | V::C(Value::Rec(..)) => SetRep::Enum,
-                        V::Seq(..) | V::Tup(..) | V::C(Value::Seq(..)) => SetRep::Interval,
-                        _ if fr.b.obligations().is_empty() => SetRep::EnumOrInterval,
-                        _ => return None,
-                    },
-                    Bind::Lazy(a, e, _) => return self.fn_dom_rep_at(cx, e, a, depth),
+                    Bind::Val(v) => val_dom_rep(v, fr.b.obligations().is_empty())?,
+                    Bind::Lazy(a, e, _) => {
+                        return self.fn_dom_rep_at_mode(cx, e, a, depth, settled_only);
+                    }
                     Bind::At(ExceptVal::Val(_)) if fr.b.obligations().is_empty() => {
                         SetRep::EnumOrInterval
                     }
@@ -32031,37 +32348,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Tuple(_) | Ast::Bin("\\o", ..) => SetRep::Interval,
             Ast::Record(_) => SetRep::Enum,
             Ast::Bin(":>" | "@@", ..) => SetRep::EnumOrInterval,
-            Ast::Except(base, _) => self.fn_dom_rep_at(cx, &env, base, depth)?,
+            Ast::Except(base, _) => self.fn_dom_rep_at_mode(cx, &env, base, depth, settled_only)?,
             Ast::FuncCons(bounds, _) => {
-                if bounds.iter().all(|b| {
-                    self.set_rep_at(cx, &env, &b.set, depth)
+                if bounds.len() == 1 && bounds[0].names.len() == 1 && !bounds[0].tuple {
+                    self.set_rep_at_mode(cx, &env, &bounds[0].set, depth, settled_only)?
+                } else if bounds.iter().all(|b| {
+                    self.set_rep_at_mode(cx, &env, &b.set, depth, settled_only)
                         .is_some_and(SetRep::reducible)
                 }) {
                     SetRep::EnumOrInterval
-                } else if bounds.len() == 1 && bounds[0].names.len() == 1 && !bounds[0].tuple {
-                    self.set_rep_at(cx, &env, &bounds[0].set, depth)?
                 } else {
                     SetRep::Lazy
                 }
             }
             Ast::If(_, a, b) => self
-                .fn_dom_rep_at(cx, &env, a, depth)?
-                .join(self.fn_dom_rep_at(cx, &env, b, depth)?)?,
+                .fn_dom_rep_at_mode(cx, &env, a, depth, settled_only)?
+                .join(self.fn_dom_rep_at_mode(cx, &env, b, depth, settled_only)?)?,
             Ast::Let(defs, body) => {
                 let e2 = self.bind_let(&env, defs);
-                return self.fn_dom_rep_at(cx, &e2, body, depth);
+                return self.fn_dom_rep_at_mode(cx, &e2, body, depth, settled_only);
             }
             Ast::Case(arms, other) => {
                 let mut out: Option<SetRep> = None;
                 for (_, body) in arms {
-                    let r = self.fn_dom_rep_at(cx, &env, body, depth)?;
+                    let r = self.fn_dom_rep_at_mode(cx, &env, body, depth, settled_only)?;
                     out = Some(match out {
                         Some(o) => o.join(r)?,
                         None => r,
                     });
                 }
                 if let Some(o) = other {
-                    let r = self.fn_dom_rep_at(cx, &env, o, depth)?;
+                    let r = self.fn_dom_rep_at_mode(cx, &env, o, depth, settled_only)?;
                     out = Some(match out {
                         Some(prev) => prev.join(r)?,
                         None => r,
@@ -32071,13 +32388,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Apply(n, args) => {
                 if let Ok(Some((body, call_env))) = self.user_call(&env, n, args) {
-                    return self.fn_dom_rep_at(cx, &call_env, body, depth);
+                    return self.fn_dom_rep_at_mode(cx, &call_env, body, depth, settled_only);
                 }
-                if matches!(
-                    n.strip_prefix(STANDARD).unwrap_or(n),
-                    "Tail" | "Append" | "SubSeq" | "SelectSeq" | "SortSeq"
-                ) {
-                    SetRep::Interval
+                let plain = n.strip_prefix(STANDARD).unwrap_or(n);
+                if lookup(&env, n).is_none() && matches!(self.replaced(n), Replaced::Not) {
+                    match (plain, args.as_slice()) {
+                        ("Tail" | "Append" | "SubSeq" | "SelectSeq" | "SortSeq", _) => {
+                            SetRep::Interval
+                        }
+                        ("TLCEval", [inner]) => {
+                            return self.fn_dom_rep_at_mode(cx, &env, inner, depth, settled_only);
+                        }
+                        ("Print", [_, val]) => {
+                            return self.fn_dom_rep_at_mode(cx, &env, val, depth, settled_only);
+                        }
+                        _ => return None,
+                    }
                 } else {
                     return None;
                 }
@@ -32098,7 +32424,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// How TLC holds the set a cfg's `C = {...}` gives constant `C`, or a state variable's
     /// known set representation, reached from `s` through definitions without parameters
-    fn cfg_set_rep(&self, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
+    fn cfg_set_rep(
+        &self,
+        cx: Option<&Cx>,
+        env: &Env<'a>,
+        s: &'a Ast,
+        settled_only: bool,
+    ) -> Option<SetRep> {
         /// The most names followed
         const MAX_NAMES: usize = 32;
         let (mut s, mut env) = (s, env.clone());
@@ -32119,7 +32451,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Some(SetRep::Enum);
                 }
                 if self.vars.iter().any(|v| v == r) {
-                    return match self.var_set_rep(r) {
+                    let rep = if settled_only {
+                        if cx.is_some_and(|c| c.init) {
+                            return None;
+                        }
+                        self.var_set_reps.borrow().get(r)?.clone()
+                    } else {
+                        self.var_set_rep(r)
+                    };
+                    return match rep {
                         VarSetRep::Empty | VarSetRep::Enum => Some(SetRep::Enum),
                         VarSetRep::Interval => Some(SetRep::Interval),
                         VarSetRep::EnumOrInterval => Some(SetRep::EnumOrInterval),
