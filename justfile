@@ -30,6 +30,7 @@ gates base="origin/master":
     PYTHONPATH=scripts python3 -m unittest discover -s scripts
     workflows_changed=$(
       { git diff --name-only "{{base}}...HEAD" -- .github/workflows/ || true
+        git diff --cached --name-only -- .github/workflows/ || true
         git diff --name-only -- .github/workflows/ || true
         git ls-files --others --exclude-standard -- .github/workflows/ || true; } | sort -u
     )
@@ -45,17 +46,30 @@ gates base="origin/master":
       actionlint "${existing_workflows[@]}"
     fi
 
-# Run library unit tests for workspace crates and xtask touched vs base ref
+# Run library unit tests for touched crates and xtask vs base ref
 touched-crates base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
-    changed=$(git diff --name-only "{{base}}...HEAD"; git diff --name-only; git ls-files --others --exclude-standard)
+    changed=$(
+      git diff --name-only "{{base}}...HEAD"
+      git diff --cached --name-only
+      git diff --name-only
+      git ls-files --others --exclude-standard
+    )
     pkgs=()
     while IFS= read -r crate_dir; do
       [ -z "$crate_dir" ] && continue
       toml="${crate_dir}/Cargo.toml"
       [ -f "$toml" ] || continue
       name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
+      if [ "$name" = warpspec-host ]; then
+        cargo test --locked --manifest-path "$toml" --features dynamic,lean --lib
+        continue
+      fi
+      if [ "$name" = warpspec-kernels ]; then
+        echo "skipping excluded nightly GPU crate warpspec-kernels (build with cargo xtask build ptx)" >&2
+        continue
+      fi
       [ -n "$name" ] && pkgs+=("-p" "$name")
     done < <(printf '%s\n' "$changed" | sed -n 's|^\(crates/[^/]*\)/.*|\1|p' | sort -u)
     if [ "${#pkgs[@]}" -gt 0 ]; then
