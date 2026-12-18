@@ -5,8 +5,9 @@ The interpreter, Cranelift JIT, PTX compiler, and MSL and CUDA C++ emitters take
 this typed module as input. The Rust emitter is an output backend.
 
 Every backend takes a module only after `verify` or `verify_probe` checks it.
-`verify` returns a `VerifiedModule`, which a verdict can rest on: it keeps the
-checks on the states a CONSTRAINT or ACTION_CONSTRAINT discards whenever the
+`verify` returns a `VerifiedModule`, which a verdict can rest on: it keeps every
+active `INVARIANT` and `PROPERTY` check (refusing `dropped_checks`) as well as
+the checks on the states a CONSTRAINT or ACTION_CONSTRAINT discards whenever the
 model makes them. `verify_probe` returns a `ProbeModule` for a run that gives no
 verdict. Verification type-checks every function, refuses control flow a
 C-family backend cannot express, and writes the model's trace walks
@@ -20,7 +21,7 @@ and PTX emitters take only that type.
 Use `lower_cpu_module` to check CPU eligibility and `lower_module` to emit GPU
 code with its metadata. Both take a `VerifiedModule`. Use
 `lower_module_skipping_pruned_checks` with a `ProbeModule` only for a probe
-that gives no verdict.
+that gives no verdict (including probes that omit pruned-state or active checks).
 
 `wire` serializes the module, including liveness tables, arena seeds and trace
 decoders, without the trace walks. A reader rejects an incompatible IR version
