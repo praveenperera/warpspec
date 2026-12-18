@@ -72,8 +72,9 @@ impl Artifact {
         frame(ImagePurpose::Verdict, key, &body)
     }
 
-    /// The verdict artifact `encode` wrote stamped with `key`; an error for a probe's file, or
-    /// one of another format, CPU target or key, or one cut short or corrupted
+    /// The verdict artifact `encode` wrote stamped with `key`; an error for a probe's file, an
+    /// image without the checks on pruned states, or one of another format, CPU target or key,
+    /// or one cut short or corrupted
     ///
     /// # Safety
     ///
@@ -117,15 +118,21 @@ impl ProbeArtifact {
         frame(ImagePurpose::Probe, key, &body(self.probe.parts()))
     }
 
-    /// The probe `encode` wrote stamped with `key`; an error for a verdict model's file, or
-    /// one of another format, CPU target or key, or one cut short or corrupted
+    /// The probe `encode` wrote stamped with `key`; an error for a verdict model's file, an image
+    /// that calls the checker's runtime, or one of another format, CPU target or key, or one cut
+    /// short or corrupted
     ///
     /// # Safety
     ///
     /// As [`Artifact::decode`]'s
     pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
         let mut r = unframe(bytes, key, ImagePurpose::Probe)?;
-        let probe = ProbeImage::from_parts(parts(&mut r)?);
+        let parts = parts(&mut r)?;
+        // a probe performs no effect, as compiling it required of its module
+        if parts.meta.runtime {
+            return Err("a probe image that calls the checker's runtime".into());
+        }
+        let probe = ProbeImage::from_parts(parts);
         if !r.0.is_empty() {
             return Err("trailing bytes in the .wscode file".into());
         }
@@ -259,4 +266,53 @@ fn checksum(bytes: &[u8]) -> u64 {
     tail[..rest.len()].copy_from_slice(rest);
     h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(K);
     h ^ (h >> 29)
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_gen::fixtures::module;
+
+    use super::*;
+
+    /// `parts` written as a file of `purpose`, as a writer that skipped the compilers' checks would
+    fn forged(purpose: ImagePurpose, parts: &ImageParts) -> Vec<u8> {
+        let mut body = body(parts);
+        if purpose == ImagePurpose::Verdict {
+            // no liveness part
+            body.push(0);
+        }
+        frame(purpose, b"key", &body).expect("a host target")
+    }
+
+    #[test]
+    fn a_file_whose_image_its_purpose_never_compiles_is_refused() {
+        let intact = ModelImage::compile(&module("trace_diehard"), false)
+            .expect("compile")
+            .parts()
+            .clone();
+        assert!(!intact.meta.runtime && !intact.meta.pruned_checks);
+        let mut unpruned = intact.clone();
+        unpruned.meta.pruned_checks = true;
+        unpruned.meta.pruned_lowered = false;
+        let mut effects = intact.clone();
+        effects.meta.runtime = true;
+        // SAFETY: each file holds this build's encoding of an image it compiled, its metadata
+        // changed; none is loaded
+        unsafe {
+            assert!(Artifact::decode(&forged(ImagePurpose::Verdict, &intact), b"key").is_ok());
+            assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &intact), b"key").is_ok());
+            // a verdict keeps the checks on pruned states; a probe may leave them out
+            assert_eq!(
+                Artifact::decode(&forged(ImagePurpose::Verdict, &unpruned), b"key"),
+                Err("a verdict image without the checks on pruned states".into())
+            );
+            assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &unpruned), b"key").is_ok());
+            // a probe performs no effect; a verdict model may
+            assert_eq!(
+                ProbeArtifact::decode(&forged(ImagePurpose::Probe, &effects), b"key"),
+                Err("a probe image that calls the checker's runtime".into())
+            );
+            assert!(Artifact::decode(&forged(ImagePurpose::Verdict, &effects), b"key").is_ok());
+        }
+    }
 }

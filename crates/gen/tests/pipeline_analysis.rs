@@ -2516,24 +2516,34 @@ fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
 
 #[test]
 fn a_set_past_what_the_analysis_lists_declines_with_its_typed_limit() {
-    // TLC counts the 8,192 subsets and assigns 0 for ever; the analysis lists no more than
-    // the subsets of 12 members, an engine limit and never a TLC error
-    let tla = module(
-        "WideSubset",
-        "EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\n\
-         Next == x' = IF Cardinality(SUBSET (1 .. 13)) > 0 THEN 0 ELSE 1",
-    );
-    with_input(&tla, PLAIN, |input| match declined(input, &probe()) {
-        DeclineReason::ResourceLimit { expr, stop } => {
-            assert!(expr.is_some());
-            assert_eq!(
-                stop,
-                ResourceStop::TooLarge {
-                    what: "SUBSET of a set",
-                    size: 13
-                }
-            );
-        }
-        other => panic!("expected a resource limit, got {other:?}"),
-    });
+    // TLC counts each set and assigns 0 for ever; the analysis lists no more than 4,096
+    // members of a set and the subsets of 12, an engine limit and never a TLC error or a
+    // missing feature
+    let cases: [(&str, &str, u64); 5] = [
+        ("SUBSET (1 .. 13)", "SUBSET of a set", 13),
+        ("(1 .. 100) \\X (1 .. 100)", "a product of sets", 10_000),
+        ("[1 .. 5 -> 1 .. 6]", "a set of functions", 7_776),
+        ("[a : 1 .. 100, b : 1 .. 100]", "a set of records", 10_000),
+        (
+            "{i + j : i \\in 1 .. 100, j \\in 1 .. 100}",
+            "the contexts of a bound",
+            10_000,
+        ),
+    ];
+    for (set, what, size) in cases {
+        let tla = module(
+            "WideSet",
+            &format!(
+                "EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+                 Next == x' = IF Cardinality({set}) > 0 THEN 0 ELSE 1"
+            ),
+        );
+        with_input(&tla, PLAIN, |input| match declined(input, &probe()) {
+            DeclineReason::ResourceLimit { expr, stop } => {
+                assert!(expr.is_some(), "{set}");
+                assert_eq!(stop, ResourceStop::TooLarge { what, size }, "{set}");
+            }
+            other => panic!("{set}: expected a resource limit, got {other:?}"),
+        });
+    }
 }

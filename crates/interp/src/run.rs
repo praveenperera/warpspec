@@ -373,7 +373,7 @@ pub enum CompiledSeenStates<'run> {
 }
 
 /// Where a compiled search took its counts, which it states where it counts them, as
-/// [`warpspec_abi::StopCounts`] does: only counts taken at TLC's own stop point are TLC's
+/// [`warpspec_abi::finalization::StopCounts`] does: only counts taken at TLC's own stop point are TLC's
 /// totals, which the finalizers read through `TLCGet`
 #[derive(Clone, Debug)]
 pub enum CompiledCounts {

@@ -13,6 +13,8 @@ use warpspec_sema::hir::{ExprId, OpId, VarId};
 use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::error::ResourceStop;
 
+use super::lower::LowerError;
+
 pub use warpspec_sema::startup::{
     CheckKind, CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform,
 };
@@ -480,16 +482,28 @@ pub struct CompiledPackage {
 }
 
 impl CompiledPackage {
+    /// The package of `artifact`, compiled for `request`, whose states pack by `plan`; an
+    /// internal error for a module that calls the checker's runtime under a request that grants
+    /// no effects, which the passes before lowering decline
     pub(crate) fn new(
         artifact: CompiledArtifact,
         request: CompileRequest,
         plan: LayoutPlan,
-    ) -> Self {
-        CompiledPackage {
+    ) -> Result<Self, LowerError> {
+        let module = match &artifact {
+            CompiledArtifact::Verdict(m) => m.module(),
+            CompiledArtifact::Probe(m) => m.module(),
+        };
+        if module.meta.runtime && request.target().effects() == EffectGrant::Denied {
+            return Err(LowerError::Internal(
+                "the module calls the checker's runtime, and its request grants no effects".into(),
+            ));
+        }
+        Ok(CompiledPackage {
             artifact,
             request,
             plan,
-        }
+        })
     }
 
     /// The verified module
@@ -510,7 +524,65 @@ impl CompiledPackage {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeclineReason, EffectSummary, ExprClass, Width};
+    use warpspec_lir::verify;
+
+    use super::{
+        CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, DeclineReason,
+        EffectGrant, EffectSummary, ExprClass, LayoutPlan, LowerError, StateSchema, Width,
+    };
+    use crate::fixtures::module;
+
+    #[test]
+    fn a_package_holds_effects_only_where_its_request_grants_them() {
+        let plan = LayoutPlan {
+            schema: StateSchema {
+                vars: Vec::new(),
+                state_words: 0,
+                total_bits: Width::ZERO,
+                uses_intern: false,
+            },
+            view: None,
+            has_symmetry: false,
+            has_constraints: false,
+            has_action_constraints: false,
+            has_pruned_checks: false,
+            has_liveness: false,
+        };
+        let pure = module("trace_diehard");
+        assert!(!pure.meta.runtime);
+        let mut m = pure.clone().into_module();
+        m.meta.runtime = true;
+        let effects = verify(m).expect("verify");
+        let package = |m: &warpspec_lir::VerifiedModule, target| {
+            CompiledPackage::new(
+                CompiledArtifact::Verdict(m.clone()),
+                CompileRequest::verdict(target),
+                plan.clone(),
+            )
+        };
+        for target in [
+            CompileTarget::Cpu(EffectGrant::Denied),
+            CompileTarget::Gpu,
+            CompileTarget::Cpu(EffectGrant::Runtime),
+        ] {
+            assert!(package(&pure, target).is_ok(), "{target:?}");
+        }
+        for target in [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu] {
+            match package(&effects, target) {
+                Err(LowerError::Internal(why)) => assert_eq!(
+                    why,
+                    "the module calls the checker's runtime, and its request grants no effects"
+                ),
+                other => panic!("{target:?}: expected an internal error, got {other:?}"),
+            }
+        }
+        let granted =
+            package(&effects, CompileTarget::Cpu(EffectGrant::Runtime)).expect("a runtime grant");
+        assert_eq!(
+            granted.request().target(),
+            CompileTarget::Cpu(EffectGrant::Runtime)
+        );
+    }
 
     #[test]
     fn expr_class_join_is_monotone_and_identity_absorbs() {

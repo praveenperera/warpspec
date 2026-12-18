@@ -71,9 +71,13 @@ pub enum ProbeEnd {
 /// What [`count`] gives for a probe: states and depth, with no verdict
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeCounts {
+    /// Distinct states found
     pub distinct: u64,
+    /// States generated, repeats included
     pub generated: u64,
+    /// The depth of the deepest state found
     pub depth: u64,
+    /// How the probe ended
     pub end: ProbeEnd,
 }
 

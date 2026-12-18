@@ -256,3 +256,15 @@ fn a_verdict_file_is_refused_as_a_probe_and_a_changed_purpose_is_refused() {
     }
     assert_eq!(decode(&bytes, b"key").expect("intact"), a);
 }
+
+#[test]
+fn a_probe_module_that_calls_the_checkers_runtime_is_not_compiled() {
+    let mut m = probe("ewd998big_n2").into_module();
+    m.meta.runtime = true;
+    let effects = warpspec_lir::verify_probe(m).expect("verify");
+    let err = ProbeImage::compile(&effects).expect_err("a probe performs no effect");
+    assert_eq!(
+        err.to_string(),
+        "module: a probe performs no effect, and the model calls the checker's runtime"
+    );
+}

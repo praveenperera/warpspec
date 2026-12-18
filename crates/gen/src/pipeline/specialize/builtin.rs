@@ -72,10 +72,13 @@ impl<'a> Spec<'a> {
                 let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) else {
                     return unsupported("an interval with bounds known only at run time");
                 };
-                let n = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
-                if n > super::MAX_UNROLL {
-                    return super::too_large("an interval", Some(n), id);
-                }
+                // an empty interval has no members; a length past usize is past the cap too
+                let len = (i64::from(hi) - i64::from(lo) + 1).max(0);
+                let n = match usize::try_from(len) {
+                    Ok(n) if n <= super::MAX_UNROLL => n,
+                    Ok(n) => return super::too_large("an interval", Some(n), id),
+                    Err(_) => return super::too_large("an interval", None, id),
+                };
                 self.set_budget(n)?;
                 let xs = (lo..=hi).map(|i| self.tree.int(i)).collect();
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)

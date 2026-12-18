@@ -164,7 +164,7 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
         ModelPurpose::VerdictReady => CompiledArtifact::Verdict(verify(m).map_err(malformed)?),
         ModelPurpose::Probe => CompiledArtifact::Probe(verify_probe(m).map_err(malformed)?),
     };
-    Ok(CompiledPackage::new(artifact, request, layout.clone()))
+    CompiledPackage::new(artifact, request, layout.clone())
 }
 
 /// Checks the layout contract on `schema`: every variable inside the state and apart from

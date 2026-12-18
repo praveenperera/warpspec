@@ -60,6 +60,18 @@ pub(crate) fn gap<T>(at: &Expr, why: impl Into<String>) -> R<T> {
     })
 }
 
+/// A value past what the analysis lists, such as a set of more than [`MEMBER_LIMIT`]
+/// members: an engine limit, so it stops on a typed resource limit, never a missing feature
+pub(crate) fn too_large<T>(at: &Expr, what: &'static str, size: usize) -> R<T> {
+    Err(Halt::Resource {
+        expr: at.id(),
+        stop: ResourceStop::TooLarge {
+            what,
+            size: u64::try_from(size).unwrap_or(u64::MAX),
+        },
+    })
+}
+
 pub(crate) fn identity<T>(at: &Expr, why: impl Into<String>) -> R<T> {
     Err(Halt::Identity {
         expr: at.id(),
@@ -1676,13 +1688,7 @@ impl<'a> Kit<'a> {
                 if let Node::Set(ms) = x.node()
                     && ms.len() > 12
                 {
-                    return Err(Halt::Resource {
-                        expr: at.id(),
-                        stop: ResourceStop::TooLarge {
-                            what: "SUBSET of a set",
-                            size: ms.len() as u64,
-                        },
-                    });
+                    return too_large(at, "SUBSET of a set", ms.len());
                 }
                 self.lazy_canon(at, ops::subset(self.tree, x), cx)
             }
@@ -1787,7 +1793,7 @@ impl<'a> Kit<'a> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         if members.len() > MEMBER_LIMIT {
-            return gap(at, format!("a set of more than {MEMBER_LIMIT} members"));
+            return too_large(at, "a set", members.len());
         }
         self.canon(at, ops::set(self.tree, members), cx)
     }
@@ -1810,7 +1816,7 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => return gap(at, LAZY_OPERAND),
             };
             if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-                return gap(at, format!("a product of more than {MEMBER_LIMIT} tuples"));
+                return too_large(at, "a product of sets", rows.len().saturating_mul(ms.len()));
             }
             rows = rows
                 .into_iter()
@@ -1848,7 +1854,7 @@ impl<'a> Kit<'a> {
         };
         let count = (rng.len() as f64).powi(dom.len() as i32);
         if count > MEMBER_LIMIT as f64 {
-            return gap(at, format!("a set of more than {MEMBER_LIMIT} functions"));
+            return too_large(at, "a set of functions", count as usize);
         }
         let mut graphs: Vec<Vec<(CanonValue, CanonValue)>> = vec![Vec::new()];
         for k in dom {
@@ -2228,7 +2234,7 @@ impl<'a> Kit<'a> {
                 return gap(at, LAZY_OPERAND);
             };
             if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-                return gap(at, format!("a set of more than {MEMBER_LIMIT} records"));
+                return too_large(at, "a set of records", rows.len().saturating_mul(ms.len()));
             }
             let n = self.field_name(at, name)?;
             rows = rows

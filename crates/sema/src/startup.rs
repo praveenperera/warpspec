@@ -124,7 +124,9 @@ impl CompileTarget {
 /// Where a probe runs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProbePlatform {
+    /// The CPU
     Cpu,
+    /// A GPU
     Gpu,
 }
 
@@ -214,6 +216,7 @@ pub enum CapturedBinding {
 /// slot where a local's depth and index address it
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapturedScope {
+    /// Each frame's bindings by slot index, the innermost frame first
     pub frames: Vec<Vec<CapturedBinding>>,
 }
 
@@ -221,8 +224,11 @@ pub struct CapturedScope {
 /// it was resolved in
 #[derive(Clone, Debug)]
 pub struct ActiveCheck<'s> {
+    /// The config entry or definition the check comes from, as reports name it
     pub source: CheckSource,
+    /// The check's resolved expression
     pub expr: &'s Expr,
+    /// The scope the expression was resolved in
     pub scope: CapturedScope,
 }
 
@@ -230,9 +236,13 @@ pub struct ActiveCheck<'s> {
 /// a check's place in its set is its order
 #[derive(Clone, Debug, Default)]
 pub struct ActiveChecks<'s> {
+    /// State predicates checked on every state found, kept or discarded
     pub invariants: Vec<ActiveCheck<'s>>,
+    /// PROPERTY conjuncts TLC checks on the initial states alone
     pub init: Vec<ActiveCheck<'s>>,
+    /// PROPERTY conjuncts TLC checks on every step, as action properties
     pub action: Vec<ActiveCheck<'s>>,
+    /// PROPERTY conjuncts the liveness pass checks
     pub temporal: Vec<ActiveCheck<'s>>,
 }
 
@@ -277,9 +287,12 @@ pub enum ActionArgs {
 pub struct StartupAction<'s> {
     /// The operator's name
     pub name: String,
+    /// The arguments a trace lists with the name
     pub args: ActionArgs,
     /// The action's index in the ordered split
     pub split: u64,
+    /// The action's predicate over the current and next state
     pub expr: &'s Expr,
+    /// The scope the predicate was resolved in
     pub scope: CapturedScope,
 }
