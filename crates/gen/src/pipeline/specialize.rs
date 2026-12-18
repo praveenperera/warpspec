@@ -46,9 +46,8 @@ use super::core_ir::{
     Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
     Stmt, needs_runtime,
 };
-use super::types::{
-    Analysis, CompileOptions, CoreVal, DeclineReason, FaultSiteId, LayoutPlan, Sort,
-};
+use super::schema::Layout;
+use super::types::{Analysis, CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort};
 
 pub use env::Env;
 
@@ -60,36 +59,60 @@ const MAX_UNFOLD: u32 = 256;
 /// quantifier, filter or map over it
 const MAX_UNROLL: usize = 4096;
 
-/// Specializes the check `input` describes into a region program, or declines it
+/// A check specialized for its layout: the region program and the layout it was written for,
+/// which only [`specialize`] pairs and [`verify_core`](super::core_ir::verify_core) checks
+pub struct Specialized<'i, 's> {
+    layout: Layout<'i, 's>,
+    program: CoreProgram,
+}
+
+impl<'i, 's> Specialized<'i, 's> {
+    /// The layout the program was specialized for
+    pub fn layout(&self) -> &Layout<'i, 's> {
+        &self.layout
+    }
+
+    /// The region program
+    pub fn program(&self) -> &CoreProgram {
+        &self.program
+    }
+
+    /// The layout and the program, for the verifier
+    pub(crate) fn into_parts(self) -> (Layout<'i, 's>, CoreProgram) {
+        (self.layout, self.program)
+    }
+}
+
+/// Specializes the check `layout` was solved and laid out for into a region program, or
+/// declines it
 ///
-/// `layout` gives the sort of each state variable, which a read of it carries; `analysis` and
-/// `opts` gate what may be compiled (effects, GPU targets). The program still has to pass
-/// [`verify_core`](super::core_ir::verify_core) before lowering
-pub fn specialize(
-    input: &CompilerInput<'_>,
-    analysis: &Analysis,
-    layout: &LayoutPlan,
-    opts: &CompileOptions,
-) -> Result<CoreProgram, DeclineReason> {
+/// The layout gives the sort of each state variable, which a read of it carries; its solve's
+/// classes and the input's request gate what may be compiled (effects, GPU targets). The
+/// program still has to pass [`verify_core`](super::core_ir::verify_core) before lowering
+pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>, DeclineReason> {
+    let input = layout.input();
+    let analysis = layout.solved().analysis();
+    let plan = layout.plan();
+    let target = input.request.target;
     let vars = input.program.vars.len();
-    if layout.schema.vars.len() != vars {
+    if plan.schema.vars.len() != vars {
         return Err(DeclineReason::LayoutLimit {
             var: None,
             why: format!(
                 "the layout places {} variables, the program declares {vars}",
-                layout.schema.vars.len()
+                plan.schema.vars.len()
             ),
         });
     }
-    if (analysis.uses_runtime_effects && !opts.allow_effects)
-        || (opts.gpu_target && !analysis.gpu_eligible)
+    if (analysis.uses_runtime_effects && target.effects() == EffectGrant::Denied)
+        || (target.is_gpu() && !analysis.gpu_eligible)
     {
         return Err(DeclineReason::UnsupportedEffect {
             op: None,
             why: "the search performs effects this target does not allow".into(),
         });
     }
-    let mut s = Spec::new(input, analysis, layout, opts);
+    let mut s = Spec::new(input, analysis, plan);
     let init = s.init()?;
     let next = s.next()?;
     let invariants = s.invariants()?;
@@ -110,7 +133,7 @@ pub fn specialize(
             why: "an Init that reads a register, with effects the run replays".into(),
         });
     }
-    Ok(program)
+    Ok(Specialized { layout, program })
 }
 
 /// The regions a walk that certainly fails ends with: a raise, or a choice known only at run
@@ -261,7 +284,8 @@ pub(crate) struct Spec<'a> {
     analysis: &'a Analysis,
     tree: &'a Tree,
     layout: &'a LayoutPlan,
-    opts: &'a CompileOptions,
+    /// The effects the target grants, from the input's request
+    effects: EffectGrant,
     b: CoreBuilder,
     /// The check stage faults are raised in now
     stage: FaultStage,
@@ -287,18 +311,13 @@ pub(crate) struct Spec<'a> {
 }
 
 impl<'a> Spec<'a> {
-    fn new(
-        input: &'a CompilerInput<'a>,
-        analysis: &'a Analysis,
-        layout: &'a LayoutPlan,
-        opts: &'a CompileOptions,
-    ) -> Self {
+    fn new(input: &'a CompilerInput<'a>, analysis: &'a Analysis, layout: &'a LayoutPlan) -> Self {
         Spec {
             input,
             analysis,
             tree: &input.startup.tree,
             layout,
-            opts,
+            effects: input.request.target.effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
             phase: EffectPhase::Init,

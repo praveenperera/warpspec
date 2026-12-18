@@ -23,7 +23,7 @@ use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, EffectGrant};
 
 impl<'a> Spec<'a> {
     pub(super) fn builtin(
@@ -236,7 +236,7 @@ impl<'a> Spec<'a> {
 
     /// Writes an ordered effect where the walk stands
     fn effect(&mut self, effect: Effect) -> R<()> {
-        if !self.opts.allow_effects || self.opts.gpu_target {
+        if self.effects == EffectGrant::Denied {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "an effect on a target that allows none".into(),
@@ -325,7 +325,7 @@ impl<'a> Spec<'a> {
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
             }));
         }
-        if !self.opts.allow_effects || self.opts.gpu_target {
+        if self.effects == EffectGrant::Denied {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "a register read on a target that allows no effects".into(),

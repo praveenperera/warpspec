@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use warpspec_sema::startup::{
-    CanonStartup, CheckerOptions, CompilerInput, StartupOutput, StartupRegister,
+    CanonStartup, CheckerOptions, CompileRequest, CompilerInput, StartupOutput, StartupRegister,
 };
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
@@ -23,6 +23,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Draws, Machine, Register};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
+use crate::startup::{FrozenChecks, Started, program_exprs};
 use crate::value::{self, Budget, Value, visit_lazy_values};
 
 /// Why startup's state cannot leave the machine that computed it, so nothing but that machine
@@ -42,6 +43,10 @@ pub enum CompileDecline {
     CacheFilled,
     /// Startup drew random values, which a fresh evaluator cannot draw again
     StartupDraws,
+    /// Startup could not split Next into its actions
+    ActionSplit,
+    /// An active check or action names an expression the frozen program does not hold
+    UnresolvedCheck,
 }
 
 impl std::fmt::Display for CompileDecline {
@@ -62,6 +67,10 @@ impl std::fmt::Display for CompileDecline {
                 "startup filled TLCExt!TLCCache, whose entries live in one machine"
             }
             Self::StartupDraws => "startup drew random values a fresh evaluator cannot repeat",
+            Self::ActionSplit => "startup could not split Next into its actions",
+            Self::UnresolvedCheck => {
+                "an active check or action names an expression the frozen program does not hold"
+            }
         })
     }
 }
@@ -318,21 +327,21 @@ impl FrozenSemanticStore {
 
     /// Projects startup's frozen values across the `Value::to_canon` seam into a single
     /// [`Tree`] ranked in TLC's intern order, keeping per-slot admission results so unused
-    /// identity-sensitive values do not decline the whole run
-    fn canonicalize(&self) -> CanonStartup {
+    /// identity-sensitive values do not decline the whole run, and hands `also` the same
+    /// admission for the encoded values it reads
+    fn canonicalize<T>(
+        &self,
+        also: impl FnOnce(&dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>) -> T,
+    ) -> (CanonStartup, T) {
         let interner = Interner::with_order(self.names.iter().cloned());
         let atoms: Vec<Atom> = self.names.iter().map(|n| interner.atom(n)).collect();
         let tree = Tree::new(NameTable::new(self.names.iter().map(String::as_str)));
-        let admit = |range: &Range<usize>| -> Result<CanonValue, AdmissionError> {
-            let v = decode_value(
-                &self.buf[range.clone()],
-                &atoms,
-                &interner,
-                Budget::OUTSIDE_EVAL,
-            )
-            .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
+        let admit_bytes = |bytes: &[u8]| -> Result<CanonValue, AdmissionError> {
+            let v = decode_value(bytes, &atoms, &interner, Budget::OUTSIDE_EVAL)
+                .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
             v.to_canon(&interner, &tree, Budget::OUTSIDE_EVAL)
         };
+        let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
         let cfg = self.cfg.iter().map(admit).collect();
         let memos = self.memos.iter().map(|r| r.as_ref().map(admit)).collect();
         let rec_doms = self
@@ -345,14 +354,16 @@ impl FrozenSemanticStore {
             .iter()
             .map(|(k, r)| (k.clone(), admit(r)))
             .collect();
-        CanonStartup {
+        let also = also(&admit_bytes);
+        let startup = CanonStartup {
             tree,
             cfg,
             memos,
             rec_doms,
             registers,
             had_effects: self.had_effects,
-        }
+        };
+        (startup, also)
     }
 }
 
@@ -362,6 +373,8 @@ impl FrozenSemanticStore {
 pub struct StartupSnapshot {
     program: Arc<FrozenProgram>,
     store: FrozenSemanticStore,
+    /// The checks startup made active and Next's actions, as the check resolved them
+    checks: FrozenChecks,
     config: CheckerOptions,
     output: StartupOutput,
 }
@@ -373,13 +386,19 @@ const _: () = {
 };
 
 impl StartupSnapshot {
-    /// The snapshot of `m` once its startup ended, which noted `notes`
-    pub(crate) fn freeze(m: &Machine<'_>, notes: Vec<String>) -> Result<Self, CompileDecline> {
+    /// The snapshot of `m` once its startup ended with `started`, which noted `notes`
+    pub(crate) fn freeze(
+        m: &Machine<'_>,
+        started: &Started<'_>,
+        notes: Vec<String>,
+    ) -> Result<Self, CompileDecline> {
         let prog = m.prog;
         let store = FrozenSemanticStore::freeze(m)?;
+        let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         Ok(StartupSnapshot {
             program: Arc::clone(prog.frozen()),
             store,
+            checks,
             config: CheckerOptions {
                 workers: prog.workers,
                 fp: prog.fp,
@@ -409,21 +428,32 @@ impl StartupSnapshot {
         &self.config
     }
 
-    /// What a compiler reads of this startup, declined where startup did what a compiled run
-    /// cannot start from
-    pub fn compiler_input(&self) -> Result<CompilerInput<'_>, CompileDecline> {
+    /// What a compiler reads of this startup for `request`, declined where startup did what a
+    /// compiled run cannot start from
+    pub fn compiler_input(
+        &self,
+        request: CompileRequest,
+    ) -> Result<CompilerInput<'_>, CompileDecline> {
         match self.store.draws {
             Draws::Startup => return Err(CompileDecline::StartupDraws),
             Draws::None | Draws::Other => {}
         }
+        let exprs = program_exprs(&self.program);
+        let (startup, thawed) = self
+            .store
+            .canonicalize(|admit| self.checks.thaw(&exprs, admit));
+        let (checks, actions) = thawed?;
         Ok(CompilerInput {
             program: &self.program.hir,
             plan: &self.program.plan,
             names: self.store.names(),
             made_models: &self.store.made_models,
-            startup: self.store.canonicalize(),
+            startup,
             config: &self.config,
             output: &self.output,
+            checks,
+            actions,
+            request,
         })
     }
 }

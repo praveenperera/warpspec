@@ -1167,6 +1167,26 @@ pub struct Meta {
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
     #[serde(default)]
     pub optimized: bool,
+    /// The state layout a counterexample trace decodes this module's states by, for a verdict
+    /// module lowered with one: the Rust runner pairs the module with that layout only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutId>,
+}
+
+/// The identity of a state layout: a SHA-256 of the layout as `warpspec_trace` serializes it,
+/// so two layouts of the same width, from another spec or another run of the same spec, never
+/// pass for each other
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LayoutId([u8; 32]);
+
+#[cfg(feature = "runner")]
+impl LayoutId {
+    /// The identity of `layout`
+    pub fn of(layout: &warpspec_trace::Layout) -> Self {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(layout).expect("a state layout serializes");
+        Self(Sha256::digest(bytes).into())
+    }
 }
 
 impl Meta {

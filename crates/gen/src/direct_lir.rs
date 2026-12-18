@@ -21,7 +21,7 @@ use warpspec_lir::{
         BlockBuilder, BuildError, BuildResult as R, ModuleBuilder, StagedArg as Arg, StagedLocal,
         StagedVal as Val, TypedVal, abi as packed, state,
     },
-    ir::{Int, Intern, Module, Pass, Ty},
+    ir::{Int, Intern, LayoutId, Module, Pass, Ty},
 };
 
 /// A staged construct that cannot yet be represented by the direct backend
@@ -65,8 +65,19 @@ pub fn lower_skipping_pruned_checks(m: &Model) -> Result<ProbeModule, DirectLowe
 
 /// Build a verdict module with discarded-state checks and trace decoders
 pub fn lower(m: &Model) -> Result<VerifiedModule, DirectLowerUnsupported> {
-    let module = build(m, Pruned::Keep).map_err(|e| DirectLowerUnsupported(e.to_string()))?;
-    warpspec_lir::verify(module).map_err(|e| DirectLowerUnsupported(e.to_string()))
+    lower_described(m).map(|(module, _)| module)
+}
+
+/// [`lower`] with the state layout a trace decodes the module's states by, or why none
+/// describes them: the module names the layout's identity, so no other layout decodes it
+fn lower_described(
+    m: &Model,
+) -> Result<(VerifiedModule, Result<warpspec_trace::Layout, String>), DirectLowerUnsupported> {
+    let mut module = build(m, Pruned::Keep).map_err(|e| DirectLowerUnsupported(e.to_string()))?;
+    let layout = crate::layout::describe(m);
+    module.meta.layout = layout.as_ref().ok().map(LayoutId::of);
+    let module = warpspec_lir::verify(module).map_err(|e| DirectLowerUnsupported(e.to_string()))?;
+    Ok((module, layout))
 }
 /// The generated model file a Rust runner compiles and `--out` writes, with the verdict module
 /// it was emitted from and the state layout its `trace` module decodes states by
@@ -93,9 +104,9 @@ impl std::error::Error for RustRefused {}
 /// The generated model file of `m`, lowered once as a verdict module and emitted by
 /// `warpspec_lir::rust_emit`, the one Rust emitter every compiled backend shares
 pub fn rust_model(m: &Model, r: &crate::Report) -> Result<RustModel, RustRefused> {
-    let module = lower(m).map_err(|e| RustRefused(e.0))?;
-    let layout = crate::layout::describe(m)
-        .map_err(|e| RustRefused(format!("the state layout cannot be described: {e}")))?;
+    let (module, layout) = lower_described(m).map_err(|e| RustRefused(e.0))?;
+    let layout =
+        layout.map_err(|e| RustRefused(format!("the state layout cannot be described: {e}")))?;
     let header = header(m, r);
     let src = warpspec_lir::RunnerSource {
         header: &header,

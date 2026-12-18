@@ -10,7 +10,10 @@ use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
 use warpspec_lir::traced::{Event, TraceWalk};
-use warpspec_lir::{ProbeModule, RustOptions, emit_rust, emit_rust_with, verify, verify_probe};
+use warpspec_lir::{
+    ProbeModule, RunnerSource, RustOptions, VerifiedModule, emit_runner, emit_rust, emit_rust_with,
+    verify, verify_probe,
+};
 
 /// `m` verified, as the emitter takes it
 fn verified(m: Module) -> ProbeModule {
@@ -2077,4 +2080,70 @@ fn main() {{
     assert_eq!(checked, "[0]: 1 1 []\n[1]: 1 0 []\n[2]: 1 0 [1]\n");
     assert_eq!(skipped, "[0]: 1 1 []\n[1]: 1 0 []\n[2]: 1 1 []\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_runner_decodes_states_only_by_the_layout_its_module_was_lowered_with() {
+    // two runs of one spec whose constants name other model values, and two specs, each pair
+    // as wide
+    let runs = ["{a, b}", "{c, d}"].map(|p| {
+        swapped_run(
+            "---- MODULE Swap ----\nCONSTANT P\nVARIABLE x\nInit == x \\in P\nNext == \\E p \\in P : x' = p\n====\n",
+            &format!("CONSTANT P = {p}\nINIT Init\nNEXT Next\n"),
+        )
+    });
+    let specs = [rust_model("cardinality_fault"), rust_model("fork_fault")];
+    let header: Vec<String> = Vec::new();
+    let emit = |module: &VerifiedModule, layout| {
+        emit_runner(
+            module,
+            &RunnerSource {
+                header: &header,
+                layout,
+            },
+        )
+    };
+    for [a, b] in [&runs, &specs] {
+        assert_eq!(a.layout.words(), b.layout.words());
+        assert_ne!(a.layout, b.layout);
+        for (own, other) in [(a, b), (b, a)] {
+            let emitted = emit(&own.module, &own.layout).expect("the module's own layout");
+            // the file `--out` writes is the same code under its doc header
+            assert!(own.src.ends_with(&emitted.code));
+            assert!(emit(&own.module, &other.layout).is_err());
+        }
+    }
+}
+
+/// The generated model file of the module `tla` checked under `cfg`, with its verdict
+/// module and state layout
+fn swapped_run(tla: &str, cfg: &str) -> warpspec_gen::direct_lir::RustModel {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_swapped_run_{}_{:016x}",
+        std::process::id(),
+        cfg.bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b))
+                .wrapping_mul(0x100_0000_01b3))
+    ));
+    std::fs::create_dir_all(&dir).expect("a spec directory");
+    let (spec, conf) = (dir.join("Swap.tla"), dir.join("Swap.cfg"));
+    std::fs::write(&spec, tla).expect("write the spec");
+    std::fs::write(&conf, cfg).expect("write the cfg");
+    let out = dir.join("out.rs");
+    let staged = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            // the generator recurses as deep as the spec's expressions
+            .stack_size(1 << 28)
+            .spawn_scoped(s, || {
+                let args = [PathBuf::from("gen"), spec, conf, out];
+                let (model, report) =
+                    warpspec_gen::direct_lir::stage_model(args).expect("the spec stages");
+                warpspec_gen::direct_lir::rust_model(&model, &report).expect("a Rust model")
+            })
+            .expect("a generator thread")
+            .join()
+            .expect("the generator finishes")
+    });
+    std::fs::remove_dir_all(&dir).expect("remove the spec directory");
+    staged
 }

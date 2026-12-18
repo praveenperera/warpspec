@@ -453,7 +453,7 @@ fn begin<'run, C: RunGrant, T>(
     };
     // what TLC computes once at startup is done; the snapshot is what it left
     m.enter_stage(Stage::Search);
-    let snapshot = StartupSnapshot::freeze(&m, notes.clone()).map(Arc::new);
+    let snapshot = StartupSnapshot::freeze(&m, &started, notes.clone()).map(Arc::new);
     run(StartupOutcome::Ready(ReferenceMachine {
         identity: RunIdentity::new(),
         m: Box::new(m),

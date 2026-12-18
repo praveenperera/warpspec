@@ -14,7 +14,9 @@ use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
 
 use crate::pipeline::analysis::{Cover, Iv};
-use crate::pipeline::types::{Bounds, CompileOptions, DeclineReason, Sort, VarRepr, Width};
+use crate::pipeline::types::{
+    Bounds, CompileOptions, CompileTarget, DeclineReason, Sort, VarRepr, Width,
+};
 
 /// A sequence length or set cardinality no fact bounds
 pub const OPEN_LEN: u32 = u32::MAX;
@@ -319,11 +321,12 @@ pub(crate) fn repr_of(
     sort: &Sort,
     bounds: &Bounds,
     opts: &CompileOptions,
+    target: CompileTarget,
     tree: &Tree,
     var: Option<VarId>,
 ) -> Result<(VarRepr, Width), DeclineReason> {
     if dynamic(sort, bounds) {
-        if opts.gpu_target {
+        if target.is_gpu() {
             return Err(DeclineReason::LayoutLimit {
                 var,
                 why: "a value with no packed shape needs the CPU's interned arena".into(),
@@ -369,7 +372,7 @@ pub(crate) fn repr_of(
                 OPEN_LEN => opts.set_cap.unwrap_or(DEFAULT_SET_CAP),
                 n => n,
             };
-            let (er, ew) = repr_of(s, elem, opts, tree, var)?;
+            let (er, ew) = repr_of(s, elem, opts, target, tree, var)?;
             let len = Width::try_bits_for_count(u64::from(cap) + 1, var)?;
             let w = ew.try_mul(cap, var)?.try_add(len, var)?;
             Ok((
@@ -381,7 +384,7 @@ pub(crate) fn repr_of(
             ))
         }
         (Sort::Seq(s), Bounds::SeqLen { max_len, elem }) => {
-            let (er, ew) = repr_of(s, elem, opts, tree, var)?;
+            let (er, ew) = repr_of(s, elem, opts, target, tree, var)?;
             let max_len = match *max_len {
                 OPEN_LEN => open_seq_len(ew, opts),
                 n => n,
@@ -401,7 +404,7 @@ pub(crate) fn repr_of(
             let mut parts = Vec::with_capacity(ss.len());
             let mut w = Width::ZERO;
             for (s, b) in ss.iter().zip(bs) {
-                let (r, pw) = repr_of(s, b, opts, tree, var)?;
+                let (r, pw) = repr_of(s, b, opts, target, tree, var)?;
                 w = w.try_add(pw, var)?;
                 parts.push(r);
             }
@@ -411,7 +414,7 @@ pub(crate) fn repr_of(
             let mut parts = Vec::with_capacity(ss.len());
             let mut w = Width::ZERO;
             for ((name, s), (_, b)) in ss.iter().zip(bs) {
-                let (r, pw) = repr_of(s, b, opts, tree, var)?;
+                let (r, pw) = repr_of(s, b, opts, target, tree, var)?;
                 w = w.try_add(pw, var)?;
                 parts.push((name.clone(), r));
             }
@@ -419,7 +422,7 @@ pub(crate) fn repr_of(
         }
         (Sort::Function { range, .. }, Bounds::Tuple(bs)) => match bs.as_slice() {
             [Bounds::FiniteDomain(keys), rb] => {
-                let (rr, rw) = repr_of(range, rb, opts, tree, var)?;
+                let (rr, rw) = repr_of(range, rb, opts, target, tree, var)?;
                 let n = u32::try_from(keys.len()).map_err(|_| limit(var))?;
                 Ok((
                     VarRepr::Function {

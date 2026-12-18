@@ -49,7 +49,8 @@ use self::callgraph::{CallGraph, kept};
 pub(crate) use self::domain::{Cover, Iv};
 use self::transfer::{Halt, Summary};
 use crate::pipeline::types::{
-    Analysis, CompileOptions, DeclineReason, EffectSummary, ExprClass, ModelPurpose, RecursionKind,
+    Analysis, CheckKind, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ExprClass,
+    ModelPurpose, RecursionKind,
 };
 
 /// What the solve proved of one expression
@@ -72,6 +73,7 @@ pub enum Proof {
 /// covers without evaluating anything again
 pub struct Solved<'i, 's> {
     input: &'i CompilerInput<'s>,
+    opts: CompileOptions,
     analysis: Analysis,
     proofs: HashMap<ExprId, Summary>,
     generated: Vec<Option<Cover>>,
@@ -87,6 +89,11 @@ impl<'i, 's> Solved<'i, 's> {
     /// The input the check was solved for
     pub fn input(&self) -> &'i CompilerInput<'s> {
         self.input
+    }
+
+    /// The layout knobs the check was solved under
+    pub fn options(&self) -> &CompileOptions {
+        &self.opts
     }
 
     /// What the solve proved of the expression `id`
@@ -112,6 +119,26 @@ impl<'i, 's> Solved<'i, 's> {
     }
 }
 
+#[cfg(feature = "fixtures")]
+impl<'i, 's> Solved<'i, 's> {
+    /// A solved check of `input` a test states: the classes `analysis` gives, with no solve
+    /// behind them, so nothing is proven and no state is generated
+    pub(crate) fn from_parts(
+        input: &'i CompilerInput<'s>,
+        opts: CompileOptions,
+        analysis: Analysis,
+    ) -> Self {
+        Solved {
+            input,
+            opts,
+            analysis,
+            proofs: HashMap::new(),
+            generated: Vec::new(),
+            view: None,
+        }
+    }
+}
+
 impl fmt::Debug for Solved<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Solved")
@@ -124,17 +151,12 @@ impl fmt::Debug for Solved<'_, '_> {
 /// The solved check of `input`, or why the compiler declines it
 pub fn analyze<'i, 's>(
     input: &'i CompilerInput<'s>,
-    opts: &CompileOptions,
+    opts: CompileOptions,
 ) -> Result<Solved<'i, 's>, DeclineReason> {
     let plan = input.plan;
-    match opts.purpose {
-        ModelPurpose::VerdictReady => {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "a verdict-bearing compilation needs the checks startup made active, \
-                      which the compiler input does not carry"
-                    .into(),
-            });
-        }
+    match input.request.purpose {
+        ModelPurpose::VerdictReady => uncompiled_checks(input)?,
+        // a probe reports no verdict, so the checks it leaves out change no answer
         ModelPurpose::Probe => {}
     }
     let Some(init) = &plan.init else {
@@ -215,9 +237,10 @@ pub fn analyze<'i, 's>(
         .checked_exprs()
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
-    effects(input, &graph, &op_effects, reached, opts)?;
+    effects(input, &graph, &op_effects, reached)?;
     Ok(Solved {
         input,
+        opts,
         analysis: Analysis {
             op_classes,
             op_effects,
@@ -381,8 +404,9 @@ fn effects(
     graph: &CallGraph,
     op_effects: &[EffectSummary],
     reached: EffectSummary,
-    opts: &CompileOptions,
 ) -> Result<(), DeclineReason> {
+    let target = input.request.target;
+    let denied = target.effects() == EffectGrant::Denied;
     // the operator to name: the first reachable one whose own effects show the problem
     let owner = |bad: &dyn Fn(EffectSummary) -> bool| {
         input
@@ -392,7 +416,7 @@ fn effects(
             .find(|(id, _)| graph.reachable[id.index()] && bad(op_effects[id.index()]))
             .map(|(id, _)| id)
     };
-    if !input.plan.fairness.is_empty() && (opts.gpu_target || !opts.allow_effects) {
+    if !input.plan.fairness.is_empty() && denied {
         return Err(DeclineReason::UnsupportedEffect {
             op: None,
             why: "TLC evaluates the fairness conjuncts in its liveness pass, which the \
@@ -400,17 +424,54 @@ fn effects(
                 .into(),
         });
     }
-    if reached.any() && opts.gpu_target {
+    if reached.any() && target.is_gpu() {
         return Err(DeclineReason::UnsupportedEffect {
             op: owner(&|e: EffectSummary| e.any()),
             why: "a GPU target performs no print, register or random effect".into(),
         });
     }
-    if reached.any() && !opts.allow_effects {
+    if reached.any() && denied {
         return Err(DeclineReason::UnsupportedEffect {
             op: owner(&|e: EffectSummary| e.any()),
             why: "the compilation is granted no effects".into(),
         });
     }
     Ok(())
+}
+
+/// Declines a verdict-bearing compile of a check with an active check the compiled search does
+/// not make yet: a `[]P` a PROPERTY promotes to an invariant, a PROPERTY on the initial states
+/// or on every transition, or a temporal PROPERTY. The compiled search checks the plan's
+/// INVARIANTs, so the active invariants must be exactly those, in order, each resolved with no
+/// captured scope. A verdict without one of them could differ from TLC's, so the check runs
+/// where every active check is made
+fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
+    let checks = &input.checks;
+    let compiled = &input.plan.invariants;
+    let unmatched = (checks.invariants.iter().enumerate()).find(|(at, active)| {
+        compiled.get(*at).is_none_or(|(name, expr)| {
+            active.source.name != *name
+                || active.expr.id() != expr.id()
+                || !active.scope.frames.is_empty()
+        })
+    });
+    if let Some((_, active)) = unmatched {
+        return Err(DeclineReason::UncompiledCheck {
+            kind: CheckKind::Invariant,
+            name: active.source.name.clone(),
+        });
+    }
+    if let Some((name, _)) = compiled.get(checks.invariants.len()) {
+        return Err(DeclineReason::UncompiledCheck {
+            kind: CheckKind::Invariant,
+            name: name.clone(),
+        });
+    }
+    match checks.all().find(|(kind, _)| *kind != CheckKind::Invariant) {
+        Some((kind, check)) => Err(DeclineReason::UncompiledCheck {
+            kind,
+            name: check.source.name.clone(),
+        }),
+        None => Ok(()),
+    }
 }

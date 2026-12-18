@@ -48,7 +48,8 @@ use super::core_ir::{
     CoreProgram, Effect, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
 };
 use super::types::{
-    CompileOptions, CompiledArtifact, DeclineReason, LayoutPlan, ModelPurpose, StateSchema, VarRepr,
+    CompiledArtifact, CompiledPackage, DeclineReason, LayoutPlan, ModelPurpose, StateSchema,
+    VarRepr,
 };
 
 fn unsupported(why: impl Into<String>) -> DeclineReason {
@@ -66,14 +67,12 @@ const U32: Ty = Ty::Int(Int::U32);
 /// read as a pass
 const WRONG_REBUILD: u32 = warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW;
 
-/// Lowers `core` into a verified LIR module for `opts.purpose`, declines it, or reports a
-/// defect in the compiler
-pub fn lower(
-    core: &VerifiedCore,
-    input: &CompilerInput<'_>,
-    layout: &LayoutPlan,
-    opts: &CompileOptions,
-) -> Result<CompiledArtifact, LowerError> {
+/// Lowers `core` into a verified LIR module for the purpose its input requests, declines it,
+/// or reports a defect in the compiler
+pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> {
+    let input = core.layout().input();
+    let request = input.request;
+    let layout = core.layout().plan();
     let program = core.program();
     if layout.has_symmetry || input.plan.symmetry.is_some() {
         return Err(unsupported("SYMMETRY").into());
@@ -134,7 +133,7 @@ pub fn lower(
         }
         .into());
     }
-    let rt = runtime_plan(program, input, &init, core.effect_cuts())?;
+    let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     let unchecked = program.invariants.is_empty() || !any_pruned;
     let l = Lowering {
@@ -150,7 +149,7 @@ pub fn lower(
     }
     let pruned = if unchecked {
         PrunedChecks::None
-    } else if opts.purpose == ModelPurpose::VerdictReady {
+    } else if request.purpose == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
             init: initial_pruned(&l, program, &init, words)?,
         }
@@ -161,10 +160,11 @@ pub fn lower(
     let malformed = |e: warpspec_lir::VerifyError| {
         LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };
-    Ok(match opts.purpose {
+    let artifact = match request.purpose {
         ModelPurpose::VerdictReady => CompiledArtifact::Verdict(verify(m).map_err(malformed)?),
         ModelPurpose::Probe => CompiledArtifact::Probe(verify_probe(m).map_err(malformed)?),
-    })
+    };
+    Ok(CompiledPackage::new(artifact, request, layout.clone()))
 }
 
 /// Checks the layout contract on `schema`: every variable inside the state and apart from

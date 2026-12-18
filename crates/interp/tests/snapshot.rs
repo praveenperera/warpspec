@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use warpspec_interp::{
-    CapturedInputs, CompileDecline, FinalReport, Limits, NoEffects, Options, Postconditions,
-    Recorded, RunConfig, RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict,
-    startup,
+    CapturedInputs, CompileDecline, CompileRequest, FinalReport, Limits, NoEffects, Options,
+    Postconditions, Recorded, RunConfig, RunGrant, StartupOutcome, StartupReport, StartupSnapshot,
+    Stop, Verdict, startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----
@@ -82,10 +82,10 @@ fn run<C: RunGrant + Send>(
                     .snapshot()
                     .map(|s| (s.variables().to_vec(), s.output().prints.clone()))
                     .map_err(Clone::clone);
-                let compiler = ready
-                    .snapshot()
-                    .map_err(Clone::clone)
-                    .and_then(|s| s.compiler_input().map(|c| c.names.len()));
+                let compiler = ready.snapshot().map_err(Clone::clone).and_then(|s| {
+                    s.compiler_input(CompileRequest::probe())
+                        .map(|c| c.names.len())
+                });
                 let (searched, exit) = ready.search()?;
                 let report = Box::new(searched.finish(exit)?);
                 Ok(Ran::Finished {
@@ -287,7 +287,9 @@ fn compiler_input_exposes_canonical_startup_constants_and_registers() {
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().expect("snapshot").clone();
-            let input = snap.compiler_input().expect("compiler input");
+            let input = snap
+                .compiler_input(CompileRequest::probe())
+                .expect("compiler input");
             assert!(input.startup.had_effects);
             assert_eq!(input.startup.cfg.len(), 1);
             let n = input.startup.cfg[0].as_ref().expect("canonical N");
@@ -338,7 +340,9 @@ fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().expect("snapshot").clone();
-            let input = snap.compiler_input().expect("compiler input");
+            let input = snap
+                .compiler_input(CompileRequest::probe())
+                .expect("compiler input");
             let unused_seen = ready
                 .prove_unused::<warpspec_interp::SeenStates>()
                 .expect("postcondition never reads seen states");
@@ -450,4 +454,96 @@ fn compiled_exit_stats_overflow_narrows_to_minus_one_like_tlc() {
         }
         other => panic!("expected Ran postconditions, got {other:?}"),
     }
+}
+
+/// The compiler input carries the checks startup made active, each set in TLC's order with
+/// its source, expression and the values its scope binds, and Next's actions as startup split
+/// them, with their labels' arguments
+#[test]
+fn the_compiler_input_carries_the_active_checks_and_the_split_actions() {
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_active_checks",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    let spec = dir.0.join("Active.tla");
+    let cfg = dir.0.join("Active.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE Active ----\nEXTENDS Naturals\nCONSTANT N\nVARIABLE x\n\
+         Init == x = 0\nInc(i) == x < N /\\ x' = x + i\nNext == \\E i \\in 1..2 : Inc(i)\n\
+         TypeOK == x \\in 0..N + 1\nBounded == \\A k \\in {N + 1} : [](x <= k)\n\
+         Starts == x = 0\nGrows == [][x' >= x]_x\nReaches == []<>(x >= 0)\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "CONSTANT N = 3\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n\
+         PROPERTY Bounded Starts Grows Reaches\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let res = startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected ready run");
+            };
+            let snap = ready.snapshot().expect("snapshot").clone();
+            let input = snap
+                .compiler_input(CompileRequest::verdict())
+                .expect("compiler input");
+            assert_eq!(input.request, CompileRequest::verdict());
+            let checks = &input.checks;
+            let names = |cs: &[warpspec_sema::startup::ActiveCheck<'_>]| {
+                cs.iter()
+                    .map(|c| c.source.property.clone())
+                    .collect::<Vec<_>>()
+            };
+            // the INVARIANT, then the `[]P` TLC promotes out of a PROPERTY
+            assert_eq!(names(&checks.invariants), ["TypeOK", "Bounded"]);
+            assert_eq!(names(&checks.init), ["Starts"]);
+            assert_eq!(names(&checks.action), ["Grows"]);
+            assert_eq!(names(&checks.temporal), ["Reaches"]);
+            // the promoted `[]P` keeps the value its `\A` bound
+            let bound: Vec<String> = checks.invariants[1]
+                .scope
+                .frames
+                .iter()
+                .flatten()
+                .filter_map(|b| match b {
+                    warpspec_sema::startup::CapturedBinding::Value(Ok(v)) => Some(v.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bound, ["4"]);
+            // the action split, in TLC's order, each with its constant argument
+            let actions: Vec<(String, u64, Vec<String>)> = input
+                .actions
+                .iter()
+                .map(|a| {
+                    let args = match &a.args {
+                        warpspec_sema::startup::ActionArgs::Values(xs) => xs
+                            .iter()
+                            .map(|v| v.as_ref().expect("canonical").to_string())
+                            .collect(),
+                        other => panic!("constant arguments: {other:?}"),
+                    };
+                    (a.name.clone(), a.split, args)
+                })
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    ("Inc".to_string(), 0, vec!["1".to_string()]),
+                    ("Inc".to_string(), 1, vec!["2".to_string()]),
+                ]
+            );
+            let (searched, exit) = ready.search()?;
+            searched.finish(exit)
+        },
+    )
+    .expect("run succeeded");
+    assert_eq!(res.report.verdict, Verdict::Passed);
 }

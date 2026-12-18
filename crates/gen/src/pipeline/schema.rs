@@ -14,29 +14,87 @@ pub(crate) mod repr;
 
 use warpspec_sema::hir::VarId;
 use warpspec_sema::plan::CheckPlan;
+use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::Tree;
 
 pub use self::repr::OPEN_LEN;
 use crate::pipeline::analysis::{Cover, Solved};
 use crate::pipeline::types::{
-    CompileOptions, DeclineReason, LayoutPlan, StateSchema, VarLayout, VarRepr, Width,
+    CompileOptions, CompileTarget, DeclineReason, LayoutPlan, StateSchema, VarLayout, VarRepr,
+    Width,
 };
 
 /// The name of the layout slot a VIEW's value occupies
 pub const VIEW_SLOT: &str = "VIEW";
 
+/// A solved check with its state layout: what [`infer_schema`] hands the specializer, and the
+/// only way a layout reaches it, so the layout a model is specialized and lowered for is the
+/// one its own solve sized
+pub struct Layout<'i, 's> {
+    solved: Solved<'i, 's>,
+    plan: LayoutPlan,
+}
+
+impl<'i, 's> Layout<'i, 's> {
+    /// The solved check the layout is for
+    pub fn solved(&self) -> &Solved<'i, 's> {
+        &self.solved
+    }
+
+    /// The input the check was solved for
+    pub fn input(&self) -> &'i CompilerInput<'s> {
+        self.solved.input()
+    }
+
+    /// The state layout, and the VIEW's
+    pub fn plan(&self) -> &LayoutPlan {
+        &self.plan
+    }
+}
+
+#[cfg(feature = "fixtures")]
+impl<'i, 's> Layout<'i, 's> {
+    /// A layout of `input` from parts a test states: the classes `analysis` gives and the
+    /// layout `plan`, with no solve behind them, to check one later pass apart from the rest
+    pub fn from_parts(
+        input: &'i CompilerInput<'s>,
+        opts: CompileOptions,
+        analysis: crate::pipeline::types::Analysis,
+        plan: LayoutPlan,
+    ) -> Self {
+        Layout {
+            solved: Solved::from_parts(input, opts, analysis),
+            plan,
+        }
+    }
+
+    /// The layout with its plan changed by `f`, as a layout pass that broke its contract
+    /// would hand it on
+    pub fn reshaped(mut self, f: impl FnOnce(&mut LayoutPlan)) -> Self {
+        f(&mut self.plan);
+        self
+    }
+}
+
+impl std::fmt::Debug for Layout<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layout")
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The state layout of a solved check, and of its VIEW
-pub fn infer_schema(
-    solved: &Solved<'_, '_>,
-    opts: &CompileOptions,
-) -> Result<LayoutPlan, DeclineReason> {
+pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, DeclineReason> {
     let input = solved.input();
+    let opts = solved.options();
+    let target = input.request.target;
     if input.program.vars.is_empty() {
         return Err(DeclineReason::UnsupportedFeature {
             why: "a check of no variables has no state to lay out".into(),
         });
     }
-    if opts.gpu_target && !solved.analysis().gpu_eligible {
+    if target.is_gpu() && !solved.analysis().gpu_eligible {
         return Err(DeclineReason::UnsupportedEffect {
             op: None,
             why: "the analysis found effects a GPU target cannot perform".into(),
@@ -57,38 +115,31 @@ pub fn infer_schema(
                 why: format!("no state the search generates gives variable {name} a value"),
             });
         };
-        vars.push(layout(VarId::from_index(i), name, c, tree, opts)?);
+        vars.push(layout(VarId::from_index(i), name, c, tree, opts, target)?);
     }
     let schema = pack(vars)?;
     let view = match solved.view() {
         // the VIEW's value occupies one slot past the state's variables
         Some(v) => {
             let slot = VarId::from_index(input.program.vars.len());
-            Some(pack(vec![layout(slot, VIEW_SLOT, v, tree, opts)?])?)
+            Some(pack(vec![layout(slot, VIEW_SLOT, v, tree, opts, target)?])?)
         }
         None => None,
     };
     let plan = input.plan;
     let has_constraints = !plan.constraints.is_empty();
     let has_action_constraints = !plan.action_constraints.is_empty();
-    Ok(LayoutPlan {
+    let plan = LayoutPlan {
         schema,
         view,
         has_symmetry: plan.symmetry.is_some(),
         has_constraints,
         has_action_constraints,
         has_pruned_checks: has_constraints || has_action_constraints,
-        has_liveness: ACTIVE_CHECKS_UNSEEN || has_fairness(plan),
-    })
+        has_liveness: !input.checks.temporal.is_empty() || has_fairness(plan),
+    };
+    Ok(Layout { solved, plan })
 }
-
-/// Whether the compiler input leaves out the checks startup made active
-///
-/// `CompilerInput` carries the cfg's plan but none of its PROPERTYs, so a PROPERTY such as
-/// `[](~x)` checked with no fairness leaves no trace a pass can read. Until the input carries
-/// startup's active check sets, every plan is marked as needing liveness, so lowering declines
-/// rather than search without a check the cfg asked for
-const ACTIVE_CHECKS_UNSEEN: bool = true;
 
 /// Whether the SPECIFICATION conjoins fairness, which TLC checks as liveness
 fn has_fairness(plan: &CheckPlan) -> bool {
@@ -102,10 +153,11 @@ fn layout(
     c: &Cover,
     tree: &Tree,
     opts: &CompileOptions,
+    target: CompileTarget,
 ) -> Result<VarLayout, DeclineReason> {
     let (sort, bounds) = repr::project(c, tree);
     // the width counts no padding yet: [`pack`] places the leaves
-    let (repr, _) = repr::repr_of(&sort, &bounds, opts, tree, Some(var))?;
+    let (repr, _) = repr::repr_of(&sort, &bounds, opts, target, tree, Some(var))?;
     Ok(VarLayout {
         var,
         name: name.to_string(),

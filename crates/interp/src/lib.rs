@@ -99,8 +99,8 @@ pub use run::{
 };
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use snapshot::{
-    CanonStartup, CheckerOptions, CompileDecline, CompilerInput, StartupOutput, StartupRegister,
-    StartupSnapshot,
+    CanonStartup, CheckerOptions, CompileDecline, CompileRequest, CompilerInput, StartupOutput,
+    StartupRegister, StartupSnapshot,
 };
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;

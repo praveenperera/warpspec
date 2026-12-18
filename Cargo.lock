@@ -1554,6 +1554,7 @@ dependencies = [
  "tempfile",
  "warpspec-abi",
  "warpspec-cranelift",
+ "warpspec-gen",
  "warpspec-intern",
  "warpspec-interp",
  "warpspec-lir",

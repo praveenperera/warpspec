@@ -10,21 +10,16 @@ use std::fmt;
 use warpspec_abi::FaultKind;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
-use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::error::ResourceStop;
 
-/// Whether a compiled module is built to report a final verdict or only to probe a layout
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ModelPurpose {
-    /// Exploratory compilation that never reports a verdict
-    Probe,
-    /// Verdict-bearing model verified to retain every pruned check
-    VerdictReady,
-}
+pub use warpspec_sema::startup::{
+    CheckKind, CompileRequest, CompileTarget, EffectGrant, ModelPurpose,
+};
 
-/// Knobs governing schema selection, integer widths, and target capabilities
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Knobs governing schema selection and integer widths. What the model is for and where it
+/// runs is the compiler input's [`CompileRequest`], which no pass takes from anywhere else
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     /// Explicit bit width for open-sided integers (`--int-bits`)
     pub int_bits: Option<u32>,
@@ -34,26 +29,6 @@ pub struct CompileOptions {
     pub seq_words: Option<u32>,
     /// Override sparse-set element capacity (`--set-cap`)
     pub set_cap: Option<u32>,
-    /// Whether the output is verdict-bearing or a probe
-    pub purpose: ModelPurpose,
-    /// Whether Class D runtime effects (CPU prints, registers, draws) may be compiled
-    pub allow_effects: bool,
-    /// Whether the compilation must satisfy GPU constraints (fixed-width, zero host effects)
-    pub gpu_target: bool,
-}
-
-impl Default for CompileOptions {
-    fn default() -> Self {
-        Self {
-            int_bits: None,
-            tlc_ints: false,
-            seq_words: None,
-            set_cap: None,
-            purpose: ModelPurpose::VerdictReady,
-            allow_effects: true,
-            gpu_target: false,
-        }
-    }
 }
 
 /// Why the compiler declines to compile a specification and hands it to `warpspec-interp`
@@ -87,6 +62,9 @@ pub enum DeclineReason {
     },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
     UnsupportedFeature { why: String },
+    /// A verdict-bearing compile meets an active check the compiled search does not make, so
+    /// its verdict could differ from TLC's. The name is the check as TLC reports it
+    UncompiledCheck { kind: CheckKind, name: String },
 }
 
 impl fmt::Display for DeclineReason {
@@ -101,6 +79,15 @@ impl fmt::Display for DeclineReason {
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnsupportedFeature { why } => write!(f, "unsupported feature: {why}"),
+            Self::UncompiledCheck { kind, name } => {
+                let kind = match kind {
+                    CheckKind::Invariant => "invariant",
+                    CheckKind::Init => "initial-state property",
+                    CheckKind::Action => "action property",
+                    CheckKind::Temporal => "temporal property",
+                };
+                write!(f, "the compiled search does not check the {kind} {name}")
+            }
         }
     }
 }
@@ -382,17 +369,13 @@ pub struct LayoutPlan {
     pub has_liveness: bool,
 }
 
-/// Identifier of an ANF temporary in [`CoreModel`]
+/// Identifier of an ANF temporary in a [`crate::pipeline::core_ir::CoreProgram`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TempId(pub u32);
 
-/// Identifier of a named runtime fault site in [`CoreModel`]
+/// Identifier of a named runtime fault site in a [`crate::pipeline::core_ir::CoreProgram`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FaultSiteId(pub u32);
-
-/// Identifier of an explicit TLC call-by-need thunk cell in [`CoreModel`]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ThunkId(pub u32);
 
 /// Residual or constant value manipulated by the specializer
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,7 +384,7 @@ pub enum CoreVal {
     Dynamic(TempId, Sort),
 }
 
-/// Named fault site recorded in [`CoreModel`] so every check maps to an explicit TLC fault
+/// Named fault site recorded in a [`crate::pipeline::core_ir::CoreProgram`] so every check maps to an explicit TLC fault
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultSite {
     pub id: FaultSiteId,
@@ -479,103 +462,50 @@ pub enum CoreExpr {
     },
 }
 
-/// Explicit ordered Class D runtime effect in [`CoreModel`]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CoreEffect {
-    Print {
-        value: CoreVal,
-        label: CoreVal,
-    },
-    PrintT {
-        value: CoreVal,
-    },
-    ReadRegister {
-        dst: TempId,
-        key: StartupRegister,
-        default: Option<CoreVal>,
-    },
-    WriteRegister {
-        key: StartupRegister,
-        value: CoreVal,
-    },
-    RandomElement {
-        dst: TempId,
-        set: CoreVal,
-    },
-}
-
-/// Structured ANF statement with explicit evaluation, check, effect, and branching order
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CoreStmt {
-    Let {
-        dst: TempId,
-        sort: Sort,
-        expr: CoreExpr,
-    },
-    /// Ordered runtime check: when `cond` is false, stops with `site`
-    Check { cond: CoreVal, site: FaultSiteId },
-    /// Ordered Class D effect
-    Effect(CoreEffect),
-    /// Structured conditional branch
-    If {
-        cond: CoreVal,
-        then_branch: Vec<CoreStmt>,
-        else_branch: Vec<CoreStmt>,
-    },
-    /// Non-deterministic disjunction preserving exact TLC branch order (including in `Init`)
-    Fork { branches: Vec<Vec<CoreStmt>> },
-    /// Bounded iteration over a finite domain or sequence
-    Loop {
-        elem: TempId,
-        elem_sort: Sort,
-        domain: CoreVal,
-        body: Vec<CoreStmt>,
-    },
-    /// Define a call-by-need thunk cell evaluated at most once when forced
-    Thunk {
-        id: ThunkId,
-        sort: Sort,
-        body: Vec<CoreStmt>,
-        result: CoreVal,
-    },
-    /// Force a previously defined thunk cell into `dst`
-    Force { dst: TempId, thunk: ThunkId },
-    /// Assign a next-state variable
-    AssignVar { var: VarId, value: CoreVal },
-    /// Prune the current successor branch when `cond` is false (`CONSTRAINT`/`ACTION_CONSTRAINT`)
-    Prune { cond: CoreVal },
-    /// Emit the completed successor state (with optional multiplicity)
-    Emit { copies: Option<CoreVal> },
-}
-
-/// One action slot in [`CoreModel`]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreSlot {
-    pub index: u32,
-    pub name: String,
-    pub guard: Vec<CoreStmt>,
-    pub guard_val: CoreVal,
-    pub body: Vec<CoreStmt>,
-}
-
-/// Complete ANF transition model produced by specialization and consumed by LIR lowering
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreModel {
-    pub init: Vec<CoreStmt>,
-    pub slots: Vec<CoreSlot>,
-    pub invariants: Vec<(String, Vec<CoreStmt>, CoreVal)>,
-    pub constraints: Vec<(Vec<CoreStmt>, CoreVal)>,
-    pub action_constraints: Vec<(Vec<CoreStmt>, CoreVal)>,
-    pub view: Option<(Vec<CoreStmt>, Vec<CoreVal>)>,
-    pub fault_sites: Vec<FaultSite>,
-    pub next_temp: u32,
-}
-
 /// Verified LIR artifact distinguishing verdict-ready models from probes at the type level
 #[derive(Clone, Debug)]
 pub enum CompiledArtifact {
     Verdict(VerifiedModule),
     Probe(ProbeModule),
+}
+
+/// What lowering gives for one check: its verified module, bound to the request it was
+/// compiled for and the layout plan its states pack by. Only lowering makes one, so a
+/// package never pairs a module with another check's request or layout
+#[derive(Clone, Debug)]
+pub struct CompiledPackage {
+    artifact: CompiledArtifact,
+    request: CompileRequest,
+    plan: LayoutPlan,
+}
+
+impl CompiledPackage {
+    pub(crate) fn new(
+        artifact: CompiledArtifact,
+        request: CompileRequest,
+        plan: LayoutPlan,
+    ) -> Self {
+        CompiledPackage {
+            artifact,
+            request,
+            plan,
+        }
+    }
+
+    /// The verified module
+    pub fn artifact(&self) -> &CompiledArtifact {
+        &self.artifact
+    }
+
+    /// The request the module was compiled for
+    pub fn request(&self) -> CompileRequest {
+        self.request
+    }
+
+    /// The layout plan the module's states pack by
+    pub fn plan(&self) -> &LayoutPlan {
+        &self.plan
+    }
 }
 
 #[cfg(test)]

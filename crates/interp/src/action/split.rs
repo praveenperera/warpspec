@@ -41,6 +41,13 @@ pub(crate) struct Planned<'p> {
     pub(crate) act: Act,
 }
 
+impl<'p> Planned<'p> {
+    /// The action's predicate and the scope startup resolved it in, as a compiler reads them
+    pub(crate) fn predicate(&self) -> (&'p Expr, &Env<'p>) {
+        (self.pred, &self.env)
+    }
+}
+
 #[derive(Default)]
 struct Sites<'p> {
     expr: HashMap<*const Ast, &'p Expr>,

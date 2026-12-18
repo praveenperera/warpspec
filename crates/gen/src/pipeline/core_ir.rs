@@ -43,7 +43,7 @@ use warpspec_sema::startup::StartupRegister;
 pub use super::types::{
     CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, Sort, TempId,
 };
-pub use verify::{CoreVerifyError, VerifiedCore, verify_core};
+pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
 /// Where an effect runs, which decides how the runtime numbers it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

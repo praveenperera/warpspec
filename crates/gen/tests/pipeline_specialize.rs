@@ -10,12 +10,16 @@ use std::path::PathBuf;
 use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_cranelift::bfs::{self, ProbeEnd, Stop as CStop};
 use warpspec_cranelift::{CompiledModel, CompiledProbe};
-use warpspec_gen::pipeline::core_ir::{Action, CoreProgram, VerifiedCore, verify_core};
+use warpspec_gen::direct_lir::{RustModel, rust_model, stage_model};
+use warpspec_gen::pipeline::core_ir::{
+    Action, CoreProgram, VerifiedCore, verify_core, verify_program,
+};
 use warpspec_gen::pipeline::lower::{LowerError, lower};
+use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, CompiledArtifact, DeclineReason, LayoutPlan, ModelPurpose,
-    Sort, StateSchema, VarLayout, VarRepr, Width,
+    Analysis, Bounds, CompileOptions, CompileRequest, CompiledArtifact, DeclineReason, LayoutPlan,
+    ModelPurpose, Sort, StateSchema, VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -23,6 +27,7 @@ use warpspec_interp::{
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 use warpspec_lir::pruned::Decoder;
+use warpspec_lir::{RunnerSource, emit_runner};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
 use warpspec_value::error::ResourceStop;
@@ -213,15 +218,11 @@ fn analysis() -> Analysis {
     }
 }
 
-fn options(purpose: ModelPurpose) -> CompileOptions {
-    CompileOptions {
-        int_bits: None,
-        tlc_ints: false,
-        seq_words: None,
-        set_cap: None,
+/// A CPU compile for `purpose`, granted the runtime's effects
+fn request(purpose: ModelPurpose) -> CompileRequest {
+    CompileRequest {
         purpose,
-        allow_effects: true,
-        gpu_target: false,
+        ..CompileRequest::probe()
     }
 }
 
@@ -267,7 +268,7 @@ fn run_with(
             };
             let (core, compiled, probe_held) = {
                 let snap = ready.snapshot().expect("a snapshot");
-                let input = snap.compiler_input().expect("a compiler input");
+                let input = (snap.compiler_input(request(purpose))).expect("a compiler input");
                 let names: Vec<String> = (0..input.program.vars.len())
                     .map(|i| input.program.var_name(VarId::from_index(i)).to_owned())
                     .collect();
@@ -282,31 +283,35 @@ fn run_with(
                 if let Some(adjust) = extra.adjust {
                     adjust(&mut plan);
                 }
-                let opts = options(purpose);
-                let core: Result<VerifiedCore, Declined> =
-                    specialize(&input, &analysis(), &plan, &opts)
-                        .map_err(|d| Declined::from(&d))
-                        .and_then(|p| {
-                            verify_core(p).map_err(|e| {
-                                Declined::Internal(format!("Core does not verify: {e:?}"))
-                            })
-                        });
-                let mut lowered = plan.clone();
-                if let Some(adjust) = extra.lower_adjust {
-                    adjust(&mut lowered);
-                }
+                let layout =
+                    Layout::from_parts(&input, CompileOptions::default(), analysis(), plan);
+                let core: Result<VerifiedCore, Declined> = specialize(layout)
+                    .map_err(|d| Declined::from(&d))
+                    .and_then(|p| {
+                        verify_core(p)
+                            .map_err(|e| Declined::Internal(format!("Core does not verify: {e:?}")))
+                    });
                 let held = || {
                     extra
                         .probe_name
                         .map(|n| input.startup.tree.names().get(n).is_some())
                 };
                 let before = held();
-                let compiled = core
+                let shaped = core
                     .as_ref()
-                    .ok()
-                    .map(|c| lower(c, &input, &lowered, &opts).map_err(|d| Declined::from(&d)));
+                    .map(|c| shape(c.program()))
+                    .map_err(Clone::clone);
+                let compiled = core.ok().map(|core| {
+                    let core = match extra.lower_adjust {
+                        Some(adjust) => core.reshaped(adjust),
+                        None => core,
+                    };
+                    let package = lower(core).map_err(|d| Declined::from(&d))?;
+                    assert_eq!(package.request(), request(purpose));
+                    Ok(package.artifact().clone())
+                });
                 let probe_held = before.zip(held());
-                (core.map(|c| shape(c.program())), compiled, probe_held)
+                (shaped, compiled, probe_held)
             };
             let reference = ready
                 .search()
@@ -2879,7 +2884,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         ),
     ];
     for (name, p, want) in cases {
-        assert_eq!(verify_core(p).err(), Some(want), "{name}");
+        assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
     // the same frame with a guarded division and a numbered print verifies
     let ok = program(
@@ -2898,7 +2903,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         guarded,
         keep(x),
     );
-    let verified = verify_core(ok).expect("a well-formed program verifies");
+    let verified = verify_program(ok).expect("a well-formed program verifies");
     assert_eq!(verified.effect_cuts(), &[1]);
 }
 
@@ -3399,4 +3404,53 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             size: 17,
         }))
     );
+}
+
+#[test]
+fn a_pipeline_module_names_no_layout_a_runner_may_decode_its_states_by() {
+    let cfg = "INIT HCini\nNEXT HCnxt\nINVARIANT TypeOK\n";
+    let ran = run(
+        "hour_clock_runner",
+        HOUR_CLOCK,
+        cfg,
+        |_| vec![(Sort::Int, int(0, 4))],
+        ModelPurpose::VerdictReady,
+    );
+    let Some(Ok(CompiledArtifact::Verdict(module))) = ran.compiled else {
+        panic!("the pipeline lowers a verdict module");
+    };
+    assert_eq!(module.module().meta.layout, None);
+    // the generator's own model of the same check names the layout it decodes by, and the
+    // pipeline's module of the same width decodes by none until lowering gives it one
+    let legacy = generated(HOUR_CLOCK, cfg);
+    assert_eq!(legacy.layout.words() as u64, module.module().meta.words);
+    let header: Vec<String> = Vec::new();
+    let source = RunnerSource {
+        header: &header,
+        layout: &legacy.layout,
+    };
+    assert!(emit_runner(&legacy.module, &source).is_ok());
+    assert!(emit_runner(&module, &source).is_err());
+}
+
+/// The generator's own Rust model of the module `tla` under `cfg`
+fn generated(tla: &str, cfg: &str) -> RustModel {
+    let dir = tempfile::tempdir().expect("a spec directory");
+    let (spec, conf) = (dir.path().join("Spec.tla"), dir.path().join("Spec.cfg"));
+    std::fs::write(&spec, tla.replacen("MODULE HourClock", "MODULE Spec", 1)).expect("the spec");
+    std::fs::write(&conf, cfg).expect("the cfg");
+    let out = dir.path().join("out.rs");
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            // the generator recurses as deep as the spec's expressions
+            .stack_size(1 << 28)
+            .spawn_scoped(s, || {
+                let args = [PathBuf::from("gen"), spec, conf, out];
+                let (model, report) = stage_model(args).expect("the spec stages");
+                rust_model(&model, &report).expect("a Rust model")
+            })
+            .expect("a generator thread")
+            .join()
+            .expect("the generator finishes")
+    })
 }

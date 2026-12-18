@@ -5,17 +5,26 @@
 //! the check itself computed
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use warpspec_sema::evaluation::DefinitionSlot;
-use warpspec_sema::hir::Expr;
+use warpspec_sema::hir::{Expr, ExprId};
 use warpspec_sema::plan::{StartupKind, SubstituteFailure};
+use warpspec_sema::startup::{
+    ActionArgs, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope, CheckSource,
+    DeferredBinding, StartupAction,
+};
 use warpspec_tableau::frontend::TableauError;
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
+use crate::action::LabelArgs;
 use crate::check::{Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::error::Fault;
-use crate::eval::{Ctx, Machine};
+use crate::eval::{Binding, Ctx, Env, Machine};
 use crate::live::{Plan, PlanError, ResolvedProps, resolve_props};
-use crate::load::{CheckKind, ConstantTarget, Program, SpecConstant};
+use crate::load::{CheckKind, ConstantTarget, FrozenProgram, Program, PropPart, SpecConstant};
+use crate::par::{encode_value, value_holds_opaque};
+use crate::snapshot::CompileDecline;
 use crate::value::{Atom, Value};
 
 /// Inputs to checker construction after TLC has processed the configuration
@@ -341,4 +350,268 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         under_symmetry,
         perms,
     })))
+}
+
+/// One slot of a scope frozen for another thread: a value encoded in the frozen checks'
+/// buffer, a value that lives in one machine, or a binding that is no value
+enum FrozenBinding {
+    Value(Range<usize>),
+    Opaque,
+    Deferred(DeferredBinding),
+}
+
+/// A captured scope frozen for another thread, frames innermost first
+struct FrozenScope(Vec<Vec<FrozenBinding>>);
+
+/// An active check frozen for another thread: its source, its expression by id in the frozen
+/// program, and its scope
+struct FrozenCheck {
+    source: CheckSource,
+    expr: ExprId,
+    scope: FrozenScope,
+}
+
+/// The arguments of a frozen action's label
+enum FrozenArgs {
+    None,
+    Values(Vec<Option<Range<usize>>>),
+    Operator(String),
+}
+
+/// One action of Next's split frozen for another thread
+struct FrozenAction {
+    name: String,
+    args: FrozenArgs,
+    split: u64,
+    expr: ExprId,
+    scope: FrozenScope,
+}
+
+/// The checks startup made active and the actions it split Next into, frozen once with the
+/// startup snapshot so a compiler reads exactly what the check itself resolved
+pub(crate) struct FrozenChecks {
+    buf: Vec<u8>,
+    invariants: Vec<FrozenCheck>,
+    init: Vec<FrozenCheck>,
+    action: Vec<FrozenCheck>,
+    temporal: Vec<FrozenCheck>,
+    actions: Vec<FrozenAction>,
+}
+
+impl FrozenChecks {
+    /// Freezes the checks `started` resolved and the actions `m` split Next into, encoding
+    /// their values against the `base_ranked` strings the startup store ranks
+    pub(crate) fn freeze(
+        m: &Machine<'_>,
+        started: &Started<'_>,
+        base_ranked: usize,
+    ) -> Result<Self, CompileDecline> {
+        let mut f = Freezer {
+            buf: Vec::new(),
+            fresh: false,
+            base_ranked,
+        };
+        let props = &started.props;
+        let invariants = (props.invariants.iter())
+            .map(|p| f.check(&p.property, &p.name, p.expr, &p.env))
+            .collect();
+        let init = (props.init_props.iter())
+            .map(|p| f.check(&p.property, &p.name, p.expr, &p.env))
+            .collect();
+        let action = (props.action_props.iter())
+            .map(|p| f.check(&p.property, &p.name, p.expr, &p.env))
+            .collect();
+        let temporal = (props.temporal.iter())
+            .map(|t| f.check(&t.property, &t.property, t.expr, &t.env))
+            .collect();
+        let planned = m.next_actions().map_err(|_| CompileDecline::ActionSplit)?;
+        let mut actions = Vec::with_capacity(planned.len());
+        for p in planned {
+            let (pred, env) = p.predicate();
+            let label = p.act.label();
+            let args = match &label.args {
+                None => FrozenArgs::None,
+                Some(LabelArgs::Values(xs)) => {
+                    FrozenArgs::Values(xs.iter().map(|v| f.value(v)).collect())
+                }
+                Some(LabelArgs::WithOperator(s)) => FrozenArgs::Operator(s.to_string()),
+            };
+            actions.push(FrozenAction {
+                name: label.name.to_string(),
+                args,
+                split: p.act.split(),
+                expr: pred.id(),
+                scope: f.scope(env),
+            });
+        }
+        Ok(FrozenChecks {
+            buf: f.buf,
+            invariants,
+            init,
+            action,
+            temporal,
+            actions,
+        })
+    }
+
+    /// The checks and actions as a compiler reads them: each expression found in `exprs`, the
+    /// frozen program's own, and each value admitted by `admit`
+    pub(crate) fn thaw<'s>(
+        &self,
+        exprs: &HashMap<ExprId, &'s Expr>,
+        admit: &dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>,
+    ) -> Result<(ActiveChecks<'s>, Vec<StartupAction<'s>>), CompileDecline> {
+        let expr = |id: ExprId| {
+            exprs
+                .get(&id)
+                .copied()
+                .ok_or(CompileDecline::UnresolvedCheck)
+        };
+        let value = |r: &Option<Range<usize>>| match r {
+            Some(r) => admit(&self.buf[r.clone()]),
+            None => Err(opaque()),
+        };
+        let scope = |s: &FrozenScope| CapturedScope {
+            frames: s
+                .0
+                .iter()
+                .map(|f| {
+                    f.iter()
+                        .map(|b| match b {
+                            FrozenBinding::Value(r) => {
+                                CapturedBinding::Value(admit(&self.buf[r.clone()]))
+                            }
+                            FrozenBinding::Opaque => CapturedBinding::Value(Err(opaque())),
+                            FrozenBinding::Deferred(d) => CapturedBinding::Deferred(*d),
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        let checks = |cs: &[FrozenCheck]| -> Result<Vec<ActiveCheck<'s>>, CompileDecline> {
+            cs.iter()
+                .map(|c| {
+                    Ok(ActiveCheck {
+                        source: c.source.clone(),
+                        expr: expr(c.expr)?,
+                        scope: scope(&c.scope),
+                    })
+                })
+                .collect()
+        };
+        let active = ActiveChecks {
+            invariants: checks(&self.invariants)?,
+            init: checks(&self.init)?,
+            action: checks(&self.action)?,
+            temporal: checks(&self.temporal)?,
+        };
+        let actions = self
+            .actions
+            .iter()
+            .map(|a| {
+                Ok(StartupAction {
+                    name: a.name.clone(),
+                    args: match &a.args {
+                        FrozenArgs::None => ActionArgs::None,
+                        FrozenArgs::Values(xs) => {
+                            ActionArgs::Values(xs.iter().map(value).collect())
+                        }
+                        FrozenArgs::Operator(s) => ActionArgs::Operator(s.clone()),
+                    },
+                    split: a.split,
+                    expr: expr(a.expr)?,
+                    scope: scope(&a.scope),
+                })
+            })
+            .collect::<Result<_, CompileDecline>>()?;
+        Ok((active, actions))
+    }
+}
+
+/// Why a value that lives in one machine has no canonical form
+fn opaque() -> AdmissionError {
+    AdmissionError::Decline(Decline::Identity(
+        "a lazy function or filter startup bound, which lives in one machine".into(),
+    ))
+}
+
+/// Every expression of the frozen program an active check or a split action may resolve to,
+/// by id: the operators' bodies, Init, Next, the cfg's INVARIANTs and the PROPERTIES' parts,
+/// with everything they hold
+pub(crate) fn program_exprs(program: &FrozenProgram) -> HashMap<ExprId, &Expr> {
+    let (hir, plan) = (&program.hir, &program.plan);
+    fn walk<'s>(e: &'s Expr, out: &mut HashMap<ExprId, &'s Expr>) {
+        out.insert(e.id(), e);
+        e.each_child(&mut |c| walk(c, out));
+    }
+    let mut out = HashMap::new();
+    for (_, op) in hir.ops.iter() {
+        walk(&op.body, &mut out);
+    }
+    let roots = plan
+        .init
+        .iter()
+        .chain([&plan.next])
+        .chain(plan.invariants.iter().map(|(_, e)| e))
+        .chain(program.prop_parts.iter().map(PropPart::expr));
+    for e in roots {
+        walk(e, &mut out);
+    }
+    out
+}
+
+/// Encodes the values of checks and actions into one buffer against the strings startup
+/// ranked
+struct Freezer {
+    buf: Vec<u8>,
+    fresh: bool,
+    base_ranked: usize,
+}
+
+impl Freezer {
+    /// The range `v` is encoded in, none for a value that lives in one machine
+    fn value(&mut self, v: &Value) -> Option<Range<usize>> {
+        if value_holds_opaque(v) {
+            return None;
+        }
+        let s = self.buf.len();
+        encode_value(&mut self.buf, v, self.base_ranked, &mut self.fresh);
+        Some(s..self.buf.len())
+    }
+
+    /// The scope `env`, frames innermost first
+    fn scope(&mut self, env: &Env<'_>) -> FrozenScope {
+        let mut frames = Vec::new();
+        let mut at = env.clone();
+        while let Some(frame) = at {
+            let slots = (frame.slots.iter())
+                .map(|b| match b {
+                    Binding::Val(v) => match self.value(v) {
+                        Some(r) => FrozenBinding::Value(r),
+                        None => FrozenBinding::Opaque,
+                    },
+                    Binding::Thunk(..) | Binding::Arg(..) => {
+                        FrozenBinding::Deferred(DeferredBinding::Argument)
+                    }
+                    Binding::Op(_) => FrozenBinding::Deferred(DeferredBinding::Operator),
+                    Binding::Let(..) => FrozenBinding::Deferred(DeferredBinding::Definition),
+                })
+                .collect();
+            frames.push(slots);
+            at = frame.next.clone();
+        }
+        FrozenScope(frames)
+    }
+
+    /// The check of the cfg's `property`, reported as `name`, resolved as `expr` in `env`
+    fn check(&mut self, property: &str, name: &str, expr: &Expr, env: &Env<'_>) -> FrozenCheck {
+        FrozenCheck {
+            source: CheckSource {
+                property: property.to_owned(),
+                name: name.to_owned(),
+            },
+            expr: expr.id(),
+            scope: self.scope(env),
+        }
+    }
 }

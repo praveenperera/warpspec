@@ -7,8 +7,9 @@ use std::path::Path;
 use warpspec_gen::pipeline::analysis::{Proof, analyze};
 use warpspec_gen::pipeline::schema::{OPEN_LEN, infer_schema};
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, DeclineReason, ExprClass, LayoutPlan, ModelPurpose,
-    RecursionKind, Sort, VarLayout, VarRepr, Width,
+    Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
+    EffectGrant, ExprClass, LayoutPlan, ModelPurpose, RecursionKind, Sort, VarLayout, VarRepr,
+    Width,
 };
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -17,8 +18,19 @@ use warpspec_sema::hir::OpId;
 use warpspec_value::canon::CanonValue;
 
 /// Runs startup on the module `tla` under `cfg` and calls `check` on the compiler input it
-/// freezes, failing the test with `check`'s panic, if any
+/// freezes for a CPU probe, failing the test with `check`'s panic, if any
 fn with_input(tla: &str, cfg: &str, check: impl FnOnce(&CompilerInput<'_>) + Send) {
+    with_input_for(CompileRequest::probe(), tla, cfg, check);
+}
+
+/// Runs startup on the module `tla` under `cfg` and calls `check` on the compiler input it
+/// freezes for `request`, failing the test with `check`'s panic, if any
+fn with_input_for(
+    request: CompileRequest,
+    tla: &str,
+    cfg: &str,
+    check: impl FnOnce(&CompilerInput<'_>) + Send,
+) {
     let name = tla
         .split_whitespace()
         .skip_while(|w| *w != "MODULE")
@@ -41,7 +53,7 @@ fn with_input(tla: &str, cfg: &str, check: impl FnOnce(&CompilerInput<'_>) + Sen
                 Ok(s) => s.clone(),
                 Err(d) => return Ok(Err(format!("no snapshot: {d}"))),
             };
-            let input = match snap.compiler_input() {
+            let input = match snap.compiler_input(request) {
                 Ok(i) => i,
                 Err(d) => return Ok(Err(format!("no compiler input: {d}"))),
             };
@@ -68,19 +80,27 @@ fn module(name: &str, body: &str) -> String {
 
 /// Both passes on `input`, failing the test where either declines
 fn compile(input: &CompilerInput<'_>, opts: &CompileOptions) -> (Analysis, LayoutPlan) {
-    let solved = analyze(input, opts).unwrap_or_else(|d| panic!("analysis declined: {d:?}"));
-    let plan = infer_schema(&solved, opts).unwrap_or_else(|d| panic!("schema declined: {d:?}"));
-    (solved.analysis().clone(), plan)
+    let solved = analyze(input, *opts).unwrap_or_else(|d| panic!("analysis declined: {d:?}"));
+    let layout = infer_schema(solved).unwrap_or_else(|d| panic!("schema declined: {d:?}"));
+    (layout.solved().analysis().clone(), layout.plan().clone())
 }
 
-/// The options of a probe, which reports no verdict, so the compiler input need not carry
-/// the checks startup made active
+/// The default options, under which each pass reads its purpose and target from the input
 fn probe() -> CompileOptions {
-    CompileOptions {
-        purpose: ModelPurpose::Probe,
-        ..CompileOptions::default()
-    }
+    CompileOptions::default()
 }
+
+/// A probe for a GPU, which grants no runtime effect
+const GPU: CompileRequest = CompileRequest {
+    purpose: ModelPurpose::Probe,
+    target: CompileTarget::Gpu,
+};
+
+/// A CPU probe that runs with no effects, as a speculative run does
+const PURE: CompileRequest = CompileRequest {
+    purpose: ModelPurpose::Probe,
+    target: CompileTarget::Cpu(EffectGrant::Denied),
+};
 
 /// The operator the spec defines as `name`
 fn op(input: &CompilerInput<'_>, name: &str) -> OpId {
@@ -169,8 +189,8 @@ fn hour_clock_is_value_pure_with_a_four_bit_hour() {
         assert!(!plan.schema.uses_intern);
         assert_eq!(plan.view, None);
         assert!(!plan.has_symmetry && !plan.has_constraints);
-        // the input does not say whether a PROPERTY is active, so the plan fails closed
-        assert!(plan.has_liveness);
+        // no PROPERTY is active, so there is no liveness to check
+        assert!(!plan.has_liveness);
     });
 }
 
@@ -286,7 +306,7 @@ fn identity_sensitive_operations_decline_at_their_operator() {
     );
     with_input(&printed, PLAIN, |input| {
         let next = op(input, "Next");
-        match analyze(input, &probe()) {
+        match analyze(input, probe()) {
             Err(DeclineReason::IdentitySensitive { op, expr, .. }) => {
                 assert_eq!(op, Some(next));
                 assert!(expr.is_some());
@@ -305,7 +325,7 @@ fn a_reachable_startup_value_without_a_canonical_form_declines() {
          Next == \\E p \\in P : y' = p\nPerms == Permutations(P)",
     );
     let cfg = "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n";
-    with_input(&tla, cfg, |input| match analyze(input, &probe()) {
+    with_input(&tla, cfg, |input| match analyze(input, probe()) {
         Err(DeclineReason::StartupAdmission { slot, .. }) => {
             assert_eq!(slot, "definition Perms");
         }
@@ -330,15 +350,17 @@ fn effects_compile_on_the_cpu_and_decline_elsewhere() {
         assert!(a.uses_runtime_effects);
         assert!(!a.gpu_eligible);
         assert_eq!(var(&plan, "x").repr, int(0, 2));
-        let gpu = with(|o| o.gpu_target = true);
-        let pure = with(|o| o.allow_effects = false);
-        for opts in [gpu, pure] {
-            match analyze(input, &opts) {
-                Err(DeclineReason::UnsupportedEffect { op, .. }) => assert_eq!(op, Some(next)),
-                other => panic!("expected an effect decline under {opts:?}, got {other:?}"),
-            }
-        }
     });
+    // the target comes from the input, so the same options decline where it grants no effect
+    for request in [GPU, PURE] {
+        with_input_for(request, &tla, PLAIN, |input| {
+            let next = op(input, "Next");
+            match analyze(input, probe()) {
+                Err(DeclineReason::UnsupportedEffect { op, .. }) => assert_eq!(op, Some(next)),
+                other => panic!("expected an effect decline under {request:?}, got {other:?}"),
+            }
+        });
+    }
 }
 
 #[test]
@@ -574,10 +596,13 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
         assert_eq!(m.repr, VarRepr::Interned);
         assert_eq!(m.bit_width, Width::new(32));
         assert!(plan.schema.uses_intern);
-        let gpu = with(|o| o.gpu_target = true);
-        let solved = analyze(input, &gpu).expect("the analysis admits a GPU target");
-        match infer_schema(&solved, &gpu) {
-            Err(DeclineReason::LayoutLimit { var, .. }) => assert_eq!(var, Some(m.var)),
+    });
+    with_input_for(GPU, &hetero, PLAIN, |input| {
+        let solved = analyze(input, probe()).expect("the analysis admits a GPU target");
+        match infer_schema(solved) {
+            Err(DeclineReason::LayoutLimit { var, .. }) => {
+                assert_eq!(var.map(|v| v.index()), Some(0));
+            }
             other => panic!("expected a layout limit on the GPU, got {other:?}"),
         }
     });
@@ -652,7 +677,7 @@ fn recursion_compiles_only_in_the_shapes_that_end_where_tlc_ends() {
     );
     with_input(&unbounded, PLAIN, |input| {
         let g = op(input, "G");
-        match analyze(input, &probe()) {
+        match analyze(input, probe()) {
             Err(DeclineReason::UnboundedRecursion { scc, .. }) => assert_eq!(scc, [g]),
             other => panic!("expected an unbounded recursion decline, got {other:?}"),
         }
@@ -685,7 +710,7 @@ fn the_pipeline_passes_never_name_the_staging_value_crate() {
 
 /// The analysis's decline, failing the test where it accepts
 fn declined(input: &CompilerInput<'_>, opts: &CompileOptions) -> DeclineReason {
-    match analyze(input, opts) {
+    match analyze(input, *opts) {
         Err(d) => d,
         Ok(_) => panic!("expected the analysis to decline"),
     }
@@ -865,11 +890,10 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
         "EXTENDS Integers\nVARIABLE x\nInit == x = ((-2)^63) \\div (-1)\nNext == UNCHANGED x",
     );
     with_input(&div, PLAIN, |input| {
-        let opts = probe();
-        let solved = analyze(input, &opts).expect("the analysis accepts a reachable TLC error");
+        let solved = analyze(input, probe()).expect("the analysis accepts a reachable TLC error");
         let a = solved.analysis().clone();
         assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValueFault);
-        match infer_schema(&solved, &opts) {
+        match infer_schema(solved) {
             Err(DeclineReason::UnsupportedFeature { .. }) => {}
             other => panic!("expected the schema to decline a valueless variable, got {other:?}"),
         }
@@ -1292,18 +1316,29 @@ fn a_check_of_no_variables_never_reaches_the_compiler() {
 }
 
 #[test]
-fn a_property_without_fairness_still_marks_liveness() {
-    // the Boolean turns TRUE on the first step, so TLC reports P violated; the compiler input
-    // does not carry P, so the plan must not claim there is no liveness to check
+fn a_temporal_property_without_fairness_still_marks_liveness() {
+    // TLC checks P's []Q as an invariant and reports it violated on the first step; only a
+    // temporal PROPERTY such as L leaves liveness to check
     let tla = module(
         "Flips",
-        "VARIABLE x\nInit == x = FALSE\nNext == x' = TRUE\nP == [](~x)",
+        "VARIABLE x\nInit == x = FALSE\nNext == x' = TRUE\nP == [](~x)\nL == <>x",
     );
     with_input(&tla, "INIT Init\nNEXT Next\nPROPERTY P\n", |input| {
         assert!(input.plan.fairness.is_empty());
+        let promoted: Vec<_> = (input.checks.invariants.iter())
+            .map(|c| c.source.property.as_str())
+            .collect();
+        assert_eq!(promoted, ["P"]);
+        assert!(input.checks.temporal.is_empty());
+        let (_, plan) = compile(input, &probe());
+        assert!(!plan.has_liveness);
+        assert_eq!(var(&plan, "x").repr, VarRepr::Bool);
+    });
+    with_input(&tla, "INIT Init\nNEXT Next\nPROPERTY L\n", |input| {
+        assert!(input.plan.fairness.is_empty());
+        assert_eq!(input.checks.temporal.len(), 1);
         let (_, plan) = compile(input, &probe());
         assert!(plan.has_liveness);
-        assert_eq!(var(&plan, "x").repr, VarRepr::Bool);
     });
 }
 
@@ -1393,7 +1428,7 @@ fn a_tuple_bound_binds_only_members_proven_to_be_tuples() {
         ),
         PLAIN,
         |input| {
-            let solved = analyze(input, &probe()).expect("analysis");
+            let solved = analyze(input, probe()).expect("analysis");
             let a = solved.analysis().clone();
             assert_eq!(next_root(input, &a), ExprClass::ValueFault);
         },
@@ -1420,7 +1455,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     let faulting = "EXTENDS Naturals\nVARIABLE x\nApply(F(_), n) == F(n)\nBad(n) == 1 \\div n\n\
                     Init == x = 0\nNext == x' = Apply(Bad, x)";
     with_input(&module("Callback", faulting), PLAIN, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
+        let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
         assert_eq!(op_facts(input, &a, "Apply").0, ExprClass::ValueFault);
         let body = &input.program.ops[op(input, "Apply")].body;
@@ -1431,7 +1466,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     let printing = "EXTENDS Naturals, TLC\nVARIABLE x\nApply(F(_), n) == F(n)\n\
                     Show(n) == Print(n, n)\nInit == x = 0\nNext == x' = Apply(Show, x) /\\ x < 1";
     with_input(&module("CallbackEffect", printing), PLAIN, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
+        let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
         let apply = op(input, "Apply").index();
         assert_eq!(a.op_classes[apply], ExprClass::Effectful);
@@ -1441,7 +1476,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     let local = "EXTENDS Naturals\nVARIABLE x\nApply(F(_), n) == F(n)\nInit == x = 0\n\
                  Next == LET Bad(n) == 1 \\div n IN x' = Apply(LAMBDA n : Bad(n), x)";
     with_input(&module("CallbackLocal", local), PLAIN, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
+        let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
         assert_eq!(op_facts(input, &a, "Apply").0, ExprClass::ValueFault);
     });
@@ -1449,7 +1484,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     let safe = "EXTENDS Naturals\nVARIABLE x\nApply(F(_), n) == F(n)\nInc(n) == (n + 1) % 3\n\
                 Init == x = 0\nNext == x' = Apply(Inc, x)";
     with_input(&module("CallbackSafe", safe), PLAIN, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
+        let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
         assert_eq!(op_facts(input, &a, "Apply").0, ExprClass::ValuePure);
         assert_eq!(next_root(input, &a), ExprClass::ValuePure);
@@ -1489,7 +1524,7 @@ fn a_comparison_that_converts_a_set_of_no_proven_size_declines() {
         ),
         WITH_INV,
         |input| {
-            let solved = analyze(input, &probe()).expect("analysis");
+            let solved = analyze(input, probe()).expect("analysis");
             let a = solved.analysis().clone();
             assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValuePure);
         },
@@ -1795,7 +1830,7 @@ fn is_finite_set_asks_each_operand_as_tlc_does() {
              Next == x' = IF IsFiniteSet({set}) THEN 1 ELSE 2"
         );
         with_input(&module(name, &body), PLAIN, |input| {
-            match analyze(input, &probe()) {
+            match analyze(input, probe()) {
                 Ok(solved) => {
                     let a = solved.analysis().clone();
                     assert_eq!(
@@ -1827,7 +1862,7 @@ fn is_finite_set_asks_each_operand_as_tlc_does() {
              Next == x' = IF IsFiniteSet({val}) THEN 7 ELSE 9"
         );
         with_input(&module(name, &body), PLAIN, |input| {
-            let err = analyze(input, &probe()).expect_err(name);
+            let err = analyze(input, probe()).expect_err(name);
             assert!(
                 matches!(err, DeclineReason::IdentitySensitive { .. }),
                 "{name}: expected IdentitySensitive, got {err:?}"
@@ -1837,7 +1872,7 @@ fn is_finite_set_asks_each_operand_as_tlc_does() {
     let dyn_seq = "EXTENDS Naturals, Sequences, FiniteSets\nVARIABLE x\nInit == x = <<>>\n\
                    Next == Len(x) < 2 /\\ IsFiniteSet(x) /\\ x' = Append(x, 1)";
     with_input(&module("FiniteDynSeq", dyn_seq), PLAIN, |input| {
-        let err = analyze(input, &probe()).expect_err("dynamic seq IsFiniteSet");
+        let err = analyze(input, probe()).expect_err("dynamic seq IsFiniteSet");
         assert!(
             matches!(err, DeclineReason::IdentitySensitive { .. }),
             "expected IdentitySensitive, got {err:?}"
@@ -1856,7 +1891,7 @@ fn a_proof_covers_only_what_the_search_evaluates() {
          Grow == x' = IF x = 1 THEN 1 \\div 0 ELSE x + 1\nNext == Guard /\\ Tell /\\ Grow",
     );
     with_input(&tla, PLAIN, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
+        let solved = analyze(input, probe()).expect("analysis");
         let body = |name: &str| input.program.ops[op(input, name)].body.id();
         assert_eq!(solved.proof(body("Dead")), Proof::Unreached);
         let Proof::Proven { may_fault, effects } = solved.proof(body("Tell")) else {
@@ -1872,18 +1907,6 @@ fn a_proof_covers_only_what_the_search_evaluates() {
         };
         assert!(may_fault && effects.prints);
     });
-    // a verdict needs the checks startup made active, which the input does not carry
-    with_input(
-        &module(
-            "Verdict",
-            "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x",
-        ),
-        PLAIN,
-        |input| {
-            let opts = with(|o| o.purpose = ModelPurpose::VerdictReady);
-            assert!(unsupported(&declined(input, &opts)));
-        },
-    );
     // a recursive function whose bound reads a variable keeps no domain at startup
     declines_with(
         "NoKeptDomain",
@@ -1903,11 +1926,11 @@ fn a_smaller_layout_limit_never_narrows_what_a_variable_holds() {
         "EXTENDS Naturals\nVARIABLE s\nInit == s = {}\nNext == \\E e \\in 1..4 : s' = s \\cup {e}",
     );
     with_input(&bag, PLAIN, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
         for opts in [probe(), with(|o| o.set_cap = Some(2))] {
-            match infer_schema(&solved, &opts) {
-                Ok(plan) => assert_eq!(
-                    var(&plan, "s").bounds,
+            let solved = analyze(input, opts).expect("analysis");
+            match infer_schema(solved) {
+                Ok(layout) => assert_eq!(
+                    var(layout.plan(), "s").bounds,
                     Bounds::SetCap {
                         max_len: 4,
                         elem: Box::new(closed(1, 4))
@@ -2259,8 +2282,8 @@ fn a_huge_set_declines_at_its_layout() {
         ),
         PLAIN,
         |input| {
-            let solved = analyze(input, &probe()).expect("the analysis follows the interval");
-            match infer_schema(&solved, &probe()) {
+            let solved = analyze(input, probe()).expect("the analysis follows the interval");
+            match infer_schema(solved) {
                 Err(DeclineReason::LayoutLimit { var, .. }) => {
                     assert_eq!(var.map(|v| v.index()), Some(0));
                 }
@@ -2285,15 +2308,18 @@ fn fairness_leaves_its_effects_unproven() {
         assert!(!a.gpu_eligible);
         assert!(plan.has_liveness);
         assert_eq!(var(&plan, "x").bounds, closed(0, 1));
-        let gpu = with(|o| o.gpu_target = true);
-        let pure = with(|o| o.allow_effects = false);
-        for opts in [gpu, pure] {
-            match analyze(input, &opts) {
-                Err(DeclineReason::UnsupportedEffect { op, .. }) => assert_eq!(op, None),
-                other => panic!("expected an effect decline under {opts:?}, got {other:?}"),
-            }
-        }
     });
+    for request in [GPU, PURE] {
+        with_input_for(
+            request,
+            &tla,
+            "SPECIFICATION Spec\nPROPERTY Live\n",
+            |input| match analyze(input, probe()) {
+                Err(DeclineReason::UnsupportedEffect { op, .. }) => assert_eq!(op, None),
+                other => panic!("expected an effect decline under {request:?}, got {other:?}"),
+            },
+        );
+    }
 }
 
 #[test]
@@ -2388,7 +2414,7 @@ fn a_discarded_state_still_has_its_invariants_proven() {
     ];
     for case in cases {
         with_input(&module(case.name, case.body), case.cfg, |input| {
-            let solved = analyze(input, &probe()).expect("analysis");
+            let solved = analyze(input, probe()).expect("analysis");
             let inv = input.program.ops[op(input, "Inv")].body.id();
             let Proof::Proven { may_fault, effects } = solved.proof(inv) else {
                 panic!("{}: TLC evaluates Inv", case.name);
@@ -2404,7 +2430,7 @@ fn a_discarded_state_still_has_its_invariants_proven() {
     with_input(
         &module("PrunedRegister", body),
         constrained,
-        |input| match analyze(input, &probe()) {
+        |input| match analyze(input, probe()) {
             Err(DeclineReason::UnsupportedEffect { op: at, .. }) => {
                 assert_eq!(at, Some(op(input, "Inv")));
             }
@@ -2428,7 +2454,7 @@ fn a_discarded_successor_past_the_exact_walk_has_its_invariants_proven() {
     );
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\n";
     with_input(&tla, cfg, |input| {
-        let solved = analyze(input, &probe()).expect("analysis");
+        let solved = analyze(input, probe()).expect("analysis");
         let inv = input.program.ops[op(input, "Inv")].body.id();
         let Proof::Proven { may_fault, .. } = solved.proof(inv) else {
             panic!("TLC evaluates Inv");
@@ -2438,4 +2464,48 @@ fn a_discarded_successor_past_the_exact_walk_has_its_invariants_proven() {
             "the discarded successor with y = 999 divides by zero"
         );
     });
+}
+
+#[test]
+fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
+    let tla = module(
+        "Verdict",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n\
+         TypeOK == x \\in 0..2\nAlways == [](x < 3)\nStarts == x = 0\n\
+         Grows == [][x' # x]_x\nReaches == []<>(x = 0)",
+    );
+    let verdict = CompileRequest::verdict();
+    // the cfg's INVARIANTs alone are what the compiled search checks
+    with_input_for(
+        verdict,
+        &tla,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        |input| {
+            let solved = analyze(input, probe()).expect("a verdict over compiled invariants");
+            let layout = infer_schema(solved).expect("schema");
+            assert_eq!(layout.input().request, verdict);
+            assert_eq!(var(layout.plan(), "x").bounds, closed(0, 2));
+        },
+    );
+    for (property, kind, name) in [
+        ("Always", CheckKind::Invariant, "Always"),
+        ("Starts", CheckKind::Init, "Starts"),
+        ("Grows", CheckKind::Action, "Grows"),
+        ("Reaches", CheckKind::Temporal, "Reaches"),
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY {property}\n");
+        with_input_for(verdict, &tla, &cfg, |input| {
+            assert_eq!(
+                declined(input, &probe()),
+                DeclineReason::UncompiledCheck {
+                    kind,
+                    name: name.to_string()
+                }
+            );
+        });
+        // a probe reports no verdict, so the same check compiles
+        with_input(&tla, &cfg, |input| {
+            analyze(input, probe()).expect("a probe of the same check");
+        });
+    }
 }
