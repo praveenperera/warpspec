@@ -752,12 +752,7 @@ impl<'p> Machine<'p> {
                 match check {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
-                        let literal = match &op {
-                            Closure::Global(id) => self.prog.hir.ops[*id].literal_body,
-                            Closure::Let(d, _) => d.literal_body,
-                            Closure::Lambda(l, _) => l.literal_body,
-                        };
-                        if literal {
+                        if self.operator_literal_class(&op).is_some() {
                             return Err(Fault::module("BagOfAll expects an operator"));
                         }
                         return self.combine_bags(&values, Some(&op), cx);
@@ -1317,44 +1312,21 @@ impl<'p> Machine<'p> {
             BuiltinId::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
                 let s = ev(0)?;
                 let mut stream = self.enumerable.get();
-                let value = match &s {
-                    Value::Lazy(l)
-                        if let Lazy::Interval(lo, hi) = **l
-                            && hi >= lo =>
-                    {
-                        let n =
-                            i32::try_from(i128::from(hi) - i128::from(lo) + 1).map_err(|_| {
-                                Fault::unsupported("RandomElement of an oversized interval")
-                            })?;
-                        Value::Int(lo + stream.index(n as usize) as i64)
-                    }
-                    Value::Set(_)
-                        if self.prog.seed.is_some()
-                            && !s
-                                .members(self.budget())?
+                if self.prog.seed.is_some() {
+                    match &s {
+                        Value::Set(_)
+                            if s.members(self.budget())?
                                 .iter()
-                                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_))) =>
-                    {
-                        return Err(Fault::unsupported(
-                            "seeded RandomElement requires TLC's enumeration order",
-                        ));
-                    }
-                    Value::Set(_) => {
-                        let xs = s.members(self.budget())?;
-                        if xs.is_empty() {
-                            return Err(Fault::unsupported("RandomElement of the empty set"));
+                                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_))) => {}
+                        Value::Lazy(l) if matches!(l.as_ref(), Lazy::Interval(..)) => {}
+                        _ => {
+                            return Err(Fault::unsupported(
+                                "seeded RandomElement requires TLC's enumeration order",
+                            ));
                         }
-                        xs[stream.index(xs.len())].clone()
                     }
-                    _ if self.prog.seed.is_none() && s.is_set() => {
-                        self.draw_random(&s, &mut stream)?
-                    }
-                    _ => {
-                        return Err(Fault::unsupported(format!(
-                            "RandomElement of {s}, whose draw order is unknown"
-                        )));
-                    }
-                };
+                }
+                let value = self.draw_random(&s, &mut stream)?;
                 self.enumerable.set(stream);
                 if self.prog.seed.is_none() {
                     self.record_choice(match self.stage.get() {
@@ -1523,6 +1495,23 @@ impl<'p> Machine<'p> {
         Ok(Value::Str(i.atom(&out)))
     }
 
+    /// Java class of a literal that Tool.lookup supplies in place of an operator
+    fn operator_literal_class(&self, op: &Closure<'p>) -> Option<&'static str> {
+        let (literal, body) = match op {
+            Closure::Global(id) => {
+                let d = &self.prog.hir.ops[*id];
+                (d.literal_body, &d.body)
+            }
+            Closure::Let(d, _) => (d.literal_body, &d.body),
+            Closure::Lambda(l, _) => (l.literal_body, &l.body),
+        };
+        literal.then(|| match self.prog.literal_value(body) {
+            Some(Value::Int(_)) => "IntValue",
+            Some(Value::Str(_)) => "StringValue",
+            _ => unreachable!("startup literals are numerals or strings"),
+        })
+    }
+
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
     /// evaluates each argument, left to right, then runs the method, which calls the operator
     /// on each element in its own order and stops where it stops. `MethodValue` passes an
@@ -1550,6 +1539,11 @@ impl<'p> Machine<'p> {
 
     /// The body of the Java method `bi`, on its operator and its other arguments' values
     fn java_run(&self, bi: BuiltinId, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
+        if let Some(class) = self.operator_literal_class(op) {
+            return Err(Fault::eval(format!(
+                "Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"
+            )));
+        }
         let budget = self.budget();
         let name = java_name(bi);
         let java_tuple = |v: &Value, which: &str, name: &str| {

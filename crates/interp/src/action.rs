@@ -14,7 +14,8 @@ use std::rc::Rc;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Defer, Env, LetFrom, Machine, Members, St, let_frame, lookup, push,
+    ActionApplication, Binding, Closure, Ctx, Defer, Env, LetFrom, Machine, Members, St, let_frame,
+    lookup, push,
 };
 use crate::list::List;
 use crate::load::AfterAssigned;
@@ -1331,12 +1332,15 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
             }
             ExprKind::App(f, args) => match self.lambda_of(f, env, 0)? {
-                Some((binds, body, fenv)) => {
-                    let env2 = {
-                        let cx = self.cx();
-                        self.m.fcn_frame(binds, &fenv, args, env, &cx)?
-                    };
-                    self.go(body, &env2, k, act)
+                Some(lambda) => {
+                    match self
+                        .m
+                        .action_application(lambda, self.init, args, env, &self.cx())?
+                    {
+                        ActionApplication::Guard(true) => self.proceed(k, act),
+                        ActionApplication::Guard(false) => Ok(true),
+                        ActionApplication::Walk(body, env2) => self.go(body, &env2, k, act),
+                    }
                 }
                 None => self.guard(e, env, k, act),
             },

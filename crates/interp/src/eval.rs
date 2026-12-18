@@ -1732,7 +1732,7 @@ impl<'p> Machine<'p> {
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i, budget)?;
-                    let env2 = push(env, bind_slots(b, &x)?);
+                    let env2 = push(env, destructure_slots(b, &x)?);
                     if self.bool(body, &env2, cx)? {
                         return Ok(x);
                     }
@@ -2301,7 +2301,7 @@ impl<'p> Machine<'p> {
             {
                 return Ok(false);
             }
-            let env2 = push(env, bind_slots(b, x)?);
+            let env2 = push(env, destructure_slots(b, x)?);
             let was = self.effects.get();
             if was == Effects::Run {
                 self.effects
@@ -2321,7 +2321,7 @@ impl<'p> Machine<'p> {
         if !value::member(x, &set, budget).map_err(Fault::demote_module)? {
             return Ok(false);
         }
-        let env2 = push(env, bind_slots(b, x)?);
+        let env2 = push(env, destructure_slots(b, x)?);
         let was = self.effects.get();
         if was == Effects::Run {
             self.effects
@@ -2696,7 +2696,7 @@ impl<'p> Machine<'p> {
             if was == Effects::Run {
                 self.effects.set(match build { FunctionBuild::Construct(effects) => effects, FunctionBuild::Force => Effects::Deferred(Deferral::FunctionEntries) });
             }
-            let v = self.eval(body, env, cx);
+            let v = bound_entry(body, env, &k).and_then(|(entry, inner)| self.eval(entry, &inner, cx));
             self.effects.set(was);
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
@@ -3310,9 +3310,10 @@ impl<'p> Machine<'p> {
             }
             inner = push(
                 &inner,
-                bind_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
+                destructure_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
             );
         }
+        let (body, inner) = bound_entry(body, &inner, &key)?;
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
         } else {
@@ -3766,7 +3767,7 @@ impl<'p> Machine<'p> {
             let x = members.get(i, budget)?;
             // TLC binds a tuple bound to the member as it evaluates P on it; for non-reducible
             // sets `filter` captures any TlcError into `Lazy::FailedFilter`
-            let env2 = push(env, bind_slots(b, &x)?);
+            let env2 = push(env, destructure_slots(b, &x)?);
             if self.bool(body, &env2, cx)? {
                 budget.push(out, x)?;
                 if reducible {
@@ -3859,7 +3860,7 @@ impl<'p> Machine<'p> {
                   keys: &mut Vec<Value>,
                   f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
          -> R<bool> {
-            let env2 = push(env, bind_slots(b, x)?);
+            let env2 = push(env, destructure_slots(b, x)?);
             keys.push(x.clone());
             let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
             keys.pop();
@@ -4197,7 +4198,7 @@ impl<'p> Machine<'p> {
                     return Ok(None);
                 }
             }
-            inner = push(&inner, bind_slots(b, k)?);
+            inner = push(&inner, destructure_slots(b, k)?);
         } else {
             let Some(xs) = self.to_tuple(k)? else {
                 return Err(Fault::eval(format!(
@@ -4238,13 +4239,12 @@ impl<'p> Machine<'p> {
                         return Ok(None);
                     }
                 }
-                inner = push(&inner, bind_slots(b, part)?);
+                inner = push(&inner, destructure_slots(b, part)?);
             }
         }
         let cx = entry.ctx.as_ctx();
-        let res = self
-            .eval(entry.body, &inner, &cx)
-            .map_err(Fault::demote_module)?;
+        let (body, inner) = bound_entry(entry.body, &inner, k)?;
+        let res = self.eval(body, &inner, &cx).map_err(Fault::demote_module)?;
         Ok(Some(res))
     }
 
@@ -4300,7 +4300,7 @@ impl<'p> value::LazyEval for Machine<'p> {
         if !value::member(x, &entry.set, budget).map_err(Fault::demote_module)? {
             return Ok(false);
         }
-        let slots = bind_slots(entry.bind, x)?;
+        let slots = destructure_slots(entry.bind, x)?;
         let env2 = push(&entry.env, slots);
         let cx = entry.ctx.as_ctx();
         self.bool(entry.body, &env2, &cx)
@@ -4332,7 +4332,7 @@ impl<'p> value::LazyEval for Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, bind_slots(entry.bind, &x)?);
+            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
             if self
                 .bool(entry.body, &env2, &cx)
                 .map_err(Fault::demote_module)?
@@ -4364,7 +4364,7 @@ impl<'p> value::LazyEval for Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, bind_slots(entry.bind, &x)?);
+            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
             if self
                 .bool(entry.body, &env2, &cx)
                 .map_err(Fault::demote_module)?
@@ -4461,20 +4461,68 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
     )
 }
 
+/// Enters a function body after its key was bound to the captured domain
+fn bound_entry<'p>(body: &'p Expr, inner: &Env<'p>, key: &Value) -> R<(&'p Expr, Env<'p>)> {
+    // lowering gives a LET function a private application operator whose CASE
+    // guards recursive calls. Repeating it for the constructor's own entry would
+    // run domain effects twice and lose the target's KeepLazy control
+    if let ExprKind::CallLocal(slot, _) = &body.kind
+        && let (Binding::Let(def, ..), frame) = lookup(inner, *slot)
+        && def.name.ends_with(warpspec_syntax::lower::FUNCTION_APP)
+        && frame.slots.iter().any(|binding| {
+            // a nested constructor can call the same operator at a different key
+            matches!(binding, Binding::Let(owner, ..)
+                if matches!(&owner.body.kind, ExprKind::FuncCons(_, entry)
+                    if std::ptr::eq(entry.as_ref(), body)))
+        })
+    {
+        let ExprKind::Case(arms, None) = &def.body.kind else {
+            return Err(Fault::unsupported("unexpected local function lowering"));
+        };
+        let [(_, result)] = arms.as_slice() else {
+            return Err(Fault::unsupported("unexpected local function guard"));
+        };
+        return Ok((
+            result,
+            push(&Some(frame.clone()), vec![Binding::Val(key.clone())]),
+        ));
+    }
+    Ok((body, inner.clone()))
+}
+
+/// An action application either tests a built entry or walks a lambda's body
+pub(crate) enum ActionApplication<'p> {
+    Guard(bool),
+    Walk(&'p Expr, Env<'p>),
+}
+
 impl<'p> Machine<'p> {
     /// The frames the body of the function constructor `binds` (in `fenv`) is evaluated in
     /// at the argument `args` (in `env`), as TLC's `getFcnContext` binds them: an argument
     /// outside the domain is an error
-    pub(crate) fn fcn_frame(
+    pub(crate) fn action_application(
         &self,
-        binds: &'p [Bind],
-        fenv: &Env<'p>,
+        (binds, body, fenv): (&'p [Bind], &'p Expr, Env<'p>),
+        init: bool,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-    ) -> R<Env<'p>> {
-        // TLC builds the constructor, its bounds' sets included, before the argument
-        let sets = self.bind_sets(binds, fenv, cx)?;
+    ) -> R<ActionApplication<'p>> {
+        let sets = self.bind_sets(binds, &fenv, cx)?;
+        // getInitStates evaluates a reducible constructor before the key.
+        // getNextStates keeps it lazy so its body can assign primed variables
+        let built = if init && sets.iter().all(value::is_reducible) {
+            Some(self.build_func_cons_eager(
+                binds,
+                &sets,
+                body,
+                &fenv,
+                cx,
+                FunctionBuild::Construct(self.effects.get()),
+            )?)
+        } else {
+            None
+        };
         let arg = match args {
             [a] => self.eval(a, env, cx)?,
             _ => Value::seq(
@@ -4484,6 +4532,11 @@ impl<'p> Machine<'p> {
                 self.budget(),
             )?,
         };
+        if let Some(f) = built {
+            return Ok(ActionApplication::Guard(
+                apply(&f, &arg, self.budget())?.as_bool()?,
+            ));
+        }
         let arg = self.argument_tuple(&arg, binds.len() > 1)?;
         let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {
             (1, k) => vec![k.clone()],
@@ -4498,17 +4551,18 @@ impl<'p> Machine<'p> {
         if keys.is_empty() {
             return Err(outside());
         }
-        let mut out = fenv.clone();
+        let mut out = fenv;
         for ((b, set), key) in binds.iter().zip(&sets).zip(&keys) {
             if !value::member(key, set, self.budget())? {
                 return Err(outside());
             }
             out = push(
                 &out,
-                bind_slots(b, self.argument_tuple(key, b.tuple)?.as_ref())?,
+                destructure_slots(b, self.argument_tuple(key, b.tuple)?.as_ref())?,
             );
         }
-        Ok(out)
+        let (body, inner) = bound_entry(body, &out, &arg)?;
+        Ok(ActionApplication::Walk(body, inner))
     }
 }
 
@@ -5129,6 +5183,14 @@ fn expr_has_effects(e: &Expr) -> bool {
 
 /// The slots one bound binds for member `x`: the member, or a tuple's parts
 pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
+    // ContextEnumerator requires a TupleValue even when a function has keys 1..n
+    if b.tuple && !matches!(x, Value::Seq(_, Dom::Tuple)) {
+        return Err(Fault::eval("Argument mismatch in operator application.%1"));
+    }
+    destructure_slots(b, x)
+}
+
+fn destructure_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
     if !b.tuple {
         return Ok(vec![Binding::Val(x.clone())]);
     }

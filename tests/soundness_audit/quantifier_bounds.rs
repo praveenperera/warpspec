@@ -33,6 +33,37 @@ fn assert_bound(name: &str, inv: &str, tier0: &Tlc, compiled: &Tlc) {
 
 #[test]
 fn a_domain_past_an_empty_one_is_still_enumerated() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, element, want) in [
+        ("BindTuple", "<<1,2>>", Tlc::Passed((3, 4, 3))),
+        (
+            "BindFunction",
+            r"[i \in 1..2 |-> (x % 2) + i]",
+            Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"x":0})]),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == (\\E <<a,b>> \\in {{{element}}} : TRUE) /\\ x' = (x+1)%3\n====\n"
+        );
+        let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            if backend != "interp" && code == Some(1) {
+                assert_report(name, code, v, &Tlc::Refused);
+            } else {
+                if code == Some(75) {
+                    let totals = if v["stopped_bfs"].is_null() {
+                        &v["compiled_bfs"]
+                    } else {
+                        &v["stopped_bfs"]
+                    };
+                    assert_eq!(totals["generated"], 1, "{v}");
+                    assert_eq!(totals["distinct"], 1, "{v}");
+                }
+                assert_report(name, code, v, &want);
+            }
+        }
+    }
     let stop = Tlc::InitEvaluation;
     assert_bound(
         "PastEmptyNat",

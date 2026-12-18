@@ -318,9 +318,126 @@ fn check(
     (out.status.code(), json(&out))
 }
 
+fn applied_predicates_and_lazy_bounds() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\n";
+    for (name, init, exit) in [
+        ("InitUnbuilt", r"[i \in SUBSET {1} |-> y = i][{}]", 0),
+        (
+            "InitBuilt",
+            r"[i \in {1,2} |-> IF i = 1 THEN TRUE ELSE CASE FALSE -> TRUE][1] /\ y = 1",
+            75,
+        ),
+        (
+            "InitComplete",
+            r"y = 1 /\ [i \in {1,2} |-> IF i = 1 THEN TRUE ELSE CASE FALSE -> TRUE][1]",
+            0,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE y\nInit == {init}\nNext == UNCHANGED y\n====\n"
+        );
+        let (spec, conf) = write_spec(scratch.path(), name, &tla, cfg);
+        for backend in ["interp"]
+            .into_iter()
+            .chain(BACKENDS.into_iter().filter(|_| exit == 0))
+        {
+            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+            if compiled_refusal(backend == "interp", code, &v, name) {
+                continue;
+            }
+            assert_eq!(code, Some(exit), "{name}: {v}");
+            if exit == 0 {
+                assert_eq!(counts(&v), (1, 2, 1));
+            } else {
+                assert_eq!(v["error"]["kind"], "init_evaluation");
+                assert_eq!(v["stopped_bfs"]["generated"], 0);
+            }
+        }
+    }
+    for (expr, exit) in [
+        (r"LET r[t \in {V}] == Len(t) IN r[<<1, 2, 3>>]", 0),
+        (r"LET r[t \in {Len(V)}] == t IN r[3]", 0),
+        (r"[t \in {V} |-> Len(t)][<<1, 2, 3>>]", 0),
+        (r"LET r == [t \in {V} |-> Len(t)] IN r[<<1, 2, 3>>]", 0),
+        ("LenOf(V)", 0),
+        (r"LET r[t \in {V}] == Len(t) IN 3", 0),
+        (r"LET r[t \in {Print(7, V)}] == Len(t) IN r[<<1, 2, 3>>]", 0),
+        (
+            r"LET r[t \in {Print(7, V)}] == Len(t) IN <<r>>[1][<<1, 2, 3>>]",
+            0,
+        ),
+        ("Len(V)", 75),
+    ] {
+        let tla = r#"---- MODULE LazyBound ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Variant(tag, val) == [t \in {tag} |-> val]
+VariantGetOrElse(tag, v, d) == IF tag \in DOMAIN v THEN v[tag] ELSE d
+V == VariantGetOrElse("A", Variant("B", CASE FALSE -> <<1>>), <<1, 2, 3>>)
+LenOf(s) == LET r[t \in {s}] == Len(t) IN r[s]
+Init == x = EXPR
+Next == UNCHANGED x
+===="#
+            .replace("EXPR", expr);
+        let (spec, conf) = write_spec(scratch.path(), "LazyBound", &tla, cfg);
+        let (code, v) = crate::support::check(&spec, &conf, "interp", &[]);
+        assert_eq!(code, Some(exit), "{expr}: {v}");
+        if exit == 0 {
+            assert_eq!(counts(&v), (1, 2, 1));
+        } else {
+            assert_eq!(v["error"]["kind"], "init_evaluation");
+            assert_eq!(v["stopped_bfs"]["generated"], 0);
+        }
+        if expr.contains("Print") {
+            assert_eq!(v["prints"], json!(["7  <<1, 2, 3>>"]));
+        }
+    }
+    for (name, init, next, exit) in [
+        (
+            "ApplyInit",
+            r"x = 1 /\ [i \in {1} |-> y = i][1]",
+            "UNCHANGED <<x,y>>",
+            75,
+        ),
+        (
+            "ApplyNext",
+            r"x = 1 /\ y = 0",
+            r"[i \in {1} |-> y' = i][1] /\ UNCHANGED x",
+            0,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES x,y\nInit == {init}\nNext == {next}\n====\n"
+        );
+        let verify = |at: &str, code: Option<i32>, v: &Value| {
+            if compiled_refusal(at == "interp", code, v, at) {
+                return;
+            }
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["prints"], json!([]));
+            if exit == 0 {
+                assert_eq!(counts(v), (2, 3, 2));
+            } else {
+                assert_eq!(v["error"]["kind"], "init_evaluation");
+                assert_eq!(v["stopped_bfs"]["generated"], 0);
+                assert_eq!(v["stopped_bfs"]["distinct"], 0);
+                assert!(v["trace"].is_null());
+            }
+        };
+        let (spec, conf) = write_spec(scratch.path(), name, &tla, cfg);
+        let (code, v) = crate::support::check(&spec, &conf, "interp", &[]);
+        verify("interp", code, &v);
+        if name == "ApplyInit" {
+            check_all_modes(scratch.path(), name, &tla, cfg, verify);
+        }
+    }
+}
+
 /// TLC 2.19: no error, with the counts given (distinct, generated, depth)
 #[test]
 fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
+    applied_predicates_and_lazy_bounds();
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
         // the two cases of issue #57

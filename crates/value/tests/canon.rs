@@ -641,6 +641,13 @@ fn string_ops_follow_tlc_utf16_units() {
     let v = V(&t);
     let emoji = v.str("😀");
     let wrapped = v.str("a😀b");
+    assert!(matches!(
+        ops::apply::<_, OpError>(&t, &emoji, &v.int(1)),
+        Err(OpError::Tlc(OpFault::TypeMismatch {
+            expected: "a function",
+            ..
+        }))
+    ));
 
     assert_eq!(ops::len(&t, &emoji), Ok(2));
     assert_eq!(ops::len(&t, &wrapped), Ok(4));
