@@ -58,6 +58,40 @@ pub struct Counts {
     pub stop: Option<Stop>,
 }
 
+/// How a probe's count ended: only whether it ran to the end, never which check stopped it,
+/// since a probe may have left checks out and so has no verdict to give
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeEnd {
+    /// Every reachable state was counted
+    Exhausted,
+    /// The walk stopped before the end
+    Halted,
+}
+
+/// What [`count`] gives for a probe: states and depth, with no verdict
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeCounts {
+    pub distinct: u64,
+    pub generated: u64,
+    pub depth: u64,
+    pub end: ProbeEnd,
+}
+
+impl From<Counts> for ProbeCounts {
+    /// A verdict search's counts with its verdict forgotten, to compare with a probe's
+    fn from(c: Counts) -> Self {
+        ProbeCounts {
+            distinct: c.distinct,
+            generated: c.generated,
+            depth: c.depth,
+            end: match c.stop {
+                None => ProbeEnd::Exhausted,
+                Some(_) => ProbeEnd::Halted,
+            },
+        }
+    }
+}
+
 /// Fingerprints are already mixed, so the visited set hashes them as they are
 #[derive(Default)]
 struct FpHasher(u64);
@@ -274,6 +308,14 @@ pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
         std::mem::swap(&mut cur, &mut next);
     }
     counts(&seen, generated, depth, None)
+}
+
+/// Counts the probe `p`'s states as [`search`] walks them, with the verdict forgotten: a probe
+/// may have left out the checks TLC makes on pruned states, so its walk ends where a check it
+/// kept fails without saying which, and only [`search`] over a [`crate::CompiledModel`] reports
+/// one
+pub fn count(p: &crate::CompiledProbe) -> ProbeCounts {
+    ProbeCounts::from(search(&p.walk()))
 }
 
 #[cfg(test)]

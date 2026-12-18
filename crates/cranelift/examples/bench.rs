@@ -215,10 +215,9 @@ fn fastest<T: PartialEq + std::fmt::Debug>(runs: usize, mut f: impl FnMut() -> T
 
 fn run<R: Model>(name: &str, rustc: &R, runs: usize) {
     let start = Instant::now();
-    let module = warpspec_gen::fixtures::probe(name);
+    let module = warpspec_gen::fixtures::module(name);
     let lower_ms = start.elapsed().as_secs_f64() * 1e3;
-    let jit = CompiledModel::compile_skipping_pruned_checks(&module)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let jit = CompiledModel::compile(&module).unwrap_or_else(|e| panic!("{name}: {e}"));
     let compile_ms = jit.compile_time().as_secs_f64() * 1e3;
 
     let (t_jit, c_jit) = fastest(runs, || bfs::search(&jit));

@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use warpspec_abi::{FaultCause, FaultKind};
-use warpspec_cranelift::CompiledModel;
-use warpspec_cranelift::bfs::{self, Stop as CStop};
+use warpspec_cranelift::bfs::{self, ProbeEnd, Stop as CStop};
+use warpspec_cranelift::{CompiledModel, CompiledProbe};
 use warpspec_gen::pipeline::core_ir::{Action, CoreProgram, VerifiedCore, verify_core};
 use warpspec_gen::pipeline::lower::{LowerError, lower};
 use warpspec_gen::pipeline::specialize::specialize;
@@ -1305,12 +1305,11 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     };
     assert!(p.meta.pruned_checks && !p.meta.pruned_lowered);
     assert!(p.func("pruned").is_none());
-    let cm =
-        CompiledModel::compile_skipping_pruned_checks(p).expect("Cranelift compiles the probe");
-    let c = bfs::search(&cm);
+    let cp = CompiledProbe::compile(p).expect("Cranelift compiles the probe");
+    let c = bfs::count(&cp);
     assert_eq!(
-        (c.distinct, c.stop),
-        (3, None),
+        (c.distinct, c.end),
+        (3, ProbeEnd::Exhausted),
         "the probe sees no pruned state"
     );
 }

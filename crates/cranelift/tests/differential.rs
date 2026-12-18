@@ -4,8 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use warpspec_cranelift::bfs::Model;
-use warpspec_cranelift::{CompiledModel, StateBuf};
+use warpspec_cranelift::{CompiledModel, CompiledProbe, StateBuf};
 
 #[rustfmt::skip]
 #[path = "../../../model/gen/ewd998_n3.rs"]
@@ -83,7 +82,7 @@ impl Rng {
     }
 }
 
-fn jit_outcome(m: &CompiledModel, s: &[u64]) -> Outcome {
+fn jit_outcome(m: &CompiledProbe, s: &[u64]) -> Outcome {
     let mut out = StateBuf::new(m.words());
     let n = m.successors(s, &mut out);
     (
@@ -99,10 +98,10 @@ fn jit_outcome(m: &CompiledModel, s: &[u64]) -> Outcome {
 }
 
 /// The first `limit` reachable states in BFS order
-fn reachable(m: &CompiledModel, limit: usize) -> Vec<Vec<u64>> {
+fn reachable(m: &CompiledProbe, limit: usize) -> Vec<Vec<u64>> {
     let mut seen = std::collections::HashSet::new();
     let mut all: Vec<Vec<u64>> = Vec::new();
-    for s in Model::init(m).chunks_exact(m.words()) {
+    for s in m.meta().init.chunks_exact(m.words()) {
         if seen.insert(s.to_vec()) {
             all.push(s.to_vec());
         }
@@ -123,7 +122,7 @@ fn reachable(m: &CompiledModel, limit: usize) -> Vec<Vec<u64>> {
 }
 
 fn compare(name: &str, rustc: impl Fn(&[u64]) -> Option<Outcome>) {
-    let m = CompiledModel::compile_skipping_pruned_checks(&warpspec_gen::fixtures::probe(name))
+    let m = CompiledProbe::compile(&warpspec_gen::fixtures::probe(name))
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let states = reachable(&m, 3000);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
