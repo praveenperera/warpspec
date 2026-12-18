@@ -62,9 +62,13 @@ place left open somewhere else.
 - Assert exit codes, counts and traces, not just "no error".
 - Assert typed metadata (such as the generated `Model.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
-- Before pushing, run the full `--lib` suite of every crate the change touches (and
-  `actionlint` for a workflow change, whose jobs install every toolchain their steps call),
-  then review the whole diff afresh, without the reasoning that produced it.
+- Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
+  gates, `actionlint` for workflow changes, touched crate `--lib` suites, and affected
+  `soundness_audit` modules), then review the whole diff afresh, without the reasoning that
+  produced it.
+- Before implementing a TLC-semantics fix or changing a test expectation, run a minimal repro
+  through `cargo xtask tlc probe` against `tools/tla2tools.jar` so exit code, counts and
+  formatted output are confirmed first.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
   formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
