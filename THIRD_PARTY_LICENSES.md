@@ -179,7 +179,7 @@ Every crate that offers a choice of licenses offers MIT among them, and these bi
 | Crate | Version | License | Targets | Copyright notice |
 | --- | --- | --- | --- | --- |
 | [`addr2line`](https://crates.io/crates/addr2line/0.27.1) | 0.27.1 | `Apache-2.0 OR MIT` | Linux, macOS | Copyright (c) 2016-2018 The gimli Developers |
-| [`adler2`](https://crates.io/crates/adler2/2.0.1) | 2.0.1 | `0BSD OR MIT OR Apache-2.0` | Linux, macOS | Copyright (C) Jonas Schievink <jonasschievink@gmail.com> |
+| [`adler2`](https://crates.io/crates/adler2/2.0.1) | 2.0.1 | `0BSD OR MIT OR Apache-2.0` | All | Copyright (C) Jonas Schievink <jonasschievink@gmail.com> |
 | [`allocator-api2`](https://crates.io/crates/allocator-api2/0.2.22) | 0.2.22 | `MIT OR Apache-2.0` | All | No copyright line in the crate; authors: Zakarum |
 | [`anstream`](https://crates.io/crates/anstream/1.0.0) | 1.0.0 | `MIT OR Apache-2.0` | All | Copyright (c) Individual contributors |
 | [`anstyle`](https://crates.io/crates/anstyle/1.0.14) | 1.0.14 | `MIT OR Apache-2.0` | All | Copyright (c) Individual contributors |
@@ -232,7 +232,7 @@ Every crate that offers a choice of licenses offers MIT among them, and these bi
 | [`mach2`](https://crates.io/crates/mach2/0.6.0) | 0.6.0 | `BSD-2-Clause OR MIT OR Apache-2.0` | macOS arm64 | Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi |
 | [`memchr`](https://crates.io/crates/memchr/2.8.3) | 2.8.3 | `Unlicense OR MIT` | All | Copyright (c) 2015 Andrew Gallant |
 | [`memmap2`](https://crates.io/crates/memmap2/0.9.12) | 0.9.12 | `MIT OR Apache-2.0` | All | Copyright (c) 2020 Yevhenii Reizner<br>Copyright (c) 2015 Dan Burkert |
-| [`miniz_oxide`](https://crates.io/crates/miniz_oxide/0.9.1) | 0.9.1 | `MIT OR Zlib OR Apache-2.0` | Linux, macOS | Copyright 2013-2014 RAD Game Tools and Valve Software<br>Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC<br>Copyright (c) 2017 Frommi<br>Copyright (c) 2017-2024 oyvindln<br>Copyright (c) 2020 Frommi |
+| [`miniz_oxide`](https://crates.io/crates/miniz_oxide/0.9.1) | 0.9.1 | `MIT OR Zlib OR Apache-2.0` | All | Copyright 2013-2014 RAD Game Tools and Valve Software<br>Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC<br>Copyright (c) 2017 Frommi<br>Copyright (c) 2017-2024 oyvindln<br>Copyright (c) 2020 Frommi |
 | [`objc2`](https://crates.io/crates/objc2/0.6.5) | 0.6.5 | `MIT` | macOS | No copyright line in the crate; authors: Mads Marquart |
 | [`objc2-core-foundation`](https://crates.io/crates/objc2-core-foundation/0.3.2) | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` | macOS | No copyright line or authors in the crate; see its repository |
 | [`objc2-encode`](https://crates.io/crates/objc2-encode/4.1.0) | 4.1.0 | `MIT` | macOS | No copyright line in the crate; authors: Mads Marquart |

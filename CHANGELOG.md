@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- A CPU search without `--slots` that has moved to the compact set keeps its frontier deflated, each block of 1024 packed states compressed at deflate's fastest level as it is sealed: the frontier of a Realm barrier model, whose sparse message sets shift every later slot when one is added, takes 8.6 bytes a state instead of 18.6, so a run holds twice the frontier in its budget before it writes any to disk.
+- Once the compact set of a CPU search without `--slots` fills the memory budget beside the frontier, the frontier waits on disk before the search spills: the packed blocks of the next level so far and of this level not yet expanded go to an unlinked file in the spill directory and are read back as they are expanded, the disk space of each given back as it is read on Linux, so the budget goes to the visited set and the frontier costs disk only while it waits. Only as much goes to disk as brings the search back under the budget, and a disk that cannot take it with 4 GiB to spare stops the run, saying so. `--json`'s `extra.auto.frontier_spool` reports it.
+- A CPU search without `--slots` takes about a third of the memory on large models: past 2^27 slots (1 GiB) its fingerprint table no longer doubles, and each time it is half full its keys move into a compact set split into 2,048 shards by their top bits, at 6 to 7 bytes a state where the doubling table took 16 to 32 (and up to 48 while a doubling held both tables). Each shard grows on its own, by as little as it needs, so nothing is held twice but the few shards growing. Realm's MCDeepSwitch (634 million states) peaked at 11.5 GB instead of 31.6, and MCGiven2 (1.28 billion) at 17.7 GB instead of 60.0, with the same counts, and the states a run holds in memory before it spills are bounded by the budget at about 7 bytes each, rather than by the table's 3.65 billion at 2^32 slots. A successor is looked up in the set before the table. The hidden runner flag `--auto-compact-slots` sets the size (0 doubles as before), and `--json`'s `extra.auto.compact_set` reports the set.
+
 ## [0.5.0] - 2026-12-13
 
 ### Model support

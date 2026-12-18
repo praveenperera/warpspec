@@ -242,6 +242,29 @@ fn a_full_table_whose_keys_went_into_the_hot_tier_checkpoints_and_resumes() {
 }
 
 #[test]
+fn a_table_whose_keys_moved_into_the_compact_set_checkpoints_and_resumes() {
+    // past 2^12 slots the table's keys move into the sharded compact set; a checkpoint saves
+    // the set's keys beside the table's, and the resumed run puts them all in its table
+    let sp = fresh("auto-compact-spill-dir");
+    std::fs::create_dir_all(&sp).unwrap();
+    let mut flags = auto(None, &sp);
+    flags.extend(["--auto-compact-slots".to_string(), "4096".into()]);
+    // resumed with the set's flags, and without
+    for (name, resume) in [("auto-compact", &flags[..]), ("auto-compact-plain", &auto(None, &sp)[..])] {
+        let dir = fresh(name);
+        let o = run("lm_c6", Mode::Plain, &with_flags(&flags, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(40));
+        assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+        let v = json(&o);
+        assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(40)), "{v}");
+        let keys = v["extra"]["auto"]["compact_set"]["keys"].as_u64().unwrap();
+        assert!(keys > 4096 && keys < v["distinct"].as_u64().unwrap(), "{v}");
+        let o = run("lm_c6", Mode::Plain, &with_flags(resume, &["--recover", s(&dir)]), None);
+        assert!(o.status.success(), "{name}: {}", stderr(&o));
+        assert_eq!(counts(&json(&o)), LM, "{name}");
+    }
+}
+
+#[test]
 fn a_violation_past_the_spill_point_after_recovery_prints_the_whole_trace() {
     // trace_hanoi fails its invariant deep in the search, which a 256-byte budget spills at depth 6
     let sp = fresh("auto-violation-spill");

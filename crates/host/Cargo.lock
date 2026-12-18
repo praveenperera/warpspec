@@ -476,6 +476,7 @@ dependencies = [
  "libc",
  "libloading",
  "memmap2",
+ "miniz_oxide",
  "serde_json",
  "warpspec-abi",
  "warpspec-intern",
