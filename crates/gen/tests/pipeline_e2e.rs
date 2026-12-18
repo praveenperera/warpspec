@@ -149,3 +149,77 @@ fn liveness_counterexample_shows_alias() {
     let r = run("", "PROPERTY Live\nALIAS Show", "auto", 13);
     assert_eq!(r["lasso_trace"]["cycle"][0]["vars"], json!({"count":0}));
 }
+
+#[test]
+fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("BigFnSet.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE BigFnSet ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E f \\in [1..4 -> 1..9] : f[1] = x + 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT InvBig\n",
+    )
+    .unwrap();
+    let run_backend = |backend: &str, exit: i32| -> Value {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{backend}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let auto = run_backend("auto", 0);
+    assert_eq!(auto["cpu_backend"], "interp");
+    assert_eq!(auto["stats"], json!({"generated":4,"distinct":3,"depth":3}));
+    assert!(auto["decline"].is_string());
+
+    for backend in ["jit", "rustc"] {
+        let forced = run_backend(backend, 1);
+        assert_eq!(forced["result"], "stopped");
+        assert_eq!(forced["error"]["reason"], "limit");
+        let msg = forced["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("is too large"), "{backend}: {msg}");
+        assert!(!msg.contains("TooLarge {"), "{backend}: {msg}");
+    }
+}
+
+#[test]
+fn initial_invariant_violation_omits_closing_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("InitInv.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE InitInv ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..4\nNext == UNCHANGED x\nInv == x # 3\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in ["auto", "jit", "rustc", "interp"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["violation"]["property"], "Inv");
+        assert!(r.get("stats").is_none(), "{backend}: {r}");
+    }
+    let out = Command::new(binary())
+        .args(["check"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("states generated"), "{text}");
+}

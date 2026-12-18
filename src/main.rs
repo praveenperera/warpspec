@@ -225,8 +225,10 @@ fn execute(
     };
     let package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
-        Err(LowerError::Declined(DeclineReason::ResourceLimit { stop, .. })) => {
-            return Err(Stop::Limit(format!("{stop:?}")));
+        Err(LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }))
+            if gpu || !matches!(cpu, Cpu::Auto | Cpu::Interp) =>
+        {
+            return Err(Stop::Limit(stop.to_string()));
         }
         Err(LowerError::Declined(d)) => return fallback(ready, d.to_string()),
         Err(LowerError::Internal(e)) => {

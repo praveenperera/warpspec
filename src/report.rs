@@ -53,6 +53,10 @@ impl Answer {
 fn closing_stats(verdict: &Verdict, mut stats: Stats) -> Option<Stats> {
     use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt};
     let totals = match verdict {
+        // TLC prints no closing totals for a violation on an initial state
+        Verdict::Violated { .. } | Verdict::PropertyViolated { .. } if stats.init.is_none() => {
+            return None;
+        }
         Verdict::InitError {
             at: InitStep::Incomplete | InitStep::Unprintable,
             ..
@@ -472,6 +476,37 @@ mod tests {
         ] {
             let s = closing_stats(&verdict, stats.clone()).unwrap();
             assert_eq!((s.generated, s.distinct), (5, 1));
+        }
+    }
+
+    #[test]
+    fn initial_violation_omits_closing_totals() {
+        let init_stats = Stats {
+            generated: 4,
+            distinct: 4,
+            ..Default::default()
+        };
+        let next_stats = Stats {
+            init: Some(warpspec_interp::InitCount {
+                generated: 1,
+                distinct: 1,
+            }),
+            ..init_stats.clone()
+        };
+        for verdict in [
+            Verdict::Violated {
+                invariant: "Inv".into(),
+            },
+            Verdict::PropertyViolated {
+                kind: PropertyKind::Initial,
+                property: "P".into(),
+            },
+        ] {
+            assert_eq!(closing_stats(&verdict, init_stats.clone()), None);
+            assert_eq!(
+                closing_stats(&verdict, next_stats.clone()),
+                Some(next_stats.clone())
+            );
         }
     }
 
