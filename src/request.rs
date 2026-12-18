@@ -1,7 +1,9 @@
 //! Resolve CLI and environment choices before loading a specification
 use crate::{pcal, upgrade};
-use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use serde_json::json;
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
+use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_interp::Options;
 
@@ -38,47 +40,147 @@ pub(crate) enum Cpu {
     Interp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CudaBackend {
+    Ptx,
+    Nvrtc,
+    Oxide,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UsageError {
+    pub message: String,
+    pub json: bool,
+}
+
+fn has_json_flag(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| *a == "--json")
+}
+
+fn usage_message(err: &clap::Error) -> String {
+    let rendered = err.render().to_string();
+    rendered
+        .lines()
+        .next()
+        .unwrap_or("invalid arguments")
+        .trim_start_matches("error: ")
+        .to_owned()
+}
+
+fn usage_error_json(message: &str) -> String {
+    json!({
+        "result": "stopped",
+        "exit_code": StopKind::Usage.exit_code(),
+        "error": {
+            "kind": StopKind::Usage.as_wire(),
+            "reason": "usage",
+            "message": message,
+        },
+        "prints": [],
+    })
+    .to_string()
+}
+
+pub(crate) fn show_usage_error(err: &UsageError) -> ExitCode {
+    eprintln!("error: {}", err.message);
+    if err.json {
+        println!("{}", usage_error_json(&err.message));
+    }
+    ExitCode::from(StopKind::Usage.exit_code())
+}
+
 pub(crate) fn parse() -> Result<Cmd, ExitCode> {
     let args = pcal::rewrite_java_options(env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
-    match Cli::try_parse_from(args) {
+    let json = has_json_flag(&args);
+    match Cli::try_parse_from(&args) {
         Ok(cli) => Ok(cli.cmd),
-        Err(e) if is_pcal => {
-            eprintln!("{}", pcal::usage_error_json(&e.to_string()));
-            Err(ExitCode::FAILURE)
+        Err(e) => {
+            let _ = e.print();
+            if !e.use_stderr() {
+                return Err(ExitCode::SUCCESS);
+            }
+            if json {
+                let msg = usage_message(&e);
+                if is_pcal {
+                    println!("{}", pcal::usage_error_json(&msg));
+                } else {
+                    println!("{}", usage_error_json(&msg));
+                }
+            }
+            Err(ExitCode::from(StopKind::Usage.exit_code()))
         }
-        Err(e) => e.exit(),
     }
 }
 
-fn usage(message: impl Into<String>) -> ! {
-    Cli::command()
-        .error(ErrorKind::InvalidValue, message.into())
-        .exit()
+fn read_utf8_trimmed(
+    env: &impl Fn(&str) -> Option<OsString>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(value) = env(key) else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("{key} must be UTF-8"))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text.to_owned()))
 }
 
-fn cpu_backend(flag: Option<Cpu>) -> Cpu {
+fn cpu_backend(flag: Option<Cpu>, env: &impl Fn(&str) -> Option<OsString>) -> Result<Cpu, String> {
     if let Some(cpu) = flag {
-        return cpu;
+        return Ok(cpu);
     }
     const KEY: &str = "WARPSPEC_CPU_BACKEND";
-    let Some(value) = env::var_os(KEY) else {
-        return Cpu::Auto;
+    let Some(value) = read_utf8_trimmed(env, KEY)? else {
+        return Ok(Cpu::Auto);
     };
-    let value = value
-        .to_str()
-        .unwrap_or_else(|| usage(format!("{KEY} must be UTF-8")))
-        .trim();
     match value.to_ascii_lowercase().as_str() {
-        "" => Cpu::Auto,
-        "interpreter" | "tier0" => Cpu::Interp,
-        "rust" => Cpu::Rustc,
-        v => Cpu::from_str(v, true).unwrap_or_else(|_| {
-            usage(format!(
-                "{KEY}={value:?}: expected auto, jit, rustc or interp"
-            ))
-        }),
+        "interpreter" | "tier0" => Ok(Cpu::Interp),
+        "rust" => Ok(Cpu::Rustc),
+        v => Cpu::from_str(v, true)
+            .map_err(|_| format!("{KEY}={value:?}: expected auto, jit, rustc or interp")),
     }
+}
+
+fn cuda_backend(env: &impl Fn(&str) -> Option<OsString>) -> Result<Option<CudaBackend>, String> {
+    const KEY: &str = "WARPSPEC_CUDA_BACKEND";
+    let Some(value) = read_utf8_trimmed(env, KEY)? else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        "ptx" => Ok(Some(CudaBackend::Ptx)),
+        "nvrtc" => Ok(Some(CudaBackend::Nvrtc)),
+        "oxide" => Ok(Some(CudaBackend::Oxide)),
+        _ => Err(format!("{KEY}={value:?} is none of nvrtc, ptx and oxide")),
+    }
+}
+
+fn env_cache_limit(
+    env: &impl Fn(&str) -> Option<OsString>,
+    key: &str,
+) -> Result<Option<CacheLimit>, String> {
+    let Some(value) = read_utf8_trimmed(env, key)? else {
+        return Ok(None);
+    };
+    parse_limit(&value)
+        .map(Some)
+        .map_err(|e| format!("{key}: {e}"))
+}
+
+fn env_bytes(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = read_utf8_trimmed(env, key)? else {
+        return Ok(None);
+    };
+    parse_bytes(&value)
+        .map(Some)
+        .map_err(|e| format!("{key}: {e}"))
 }
 
 #[derive(Args)]
@@ -129,7 +231,7 @@ pub(crate) struct Check {
     #[arg(long, value_name = "N", value_parser = parse_slots)]
     slots: Option<u64>,
     /// Use a compact visited table of BUCKETS 64-byte buckets, ~6 bytes per state
-    #[arg(long, conflicts_with = "slots", value_name = "BUCKETS", value_parser = parse_count)]
+    #[arg(long, value_name = "BUCKETS", value_parser = parse_count)]
     compact: Option<u64>,
     /// Directory for spilling visited sets or liveness graphs to disk
     #[arg(long, value_name = "DIR")]
@@ -313,11 +415,11 @@ fn module_path(s: &str) -> Result<PathBuf, String> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
-    Automatic(Cpu),
+    Automatic { cpu: Cpu, cuda: Option<CudaBackend> },
     Cpu(Cpu),
-    Gpu,
+    Gpu { cuda: Option<CudaBackend> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -347,12 +449,16 @@ pub(crate) enum Seed {
 pub(crate) enum Table {
     Growing,
     Fixed(u64),
-    Compact(u64),
+    Compact {
+        buckets: u64,
+        level_slots: Option<u64>,
+    },
 }
 
 pub(crate) struct Storage {
     pub table: Table,
     pub spill: Option<Spill>,
+    pub live_spill_ram: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -383,15 +489,32 @@ pub(crate) struct Effects {
     pub cache: Cache,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Cache {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheOrigin {
+    Flag,
+    Env,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cache {
+    pub policy: CachePolicy,
+    pub code_limit: Option<CacheLimit>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum CachePolicy {
+    #[default]
     Default,
     Bypass,
     Directory {
         dir: PathBuf,
-        limit: Option<CacheLimit>,
+        dir_origin: CacheOrigin,
+        limit: Option<(CacheLimit, CacheOrigin)>,
     },
-    Limit(CacheLimit),
+    Limit {
+        limit: CacheLimit,
+        origin: CacheOrigin,
+    },
 }
 
 pub(crate) struct Request {
@@ -407,15 +530,29 @@ pub(crate) struct Request {
 }
 
 impl Check {
-    pub(crate) fn into_request(self) -> Request {
+    pub(crate) fn try_into_request(self) -> Result<Request, UsageError> {
+        self.try_into_request_with(|key| env::var_os(key))
+    }
+
+    pub(crate) fn try_into_request_with(
+        self,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Request, UsageError> {
+        let json = self.json;
+        let err = |message: String| UsageError { message, json };
         let backend = if self.gpu {
-            Backend::Gpu
+            Backend::Gpu {
+                cuda: cuda_backend(&env).map_err(&err)?,
+            }
         } else {
-            let cpu = cpu_backend(self.cpu_backend);
+            let cpu = cpu_backend(self.cpu_backend, &env).map_err(&err)?;
             if self.cpu {
                 Backend::Cpu(cpu)
             } else {
-                Backend::Automatic(cpu)
+                Backend::Automatic {
+                    cpu,
+                    cuda: cuda_backend(&env).map_err(&err)?,
+                }
             }
         };
         let mode = if let Some(depth) = self.dfid {
@@ -440,32 +577,43 @@ impl Check {
             Mode::Bfs
         };
         let table = match (self.slots, self.compact) {
-            (Some(n), _) => Table::Fixed(n),
-            (_, Some(n)) => Table::Compact(n),
-            _ => Table::Growing,
+            (level_slots, Some(buckets)) => Table::Compact {
+                buckets,
+                level_slots,
+            },
+            (Some(n), None) => Table::Fixed(n),
+            (None, None) => Table::Growing,
         };
-        let dir = self.cache_dir.or_else(|| {
-            env::var_os("WARPSPEC_CACHE_DIR")
+        let live_spill_ram = env_bytes(&env, "WARPSPEC_LIVE_SPILL_RAM").map_err(&err)?;
+        let dir = match self.cache_dir {
+            Some(dir) => Some((dir, CacheOrigin::Flag)),
+            None => env("WARPSPEC_CACHE_DIR")
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
-        let limit = self.cache_max.or_else(|| {
-            env::var_os("WARPSPEC_CACHE_MAX")
-                .filter(|v| !v.is_empty())
-                .map(|v| {
-                    parse_limit(&v.to_string_lossy())
-                        .unwrap_or_else(|e| usage(format!("WARPSPEC_CACHE_MAX: {e}")))
-                })
-        });
-        let cache = if self.no_cache {
-            Cache::Bypass
-        } else if let Some(dir) = dir {
-            Cache::Directory { dir, limit }
+                .map(|v| (PathBuf::from(v), CacheOrigin::Env)),
+        };
+        let limit = match self.cache_max {
+            Some(limit) => Some((limit, CacheOrigin::Flag)),
+            None => env_cache_limit(&env, "WARPSPEC_CACHE_MAX")
+                .map_err(&err)?
+                .map(|limit| (limit, CacheOrigin::Env)),
+        };
+        let code_limit = env_cache_limit(&env, "WARPSPEC_CODE_CACHE_MAX").map_err(&err)?;
+        let policy = if self.no_cache {
+            CachePolicy::Bypass
+        } else if let Some((dir, dir_origin)) = dir {
+            CachePolicy::Directory {
+                dir,
+                dir_origin,
+                limit,
+            }
         } else {
-            limit.map_or(Cache::Default, Cache::Limit)
+            match limit {
+                Some((limit, origin)) => CachePolicy::Limit { limit, origin },
+                None => CachePolicy::Default,
+            }
         };
         let g = self.generator;
-        Request {
+        Ok(Request {
             cfg: self.cfg.unwrap_or_else(|| self.spec.with_extension("cfg")),
             spec: self.spec,
             mode,
@@ -475,12 +623,13 @@ impl Check {
                     dir,
                     ram: self.spill_ram,
                 }),
+                live_spill_ram,
             },
             backend,
             effects: Effects {
                 output: Output::new(self.json, self.quiet),
                 no_trace: self.no_trace,
-                cache,
+                cache: Cache { policy, code_limit },
             },
             options: Options {
                 libs: g.libs,
@@ -496,7 +645,7 @@ impl Check {
                 set_cap: g.set_cap,
             },
             features: self.features,
-        }
+        })
     }
 }
 
@@ -590,25 +739,21 @@ pub(crate) struct Features {
 mod tests {
     use super::*;
 
-    fn request(args: &[&str]) -> Request {
+    fn try_request(args: &[&str], vars: &[(&str, OsString)]) -> Result<Request, UsageError> {
         let cli = Cli::try_parse_from(
-            [
-                "warpspec",
-                "check",
-                "Ring.tla",
-                "--cpu-backend",
-                "auto",
-                "--cache-max",
-                "128M",
-            ]
-            .into_iter()
-            .chain(args.iter().copied()),
+            ["warpspec", "check", "Ring.tla"]
+                .into_iter()
+                .chain(args.iter().copied()),
         )
         .unwrap();
         let Cmd::Check(c) = cli.cmd else {
             panic!("expected check")
         };
-        c.into_request()
+        c.try_into_request_with(|key| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+    }
+
+    fn request(args: &[&str]) -> Request {
+        try_request(args, &[]).unwrap()
     }
 
     #[test]
@@ -616,6 +761,7 @@ mod tests {
         let r = request(&["--simulate"]);
         assert_eq!(r.cfg, PathBuf::from("Ring.cfg"));
         assert_eq!(r.options.workers, 1);
+        assert_eq!(r.effects.cache, Cache::default());
         assert_eq!(
             r.mode,
             Mode::Walk(Walk {
@@ -660,16 +806,26 @@ mod tests {
             "--cpu",
             "--compact",
             "2^8",
+            "--slots",
+            "2^12",
             "--spill",
             "disk",
             "--spill-ram",
             "512MiB",
             "--cache-dir",
             "cache",
+            "--cache-max",
+            "128M",
             "-q",
         ]);
-        assert!(matches!(r.backend, Backend::Cpu(Cpu::Auto)));
-        assert_eq!(r.storage.table, Table::Compact(256));
+        assert_eq!(r.backend, Backend::Cpu(Cpu::Auto));
+        assert_eq!(
+            r.storage.table,
+            Table::Compact {
+                buckets: 256,
+                level_slots: Some(4096),
+            }
+        );
         assert_eq!(
             r.storage.spill,
             Some(Spill {
@@ -680,10 +836,123 @@ mod tests {
         assert_eq!(r.effects.output, Output::Text { quiet: true });
         assert_eq!(
             r.effects.cache,
-            Cache::Directory {
-                dir: "cache".into(),
-                limit: Some(CacheLimit::Bytes(128 << 20))
+            Cache {
+                policy: CachePolicy::Directory {
+                    dir: "cache".into(),
+                    dir_origin: CacheOrigin::Flag,
+                    limit: Some((CacheLimit::Bytes(128 << 20), CacheOrigin::Flag)),
+                },
+                code_limit: None,
             }
         );
+    }
+
+    #[test]
+    fn environment_whitespace_is_unset_and_valid_values_are_typed() {
+        let blank = try_request(
+            &[],
+            &[
+                ("WARPSPEC_CPU_BACKEND", OsString::from("   ")),
+                ("WARPSPEC_CACHE_DIR", OsString::from("")),
+                ("WARPSPEC_CACHE_MAX", OsString::from("  \t ")),
+                ("WARPSPEC_CODE_CACHE_MAX", OsString::from("   ")),
+                ("WARPSPEC_LIVE_SPILL_RAM", OsString::from("   ")),
+                ("WARPSPEC_CUDA_BACKEND", OsString::from("   ")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            blank.backend,
+            Backend::Automatic {
+                cpu: Cpu::Auto,
+                cuda: None
+            }
+        );
+        assert_eq!(blank.effects.cache, Cache::default());
+        assert_eq!(blank.storage.live_spill_ram, None);
+
+        let set = try_request(
+            &[],
+            &[
+                ("WARPSPEC_CPU_BACKEND", OsString::from(" rust ")),
+                ("WARPSPEC_CACHE_MAX", OsString::from(" 2G ")),
+                ("WARPSPEC_CODE_CACHE_MAX", OsString::from(" 0 ")),
+                ("WARPSPEC_LIVE_SPILL_RAM", OsString::from(" 512M ")),
+                ("WARPSPEC_CUDA_BACKEND", OsString::from(" ptx ")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            set.backend,
+            Backend::Automatic {
+                cpu: Cpu::Rustc,
+                cuda: Some(CudaBackend::Ptx),
+            }
+        );
+        assert_eq!(
+            set.effects.cache,
+            Cache {
+                policy: CachePolicy::Limit {
+                    limit: CacheLimit::Bytes(2 << 30),
+                    origin: CacheOrigin::Env,
+                },
+                code_limit: Some(CacheLimit::Bytes(0)),
+            }
+        );
+        assert_eq!(set.storage.live_spill_ram, Some(512 << 20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_environment_values_fail_as_usage_errors() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xff]);
+        for key in [
+            "WARPSPEC_CPU_BACKEND",
+            "WARPSPEC_CACHE_MAX",
+            "WARPSPEC_CODE_CACHE_MAX",
+            "WARPSPEC_LIVE_SPILL_RAM",
+            "WARPSPEC_CUDA_BACKEND",
+        ] {
+            let Err(err) = try_request(&[], &[(key, bad.clone())]) else {
+                panic!("expected non-UTF-8 error for {key}");
+            };
+            assert!(
+                err.message.contains(key) && err.message.contains("UTF-8"),
+                "{key}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_enforces_conflicts_bounds_and_module_paths() {
+        let auto_threads = request(&["--threads", "auto"]);
+        assert!(auto_threads.options.workers >= 1);
+        let trace_tla = request(&["--dump-trace-tla", "Trace_1.tla"]);
+        assert_eq!(
+            trace_tla.features.dump_trace_tla,
+            Some(PathBuf::from("Trace_1.tla"))
+        );
+        for bad in [
+            &["--dump-trace-tla", "123.tla"][..],
+            &["--simulate", "--generate"],
+            &["--build-only", "--no-cache"],
+            &["--checkpoint-interval", "10"],
+            &["--unsafe-symmetry-liveness", "--skip-liveness"],
+            &["--seq-words", "0"],
+            &["--seq-words", "17"],
+            &["--set-cap", "0"],
+            &["--set-cap", "65"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["warpspec", "check", "Ring.tla"]
+                        .into_iter()
+                        .chain(bad.iter().copied())
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

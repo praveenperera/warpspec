@@ -1,7 +1,10 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
     report,
-    request::{Backend, Cache, Cpu, Effects, Features, Mode, Output, Request, Storage, Table},
+    request::{
+        Backend, Cache, CacheOrigin, CachePolicy, Cpu, Effects, Features, Mode, Output, Request,
+        Storage, Table,
+    },
     zero_rustc::{self, search::End},
 };
 use std::{path::PathBuf, process::ExitCode};
@@ -19,6 +22,7 @@ enum Refusal {
     Search(&'static str),
     Storage(&'static str),
     Cache(&'static str),
+    Backend(&'static str),
     Feature(&'static str),
     Gpu,
 }
@@ -29,6 +33,7 @@ impl Refusal {
             Self::Search(f) => ("search mode", f),
             Self::Storage(f) => ("storage mode", f),
             Self::Cache(f) => ("cache policy", f),
+            Self::Backend(f) => ("backend policy", f),
             Self::Feature(f) => ("option", f),
             Self::Gpu => ("GPU execution", "--gpu"),
         };
@@ -58,56 +63,102 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
     let slots = match r.storage.table {
         Table::Growing => None,
         Table::Fixed(n) => Some(n),
-        Table::Compact(_) => return Err(Refusal::Storage("--compact")),
+        Table::Compact { .. } => return Err(Refusal::Storage("--compact")),
     };
     if r.storage.spill.is_some() {
         return Err(Refusal::Storage("--spill"));
     }
-    match r.effects.cache {
-        Cache::Default => (),
-        Cache::Bypass => return Err(Refusal::Cache("--no-cache")),
-        Cache::Directory { .. } => return Err(Refusal::Cache("--cache-dir")),
-        Cache::Limit(_) => return Err(Refusal::Cache("--cache-max")),
+    if r.storage.live_spill_ram.is_some() {
+        return Err(Refusal::Storage("WARPSPEC_LIVE_SPILL_RAM"));
     }
-    let f = &r.features;
+    match &r.effects.cache.policy {
+        CachePolicy::Default => (),
+        CachePolicy::Bypass => return Err(Refusal::Cache("--no-cache")),
+        CachePolicy::Directory { dir_origin, .. } => {
+            return Err(Refusal::Cache(match dir_origin {
+                CacheOrigin::Flag => "--cache-dir",
+                CacheOrigin::Env => "WARPSPEC_CACHE_DIR",
+            }));
+        }
+        CachePolicy::Limit { origin, .. } => {
+            return Err(Refusal::Cache(match origin {
+                CacheOrigin::Flag => "--cache-max",
+                CacheOrigin::Env => "WARPSPEC_CACHE_MAX",
+            }));
+        }
+    }
+    if r.effects.cache.code_limit.is_some() {
+        return Err(Refusal::Cache("WARPSPEC_CODE_CACHE_MAX"));
+    }
+    let Features {
+        seq_cap_room,
+        max_code_mb,
+        max_temps,
+        install_nvrtc,
+        fp128,
+        no_dense_bitmap,
+        frontier,
+        gpu_device,
+        auto_ram,
+        checkpoint,
+        checkpoint_interval,
+        recover,
+        unsafe_symmetry_liveness,
+        no_auto_widen,
+        trace_limit,
+        dump_dot,
+        dump_states,
+        coverage,
+        diff_trace,
+        dump_trace_json,
+        dump_trace_tla,
+        build_only,
+        gpu_report,
+    } = &r.features;
     for (requested, flag) in [
-        (f.gpu_report, "--gpu-report"),
-        (f.build_only, "--build-only"),
-        (f.install_nvrtc, "--install-nvrtc"),
-        (f.gpu_device.is_some(), "--gpu-device"),
-        (f.frontier.is_some(), "--frontier"),
-        (f.fp128, "--fp128"),
-        (f.no_dense_bitmap, "--no-dense-bitmap"),
-        (f.auto_ram.is_some(), "--auto-ram"),
-        (f.checkpoint.is_some(), "--checkpoint"),
-        (f.recover.is_some(), "--recover"),
-        (f.checkpoint_interval.is_some(), "--checkpoint-interval"),
-        (f.seq_cap_room, "--seq-cap-room"),
-        (f.max_code_mb.is_some(), "--max-code-mb"),
-        (f.max_temps.is_some(), "--max-temps"),
-        (f.unsafe_symmetry_liveness, "--unsafe-symmetry-liveness"),
-        (f.no_auto_widen, "--no-auto-widen"),
-        (f.trace_limit.is_some(), "--trace-limit"),
-        (f.dump_dot.is_some(), "--dump-dot"),
-        (f.dump_states.is_some(), "--dump-states"),
-        (f.coverage, "--coverage"),
-        (f.diff_trace, "--diff-trace"),
-        (f.dump_trace_json.is_some(), "--dump-trace-json"),
-        (f.dump_trace_tla.is_some(), "--dump-trace-tla"),
+        (*gpu_report, "--gpu-report"),
+        (*build_only, "--build-only"),
+        (*install_nvrtc, "--install-nvrtc"),
+        (gpu_device.is_some(), "--gpu-device"),
+        (frontier.is_some(), "--frontier"),
+        (*fp128, "--fp128"),
+        (*no_dense_bitmap, "--no-dense-bitmap"),
+        (auto_ram.is_some(), "--auto-ram"),
+        (checkpoint.is_some(), "--checkpoint"),
+        (recover.is_some(), "--recover"),
+        (checkpoint_interval.is_some(), "--checkpoint-interval"),
+        (*seq_cap_room, "--seq-cap-room"),
+        (max_code_mb.is_some(), "--max-code-mb"),
+        (max_temps.is_some(), "--max-temps"),
+        (*unsafe_symmetry_liveness, "--unsafe-symmetry-liveness"),
+        (*no_auto_widen, "--no-auto-widen"),
+        (trace_limit.is_some(), "--trace-limit"),
+        (dump_dot.is_some(), "--dump-dot"),
+        (dump_states.is_some(), "--dump-states"),
+        (*coverage, "--coverage"),
+        (*diff_trace, "--diff-trace"),
+        (dump_trace_json.is_some(), "--dump-trace-json"),
+        (dump_trace_tla.is_some(), "--dump-trace-tla"),
     ] {
         if requested {
             return Err(Refusal::Feature(flag));
         }
     }
     let search = match r.backend {
-        Backend::Cpu(cpu) | Backend::Automatic(cpu) => Ok(cpu),
-        Backend::Gpu => Err(Refusal::Gpu),
+        Backend::Cpu(cpu) | Backend::Automatic { cpu, cuda: None } => Ok(cpu),
+        Backend::Automatic { cuda: Some(_), .. } => {
+            return Err(Refusal::Backend("WARPSPEC_CUDA_BACKEND"));
+        }
+        Backend::Gpu { .. } => Err(Refusal::Gpu),
     };
     Ok(Plan { slots, search })
 }
 
 pub(crate) fn check(mut r: Request) -> ExitCode {
-    let json = matches!(r.effects.output, Output::Json);
+    let json = match r.effects.output {
+        Output::Json => true,
+        Output::Text { quiet: _ } => false,
+    };
     let mut startup_prints = vec![];
     let plan = match preflight(&r) {
         Ok(plan) => plan,
@@ -306,25 +357,31 @@ fn execute(
 pub(crate) fn tlc_check(
     spec: PathBuf,
     cfg: Option<PathBuf>,
-    mut options: Options,
+    options: Options,
     cpu: Cpu,
     gpu: bool,
     (json, no_trace): (bool, bool),
     compile: CompileOptions,
 ) -> ExitCode {
+    debug_assert!(options.slots.is_none());
     check(Request {
         cfg: cfg.unwrap_or_else(|| spec.with_extension("cfg")),
         spec,
         mode: Mode::Bfs,
         storage: Storage {
-            table: options.slots.take().map_or(Table::Growing, Table::Fixed),
+            table: Table::Growing,
             spill: None,
+            live_spill_ram: None,
         },
-        backend: if gpu { Backend::Gpu } else { Backend::Cpu(cpu) },
+        backend: if gpu {
+            Backend::Gpu { cuda: None }
+        } else {
+            Backend::Cpu(cpu)
+        },
         effects: Effects {
             output: Output::new(json, false),
             no_trace,
-            cache: Cache::Default,
+            cache: Cache::default(),
         },
         options,
         compile,

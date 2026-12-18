@@ -32,6 +32,9 @@ fn main() -> ExitCode {
             &java::ModulePath::default(),
             &jvm::JvmProperties::default(),
         ),
-        Cmd::Check(args) => dispatch::check(args.into_request()),
+        Cmd::Check(args) => match args.try_into_request() {
+            Ok(req) => dispatch::check(req),
+            Err(err) => request::show_usage_error(&err),
+        },
     }
 }
