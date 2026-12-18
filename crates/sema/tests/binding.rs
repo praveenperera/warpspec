@@ -214,6 +214,14 @@ fn a_root_declaration_is_bound_apart_from_the_standard_body() {
 fn a_scoped_value_on_a_java_method_loses_to_the_method() {
     let p = plan(M_STATE, R_STATE, "Len = [Sequences] 8").unwrap();
     assert!(p.scoped_winners().is_empty());
+
+    // bundled modules with Java overrides (`Bags`, `SequencesExt`, ...) are also overwritten by
+    // `processModuleOverrides`, while a module-scoped `<-` still runs after Java overrides
+    let r_bags = "---- MODULE R ----\nEXTENDS Bags\nVARIABLE x\nOverride(e, b) == TRUE\nInit == x = 1\nNext == x' = x\n====\n";
+    let p = plan(M_STATE, r_bags, "BagIn = [Bags] TRUE").unwrap();
+    assert!(p.scoped_winners().is_empty());
+    let p = plan(M_STATE, r_bags, "BagIn <-[Bags] Override").unwrap();
+    assert_eq!(p.scoped_winners().len(), 1);
 }
 
 #[test]

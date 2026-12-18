@@ -61,16 +61,21 @@ pub struct ExactTotals {
     distinct: u64,
     queue: u64,
     diameter: u64,
+    initial: u64,
+    duration: u64,
 }
 
 /// What a search counted where it stopped: the states generated, the distinct states found,
-/// the states left on the queue, and TLC's reporting diameter ([`reporting_diameter`])
+/// the states left on the queue, TLC's reporting diameter ([`reporting_diameter`]), the
+/// initial states generated (`TLCGet("stats").initial`), and the elapsed search seconds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SearchCounts {
     pub generated: u64,
     pub distinct: u64,
     pub queue: u64,
     pub diameter: u64,
+    pub initial: u64,
+    pub duration: u64,
 }
 
 impl ExactTotals {
@@ -93,6 +98,16 @@ impl ExactTotals {
     pub const fn diameter(&self) -> u64 {
         self.diameter
     }
+
+    /// `TLCGet("stats").initial`: initial states generated (including duplicates and pruned states)
+    pub const fn initial(&self) -> u64 {
+        self.initial
+    }
+
+    /// `TLCGet("duration")` and `TLCGet("stats").duration`: whole seconds elapsed
+    pub const fn duration(&self) -> u64 {
+        self.duration
+    }
 }
 
 /// Why a search has no totals TLC would read
@@ -111,13 +126,27 @@ pub enum TotalsUnavailable {
 ///
 /// ```compile_fail
 /// use warpspec_abi::finalization::{ExactTotals, Totals};
-/// let _ = Totals::Exact(ExactTotals { generated: 1, distinct: 1, queue: 0, diameter: 1 });
+/// let _ = Totals::Exact(ExactTotals {
+///     generated: 1,
+///     distinct: 1,
+///     queue: 0,
+///     diameter: 1,
+///     initial: 1,
+///     duration: 0,
+/// });
 /// ```
 ///
 /// ```
 /// use core::num::NonZeroU32;
 /// use warpspec_abi::finalization::{Executor, MainEnd, SearchCounts, Totals};
-/// let counts = SearchCounts { generated: 2, distinct: 1, queue: 0, diameter: 1 };
+/// let counts = SearchCounts {
+///     generated: 2,
+///     distinct: 1,
+///     queue: 0,
+///     diameter: 1,
+///     initial: 1,
+///     duration: 0,
+/// };
 /// let one = NonZeroU32::new(1).unwrap();
 /// assert!(Totals::of_stop(one, Executor::Worker, counts).exact().is_ok());
 /// ```
@@ -144,6 +173,8 @@ impl Totals {
                 distinct: counts.distinct,
                 queue: counts.queue,
                 diameter: counts.diameter,
+                initial: counts.initial,
+                duration: counts.duration,
             }),
             false => Totals::Unavailable(TotalsUnavailable::ParallelStop),
         }
@@ -1891,6 +1922,8 @@ mod tests {
             distinct: 1,
             queue: 0,
             diameter: 1,
+            initial: 1,
+            duration: 0,
         };
         let constant_at_one = |k| Ok::<_, ()>((k == 1).then_some(ResolutionFailure::Constant));
         let disposition = |post: Postconditions<'_, _>| match post.resolve(0, 2, constant_at_one) {
@@ -2004,6 +2037,8 @@ mod tests {
             distinct: 5001,
             queue: 4900,
             diameter: 2,
+            initial: 1,
+            duration: 0,
         };
         let [one, four] = [1, 4].map(|n| NonZeroU32::new(n).unwrap());
         for executor in [Executor::Worker, Executor::Liveness] {
@@ -2035,6 +2070,8 @@ mod tests {
             distinct: 1,
             queue: 0,
             diameter: 1,
+            initial: 1,
+            duration: 0,
         };
         let Ok(Resolved::Evaluating(e)) =
             Postconditions::after_success(four, counts).resolve(0, 3, |_| Ok::<_, ()>(None))

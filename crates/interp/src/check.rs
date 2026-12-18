@@ -5744,7 +5744,9 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
     fn stop_counts(&self) -> SearchCounts {
-        crate::finalize::search_counts(self.m, &self.stats)
+        let mut counts = crate::finalize::search_counts(self.m, &self.stats);
+        counts.duration = self.start.elapsed().as_secs();
+        counts
     }
 
     /// TLC's recovery of the trace `path` to `failure`, a check that ends at `end`. On the

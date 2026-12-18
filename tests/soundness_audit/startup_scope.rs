@@ -1015,15 +1015,30 @@ Post == PrintT(<<TLCGet("diameter"), SetToSeq({"a" \o "1", "z" \o "1"})>>)
             let out = run(&args);
             let v = json(&out);
             let at = format!("{b} simulate={simulate}");
-            assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            assert_eq!(
-                v["postcondition"]["printed"],
-                serde_json::json!([]),
-                "{at}: {v}"
-            );
-            for field in ["stats", "trace", "violation", "simulation"] {
-                assert!(v[field].is_null(), "{field} on {at}: {v}");
+            // On BFS, the interpreter and cold tier-0 run Post inside the search session that
+            // interned z1 during Init and a1 during Next, matching TLC's exact output. Compiled
+            // backends and simulation replay Post outside the search session and must refuse
+            // rather than invent startup ranks.
+            if !simulate && matches!(b, "interp" | AUTO_COLD) {
+                assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
+                assert_eq!(
+                    v["postcondition"]["printed"],
+                    serde_json::json!(["<<2, <<\"z1\", \"a1\">>>>"]),
+                    "{at}: {v}"
+                );
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(
+                    v["postcondition"]["printed"],
+                    serde_json::json!([]),
+                    "{at}: {v}"
+                );
+                for field in ["stats", "trace", "violation", "simulation"] {
+                    assert!(v[field].is_null(), "{field} on {at}: {v}");
+                }
             }
         }
     }

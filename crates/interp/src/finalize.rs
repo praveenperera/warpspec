@@ -1151,6 +1151,8 @@ pub(crate) fn search_counts(m: &Machine<'_>, stats: &Stats) -> SearchCounts {
         distinct: stats.distinct,
         queue: stats.queue,
         diameter: reporting_diameter(m.diameter.get().unwrap_or(1)),
+        initial: stats.init.map_or(stats.generated, |i| i.generated),
+        duration: stats.seconds.max(0.0) as u64,
     }
 }
 

@@ -60,24 +60,28 @@ impl Context {
         }
     }
 
-    /// The total `TLCGet(key)` or `TLCGet("stats").<key>` reads inside a finalizer, with the
-    /// finalizer's role; none outside a finalizer or for a key that names no total
+    /// The finished search's totals and the finalizer's role; none outside a finalizer
+    pub(crate) const fn finalizer_totals(&self) -> Option<(Totals, FinalizerRole)> {
+        match self {
+            Self::Running => None,
+            Self::Alias(frame) => Some((frame.totals, FinalizerRole::Alias)),
+            Self::Postcondition(last) => Some((last.totals, FinalizerRole::Postcondition)),
+        }
+    }
+
+    /// The total `TLCGet(key)` reads inside a finalizer, with the finalizer's role; none
+    /// outside a finalizer or for a key that names no direct `TLCGet` counter
     pub(crate) fn finalizer_total(
         &self,
         key: &str,
     ) -> Option<(Result<u64, TotalsUnavailable>, FinalizerRole)> {
-        match self {
-            Self::Running => None,
-            Self::Alias(frame) => total_for(frame.totals, key).map(|t| (t, FinalizerRole::Alias)),
-            Self::Postcondition(last) => {
-                total_for(last.totals, key).map(|t| (t, FinalizerRole::Postcondition))
-            }
-        }
+        let (totals, role) = self.finalizer_totals()?;
+        total_for(totals, key).map(|t| (t, role))
     }
 }
 
-/// The total `TLCGet(key)` reads from `totals`: none for a key that names no total, `Err` where
-/// the search has no totals TLC would read
+/// The total `TLCGet(key)` reads from `totals`: none for a key that names no direct `TLCGet`
+/// counter, `Err` where the search has no totals TLC would read
 fn total_for(totals: Totals, key: &str) -> Option<Result<u64, TotalsUnavailable>> {
     let read = |f: fn(&warpspec_abi::finalization::ExactTotals) -> u64| Some(totals.exact().map(f));
     match key {
@@ -85,6 +89,7 @@ fn total_for(totals: Totals, key: &str) -> Option<Result<u64, TotalsUnavailable>
         "distinct" => read(|t| t.distinct()),
         "queue" => read(|t| t.queue()),
         "diameter" => read(|t| t.diameter()),
+        "duration" => read(|t| t.duration()),
         _ => None,
     }
 }

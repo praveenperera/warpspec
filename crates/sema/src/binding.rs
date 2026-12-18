@@ -700,11 +700,16 @@ impl<'s, 'a> Planner<'s, 'a> {
         }
     }
 
-    /// `processModuleOverrides`: the standard modules' Java methods on their operators'
-    /// bodies and by name in the root table
+    /// `processModuleOverrides`: the standard and bundled modules' Java methods on their
+    /// operators' bodies and by name in the root table
     fn natives(&mut self) {
         for m in &self.sany.0 {
-            if !m.standard || !self.scopes.standard_module(&m.name) {
+            let java_module = if crate::shadow::is_standard_module(&m.name) {
+                m.standard && self.scopes.standard_module(&m.name)
+            } else {
+                crate::shadow::is_java_bundled(&m.name)
+            };
+            if !java_module {
                 continue;
             }
             for d in &m.definitions {

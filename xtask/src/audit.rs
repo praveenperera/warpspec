@@ -137,6 +137,62 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/cuda/", ENGINE_TESTS),
     ("crates/gen/", &["invariant_order", "gen_error_class"]),
     (
+        "crates/gen/src/pipeline/analysis",
+        &[
+            "evaluation_order",
+            "let_effects",
+            "runtime_effects",
+            "pruned_invariant",
+            "property_setup",
+            "lazy_filter_errors",
+            "record_order",
+            "value_order",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/schema",
+        &[
+            "stored_sets",
+            "interval_set_rep",
+            "symmetry_storage",
+            "value_order",
+            "record_order",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/specialize",
+        &[
+            "evaluation_order",
+            "let_effects",
+            "runtime_effects",
+            "successor_order",
+            "pruned_invariant",
+            "argument_order",
+            "lazy_filter_errors",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/core_ir",
+        &[
+            "evaluation_order",
+            "let_effects",
+            "runtime_effects",
+            "pruned_invariant",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/lower",
+        &[
+            "evaluation_order",
+            "pruned_invariant",
+            "successor_order",
+            "check_order",
+            "first_stop",
+            "runtime_effects",
+            "interval_set_rep",
+        ],
+    ),
+    (
         "crates/gen/src/act",
         &[
             "assigned",
@@ -476,6 +532,8 @@ const RULES: &[(&str, &[&str])] = &[
             "property_instances",
             "instance_enabled",
             "overrides",
+            "standard_replacement",
+            "startup_scope",
         ],
     ),
     ("crates/store/", &["symmetry_storage", "full_table"]),
@@ -817,6 +875,8 @@ fn needs_parity(change: &Change<'_>) -> bool {
         "crates/gen/src/plan",
         "crates/gen/src/sym",
         "crates/gen/src/direct_lir",
+        "crates/gen/src/pipeline/schema",
+        "crates/gen/src/pipeline/lower",
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))
@@ -1189,5 +1249,36 @@ mod tests {
                     .contains(missing)
             );
         }
+    }
+
+    #[test]
+    fn pipeline_and_binding_changes_select_their_audits_and_parity() {
+        let inventory = inventory();
+
+        let binding = inventory
+            .select([Change::Present("crates/sema/src/binding.rs")])
+            .unwrap();
+        assert!(binding.contains("standard_replacement"), "{binding:?}");
+        assert!(binding.contains("startup_scope"), "{binding:?}");
+        assert!(binding.contains("overrides"), "{binding:?}");
+
+        let analysis = inventory
+            .select([Change::Present("crates/gen/src/pipeline/analysis/solve.rs")])
+            .unwrap();
+        assert!(analysis.contains("pruned_invariant"), "{analysis:?}");
+        assert!(analysis.contains("runtime_effects"), "{analysis:?}");
+        assert!(analysis.contains("property_setup"), "{analysis:?}");
+
+        let lower = inventory
+            .select([Change::Present("crates/gen/src/pipeline/lower.rs")])
+            .unwrap();
+        assert!(lower.contains("successor_order"), "{lower:?}");
+        assert!(lower.contains("interval_set_rep"), "{lower:?}");
+        assert!(needs_parity(&Change::Present(
+            "crates/gen/src/pipeline/lower.rs"
+        )));
+        assert!(needs_parity(&Change::Present(
+            "crates/gen/src/pipeline/schema.rs"
+        )));
     }
 }

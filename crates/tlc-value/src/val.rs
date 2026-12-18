@@ -2867,10 +2867,17 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             (Lazy::Nat, Lazy::Int) | (Lazy::Int, Lazy::Nat) => Ok(false),
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
+            (Lazy::Any, Lazy::Any) => Err(Fault::module(format!(
+                "Attempted to compare {a} with the value\n{}",
+                crate::formats::ppr(&b.to_tla_string(budget)?)
+            ))),
             _ => Err(unlisted_eq(a, b)),
         },
         (Value::Set(_), Value::Lazy(y))
-            if matches!(&**y, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)) =>
+            if matches!(
+                &**y,
+                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+            ) =>
         {
             Err(Fault::eval(format!(
                 "Attempted to check equality of the set {} with the value:\n{}",
@@ -2879,7 +2886,10 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             )))
         }
         (Value::Lazy(x), Value::Set(_))
-            if matches!(&**x, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)) =>
+            if matches!(
+                &**x,
+                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+            ) =>
         {
             Err(Fault::eval(format!(
                 "Attempted to compare overridden value {} with non-overridden value:\n{}",
@@ -6433,9 +6443,22 @@ mod tests {
     fn enumerated_vs_unlisted_set_eq_errors_match_tlc_wording() {
         let empty = Value::set(vec![], B, false).unwrap();
         let one = Value::set(vec![Value::Int(1)], B, false).unwrap();
+        let any = Value::Lazy(LazySet::new(Lazy::Any));
         let nat = Value::Lazy(LazySet::new(Lazy::Nat));
         let seq_one = Value::Lazy(LazySet::new(Lazy::Seq(one.clone())));
 
+        assert_eq!(
+            eq(&any, &any, B).unwrap_err().message(),
+            "Attempted to compare ANY with the value\nANY"
+        );
+        assert_eq!(
+            eq(&empty, &any, B).unwrap_err().message(),
+            "Attempted to check equality of the set {} with the value:\nANY"
+        );
+        assert_eq!(
+            eq(&any, &empty, B).unwrap_err().message(),
+            "Attempted to compare overridden value ANY with non-overridden value:\n{}"
+        );
         assert_eq!(
             eq(&empty, &nat, B).unwrap_err().message(),
             "Attempted to check equality of the set {} with the value:\nNat"

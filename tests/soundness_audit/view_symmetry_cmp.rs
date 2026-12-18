@@ -916,7 +916,11 @@ fn symmetry_lir_uses_values_not_handle_order() {
     for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
         let blocker = warpspec_lir::lower_module(module.clone(), "queue", dialect)
             .expect_err("CPU-only arena");
-        assert!(blocker.reason.contains("arena"), "{blocker:?}");
+        assert_eq!(
+            blocker.kind,
+            warpspec_lir::gpu::Kind::InternedHandle,
+            "{blocker:?}"
+        );
     }
     let it = Interp::new(&module).unwrap();
     let state = |h: u64| Value::Array(vec![Value::int(Width::U64, i128::from(h))]);

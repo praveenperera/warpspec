@@ -261,19 +261,69 @@ impl Machine<'_> {
 
     /// Field `name` of `TLCGet("stats")` in a finalizer: one of the finished search's totals
     pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
-        let total = self.context().finalizer_total(name);
-        match total {
-            Some((Ok(n), _)) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
-                format!("the value of TLCGet(\"stats\").{name}")
-            }),
-            Some((Err(why), role)) => Err(Fault::unsupported(format!(
+        let Some((totals, role)) = self.context().finalizer_totals() else {
+            return Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name}, a field the interpreter does not report"
+            )));
+        };
+        let exact = totals.exact().map_err(|why| {
+            Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name} in {} after a search without TLC's totals ({why:?})",
                 role.label()
-            ))),
-            None => Err(Fault::unsupported(format!(
-                "TLCGet(\"stats\").{name}, a field the interpreter does not report"
-            ))),
-        }
+            ))
+        })?;
+        let val = match name {
+            "generated" => exact.generated(),
+            "distinct" => exact.distinct(),
+            "queue" => exact.queue(),
+            "diameter" => exact.diameter(),
+            "initial" => exact.initial(),
+            "duration" => exact.duration(),
+            "worker" => 0,
+            _ => {
+                return Err(Fault::unsupported(format!(
+                    "TLCGet(\"stats\").{name}, a field the interpreter does not report"
+                )));
+            }
+        };
+        int(i64::try_from(val).unwrap_or(i64::MAX), || {
+            format!("the value of TLCGet(\"stats\").{name}")
+        })
+    }
+
+    /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's
+    /// `AbstractChecker.getStatistics` field order
+    pub(crate) fn stats_record(&self) -> R<Value> {
+        let Some((totals, role)) = self.context().finalizer_totals() else {
+            return Err(Fault::unsupported("TLCGet(\"stats\")"));
+        };
+        let exact = totals.exact().map_err(|why| {
+            Fault::unsupported(format!(
+                "TLCGet(\"stats\") in {} after a search without TLC's totals ({why:?})",
+                role.label()
+            ))
+        })?;
+        let i = &self.prog.interner;
+        let field = |name: &str, n: u64| -> R<(Atom, Value)> {
+            Ok((
+                i.atom(name),
+                int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                    format!("the value of TLCGet(\"stats\").{name}")
+                })?,
+            ))
+        };
+        Value::insertion_record(
+            vec![
+                field("queue", exact.queue())?,
+                field("distinct", exact.distinct())?,
+                field("initial", exact.initial())?,
+                field("generated", exact.generated())?,
+                field("diameter", exact.diameter())?,
+                field("duration", exact.duration())?,
+                (i.atom("worker"), Value::Int(0)),
+            ],
+            self.budget(),
+        )
     }
 
     /// The level `TLCGet("level")` reads: the state's, primed the next state's, which
@@ -1073,6 +1123,11 @@ impl<'p> Machine<'p> {
                     })
                 }
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
+                Value::Str(s)
+                    if s.as_str() == "stats" && self.context().finalizer_slots().is_some() =>
+                {
+                    self.stats_record()
+                }
                 Value::Str(s)
                     if s.as_str() == "all:named"
                         && let Some((_, role)) = self.context().finalizer_slots() =>

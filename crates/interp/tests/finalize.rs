@@ -1124,6 +1124,69 @@ Al == [x |-> x, d |-> TLCGet(\"distinct\")]";
     assert!(matches!(live_w2, Stop::Unsupported(_)), "{live_w2:?}");
 }
 
+/// `TLCGet("stats").initial` counts duplicate initial emissions, whole `TLCGet("stats")` builds
+/// TLC's unnormalized record in `AbstractChecker.getStatistics` field order (`ToString` keeps
+/// insertion order, `PrintT` sorts by intern rank), and direct `TLCGet("initial")` fails as
+/// undefined
+#[test]
+fn postcondition_stats_record_and_initial_match_tlc() {
+    let dup = check(
+        "StatsDupInit",
+        "Init == x = 1 \\/ x = 1\nNext == x' = x\nPost == TLCGet(\"stats\").initial = 2 /\\ TLCGet(\"stats\").worker = 0 /\\ TLCGet(\"duration\") >= 0",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("StatsDupInit succeeds");
+    assert_eq!(dup.report.verdict, Verdict::Passed);
+    assert_eq!(ran(&dup), held(&["Post"]));
+
+    let whole = check(
+        "WholeStats",
+        "Init == x = 1\nNext == x' = x\nPost == PrintT(ToString(TLCGet(\"stats\"))) /\\ PrintT(TLCGet(\"stats\"))",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("WholeStats succeeds");
+    assert_eq!(ran(&whole), held(&["Post"]));
+    let ps = prints(&whole);
+    assert_eq!(ps.len(), 2, "{ps:?}");
+    let seconds = ps[1]
+        .split_once("duration |-> ")
+        .unwrap()
+        .1
+        .split_once(',')
+        .unwrap()
+        .0
+        .parse::<u64>()
+        .unwrap();
+    assert_eq!(
+        ps,
+        vec![
+            format!(
+                r#""[queue |-> 0, distinct |-> 1, initial |-> 1, generated |-> 2, diameter |-> 1, duration |-> {seconds}, worker |-> 0]""#
+            ),
+            format!(
+                "[worker |-> 0, duration |-> {seconds}, generated |-> 2, diameter |-> 1, distinct |-> 1, initial |-> 1, queue |-> 0]"
+            ),
+        ]
+    );
+
+    // direct `TLCGet("initial")` is not a TLC key (only `TLCGet("stats").initial` is),
+    // so `finalizer_total` must not expose it and `TLCGet` must refuse rather than pass
+    let undef = check(
+        "DirectGetInitial",
+        "Init == x = 1\nNext == x' = x\nPost == TLCGet(\"initial\") = 1",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .expect("direct TLCGet(\"initial\") refuses cleanly");
+    assert!(
+        matches!(
+            ran(&undef).as_slice(),
+            [("Post", PostconditionHeld::Refused(why))] if why.contains("TLCGet(\"initial\")")
+        ),
+        "{:?}",
+        ran(&undef)
+    );
+}
+
 /// `CounterExample` top-level field order and inner aliased-record normalization match TLC:
 /// under SpecTE (default), reported non-empty counterexamples intern `"state"` before `"action"`
 /// and deep-normalize (sorting by intern order and normalizing inner records); under
