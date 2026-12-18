@@ -1474,6 +1474,21 @@ mod tests {
             ),
             other => panic!("simulation: expected a refusal, got {:?}", other.err()),
         }
+        let skipped = Model {
+            meta: ModelMeta {
+                dropped_checks: false,
+                pruned: warpspec_lir::meta::Pruned::Skipped,
+                ..meta.clone()
+            },
+            cu: String::new(),
+        };
+        match Simulator::open(&unloaded(skipped, crate::Program::Simulate), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
+            ),
+            other => panic!("simulation: expected a refusal, got {:?}", other.err()),
+        }
     }
 
     const ERR: usize = 3;

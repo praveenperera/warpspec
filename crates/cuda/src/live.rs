@@ -692,6 +692,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 /// Records the state graph of `model` with `dev`'s liveness kernels and checks its liveness
 /// properties; `opts` comes from a safety search of the same model.
 pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
+    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| LiveError::Load(e.to_string()))?;
     let Some(live) = model.live_meta() else {
         return Err(LiveError::Load(
             "the model has no lowered liveness pass".into(),

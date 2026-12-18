@@ -2874,6 +2874,35 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     .unwrap();
     assert_eq!(out.verdict, Verdict::Holds);
 
+    // a model without a check TLC makes never reaches the recording
+    for unchecked in [
+        ModelMeta {
+            dropped_checks: true,
+            ..meta.clone()
+        },
+        ModelMeta {
+            pruned: Pruned::Skipped,
+            ..meta.clone()
+        },
+    ] {
+        let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
+        let err = run_live(
+            &mut dev,
+            &unchecked,
+            &live_sf,
+            RunParams {
+                cap_states: 3,
+                cap_edges: 4,
+                n_init: 1,
+                kept_id: kept_id.clone(),
+                deadlock: true,
+                setup_s: 0.0,
+            },
+        )
+        .expect_err("the liveness pass refuses it");
+        assert!(matches!(err, LiveError::Load(_)), "{err:?}");
+    }
+
     // ERR_TABLE_FULL in recording returns LiveError::TableFull
     let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
     dev.inject_table_full = true;

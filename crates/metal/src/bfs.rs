@@ -907,16 +907,26 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     }
 
     #[test]
-    fn a_model_that_left_out_a_check_never_reaches_the_simulator() {
-        let mut m = stepper();
-        m.meta.dropped_checks = true;
-        let Err(err) = crate::sim::Simulator::new(&m) else {
-            panic!("a simulation of a probe's model");
-        };
-        assert_eq!(
-            err.to_string(),
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-        );
+    fn a_model_that_leaves_out_a_check_never_reaches_the_simulator() {
+        let mut dropped = stepper();
+        dropped.meta.dropped_checks = true;
+        let mut skipped = stepper();
+        skipped.meta.pruned = warpspec_lir::meta::Pruned::Skipped;
+        for (m, why) in [
+            (
+                dropped,
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+            ),
+            (
+                skipped,
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
+            ),
+        ] {
+            let Err(err) = crate::sim::Simulator::new(&m) else {
+                panic!("a simulation of a model without its checks");
+            };
+            assert_eq!(err.to_string(), why);
+        }
     }
 
     #[test]
