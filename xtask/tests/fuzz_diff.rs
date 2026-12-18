@@ -330,7 +330,9 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
     // values by text, as warpspec does (tests/cross_product.rs's tlc_value_order holds the
     // rest), under TLC and warpspec's exact, spilling and JIT searches
     let scratch = tempfile::tempdir().unwrap();
-    let oracles = oracles(&scratch.path().join("cache"));
+    let mut oracles = oracles(&scratch.path().join("cache"));
+    // use the same pinned overrides as the campaign even with a standalone TLC jar
+    oracles.tlc.community = Some(xtask::verify::suites::community_jar(&root()).unwrap());
     for t in Template::ADVERSARIAL {
         // temporal cases and seeded walks have their own oracle tests below
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
@@ -346,6 +348,19 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
             case.write(&dir).unwrap();
             let mut s = Session::for_spec(&oracles, &dir, 3);
             let bfs = s.check(Check::Bfs).unwrap();
+            if t == Template::ModuleOverrides && seed == 0 {
+                let run = s.tlc(TlcMode::Bfs).unwrap();
+                assert_eq!(run.outcome, Outcome::Pass);
+                assert_eq!(
+                    run.stats,
+                    Some(Stats {
+                        generated: 2,
+                        distinct: 1,
+                        depth: Some(1)
+                    })
+                );
+                assert_eq!(bfs, CheckResult::Agree);
+            }
             assert!(
                 !matches!(bfs, CheckResult::Mismatch { .. }),
                 "{} seed {seed}: {bfs:?}",
@@ -399,7 +414,7 @@ fn seeded_walks_compare_counterexamples_and_distinguish_stops() {
     for (index, feature, expected) in [
         (0, "live_deadlock", Terminal::Matched),
         (1, "random_element", Terminal::Unsupported),
-        (2, "successor_order", Terminal::Refused),
+        (2, "successor_order", Terminal::Matched),
         (6, "ordered_trace", Terminal::Matched),
         (8, "walk_deadlock", Terminal::Matched),
         (11, "bounded_walk", Terminal::Matched),
@@ -413,11 +428,26 @@ fn seeded_walks_compare_counterexamples_and_distinguish_stops() {
         let mut session = Session::for_spec(&oracles, scratch.path(), 3);
         for check in Template::SimulationOrder.default_checks() {
             let result = session.check(check).unwrap();
+            let expected = if feature == "successor_order" && check == Check::Generate {
+                Terminal::Refused
+            } else {
+                expected
+            };
             assert_eq!(
                 result.terminal(),
                 expected,
                 "{check:?} {feature}: {result:?}"
             );
+        }
+        if feature == "successor_order" {
+            for run in [
+                session.tlc(TlcMode::Walk(Walk::Simulate)).unwrap(),
+                session.ws(WsMode::Walk(Walk::Simulate)).unwrap(),
+            ] {
+                assert_eq!(run.outcome, Outcome::Invariant("Second".into()));
+                assert_eq!(run.states, ["x = 0\n", "x = 55\n"]);
+                assert_eq!(run.generated, Some(2));
+            }
         }
         if feature == "ordered_trace" {
             let run = session.tlc(TlcMode::Walk(Walk::Simulate)).unwrap();
