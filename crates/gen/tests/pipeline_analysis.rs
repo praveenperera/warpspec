@@ -2343,3 +2343,99 @@ fn membership_in_an_infinite_set_fails_for_every_other_kind() {
         },
     );
 }
+
+/// TLC checks the invariants of a state a constraint discards (`ModelChecker.doNext`,
+/// `DoInitFunctor.addElement`), so a fault, print or register access that only a discarded
+/// state reaches is in the invariant's proof. TLC's answers: `PrunedInit` stops with exit 75
+/// on the Init state the constraint discards, `PrunedNext` prints `"discarded"`,
+/// `PrunedAction` reports the invariant's error on the successor the action constraint
+/// discards, and `PrunedRegister` reads and writes the register there
+#[test]
+fn a_discarded_state_still_has_its_invariants_proven() {
+    struct Case {
+        name: &'static str,
+        body: &'static str,
+        cfg: &'static str,
+        may_fault: bool,
+        prints: bool,
+    }
+    let constrained = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\n";
+    let cases = [
+        Case {
+            name: "PrunedInit",
+            body: "EXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 5}\nNext == x' = x\n\
+                   Bound == x < 3\nInv == x = 5 => 1 \\div 0 = 0",
+            cfg: constrained,
+            may_fault: true,
+            prints: false,
+        },
+        Case {
+            name: "PrunedNext",
+            body: "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n\
+                   Bound == x < 3\nInv == x = 3 => PrintT(\"discarded\")",
+            cfg: constrained,
+            may_fault: false,
+            prints: true,
+        },
+        Case {
+            name: "PrunedAction",
+            body: "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\n\
+                   Step == x' # 2\nInv == x = 2 => 1 \\div 0 = 0",
+            cfg: "INIT Init\nNEXT Next\nACTION_CONSTRAINT Step\nINVARIANT Inv\n",
+            may_fault: true,
+            prints: false,
+        },
+    ];
+    for case in cases {
+        with_input(&module(case.name, case.body), case.cfg, |input| {
+            let solved = analyze(input, &probe()).expect("analysis");
+            let inv = input.program.ops[op(input, "Inv")].body.id();
+            let Proof::Proven { may_fault, effects } = solved.proof(inv) else {
+                panic!("{}: TLC evaluates Inv", case.name);
+            };
+            assert_eq!(may_fault, case.may_fault, "{}", case.name);
+            assert_eq!(effects.prints, case.prints, "{}", case.name);
+        });
+    }
+    // a register read only the discarded state reaches is an effect no compiled search orders
+    let body = "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0 /\\ TLCSet(1, 0)\n\
+                Next == x' = x + 1\nBound == x < 3\n\
+                Inv == x = 3 => TLCSet(1, TLCGet(1) + 1)";
+    with_input(
+        &module("PrunedRegister", body),
+        constrained,
+        |input| match analyze(input, &probe()) {
+            Err(DeclineReason::UnsupportedEffect { op: at, .. }) => {
+                assert_eq!(at, Some(op(input, "Inv")));
+            }
+            other => panic!("the register read declines: {:?}", other.err()),
+        },
+    );
+}
+
+/// Past the states the walk follows one by one, the rounds over covers still prove the
+/// invariants of the successors a constraint discards, once the covers settle: here the
+/// covers hold every kept value before the rounds start, and only the discarded successor
+/// has `y = 999`. TLC reports Inv's error there after 45002 states generated, 22500 distinct
+#[test]
+fn a_discarded_successor_past_the_exact_walk_has_its_invariants_proven() {
+    let tla = module(
+        "PrunedWide",
+        "EXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
+         Up == x' = (x + 1) % 150 /\\ y' = y\nRight == x' = x /\\ y' = (y + 1) % 150\n\
+         Out == x = 149 /\\ y = 149 /\\ x' = 0 /\\ y' = 999\nNext == Up \\/ Right \\/ Out\n\
+         Bound == y <= 149\nInv == y = 999 => 1 \\div 0 = 0",
+    );
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\n";
+    with_input(&tla, cfg, |input| {
+        let solved = analyze(input, &probe()).expect("analysis");
+        let inv = input.program.ops[op(input, "Inv")].body.id();
+        let Proof::Proven { may_fault, .. } = solved.proof(inv) else {
+            panic!("TLC evaluates Inv");
+        };
+        assert!(
+            may_fault,
+            "the discarded successor with y = 999 divides by zero"
+        );
+    });
+}
