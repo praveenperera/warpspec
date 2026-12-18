@@ -937,9 +937,11 @@ impl<'p> Machine<'p> {
         let Value::Seq(xs, _) = &log else {
             return Err(decline(format!("of {log}, which is no tuple")));
         };
-        for operator in [&clock, &node, &domain] {
-            self.check_java_operator(BuiltinId::Java(JavaNative::CausalOrder), operator)?;
-        }
+        self.check_java_operators(
+            BuiltinId::Java(JavaNative::CausalOrder),
+            [&clock, &node, &domain],
+            None,
+        )?;
         // an operator argument's error is the Java's exception, whose text TLC wraps
         let apply = |c, v: Value| {
             self.apply_closure(c, vec![v], cx).map_err(|f| match f {

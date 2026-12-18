@@ -63,6 +63,17 @@ const SETUP_CFG: &str = "INIT Init\nNEXT Next\nPROPERTY Goal\nINVARIANT Inv\n";
 #[test]
 fn a_false_constant_in_a_property_stops_before_the_search() {
     use super::temporal_shape::{Expected, check_temporal_case};
+    check_temporal_case(
+        r"\A i \in {}, q \in {IF FALSE THEN x ELSE Head(<<>>)} : FALSE",
+        "",
+        Expected::TemporalError,
+    );
+    check_temporal_case(
+        r"\E q \in {IF FALSE THEN x ELSE 0} : <>(x = q)",
+        "",
+        Expected::Pass,
+    );
+    check_temporal_case(r"[]<>(\E q \in {x} : x = q)", "", Expected::Pass);
     check_temporal_case(r"Never(x)", "", Expected::Config);
     check_temporal_case(r"[](x >= 0) /\ Never(x)", "", Expected::Config);
     check_temporal_case(r"LET N(v) == FALSE IN N(x)", "", Expected::Config);

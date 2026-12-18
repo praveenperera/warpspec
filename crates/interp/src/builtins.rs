@@ -752,9 +752,7 @@ impl<'p> Machine<'p> {
                 match check {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
-                        if self.operator_literal_class(&op).is_some() {
-                            return Err(Fault::module("BagOfAll expects an operator"));
-                        }
+                        self.check_java_operators(bi, [&op], None)?;
                         return self.combine_bags(&values, Some(&op), cx);
                     }
                     BagCheck::Difference | BagCheck::Subset => {
@@ -1036,6 +1034,7 @@ impl<'p> Machine<'p> {
             BuiltinId::SelectSeq => {
                 let xs = seq_of(&ev(0)?, "SelectSeq")?;
                 let test = self.closure_of(&args[1], env)?;
+                self.check_java_operators(bi, [&test], Some(xs.len()))?;
                 let budget = self.budget();
                 let mut out = Vec::new();
                 for x in xs.iter() {
@@ -1276,6 +1275,7 @@ impl<'p> Machine<'p> {
             BuiltinId::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
                 let lt = self.closure_of(&args[1], env)?;
+                self.check_java_operators(bi, [&lt], Some(xs.len()))?;
                 let budget = self.budget();
                 let mut v = budget.vec_of(&xs)?;
                 // an insertion sort: stable, and asks the order only of neighbours
@@ -1437,8 +1437,7 @@ impl<'p> Machine<'p> {
         let g = self.eval(&args[0], env, cx)?;
         let vl = self.closure_of(&args[1], env)?;
         let el = self.closure_of(&args[2], env)?;
-        self.check_java_operator(BuiltinId::DotDiGraph, &vl)?;
-        self.check_java_operator(BuiltinId::DotDiGraph, &el)?;
+        self.check_java_operators(BuiltinId::DotDiGraph, [&vl, &el], None)?;
         let budget = self.budget();
         let i = &self.prog.interner;
         let graph = crate::eval::concrete_function(&g, budget)?;
@@ -1497,8 +1496,8 @@ impl<'p> Machine<'p> {
         Ok(Value::Str(i.atom(&out)))
     }
 
-    /// Java class of a literal that Tool.lookup supplies in place of an operator
-    fn operator_literal_class(&self, op: &Closure<'p>) -> Option<&'static str> {
+    /// Literal that Tool.lookup supplies in place of an operator
+    fn operator_literal(&self, op: &Closure<'p>) -> Option<Value> {
         let (literal, body) = match op {
             Closure::Global(id) => {
                 let d = &self.prog.hir.ops[*id];
@@ -1507,11 +1506,7 @@ impl<'p> Machine<'p> {
             Closure::Let(d, _) => (d.literal_body, &d.body),
             Closure::Lambda(l, _) => (l.literal_body, &l.body),
         };
-        literal.then(|| match self.prog.literal_value(body) {
-            Some(Value::Int(_)) => "IntValue",
-            Some(Value::Str(_)) => "StringValue",
-            _ => unreachable!("startup literals are numerals or strings"),
-        })
+        literal.then(|| self.prog.literal_value(body).expect("startup literal"))
     }
 
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
@@ -1522,15 +1517,17 @@ impl<'p> Machine<'p> {
     fn java_method(&self, bi: BuiltinId, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let mut vals = Vec::with_capacity(args.len());
         let mut op = None;
-        for (i, a) in args.iter().enumerate() {
-            if i == java_op_slot(bi) {
+        let signature = java_method_signature(bi);
+        assert_eq!(args.len(), signature.params.len());
+        for (param, a) in signature.params.iter().zip(args) {
+            if matches!(param, JavaParam::Operator(_)) {
                 op = Some(self.closure_of(a, env)?);
             } else {
                 vals.push(self.eval(a, env, cx)?);
             }
         }
         let op = op.expect("every Java override with an operator takes one");
-        self.check_java_operator(bi, &op)?;
+        self.check_java_operators(bi, [&op], None)?;
         self.java_run(bi, &op, vals, cx).map_err(|f| match f {
             Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => {
                 java_exception(bi, &m)
@@ -1539,14 +1536,51 @@ impl<'p> Machine<'p> {
         })
     }
 
-    /// Checks the Java OpValue cast before the method can iterate its input
-    pub(crate) fn check_java_operator(&self, bi: BuiltinId, op: &Closure<'p>) -> R<()> {
-        if let Some(class) = self.operator_literal_class(op) {
-            return Err(java_exception(
-                bi,
-                &format!("Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"),
-            ));
+    /// Check operator arguments after argument evaluation and before iteration
+    pub(crate) fn check_java_operators<const N: usize>(
+        &self,
+        bi: BuiltinId,
+        ops: [&Closure<'p>; N],
+        sequence_len: Option<usize>,
+    ) -> R<()> {
+        let mut ops = ops.into_iter();
+        let signature = java_method_signature(bi);
+        for param in signature.params {
+            let JavaParam::Operator(check) = param else {
+                continue;
+            };
+            let op = ops.next().expect("operator argument for Java parameter");
+            if matches!(check, Entry::Nonempty) && sequence_len.expect("sequence argument") == 0 {
+                continue;
+            }
+            let Some(value) = self.operator_literal(op) else {
+                continue;
+            };
+            return Err(match check {
+                Entry::Cast => {
+                    let class = match value {
+                        Value::Int(_) => "IntValue",
+                        Value::Str(_) => "StringValue",
+                        _ => unreachable!("startup literals are numerals or strings"),
+                    };
+                    java_exception(
+                        bi,
+                        &format!("Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"),
+                    )
+                }
+                Entry::Sequence | Entry::Nonempty => {
+                    arg_error("second", signature.method, "operator", &value)
+                }
+                Entry::Bag => Value::module_fault(
+                    &value,
+                    format!(
+                        "The first argument of {} should be an operator, but instead it is:\n{value}",
+                        signature.method
+                    ),
+                ),
+            });
         }
+        assert!(ops.next().is_none());
         Ok(())
     }
 
@@ -2043,18 +2077,6 @@ fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
     }
 }
 
-/// The slot of the operator argument of the Java override `bi`
-fn java_op_slot(bi: BuiltinId) -> usize {
-    match bi {
-        BuiltinId::Quantify
-        | BuiltinId::SelectInSeq
-        | BuiltinId::SelectLastInSeq
-        | BuiltinId::RemoveFirstMatch => 1,
-        BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq => 3,
-        _ => 0,
-    }
-}
-
 /// The TLA+ name of the Java override `bi`
 fn java_name(bi: BuiltinId) -> &'static str {
     match bi {
@@ -2085,16 +2107,36 @@ fn java_exception(bi: BuiltinId, message: &str) -> Fault {
     ))
 }
 
-/// The Java signature of the override as TLC prints it
-fn java_signature(bi: BuiltinId) -> String {
-    const V: &str = "tlc2.value.impl.Value";
-    const OP: &str = "tlc2.value.impl.OpValue";
-    let (class, method, params): (&str, &str, &[&str]) = match bi {
-        BuiltinId::FoldSet => (
-            "FiniteSetsExt",
-            "foldSet",
-            &[OP, V, "tlc2.value.impl.Enumerable"],
-        ),
+// CommunityModules casts OpValue parameters before entering Java. The standard
+// modules take Value and check it themselves, after the empty return in SelectSeq
+enum Entry {
+    Cast,
+    Bag,
+    Sequence,
+    Nonempty,
+}
+enum JavaParam {
+    Value,
+    Enumerable,
+    Tuple,
+    Operator(Entry),
+}
+struct JavaSignature {
+    class: &'static str,
+    method: &'static str,
+    params: &'static [JavaParam],
+}
+
+fn java_method_signature(bi: BuiltinId) -> JavaSignature {
+    use JavaParam::{Enumerable, Operator, Tuple, Value as V};
+    const OP: JavaParam = Operator(Entry::Cast);
+    let (class, method, params): (&str, &str, &[JavaParam]) = match bi {
+        BuiltinId::SelectSeq => ("Sequences", "SelectSeq", &[V, Operator(Entry::Nonempty)]),
+        BuiltinId::SortSeq => ("TLC", "SortSeq", &[V, Operator(Entry::Sequence)]),
+        BuiltinId::BagMethod(warpspec_sema::overrides::BagCheck::Image) => {
+            ("Bags", "BagOfAll", &[Operator(Entry::Bag), V])
+        }
+        BuiltinId::FoldSet => ("FiniteSetsExt", "foldSet", &[OP, V, Enumerable]),
         BuiltinId::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
         BuiltinId::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
         BuiltinId::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
@@ -2110,13 +2152,35 @@ fn java_signature(bi: BuiltinId) -> String {
         BuiltinId::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
         BuiltinId::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
         BuiltinId::DotDiGraph => ("GraphViz", "dotDiGraph", &[V, OP, OP]),
-        BuiltinId::Java(JavaNative::CausalOrder) => (
-            "VectorClocks",
-            "causalOrder",
-            &["tlc2.value.impl.TupleValue", OP, OP, OP],
-        ),
-        _ => return format!("{bi:?}"),
+        BuiltinId::Java(JavaNative::CausalOrder) => {
+            ("VectorClocks", "causalOrder", &[Tuple, OP, OP, OP])
+        }
+        _ => unreachable!("not a higher-order Java method: {bi:?}"),
     };
+    JavaSignature {
+        class,
+        method,
+        params,
+    }
+}
+
+/// The Java signature of the override as TLC prints it
+fn java_signature(bi: BuiltinId) -> String {
+    const V: &str = "tlc2.value.impl.Value";
+    let JavaSignature {
+        class,
+        method,
+        params,
+    } = java_method_signature(bi);
+    let params = params
+        .iter()
+        .map(|p| match p {
+            JavaParam::Operator(Entry::Cast) => "tlc2.value.impl.OpValue",
+            JavaParam::Value | JavaParam::Operator(_) => V,
+            JavaParam::Enumerable => "tlc2.value.impl.Enumerable",
+            JavaParam::Tuple => "tlc2.value.impl.TupleValue",
+        })
+        .collect::<Vec<_>>();
     format!(
         "public static {V} tlc2.overrides.{class}.{method}({}){}",
         params.join(","),
