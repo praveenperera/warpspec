@@ -3,7 +3,7 @@
 //!
 //! Duplicates stay, as TLC generates them and the search keeps the first. Init's prints and
 //! register writes are kept, each numbered by how many states Init generated before it, for
-//! the run to do again; one the CONSTRAINT makes on a state carries `CHECK_EFFECT` beside that
+//! the run to do again; one the CONSTRAINT makes on a state is numbered as `InitEffect::Check` at that
 //! state's place. A state the CONSTRAINT prunes is generated and dropped, kept with its place
 //! for the invariants TLC still checks on it; an Init that stops with an error, or computes a
 //! value only a run would know, is declined rather than modelled
@@ -12,12 +12,12 @@
 
 use std::collections::HashMap;
 
+use warpspec_abi::InitEffect;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 
 use super::rep::Universes;
 use super::state::Field;
-use crate::pipeline::core_ir::CHECK_EFFECT;
 use crate::pipeline::core_ir::{
     Action, CoreExpr, CoreVal, Def, Effect, EffectPhase, EffectSite, Generated, Judge, Stmt, TempId,
 };
@@ -152,14 +152,23 @@ impl Walk<'_> {
         site: &EffectSite,
         p: &Temps,
     ) -> Result<(), DeclineReason> {
-        let at = match site.phase {
-            EffectPhase::Init => self.out.generated,
+        let check = match site.phase {
+            EffectPhase::Init => false,
             // the CONSTRAINT's effect on the state about to be counted
-            EffectPhase::InitCheck => self.out.generated | CHECK_EFFECT,
+            EffectPhase::InitCheck => true,
             EffectPhase::Successor | EffectPhase::State => {
                 return Err(unsupported("an effect of another phase in Init"));
             }
         };
+        let at = InitEffect::at(self.out.generated, check)
+            .ok_or_else(|| DeclineReason::LayoutLimit {
+                var: None,
+                why: format!(
+                    "an effect after {} initial states, past the places the runtime numbers",
+                    self.out.generated
+                ),
+            })?
+            .number();
         let e = match effect {
             Effect::WriteRegister { key, value } => {
                 self.out.writes_registers = true;

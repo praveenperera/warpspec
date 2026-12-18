@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 
-use warpspec_abi::finalization::{Slots, Totals, TotalsUnavailable};
+use warpspec_abi::finalization::{Slots, Stat, Totals, TotalsUnavailable};
 
 use crate::action::Label;
 use crate::error::{Fault, R};
@@ -83,15 +83,7 @@ impl Context {
 /// The total `TLCGet(key)` reads from `totals`: none for a key that names no direct `TLCGet`
 /// counter, `Err` where the search has no totals TLC would read
 fn total_for(totals: Totals, key: &str) -> Option<Result<u64, TotalsUnavailable>> {
-    let read = |f: fn(&warpspec_abi::finalization::ExactTotals) -> u64| Some(totals.exact().map(f));
-    match key {
-        "generated" => read(|t| t.generated()),
-        "distinct" => read(|t| t.distinct()),
-        "queue" => read(|t| t.queue()),
-        "diameter" => read(|t| t.diameter()),
-        "duration" => read(|t| t.duration()),
-        _ => None,
-    }
+    Stat::of_key(key).map(|stat| totals.stat(stat))
 }
 
 /// What `Trace` reads in an ALIAS

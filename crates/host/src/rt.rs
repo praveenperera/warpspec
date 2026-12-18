@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
-use warpspec_abi::effect_io;
+use warpspec_abi::{CHECK_EFFECT, effect_io};
 
 /// Runtime operations visible when TLC recovers a behavior
 #[derive(Clone, Copy, Debug)]
@@ -63,13 +63,6 @@ pub fn effects() -> u64 {
 /// produced by [`InitReplay::effects_through`](crate::generated::InitReplay::effects_through)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectCut(u64);
-
-/// Set in the number of an effect the CONSTRAINT made on an initial state, beside the state's
-/// place in Init's order (the generator's `rt::CHECK_EFFECT`): TLC's breadth-first search does
-/// it in Init's order with Init's own, while its `-dfid` does Init's own before it checks any
-/// state ([`start_init_own`]). A model whose generator sets no such bit has its effects all
-/// count as Init's own
-pub(crate) const CHECK_EFFECT: u64 = 1 << 32;
 
 impl EffectCut {
     /// Every recorded Init effect through `at`

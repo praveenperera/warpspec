@@ -18,11 +18,11 @@ use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
-    Action, Block, CHECK_EFFECT, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
-    EffectPhase, EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId,
-    each_operand,
+    Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
+    EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId, each_operand,
 };
 use crate::pipeline::specialize::sorts;
+use warpspec_abi::CHECK_EFFECT;
 
 /// The highest invariant count whose codes stay clear of every flag `invariants_hold` and the
 /// pruned checks pack beside them
