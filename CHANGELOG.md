@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- A CPU search without `--slots` takes about a third of the memory on large models: past 2^27 slots (1 GiB) its fingerprint table no longer doubles, and each time it is half full its keys move into a compact set split into 2,048 shards by their top bits, at 6 to 7 bytes a state where the doubling table took 16 to 32 (and up to 48 while a doubling held both tables). Each shard grows on its own, by as little as it needs, so nothing is held twice but the few shards growing. Realm's MCDeepSwitch (634 million states) peaked at 11.5 GB instead of 31.6, and MCGiven2 (1.28 billion) at 17.7 GB instead of 60.0, with the same counts, and the states a run holds in memory before it spills are bounded by the budget at about 7 bytes each, rather than by the table's 3.65 billion at 2^32 slots. A successor is looked up in the set before the table. The hidden runner flag `--auto-compact-slots` sets the size (0 doubles as before), and `--json`'s `extra.auto.compact_set` reports the set.
+
 ## [0.5.0] - 2026-12-13
 
 ### Model support

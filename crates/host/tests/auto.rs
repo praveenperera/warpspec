@@ -2,8 +2,9 @@
 //! a small model's table grows from its 4,096 slots only as far as its states need, a bigger
 //! one doubles it many times from a tiny start,
 //! and a run whose table outgrows a tiny `--auto-ram` moves to the compact set and the spill
-//! tier partway through the search. Counts, verdicts and traces must match TLC's and the
-//! fixed-table search's, and the spill directory must be empty once the run ends
+//! tier partway through the search. Past `--auto-compact-slots` the table's keys move into the
+//! sharded compact set instead of doubling it. Counts, verdicts and traces must match TLC's and
+//! the fixed-table search's, and the spill directory must be empty once the run ends
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -178,6 +179,64 @@ fn a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts() {
 
     let r = gen_cpu("lm_c6", &["--auto-max-slots", "1000"]);
     assert!(!r.ok && r.stderr.contains("--auto-max-slots takes a power of two"), "{}", r.stderr);
+}
+
+#[test]
+fn past_compact_slots_the_keys_move_into_the_compact_set_and_keep_tlc_counts() {
+    // a table held to 2^12 slots hands its keys to the sharded compact set each time it is half
+    // full, on one worker and on several
+    for (model, want) in [("lm_c6", LM), ("kvs_small", KVS)] {
+        for threads in ["4", "1"] {
+            let r = host(&["gen-cpu-bfs", "--model", model, "--threads", threads, "--skip-liveness", "--auto-start", "16", "--auto-compact-slots", "4096"]);
+            assert!(r.ok, "{model} {threads}: {}", r.stderr);
+            assert_eq!(counts(&r.json), want, "{model} {threads}");
+            let x = &r.json["extra"];
+            assert_eq!(x["slots"].as_u64(), Some(4096), "{model} {threads}: {x}");
+            assert_eq!(x["auto"]["grows"].as_u64(), Some(8), "{model} {threads}: {x}");
+            assert_eq!(x["auto"]["spilled"].as_bool(), Some(false), "{model} {threads}: {x}");
+            let c = &x["auto"]["compact_set"];
+            let keys = c["keys"].as_u64().unwrap();
+            // the table holds the states since the last pass, under 2^11
+            assert!(keys <= want.0 && keys + 2048 > want.0, "{model} {threads}: {c}");
+            assert!(c["passes"].as_u64().unwrap() > 100, "{model} {threads}: {c}");
+            // under 10 bytes a key even in the narrow layouts of shards this small, where a table
+            // that doubles takes 16 to 32, or the set's least size, a page a shard
+            assert!(c["bytes"].as_u64().unwrap() <= (10 * keys).max(2048 * 4096), "{model} {threads}: {c}");
+            assert_eq!(r.stderr.lines().filter(|l| l.starts_with("fingerprint table moved to the compact set: ")).count(), 1, "{model} {threads}: {}", r.stderr);
+        }
+    }
+
+    // a symmetric model's keys move too, its parallel workers looking states up in the set as
+    // they expand and the ordered commit as it admits them
+    let one = host(&["gen-cpu-bfs", "--model", "german_cmp", "--threads", "1", "--skip-liveness"]);
+    assert!(one.ok, "{}", one.stderr);
+    let r = gen_cpu("german_cmp", &["--auto-start", "16", "--auto-compact-slots", "256"]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), counts(&one.json));
+    assert!(r.json["extra"]["auto"]["compact_set"]["passes"].as_u64().unwrap() > 1, "{}", r.json);
+
+    // under a budget the set reaches, its keys and the table's become the spill tier's runs, a
+    // shard at a time (`resume_compact`), and the search goes on there
+    let dir = spill_dir("kvs-compact-spill");
+    let r = gen_cpu("kvs_small", &["--auto-start", "16", "--auto-compact-slots", "4096", "--auto-ram", "16M", "--auto-spill-dir", dir.to_str().unwrap()]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), KVS);
+    let x = &r.json["extra"];
+    assert_eq!(x["auto"]["spilled"].as_bool(), Some(true), "{x}");
+    assert!(x["auto"]["compact_set"]["keys"].as_u64().unwrap() > 0, "{x}");
+    assert!(r.stderr.contains("the compact set, the fingerprint table and the frontier reached the 16 MiB memory budget"), "{}", r.stderr);
+    assert!(x["spill"]["found_in_runs"].as_u64().unwrap() > 0, "{}", x["spill"]);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files left in {}", dir.display());
+
+    // 0 doubles up to the budget as before
+    let r = gen_cpu("kvs_small", &["--auto-start", "16", "--auto-compact-slots", "0"]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), KVS);
+    assert!(r.json["extra"]["auto"]["compact_set"].is_null(), "{}", r.json);
+    assert!(grows(&r.stderr) >= 15, "{}", r.stderr);
+
+    let r = gen_cpu("lm_c6", &["--auto-compact-slots", "1000"]);
+    assert!(!r.ok && r.stderr.contains("--auto-compact-slots takes 0 or a power of two"), "{}", r.stderr);
 }
 
 #[test]

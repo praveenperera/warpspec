@@ -42,6 +42,7 @@ mod liveness;
 use warpspec_store::memory;
 pub mod progress;
 pub mod rt;
+mod shards;
 mod simulate;
 #[cfg(feature = "dynamic")]
 pub mod model_abi;
