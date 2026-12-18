@@ -60,6 +60,7 @@ WINDOWS_TLC_SHARDS = 6
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
     "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
+    "macos-tlc": ("tlc", 2),
 }
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs

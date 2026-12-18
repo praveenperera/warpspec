@@ -61,6 +61,14 @@ class WindowsShards(unittest.TestCase):
                 expected = f"tlc {job['shard']}: {len(mine)} tests\n"
                 self.assertIn(expected + "".join(f"  {name}\n" for name in mine), plan.getvalue())
 
+    def test_macos_runs_every_tlc_test_once(self):
+        names = list("abcdefg")
+        with patch.object(ci, "listed", return_value=names), patch.object(ci, "run_exact") as run:
+            for shard in ("1/2", "2/2"):
+                ci.main(["run", "macos-tlc", shard])
+        self.assertEqual(len(run.call_args_list), 2)
+        self.assertEqual(sorted(n for call in run.call_args_list for n in call.args[1]), names)
+
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/6"], ["7/6"], ["1/5"], ["1/6", "--", "filter"],
                      ["1/6", "--", "--skip", "a"], ["1/6", "--", "--ignored"]]:
