@@ -3040,13 +3040,13 @@ fn zero_rustc_stage(
         } else {
             StopKind::Generation
         };
-        // a blocker's own hint may already name the rustc runner
-        if !hints.iter().any(|h| h.contains("--cpu-backend rustc")) {
-            hints.push(RUSTC_OPT_IN);
-        }
-        return Err(Stop::new(kind, format!("{flag}: {why}"))
-            .classified(warpspec_abi::wire::StopDisposition::Unsupported)
-            .with_hint(hints.join("; ")));
+        let stop = Stop::new(kind, format!("{flag}: {why}"))
+            .classified(warpspec_abi::wire::StopDisposition::Unsupported);
+        return Err(if hints.is_empty() {
+            stop
+        } else {
+            stop.with_hint(hints.join("; "))
+        });
     }
 
     let build = |what: String| Stop::new(StopKind::Build, what);

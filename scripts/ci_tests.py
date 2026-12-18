@@ -26,7 +26,7 @@ SEPARATE_CLI.
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
   ci_tests.py fast-audit                    runs fixed soundness regressions
-  ci_tests.py affected-audit FILE           runs the modules from select-audit
+  ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
   ci_tests.py plan SUITE                    lists SUITE's shards and checks that they cover it
 """
 
@@ -40,7 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in
-SHARDED = {"check": 4, "tlc": 3}
+SHARDED = {"check": 6, "tlc": 3}
 
 # the release audit has over 800 tests. Some take 15 to 30 minutes across backends,
 # so use 18 shards to leave time for compilation and the other tests in each job
@@ -362,15 +362,30 @@ def run_fixed(suite, selected, extra):
     run_exact(suite, sorted(selected), len(names), extra)
 
 
-def audit(modules):
+def audit(modules, shard=None):
     names = listed("soundness_audit")
     requested = set(Path(modules).read_text().splitlines())
-    selected = {n for n in names if n.partition("::")[0] in requested}
+    selected = sorted(n for n in names if n.partition("::")[0] in requested)
     missing = requested - {n.partition("::")[0] for n in selected}
     if missing:
         fail(f"no audit tests for {sorted(missing)}")
+    if shard is not None:
+        try:
+            k, n = (int(x) for x in shard.split("/"))
+        except ValueError:
+            fail(f"a shard is K/N, not {shard!r}")
+        if n < 1 or not 1 <= k <= n:
+            fail(f"no shard {k} of {n}")
+        mine = shards(selected, n)[k - 1]
+        print(
+            f"soundness_audit affected shard {k}/{n}: {len(mine)} of {len(selected)} selected tests",
+            file=sys.stderr,
+            flush=True,
+        )
+        selected = mine
     if selected:
-        run_exact("soundness_audit", sorted(selected), len(names), [])
+        extra = [f"--test-threads={SHARD_THREADS['soundness_audit']}"]
+        run_exact("soundness_audit", selected, len(names), extra)
 
 
 def main(argv):
@@ -383,6 +398,8 @@ def main(argv):
             run_fixed("soundness_audit", FAST_AUDIT, [])
         case ["affected-audit", modules] if not extra:
             audit(modules)
+        case ["affected-audit", modules, shard] if not extra:
+            audit(modules, shard)
         case ["matrix"] if not extra:
             matrix()
         case ["matrix", "--include-soundness"] if not extra:

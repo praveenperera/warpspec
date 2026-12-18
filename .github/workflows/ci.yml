@@ -279,6 +279,11 @@ jobs:
 
   soundness:
     needs: choose-runner
+    name: soundness (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 90
     env:
@@ -304,15 +309,19 @@ jobs:
           echo "WARPSPEC_TEST_CACHE_DIR=$RUNNER_TEMP/cli-test-cache" >> "$GITHUB_ENV"
           cargo test --locked -p warpspec --test soundness_audit --no-run
       - name: Check the Linux release inventory
+        if: matrix.shard == '1/6'
         run: |
           cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
           diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
+        if: matrix.shard == '1/6'
         timeout-minutes: 3
         run: python3 scripts/ci_tests.py fast-audit
       # cloudlease-ci pull requests already run every module in parallel in soundness-audit.yml
       - name: Affected soundness modules
         if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci'))
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           test -n "$BASE"
           cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
@@ -320,7 +329,7 @@ jobs:
           if [ -s "$RUNNER_TEMP/modules" ]; then
             cargo fetch-corpus
           fi
-          python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules"
+          python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules" "$SHARD"
 
   host:
     needs: choose-runner

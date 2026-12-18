@@ -16,7 +16,7 @@ class LinuxJobs(unittest.TestCase):
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
                          ["crates", "cli", "cache_eviction", "widen", "xtask",
-                          *["check"] * 4, *["tlc"] * 3])
+                          *["check"] * 6, *["tlc"] * 3])
         suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen"]
         with patch.object(ci, "cli_suites", return_value=suites), patch.object(ci, "cargo") as cargo:
             ci.main(["run", "cli"])
@@ -118,9 +118,27 @@ class WindowsSmoke(unittest.TestCase):
                 ci.main(["run", "windows-tlc-smoke", *args])
 
     def test_plan_and_shard_agree(self):
-        with patch.object(ci, "listed", return_value=list("abcdef")), \
+        with patch.object(ci, "listed", return_value=list("abcdefgh")), \
                 redirect_stdout(io.StringIO()) as plan, patch.object(ci, "run_exact") as run:
             ci.main(["plan", "check"])
-            ci.main(["run", "check", "2/4"])
-        self.assertIn("check 2/4: 2 tests\n  b\n  f\n", plan.getvalue())
-        run.assert_called_once_with("check", ["b", "f"], 6, ["--test-threads=1"])
+            ci.main(["run", "check", "2/6"])
+        self.assertIn("check 2/6: 2 tests\n  b\n  h\n", plan.getvalue())
+        run.assert_called_once_with("check", ["b", "h"], 8, ["--test-threads=1"])
+
+    def test_affected_audit_shards_and_skips_empty_shards(self):
+        import tempfile
+        from pathlib import Path
+
+        names = ["a::t1", "a::t2", "b::t1", "c::t1"]
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_file = Path(tmp) / "modules"
+            mod_file.write_text("a\nb\n")
+            with patch.object(ci, "listed", return_value=names), \
+                    patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
+                ci.main(["affected-audit", str(mod_file), "1/4"])
+                run.assert_called_once_with(
+                    "soundness_audit", ["a::t1"], 4, ["--test-threads=2"]
+                )
+                run.reset_mock()
+                ci.main(["affected-audit", str(mod_file), "4/4"])
+                run.assert_not_called()

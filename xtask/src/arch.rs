@@ -853,12 +853,125 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     found.into_report()
 }
 
+/// Legacy staging files in `crates/gen/src/` still being retired as the new compiler
+/// pipeline takes over. Any new violation outside this exact set, in `crates/gen/src/pipeline/`
+/// or any other crate, fails `check-arch` immediately; remove this table once legacy staging
+/// is deleted.
+const LEGACY_GEN_BASELINE: &[(&str, Legacy)] = &[
+    ("crates/gen/src/plan.rs", Legacy::CodeTextScan),
+    ("crates/gen/src/stage/temp.rs", Legacy::CodeTextScan),
+    ("crates/gen/src/stage.rs", Legacy::CodeTextScan),
+    (
+        "crates/gen/src/direct_lir/scalar/arena.rs",
+        Legacy::RuntimeRustText,
+    ),
+    (
+        "crates/gen/src/direct_lir/scalar/loops.rs",
+        Legacy::RuntimeRustText,
+    ),
+    (
+        "crates/gen/src/direct_lir/scalar.rs",
+        Legacy::RuntimeRustText,
+    ),
+    ("crates/gen/src/stage/expr.rs", Legacy::RuntimeRustText),
+    ("crates/gen/src/tests.rs", Legacy::RuntimeRustText),
+    ("crates/gen/src/alias.rs", Legacy::StoredSets),
+    ("crates/gen/src/meta.rs", Legacy::StoredSets),
+    ("crates/gen/src/model.rs", Legacy::StoredSets),
+    ("crates/gen/src/stage/stored.rs", Legacy::StoredSets),
+    ("crates/gen/src/compile.rs", Legacy::FeedbackRetry),
+    ("crates/gen/src/ctx.rs", Legacy::FeedbackRetry),
+    ("crates/gen/src/stage.rs", Legacy::FeedbackRetry),
+    ("crates/gen/src/sym.rs", Legacy::FeedbackRetry),
+    (
+        "crates/gen/src/act/listing.rs",
+        Legacy::HeapLattice("AssignedSet"),
+    ),
+    ("crates/gen/src/act.rs", Legacy::HeapLattice("AssignedSet")),
+    (
+        "crates/gen/src/compile.rs",
+        Legacy::HeapLattice("AssignedSet"),
+    ),
+    (
+        "crates/gen/src/stage.rs",
+        Legacy::HeapLattice("AssignedSet"),
+    ),
+    ("crates/gen/src/stage.rs", Legacy::HeapLattice("GlobalNorm")),
+    ("crates/gen/src/stage.rs", Legacy::HeapLattice("LocalNorm")),
+    ("crates/gen/src/stage.rs", Legacy::HeapLattice("NormStatus")),
+    (
+        "crates/gen/src/act/listing.rs",
+        Legacy::HeapLattice("OriginTree"),
+    ),
+    ("crates/gen/src/act.rs", Legacy::HeapLattice("OriginTree")),
+    (
+        "crates/gen/src/stage/member.rs",
+        Legacy::HeapLattice("OriginTree"),
+    ),
+    (
+        "crates/gen/src/stage/quant.rs",
+        Legacy::HeapLattice("OriginTree"),
+    ),
+    ("crates/gen/src/stage.rs", Legacy::HeapLattice("OriginTree")),
+    (
+        "crates/gen/src/stage/nested.rs",
+        Legacy::HeapLattice("VarSetRep"),
+    ),
+    (
+        "crates/gen/src/stage/stored.rs",
+        Legacy::HeapLattice("VarSetRep"),
+    ),
+    ("crates/gen/src/stage.rs", Legacy::HeapLattice("VarSetRep")),
+    (
+        "crates/gen/src/act/listing.rs",
+        Legacy::HeapLattice("ViewNorm"),
+    ),
+    ("crates/gen/src/act.rs", Legacy::HeapLattice("ViewNorm")),
+    ("crates/gen/src/model.rs", Legacy::HeapLattice("ViewNorm")),
+    ("crates/gen/src/stage.rs", Legacy::HeapLattice("ViewNorm")),
+    ("crates/gen/src/model.rs", Legacy::ContextInModel),
+];
+
+/// Drops only the pinned legacy staging entries in [`LEGACY_GEN_BASELINE`], returning the
+/// remaining violations alongside how many baseline entries were still present
+fn filter_legacy_gen_baseline(report: ArchReport) -> (ArchReport, usize) {
+    let mut suppressed = 0usize;
+    let violations = report
+        .violations
+        .into_iter()
+        .filter(|v| {
+            let pinned = matches!(
+                (&v.rule, &v.at),
+                (RuleKind::LegacyMechanism(kind), Location::Path(path))
+                    if LEGACY_GEN_BASELINE
+                        .iter()
+                        .any(|&(file, pinned_kind)| pinned_kind == *kind && path == Path::new(file))
+            );
+            if pinned {
+                suppressed += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (ArchReport { violations }, suppressed)
+}
+
 /// Runs the check on the checkout at `root`, printing the report; fails on any violation
+/// outside [`LEGACY_GEN_BASELINE`]
 pub fn run(root: &Path) -> Result<ExitCode> {
     let deps = WorkspaceDeps::load(root)?;
-    let report = check_workspace(root, &deps);
+    let (report, suppressed) = filter_legacy_gen_baseline(check_workspace(root, &deps));
     if report.is_clean() {
-        print!("{report}");
+        if suppressed > 0 {
+            println!(
+                "check-arch: no new violations ({suppressed}/{} pinned legacy gen entries remaining)",
+                LEGACY_GEN_BASELINE.len()
+            );
+        } else {
+            print!("{report}");
+        }
         return Ok(ExitCode::SUCCESS);
     }
     eprint!("{report}");
@@ -3542,5 +3655,44 @@ mod tests {
             places(RuleKind::LegacyMechanism(Legacy::ContextInModel)),
             BTreeSet::from([PathBuf::from("crates/gen/src/model.rs")])
         );
+    }
+
+    #[test]
+    fn legacy_gen_baseline_pins_only_exact_pairs() {
+        let mk = |rule: RuleKind, file: &str| ArchViolation {
+            rule,
+            at: Location::Path(PathBuf::from(file)),
+            lines: vec![1],
+            reason: "test".into(),
+        };
+        let pinned = mk(
+            RuleKind::LegacyMechanism(Legacy::FeedbackRetry),
+            "crates/gen/src/stage.rs",
+        );
+        let new_file = mk(
+            RuleKind::LegacyMechanism(Legacy::FeedbackRetry),
+            "crates/gen/src/pipeline/mod.rs",
+        );
+        let wrong_kind = mk(
+            RuleKind::LegacyMechanism(Legacy::ThreadLocal),
+            "crates/gen/src/stage.rs",
+        );
+        let non_legacy = mk(
+            RuleKind::SingleOwner {
+                job: "record-order",
+            },
+            "crates/gen/src/stage.rs",
+        );
+        let report = ArchReport {
+            violations: vec![
+                pinned,
+                new_file.clone(),
+                wrong_kind.clone(),
+                non_legacy.clone(),
+            ],
+        };
+        let (filtered, suppressed) = filter_legacy_gen_baseline(report);
+        assert_eq!(suppressed, 1);
+        assert_eq!(filtered.violations(), &[new_file, wrong_kind, non_legacy]);
     }
 }

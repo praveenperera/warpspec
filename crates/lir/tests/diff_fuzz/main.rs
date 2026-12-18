@@ -509,6 +509,79 @@ fn interpreter_bounds_recursion_and_nested_blocks() {
 }
 
 #[test]
+fn deep_select_chain_uses_constant_stack() {
+    use warpspec_lir::ir::{
+        BinOp, Block, Expr, ExprKind, Func, Int::U64, Local, Module, Param, Pass, Stmt, Ty,
+    };
+
+    let mut expr = Expr {
+        ty: Ty::Int(U64),
+        kind: ExprKind::Int(999),
+    };
+    for i in (0u64..256).rev() {
+        let cond = Expr {
+            ty: Ty::Bool,
+            kind: ExprKind::Binary(
+                BinOp::Eq,
+                Box::new(Expr {
+                    ty: Ty::Int(U64),
+                    kind: ExprKind::Local(Local(0)),
+                }),
+                Box::new(Expr {
+                    ty: Ty::Int(U64),
+                    kind: ExprKind::Int(i as i128),
+                }),
+            ),
+        };
+        expr = Expr {
+            ty: Ty::Int(U64),
+            kind: ExprKind::Select(
+                Box::new(cond),
+                Box::new(Expr {
+                    ty: Ty::Int(U64),
+                    kind: ExprKind::Int(i as i128),
+                }),
+                Box::new(expr),
+            ),
+        };
+    }
+    let m = Module {
+        consts: vec![],
+        funcs: vec![Func {
+            name: "pick".into(),
+            params: vec![Param {
+                local: Local(0),
+                pass: Pass::Value,
+            }],
+            ret: Ty::Int(U64),
+            sink: false,
+            locals: vec![warpspec_lir::ir::LocalDecl {
+                name: "x".into(),
+                ty: Ty::Int(U64),
+            }],
+            labels: 0,
+            body: Block {
+                stmts: vec![Stmt::Return(Some(expr))],
+            },
+        }],
+        meta: Default::default(),
+        live: warpspec_lir::ir::Liveness::Off,
+        pruned_trace: None,
+        intern: None,
+    };
+    let it = Interp::new(&m).unwrap();
+    let res = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(512 << 10)
+            .spawn_scoped(s, || it.call("pick", &mut [Value::Int(U64, 500)], None))
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(res, Ok(Value::Int(U64, 999)));
+}
+
+#[test]
 fn interpreter_rejects_writes_through_shared_references() {
     use warpspec_lir::{
         build::{ModuleBuilder, StagedArg as A, StagedVal as V},

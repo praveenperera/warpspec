@@ -649,6 +649,11 @@ impl<'m> Ctx<'m> {
             },
             None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
         };
+        self.fail_kind(b, kind)
+    }
+
+    /// Stops the walk with `kind`
+    fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
         // the overflow site `build` leaves names no generator site table, which this model
         // has none of: an encoding check names no site, and a TLC error is told apart only
         // by whether it was raised before the successor was generated (0) or on it
@@ -1111,9 +1116,9 @@ impl<'m> Ctx<'m> {
                 }
                 if self.u().values(*kind).is_empty() {
                     // verify_core precedes every Apply with a domain check that always fails
-                    // for an empty domain; fail unconditionally here too so this dead branch
-                    // can never fabricate a zero if reached directly
-                    self.guard_fail(b, StagedVal::bool(false), None)?;
+                    // for an empty domain; emit an evaluation fault here too so this dead
+                    // branch can never fabricate a zero if reached directly
+                    self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next))?;
                     return Ok(rep.zero(u)?);
                 }
                 let (_, idx) = self.position(k, *kind)?;

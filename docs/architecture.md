@@ -309,7 +309,7 @@ A CPU check runs the model on the same CPU drivers as the rustc runner, through 
 
 | Choice | What runs the model |
 |---|---|
-| `auto` (default) | Cranelift, after the tier-0 interpreter on a cold check ([Tier 0](#tier-0-the-interpreter)); a model Cranelift cannot run goes to the interpreter, and one that refuses it too stops with both reasons and a hint to pass `--cpu-backend rustc`. `auto` never runs cargo or rustc |
+| `auto` (default) | Cranelift, after the tier-0 interpreter on a cold check ([Tier 0](#tier-0-the-interpreter)); a model Cranelift cannot run goes to the interpreter, and one that refuses it too stops with both reasons (naming `--cpu-backend rustc` only when Cranelift itself could not load the lowered module, since `rustc` shares the CPU LIR lowering). `auto` never runs cargo or rustc |
 | `jit` (or `cranelift`) | Cranelift only; a model it cannot run stops the check with the reason and what to change |
 | `interp` | The tier-0 interpreter only, with no state or time limit, short of the memory it may hold |
 | `rustc` | The rustc runner, as every check ran before; the only choice that needs a Rust toolchain |

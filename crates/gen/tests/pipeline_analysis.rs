@@ -2032,18 +2032,20 @@ fn lazy_set_constructors_of_other_kinds_decline_and_eager_ones_fail() {
         ("LazyFunc", "Head(<<1, [i \\in x |-> 1]>>)"),
         ("LazySeqSet", "Head(<<1, Seq(x)>>)"),
         ("LazySubseteq", "IF {} \\subseteq (SUBSET x) THEN 1 ELSE 0"),
+        // TLC stops on `{1} \cup {"a"}` (exit 75) while keeping `(SUBSET {1}) \cup {"a"}` lazy;
+        // canonical values do not track TLC's lazy set wrapper, so union declines conservatively
+        ("LazyCupMixed", "Head(<<1, {1} \\cup {\"a\"}>>)"),
     ];
     for (name, next) in lazy {
         declines_with(name, &from_zero(next), PLAIN, unsupported);
     }
-    // TLC stops on `{1} \cup {"a"}` and keeps `{1, "a"}` unbuilt where Head drops it: both
-    // depend on which value TLC's order receives
-    for (name, next) in [
-        ("LazyCupMixed", "Head(<<1, {1} \\cup {\"a\"}>>)"),
-        ("EagerSetEnum", "Head(<<1, {1, \"a\"}>>)"),
-    ] {
-        declines_with(name, &from_zero(next), PLAIN, identity);
-    }
+    // TLC keeps `{1, "a"}` unbuilt where Head drops it: depends on TLC's comparison order
+    declines_with(
+        "EagerSetEnum",
+        &from_zero("Head(<<1, {1, \"a\"}>>)"),
+        PLAIN,
+        identity,
+    );
     // TLC evaluates these at once and stops with its error before any step from 0
     for (name, next) in [
         ("EagerMap", "Head(<<1, {1 : i \\in x}>>)"),

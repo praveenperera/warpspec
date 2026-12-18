@@ -717,13 +717,18 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         Ok(v)
     }
 
-    fn expr(&mut self, fr: &mut Frame<'m>, e: &'m Expr) -> R<Value> {
+    fn expr(&mut self, fr: &mut Frame<'m>, mut e: &'m Expr) -> R<Value> {
         // between two calls the nested expressions take stack too, which an unoptimized
         // build spends freely
         self.stack_room()?;
+        let outer_ty = &e.ty;
+        // unwind Select chains iteratively so deep decision trees use constant stack
+        while let ExprKind::Select(c, x, y) = &e.kind {
+            e = if self.cond(fr, c)? { x } else { y };
+        }
         let v = self.eval(fr, e)?;
-        if !v.has_shape(&e.ty) {
-            return malformed(format!("{v:?} for an expression of type {:?}", e.ty));
+        if !v.has_shape(&e.ty) || !v.has_shape(outer_ty) {
+            return malformed(format!("{v:?} for an expression of type {:?}", outer_ty));
         }
         Ok(v)
     }
@@ -870,13 +875,8 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                 }
                 Value::Unit
             }
-            ExprKind::Select(c, x, y) => {
-                // only the branch taken is evaluated, in Rust and C alike
-                if self.cond(fr, c)? {
-                    self.expr(fr, x)?
-                } else {
-                    self.expr(fr, y)?
-                }
+            ExprKind::Select(..) => {
+                unreachable!("ExprKind::Select chains are unwound iteratively in expr")
             }
             ExprKind::Array(parts) => {
                 let mut vs = Vec::with_capacity(parts.len());

@@ -2230,12 +2230,24 @@ fn generator_parity_fixtures_match_tlc() {
             models.push((path.clone(), model.clone()));
         }
     }
-    // each check spends most of its time starting up, so they run side by side
+    // bound concurrent subprocesses so wide hosts do not spike memory spawning all 70 at once
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(4)
+        .min(models.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let failures: Vec<String> = std::thread::scope(|scope| {
-        let runs: Vec<_> = models
-            .iter()
-            .map(|(spec, model)| {
-                scope.spawn(move || {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let models = &models;
+            let next = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((spec, model)) = models.get(i) else {
+                        break;
+                    };
                     let cfg = model["path"].as_str().expect("cfg");
                     let out = run(&["check", spec, cfg, "--cpu", "--json"]);
                     let v = json(&out);
@@ -2258,12 +2270,16 @@ fn generator_parity_fixtures_match_tlc() {
                             code == Some(12) && v["violation"]["property"] == inv
                         }
                     };
-                    (!fine).then(|| format!("{cfg}: TLC {result}, warpspec {code:?} {v}"))
-                })
-            })
-            .collect();
-        runs.into_iter()
-            .filter_map(|r| r.join().expect("a check"))
+                    if !fine {
+                        local.push(format!("{cfg}: TLC {result}, warpspec {code:?} {v}"));
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a check"))
             .collect()
     });
     assert!(failures.is_empty(), "{failures:#?}");
@@ -12367,10 +12383,9 @@ fn simulation_replays_without_cargo_on_path() {
     assert_eq!(v["trace"], run["trace"], "{v}");
 }
 
-/// `auto` hands a model the zero-rustc backend cannot lower to the tier-0 interpreter, and
-/// with tier 0 off stops with why and a hint naming `--cpu-backend rustc`, the only choice
-/// that compiles with rustc; an explicit `jit` refuses it with what to change; a bad variable
-/// or the removed `c` backend is a usage error
+/// `auto` hands a model the CPU LIR lowering cannot encode to the tier-0 interpreter, and
+/// with tier 0 off stops with the lowering refusal (shared with `jit` and `rustc`); a bad
+/// variable or the removed `c` backend is a usage error
 #[test]
 fn cpu_backend_choice_falls_back_or_refuses() {
     // a liveness check is the JIT's under auto, with no note

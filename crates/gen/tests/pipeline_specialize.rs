@@ -3322,8 +3322,9 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
         ModelPurpose::VerdictReady,
     );
     let found = both(&empty_fun_fault);
-    assert!(
-        found.stop.is_some(),
+    assert_eq!(
+        found.stop.as_deref(),
+        Some("fault"),
         "applying an empty-domain function must stop with a fault"
     );
 
@@ -3360,8 +3361,9 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
         ModelPurpose::VerdictReady,
     );
     let found = both(&str_key_product);
-    assert!(
-        found.stop.is_some(),
+    assert_eq!(
+        found.stop.as_deref(),
+        Some("fault"),
         "expected EvalError on non-integer function key"
     );
 }

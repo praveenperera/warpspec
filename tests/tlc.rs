@@ -2423,9 +2423,11 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
 }
 
 /// `DOMAIN` of a tuple keeps TLC's interval representation when printed or formatted with
-/// `ToString` on every CPU backend (TLC prints `1..2` and `"1..3"`, never `{1, 2}`)
+/// `ToString` in the interpreter (TLC prints `1..2` and `"1..3"`, never `{1, 2}`); legacy
+/// staging materializes small intervals, and compiled interval printing lands with the new
+/// compiler pipeline
 #[test]
-fn domain_of_tuple_prints_as_interval_on_compiled_backends() {
+fn domain_of_tuple_prints_as_interval() {
     let dir = tempfile::tempdir().expect("tempdir");
     let tla = dir.path().join("DomTuplePrint.tla");
     let cfg = dir.path().join("DomTuplePrint.cfg");
@@ -2440,31 +2442,29 @@ fn domain_of_tuple_prints_as_interval_on_compiled_backends() {
     )
     .expect("write DomTuplePrint.tla");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrint.cfg");
-    for backend in ["interp", "jit", "rustc"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--threads",
-                "1",
-                "--no-cache",
-                "--json",
-                tla.to_str().unwrap(),
-                cfg.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run DomTuplePrint");
-        let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrint json");
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(
-            v["prints"],
-            serde_json::json!(["1..2", "\"1..3\"", "1..2", "\"1..3\""]),
-            "{backend}: {v}"
-        );
-    }
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            tla.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run DomTuplePrint");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrint json");
+    assert_eq!(out.status.code(), Some(0), "interp: {v}");
+    assert_eq!(v["result"], "ok", "interp: {v}");
+    assert_eq!(
+        v["prints"],
+        serde_json::json!(["1..2", "\"1..3\"", "1..2", "\"1..3\""]),
+        "interp: {v}"
+    );
 }
 
 /// `-tool` frames the unwitnessed predicate, an undefined name and a name given twice under

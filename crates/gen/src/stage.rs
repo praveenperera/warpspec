@@ -12244,35 +12244,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => {}
         }
         if let (V::C(x), V::C(y)) = (&a, &b) {
-            let expand_small_iv = |v: &Value| -> Option<Value> {
-                match v {
-                    Value::Lazy(s) if let Lazy::Interval(lo, hi) = **s => {
-                        if hi < lo {
-                            Some(Value::set_entries(vec![]))
-                        } else if (i128::from(hi) - i128::from(lo) + 1)
-                            <= self.value_vec_bound() as i128
-                        {
-                            Some(
-                                self.order
-                                    .tracker
-                                    .stage_set((lo..=hi).map(Value::Int).collect()),
-                            )
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            };
-            let keep_lazy_cup = op == "\\cup"
-                && (x.is_finite_shape() == Some(false) || y.is_finite_shape() == Some(false));
-            let x_small = (!keep_lazy_cup).then(|| expand_small_iv(x)).flatten();
-            let y_small = (!keep_lazy_cup).then(|| expand_small_iv(y)).flatten();
-            let x = x_small.as_ref().unwrap_or(x);
-            let y = y_small.as_ref().unwrap_or(y);
-            let is_iv =
-                |v: &Value| matches!(v, Value::Lazy(s) if matches!(**s, Lazy::Interval(..)));
-            if is_iv(x) || is_iv(y) {
+            if matches!(x, Value::Lazy(s) if matches!(**s, Lazy::Interval(..)))
+                || matches!(y, Value::Lazy(s) if matches!(**s, Lazy::Interval(..)))
+            {
                 return self.interval_set_op(op, x, y, build).map(V::C);
             }
             if op == "\\cup" && (x.elems().is_err() || y.elems().is_err()) {
@@ -27359,16 +27333,40 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.runtime_range(cx, &V::C(Value::Int(1)), &len)?
             }
             V::E(..) => self.enum_domain(cx, v)?.ok_or("DOMAIN of a non-function")?,
-            V::C(c) => V::C(self.order.tlc(|b| c.domain(b))?),
+            V::C(c) => {
+                let d = self.order.tlc(|b| c.domain(b))?;
+                V::C(self.materialize_small_interval(d))
+            }
             V::Fun(kv) => V::C(self.order.tlc(|b| kv.listed_domain(b))?),
             V::Rec(_) | V::Tup(_) => {
                 let shell = runtime_shell(&self.order, v).expect("a record or tuple shell");
-                V::C(self.order.tlc(|b| shell.domain(b))?)
+                let d = self.order.tlc(|b| shell.domain(b))?;
+                V::C(self.materialize_small_interval(d))
             }
             V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => {
                 return Err(eval_error("DOMAIN of a non-function".into()));
             }
         })
+    }
+
+    /// Materializes a small `Lazy::Interval` returned by `Value::domain` into a listed set,
+    /// leaving intervals past `-maxSetSize` described so staging's interval-set paths see only
+    /// oversized intervals
+    fn materialize_small_interval(&self, v: Value) -> Value {
+        if let Value::Lazy(ref s) = v
+            && let Lazy::Interval(lo, hi) = **s
+        {
+            if hi < lo {
+                return Value::set_entries(Vec::new());
+            }
+            if (i128::from(hi) - i128::from(lo) + 1) <= self.value_vec_bound() as i128 {
+                return self
+                    .order
+                    .tracker
+                    .stage_set((lo..=hi).map(Value::Int).collect());
+            }
+        }
+        v
     }
 
     /// Folds an empty runtime map whose form is unknown to `<<>>` only when the spec has no
