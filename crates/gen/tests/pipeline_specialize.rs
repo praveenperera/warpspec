@@ -22,7 +22,8 @@ use warpspec_gen::pipeline::{
     VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
-    FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
+    FinalReport, Limits, Options, PropertyKind, Recorded, RunConfig, StartupOutcome, Stop, Verdict,
+    startup,
 };
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
@@ -3394,17 +3395,50 @@ VARIABLE x
 Init == x = 0
 Next == x' = (x + 1) % 3
 Never == [](x # 2)
+NeverStep == [][x' # 2]_x
 ====
 "#;
+
+#[test]
+fn a_promoted_property_stays_in_the_compiled_invariants() {
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Never\n";
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
+    let probe = run("watched_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
+    assert_eq!(
+        reference(&probe).report.verdict,
+        Verdict::Violated {
+            invariant: "Never".into()
+        }
+    );
+    let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+        panic!("a probe module");
+    };
+    assert!(!p.meta.dropped_checks);
+    let ran = run(
+        "watched_verdict",
+        WATCHED,
+        cfg,
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(both(&ran).stop.as_deref(), Some("invariant 1"));
+}
 
 /// A probe may leave out a PROPERTY the compiled search does not make, and its module says so:
 /// unwrapped and verified again for a verdict, it is refused, and a verdict's compile declines
 /// the check rather than leave it out
 #[test]
 fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
-    let cfg = "INIT Init\nNEXT Next\nPROPERTY Never\n";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY NeverStep\n";
     let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
     let probe = run("dropped_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
+    assert_eq!(
+        reference(&probe).report.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::Action,
+            property: "NeverStep".into(),
+        }
+    );
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
@@ -3425,8 +3459,8 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
     assert_eq!(
         verdict.compiled.and_then(Result::err),
         Some(Declined::Uncompiled {
-            kind: CheckKind::Invariant,
-            name: "Never".into()
+            kind: CheckKind::Action,
+            name: "NeverStep".into()
         })
     );
 }

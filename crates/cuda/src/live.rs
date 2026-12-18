@@ -222,13 +222,17 @@ pub struct Cuda {
     fns: HashMap<String, (Function, usize)>,
 }
 
+fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
+    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| LiveError::Load(e.to_string()))?;
+    model
+        .live_meta()
+        .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))
+}
+
 impl Cuda {
     /// Opens CUDA device `device` and loads `kernels`' module, every kernel of its checks
     pub fn open(kernels: &LiveKernels, device: usize) -> R<Self> {
-        let live = kernels
-            .model
-            .live_meta()
-            .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))?;
+        let live = checked_live_meta(&kernels.model)?;
         let drv = Driver::load().map_err(|e| LiveError::Device(e.to_string()))?;
         let dev = drv
             .device(device)
@@ -692,12 +696,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 /// Records the state graph of `model` with `dev`'s liveness kernels and checks its liveness
 /// properties; `opts` comes from a safety search of the same model.
 pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
-    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| LiveError::Load(e.to_string()))?;
-    let Some(live) = model.live_meta() else {
-        return Err(LiveError::Load(
-            "the model has no lowered liveness pass".into(),
-        ));
-    };
+    let live = checked_live_meta(model)?;
     let t_setup = Instant::now();
     let w = model.meta.words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
@@ -804,4 +803,86 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
 pub fn run_cuda(kernels: &LiveKernels, opts: &Options) -> R<Outcome> {
     let dev = Cuda::open(kernels, opts.device)?;
     run(&dev, &kernels.model, opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use warpspec_lir::meta::{ModelMeta, Pruned};
+
+    use super::{Arg, Device, LiveError, LiveKernels, Model, Options, R, run, run_cuda};
+
+    struct Untouched;
+
+    // SAFETY: no operation returns a buffer or launches a kernel
+    unsafe impl Device for Untouched {
+        type Buf = ();
+        fn name(&self) -> String {
+            panic!("device name")
+        }
+        fn free_bytes(&self) -> R<u64> {
+            panic!("device memory")
+        }
+        fn alloc(&self, _: u64) -> R<()> {
+            panic!("allocation")
+        }
+        fn zero(&self, _: &mut ()) -> R<()> {
+            panic!("zero")
+        }
+        fn upload(&self, _: &mut (), _: u64, _: &[u64]) -> R<()> {
+            panic!("upload")
+        }
+        fn download(&self, _: &(), _: u64, _: u64) -> R<Vec<u64>> {
+            panic!("download")
+        }
+        unsafe fn launch(&self, _: &str, _: &[Arg<'_, ()>], _: u64) -> R<()> {
+            panic!("launch")
+        }
+    }
+
+    #[test]
+    fn incomplete_checks_stop_liveness_before_device_access() {
+        let mut dropped = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": false, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let mut skipped = dropped.clone();
+        dropped.dropped_checks = true;
+        skipped.pruned = Pruned::Skipped;
+        let opts = Options {
+            states: 1,
+            edges: 1,
+            deadlock: false,
+            device: 0,
+        };
+        for meta in [dropped, skipped] {
+            let expected = warpspec_gpu::checks_pruned(&meta)
+                .expect_err("incomplete checks")
+                .to_string();
+            let kernels = LiveKernels {
+                model: Model {
+                    meta,
+                    cu: String::new(),
+                },
+                ptx: String::new(),
+                arch: String::new(),
+                key: String::new(),
+                cached: false,
+                cache_written: false,
+                compile_s: 0.0,
+            };
+            for result in [
+                run(&Untouched, &kernels.model, &opts),
+                run_cuda(&kernels, &opts),
+            ] {
+                let Err(LiveError::Load(why)) = result else {
+                    panic!("expected a model refusal")
+                };
+                assert_eq!(why, expected);
+            }
+        }
+    }
 }
