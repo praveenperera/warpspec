@@ -6579,7 +6579,7 @@ fn classes<'c>(
 
 /// Whether `c` contains a nonempty contiguous integer `Value::Set`, which TLC prints as `a..b`
 /// or `{a, ..., b}` depending on whether it was built as an interval or a set literal
-fn has_contiguous_int_set(c: &Value) -> bool {
+pub(crate) fn has_contiguous_int_set(c: &Value) -> bool {
     match c {
         Value::Set(xs) => {
             let contiguous = !xs.is_empty()
@@ -6594,6 +6594,16 @@ fn has_contiguous_int_set(c: &Value) -> bool {
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, v)| has_contiguous_int_set(k) || has_contiguous_int_set(v)),
+        _ => false,
+    }
+}
+
+/// Whether `ast` is syntactically guaranteed to produce a listed `SetEnumValue` (never an
+/// `IntervalValue`) when it evaluates to a set in TLC
+fn is_listed_set_ast(ast: &Ast) -> bool {
+    match ast {
+        Ast::SetEnum(_) | Ast::Bin("\\cap", _, _) => true,
+        Ast::If(_, a, b) => is_listed_set_ast(a) && is_listed_set_ast(b),
         _ => false,
     }
 }
@@ -22570,13 +22580,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 return match v {
                     V::C(c) => {
-                        let top_listed = matches!(&args[0], Ast::SetEnum(_))
-                            || matches!(&args[0], Ast::Apply(op, _) if op.strip_prefix(STANDARD).unwrap_or(op) == "TLCEval");
-                        let ambiguous = match &c {
-                            Value::Set(xs) if top_listed => xs.iter().any(has_contiguous_int_set),
-                            _ => has_contiguous_int_set(&c),
-                        };
-                        if ambiguous {
+                        if self.ambiguous_int_set_for_format(env, &args[0], &c) {
                             return Err(
                                 "ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
                                     .into(),
@@ -22640,6 +22644,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if self.read_builtins(|b| b.prints_here())
                     && let Some(v) = self.const_cv(&v)
                 {
+                    if self.ambiguous_int_set_for_format(env, &args[0], &v) {
+                        return Err(
+                            "PrintT of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                .into(),
+                        );
+                    }
                     return self
                         .with_effects(|b| b.print_t(&v))
                         .ok_or(crate::univ::Fault::EffectRequired)?
@@ -22665,6 +22675,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let res = if self.read_builtins(|b| b.prints_here())
                     && let (Some(out), Some(vc)) = (self.const_cv(&out), self.const_cv(&v))
                 {
+                    if self.ambiguous_int_set_for_format(env, &args[0], &out)
+                        || self.ambiguous_int_set_for_format(env, &args[1], &vc)
+                    {
+                        return Err(
+                            "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                .into(),
+                        );
+                    }
                     V::C(
                         self.with_effects(|b| b.print2(&out, &vc))
                             .ok_or(crate::univ::Fault::EffectRequired)??,
@@ -31515,6 +31533,60 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.set_rep_at(None, env, s, MAX_DEPTH)
     }
 
+    /// Whether `ast` in `env` is guaranteed to build a listed `SetEnumValue` (never an
+    /// `IntervalValue`) when it evaluates to a set in TLC
+    pub(crate) fn is_listed_set_expr(&self, env: &Env<'a>, ast: &'a Ast) -> bool {
+        self.set_rep(env, ast) == Some(SetRep::Enum) || is_listed_set_ast(ast)
+    }
+
+    /// Whether `ast` in `env` resolves to the bundled `Randomization!RandomSetOfSubsets` Java
+    /// override, whose outer set and inner subsets are all TLC `SetEnumValue`s (never intervals)
+    fn is_random_set_of_subsets(&self, env: &Env<'a>, ast: &'a Ast) -> bool {
+        let Some((node, e)) = self.set_form_env(env, ast) else {
+            return false;
+        };
+        let target = match node {
+            Ast::Apply(n, args) => match self.user_call(&e, n, args) {
+                Ok(Some((body, _))) => body,
+                _ => return false,
+            },
+            other => other,
+        };
+        matches!(
+            target,
+            Ast::Intrinsic(Intrinsic::JavaOverride, args)
+                if matches!(args.first(), Some(Ast::Str(s)) if s == "Randomization!RandomSetOfSubsets")
+        )
+    }
+
+    /// Whether formatting `c` from source `ast` in `env` is ambiguous in legacy staging because it
+    /// holds a nonempty contiguous integer `Value::Set` (`a..b` vs `{a, ..., b}`); a listed set
+    /// expression is known to format as `{...}` unless one of its members holds a nested
+    /// contiguous set, and a tuple literal checks each element against its source expression
+    pub(crate) fn ambiguous_int_set_for_format(
+        &self,
+        env: &Env<'a>,
+        ast: &'a Ast,
+        c: &Value,
+    ) -> bool {
+        match (ast, c) {
+            (_, Value::Set(xs)) if self.is_random_set_of_subsets(env, ast) => {
+                xs.iter().any(|m| match m {
+                    Value::Set(inner) => inner.iter().any(has_contiguous_int_set),
+                    other => has_contiguous_int_set(other),
+                })
+            }
+            (_, Value::Set(xs)) if self.is_listed_set_expr(env, ast) => {
+                xs.iter().any(has_contiguous_int_set)
+            }
+            (Ast::Tuple(asts), Value::Seq(xs, _)) if asts.len() == xs.len() => asts
+                .iter()
+                .zip(xs.iter())
+                .any(|(a, x)| self.ambiguous_int_set_for_format(env, a, x)),
+            _ => has_contiguous_int_set(c),
+        }
+    }
+
     /// Like [`Gen::set_rep`], also using the current evaluation context `cx` to recognize
     /// `DOMAIN v` on an already-fingerprinted state variable `v`
     pub(crate) fn set_rep_in(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
@@ -31616,11 +31688,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if let Ok(Some((body, call_env))) = self.user_call(&env, n, args) {
                     return self.set_rep_at(cx, &call_env, body, depth);
                 }
-                if n.strip_prefix(STANDARD).unwrap_or(n) == "Permutations" && args.len() == 1 {
+                let plain = n.strip_prefix(STANDARD).unwrap_or(n);
+                if lookup(&env, n).is_none()
+                    && matches!(self.replaced(n), Replaced::Not)
+                    && args.len() == 1
+                    && (plain == "Permutations" || (plain == "Range" && self.builtin(n)))
+                {
                     SetRep::Enum
                 } else {
                     return None;
                 }
+            }
+            Ast::Intrinsic(Intrinsic::JavaOverride, args)
+                if matches!(
+                    args.first(),
+                    Some(Ast::Str(s))
+                        if matches!(
+                            s.as_str(),
+                            "Randomization!RandomSubset" | "Randomization!RandomSetOfSubsets"
+                        )
+                ) =>
+            {
+                SetRep::Enum
             }
             Ast::App(f, args) => match self.set_form_env(&env, f)? {
                 (Ast::FuncCons(bounds, body), mut fenv) => {

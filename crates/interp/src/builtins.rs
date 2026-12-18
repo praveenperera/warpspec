@@ -1,10 +1,13 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
 use warpspec_abi::effect_gate::EffectEvent;
+use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
 use warpspec_tlc_value::LazySet;
 use warpspec_tlc_value::bags;
 use warpspec_tlc_value::draw::DrawCall;
+use warpspec_tlc_value::order::Order;
 use warpspec_tlc_value::stdlib::ModelUpdate;
+use warpspec_tlc_value::{RecordForm, fun_sorted};
 use warpspec_value::integer::{Division, power};
 
 use crate::check::POSSIBLE_REGISTER;
@@ -15,7 +18,6 @@ use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
-use warpspec_abi::finalization::SlotWriter;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
 
 /// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
@@ -286,9 +288,8 @@ impl Machine<'_> {
                 )));
             }
         };
-        int(i64::try_from(val).unwrap_or(i64::MAX), || {
-            format!("the value of TLCGet(\"stats\").{name}")
-        })
+        // TLC's AbstractChecker.getStatistics narrows every counter via IntValue.narrowToIntValue
+        Ok(Value::Int(narrow_stat_u64(val)))
     }
 
     /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's
@@ -304,22 +305,17 @@ impl Machine<'_> {
             ))
         })?;
         let i = &self.prog.interner;
-        let field = |name: &str, n: u64| -> R<(Atom, Value)> {
-            Ok((
-                i.atom(name),
-                int(i64::try_from(n).unwrap_or(i64::MAX), || {
-                    format!("the value of TLCGet(\"stats\").{name}")
-                })?,
-            ))
+        let field = |name: &str, n: u64| -> (Atom, Value) {
+            (i.atom(name), Value::Int(narrow_stat_u64(n)))
         };
         Value::insertion_record(
             vec![
-                field("queue", exact.queue())?,
-                field("distinct", exact.distinct())?,
-                field("initial", exact.initial())?,
-                field("generated", exact.generated())?,
-                field("diameter", exact.diameter())?,
-                field("duration", exact.duration())?,
+                field("queue", exact.queue()),
+                field("distinct", exact.distinct()),
+                field("initial", exact.initial()),
+                field("generated", exact.generated()),
+                field("diameter", exact.diameter()),
+                field("duration", exact.duration()),
                 (i.atom("worker"), Value::Int(0)),
             ],
             self.budget(),
@@ -1351,11 +1347,7 @@ impl<'p> Machine<'p> {
                         xs[stream.index(xs.len())].clone()
                     }
                     _ if self.prog.seed.is_none() && s.is_set() => {
-                        let xs = s.members_for_enum(self.budget())?;
-                        if xs.is_empty() {
-                            return Err(Fault::unsupported("RandomElement of the empty set"));
-                        }
-                        xs[stream.index(xs.len())].clone()
+                        self.draw_random(&s, &mut stream)?
                     }
                     _ => {
                         return Err(Fault::unsupported(format!(
@@ -1396,6 +1388,74 @@ impl<'p> Machine<'p> {
             | BuiltinId::RemoveFirstMatch
             | BuiltinId::FoldBag => self.java_method(bi, args, env, cx),
             BuiltinId::DotDiGraph => self.dot_di_graph(args, env, cx),
+        }
+    }
+
+    /// Draws a member of finite set `s` matching TLC's `RandomElement` domain representation:
+    /// `SetOfFcnsValue` lists its domain keys (`Dom::for_random_element`), record and tuple sets
+    /// draw component-wise, and other sets enumerate before drawing uniformly
+    fn draw_random(
+        &self,
+        s: &Value,
+        stream: &mut warpspec_sema::jvm::EnumerableRandom,
+    ) -> R<Value> {
+        let budget = self.budget();
+        match s {
+            Value::Set(_) => {
+                let xs = s.members(budget)?;
+                if xs.is_empty() {
+                    return Err(Fault::unsupported("RandomElement of the empty set"));
+                }
+                Ok(xs[stream.index(xs.len())].clone())
+            }
+            Value::Lazy(l) => match l.as_ref() {
+                Lazy::Interval(lo, hi) if hi >= lo => {
+                    let n = i32::try_from(i128::from(*hi) - i128::from(*lo) + 1).map_err(|_| {
+                        Fault::unsupported("RandomElement of an oversized interval")
+                    })?;
+                    Ok(Value::Int(lo + stream.index(n as usize) as i64))
+                }
+                Lazy::Interval(..) => Err(Fault::unsupported("RandomElement of the empty set")),
+                Lazy::FunSet(d, c) => {
+                    let dom = d.members_for_enum(budget)?;
+                    let mut kv = budget.vec(dom.len())?;
+                    for k in dom.iter() {
+                        budget.tick()?;
+                        kv.push((k.clone(), self.draw_random(c, stream)?));
+                    }
+                    fun_sorted(kv, Dom::for_random_element(), budget)
+                }
+                Lazy::RecSet(fs) => {
+                    let mut rec = budget.vec(fs.len())?;
+                    for (name, set) in fs.iter() {
+                        budget.tick()?;
+                        rec.push((name.clone(), self.draw_random(set, stream)?));
+                    }
+                    rec.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(Value::Rec(
+                        budget.entries(rec, Order::Sorted)?,
+                        RecordForm::Record,
+                    ))
+                }
+                Lazy::Product(ss) => {
+                    let mut out = budget.vec(ss.len())?;
+                    for set in ss.iter() {
+                        budget.tick()?;
+                        out.push(self.draw_random(set, stream)?);
+                    }
+                    Ok(Value::tuple(budget.items(out)?))
+                }
+                _ => {
+                    let xs = s.members_for_enum(budget)?;
+                    if xs.is_empty() {
+                        return Err(Fault::unsupported("RandomElement of the empty set"));
+                    }
+                    Ok(xs[stream.index(xs.len())].clone())
+                }
+            },
+            _ => Err(Fault::unsupported(format!(
+                "RandomElement of {s}, whose draw order is unknown"
+            ))),
         }
     }
 

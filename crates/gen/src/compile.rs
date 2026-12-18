@@ -189,7 +189,15 @@ fn initial_error(cx: &Cx, what: &str) -> Result<Option<univ::Fault>> {
 
 /// Each variable's constant values over the initial states Init's branches `brs` stand for,
 /// an empty function of any form folded to `<<>>` (`Gen::const_cv`)
-fn init_values<'b>(g: &Gen, brs: &'b [Cx]) -> HashMap<&'b str, Vec<Cow<'b, Value>>> {
+fn init_values<
+    'a,
+    'b,
+    B: crate::const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
+>(
+    g: &crate::stage::Gen<'a, B, C>,
+    brs: &'b [Cx],
+) -> HashMap<&'b str, Vec<Cow<'b, Value>>> {
     let mut m: HashMap<&str, Vec<Cow<Value>>> = HashMap::new();
     for b in brs {
         for (n, x) in &b.assigns {
@@ -787,7 +795,7 @@ fn compile_staged(
                     let probe_vals = match init_vals.as_ref() {
                         Some(m) => Some(m.get(v).cloned().unwrap_or_default()),
                         None => {
-                            let (probed, _) = g.rt.probe(|| {
+                            let (probed, _) = g.pure_probe(|g| {
                                 g.rt.restart();
                                 let mut brs = g
                                     .enumerate(
@@ -802,7 +810,7 @@ fn compile_staged(
                                     .ok()?;
                                 g.materialize_all_assigned(&mut brs).ok()?;
                                 Some(
-                                    init_values(&g, &brs)
+                                    init_values(g, &brs)
                                         .remove(v.as_str())
                                         .unwrap_or_default()
                                         .into_iter()

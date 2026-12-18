@@ -568,8 +568,10 @@ pub struct ArchViolation {
     pub rule: RuleKind,
     /// Where it is broken
     pub at: Location,
-    /// The 1-based lines of each occurrence in a file, in order; empty for a crate or a path
+    /// The deduplicated 1-based lines of occurrences in a file, in order; empty for a crate or a path
     pub lines: Vec<usize>,
+    /// Total individual occurrences found before deduplicating display line numbers
+    pub occurrences: usize,
     /// What is wrong and what owns the job instead
     pub reason: String,
 }
@@ -648,12 +650,14 @@ impl Found {
                 // the reason shown is the first line's, which the report prints beside it
                 hits.sort_by_key(|(line, _)| *line);
                 let reason = hits[0].1.clone();
+                let occurrences = hits.len();
                 let mut lines: Vec<usize> = hits.iter().filter_map(|(line, _)| *line).collect();
                 lines.dedup();
                 ArchViolation {
                     rule,
                     at,
                     lines,
+                    occurrences,
                     reason,
                 }
             })
@@ -890,12 +894,12 @@ const LEGACY_GEN_BASELINE: &[(&str, Legacy, usize)] = &[
     (
         "crates/gen/src/act/listing.rs",
         Legacy::HeapLattice("AssignedSet"),
-        49,
+        55,
     ),
     (
         "crates/gen/src/act.rs",
         Legacy::HeapLattice("AssignedSet"),
-        14,
+        19,
     ),
     (
         "crates/gen/src/compile.rs",
@@ -905,12 +909,12 @@ const LEGACY_GEN_BASELINE: &[(&str, Legacy, usize)] = &[
     (
         "crates/gen/src/stage.rs",
         Legacy::HeapLattice("AssignedSet"),
-        8,
+        10,
     ),
     (
         "crates/gen/src/stage.rs",
         Legacy::HeapLattice("GlobalNorm"),
-        19,
+        20,
     ),
     (
         "crates/gen/src/stage.rs",
@@ -945,22 +949,22 @@ const LEGACY_GEN_BASELINE: &[(&str, Legacy, usize)] = &[
     (
         "crates/gen/src/stage.rs",
         Legacy::HeapLattice("OriginTree"),
-        127,
+        128,
     ),
     (
         "crates/gen/src/stage/nested.rs",
         Legacy::HeapLattice("VarSetRep"),
-        5,
+        6,
     ),
     (
         "crates/gen/src/stage/stored.rs",
         Legacy::HeapLattice("VarSetRep"),
-        22,
+        25,
     ),
     (
         "crates/gen/src/stage.rs",
         Legacy::HeapLattice("VarSetRep"),
-        59,
+        64,
     ),
     (
         "crates/gen/src/act/listing.rs",
@@ -971,7 +975,7 @@ const LEGACY_GEN_BASELINE: &[(&str, Legacy, usize)] = &[
     (
         "crates/gen/src/model.rs",
         Legacy::HeapLattice("ViewNorm"),
-        21,
+        22,
     ),
     (
         "crates/gen/src/stage.rs",
@@ -1002,7 +1006,7 @@ fn filter_legacy_gen_baseline(
         };
         if let Some((idx, &(_, _, expected))) = entry {
             matched[idx] = true;
-            let actual = v.lines.len();
+            let actual = v.occurrences;
             if actual == expected {
                 suppressed += 1;
                 continue;
@@ -1025,6 +1029,7 @@ fn filter_legacy_gen_baseline(
                 rule: RuleKind::LegacyMechanism(kind),
                 at: Location::Path(PathBuf::from(file)),
                 lines: Vec::new(),
+                occurrences: 0,
                 reason: format!(
                     "stale LEGACY_GEN_BASELINE entry ({expected} occurrences no longer present; remove it)"
                 ),
@@ -3736,11 +3741,15 @@ mod tests {
 
     #[test]
     fn legacy_gen_baseline_pins_only_exact_counts_and_rejects_stale_entries() {
-        let mk = |rule: RuleKind, file: &str, lines: Vec<usize>| ArchViolation {
-            rule,
-            at: Location::Path(PathBuf::from(file)),
-            lines,
-            reason: "test".into(),
+        let mk = |rule: RuleKind, file: &str, lines: Vec<usize>| {
+            let occurrences = lines.len();
+            ArchViolation {
+                rule,
+                at: Location::Path(PathBuf::from(file)),
+                lines,
+                occurrences,
+                reason: "test".into(),
+            }
         };
         let baseline = &[
             ("crates/gen/src/stage.rs", Legacy::FeedbackRetry, 2),
@@ -3814,5 +3823,37 @@ mod tests {
             Location::Path(PathBuf::from("crates/gen/src/sym.rs"))
         );
         assert!(vs[5].reason.contains("stale LEGACY_GEN_BASELINE entry"));
+    }
+
+    #[test]
+    fn duplicate_occurrences_on_the_same_line_count_individually() {
+        let mut found = Found::default();
+        let file = Path::new("crates/gen/src/stage.rs");
+        found.at_path(
+            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
+            file,
+            Some(42),
+            "first call".into(),
+        );
+        found.at_path(
+            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
+            file,
+            Some(42),
+            "second call on same line".into(),
+        );
+        let report = found.into_report();
+        assert_eq!(report.violations().len(), 1);
+        assert_eq!(report.violations()[0].lines, vec![42]);
+        assert_eq!(report.violations()[0].occurrences, 2);
+
+        let baseline = &[("crates/gen/src/stage.rs", Legacy::CodeTextScan, 1)];
+        let (filtered, suppressed) = filter_legacy_gen_baseline(report, baseline);
+        assert_eq!(suppressed, 0);
+        assert_eq!(filtered.violations().len(), 1);
+        assert!(
+            filtered.violations()[0]
+                .reason
+                .contains("found 2 occurrences, pinned baseline allows 1")
+        );
     }
 }

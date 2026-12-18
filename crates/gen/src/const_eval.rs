@@ -389,6 +389,11 @@ impl StatsRecord {
         order.try_record(known)
     }
 
+    #[cfg(test)]
+    pub(crate) fn whole_for_test(&self, order: &TlcOrder) -> R<Value> {
+        self.whole(order)
+    }
+
     /// Field `name`, or None when TLC's record has no such field
     fn field(&self, name: &str) -> Option<R<Value>> {
         let (_, v) = self.0.iter().find(|(k, _)| k == name)?;
@@ -2455,7 +2460,7 @@ impl Builtins {
                     }
                     self.order
                         .tracker
-                        .function_member(kv, warpspec_tlc_value::Dom::of(d))
+                        .function_member(kv, warpspec_tlc_value::Dom::for_random_element())
                 }
                 Lazy::RecSet(fs) => {
                     let mut out = Vec::new();

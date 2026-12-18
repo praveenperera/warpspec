@@ -515,24 +515,24 @@ impl<
                 };
                 Some(self.reg_set(cx, env, i, v))
             }
-            ("PrintT", [x]) => Some((|| {
-                let x = self.ev(cx, env, x)?;
+            ("PrintT", [x_ast]) => Some((|| {
+                let x = self.ev(cx, env, x_ast)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 self.record_print_norm(cx, &x, &x_orig)?;
-                self.print(cx, "PrintT", &[x])?;
+                self.print(cx, env, "PrintT", &[(x_ast, x)])?;
                 Ok(V::C(Value::Bool(true)))
             })()),
-            ("Print", [o, x]) => Some((|| {
-                let o = self.ev(cx, env, o)?;
+            ("Print", [o_ast, x_ast]) => Some((|| {
+                let o = self.ev(cx, env, o_ast)?;
                 let o_orig = std::mem::take(&mut cx.fn_origins);
-                let x = self.ev(cx, env, x)?;
+                let x = self.ev(cx, env, x_ast)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 let x_lazy = cx.lazy_dom.take();
                 // TLC evaluates both arguments before `Print` formats the first, so the
                 // second sees a function the first holds as it was
                 self.record_print_norm(cx, &o, &o_orig)?;
                 self.record_print_norm(cx, &x, &x_orig)?;
-                self.print(cx, "Print", &[o, x.clone()])?;
+                self.print(cx, env, "Print", &[(o_ast, o), (x_ast, x.clone())])?;
                 cx.fn_origins = x_orig;
                 cx.lazy_dom = x_lazy;
                 Ok(x)
@@ -750,11 +750,11 @@ impl<
     }
 
     /// `Print` (two values) or `PrintT` (one)
-    fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
+    fn print(&self, cx: &mut Cx, env: &Env<'a>, op: &str, vals: &[(&'a Ast, V)]) -> R<()> {
         self.volatile();
         // the effect guard includes all preceding checks. Both values must
         // format successfully before PrBegin can start a line
-        for v in vals {
+        for (_, v) in vals {
             self.check_print(cx, v)?;
         }
         if cx.mute_prints {
@@ -773,7 +773,7 @@ impl<
                 on: true.into(),
                 muted: true,
             };
-            for v in vals {
+            for (_, v) in vals {
                 self.print_value(cx, &mut o, &on, v)?;
             }
             return Ok(());
@@ -784,9 +784,17 @@ impl<
                 return Ok(());
             }
             let mut parts = Vec::new();
-            for v in vals {
+            for (ast, v) in vals {
                 match self.const_cv_ref(v) {
-                    Some(c) => parts.push(self.read_builtins(|b| b.normalized_string(&c))?),
+                    Some(c) => {
+                        if self.ambiguous_int_set_for_format(env, ast, &c) {
+                            return Err(format!(
+                                "{op} of an integer set, which TLC prints as a..b or {{a, ..., b}} depending on how it was built"
+                            )
+                            .into());
+                        }
+                        parts.push(self.read_builtins(|b| b.normalized_string(&c))?);
+                    }
                     None => {
                         return Err(
                             format!("{op} of a value known only at run time in Init").into()
@@ -814,12 +822,12 @@ impl<
             on: true.into(),
             muted: false,
         };
-        for (i, v) in vals.iter().enumerate() {
+        for (i, (ast, v)) in vals.iter().enumerate() {
             if i > 0 {
                 self.flush(cx, &mut o);
                 o.tok = self.host(cx, HostFn::PrNext, [o.tok.into(), StageExpr::from(true)]);
             }
-            self.print_value(cx, &mut o, &true.into(), v)?;
+            self.print_root_value(cx, env, &mut o, &true.into(), ast, v)?;
         }
         self.flush(cx, &mut o);
         let end = self.host(cx, HostFn::PrEnd, [o.tok.into(), StageExpr::from(true)]);
@@ -993,10 +1001,84 @@ impl<
     // must not prevent other alternatives from producing their own text
     fn print_constant(&self, cx: &mut Cx, o: &mut Out, on: &Root, c: &Value) -> R<()> {
         if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
+            if !o.muted && crate::stage::has_contiguous_int_set(c) {
+                return Err(
+                    "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                        .into(),
+                );
+            }
             let text = self.read_builtins(|b| b.normalized_string(c))?;
             self.put(cx, o, on, &text);
         }
         Ok(())
+    }
+
+    /// Appends a top-level printed argument `v` whose source expression is `ast`: a top-level
+    /// listed-set expression is known to format as `{...}` rather than an interval
+    fn print_root_value(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        o: &mut Out,
+        on: &Root,
+        ast: &'a Ast,
+        v: &V,
+    ) -> R<()> {
+        let top_listed = self.is_listed_set_expr(env, ast);
+        match v {
+            V::C(c) if o.muted || !self.ambiguous_int_set_for_format(env, ast, c) => {
+                if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
+                    let text = self.read_builtins(|b| b.normalized_string(c))?;
+                    self.put(cx, o, on, &text);
+                }
+                Ok(())
+            }
+            V::E(u, c) => {
+                if u.list.len() > MAX_LISTED {
+                    return Err(format!(
+                        "printing a value of {} possible values, past the {MAX_LISTED} a print lists",
+                        u.list.len()
+                    )
+                    .into());
+                }
+                if !o.muted {
+                    for (j, x) in u.list.iter().enumerate() {
+                        let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
+                        if !crate::univ::Formatting::Print.raises_core(x, &self.order)? {
+                            if self.ambiguous_int_set_for_format(env, ast, x) {
+                                return Err(
+                                    "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                        .into(),
+                                );
+                            }
+                            let text = self.read_builtins(|b| b.normalized_string(x))?;
+                            self.put(cx, o, &g, &text);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            V::Set(u, ws) if top_listed => self.print_set(cx, o, on, u, ws, true),
+            V::Elems(_) | V::X(_) if top_listed => {
+                let m = self.materialize(cx, v)?;
+                self.print_root_value(cx, env, o, on, ast, &m)
+            }
+            V::Tup(xs)
+                if let Ast::Tuple(asts) = ast
+                    && xs.len() == asts.len() =>
+            {
+                self.put(cx, o, on, "<<");
+                for (i, (a, x)) in asts.iter().zip(xs.iter()).enumerate() {
+                    if i > 0 {
+                        self.put(cx, o, on, ", ");
+                    }
+                    self.print_root_value(cx, env, o, on, a, x)?;
+                }
+                self.put(cx, o, on, ">>");
+                Ok(())
+            }
+            _ => self.print_value(cx, o, on, v),
+        }
     }
 
     /// Appends value `v` as TLC prints it, where `on` holds
@@ -1077,7 +1159,7 @@ impl<
                 }
                 self.put(cx, o, on, ">>");
             }
-            V::Set(u, ws) => self.print_set(cx, o, on, u, ws)?,
+            V::Set(u, ws) => self.print_set(cx, o, on, u, ws, false)?,
             V::Elems(_) | V::X(_) => {
                 let m = self.materialize(cx, v)?;
                 self.print_value(cx, o, on, &m)?;
@@ -1144,6 +1226,12 @@ impl<
                 (Shape::Rec, Value::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
                 _ => {
                     if kv.len() == 1 {
+                        if !o.muted && crate::stage::has_contiguous_int_set(k) {
+                            return Err(
+                                "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                    .into(),
+                            );
+                        }
                         let text = self.read_builtins(|b| b.singleton_key_string(k))?;
                         self.put(cx, o, on, &text);
                     } else {
@@ -1166,6 +1254,7 @@ impl<
         on: &Root,
         u: &Rc<Univ>,
         ws: &[(Root, u64)],
+        top_listed: bool,
     ) -> R<()> {
         let n = ws
             .iter()
@@ -1179,6 +1268,12 @@ impl<
         }
         if o.muted {
             return Ok(());
+        }
+        if !top_listed && u.list.iter().any(|x| matches!(x, Value::Int(_))) {
+            return Err(
+                "Print of a runtime integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                    .into(),
+            );
         }
         self.put(cx, o, on, "{");
         // whether a member before this one is present, so this one follows a separator

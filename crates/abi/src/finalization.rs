@@ -110,6 +110,22 @@ impl ExactTotals {
     }
 }
 
+/// Narrows an unsigned `TLCGet("stats")` counter to TLC's signed 32-bit integer value
+/// (`IntValue.narrowToIntValue`), returning `-1` when `n` exceeds `i32::MAX`
+pub const fn narrow_stat_u64(n: u64) -> i64 {
+    if n <= i32::MAX as u64 { n as i64 } else { -1 }
+}
+
+/// Narrows a signed `TLCGet("stats")` value to TLC's signed 32-bit integer value
+/// (`IntValue.narrowToIntValue`), returning `-1` when `n` falls outside `i32::MIN..=i32::MAX`
+pub const fn narrow_stat_i64(n: i64) -> i64 {
+    if n >= i32::MIN as i64 && n <= i32::MAX as i64 {
+        n
+    } else {
+        -1
+    }
+}
+
 /// Why a search has no totals TLC would read
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TotalsUnavailable {
@@ -2129,5 +2145,17 @@ mod tests {
         assert_eq!(reporting_diameter(0), 1);
         assert_eq!(reporting_diameter(1), 1);
         assert_eq!(reporting_diameter(5), 5);
+    }
+
+    #[test]
+    fn stats_narrowing_matches_tlc_narrow_to_int_value() {
+        assert_eq!(narrow_stat_u64(0), 0);
+        assert_eq!(narrow_stat_u64(i32::MAX as u64), i64::from(i32::MAX));
+        assert_eq!(narrow_stat_u64(i32::MAX as u64 + 1), -1);
+        assert_eq!(narrow_stat_u64(u64::MAX), -1);
+        assert_eq!(narrow_stat_i64(-1), -1);
+        assert_eq!(narrow_stat_i64(i64::from(i32::MIN)), i64::from(i32::MIN));
+        assert_eq!(narrow_stat_i64(i64::from(i32::MIN) - 1), -1);
+        assert_eq!(narrow_stat_i64(i64::from(i32::MAX) + 1), -1);
     }
 }

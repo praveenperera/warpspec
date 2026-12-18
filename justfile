@@ -58,11 +58,11 @@ touched-crates base="origin/master":
       name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
       [ -n "$name" ] && pkgs+=("-p" "$name")
     done < <(printf '%s\n' "$changed" | sed -n 's|^\(crates/[^/]*\)/.*|\1|p' | sort -u)
-    if printf '%s\n' "$changed" | grep -q '^src/'; then
-      pkgs+=("-p" "warpspec")
-    fi
     if [ "${#pkgs[@]}" -gt 0 ]; then
       cargo test --locked "${pkgs[@]}" --lib
+    fi
+    if printf '%s\n' "$changed" | grep -q '^src/'; then
+      cargo test --locked -p warpspec --bins
     fi
     if printf '%s\n' "$changed" | grep -q '^xtask/'; then
       cargo test --locked --manifest-path xtask/Cargo.toml --lib

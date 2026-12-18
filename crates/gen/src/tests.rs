@@ -5760,3 +5760,73 @@ fn csv_refuses_nested_sets_without_tlc_string_ranks() {
         Some(Err(Fault::Unsupported(_)))
     ));
 }
+
+#[test]
+fn typeok_init_probe_does_not_leak_builtin_effects() {
+    // TypeOK's non-tuple sequence probe enumerates `Init` speculatively to check whether `x`
+    // takes non-tuple sequences. Running that probe under `pure_probe` guarantees `Init` cannot
+    // mutate `g.builtins` (prints, file writes, or RNG draws) before real `Init` evaluation.
+    let (model_with_probe, report_with_probe) = compile_model(
+        "typeok_init_probe_pure",
+        &[(
+            "Main",
+            "EXTENDS Integers, TLC\n\
+             VARIABLES x, y\n\
+             D == Print(\"d_probe\", RandomElement(1..1000))\n\
+             TypeOK == x \\in UNION {[1..n -> {1}] : n \\in 0..2} /\\ y \\in 1..1000\n\
+             Init == x = <<1>> /\\ y = D /\\ PrintT(\"init_probe\")\n\
+             Next == UNCHANGED <<x, y>>\n",
+        )],
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .expect("pure Init probe must not leak builtin effects into later Init evaluation");
+    let (model_plain, report_plain) = compile_model(
+        "typeok_init_probe_plain",
+        &[(
+            "Main",
+            "EXTENDS Integers, TLC\n\
+             VARIABLES x, y\n\
+             D == Print(\"d_probe\", RandomElement(1..1000))\n\
+             TypeOK == x \\in {<<1>>} /\\ y \\in 1..1000\n\
+             Init == x = <<1>> /\\ y = D /\\ PrintT(\"init_probe\")\n\
+             Next == UNCHANGED <<x, y>>\n",
+        )],
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .expect("plain TypeOK model compiles");
+    assert_eq!(model_with_probe.init.len(), 1);
+    assert_eq!(model_plain.init.len(), 1);
+    assert_eq!(
+        report_with_probe.io.printed, report_plain.io.printed,
+        "TypeOK probe must not leak or duplicate startup prints"
+    );
+    assert_eq!(
+        report_with_probe.io.printed.len(),
+        1,
+        "expected exactly one Print from D, got {:?}",
+        report_with_probe.io.printed
+    );
+    let decode_y = |model: &crate::Model| -> i64 {
+        let (_, lay) = model
+            .layout
+            .vars
+            .iter()
+            .find(|(name, _)| name == "y")
+            .expect("y in layout");
+        let crate::ty::Lay::Leaf(p, crate::ty::Ty::Int { lo: Some(lo), .. }) = lay else {
+            panic!("expected integer leaf for y, got {lay:?}");
+        };
+        let mask = if p.width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << p.width) - 1
+        };
+        let raw = (model.init[0][p.w] >> p.off) & mask;
+        *lo + raw as i64
+    };
+    assert_eq!(
+        decode_y(&model_with_probe),
+        decode_y(&model_plain),
+        "TypeOK probe must not advance the RNG before real Init evaluation"
+    );
+}

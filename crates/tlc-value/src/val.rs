@@ -739,6 +739,13 @@ impl Dom {
             Dom::Listed
         }
     }
+
+    /// The domain form TLC's `SetOfFcnsValue.randomElement` assigns to a drawn function:
+    /// TLC lists the keys before constructing `FcnRcdValue`, so `DOMAIN` prints `{a, ..., b}`
+    /// rather than `a..b`
+    pub const fn for_random_element() -> Dom {
+        Dom::Listed
+    }
 }
 
 impl warpspec_value::kind::HasSetRep for Value {

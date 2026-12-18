@@ -10105,6 +10105,12 @@ fn startup_prints_preserve_bag_differences() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("BagPrints.tla");
     std::fs::write(dir.path().join("BagPrints.cfg"), "INIT Init NEXT Next").unwrap();
+    let compiled_prints = r#"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
+ASSUME PrintT(<<1, 2>> (-) <<1, 1>>)
+ASSUME PrintT([k \in {"b", "a"} |-> 2] (-) [k \in {"a"} |-> 1])
+ASSUME PrintT(<<(1 :> 2) (-) (2 :> 3)>>)
+ASSUME PrintT(BagCardinality((1 :> 2) (-) (1 :> 1)))
+ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
     let prints = r#"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
 ASSUME PrintT(<<1, 2>> (-) <<1, 1>>)
 ASSUME PrintT([k \in {"b", "a"} |-> 2] (-) [k \in {"a"} |-> 1])
@@ -10113,7 +10119,20 @@ ASSUME PrintT(<<(1 :> 2) (-) (2 :> 3)>>)
 ASSUME PrintT(BagCardinality((1 :> 2) (-) (1 :> 1)))
 ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
     let clash = r#"ASSUME PrintT((1 :> 2) (-) ("a" :> 1))"#;
-    for (assumptions, exit, lines) in [
+    for (assumptions, exit, lines, refuses_explicit_compiled) in [
+        (
+            compiled_prints,
+            0,
+            serde_json::json!([
+                "<<2>>",
+                "(2 :> 1)",
+                "[a |-> 1, b |-> 2]",
+                "<<<<2>>>>",
+                "1",
+                "{2}"
+            ]),
+            false,
+        ),
         (
             prints,
             0,
@@ -10126,8 +10145,12 @@ ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
                 "1",
                 "{2}"
             ]),
+            // legacy staging cannot prove whether a contiguous integer set from DOMAIN was built
+            // as an interval or a listed set, so explicit compiled backends refuse and auto falls
+            // back to the interpreter
+            true,
         ),
-        (clash, 10, serde_json::json!([])),
+        (clash, 10, serde_json::json!([]), false),
     ] {
         std::fs::write(
             &spec,
@@ -10147,6 +10170,13 @@ ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
                 "--json",
             ]);
             let v = json(&out);
+            if refuses_explicit_compiled && matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+                continue;
+            }
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
             assert_eq!(v["prints"], lines, "{backend}: {v}");
             if exit == 0 {

@@ -382,3 +382,72 @@ fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
         other => panic!("expected Ran postconditions, got {other:?}"),
     }
 }
+
+/// `TLCGet("stats")` narrows overflowing 64-bit counters to `-1` via TLC's
+/// `IntValue.narrowToIntValue`, matching both whole-record and direct field reads
+#[test]
+fn compiled_exit_stats_overflow_narrows_to_minus_one_like_tlc() {
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_stats_narrow",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    let spec = dir.0.join("StatsNarrow.tla");
+    let cfg = dir.0.join("StatsNarrow.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE StatsNarrow ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+         Init == x = 0\nNext == x' = x\n\
+         Post ==\n\
+           /\\ TLCGet(\"stats\").generated = -1\n\
+           /\\ TLCGet(\"stats\").distinct = 2147483647\n\
+           /\\ LET s == TLCGet(\"stats\") IN s.generated = -1 /\\ s.distinct = 2147483647\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n").unwrap();
+    let res = startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected ready run");
+            };
+            let unused_seen = ready
+                .prove_unused::<warpspec_interp::SeenStates>()
+                .expect("postcondition never reads seen states");
+            let exit = warpspec_interp::CompiledSearchExit {
+                stats: warpspec_interp::Stats {
+                    distinct: i32::MAX as u64,
+                    generated: i32::MAX as u64 + 1,
+                    queue: 0,
+                    depth: 1,
+                    init: Some(warpspec_interp::InitCount {
+                        generated: 1,
+                        distinct: 1,
+                    }),
+                    widest_level: 1,
+                    seconds: 0.0,
+                },
+                diameter: Some(1),
+                outcome: warpspec_interp::CompiledOutcome::Passed,
+                search_prints: Vec::new(),
+                registers: warpspec_interp::CompiledRegisters::Supplied(Vec::new()),
+                seen_states: warpspec_interp::CompiledSeenStates::Unused(unused_seen),
+                under_symmetry: None,
+            };
+            let (searched, verified) = ready.accept_compiled_exit(exit)?;
+            searched.finish(verified)
+        },
+    )
+    .expect("overflowing stats narrowed cleanly");
+    assert_eq!(res.report.verdict, Verdict::Passed);
+    match &res.finalized.postconditions {
+        warpspec_interp::Postconditions::Ran { outcomes } => {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].name, "Post");
+            assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
+        }
+        other => panic!("expected Ran postconditions, got {other:?}"),
+    }
+}

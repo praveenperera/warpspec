@@ -983,8 +983,10 @@ fn stats_record(known: &JsonValue, unknown: &JsonValue) -> Result<Option<const_e
     if known.is_null() {
         return Ok(None);
     }
-    let mut fields: Vec<(String, crate::univ::R<Value>)> =
-        ints(known)?.into_iter().map(|(k, v)| (k, Ok(v))).collect();
+    let mut fields: Vec<(String, crate::univ::R<Value>)> = stat_ints(known)?
+        .into_iter()
+        .map(|(k, v)| (k, Ok(v)))
+        .collect();
     if let Some(o) = unknown.as_object() {
         for (k, why) in o {
             let why = why
@@ -994,6 +996,23 @@ fn stats_record(known: &JsonValue, unknown: &JsonValue) -> Result<Option<const_e
         }
     }
     Ok(Some(const_eval::StatsRecord::new(fields)))
+}
+
+/// `TLCGet("stats")` integer fields narrowed with TLC's `IntValue.narrowToIntValue`
+fn stat_ints(v: &JsonValue) -> Result<Vec<(String, Value)>> {
+    let Some(o) = v.as_object() else {
+        return Ok(Vec::new());
+    };
+    o.iter()
+        .map(|(k, x)| {
+            let narrowed = x
+                .as_i64()
+                .map(warpspec_abi::finalization::narrow_stat_i64)
+                .or_else(|| x.as_u64().map(warpspec_abi::finalization::narrow_stat_u64))
+                .ok_or_else(|| eyre!("the run's count {k} is not an integer: {x}"))?;
+            Ok((k.clone(), Value::Int(narrowed)))
+        })
+        .collect()
 }
 
 fn ints(v: &JsonValue) -> Result<Vec<(String, Value)>> {
@@ -1163,4 +1182,31 @@ fn state(order: &stage::TlcOrder, s: &JsonValue, models: &HashSet<String>) -> Re
     order
         .try_record(fields.into_iter().collect())
         .map_err(|m| eyre!(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_record_narrows_overflowing_counts_to_minus_one() {
+        let known = serde_json::json!({
+            "generated": 2_147_483_648u64,
+            "distinct": 2_147_483_647u64,
+            "retries": -1i64,
+        });
+        let rec = stats_record(&known, &JsonValue::Null)
+            .expect("parses stats")
+            .expect("non-null stats");
+        let order = stage::TlcOrder::default();
+        let whole = rec.whole_for_test(&order).expect("builds record");
+        assert_eq!(
+            whole,
+            order.record(vec![
+                ("distinct".into(), Value::Int(2_147_483_647)),
+                ("generated".into(), Value::Int(-1)),
+                ("retries".into(), Value::Int(-1)),
+            ])
+        );
+    }
 }
