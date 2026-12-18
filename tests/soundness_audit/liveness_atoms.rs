@@ -28,6 +28,17 @@ Fails == <>(x = 1)
 /// --tlc-ints checks for overflow, once let it drop the branch and pass or report a violation
 #[test]
 fn an_error_in_a_fairness_subscript_stops_the_run() {
+    use super::temporal_shape::{Expected, check_temporal_case};
+    check_temporal_case(r"WF_(<<10, 20>>[x + 3])(FALSE)", "", Expected::Pass);
+    check_temporal_case(r"WF_(<<10, 20>>[x + 3])(x > 5)", "", Expected::Pass);
+    check_temporal_case(r"WF_(Head(<<>>))(FALSE)", "", Expected::LaterInvariant);
+    check_temporal_case(
+        r"<>(x = 2)",
+        r"/\ WF_(<<10, 20>>[x + 3])(FALSE)",
+        Expected::Stutter,
+    );
+    check_temporal_case(r"WF_(<<10, 20>>[x + 3])(x < 2)", "", Expected::WitnessError);
+    check_temporal_case(r"WF_x(FALSE)", "", Expected::Pass);
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill);

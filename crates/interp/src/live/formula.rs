@@ -27,6 +27,7 @@ use crate::eval::{
 };
 use crate::level::{Level, Outer};
 use crate::load::{PropPart, SymmetryLiveness};
+use crate::startup::StartupFail;
 use crate::value::Value;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
 
@@ -153,7 +154,7 @@ impl From<Fault> for PlanError {
 
 /// Resolves all cfg INVARIANTs and PROPERTYs in TLC's `SpecProcessor.processConfigProps`
 /// order after startup definitions have been evaluated
-pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, Stop> {
+pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, StartupFail> {
     let prog = m.prog;
     let mut out = ResolvedProps {
         invariants: prog
@@ -179,7 +180,10 @@ pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, St
     Ok(out)
 }
 
-fn resolve_props_inner<'p>(m: &Machine<'p>, out: &mut ResolvedProps<'p>) -> Result<(), Stop> {
+fn resolve_props_inner<'p>(
+    m: &Machine<'p>,
+    out: &mut ResolvedProps<'p>,
+) -> Result<(), StartupFail> {
     let prog = m.prog;
     let skip = prog.skip_liveness;
     let mut skipped_opaque: Vec<String> = Vec::new();
@@ -321,51 +325,43 @@ fn always_expr_name<'p>(
     }
 }
 
-/// Evaluates constant quantifier domains as TLC's `SpecProcessor.processConfigProps` does,
-/// returning `Ok(None)` when a domain is non-constant or raises an evaluation error (matching
-/// TLC's catch of `TLCRuntimeException` so the quantifier falls through to level checking)
-fn const_quant_instances<'p>(
+/// Try every domain on the empty state before enumerating any binding
+fn quant_instances<'p>(
     m: &Machine<'p>,
     binds: &'p [warpspec_sema::hir::Bind],
     env: &Env<'p>,
-) -> Result<Option<Vec<Env<'p>>>, Stop> {
-    let mut sets = Vec::with_capacity(binds.len());
+) -> R<Vec<Env<'p>>> {
+    let mut sets: Vec<Value> = Vec::with_capacity(binds.len());
     for b in binds {
-        if !m.prog.is_constant(&b.set, env) {
-            return Ok(None);
-        }
-        match m.eval(&b.set, env, &Ctx::CONSTANT) {
-            Ok(v) => sets.push(v),
-            Err(
-                Fault::Eval(_)
-                | Fault::Assert(_)
-                | Fault::Sourced(_)
-                | Fault::Undefined(_)
-                | Fault::Module(_)
-                | Fault::Arithmetic(_, _)
-                | Fault::Overflow(_),
-            ) => return Ok(None),
-            Err(u) => return Err(fault_to_stop(u)),
-        }
+        let set = if b.shares_set {
+            sets.last()
+                .expect("shared bound follows its domain")
+                .clone()
+        } else {
+            m.eval(&b.set, env, &Ctx::CONSTANT)?
+        };
+        sets.push(set);
     }
     let mut out = Vec::new();
-    let mut keys = Vec::new();
-    match m.each_binding_keys(binds, &sets, env, &mut keys, &mut |e, _| {
+    m.each_binding_keys(binds, &sets, env, &mut Vec::new(), &mut |e, _| {
         out.push(e.clone());
         Ok(true)
-    }) {
-        Ok(_) => Ok(Some(out)),
-        Err(
-            Fault::Eval(_)
-            | Fault::Assert(_)
-            | Fault::Sourced(_)
-            | Fault::Undefined(_)
-            | Fault::Module(_)
-            | Fault::Arithmetic(_, _)
-            | Fault::Overflow(_),
-        ) => Ok(None),
-        Err(u) => Err(fault_to_stop(u)),
-    }
+    })?;
+    Ok(out)
+}
+
+/// A value already held by TLC is not an expression to check on initial states
+fn held_property(name: &str, v: &Value) -> Result<(), StartupFail> {
+    let message = match v {
+        Value::Bool(true) => return Ok(()),
+        Value::Bool(false) => format!("The spec is trivially false because {name} is false."),
+        other => {
+            let mut shown = String::new();
+            other.write_tla(&mut shown);
+            format!("The operator {name}, which equals {shown},\ncannot be used as a property")
+        }
+    };
+    Err(Stop::Config(message).into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,11 +377,11 @@ fn split_prop<'p>(
     skipped: &mut bool,
     scope: PropertyScope<'p>,
     depth: u32,
-) -> Result<(), Stop> {
+) -> Result<(), StartupFail> {
     if depth > MAX_DEPTH {
         return Err(Stop::Unsupported(format!(
             "liveness: PROPERTY {property}: its definitions name each other more than {MAX_DEPTH} deep"
-        )));
+        )).into());
     }
     let prog = m.prog;
     let d = depth + 1;
@@ -423,13 +419,25 @@ fn split_prop<'p>(
             return Ok(());
         }
         ExprKind::Quant(true, binds, body) => {
-            if let Some(all) = const_quant_instances(m, binds, env)? {
+            let contexts = match quant_instances(m, binds, env) {
+                Ok(all) => Some(all),
+                Err(f) if liveness::domain_raises(&f) => {
+                    return Err(StartupFail::Temporal {
+                        property: property.to_owned(),
+                        error: TableauError::Eval(f.message().to_owned()),
+                    });
+                }
+                Err(f) if f.is_tlc_error() => None,
+                Err(f) => return Err(fault_to_stop(f).into()),
+            };
+            if let Some(all) = contexts {
                 if all.is_empty() {
                     let what = if whole { "is" } else { "holds" };
                     return Err(Stop::Unsupported(format!(
                         "liveness: PROPERTY {property} {what} a \\A over an empty domain, which \
                          TLC may refuse as a tautology"
-                    )));
+                    ))
+                    .into());
                 }
                 let by = loc_of(body);
                 for en in all {
@@ -447,27 +455,17 @@ fn split_prop<'p>(
                     return Err(Stop::Unsupported(format!(
                         "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
                         op.name
-                    )));
+                    )).into());
                 }
                 if args.is_empty() {
-                    if op.startup.keeps_value()
-                        && let Some(v) = prog.cache(*id).memo.borrow().clone()
-                    {
-                        return match v {
-                            Value::Bool(true) => Ok(()),
-                            Value::Bool(false) => Err(Stop::Config(format!(
-                                "The spec is trivially false because {} is false.",
-                                op.name
-                            ))),
-                            other => {
-                                let mut s = String::new();
-                                other.write_tla(&mut s);
-                                Err(Stop::Config(format!(
-                                    "The operator {}, which equals {s}, cannot be used as a property.",
-                                    op.name
-                                )))
-                            }
-                        };
+                    // pure startup values can still be pending when the cfg first reads them
+                    match m.constant_value(*id) {
+                        Ok(Some(v)) => return held_property(&op.name, &v),
+                        Err(f) if f.is_refusal() => return Err(fault_to_stop(f).into()),
+                        _ => {}
+                    }
+                    if let ExprKind::Lit(l) = &op.body.kind {
+                        return held_property(&op.name, &prog.literal(l));
                     }
                     return split_prop(
                         m,
@@ -508,19 +506,7 @@ fn split_prop<'p>(
         ExprKind::Local(s) => {
             let (b, frame) = lookup(env, *s);
             match b {
-                Binding::Val(Value::Bool(true)) => return Ok(()),
-                Binding::Val(Value::Bool(false)) => {
-                    return Err(Stop::Config(format!(
-                        "The spec is trivially false because {name} is false."
-                    )));
-                }
-                Binding::Val(v) => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    return Err(Stop::Config(format!(
-                        "The operator {name}, which equals {shown}, cannot be used as a property."
-                    )));
-                }
+                Binding::Val(v) => return held_property(name, v),
                 Binding::Arg(x, aenv, _) | Binding::Thunk(x, aenv) => {
                     return split_prop(
                         m, property, name, whole, x, aenv, skip, out, skipped, scope, d,
@@ -553,7 +539,7 @@ fn split_prop<'p>(
                                     return Err(Stop::Unsupported(format!(
                                         "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
                                         op.name
-                                    )));
+                                    )).into());
                                 }
                                 return split_prop(
                                     m,
@@ -636,7 +622,7 @@ fn split_prop<'p>(
                                     return Err(Stop::Unsupported(format!(
                                         "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
                                         op.name
-                                    )));
+                                    )).into());
                                 }
                                 let call_env = if op.params.is_empty() {
                                     None
@@ -717,15 +703,16 @@ fn split_prop<'p>(
                 _ => {}
             }
         }
-        ExprKind::Lit(_) | ExprKind::Const(_)
-            if let Some(Value::Bool(b)) = prog.literal_value(e) =>
-        {
-            if b {
-                return Ok(());
-            }
-            return Err(Stop::Config(
-                "The spec is trivially false because FALSE is false.".into(),
-            ));
+        ExprKind::Const(c) => return held_property(&prog.hir.consts[c.index()], prog.constant(*c)),
+        ExprKind::Lit(_) if let Some(v @ Value::Bool(_)) = prog.literal_value(e) => {
+            return held_property(
+                if matches!(v, Value::Bool(true)) {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                },
+                &v,
+            );
         }
         _ => {}
     }
@@ -752,7 +739,7 @@ fn split_prop<'p>(
                 .to_string(),
             p,
         )),
-        Property::BareAction => return Err(action_level_error(name)),
+        Property::BareAction => return Err(action_level_error(name).into()),
         _ if skip => *skipped = true,
         Property::Initial(p) => out.init_props.push(scoped(name.to_string(), p)),
         Property::Step(p) => out.action_props.push(scoped(name.to_string(), p)),
@@ -1102,33 +1089,13 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         binds: &'p [warpspec_sema::hir::Bind],
         env: &Env<'p>,
     ) -> Result<Vec<Env<'p>>, PlanError> {
-        let m = self.m;
-        let not_constant =
-            || PlanError::Fault(refuse("a quantifier over a domain that is not constant"));
-        let mut sets = Vec::new();
-        for b in binds {
-            if !m.prog.is_constant(&b.set, env) {
-                return Err(not_constant());
+        quant_instances(self.m, binds, env).map_err(|f| {
+            if f.is_tlc_error() {
+                PlanError::Fault(refuse("a quantifier over a domain that is not constant"))
+            } else {
+                PlanError::Fault(f)
             }
-            match m.eval(&b.set, env, &Ctx::CONSTANT) {
-                Ok(v) => sets.push(v),
-                Err(Fault::Eval(_) | Fault::Undefined(_) | Fault::Assert(_)) => {
-                    return Err(not_constant());
-                }
-                Err(u) => return Err(PlanError::Fault(u)),
-            }
-        }
-        let mut out = Vec::new();
-        let mut keys = Vec::new();
-        m.each_binding_keys(binds, &sets, env, &mut keys, &mut |e, _| {
-            out.push(e.clone());
-            Ok(true)
         })
-        .map_err(|f| match f {
-            Fault::Eval(_) | Fault::Undefined(_) | Fault::Assert(_) => not_constant(),
-            u => PlanError::Fault(u),
-        })?;
-        Ok(out)
     }
 
     fn eval_constant(&self, e: &'p Expr, env: &Env<'p>) -> ConstValue {
@@ -1180,11 +1147,10 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         PlanError::Fault(refuse(why))
     }
 
-    /// TLC's error building a tableau: `StackOverflow` has TLC's fixed message and exit 255
-    /// directly, while errors with source locations stay refused for the compiled pipeline
+    /// Fixed tableau errors need no source locations from the compiled pipeline
     fn tableau_error(&self, name: &str, error: TableauError) -> PlanError {
         match error {
-            TableauError::StackOverflow => PlanError::Temporal {
+            TableauError::StackOverflow | TableauError::ActionForm => PlanError::Temporal {
                 property: name.to_string(),
                 error,
             },
@@ -1307,9 +1273,7 @@ impl<'m, 'p> Build<'m, 'p> {
         }
         for (name, f) in &self.temporal {
             if f.neg().has_illegal_step() {
-                return Err(PlanError::Fault(refuse(format!(
-                    "PROPERTY {name}: temporal formulas containing actions must be of forms <>[]A or []<>A"
-                ))));
+                return Err(self.host.tableau_error(name, TableauError::ActionForm));
             }
         }
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
@@ -1319,7 +1283,7 @@ impl<'m, 'p> Build<'m, 'p> {
         let plan = frontend::assemble(
             &PlanInput {
                 state_atoms: self.atoms.state.len(),
-                step_atoms: self.atoms.step.len(),
+                step_atoms: &self.atoms.step,
                 temporal: &self.temporal,
                 assume: &assume,
                 fair: &fair,
@@ -1377,7 +1341,14 @@ impl<'m, 'p> Build<'m, 'p> {
         let step: Vec<Atom<'p>> = plan
             .step_order
             .iter()
-            .map(|&k| self.atoms.step[k].clone())
+            .zip(&plan.step_guards)
+            .map(|(&k, &guard)| {
+                let mut atom = self.atoms.step[k].clone();
+                if let AtomKind::Angle { enabled, .. } = &mut atom.kind {
+                    *enabled = guard;
+                }
+                atom
+            })
             .collect();
         let live_effects = prog.live_runtime
             && prog.plan.view.is_none()

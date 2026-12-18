@@ -447,6 +447,13 @@ pub enum Resolved<'a, E> {
     /// arguments: the walk binds none of its parameters to them, so they count beside what it
     /// stands for, never below SANY's level and above it only where it ignores an argument
     Applied { body: &'a Ast, env: E },
+    /// TLC reads expression arguments but an OpArgNode has bound zero
+    BoundCall {
+        body: &'a Ast,
+        env: E,
+        arities: &'a [usize],
+        memo: bool,
+    },
     /// A definition, a LET's, an operator parameter's or a parameter's argument, to read in
     /// `env`: under [`LevelSemantics::SanyLexical`] `env` binds a called operator's
     /// parameters to the arguments; under [`LevelSemantics::TlcBound`] it leaves them
@@ -627,6 +634,26 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                         kids.push(AstNode::new(body, env));
                         Form::Other(kids)
                     }
+                    Resolved::BoundCall {
+                        body,
+                        env,
+                        arities,
+                        memo,
+                    } => Form::Use {
+                        least: Level::Constant,
+                        args: args
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| arities.get(*i).is_none_or(|a| *a == 0))
+                            .map(|(_, a)| kid(a))
+                            .collect(),
+                        unfold: Some(Unfold {
+                            key: key(body),
+                            body: AstNode::new(body, env),
+                            memo,
+                            by_args: false,
+                        }),
+                    },
                     Resolved::Unfold {
                         key,
                         body,
@@ -679,6 +706,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                     }
                 }
             },
+            Ast::Lambda(..) if sem == LevelSemantics::TlcBound => Form::Constant,
             Ast::Lambda(ps, body) => {
                 Form::Other(vec![under(body, ps.iter().map(String::as_str).collect())])
             }
@@ -803,13 +831,14 @@ impl<'a, R: Clone> LexScope<'a, R> {
                     LexBinding::Constant => Resolved::Constant,
                     LexBinding::Lazy(b, e) => Resolved::bound(b, e.clone(), args),
                     // a LET operator's body closes over its scope, so its level is not kept
-                    LexBinding::Op(d, e) => Resolved::Unfold {
-                        key: key(&d.body),
-                        body: &d.body,
-                        env: e.call(&d.params, args, self, sem),
-                        memo: false,
-                        by_args: reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
-                    },
+                    LexBinding::Op(d, e) => Resolved::call(
+                        &d.body,
+                        e.call(&d.params, args, self, sem),
+                        Some(&d.op_arity),
+                        args.len(),
+                        sem,
+                        false,
+                    ),
                 });
             }
             f = &x.up;
@@ -819,6 +848,37 @@ impl<'a, R: Clone> LexScope<'a, R> {
 }
 
 impl<'a, E> Resolved<'a, E> {
+    /// Resolve a call in its bound scope, keeping levels only for closed definitions
+    pub fn call(
+        body: &'a Ast,
+        env: E,
+        arities: Option<&'a [usize]>,
+        argc: usize,
+        sem: LevelSemantics,
+        closed: bool,
+    ) -> Self {
+        if let (LevelSemantics::TlcBound, Some(arities)) = (sem, arities) {
+            if argc == 0 && !arities.is_empty() {
+                return Self::Constant;
+            }
+            return Self::BoundCall {
+                body,
+                env,
+                arities,
+                memo: closed,
+            };
+        }
+        // a lambda has no declared arities, so read its parameters in their scope
+        let by_args = arities.is_some_and(|a| reads_by_args(sem, a.iter().copied(), argc));
+        Self::Unfold {
+            key: key(body),
+            body,
+            env,
+            memo: closed && (arities.is_some_and(<[_]>::is_empty) || by_args),
+            by_args,
+        }
+    }
+
     /// A name bound to `body` read in `env`, a parameter's argument or a LET definition
     /// without parameters, applied to `args`: what it stands for, or, applied to arguments,
     /// an operator argument ([`Resolved::Applied`])
@@ -868,17 +928,14 @@ impl<'a> Global<'a> {
                 (l, true) => Resolved::Opaque(l),
                 (l, false) => Resolved::Fixed(l),
             },
-            Global::Def(d) => Resolved::Unfold {
-                key: key(&d.body),
-                body: &d.body,
-                env: LexScope::new(top).call(&d.params, args, caller, sem),
-                // a body whose parameters stand for the arguments is a different level at
-                // each call, unless the walk tells the calls apart by their arguments' levels
-                memo: sem == LevelSemantics::TlcBound
-                    || d.params.is_empty()
-                    || reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
-                by_args: reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
-            },
+            Global::Def(d) => Resolved::call(
+                &d.body,
+                LexScope::new(top).call(&d.params, args, caller, sem),
+                Some(&d.op_arity),
+                args.len(),
+                sem,
+                true,
+            ),
         }
     }
 }

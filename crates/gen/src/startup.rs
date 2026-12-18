@@ -820,7 +820,8 @@ pub(crate) fn check_properties<'c>(
         }
         // TLC checks at startup only a direct constant definition or built-in substitution;
         // a declared constant or a definition supplied via `<-` is checked on states
-        if let Some(value) = startup.binding(g, n).value(g) {
+        let folded = startup.binding(g, n).value(g);
+        if let Some(value @ Startup::Value(_)) = folded {
             if constant_value("property", n, value)? {
                 startup_true.insert(n.as_str());
             }
@@ -872,12 +873,23 @@ pub(crate) fn check_properties<'c>(
                     "The operator {m}, which equals {v},\ncannot be used as a property"
                 )));
             }
+            Some(liveness::Refused::Domain(error)) => {
+                return Err(Rejected::Temporal {
+                    property: n.to_string(),
+                    error,
+                }
+                .into());
+            }
             Some(liveness::Refused::EmptyForall) => {
                 if !skip_liveness {
                     return Err(Rejected::Tautology.into());
                 }
                 continue;
             }
+        }
+        // a failed fold leaves the definition in place for processConfigProps
+        if let Some(error @ Startup::Error(_)) = folded {
+            constant_value("property", n, error)?;
         }
         if !skip_liveness
             && !g.boxed_state_preds(n, &d.body, &mut Vec::new(), 0)

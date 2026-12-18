@@ -358,6 +358,8 @@ pub enum Refused {
     Equals(String, String),
     /// A bounded `\A` over no values, which TLC refuses as a tautology
     EmptyForall,
+    /// A domain raised an exception not caught by SpecProcessor
+    Domain(TableauError),
 }
 
 /// The cfg's PROPERTIES split into their kinds, and the SPECIFICATION's fairness, before the
@@ -451,6 +453,8 @@ pub struct LiveCode {
     pub state: Vec<StateAtom>,
     /// each step atom
     pub step: Vec<StepAtom>,
+    /// ENABLED guards for weak fairness steps in the plan's numbering
+    pub step_guards: Vec<Option<usize>>,
     /// labels of the state atoms, then the step atoms
     pub names: Vec<String>,
     pub fair: Vec<Fair>,
@@ -1139,21 +1143,18 @@ impl<'a> Live<'a> {
     ) -> R<Vec<Env<'a>>> {
         // TLC computes every domain on no state before it enumerates any, so one that reads
         // a variable fails even past an empty one
-        let host = GenHost::new(g, []);
-        if bounds
-            .iter()
-            .any(|b| !frontend::is_constant(&host, &b.set, env))
-        {
+        let mut cx = Cx::default();
+        let (combos, effects) = g.pure_probe(|p| p.bindings(&mut cx, env, bounds));
+        if effects {
+            return Err(crate::univ::Fault::EffectRequired);
+        }
+        let combos = combos?;
+        if !cx.stmts.is_empty() || !cx.checks.is_empty() {
             return Err("a quantifier over a domain that is not constant".into());
         }
-        let mut cx = Cx::default();
-        let combos = g.bindings(&mut cx, env, bounds)?;
         let mut out = Vec::new();
         for (e, guard, _) in combos {
-            if !matches!(guard, V::C(Value::Bool(true)))
-                || !cx.stmts.is_empty()
-                || !cx.checks.is_empty()
-            {
+            if !matches!(guard, V::C(Value::Bool(true))) {
                 return Err("a quantifier over a domain that is not constant".into());
             }
             out.push(e);
@@ -1321,6 +1322,7 @@ impl<'a> Live<'a> {
                 .try_for_each(|x| Self::refused_in(g, x, env, held, scope, depth + 1)),
             Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, Value::Bool(*b)),
             Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
+                Err(f) if liveness::domain_raises(&f) => Err(Refused::Domain(eval_error(f))),
                 Ok(all) if all.is_empty() => Err(Refused::EmptyForall),
                 Ok(all) => all
                     .iter()
@@ -1696,13 +1698,7 @@ impl<'a> Live<'a> {
                 ))
             }
             Ast::Temporal(kind @ ("WF" | "SF"), xs) if xs.len() == 2 => {
-                let taken = Tf::always(Tf::eventually(Tf::Step(0, true)));
-                let off = if *kind == "WF" {
-                    Tf::always(Tf::eventually(Tf::State(0, false)))
-                } else {
-                    Tf::eventually(Tf::always(Tf::State(0, false)))
-                };
-                Ok((None, Level::Temporal, Tf::or(vec![off, taken])))
+                Ok((None, Level::Temporal, Tf::fairness(*kind == "SF", 0, 0)))
             }
             Ast::Temporal("<<>>_", _) => Ok((None, Level::Action, Tf::Step(0, true))),
             // TLC builds what `[]`, `<>` and `~>` hold, evaluating its constant parts, and keeps
@@ -2042,7 +2038,7 @@ impl<'a> Live<'a> {
         let plan = frontend::assemble(
             &PlanInput {
                 state_atoms: self.state.len(),
-                step_atoms: self.step.len(),
+                step_atoms: &self.step,
                 temporal: &temporal,
                 assume: &assume,
                 fair: &fair,
@@ -2163,6 +2159,7 @@ impl<'a> Live<'a> {
             tableau_atoms: plan.tableau_atoms,
             init_only,
             solutions: plan.schedule.solutions,
+            step_guards: plan.step_guards,
             real_only: plan
                 .step_order
                 .iter()

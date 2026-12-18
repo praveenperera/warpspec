@@ -2349,22 +2349,6 @@ impl<'a> Loader<'a> {
         level::module_level(self, a, LevelSemantics::TlcBound) > Level::Constant
     }
 
-    /// `a` with a name of a definition without parameters replaced by its body, until it is
-    /// no such name
-    fn unfold<'b>(&'b self, a: &'b Ast) -> &'b Ast {
-        let mut a = a;
-        for _ in 0..64 {
-            match a {
-                Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                    Some((_, d)) if d.params.is_empty() => a = &d.body,
-                    _ => break,
-                },
-                _ => break,
-            }
-        }
-        a
-    }
-
     /// TLC's startup over `ops` (see [`StartupOrder`]), where `copies` are the cfg's substitutions
     /// for declared constants and `overrides` the replacement of each definition the cfg
     /// replaces, which TLC computes in that definition's place. TLC computes a module's substitutions in the order of SANY's
@@ -3611,18 +3595,6 @@ impl<'a> Loader<'a> {
             };
             let mut parts = Vec::new();
             self.safety_parts(n.as_str(), &d.body, true, &mut parts, 0)?;
-            // TLC computes a constant conjunct of a PROPERTY as it builds the tableau, drops
-            // it where TRUE and refuses the spec where it is anything else, rather than check
-            // it on the initial states
-            if parts.len() > 1
-                && parts
-                    .iter()
-                    .any(|p| matches!(p, Part::Init(_, a) if level(&top(a)) == Level::Constant))
-            {
-                return Err(unsupported(format!(
-                    "the PROPERTY {n}, which conjoins a constant TLC computes building its tableau"
-                )));
-            }
             let has_opaque = parts.iter().any(|p| matches!(p, Part::Opaque { .. }));
             if opts.skip_liveness && !has_opaque {
                 // only []P stays checked, as an invariant; initial, action and temporal
@@ -5027,24 +4999,14 @@ impl<'a> Loader<'a> {
                     self.safety_parts(&by, x, false, out, depth + 1)?;
                 }
             }
-            // keep the call so the runtime split enters its substitution context
-            Ast::Ident(n) if self.substituted_copies.contains(n) => out.push(Part::Opaque {
-                name: name.to_string(),
-                whole,
-                ast: a,
-            }),
-            Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
-                let (inner, x) = self.unfold_named(a);
-                self.safety_parts(inner.unwrap_or(name), x, whole, out, depth + 1)?
+            // the scoped split must consult startup values before opening a definition
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) | Ast::Quant(true, ..) | Ast::Bool(_) => {
+                out.push(Part::Opaque {
+                    name: name.to_string(),
+                    whole,
+                    ast: a,
+                })
             }
-            // TLC splits a conjunction an applied operator holds into conjuncts, through its
-            // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
-            // which checking the application as one predicate would not
-            Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque {
-                name: name.to_string(),
-                whole,
-                ast: a,
-            }),
             _ => {
                 let opaque = || Part::Opaque {
                     name: name.to_string(),
@@ -5060,9 +5022,7 @@ impl<'a> Loader<'a> {
                     }
                     Property::Step(step) => Part::Action(name.to_string(), step.expr),
                     Property::Initial(Ast::Label(inner)) => Part::Init(name.to_string(), inner),
-                    Property::Initial(p) => self
-                        .init_name(name, p, &None, 0)
-                        .map_or_else(opaque, |by| Part::Init(by, p)),
+                    Property::Initial(p) => Part::Init(name.to_string(), p),
                     Property::Temporal(Ast::Label(inner)) => Part::Live(inner),
                     Property::Temporal(p @ Ast::Temporal(..)) => Part::Live(p),
                     // calls, LETs and bounded universals still need their scoped expansion
@@ -5131,125 +5091,6 @@ impl<'a> Loader<'a> {
             }
             _ => {}
         }
-    }
-
-    /// The name TLC reports the state predicate `a` by, a PROPERTY conjunct it reached under
-    /// `name` in `scope`: TLC unfolds a definition, a LET's too, or an application of an
-    /// operator that is not RECURSIVE, naming what it unfolds to by that operator, and an
-    /// argument reached through a parameter under the name it had
-    /// (`SpecProcessor.processConfigProps`). None where TLC splits `a` into checks of their
-    /// own, such as the instances of a `\A` over a domain it computes at startup, which it
-    /// refuses where there are none, or where the interpreter does not follow how TLC unfolds it
-    fn init_name<'b>(
-        &'b self,
-        name: &str,
-        a: &'b Ast,
-        scope: &SpecScope<'b>,
-        depth: u32,
-    ) -> Option<String> {
-        if depth > MAX_SPLIT_DEPTH {
-            return None;
-        }
-        match a {
-            Ast::And(_) | Ast::Quant(true, ..) => None,
-            Ast::Let(defs, body) => self.init_name(name, body, &spec_let(scope, defs), depth + 1),
-            Ast::Ident(n) => match spec_lookup(scope, n) {
-                Some(SpecBound::Param(_, arg, up)) => self.init_name(name, arg, up, depth + 1),
-                Some(SpecBound::Let(d, up)) if d.params.is_empty() => {
-                    self.init_name(n, &d.body, up, depth + 1)
-                }
-                Some(SpecBound::Let(..)) => None,
-                None if self.vars.contains_key(n) || self.consts.contains_key(n) => {
-                    Some(name.to_string())
-                }
-                None => match self.def_named(n) {
-                    Some((id, d)) if d.params.is_empty() && !self.library_def(id) => {
-                        self.init_name(n, &d.body, &None, depth + 1)
-                    }
-                    _ => None,
-                },
-            },
-            Ast::Apply(n, args) => {
-                let (d, up) = match spec_lookup(scope, n) {
-                    Some(SpecBound::Let(d, up)) => (*d, up.clone()),
-                    Some(SpecBound::Param(..)) => return None,
-                    // TLC computes a standard module's operators, and a library module's it has
-                    // Java for, in Java; the interpreter leaves a library operator to the
-                    // compiled tiers, which tell them apart
-                    None => match self.def_named(n) {
-                        Some((id, d))
-                            if !is_standard_op(n) && !n.contains('!') && !self.library_def(id) =>
-                        {
-                            (d, None)
-                        }
-                        // an operator of a standard module that TLC computes in Java, whose
-                        // value it looks up rather than a definition to unfold, so the
-                        // application is the predicate, named as reached
-                        None if is_standard_op(n) => return Some(name.to_string()),
-                        _ => return None,
-                    },
-                };
-                if d.params.len() != args.len() || d.op_arity.iter().any(|&k| k > 0) {
-                    return None;
-                }
-                // TLC leaves a RECURSIVE operator whole (`OpDefNode.getInRecursive`)
-                if d.in_recursive {
-                    return Some(name.to_string());
-                }
-                let inner = d.params.iter().zip(args).fold(up, |up, (p, arg)| {
-                    spec_bind(up, SpecBound::Param(p.as_str(), arg, scope.clone()))
-                });
-                self.init_name(n, &d.body, &inner, depth + 1)
-            }
-            _ => Some(name.to_string()),
-        }
-    }
-
-    /// Whether the application `a` stands for a conjunction or a LET TLC may split: its
-    /// operator's body is one, or is a parameter whose argument is one, through the
-    /// definitions and applications it names
-    fn applies_a_conjunction(&self, a: &Ast, depth: u32) -> bool {
-        if depth > MAX_SPLIT_DEPTH {
-            return true;
-        }
-        match a {
-            Ast::And(_) | Ast::Let(..) => true,
-            Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                Some((_, d)) if d.params.is_empty() => {
-                    self.applies_a_conjunction(&d.body, depth + 1)
-                }
-                _ => false,
-            },
-            Ast::Apply(n, args) => match self.def_named(n) {
-                Some((_, d)) if !d.in_recursive => match &d.body {
-                    Ast::Ident(p) => match d.params.iter().position(|q| q == p) {
-                        Some(i) => args
-                            .get(i)
-                            .is_some_and(|x| self.applies_a_conjunction(x, depth + 1)),
-                        None => self.applies_a_conjunction(&d.body, depth + 1),
-                    },
-                    body => self.applies_a_conjunction(body, depth + 1),
-                },
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    /// [`Self::unfold`], with the name of the last definition it unfolded, none where it
-    /// unfolded none
-    fn unfold_named<'b>(&'b self, a: &'b Ast) -> (Option<&'b str>, &'b Ast) {
-        let (mut name, mut a) = (None, a);
-        for _ in 0..64 {
-            match a {
-                Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                    Some((_, d)) if d.params.is_empty() => (name, a) = (Some(n.as_str()), &d.body),
-                    _ => break,
-                },
-                _ => break,
-            }
-        }
-        (name, a)
     }
 }
 

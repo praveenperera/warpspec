@@ -426,7 +426,7 @@ impl<'p> Recorder<'p> {
         let ew = plan.step.len().div_ceil(64).max(1);
         let mut bits = vec![0u64; ew];
         for &k in &plan.used_step {
-            if eval_step(m, &plan.step[k], s, tv)? {
+            if eval_step(m, plan, k, s, tv)? {
                 bits[k / 64] |= 1 << (k % 64);
             }
         }
@@ -1024,7 +1024,7 @@ impl<'p> Recorder<'p> {
                     for si in 0..step_len {
                         let k = self.plan.checks[ci].step_atoms[si];
                         done_step[k] = true;
-                        if eval_step(m, &self.plan.step[k], &s, &tv)? {
+                        if eval_step(m, &self.plan, k, &s, &tv)? {
                             self.ebits[e * self.ew + k / 64] |= 1 << (k % 64);
                         }
                     }
@@ -1073,7 +1073,7 @@ impl<'p> Recorder<'p> {
             let tv = self.states[t as usize].clone();
             for si in 0..self.plan.used_step.len() {
                 let k = self.plan.used_step[si];
-                if !done_step[k] && eval_step(m, &self.plan.step[k], &s, &tv)? {
+                if !done_step[k] && eval_step(m, &self.plan, k, &s, &tv)? {
                     self.ebits[e * self.ew + k / 64] |= 1 << (k % 64);
                 }
             }
@@ -1166,7 +1166,7 @@ impl<'p> Recorder<'p> {
             })?;
             let tv = self.states[t as usize].clone();
             for &k in &self.plan.used_step {
-                if eval_step(m, &self.plan.step[k], &s, &tv)? {
+                if eval_step(m, &self.plan, k, &s, &tv)? {
                     self.ebits[at + k / 64] |= 1 << (k % 64);
                 }
             }
@@ -1210,7 +1210,7 @@ impl<'p> Recorder<'p> {
                 .expect("under a VIEW each edge keeps its successor");
             let row = &mut bits[i * (ew + dw)..(i + 1) * (ew + dw)];
             for &k in &self.plan.used_step {
-                if eval_step(m, &self.plan.step[k], &s, t)? {
+                if eval_step(m, &self.plan, k, &s, t)? {
                     row[k / 64] |= 1 << (k % 64);
                 }
             }
@@ -1379,9 +1379,23 @@ impl<'p> Recorder<'p> {
                 step_atom_raw(m, a, from, to)
             }
         };
+        // a failing guard owns the error, not the step it prevented
+        let mut guards = vec![None; self.plan.state.len()];
         for t in steps {
             for &k in &self.plan.used_step {
                 let a = &self.plan.step[k];
+                if let Some(en) = a.kind.guard() {
+                    let guard = &self.plan.state[en];
+                    if !*guards[en].get_or_insert_with(|| match eval_st(guard, s) {
+                        Ok(value) => value,
+                        Err(f) => {
+                            out.certain.push((guard.label.clone(), f));
+                            false
+                        }
+                    }) {
+                        continue;
+                    }
+                }
                 if let Err(f) = eval_sp(a, s, t) {
                     out.certain.push((a.label.clone(), f));
                 }
@@ -1389,7 +1403,9 @@ impl<'p> Recorder<'p> {
         }
         for &k in &self.plan.source_atoms {
             let a = &self.plan.state[k];
-            if let Err(f) = eval_st(a, s) {
+            if guards[k].is_none()
+                && let Err(f) = eval_st(a, s)
+            {
                 out.certain.push((a.label.clone(), f));
             }
         }
@@ -1494,7 +1510,13 @@ fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, At
 /// v first, so a step that leaves it unchanged is false without evaluating A, while `[A]_v`
 /// evaluates A first and compares v only where A is false, so an error in A is met on every
 /// step
-fn eval_step<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+fn eval_step<'p>(m: &Machine<'p>, plan: &Plan<'p>, k: usize, s: &[Value], t: &[Value]) -> R<bool> {
+    let a = &plan.step[k];
+    if let Some(en) = a.kind.guard()
+        && !eval_state(m, &plan.state[en], s)?
+    {
+        return Ok(false);
+    }
     guarded(m, a, || eval_step_body(m, a, s, t))
 }
 
@@ -1526,7 +1548,7 @@ fn step_atom<'p>(
     let step = Ctx::succ(Some(s), St::Full(t));
     let value = |e| m.eval(e, &env, &step).map_err(AtomFault::Raised);
     match a.kind {
-        AtomKind::Angle { act: e, sub } => {
+        AtomKind::Angle { act: e, sub, .. } => {
             let (u, v) =
                 values(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)?;
             if value::eq(&u, &v, m.budget()).map_err(AtomFault::AfterEval)? {

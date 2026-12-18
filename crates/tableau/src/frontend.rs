@@ -236,12 +236,26 @@ pub enum AtomKind<X> {
     /// `ENABLED <<act>>_sub` on a state
     Enabled { act: X, sub: X },
     /// The step `<<act>>_sub`
-    Angle { act: X, sub: X },
+    Angle {
+        act: X,
+        sub: X,
+        enabled: Option<usize>,
+    },
     /// The step `[act]_sub` inside a temporal formula
     Square { act: X, sub: X },
     /// A PROPERTY's `[][act]_sub` conjunct, `act \/ UNCHANGED sub` checked on each transition
     /// Next generates
     Implied { act: X, sub: X },
+}
+
+impl<X> AtomKind<X> {
+    /// Source-state ENABLED atom that must hold before evaluating this step
+    pub fn guard(&self) -> Option<usize> {
+        match self {
+            Self::Angle { enabled, .. } => *enabled,
+            _ => None,
+        }
+    }
 }
 
 impl<X: Copy> AtomKind<X> {
@@ -389,7 +403,9 @@ fn reads_state_in<'p, H: PropertyHost<'p>>(
         }
         _ => {}
     }
-    h.level(e, env, LevelSemantics::TlcBound) > Level::Constant
+    // astToLive asks for the bound only when the supplied level is constant
+    (translated && h.level(e, env, LevelSemantics::SanyLexical) > Level::Constant)
+        || h.level(e, env, LevelSemantics::TlcBound) > Level::Constant
 }
 
 /// Translates PROPERTY conjuncts and SPECIFICATION fairness into formulas over atoms
@@ -551,6 +567,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         act: &'p H::Node,
         env: &H::Env,
         label: &str,
+        strong: bool,
     ) -> (usize, usize) {
         let en = self.atoms.state_atom(
             AtomKind::Enabled { act, sub },
@@ -558,7 +575,11 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             format!("{label}: ENABLED <<A>>_v"),
         );
         let st = self.atoms.step_atom(
-            AtomKind::Angle { act, sub },
+            AtomKind::Angle {
+                act,
+                sub,
+                enabled: (!strong).then_some(en),
+            },
             env,
             format!("{label}: <<A>>_v"),
         );
@@ -703,7 +724,11 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 Shape::Eventually(y) => match self.host.shape(y, env) {
                     Shape::Angle { act, sub } => {
                         let k = self.atoms.step_atom(
-                            AtomKind::Angle { act, sub },
+                            AtomKind::Angle {
+                                act,
+                                sub,
+                                enabled: None,
+                            },
                             env,
                             format!("{name}: <<A>>_v"),
                         );
@@ -716,7 +741,11 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             Shape::Eventually(x) => match self.host.shape(x, env) {
                 Shape::Angle { act, sub } => {
                     let k = self.atoms.step_atom(
-                        AtomKind::Angle { act, sub },
+                        AtomKind::Angle {
+                            act,
+                            sub,
+                            enabled: None,
+                        },
                         env,
                         format!("{name}: <<A>>_v"),
                     );
@@ -732,15 +761,8 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             }
             Shape::Fair { strong, sub, act } => {
                 let word = if strong { "SF" } else { "WF" };
-                let (en, st) = self.fair_atoms(sub, act, env, &format!("{name}: {word}"));
-                let taken = always(eventually(Tf::Step(st, true)));
-                // WF: []<>~EN \/ []<><<A>>_v; SF: <>[]~EN \/ []<><<A>>_v
-                let off = if strong {
-                    eventually(always(Tf::State(en, false)))
-                } else {
-                    always(eventually(Tf::State(en, false)))
-                };
-                Tf::Or(vec![off, taken])
+                let (en, st) = self.fair_atoms(sub, act, env, &format!("{name}: {word}"), strong);
+                Tf::fairness(strong, en, st)
             }
             Shape::Quant(univ, binds, body) => {
                 let mut ys = Vec::new();
@@ -872,7 +894,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             Shape::Fair { strong, sub, act } => {
                 let word = if strong { "SF" } else { "WF" };
                 let label = format!("fairness {} ({word})", fair.len());
-                let (enabled, step) = self.fair_atoms(sub, act, env, &label);
+                let (enabled, step) = self.fair_atoms(sub, act, env, &label, strong);
                 fair.push(Fair {
                     strong,
                     enabled,
@@ -942,10 +964,10 @@ pub struct TemporalCheck {
 
 /// What [`assemble`] builds checks from: the translated formulas over the translation's atom
 /// numbers
-pub struct PlanInput<'a> {
+pub struct PlanInput<'a, X, E> {
     /// The state and step atoms the translation numbered
     pub state_atoms: usize,
-    pub step_atoms: usize,
+    pub step_atoms: &'a [Atom<X, E>],
     /// Each temporal conjunct's PROPERTY and formula, in the cfg's order
     pub temporal: &'a [(String, Tf)],
     /// The SPECIFICATION's conjuncts that are neither WF nor SF
@@ -981,6 +1003,8 @@ pub struct PropertyPlan {
     /// TLC's evaluation schedule, whose compounds are state atoms numbered after
     /// `state_order`
     pub schedule: Schedule,
+    /// Source-state ENABLED guard for each weak fairness step
+    pub step_guards: Vec<Option<usize>>,
     /// Whether every temporal conjunct's negation with the assumptions is FALSE, so no behavior
     /// can violate it: TLC's tautology (exit 77)
     pub tautology: bool,
@@ -992,7 +1016,10 @@ pub struct PropertyPlan {
 /// fairness constraint whose atoms TLC would read for it. `tick` is called through each
 /// tableau's expansion and TLC's evaluation schedule ([`build_solutions`]), which a caller
 /// with a deadline stops through its error
-pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<PropertyPlan> {
+pub fn assemble<X, E>(
+    input: &PlanInput<'_, X, E>,
+    tick: &mut dyn FnMut() -> R<()>,
+) -> R<PropertyPlan> {
     let mut checks_tf: Vec<(String, Tf)> = Vec::new();
     let mut tautology = !input.temporal.is_empty();
     for (name, f) in input.temporal {
@@ -1044,7 +1071,7 @@ pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<Pro
         re
     };
     let st_re = renumber(&state_order, input.state_atoms);
-    let sp_re = renumber(&step_order, input.step_atoms);
+    let sp_re = renumber(&step_order, input.step_atoms.len());
     let at = |re: &[Result<usize, bool>], k: usize| re[k].expect("a used atom is numbered");
     let fair: Vec<Fair> = fair_src
         .iter()
@@ -1079,10 +1106,21 @@ pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<Pro
         });
         formulas.push(f);
     }
-    let schedule = build_solutions(&fair, &formulas, state_order.len(), tick)?;
+    let mut schedule = build_solutions(&fair, &formulas, state_order.len(), tick)?;
+    // the negation of weak fairness still tests ENABLED before the step
+    let mut step_guards = vec![None; step_order.len()];
+    for &k in &step_order {
+        if let Some(source) = input.step_atoms[k].kind.guard() {
+            let enabled = at(&st_re, source);
+            let step = at(&sp_re, k);
+            step_guards[step] = Some(enabled);
+            schedule.guard_step(enabled, step);
+        }
+    }
     // the compounds are read by the tableau nodes alone
     tableau_atoms.extend((0..schedule.compounds.len()).map(|i| schedule.first_compound + i));
     Ok(PropertyPlan {
+        step_guards,
         graph_state: graph_st.iter().map(|&k| at(&st_re, k)).collect(),
         state_order,
         step_order,
