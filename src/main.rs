@@ -1,112 +1,28 @@
 //! Check a specification from a single interpreter startup
+mod dispatch;
 mod download;
 mod java;
 mod jvm;
 mod pcal;
 mod proc;
 mod report;
+mod request;
 mod sany;
 mod sany_xml;
 mod tlc;
 mod upgrade;
 mod zero_rustc;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
-use warpspec_gen::pipeline::{
-    self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
-    lower::LowerError,
-};
-use warpspec_interp::{
-    self as interp, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledSearchExit,
-    CompiledSeenStates, Options, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
-};
-use warpspec_lir::ir::LayoutId;
-use zero_rustc::search::End;
+use dispatch::tlc_check as check;
+use request::{Cmd, Cpu};
+use std::process::ExitCode;
 
-#[derive(Parser)]
-#[command(version)]
-struct Cli {
-    #[command(subcommand)]
-    cmd: Cmd,
-}
-#[derive(Subcommand)]
-enum Cmd {
-    Upgrade(upgrade::UpgradeArgs),
-    /// Check a TLA+ model
-    Check(Check),
-    #[command(disable_help_flag = true)]
-    Tlc(Passed),
-    #[command(disable_help_flag = true)]
-    Java(Passed),
-    #[command(disable_help_flag = true)]
-    Sany(Passed),
-    Pcal(Box<pcal::PcalArgs>),
-}
-#[derive(Args)]
-struct Passed {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<OsString>,
-}
-#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
-enum Cpu {
-    Auto,
-    Jit,
-    Rustc,
-    Interp,
-}
-#[derive(Args)]
-struct Check {
-    spec: PathBuf,
-    cfg: Option<PathBuf>,
-    #[arg(long, conflicts_with = "gpu")]
-    cpu: bool,
-    #[arg(long, conflicts_with = "gpu")]
-    cpu_backend: Option<Cpu>,
-    #[arg(long)]
-    gpu: bool,
-    #[arg(long)]
-    json: bool,
-    #[arg(long)]
-    no_trace: bool,
-    #[arg(long)]
-    no_cache: bool,
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
-    #[arg(long,value_parser=slots)]
-    slots: Option<u64>,
-    #[arg(long = "continue")]
-    keep_going: bool,
-    #[arg(long)]
-    dfid: Option<u32>,
-    #[arg(long)]
-    simulate: bool,
-    #[arg(long)]
-    compact: Option<u64>,
-    #[arg(long)]
-    no_deadlock: bool,
-    #[arg(long)]
-    tlc_ints: bool,
-    #[arg(long)]
-    int_bits: Option<u32>,
-    #[arg(long)]
-    lib: Vec<PathBuf>,
-    #[arg(long)]
-    threads: Option<std::num::NonZeroU32>,
-}
 fn main() -> ExitCode {
-    let args = pcal::rewrite_java_options(std::env::args_os().collect());
-    if pcal::is_pcal_command(&args) {
-        return match Cli::try_parse_from(args) {
-            Ok(Cli { cmd: Cmd::Pcal(p) }) => pcal::run(&p),
-            Err(e) => {
-                eprintln!("{}", pcal::usage_error_json(&e.to_string()));
-                ExitCode::FAILURE
-            }
-            _ => ExitCode::FAILURE,
-        };
-    }
-    match Cli::parse_from(args).cmd {
+    let cmd = match request::parse() {
+        Ok(cmd) => cmd,
+        Err(code) => return code,
+    };
+    match cmd {
         Cmd::Upgrade(a) => upgrade::run(&a),
         Cmd::Pcal(p) => pcal::run(&p),
         Cmd::Sany(a) => sany::main(&a.args, sany::Search::Warpspec),
@@ -116,204 +32,9 @@ fn main() -> ExitCode {
             &java::ModulePath::default(),
             &jvm::JvmProperties::default(),
         ),
-        Cmd::Check(c) => {
-            if c.keep_going || c.dfid.is_some() || c.simulate || c.compact.is_some() {
-                return report::show(
-                    Err(Stop::Unsupported("search mode".into())),
-                    c.json,
-                    c.no_trace,
-                    vec![],
-                );
-            }
-            let backend = c
-                .cpu_backend
-                .or_else(|| {
-                    std::env::var("WARPSPEC_CPU_BACKEND")
-                        .ok()
-                        .and_then(|v| Cpu::from_str(&v, true).ok())
-                })
-                .unwrap_or(Cpu::Auto);
-            let options = Options {
-                slots: c.slots,
-                libs: c.lib,
-                no_deadlock: c.no_deadlock,
-                workers: c.threads.map_or(1, |t| t.get()),
-                ..Options::default()
-            };
-            check(
-                c.spec,
-                c.cfg,
-                options,
-                backend,
-                c.gpu,
-                (c.json, c.no_trace),
-                CompileOptions {
-                    tlc_ints: c.tlc_ints,
-                    int_bits: c.int_bits,
-                    ..CompileOptions::default()
-                },
-            )
-        }
-    }
-}
-
-fn check(
-    spec: PathBuf,
-    cfg: Option<PathBuf>,
-    options: Options,
-    cpu: Cpu,
-    gpu: bool,
-    output: (bool, bool),
-    compile: CompileOptions,
-) -> ExitCode {
-    let cfg = cfg.unwrap_or_else(|| spec.with_extension("cfg"));
-    let bounded = options.slots.is_some() || options.workers > 1;
-    let mut startup_prints = vec![];
-    let run = interp::startup(
-        &spec,
-        &cfg,
-        RunConfig::recorded(options, Default::default()),
-        |outcome| match outcome {
-            StartupOutcome::Settled(r) => Ok(report::Answer::settled(r)),
-            StartupOutcome::Ready(ready) => {
-                startup_prints = ready.startup_prints();
-                execute(ready, cpu, gpu, bounded, compile)
-            }
+        Cmd::Check(args) => match args.try_into_request() {
+            Ok(req) => dispatch::check(req),
+            Err(err) => request::show_usage_error(&err),
         },
-    );
-    report::show(run, output.0, output.1, startup_prints)
-}
-
-fn execute(
-    ready: ReadyRun<'_, Recorded>,
-    cpu: Cpu,
-    gpu: bool,
-    bounded: bool,
-    opts: CompileOptions,
-) -> Result<report::Answer, Stop> {
-    let fallback = |ready: ReadyRun<'_, Recorded>, why: String| {
-        if !gpu && matches!(cpu, Cpu::Auto | Cpu::Interp) {
-            let (run, exit) = ready.search()?;
-            return Ok(report::Answer::finished(
-                run.finish(exit)?,
-                "interp",
-                Some(why),
-            ));
-        }
-        Err(Stop::Unsupported(why))
-    };
-    if gpu {
-        return fallback(ready, "GPU execution".into());
     }
-    if bounded {
-        return fallback(ready, "fixed table capacity or parallel search".into());
-    }
-    if cpu == Cpu::Interp {
-        return fallback(ready, "interpreter selected".into());
-    }
-    let snap = match ready.snapshot() {
-        Ok(s) => s.clone(),
-        Err(e) => {
-            let why = e.to_string();
-            return fallback(ready, why);
-        }
-    };
-    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-    let input = match snap.compiler_input(request) {
-        Ok(i) => i,
-        Err(e) => return fallback(ready, e.to_string()),
-    };
-    let package = match pipeline::compile(&input, opts) {
-        Ok(p) => p,
-        Err(LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }))
-            if gpu || !matches!(cpu, Cpu::Auto | Cpu::Interp) =>
-        {
-            return Err(Stop::Limit(stop.to_string()));
-        }
-        Err(LowerError::Declined(d)) => return fallback(ready, d.to_string()),
-        Err(LowerError::Internal(e)) => {
-            return Err(Stop::Unsupported(format!("compiler defect: {e}")));
-        }
-    };
-    let m = package
-        .lir()
-        .ok_or_else(|| Stop::Unsupported("probe in verdict search".into()))?;
-    let layout = package
-        .layout()
-        .map_err(|e| Stop::Unsupported(e.to_string()))?;
-    let model = warpspec_lir::verify(warpspec_lir::opt::optimize(&m.clone().into_module()))
-        .map_err(|e| Stop::Unsupported(e.to_string()))?;
-    if model.meta.layout != Some(LayoutId::of(&layout)) {
-        return Err(Stop::Unsupported("state layout mismatch".into()));
-    }
-    if model.meta.view
-        || model.meta.init.is_empty()
-        || !model.meta.init_pruned.is_empty()
-        || model.meta.init_stop.is_some()
-    {
-        return fallback(ready, "unsupported initial states or VIEW".into());
-    }
-    let seen = ready.prove_unused();
-    let found = zero_rustc::run(&model, cpu == Cpu::Rustc, seen.is_none())?;
-    let name = if cpu == Cpu::Rustc { "rustc" } else { "jit" };
-    if cpu == Cpu::Auto && found.end == End::Fault {
-        return fallback(ready, "fault requires interpreter evaluation".into());
-    }
-    let outcome = match found.outcome(&model, &layout, &input.startup.tree) {
-        Ok(o) => o,
-        Err(Stop::Unsupported(why)) => return fallback(ready, why),
-        Err(e) => return Err(e),
-    };
-    let result = {
-        let registers = match ready.prove_unused() {
-            Some(proof) => CompiledRegisters::Unused(proof),
-            None => {
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .into_iter()
-                    .map(|(k, v)| v.map(|v| (k, v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    return fallback(ready, "noncanonical startup register".into());
-                };
-                CompiledRegisters::Supplied(entries)
-            }
-        };
-        let seen_states = match seen {
-            None if found.end != End::Passed => CompiledSeenStates::Replay,
-            Some(proof) => CompiledSeenStates::Unused(proof),
-            None => {
-                CompiledSeenStates::Supplied(found.canonical_states(&layout, &input.startup.tree)?)
-            }
-        };
-        let exit = CompiledSearchExit {
-            diameter: Some(found.stats.depth),
-            counts: if matches!(outcome, CompiledOutcome::RuntimeReplay { .. })
-                || (matches!(found.end, End::Invariant(_)) && found.path.len() == 1)
-            {
-                CompiledCounts::NotCounted
-            } else {
-                CompiledCounts::AtStop(found.stats)
-            },
-            outcome,
-            search_prints: vec![],
-            registers,
-            seen_states,
-            under_symmetry: None,
-        };
-        let (run, verified) = ready.accept_compiled_exit(exit)?;
-        run.finish(verified)?
-    };
-    Ok(report::Answer::finished(result, name, None))
-}
-
-fn slots(s: &str) -> Result<u64, String> {
-    let n = if let Some(exp) = s.strip_prefix("2^") {
-        exp.parse().ok().and_then(|n| 1u64.checked_shl(n))
-    } else {
-        s.parse().ok()
-    };
-    n.filter(|v| *v > 0)
-        .ok_or_else(|| "expected a positive count or 2^N".into())
 }
