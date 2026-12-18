@@ -88,7 +88,7 @@ impl std::fmt::Debug for Layout<'_, '_> {
 pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, DeclineReason> {
     let input = solved.input();
     let opts = solved.options();
-    let target = input.request.target;
+    let target = input.request.target();
     if input.program.vars.is_empty() {
         return Err(DeclineReason::UnsupportedFeature {
             why: "a check of no variables has no state to lay out".into(),

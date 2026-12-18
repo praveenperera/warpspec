@@ -372,10 +372,25 @@ pub enum CompiledSeenStates<'run> {
     Unused(UnusedProof<'run, SeenStates>),
 }
 
+/// Where a compiled search took its counts, which it states where it counts them, as
+/// [`warpspec_abi::StopCounts`] does: only counts taken at TLC's own stop point are TLC's
+/// totals, which the finalizers read through `TLCGet`
+#[derive(Clone, Debug)]
+pub enum CompiledCounts {
+    /// Counted state by state up to the point TLC stops, as TLC counts them
+    AtStop(Stats),
+    /// Counted at the start of the level the search stopped in, as a level-synchronous (GPU)
+    /// search counts: a diagnostic, never TLC's totals
+    LevelStart(Stats),
+    /// Not counted as TLC counts
+    NotCounted,
+}
+
 /// A compiled backend's finished search, branded to one run for admission into
 /// [`ReadyRun::accept_compiled_exit`] and finalization via [`SearchedRun::finish`]
 pub struct CompiledSearchExit<'run> {
-    pub stats: Stats,
+    /// The search's counts and where it took them
+    pub counts: CompiledCounts,
     /// Reporting diameter if the search recorded one
     pub diameter: Option<u64>,
     pub outcome: CompiledOutcome,
@@ -575,6 +590,16 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: CompiledSearchExit<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        // the finalizers read a search's counts as TLC's totals, so counts taken anywhere else
+        // never reach them
+        let stats = match exit.counts {
+            CompiledCounts::AtStop(stats) => stats,
+            CompiledCounts::LevelStart(_) | CompiledCounts::NotCounted => {
+                return Err(Stop::Unsupported(
+                    "a compiled search whose counts are not TLC's at its stop point".into(),
+                ));
+            }
+        };
         let prog = self.prog;
         let interner = &prog.interner;
         let budget = self.m.budget();
@@ -667,7 +692,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 ));
             }
         };
-        let found: Found = (verdict, exit.stats, None, exit.under_symmetry, None, None);
+        let found: Found = (verdict, stats, None, exit.under_symmetry, None, None);
         let verified = VerifiedSearchExit {
             brand: PhantomData,
             found,

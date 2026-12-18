@@ -27,6 +27,6 @@ pub mod types;
 pub use types::{
     Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
-    EffectSummary, ExprClass, FaultSite, FaultSiteId, LayoutPlan, ModelPurpose, RecursionKind,
-    Sort, StateSchema, TempId, VarLayout, VarRepr, Width,
+    EffectSummary, ExprClass, FaultSite, FaultSiteId, LayoutPlan, ModelPurpose, ProbePlatform,
+    RecursionKind, Sort, StateSchema, TempId, VarLayout, VarRepr, Width,
 };

@@ -1619,7 +1619,7 @@ impl<'a> Spec<'a> {
             .iter()
             .try_fold(1usize, |acc, c| acc.checked_mul(c.len()));
         let Some(total) = total.filter(|n| *n <= super::MAX_UNROLL) else {
-            return unsupported("a set of functions too large to list");
+            return super::too_large("a set of functions", total, id);
         };
         self.set_budget(total)?;
         let mut out = Vec::with_capacity(total);

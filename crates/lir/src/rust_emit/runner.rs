@@ -69,6 +69,14 @@ fn runner(m: &Module, shape: Option<&SlotShape>, src: &RunnerSource<'_>) -> R<Em
     if LayoutId::of(src.layout) != lowered {
         return Err("the state layout is not the one the module was lowered with".into());
     }
+    // the identity names the layout, not that the module's states are as wide as it
+    if src.layout.words() as u64 != m.meta.words {
+        return Err(format!(
+            "a {}-word state layout for {}-word states",
+            src.layout.words(),
+            m.meta.words
+        ));
+    }
     let opts = RustOptions {
         crate_attrs: false,
         emit_meta_consts: false,

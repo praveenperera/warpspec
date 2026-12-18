@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
     AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
 };
@@ -93,7 +94,7 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     let input = layout.input();
     let analysis = layout.solved().analysis();
     let plan = layout.plan();
-    let target = input.request.target;
+    let target = input.request.target();
     let vars = input.program.vars.len();
     if plan.schema.vars.len() != vars {
         return Err(DeclineReason::LayoutLimit {
@@ -317,7 +318,7 @@ impl<'a> Spec<'a> {
             analysis,
             tree: &input.startup.tree,
             layout,
-            effects: input.request.target.effects(),
+            effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
             phase: EffectPhase::Init,
@@ -508,6 +509,16 @@ fn decline(d: Decline, expr: Option<ExprId>) -> DeclineReason {
         expr,
         why: d.to_string(),
     }
+}
+
+/// A value larger than this pass lists, of `size` members (none past `usize`) at `expr`: a
+/// limit of the engine, never a TLC error
+fn too_large<T>(what: &'static str, size: Option<usize>, expr: Option<ExprId>) -> R<T> {
+    let size = size.and_then(|n| u64::try_from(n).ok()).unwrap_or(u64::MAX);
+    Err(Halt::Decline(DeclineReason::ResourceLimit {
+        expr,
+        stop: ResourceStop::TooLarge { what, size },
+    }))
 }
 
 /// A construct this pass does not compile

@@ -121,28 +121,49 @@ impl CompileTarget {
     }
 }
 
-/// What a compile is asked for: the model's purpose and its target
+/// Where a probe runs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProbePlatform {
+    Cpu,
+    Gpu,
+}
+
+/// What a compile is asked for: the model's purpose and its target. A probe is speculative
+/// and runs with no effects, so no request grants one any
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompileRequest {
-    pub purpose: ModelPurpose,
-    pub target: CompileTarget,
+    purpose: ModelPurpose,
+    target: CompileTarget,
 }
 
 impl CompileRequest {
-    /// A probe for a CPU backend granted the runtime's effects
-    pub const fn probe() -> Self {
+    /// A probe on `platform`, granted no effect
+    pub const fn probe(platform: ProbePlatform) -> Self {
         Self {
             purpose: ModelPurpose::Probe,
-            target: CompileTarget::Cpu(EffectGrant::Runtime),
+            target: match platform {
+                ProbePlatform::Cpu => CompileTarget::Cpu(EffectGrant::Denied),
+                ProbePlatform::Gpu => CompileTarget::Gpu,
+            },
         }
     }
 
-    /// A verdict model for a CPU backend granted the runtime's effects
-    pub const fn verdict() -> Self {
+    /// A verdict model for `target`
+    pub const fn verdict(target: CompileTarget) -> Self {
         Self {
             purpose: ModelPurpose::VerdictReady,
-            target: CompileTarget::Cpu(EffectGrant::Runtime),
+            target,
         }
+    }
+
+    /// What the model is for
+    pub const fn purpose(self) -> ModelPurpose {
+        self.purpose
+    }
+
+    /// Where the model runs, which decides the effects it may perform
+    pub const fn target(self) -> CompileTarget {
+        self.target
     }
 }
 

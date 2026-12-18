@@ -24,7 +24,8 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::env::{Bound, Env, let_frame, lookup, push};
 use super::{
-    Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, unsupported,
+    Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, too_large,
+    unsupported,
 };
 use crate::pipeline::core_ir::{
     Bound as PlanBound, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, IterPlan, Sort,
@@ -150,9 +151,7 @@ impl<'a> Spec<'a> {
             .try_fold(1usize, |acc, d| acc.checked_mul(d.len()));
         match total {
             Some(n) if n <= MAX_UNROLL => {}
-            Some(_) | None => {
-                return unsupported("a bound over more members than the specializer unrolls");
-            }
+            Some(_) | None => return too_large("the contexts of a bound", total, None),
         }
         if dims.iter().any(Vec::is_empty) {
             return Ok(Vec::new());
@@ -280,7 +279,7 @@ impl<'a> Spec<'a> {
                         p
                     };
                     if out.len() > MAX_UNROLL {
-                        return unsupported("a union too large to unroll");
+                        return too_large("a union", Some(out.len()), id);
                     }
                     Ok(Stream::Static(out))
                 }
@@ -301,9 +300,7 @@ impl<'a> Spec<'a> {
             CoreVal::Static(c) => {
                 let ms = members(&c).unwrap_or_default();
                 if ms.len() > MAX_UNROLL {
-                    return unsupported(
-                        "an assignment from more members than the specializer unrolls",
-                    );
+                    return too_large("an assignment's members", Some(ms.len()), id);
                 }
                 Ok(Stream::Static(ms))
             }
@@ -403,8 +400,8 @@ impl<'a> Spec<'a> {
     ) -> R<Stream> {
         match self.value(s, env, st)? {
             CoreVal::Static(c) => {
-                if members(&c).is_some_and(|m| m.len() > 12) {
-                    return unsupported("the subsets of a set too large to unroll");
+                if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {
+                    return too_large("SUBSET of a set", Some(n), id);
                 }
                 let all = ops::subset::<_, OpError>(self.tree, &c);
                 let all = self.op(all, FaultCause::EvalError, id)?;

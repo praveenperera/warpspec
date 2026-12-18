@@ -217,7 +217,6 @@ impl<'p> Solver<'p> {
     /// The state graph from `first`, state by state while it stays small and exact, by
     /// covers past that
     fn walk(&mut self, first: Vec<Vec<Val>>) -> R<()> {
-        let mut seen: HashSet<Vec<CanonValue>> = HashSet::new();
         let mut kept_set: HashSet<Vec<CanonValue>> = HashSet::new();
         let mut checked: HashSet<Vec<CanonValue>> = HashSet::new();
         let mut constraint_holds: HashMap<Vec<CanonValue>, bool> = HashMap::new();
@@ -229,7 +228,6 @@ impl<'p> Solver<'p> {
         for st in first {
             match exact(&st) {
                 Some(key) if exact_mode => {
-                    seen.insert(key.clone());
                     let keep = match constraint_holds.get(&key) {
                         Some(k) => *k,
                         None => {
@@ -270,7 +268,6 @@ impl<'p> Solver<'p> {
                     }
                     continue;
                 };
-                seen.insert(key.clone());
                 let keep_state = match constraint_holds.get(&key) {
                     Some(k) => *k,
                     None => {
@@ -289,7 +286,8 @@ impl<'p> Solver<'p> {
                     frontier.push_back(post);
                 }
             }
-            if seen.len() > STATE_LIMIT || !self.all_exact() {
+            // every state met so far has its constraint answer recorded once
+            if constraint_holds.len() > STATE_LIMIT || !self.all_exact() {
                 exact_mode = false;
             }
         }

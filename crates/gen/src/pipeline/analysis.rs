@@ -154,7 +154,7 @@ pub fn analyze<'i, 's>(
     opts: CompileOptions,
 ) -> Result<Solved<'i, 's>, DeclineReason> {
     let plan = input.plan;
-    match input.request.purpose {
+    match input.request.purpose() {
         ModelPurpose::VerdictReady => uncompiled_checks(input)?,
         // a probe reports no verdict, so the checks it leaves out change no answer
         ModelPurpose::Probe => {}
@@ -405,7 +405,7 @@ fn effects(
     op_effects: &[EffectSummary],
     reached: EffectSummary,
 ) -> Result<(), DeclineReason> {
-    let target = input.request.target;
+    let target = input.request.target();
     let denied = target.effects() == EffectGrant::Denied;
     // the operator to name: the first reachable one whose own effects show the problem
     let owner = |bad: &dyn Fn(EffectSummary) -> bool| {

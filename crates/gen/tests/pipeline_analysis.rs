@@ -8,7 +8,7 @@ use warpspec_gen::pipeline::analysis::{Proof, analyze};
 use warpspec_gen::pipeline::schema::{OPEN_LEN, infer_schema};
 use warpspec_gen::pipeline::{
     Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
-    EffectGrant, ExprClass, LayoutPlan, ModelPurpose, RecursionKind, Sort, VarLayout, VarRepr,
+    EffectGrant, ExprClass, LayoutPlan, ProbePlatform, RecursionKind, Sort, VarLayout, VarRepr,
     Width,
 };
 use warpspec_interp::{
@@ -16,11 +16,13 @@ use warpspec_interp::{
 };
 use warpspec_sema::hir::OpId;
 use warpspec_value::canon::CanonValue;
+use warpspec_value::error::ResourceStop;
 
 /// Runs startup on the module `tla` under `cfg` and calls `check` on the compiler input it
-/// freezes for a CPU probe, failing the test with `check`'s panic, if any
+/// freezes for a CPU verdict model granted the runtime's effects, failing the test with
+/// `check`'s panic, if any
 fn with_input(tla: &str, cfg: &str, check: impl FnOnce(&CompilerInput<'_>) + Send) {
-    with_input_for(CompileRequest::probe(), tla, cfg, check);
+    with_input_for(RUNTIME, tla, cfg, check);
 }
 
 /// Runs startup on the module `tla` under `cfg` and calls `check` on the compiler input it
@@ -91,16 +93,13 @@ fn probe() -> CompileOptions {
 }
 
 /// A probe for a GPU, which grants no runtime effect
-const GPU: CompileRequest = CompileRequest {
-    purpose: ModelPurpose::Probe,
-    target: CompileTarget::Gpu,
-};
+const GPU: CompileRequest = CompileRequest::probe(ProbePlatform::Gpu);
 
-/// A CPU probe that runs with no effects, as a speculative run does
-const PURE: CompileRequest = CompileRequest {
-    purpose: ModelPurpose::Probe,
-    target: CompileTarget::Cpu(EffectGrant::Denied),
-};
+/// A CPU probe, which runs with no effects as a speculative run does
+const PURE: CompileRequest = CompileRequest::probe(ProbePlatform::Cpu);
+
+/// A verdict model for a CPU backend granted the runtime's effects
+const RUNTIME: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
 /// The operator the spec defines as `name`
 fn op(input: &CompilerInput<'_>, name: &str) -> OpId {
@@ -616,7 +615,8 @@ fn a_view_gets_its_own_schema_and_fairness_marks_liveness() {
          Next == x' = (x + 1) % 5 /\\ \\E p \\in P : y' = p\nV == <<x % 2, y>>\n\
          Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\nLive == <>(x = 0)",
     );
-    let cfg = "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nVIEW V\nPROPERTY Live\n";
+    // no temporal PROPERTY is active, so a verdict compiles; the fairness alone marks liveness
+    let cfg = "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nVIEW V\n";
     with_input(&tla, cfg, |input| {
         let (_, plan) = compile(input, &probe());
         assert_eq!(var(&plan, "x").repr, int(0, 3));
@@ -1323,7 +1323,7 @@ fn a_temporal_property_without_fairness_still_marks_liveness() {
         "Flips",
         "VARIABLE x\nInit == x = FALSE\nNext == x' = TRUE\nP == [](~x)\nL == <>x",
     );
-    with_input(&tla, "INIT Init\nNEXT Next\nPROPERTY P\n", |input| {
+    with_input_for(PURE, &tla, "INIT Init\nNEXT Next\nPROPERTY P\n", |input| {
         assert!(input.plan.fairness.is_empty());
         let promoted: Vec<_> = (input.checks.invariants.iter())
             .map(|c| c.source.property.as_str())
@@ -1334,7 +1334,7 @@ fn a_temporal_property_without_fairness_still_marks_liveness() {
         assert!(!plan.has_liveness);
         assert_eq!(var(&plan, "x").repr, VarRepr::Bool);
     });
-    with_input(&tla, "INIT Init\nNEXT Next\nPROPERTY L\n", |input| {
+    with_input_for(PURE, &tla, "INIT Init\nNEXT Next\nPROPERTY L\n", |input| {
         assert!(input.plan.fairness.is_empty());
         assert_eq!(input.checks.temporal.len(), 1);
         let (_, plan) = compile(input, &probe());
@@ -2302,12 +2302,16 @@ fn fairness_leaves_its_effects_unproven() {
         "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n\
          Live == <>(x = 1)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next /\\ PrintT(\"fair\"))",
     );
+    // a verdict declines the temporal PROPERTY the compiled search does not check, and a probe,
+    // granted no effect, declines the print no operator of the search owns
     with_input(&tla, "SPECIFICATION Spec\nPROPERTY Live\n", |input| {
-        let (a, plan) = compile(input, &probe());
-        assert!(a.uses_runtime_effects);
-        assert!(!a.gpu_eligible);
-        assert!(plan.has_liveness);
-        assert_eq!(var(&plan, "x").bounds, closed(0, 1));
+        assert_eq!(
+            declined(input, &probe()),
+            DeclineReason::UncompiledCheck {
+                kind: CheckKind::Temporal,
+                name: "Live".into()
+            }
+        );
     });
     for request in [GPU, PURE] {
         with_input_for(
@@ -2474,7 +2478,7 @@ fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
          TypeOK == x \\in 0..2\nAlways == [](x < 3)\nStarts == x = 0\n\
          Grows == [][x' # x]_x\nReaches == []<>(x = 0)",
     );
-    let verdict = CompileRequest::verdict();
+    let verdict = RUNTIME;
     // the cfg's INVARIANTs alone are what the compiled search checks
     with_input_for(
         verdict,
@@ -2504,8 +2508,32 @@ fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
             );
         });
         // a probe reports no verdict, so the same check compiles
-        with_input(&tla, &cfg, |input| {
+        with_input_for(PURE, &tla, &cfg, |input| {
             analyze(input, probe()).expect("a probe of the same check");
         });
     }
+}
+
+#[test]
+fn a_set_past_what_the_analysis_lists_declines_with_its_typed_limit() {
+    // TLC counts the 8,192 subsets and assigns 0 for ever; the analysis lists no more than
+    // the subsets of 12 members, an engine limit and never a TLC error
+    let tla = module(
+        "WideSubset",
+        "EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = IF Cardinality(SUBSET (1 .. 13)) > 0 THEN 0 ELSE 1",
+    );
+    with_input(&tla, PLAIN, |input| match declined(input, &probe()) {
+        DeclineReason::ResourceLimit { expr, stop } => {
+            assert!(expr.is_some());
+            assert_eq!(
+                stop,
+                ResourceStop::TooLarge {
+                    what: "SUBSET of a set",
+                    size: 13
+                }
+            );
+        }
+        other => panic!("expected a resource limit, got {other:?}"),
+    });
 }

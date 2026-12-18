@@ -14,7 +14,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::error::ResourceStop;
 
 pub use warpspec_sema::startup::{
-    CheckKind, CompileRequest, CompileTarget, EffectGrant, ModelPurpose,
+    CheckKind, CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform,
 };
 
 /// Knobs governing schema selection and integer widths. What the model is for and where it

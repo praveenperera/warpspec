@@ -149,7 +149,7 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     }
     let pruned = if unchecked {
         PrunedChecks::None
-    } else if request.purpose == ModelPurpose::VerdictReady {
+    } else if request.purpose() == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
             init: initial_pruned(&l, program, &init, words)?,
         }
@@ -160,7 +160,7 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     let malformed = |e: warpspec_lir::VerifyError| {
         LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };
-    let artifact = match request.purpose {
+    let artifact = match request.purpose() {
         ModelPurpose::VerdictReady => CompiledArtifact::Verdict(verify(m).map_err(malformed)?),
         ModelPurpose::Probe => CompiledArtifact::Probe(verify_probe(m).map_err(malformed)?),
     };

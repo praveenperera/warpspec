@@ -18,8 +18,9 @@ use warpspec_gen::pipeline::lower::{LowerError, lower};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, CompileRequest, CompiledArtifact, DeclineReason, LayoutPlan,
-    ModelPurpose, Sort, StateSchema, VarLayout, VarRepr, Width,
+    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
+    DeclineReason, EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
+    VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -218,11 +219,14 @@ fn analysis() -> Analysis {
     }
 }
 
-/// A CPU compile for `purpose`, granted the runtime's effects
+/// A CPU compile for `purpose`: a verdict model granted the runtime's effects, or a probe,
+/// which is granted none
 fn request(purpose: ModelPurpose) -> CompileRequest {
-    CompileRequest {
-        purpose,
-        ..CompileRequest::probe()
+    match purpose {
+        ModelPurpose::Probe => CompileRequest::probe(ProbePlatform::Cpu),
+        ModelPurpose::VerdictReady => {
+            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime))
+        }
     }
 }
 
@@ -3389,21 +3393,30 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 /// still checks the model as TLC does
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
-    let ran = run(
-        "large_subset",
-        LARGE_SUBSET,
-        "INIT Init\nNEXT Next\n",
-        |_| vec![(Sort::Int, int(0, 1))],
-        ModelPurpose::VerdictReady,
-    );
-    assert_eq!(passed(&ran), (1, 2));
-    assert_eq!(
-        ran.core.err(),
-        Some(Declined::Resource(ResourceStop::TooLarge {
-            what: "SUBSET of a set",
-            size: 17,
-        }))
-    );
+    let large_interval = LARGE_SUBSET.replace("SUBSET (1 .. 17)", "1 .. 5000");
+    for (name, spec, what, size) in [
+        ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
+        (
+            "large_interval",
+            large_interval.as_str(),
+            "an interval",
+            5000,
+        ),
+    ] {
+        let ran = run(
+            name,
+            spec,
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(passed(&ran), (1, 2), "{name}");
+        assert_eq!(
+            ran.core.err(),
+            Some(Declined::Resource(ResourceStop::TooLarge { what, size })),
+            "{name}"
+        );
+    }
 }
 
 #[test]

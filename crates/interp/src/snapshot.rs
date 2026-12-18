@@ -14,7 +14,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use warpspec_sema::startup::{
-    CanonStartup, CheckerOptions, CompileRequest, CompilerInput, StartupOutput, StartupRegister,
+    CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
+    ProbePlatform, StartupOutput, StartupRegister,
 };
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};

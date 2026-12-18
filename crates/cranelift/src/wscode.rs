@@ -84,7 +84,13 @@ impl Artifact {
     /// run anything
     pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
         let mut r = unframe(bytes, key, ImagePurpose::Verdict)?;
-        let model = ModelImage::from_parts(parts(&mut r)?);
+        let parts = parts(&mut r)?;
+        // a verdict keeps the checks TLC makes on pruned states, as verification required of
+        // the module the image was compiled from
+        if parts.meta.pruned_checks && !parts.meta.pruned_lowered {
+            return Err("a verdict image without the checks on pruned states".into());
+        }
+        let model = ModelImage::from_parts(parts);
         let live = if flag(&mut r)? {
             let widths = [r.u32()? as usize, r.u32()? as usize, r.u32()? as usize];
             Some(LiveImage::from_parts(Image::decode(&mut r)?, widths))

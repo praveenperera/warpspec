@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use warpspec_interp::{
-    CapturedInputs, CompileDecline, CompileRequest, FinalReport, Limits, NoEffects, Options,
-    Postconditions, Recorded, RunConfig, RunGrant, StartupOutcome, StartupReport, StartupSnapshot,
-    Stop, Verdict, startup,
+    CapturedInputs, CompileDecline, CompileRequest, CompileTarget, EffectGrant, FinalReport,
+    Limits, NoEffects, Options, Postconditions, ProbePlatform, Recorded, RunConfig, RunGrant,
+    StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----
@@ -83,7 +83,7 @@ fn run<C: RunGrant + Send>(
                     .map(|s| (s.variables().to_vec(), s.output().prints.clone()))
                     .map_err(Clone::clone);
                 let compiler = ready.snapshot().map_err(Clone::clone).and_then(|s| {
-                    s.compiler_input(CompileRequest::probe())
+                    s.compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
                         .map(|c| c.names.len())
                 });
                 let (searched, exit) = ready.search()?;
@@ -288,7 +288,7 @@ fn compiler_input_exposes_canonical_startup_constants_and_registers() {
             };
             let snap = ready.snapshot().expect("snapshot").clone();
             let input = snap
-                .compiler_input(CompileRequest::probe())
+                .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
                 .expect("compiler input");
             assert!(input.startup.had_effects);
             assert_eq!(input.startup.cfg.len(), 1);
@@ -341,7 +341,7 @@ fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
             };
             let snap = ready.snapshot().expect("snapshot").clone();
             let input = snap
-                .compiler_input(CompileRequest::probe())
+                .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
                 .expect("compiler input");
             let unused_seen = ready
                 .prove_unused::<warpspec_interp::SeenStates>()
@@ -351,7 +351,7 @@ fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
                 "postcondition reads register 1"
             );
             let exit = warpspec_interp::CompiledSearchExit {
-                stats: warpspec_interp::Stats {
+                counts: warpspec_interp::CompiledCounts::AtStop(warpspec_interp::Stats {
                     distinct: 7,
                     generated: 11,
                     queue: 0,
@@ -359,7 +359,7 @@ fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
                     init: None,
                     widest_level: 1,
                     seconds: 0.01,
-                },
+                }),
                 diameter: Some(2),
                 outcome: warpspec_interp::CompiledOutcome::Passed,
                 search_prints: Vec::new(),
@@ -421,7 +421,7 @@ fn compiled_exit_stats_overflow_narrows_to_minus_one_like_tlc() {
                 .prove_unused::<warpspec_interp::SeenStates>()
                 .expect("postcondition never reads seen states");
             let exit = warpspec_interp::CompiledSearchExit {
-                stats: warpspec_interp::Stats {
+                counts: warpspec_interp::CompiledCounts::AtStop(warpspec_interp::Stats {
                     distinct: i32::MAX as u64,
                     generated: i32::MAX as u64 + 1,
                     queue: 0,
@@ -432,7 +432,7 @@ fn compiled_exit_stats_overflow_narrows_to_minus_one_like_tlc() {
                     }),
                     widest_level: 1,
                     seconds: 0.0,
-                },
+                }),
                 diameter: Some(1),
                 outcome: warpspec_interp::CompiledOutcome::Passed,
                 search_prints: Vec::new(),
@@ -492,9 +492,14 @@ fn the_compiler_input_carries_the_active_checks_and_the_split_actions() {
             };
             let snap = ready.snapshot().expect("snapshot").clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict())
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Runtime,
+                )))
                 .expect("compiler input");
-            assert_eq!(input.request, CompileRequest::verdict());
+            assert_eq!(
+                input.request,
+                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime))
+            );
             let checks = &input.checks;
             let names = |cs: &[warpspec_sema::startup::ActiveCheck<'_>]| {
                 cs.iter()
@@ -546,4 +551,66 @@ fn the_compiler_input_carries_the_active_checks_and_the_split_actions() {
     )
     .expect("run succeeded");
     assert_eq!(res.report.verdict, Verdict::Passed);
+}
+
+/// Counts a compiled search took anywhere but TLC's stop point never reach the finalizers,
+/// which would read them through `TLCGet("stats")` as TLC's totals
+#[test]
+fn a_compiled_exit_with_counts_not_taken_at_the_stop_is_refused() {
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_level_start",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    let spec = dir.0.join("LevelStart.tla");
+    let cfg = dir.0.join("LevelStart.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE LevelStart ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+         Init == x = 0\nNext == x' = x\nPost == TLCGet(\"stats\").generated = 3\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n").unwrap();
+    let level = warpspec_interp::Stats {
+        distinct: 2,
+        generated: 3,
+        queue: 0,
+        depth: 1,
+        init: None,
+        widest_level: 1,
+        seconds: 0.0,
+    };
+    for counts in [
+        warpspec_interp::CompiledCounts::LevelStart(level),
+        warpspec_interp::CompiledCounts::NotCounted,
+    ] {
+        let refused = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let unused_seen = ready
+                    .prove_unused::<warpspec_interp::SeenStates>()
+                    .expect("postcondition never reads seen states");
+                let exit = warpspec_interp::CompiledSearchExit {
+                    counts: counts.clone(),
+                    diameter: Some(1),
+                    outcome: warpspec_interp::CompiledOutcome::Passed,
+                    search_prints: Vec::new(),
+                    registers: warpspec_interp::CompiledRegisters::Supplied(Vec::new()),
+                    seen_states: warpspec_interp::CompiledSeenStates::Unused(unused_seen),
+                    under_symmetry: None,
+                };
+                Ok(ready.accept_compiled_exit(exit).err())
+            },
+        )
+        .expect("startup runs");
+        assert!(
+            matches!(refused, Some(Stop::Unsupported(_))),
+            "{counts:?} was admitted: {refused:?}"
+        );
+    }
 }
