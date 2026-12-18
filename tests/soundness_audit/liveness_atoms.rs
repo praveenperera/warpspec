@@ -29,6 +29,13 @@ Fails == <>(x = 1)
 #[test]
 fn an_error_in_a_fairness_subscript_stops_the_run() {
     use super::temporal_shape::{Expected, check_temporal_case};
+    for (condition, expected) in [("x > 5", Expected::Pass), ("x < 2", Expected::WitnessError)] {
+        check_temporal_case(
+            &format!(r"[]<>(x >= 0) /\ WF_(<<10, 20>>[x + 3])({condition})"),
+            "",
+            expected,
+        );
+    }
     check_temporal_case(r"WF_(<<10, 20>>[x + 3])(FALSE)", "", Expected::Pass);
     check_temporal_case(r"WF_(<<10, 20>>[x + 3])(x > 5)", "", Expected::Pass);
     check_temporal_case(r"WF_(Head(<<>>))(FALSE)", "", Expected::LaterInvariant);

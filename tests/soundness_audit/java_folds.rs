@@ -211,11 +211,33 @@ fn a_java_fold_runs_its_operator_in_the_methods_order() {
 fn a_java_select_stops_at_the_first_match() {
     let dir = tempfile::tempdir().unwrap();
     for (module, expr) in [
+        ("SequencesExt", "SortSeq(<<>>, Bin)"),
+        ("SequencesExt", "SelectSeq(<<1>>, Op)"),
+        ("SequencesExt", "SelectInSeq(<<>>, Op)"),
+        ("SequencesExt", "SelectLastInSeq(<<>>, Op)"),
+        ("SequencesExt", "SelectInSubSeq(<<>>, 1, 0, Op)"),
+        ("SequencesExt", "SelectLastInSubSeq(<<>>, 1, 0, Op)"),
+        ("SequencesExt", "FoldLeft(Bin, 0, <<>>)"),
+        ("SequencesExt", "FoldRight(Bin, <<>>, 0)"),
+        ("SequencesExt", "FoldLeftDomain(Bin, 0, <<>>)"),
+        ("SequencesExt", "FoldRightDomain(Bin, <<>>, 0)"),
+        ("SequencesExt", "FoldSeq(Bin, 0, <<>>)"),
+        ("Functions", "FoldFunction(Bin, 0, <<>>)"),
+        ("Functions", "FoldFunctionOnSet(Bin, 0, <<>>, {})"),
+        ("FiniteSetsExt", "FoldSet(Bin, 0, {})"),
+        ("FiniteSetsExt", "Quantify({}, Op)"),
+        ("BagsExt", "FoldBag(Bin, 0, <<>>)"),
+        ("Bags", "BagOfAll(Op, <<>>)"),
+        (
+            "GraphViz",
+            "DotDiGraph([node |-> {}, edge |-> {}], Good, Op)",
+        ),
+        ("VectorClocks", "CausalOrder(<<>>, Good, Good, Op)"),
         ("GraphViz", "DotDiGraph([node |-> {}, edge |-> {}], Op, Op)"),
         ("VectorClocks", "CausalOrder(<<>>, Op, Op, Op)"),
     ] {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, {module}\nVARIABLE x\nOp(a) == 1\nInit == x = {expr}\nNext == UNCHANGED x\n====\n"
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, {module}\nVARIABLE x\nOp(a) == 1\nBin(a,b) == 1\nGood(a) == a\nInit == x = {expr}\nNext == UNCHANGED x\n====\n"
         );
         let (spec, cfg) =
             crate::support::write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
@@ -225,6 +247,12 @@ fn a_java_select_stops_at_the_first_match() {
                 .filter(|_| module == "GraphViz"),
         ) {
             let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+            if backend == "interp" {
+                assert_eq!(code, Some(75), "{expr}: {v}");
+                assert_eq!(v["stopped_bfs"]["generated"], 0, "{expr}: {v}");
+                assert_eq!(v["stopped_bfs"]["distinct"], 0, "{expr}: {v}");
+                assert!(v["trace"].is_null(), "{expr}: {v}");
+            }
             let want = if backend != "interp" && code == Some(1) {
                 Tlc::Refused
             } else {

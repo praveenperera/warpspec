@@ -325,6 +325,29 @@ fn always_expr_name<'p>(
     }
 }
 
+enum DomainPhase {
+    PropertySplit,
+    Tableau,
+}
+
+impl DomainPhase {
+    // SpecProcessor catches only TLCRuntimeException. Liveness catches any TLC
+    // exception and falls back to the unexpanded expression
+    fn contexts<'p>(
+        self,
+        m: &Machine<'p>,
+        binds: &'p [warpspec_sema::hir::Bind],
+        env: &Env<'p>,
+    ) -> R<Option<Vec<Env<'p>>>> {
+        match quant_instances(m, binds, env) {
+            Ok(all) => Ok(Some(all)),
+            Err(f) if !f.is_tlc_error() => Err(f),
+            Err(f) if matches!(self, Self::PropertySplit) && liveness::domain_raises(&f) => Err(f),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 /// Try every domain on the empty state before enumerating any binding
 fn quant_instances<'p>(
     m: &Machine<'p>,
@@ -419,15 +442,14 @@ fn split_prop<'p>(
             return Ok(());
         }
         ExprKind::Quant(true, binds, body) => {
-            let contexts = match quant_instances(m, binds, env) {
-                Ok(all) => Some(all),
-                Err(f) if liveness::domain_raises(&f) => {
+            let contexts = match DomainPhase::PropertySplit.contexts(m, binds, env) {
+                Ok(all) => all,
+                Err(f) if f.is_tlc_error() => {
                     return Err(StartupFail::Temporal {
                         property: property.to_owned(),
                         error: TableauError::Eval(f.message().to_owned()),
                     });
                 }
-                Err(f) if f.is_tlc_error() => None,
                 Err(f) => return Err(fault_to_stop(f).into()),
             };
             if let Some(all) = contexts {
@@ -1089,13 +1111,11 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         binds: &'p [warpspec_sema::hir::Bind],
         env: &Env<'p>,
     ) -> Result<Vec<Env<'p>>, PlanError> {
-        quant_instances(self.m, binds, env).map_err(|f| {
-            if f.is_tlc_error() {
+        DomainPhase::Tableau
+            .contexts(self.m, binds, env)?
+            .ok_or_else(|| {
                 PlanError::Fault(refuse("a quantifier over a domain that is not constant"))
-            } else {
-                PlanError::Fault(f)
-            }
-        })
+            })
     }
 
     fn eval_constant(&self, e: &'p Expr, env: &Env<'p>) -> ConstValue {
