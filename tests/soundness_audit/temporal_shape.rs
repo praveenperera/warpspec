@@ -921,7 +921,7 @@ fn temporal_startup_precedes_assumptions_in_both_modes() {
                 ("L :: [][x' = 0]_x", "", 255, "temporal_evaluation"),
                 (r"\A i \in {} : x = i", "ASSUME FALSE", 77, "tautology"),
             ] {
-                let (exit, kind) = if backend == "interp" {
+                let (exit, kind) = if backend == "interp" && code == 77 {
                     (1, "generation")
                 } else {
                     (code, kind)
@@ -993,8 +993,10 @@ fn temporal_startup_with_no_solutions_keeps_simulation_checks() {
 fn temporal_startup_runs_interpreter_effects_once_in_order() {
     let write = r#"ASSUME CSVWrite("%1$s", <<"late">>, "unexpected.csv") /\ FALSE"#;
     for simulate in [false, true] {
+        let v = startup_case("interp", simulate, "L :: [][x' = 0]_x", write, 255);
+        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{v}");
+        assert_eq!(v["prints"], json!([]), "{v}");
         for (prop, reason) in [
-            ("L :: [][x' = 0]_x", "temporal formulas containing actions"),
             (r"\A i \in {} : x = i", "empty domain"),
             (r#"PrintT("probe") \/ <>(x = 1)"#, "PrintT"),
         ] {
