@@ -51,7 +51,7 @@ impl CallGraph {
         let mut reachable = vec![false; ops.len()];
         let mut work: Vec<OpId> = {
             let mut roots = BTreeSet::new();
-            for e in input.plan.checked_exprs() {
+            for e in super::roots(input) {
                 refs(e, &mut roots);
             }
             roots.into_iter().collect()

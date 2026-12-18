@@ -234,8 +234,7 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(refused.exit_code(), adapter::EXIT_REFUSED);
     assert!(!refused.render().contains("states found"));
 
-    // TLC passes with 2 generated and 1 distinct state, through a sequence past the widest
-    // carrier any widening reaches, so the tier-0 interpreter checks it in its place
+    // the interpreter can check a sequence outside the packed subset
     let encoding = check("specs", "Encoding");
     assert_eq!(
         encoding,
@@ -244,8 +243,7 @@ fn adapter_gives_tlc_verdicts() {
             distinct: 1
         }
     );
-    // with tier 0 off the compiled model's encoding stop is filed as one, never as TLC's
-    // failure
+    // an explicit compiler request must refuse rather than quietly interpret
     let scratch = tempfile::tempdir().unwrap();
     let module = scratch.path().join("Encoding.tla");
     std::fs::copy(fixtures().join("specs/Encoding.tla"), &module).unwrap();
@@ -254,22 +252,24 @@ fn adapter_gives_tlc_verdicts() {
         module.with_extension("cfg"),
     )
     .unwrap();
-    let opts = AdapterOpts {
-        warpspec: WarpspecBin::resolve(warpspec()).unwrap(),
-        cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
-        timeout: Duration::from_secs(300),
-        archive: None,
-    };
-    let out = adapter::warpspec_command(&opts, &module, &module.with_extension("cfg"))
-        .env("WARPSPEC_TIER0", "off")
+    let out = Command::new(warpspec())
+        .arg("check")
+        .arg(&module)
+        .args(["--json", "--cpu-backend", "jit"])
         .output()
         .unwrap();
     let stopped = Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code());
     assert!(
-        matches!(stopped, Outcome::EncodingStop { .. }),
+        matches!(
+            stopped,
+            Outcome::Refused {
+                reason: Refusal::Unsupported,
+                ..
+            }
+        ),
         "{stopped:?}"
     );
-    assert_eq!(stopped.exit_code(), adapter::EXIT_ENCODING);
+    assert_eq!(stopped.exit_code(), adapter::EXIT_REFUSED);
 
     // TLC finds Inv violated in the initial state; warpspec once tightened x's range to Inv's
     // bound and stopped on Init's own value, which the adapter files as an encoding stop

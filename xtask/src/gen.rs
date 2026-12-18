@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, say, strip_ansi};
 
-#[path = "../../crates/gen/src/catalog.rs"]
+#[path = "gen/catalog.rs"]
 mod catalog;
 pub use catalog::{GEN_MODELS, GenModel};
 

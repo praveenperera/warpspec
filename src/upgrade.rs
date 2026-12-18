@@ -83,7 +83,7 @@ impl GeneratorKind {
 const THIS_GENERATOR: GeneratorKind = GeneratorKind::Builtin;
 
 /// The name of the lock file in the install directory that serializes upgrades
-const LOCK_FILE: &str = crate::generator::UPGRADE_LOCK;
+const LOCK_FILE: &str = ".warpspec-upgrade.lock";
 
 /// A release target this binary can be replaced from, as release.yml names its archives
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1851,7 +1851,7 @@ fn private_dir_in(parent: &Path) -> Result<download::TempDir, String> {
 
 /// Creates a directory named `<prefix><pid>-<time>-<attempt>` in `parent` that only this user
 /// can enter, never one that already exists
-fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+pub(crate) fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt;

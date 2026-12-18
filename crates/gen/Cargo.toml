@@ -1,6 +1,6 @@
 [package]
 name = "warpspec-gen"
-description = "Compile a TLA+ spec and its TLC config into a model for warpspec's GPU and CPU checkers"
+description = "Compile resolved TLA+ checks into verified LIR"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,44 +10,19 @@ repository.workspace = true
 name = "warpspec_gen"
 path = "src/lib.rs"
 
-[[bin]]
-name = "warpspec-gen"
-path = "src/main.rs"
-
 [dependencies]
-tempfile = { version = "3", optional = true }
-warpspec-abi = { workspace = true }
-warpspec-syntax = { workspace = true }
-# shared semantic resolution, cfg override precedence, UniqueString interning, and shadowing
-warpspec-sema = { workspace = true }
-# TLC's property and liveness front end, shared with tier 0
-warpspec-tableau = { workspace = true }
-# the canonical value core: TLC's error taxonomy, integers and value-kind tables
-warpspec-value = { workspace = true }
-# TLC's object model: values, lazy sets, receiver-dependent order and the standard modules
-warpspec-tlc-value = { workspace = true }
-# the built-in modules, which the spec resolves through
-warpspec-modules = { workspace = true }
-color-eyre = "0.6"
-clap = { version = "4", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-serde = { version = "1", features = ["derive"] }
+warpspec-abi.workspace = true
+warpspec-sema.workspace = true
+warpspec-value.workspace = true
 warpspec-lir = { workspace = true, features = ["runner"] }
-# the state layout descriptor written beside the MSL lowering, which the Metal backend decodes
-# counterexample states with
-warpspec-trace = { workspace = true }
-# the arena a variable with no packed shape holds handles into: the generator interns the
-# model's constants in its own arena to learn the ids it writes into the model
-warpspec-intern = { workspace = true }
+warpspec-trace.workspace = true
 
 [dev-dependencies]
-# the reference machine runs startup for the pipeline's integration tests
-warpspec-interp = { workspace = true }
-warpspec-ptx = { workspace = true }
-warpspec-cranelift = { workspace = true }
+serde_json = "1"
+warpspec-interp.workspace = true
+warpspec-cranelift.workspace = true
 tempfile = "3"
-# the pipeline tests build one pass's input from stated parts to check it apart from the rest
 warpspec-gen = { path = ".", features = ["fixtures"] }
 
 [features]
-fixtures = ["dep:tempfile"]
+fixtures = []

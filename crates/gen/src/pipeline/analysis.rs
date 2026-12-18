@@ -233,8 +233,7 @@ pub fn analyze<'i, 's>(
         unknown_call: !plan.fairness.is_empty(),
         ..EffectSummary::default()
     };
-    let reached = plan
-        .checked_exprs()
+    let reached = roots(input)
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
     effects(input, &graph, &op_effects, reached)?;
@@ -306,7 +305,7 @@ fn each_reached<'p>(
         f(owner, e);
         e.each_child(&mut |c| walk(owner, c, f));
     }
-    for root in input.plan.checked_exprs() {
+    for root in roots(input) {
         walk(None, root, f);
     }
     for (id, op) in input.program.ops.iter() {
@@ -439,39 +438,25 @@ fn effects(
     Ok(())
 }
 
-/// Declines a verdict-bearing compile of a check with an active check the compiled search does
-/// not make yet: a `[]P` a PROPERTY promotes to an invariant, a PROPERTY on the initial states
-/// or on every transition, or a temporal PROPERTY. The compiled search checks the plan's
-/// INVARIANTs, so the active invariants must be exactly those, in order, each resolved with no
-/// captured scope. A verdict without one of them could differ from TLC's, so the check runs
-/// where every active check is made
+/// Only unscoped state predicates have a compiled evaluator
 fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
-    let checks = &input.checks;
-    let compiled = &input.plan.invariants;
-    let unmatched = (checks.invariants.iter().enumerate()).find(|(at, active)| {
-        compiled.get(*at).is_none_or(|(name, expr)| {
-            active.source.name != *name
-                || active.expr.id() != expr.id()
-                || !active.scope.frames.is_empty()
-        })
-    });
-    if let Some((_, active)) = unmatched {
+    if let Some((kind, check)) = input
+        .checks
+        .all()
+        .find(|(kind, c)| *kind != CheckKind::Invariant || !c.scope.frames.is_empty())
+    {
         return Err(DeclineReason::UncompiledCheck {
-            kind: CheckKind::Invariant,
-            name: active.source.name.clone(),
-        });
-    }
-    if let Some((name, _)) = compiled.get(checks.invariants.len()) {
-        return Err(DeclineReason::UncompiledCheck {
-            kind: CheckKind::Invariant,
-            name: name.clone(),
-        });
-    }
-    match checks.all().find(|(kind, _)| *kind != CheckKind::Invariant) {
-        Some((kind, check)) => Err(DeclineReason::UncompiledCheck {
             kind,
             name: check.source.name.clone(),
-        }),
-        None => Ok(()),
+        });
     }
+    Ok(())
+}
+
+fn roots<'a>(input: &'a CompilerInput<'_>) -> impl Iterator<Item = &'a Expr> {
+    input
+        .plan
+        .recovery_reads()
+        .chain(input.checks.invariants.iter().map(|c| c.expr))
+        .chain(&input.plan.fairness)
 }

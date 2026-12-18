@@ -384,9 +384,9 @@ impl<'a> Spec<'a> {
 
     fn invariants(&mut self) -> Result<Vec<Invariant>, DeclineReason> {
         self.phase = EffectPhase::State;
-        let plan = self.input.plan;
-        let mut out = Vec::with_capacity(plan.invariants.len());
-        for (name, e) in &plan.invariants {
+        let mut out = Vec::with_capacity(self.input.checks.invariants.len());
+        for check in &self.input.checks.invariants {
+            let (name, e) = (&check.source.name, check.expr);
             let st = St {
                 mode: Mode::State,
                 primed: vec![None; self.vars()],
