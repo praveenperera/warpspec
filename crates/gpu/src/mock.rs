@@ -3434,6 +3434,62 @@ fn every_shared_search_refuses_a_model_that_left_out_a_check() {
     );
 }
 
+struct UntouchedTraceDev;
+
+impl crate::trace::TraceDevice for UntouchedTraceDev {
+    type Uploaded = ();
+    type Error = SearchError;
+
+    fn stopped_error(msg: String) -> Self::Error {
+        SearchError::Stopped(msg)
+    }
+
+    fn eval(&mut self, _: &[u64], _: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error> {
+        panic!("eval must not run on an incomplete model")
+    }
+
+    fn count(
+        &mut self,
+        _: &[u64],
+        _: usize,
+    ) -> Result<(Self::Uploaded, crate::trace::TraceCounts), Self::Error> {
+        panic!("count must not run on an incomplete model")
+    }
+
+    fn emit(
+        &mut self,
+        _: &Self::Uploaded,
+        _: &warpspec_trace::twopass::Offsets,
+        _: usize,
+        _: usize,
+    ) -> Result<warpspec_trace::twopass::Emitted, Self::Error> {
+        panic!("emit must not run on an incomplete model")
+    }
+}
+
+#[test]
+fn shared_tracer_refuses_models_with_incomplete_checks() {
+    let mut dropped = base_meta(vec![0], vec![]);
+    dropped.dropped_checks = true;
+    let mut skipped = base_meta(vec![0], vec![]);
+    skipped.pruned = Pruned::Skipped;
+    for (meta, expected) in [
+        (
+            dropped,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+        ),
+        (
+            skipped,
+            "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
+        ),
+    ] {
+        match crate::trace::Tracer::new(UntouchedTraceDev, &meta, 4) {
+            Err(SearchError::Stopped(why)) => assert_eq!(why, expected),
+            other => panic!("Tracer::new: expected refusal, got {:?}", other.err()),
+        }
+    }
+}
+
 #[test]
 fn seed_resolution_refuses_incomplete_device_results() {
     use warpspec_lir::meta::{InitError, Stop};

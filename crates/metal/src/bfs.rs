@@ -926,6 +926,20 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 panic!("a simulation of a model without its checks");
             };
             assert_eq!(err.to_string(), why);
+            let Err(err) = crate::trace::Tracer::new(&m) else {
+                panic!("a trace of a model without its checks");
+            };
+            assert_eq!(err.to_string(), why);
+            let live_opts = crate::live::Options {
+                slots_log2: MIN_SLOTS_LOG2,
+                states: 1,
+                edges: 1,
+                group: 64,
+            };
+            let Err(err) = crate::live::run(&m, &live_opts) else {
+                panic!("liveness on a model without its checks");
+            };
+            assert_eq!(err.to_string(), why);
         }
     }
 

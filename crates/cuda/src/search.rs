@@ -1474,6 +1474,13 @@ mod tests {
             ),
             other => panic!("simulation: expected a refusal, got {:?}", other.err()),
         }
+        match crate::trace::Tracer::open(&unloaded(model(), crate::Program::Search), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+            ),
+            other => panic!("trace: expected a refusal, got {:?}", other.err()),
+        }
         let skipped = Model {
             meta: ModelMeta {
                 dropped_checks: false,
@@ -1482,12 +1489,19 @@ mod tests {
             },
             cu: String::new(),
         };
-        match Simulator::open(&unloaded(skipped, crate::Program::Simulate), 0) {
+        match Simulator::open(&unloaded(skipped.clone(), crate::Program::Simulate), 0) {
             Err(SearchError::Load(why)) => assert_eq!(
                 why,
                 "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
             ),
             other => panic!("simulation: expected a refusal, got {:?}", other.err()),
+        }
+        match crate::trace::Tracer::open(&unloaded(skipped, crate::Program::Search), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
+            ),
+            other => panic!("trace: expected a refusal, got {:?}", other.err()),
         }
     }
 

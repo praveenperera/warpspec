@@ -120,6 +120,7 @@ pub fn compile_direct_live(
     let start = Instant::now();
     let target = crate::compile::target(arch)?;
     let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
+    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| refuse(e.to_string()))?;
     let Some(live) = model.live_meta() else {
         return Err(refuse(
             "the model's metadata has no lowered liveness pass".into(),

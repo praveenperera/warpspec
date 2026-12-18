@@ -191,6 +191,7 @@ impl Tracer {
         }
         let t = Instant::now();
         let model: &Model = kernels.model();
+        warpspec_gpu::checks_pruned(&model.meta)?;
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
         let dev = drv
             .device(device)

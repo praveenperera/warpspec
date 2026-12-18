@@ -70,8 +70,9 @@ pub struct Tracer<D> {
 }
 
 impl<D: TraceDevice> Tracer<D> {
-    /// Build a tracer only after parsing the initial state tables
+    /// Build a tracer only after checking model eligibility and parsing the initial state tables
     pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Result<Self, D::Error> {
+        crate::checks_pruned(meta).map_err(|e| D::stopped_error(e.to_string()))?;
         let init = meta
             .init_evidence()
             .map_err(|e| D::stopped_error(e.to_string()))?;

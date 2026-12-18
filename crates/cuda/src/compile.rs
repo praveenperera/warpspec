@@ -375,6 +375,12 @@ fn agrees(
     ir: &warpspec_lir::ir::Meta,
     meta: &warpspec_lir::meta::ModelMeta,
 ) -> Result<(), Blocker> {
+    if meta.dropped_checks {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+        ));
+    }
     if ir.words != meta.words as u64 {
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,
