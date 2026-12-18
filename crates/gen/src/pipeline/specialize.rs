@@ -1,0 +1,567 @@
+//! Partial-evaluation specializer from `CompilerInput` to the region-based [`CoreProgram`]
+//!
+//! The specializer walks the resolved program once per part of the check (Init, Next, each
+//! invariant, the VIEW) over values that are either known at compile time
+//! ([`CoreVal::Static`], computed by `warpspec_value::canon::ops`, the one implementation of
+//! TLC's value operations) or only at run time ([`CoreVal::Dynamic`], a temporary). It writes
+//! regions through [`CoreBuilder`]:
+//!
+//! - every TLC runtime error the walk can reach is an explicit [`Stmt::Check`] at the point
+//!   TLC raises it, or a raise that ends its region, never folded away or reordered;
+//! - every effect (`Print`, `PrintT`, `TLCSet`, `TLCGet`) is an explicit statement in
+//!   evaluation order, tagged with its phase and numbered by the builder;
+//! - every disjunction and existential of an action is an [`Action::Choose`] (or an
+//!   [`Action::ForEach`] over sets known only at run time) in TLC's order, in Init as in Next,
+//!   and every generated successor an [`Action::Generate`] judged by the constraints in order.
+//!
+//! Actions are walked in continuation-passing style (`action`): the conjuncts after a branch
+//! point are specialized inside each branch, so which primed variables a path has assigned is
+//! known statically and a path ends exactly where its region says. Value expressions (`value`)
+//! never branch actions: a condition known only at run time evaluates each arm as a block of
+//! its own, joined by the one temporary its [`Stmt::If`] defines, and a walk that certainly
+//! fails hands back the regions that raise ([`Fails`]) instead of a value.
+//!
+//! Whatever the walk cannot compile exactly is a [`DeclineReason`] for the whole check, which
+//! `warpspec-interp` then runs: a value whose TLC behavior depends on its Java form, an
+//! argument or LET definition with effects, recursion with no static bound, a choice TLC makes
+//! by an option `CompilerInput` does not carry, or a construct this pass does not lower
+
+mod action;
+mod builtin;
+mod env;
+mod sets;
+pub(crate) mod sorts;
+mod value;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_sema::hir::{ExprId, VarId};
+use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_value::canon::{
+    AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
+};
+
+use super::core_ir::{
+    Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
+    Stmt, needs_runtime,
+};
+use super::types::{
+    Analysis, CompileOptions, CoreVal, DeclineReason, FaultSiteId, LayoutPlan, Sort,
+};
+
+pub use env::Env;
+
+/// How deep the specializer unfolds operator calls before it declines: recursion whose depth
+/// static arguments do not bound is no loop this pass can lower
+const MAX_UNFOLD: u32 = 256;
+
+/// How many members a set known at compile time may have for the specializer to unroll a
+/// quantifier, filter or map over it
+const MAX_UNROLL: usize = 4096;
+
+/// Specializes the check `input` describes into a region program, or declines it
+///
+/// `layout` gives the sort of each state variable, which a read of it carries; `analysis` and
+/// `opts` gate what may be compiled (effects, GPU targets). The program still has to pass
+/// [`verify_core`](super::core_ir::verify_core) before lowering
+pub fn specialize(
+    input: &CompilerInput<'_>,
+    analysis: &Analysis,
+    layout: &LayoutPlan,
+    opts: &CompileOptions,
+) -> Result<CoreProgram, DeclineReason> {
+    let vars = input.program.vars.len();
+    if layout.schema.vars.len() != vars {
+        return Err(DeclineReason::LayoutLimit {
+            var: None,
+            why: format!(
+                "the layout places {} variables, the program declares {vars}",
+                layout.schema.vars.len()
+            ),
+        });
+    }
+    if (analysis.uses_runtime_effects && !opts.allow_effects)
+        || (opts.gpu_target && !analysis.gpu_eligible)
+    {
+        return Err(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: "the search performs effects this target does not allow".into(),
+        });
+    }
+    let mut s = Spec::new(input, analysis, layout, opts);
+    let init = s.init()?;
+    let next = s.next()?;
+    let invariants = s.invariants()?;
+    let view = s.view()?;
+    let init_reads = s.init_reads;
+    let program = s.b.finish(CoreParts {
+        vars,
+        init,
+        next,
+        invariants,
+        view,
+    });
+    // a run replays Init's effects, and recovering a trace replays them again from the
+    // registers startup left, which an Init that reads one would see differently
+    if init_reads && needs_runtime(&program) {
+        return Err(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: "an Init that reads a register, with effects the run replays".into(),
+        });
+    }
+    Ok(program)
+}
+
+/// The regions a walk that certainly fails ends with: a raise, or a choice known only at run
+/// time between two such regions. Nothing here yields a value, which [`Halt`] relies on
+#[derive(Clone, Debug)]
+pub(crate) enum Fails {
+    Raise(FaultSiteId),
+    If {
+        cond: CoreVal,
+        then: Box<Failing>,
+        els: Box<Failing>,
+    },
+}
+
+/// Statements, then the regions that end them by failing
+#[derive(Clone, Debug)]
+pub(crate) struct Failing {
+    pub stmts: Vec<Stmt>,
+    pub fails: Fails,
+}
+
+impl Fails {
+    /// The end of a value block
+    pub fn end(self) -> End {
+        match self {
+            Fails::Raise(s) => End::Raise(s),
+            Fails::If { cond, then, els } => End::If {
+                cond,
+                then: Box::new(then.block()),
+                els: Box::new(els.block()),
+            },
+        }
+    }
+
+    /// The end of an action region
+    pub fn action(self) -> Action {
+        match self {
+            Fails::Raise(s) => Action::Raise(s),
+            Fails::If { cond, then, els } => Action::If {
+                cond,
+                then: Box::new(then.action()),
+                els: Box::new(els.action()),
+            },
+        }
+    }
+
+    /// The end of a judge
+    pub fn judge(self) -> Judge {
+        match self {
+            Fails::Raise(s) => Judge::Raise(s),
+            Fails::If { cond, then, els } => Judge::If {
+                cond,
+                then: Box::new(then.judge()),
+                els: Box::new(els.judge()),
+            },
+        }
+    }
+}
+
+impl Failing {
+    fn block(self) -> Block {
+        Block {
+            stmts: self.stmts,
+            end: self.fails.end(),
+        }
+    }
+
+    fn action(self) -> Action {
+        prefix(self.stmts, self.fails.action())
+    }
+
+    fn judge(self) -> Judge {
+        judge_prefix(self.stmts, self.fails.judge())
+    }
+}
+
+/// `a` after `stmts`
+pub(crate) fn prefix(stmts: Vec<Stmt>, a: Action) -> Action {
+    if stmts.is_empty() {
+        a
+    } else {
+        Action::Do(stmts, Box::new(a))
+    }
+}
+
+/// `j` after `stmts`
+pub(crate) fn judge_prefix(stmts: Vec<Stmt>, j: Judge) -> Judge {
+    if stmts.is_empty() {
+        j
+    } else {
+        Judge::Do(stmts, Box::new(j))
+    }
+}
+
+/// Why a walk stopped before giving a value
+#[derive(Debug)]
+pub(crate) enum Halt {
+    /// Every path from here fails: the regions that raise, which close the enclosing one
+    Fails(Fails),
+    /// The whole check is declined
+    Decline(DeclineReason),
+}
+
+impl From<DeclineReason> for Halt {
+    fn from(d: DeclineReason) -> Self {
+        Halt::Decline(d)
+    }
+}
+
+type R<T> = Result<T, Halt>;
+
+/// What a walk evaluates against, which decides what a variable read means
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Init: an unprimed variable is the one being assigned
+    Init,
+    /// Next: an unprimed variable is the current state's, a primed one the successor's
+    Next,
+    /// An invariant or VIEW over one state
+    State,
+    /// A CONSTRAINT over a complete candidate: an unprimed variable is the candidate's, and
+    /// a primed one names nothing, as TLC evaluates it with no next state
+    Candidate,
+    /// An ACTION_CONSTRAINT over the current state and a complete candidate
+    Step,
+    /// `e'` inside an action: an unprimed variable is the successor's
+    Primed,
+}
+
+/// The successor a path is building: the value it gave each variable it assigned
+#[derive(Clone, Debug)]
+pub(crate) struct St {
+    pub mode: Mode,
+    pub primed: Vec<Option<CoreVal>>,
+}
+
+impl St {
+    /// Whether every variable is assigned
+    fn complete(&self) -> bool {
+        self.primed.iter().all(Option::is_some)
+    }
+}
+
+/// One specialization run: the immutable input, the builder it writes and the small state of
+/// the current walk
+pub(crate) struct Spec<'a> {
+    input: &'a CompilerInput<'a>,
+    analysis: &'a Analysis,
+    tree: &'a Tree,
+    layout: &'a LayoutPlan,
+    opts: &'a CompileOptions,
+    b: CoreBuilder,
+    /// The check stage faults are raised in now
+    stage: FaultStage,
+    /// The phase of the effects written now
+    phase: EffectPhase,
+    /// How many run-time loops enclose the current point, inside which an effect has no
+    /// number
+    loops: u32,
+    /// Operator calls unfolded around the current point
+    depth: u32,
+    /// Whether startup holds a name a typed model value (`A_1`) could have, which compares
+    /// with model values of another type only to fail
+    typed_models: bool,
+    /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
+    /// Init and its constraints, where registers are read at run time
+    regs: Option<BTreeMap<StartupRegister, Result<CanonValue, AdmissionError>>>,
+    /// The registers that hold an integer once Init is done, which Next may read at run time:
+    /// Next writes only integers, so a read of one of these is an integer
+    int_registers: BTreeSet<StartupRegister>,
+    /// Whether Init read a register, which a run replaying Init would have to read from the
+    /// registers startup left
+    init_reads: bool,
+}
+
+impl<'a> Spec<'a> {
+    fn new(
+        input: &'a CompilerInput<'a>,
+        analysis: &'a Analysis,
+        layout: &'a LayoutPlan,
+        opts: &'a CompileOptions,
+    ) -> Self {
+        Spec {
+            input,
+            analysis,
+            tree: &input.startup.tree,
+            layout,
+            opts,
+            b: CoreBuilder::new(),
+            stage: FaultStage::Next,
+            phase: EffectPhase::Init,
+            loops: 0,
+            depth: 0,
+            typed_models: input
+                .names
+                .iter()
+                .chain(input.made_models)
+                .any(|n| model_type(n).is_some()),
+            regs: None,
+            int_registers: BTreeSet::new(),
+            init_reads: false,
+        }
+    }
+
+    /// The number of state variables
+    fn vars(&self) -> usize {
+        self.input.program.vars.len()
+    }
+
+    /// The sort the layout gives variable `v`
+    fn var_sort(&self, v: VarId) -> Sort {
+        self.layout.schema.vars[v.index()].sort.clone()
+    }
+
+    fn init(&mut self) -> Result<Action, DeclineReason> {
+        let Some(init) = &self.input.plan.init else {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "the SPECIFICATION has no initial predicate".into(),
+            });
+        };
+        self.regs = Some(self.input.startup.registers.iter().cloned().collect());
+        self.phase = EffectPhase::Init;
+        let st = St {
+            mode: Mode::Init,
+            primed: vec![None; self.vars()],
+        };
+        let r = self.action_root(init, st, false);
+        let left = self.regs.take().unwrap_or_default();
+        self.int_registers = left
+            .into_iter()
+            .filter(|(_, v)| matches!(v, Ok(c) if matches!(c.node(), Node::Int(_))))
+            .map(|(k, _)| k)
+            .collect();
+        r
+    }
+
+    /// Next as one slot: the actions TLC splits Next into at startup are not part of the
+    /// compiler's input, so no slot names one
+    fn next(&mut self) -> Result<Vec<Slot>, DeclineReason> {
+        self.phase = EffectPhase::Successor;
+        let st = St {
+            mode: Mode::Next,
+            primed: vec![None; self.vars()],
+        };
+        let body = self.action_root(&self.input.plan.next, st, true)?;
+        Ok(vec![Slot {
+            name: "Next".into(),
+            body,
+        }])
+    }
+
+    fn invariants(&mut self) -> Result<Vec<Invariant>, DeclineReason> {
+        self.phase = EffectPhase::State;
+        let plan = self.input.plan;
+        let mut out = Vec::with_capacity(plan.invariants.len());
+        for (name, e) in &plan.invariants {
+            let st = St {
+                mode: Mode::State,
+                primed: vec![None; self.vars()],
+            };
+            let body = self.block(|s| s.truth(e, &None, &st, "an invariant"))?;
+            out.push(Invariant {
+                name: name.clone(),
+                body,
+            });
+        }
+        Ok(out)
+    }
+
+    fn view(&mut self) -> Result<Option<Block>, DeclineReason> {
+        let Some(e) = &self.input.plan.view else {
+            return Ok(None);
+        };
+        self.phase = EffectPhase::State;
+        let st = St {
+            mode: Mode::State,
+            primed: vec![None; self.vars()],
+        };
+        self.block(|s| s.value(e, &None, &st)).map(Some)
+    }
+
+    /// Runs `f` in a scope of its own, giving the block of what it wrote and how it ended
+    fn block(&mut self, f: impl FnOnce(&mut Self) -> R<CoreVal>) -> Result<Block, DeclineReason> {
+        self.b.open();
+        let r = f(self);
+        let stmts = self.b.close();
+        match r {
+            Ok(v) => Ok(Block {
+                stmts,
+                end: End::Yield(v),
+            }),
+            Err(Halt::Fails(f)) => Ok(Block {
+                stmts,
+                end: f.end(),
+            }),
+            Err(Halt::Decline(d)) => Err(d),
+        }
+    }
+
+    // checks, faults and declines
+
+    /// Records a fault site of `cause` in the current stage
+    fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
+        self.b.site(FaultKind::new(cause, self.stage), label, expr)
+    }
+
+    /// Writes a check that `ok` holds where the current point is reached; a check that
+    /// certainly fails ends the path as a raise instead
+    fn check(
+        &mut self,
+        ok: CoreVal,
+        cause: FaultCause,
+        label: String,
+        expr: Option<ExprId>,
+    ) -> R<()> {
+        match static_bool(&ok) {
+            Some(true) => Ok(()),
+            Some(false) => self.fail(cause, label, expr),
+            None => {
+                let site = self.site(cause, label, expr);
+                self.b.check(ok, site);
+                Ok(())
+            }
+        }
+    }
+
+    /// Raises TLC's error `cause` here: the path ends
+    fn fail<T>(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> R<T> {
+        Err(self.raise(cause, label, expr))
+    }
+
+    /// The outcome of a static operator: its value, TLC's error raised here as `cause`, or the
+    /// whole check declined
+    fn op<T>(&mut self, r: Result<T, OpError>, cause: FaultCause, expr: Option<ExprId>) -> R<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(OpError::Tlc(f)) => self.fail(cause, f.to_string(), expr),
+            Err(OpError::Decline(d)) => Err(decline(d, expr).into()),
+            Err(OpError::Stop(s)) => Err(DeclineReason::LayoutLimit {
+                var: None,
+                why: s.to_string(),
+            }
+            .into()),
+        }
+    }
+
+    fn bool(&self, b: bool) -> CoreVal {
+        CoreVal::Static(self.tree.bool(b))
+    }
+
+    /// Declines a set of `n` members past TLC's `-maxSetSize`, whose error TLC raises where
+    /// its own value classes build the set, which the canonical values do not follow
+    fn set_budget(&self, n: usize) -> R<()> {
+        if u64::try_from(n).map_or(true, |n| n > self.input.config.max_set_size) {
+            return unsupported(format!(
+                "a set of {n} members, past the -maxSetSize of {}",
+                self.input.config.max_set_size
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The Boolean `v` certainly is, if known
+pub(crate) fn static_bool(v: &CoreVal) -> Option<bool> {
+    match v {
+        CoreVal::Static(c) => match c.node() {
+            Node::Bool(b) => Some(b),
+            _ => None,
+        },
+        CoreVal::Dynamic(..) => None,
+    }
+}
+
+/// A canonical-value decline as the compiler's: TLC's answer depends on how its heap holds the
+/// value, so the check runs in the interpreter
+fn decline(d: Decline, expr: Option<ExprId>) -> DeclineReason {
+    DeclineReason::IdentitySensitive {
+        op: None,
+        expr,
+        why: d.to_string(),
+    }
+}
+
+/// A construct this pass does not compile
+fn unsupported<T>(why: impl Into<String>) -> R<T> {
+    Err(Halt::Decline(DeclineReason::UnsupportedFeature {
+        why: why.into(),
+    }))
+}
+
+/// A startup value that did not admit as canonical, named by `slot`
+fn admission(slot: String, err: &AdmissionError) -> Halt {
+    Halt::Decline(DeclineReason::StartupAdmission {
+        slot,
+        err: err.clone(),
+    })
+}
+
+/// The members of a static set, or none for a value that is no set
+pub(crate) fn members(v: &CanonValue) -> Option<Vec<CanonValue>> {
+    match v.node() {
+        Node::Set(xs) => Some(xs.to_vec()),
+        _ => None,
+    }
+}
+
+/// The parts of a static tuple, or none for a value that is no tuple
+pub(crate) fn tuple_parts(v: &CanonValue) -> Option<Vec<CanonValue>> {
+    match v.node() {
+        Node::Seq(xs) => Some(xs.to_vec()),
+        _ => None,
+    }
+}
+
+/// The integer `v` is, when known
+pub(crate) fn static_int(v: &CoreVal) -> Option<i32> {
+    match v {
+        CoreVal::Static(c) => match c.node() {
+            Node::Int(i) => Some(i),
+            _ => None,
+        },
+        CoreVal::Dynamic(..) => None,
+    }
+}
+
+/// Whether the model value `x` is typed (`A_1`), which TLC compares with a value of another
+/// kind only to fail: none where that is known only at run time
+pub(crate) fn model_member(x: &CoreVal, typed_models: bool) -> Option<bool> {
+    match x {
+        CoreVal::Static(c) => match c.node() {
+            Node::Model(m) => Some(m.model_type().is_some()),
+            _ => None,
+        },
+        CoreVal::Dynamic(..) if typed_models => None,
+        CoreVal::Dynamic(..) => Some(false),
+    }
+}
+
+impl Spec<'_> {
+    /// TLC's error `cause` raised here, as the halt that ends the path
+    fn raise(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> Halt {
+        let site = self.site(cause, label, expr);
+        Halt::Fails(Fails::Raise(site))
+    }
+}
+
+/// The text of a static string, or none for a value that is no string
+pub(crate) fn static_str(v: &CanonValue) -> Option<String> {
+    match v.node() {
+        Node::Str(s) => Some(Reader.str_text(s).to_owned()),
+        _ => None,
+    }
+}

@@ -1,9 +1,10 @@
 //! Checks on states that constraints discard, including Init's original order
 use super::{BuildError, Model, ModuleBuilder, Pass, R, U32, Val, Values, array, stage};
+use crate::univ::Staged;
 use crate::{
     InitFail,
-    cv::CV,
     plan::{self, Shape},
+    univ::Value,
 };
 use warpspec_abi as abi;
 use warpspec_lir::ir::{PrunedTrace, VisitOp as Op};
@@ -24,14 +25,15 @@ fn initial(f: InitFail) -> R<u32> {
     Ok(tag | index(at)? | if error { abi::INV_EVAL_ERROR } else { 0 })
 }
 
-pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
+pub(super) fn visit(c: &Value, out: &mut Vec<Op>) {
     match c {
-        CV::Int(x) => out.push(Op::Int(*x)),
-        CV::Bool(x) => out.push(Op::Bool(*x)),
-        CV::Model(x) => out.push(Op::ModelValue(x.clone())),
-        CV::Str(x) => out.push(Op::String(x.clone())),
-        CV::Set(xs) | CV::Tup(xs) => {
-            out.push(Op::Open(if matches!(c, CV::Set(_)) {
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Int(x) => out.push(Op::Int(*x)),
+        Value::Bool(x) => out.push(Op::Bool(*x)),
+        Value::Model(x) => out.push(Op::ModelValue(x.to_string())),
+        Value::Str(x) => out.push(Op::String(x.to_string())),
+        Value::Set(xs) | Value::Seq(xs, _) => {
+            out.push(Op::Open(if matches!(c, Value::Set(_)) {
                 abi::KIND_SET
             } else {
                 abi::KIND_SEQ
@@ -41,9 +43,13 @@ pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
             }
             out.push(Op::Close);
         }
-        CV::Fun(_) | CV::Rec(_) => {
-            let kv = c.graph().expect("function graph");
-            let shape = Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>());
+        Value::Fun(_, _) | Value::Rec(_, _) => {
+            let kv = c.stage_graph().expect("function graph");
+            let shape = if matches!(c, Value::Rec(_, warpspec_tlc_value::RecordForm::Record)) {
+                Shape::Rec
+            } else {
+                Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            };
             out.push(Op::Open(match shape {
                 Shape::Seq => abi::KIND_SEQ,
                 Shape::Rec => abi::KIND_REC,
@@ -52,15 +58,15 @@ pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
             for (k, x) in &kv {
                 match (shape, k) {
                     (Shape::Seq, _) => {}
-                    (Shape::Rec, CV::Str(n)) => out.push(Op::Field(n.clone())),
+                    (Shape::Rec, Value::Str(n)) => out.push(Op::Field(n.to_string())),
                     _ => visit(k, out),
                 }
                 visit(x, out);
             }
             out.push(Op::Close);
         }
-        CV::Sym(_) => match plan::listed(c) {
-            Some(xs) => visit(&CV::Set(xs), out),
+        Value::Lazy(_) => match plan::listed(c) {
+            Some(xs) => visit(&Value::set_entries(xs), out),
             None => out.push(Op::ModelValue(plan::cv_tla(c))),
         },
     }
@@ -95,7 +101,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64, depth: u64) 
                         .cx
                         .checks
                         .iter()
-                        .filter(|(_, k)| *k == stage::Kind::Truncated)
+                        .filter(|(_, k)| matches!(k, stage::Kind::Truncated(_)))
                         .map(|(c, _)| c)
                         .collect();
                     let mut roots: Vec<_> = trunc.iter().map(|c| c.code()).collect();

@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{Ast, Def};
 
@@ -63,10 +64,10 @@ pub const MAX_SPLIT_DEPTH: u32 = 64;
 /// definition of the spec's own
 pub fn java_min_level(name: &str) -> Option<Level> {
     match name {
-        // tla2tools' `TLCGetSet.TLCGet`, `TLCExt.Trace` and `TLCExt.CounterExample`, and
-        // CommunityModules' `IOUtils` operators that start a process
-        "TLCGet" | "Trace" | "CounterExample" | "IOExec" | "IOEnvExec" | "IOExecTemplate"
-        | "IOEnvExecTemplate" => Some(Level::State),
+        // tla2tools' `TLCGetSet.TLCGet`, `TLCExt.Trace`, `TLCExt.CounterExample`,
+        // `_Possible.counts` (`_Counts`), and CommunityModules' `IOUtils` operators that start a process
+        "TLCGet" | "Trace" | "CounterExample" | "_Counts" | "IOExec" | "IOEnvExec"
+        | "IOExecTemplate" | "IOEnvExecTemplate" => Some(Level::State),
         // `TLCExt.PickSuccessor`
         "PickSuccessor" => Some(Level::Action),
         _ => None,
@@ -76,8 +77,13 @@ pub fn java_min_level(name: &str) -> Option<Level> {
 /// [`java_min_level`] of the operator `name` of the module `module`, where that is one of
 /// the modules TLC implements such operators of in Java
 pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
-    match module {
-        "TLC" | "TLCExt" | "IOUtils" => java_min_level(name),
+    match (module, name) {
+        ("TLC", "TLCGet")
+        | ("TLCExt", "Trace" | "CounterExample" | "PickSuccessor")
+        | ("_Possible", "_Counts")
+        | ("IOUtils", "IOExec" | "IOEnvExec" | "IOExecTemplate" | "IOEnvExecTemplate") => {
+            java_min_level(name)
+        }
         _ => None,
     }
 }
@@ -474,7 +480,7 @@ pub trait AstLevelContext<'a> {
 
     /// `env` with the LET definitions `defs` bound, which [`LevelSemantics::SanyLexical`]
     /// reads its body in
-    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env;
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env;
 }
 
 impl<'a, C: AstLevelContext<'a>> AstLevelContext<'a> for &C {
@@ -490,7 +496,7 @@ impl<'a, C: AstLevelContext<'a>> AstLevelContext<'a> for &C {
         (**self).resolve(name, args, env, sem)
     }
 
-    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env {
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env {
         (**self).bind_let(env, defs)
     }
 }
@@ -772,7 +778,7 @@ impl<'a, R: Clone> LexScope<'a, R> {
     }
 
     /// This scope with the LET definitions `defs` bound, each read in the scope before it
-    pub fn bind_let(&self, defs: &'a [Rc<Def>]) -> Self {
+    pub fn bind_let(&self, defs: &'a [Arc<Def>]) -> Self {
         defs.iter().fold(self.clone(), |s, d| {
             let b = if d.params.is_empty() {
                 LexBinding::Lazy(&d.body, s.clone())
@@ -904,7 +910,7 @@ impl<'a, N: ModuleNames<'a>> AstLevelContext<'a> for ModuleLevels<N> {
         self.0.global(n).resolve(args, env, (), sem)
     }
 
-    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env {
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env {
         env.bind_let(defs)
     }
 }
@@ -924,7 +930,7 @@ mod tests {
     /// A module's names: its variables and definitions, any other name a constant
     struct Module {
         vars: HashSet<&'static str>,
-        defs: HashMap<String, Rc<Def>>,
+        defs: HashMap<String, Arc<Def>>,
     }
 
     fn leak<T>(x: T) -> &'static T {
@@ -941,7 +947,7 @@ mod tests {
             }
             match self.defs.get(n) {
                 Some(d) => {
-                    let d: &'static Rc<Def> = leak(Rc::clone(d));
+                    let d: &'static Arc<Def> = leak(Arc::clone(d));
                     Global::Def(d)
                 }
                 None => Global::Constant,
@@ -961,8 +967,8 @@ mod tests {
         Ast::Bin("=", Box::new(a), Box::new(b))
     }
 
-    fn def(name: &str, params: &[&str], body: Ast) -> Rc<Def> {
-        Rc::new(Def {
+    fn def(name: &str, params: &[&str], body: Ast) -> Arc<Def> {
+        Arc::new(Def {
             name: name.into(),
             params: params.iter().map(|p| p.to_string()).collect(),
             op_arity: vec![0; params.len()],
@@ -987,7 +993,7 @@ mod tests {
             ),
             def("Loop", &[], id("Loop")),
             def("First", &["a", "b"], id("a")),
-            Rc::new(Def {
+            Arc::new(Def {
                 name: "Call".into(),
                 params: vec!["F".into(), "a".into()],
                 op_arity: vec![1, 0],
@@ -1020,7 +1026,7 @@ mod tests {
         let px = || Ast::Prime(Box::new(x()));
         let enabled = |e: Ast| Ast::Temporal("ENABLED", vec![e]);
         let always = |e: Ast| Ast::Temporal("[]", vec![e]);
-        let let_in = |defs: Vec<Rc<Def>>, body: Ast| Ast::Let(defs, Box::new(body));
+        let let_in = |defs: Vec<Arc<Def>>, body: Ast| Ast::Let(defs, Box::new(body));
         let cases: Vec<(&str, Ast, Level, Level)> = vec![
             ("a numeral", Ast::Num(1), Constant, Constant),
             ("a variable", x(), State, State),

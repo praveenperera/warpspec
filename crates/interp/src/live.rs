@@ -25,12 +25,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Value as Json, json};
 
 use crate::action::Label;
-use crate::check::{Lasso, show_state};
+use crate::check::Lasso;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
+use crate::finalize::LassoStates;
 use crate::list::List;
 use crate::memory::{BudgetedVec, Gate};
+use crate::render::show_state;
 use crate::value::Value;
+use warpspec_abi::finalization::LassoClose;
 
 use formula::Check;
 pub(crate) use formula::{Plan, PlanError, ResolvedProps, resolve_props};
@@ -63,13 +66,14 @@ pub(crate) trait Replay {
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>>;
 }
 
-/// The first check that fails over the graph `g` records, with its PROPERTY and lasso, or
-/// None when every check holds; a graph of views replays its lasso through `replay`
+/// The first check that fails over the graph `g` records, with its PROPERTY, its lasso and
+/// the lasso's states, or None when every check holds; a graph of views replays its lasso
+/// through `replay`
 pub(crate) fn check<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
     replay: Option<&dyn Replay>,
-) -> R<Option<(String, Lasso)>> {
+) -> R<Option<(String, Lasso, LassoStates)>> {
     let plan = &g.plan;
     for c in &plan.checks {
         let property = &c.property;
@@ -85,7 +89,7 @@ pub(crate) fn check<'p>(
                 "lasso recovery cannot repeat the search prints in TLC order",
             ));
         }
-        let lasso = match (g.view, replay) {
+        let (lasso, behavior) = match (g.view, replay) {
             (false, _) => render(m, g, property, out.stem, out.cycle, replay)?,
             // the replay checks are bounded by the states they may meet rather than by the
             // time limit, which would hand a check whose search is done to the compiled
@@ -93,7 +97,7 @@ pub(crate) fn check<'p>(
             (true, Some(rp)) => m.untimed(|| replay_views(m, g, rp, c, out))?,
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
         };
-        return Ok(Some((property.clone(), lasso)));
+        return Ok(Some((property.clone(), lasso, behavior)));
     }
     Ok(None)
 }
@@ -106,7 +110,7 @@ fn replay_views(
     rp: &dyn Replay,
     c: &Check,
     out: product::Outcome,
-) -> R<Lasso> {
+) -> R<(Lasso, LassoStates)> {
     let property = &c.property;
     let r = Replayed {
         g,
@@ -433,7 +437,7 @@ fn render<'p>(
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
     replay: Option<&dyn Replay>,
-) -> R<Lasso> {
+) -> R<(Lasso, LassoStates)> {
     cycle.dedup();
     while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
         cycle.pop();
@@ -478,6 +482,11 @@ fn render<'p>(
             cycle_json.push(step);
         }
     }
+    let behavior = lasso_behavior(
+        all.iter().map(|&s| g.states[s as usize].clone()).collect(),
+        stem.len(),
+        cycle.len(),
+    );
     let (first, last) = (stem.len() + 1, all.len());
     let back_to = if cycle.len() == 1 {
         // a one-state cycle repeats that state, which TLC prints as stuttering even when an
@@ -496,12 +505,15 @@ fn render<'p>(
         }
         back
     };
-    Ok(Lasso {
-        stem: stem.len() as u64,
-        cycle: cycle.len() as u64,
-        text: text.trim_end().to_string(),
-        json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
-    })
+    Ok((
+        Lasso {
+            stem: stem.len() as u64,
+            cycle: cycle.len() as u64,
+            text: text.trim_end().to_string(),
+            json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
+        },
+        behavior,
+    ))
 }
 
 /// The lasso through `stem` into `cycle`, graph states of a graph of views, as TLC recovers
@@ -515,7 +527,7 @@ fn render_views(
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
-) -> R<Lasso> {
+) -> R<(Lasso, LassoStates)> {
     cycle.dedup();
     while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
         cycle.pop();
@@ -565,6 +577,11 @@ fn render_views(
             cycle_json.push(step);
         }
     }
+    let behavior = lasso_behavior(
+        shown.iter().map(|(s, _)| s.clone()).collect(),
+        stem.len(),
+        cycle.len(),
+    );
     let (first, last) = (stem.len() + 1, all.len());
     let back_to = if cycle.len() == 1 {
         // a one-state cycle repeats that state, which TLC prints as stuttering even when an
@@ -585,10 +602,28 @@ fn render_views(
         }
         back
     };
-    Ok(Lasso {
-        stem: stem.len() as u64,
-        cycle: cycle.len() as u64,
-        text: text.trim_end().to_string(),
-        json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
-    })
+    Ok((
+        Lasso {
+            stem: stem.len() as u64,
+            cycle: cycle.len() as u64,
+            text: text.trim_end().to_string(),
+            json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
+        },
+        behavior,
+    ))
+}
+
+/// The states of a lasso of `stem` states into a cycle of `cycle`, its last state stepping
+/// back to the cycle's first, or to itself in a one-state cycle TLC shows as stuttering
+fn lasso_behavior(states: Vec<List<Value>>, stem: usize, cycle: usize) -> LassoStates {
+    let close = if cycle == 1 {
+        LassoClose::Stutter
+    } else {
+        LassoClose::BackTo(stem)
+    };
+    LassoStates {
+        states,
+        stem,
+        close,
+    }
 }

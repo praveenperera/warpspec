@@ -127,9 +127,10 @@ fn c_helpers_build_and_operate_on_values() {
         let mut ord = 0i32;
         assert_eq!(warpspec_rt_cmp(a, ints[0], ints[1], &mut ord), OK);
         assert_eq!(ord, -1);
+        // an integer and a string are TLC's error whichever is the receiver
         assert_eq!(
             warpspec_rt_cmp(a, ints[0], key, &mut ord),
-            RtStatus::Incomparable as i32
+            RtStatus::TypeMismatch as i32
         );
 
         // overflow and a symmetry swap

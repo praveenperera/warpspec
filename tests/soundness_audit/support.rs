@@ -157,7 +157,7 @@ impl<'a> Expect<'a> {
         }
     }
 
-    fn of(&self, run: Run) -> Tlc<'a> {
+    pub fn of(&self, run: Run) -> Tlc<'a> {
         match run {
             Run::Interp => self.tier0,
             Run::AutoCold if matches!(self.tier0, Tlc::Refused) => self.compiled,

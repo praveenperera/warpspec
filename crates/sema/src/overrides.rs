@@ -327,7 +327,7 @@ catalog! {
     }
     "VectorClocks" { CausalOrder: "CausalOrder", 4, Pure, Operator; }
     "_JsonTrace" { JsonState: "_TLCState", 1, State, Evaluation; }
-    "_Possible" { Counts: "_Counts", 0, State, Operator; }
+    "_Possible" { Counts: "_Counts", 0, Registers, Operator; }
     "_TLCTrace" {
         TraceSerialize: "_TLCTraceSerialize", 2, Write, Operator;
         TraceDeserialize: "_TLCTraceDeserialize", 1, Read, Operator;
@@ -335,7 +335,25 @@ catalog! {
     }
 }
 
+/// Point at which the JVM first enters IOUtils and interns its environment
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentInit {
+    /// An Evaluation callback receives expressions and calls Tool.eval itself
+    BeforeArguments,
+    /// A TLAPlusOperator method receives already evaluated values
+    AfterArguments,
+}
+
 impl JavaOverride {
+    /// When calling this override initializes IOUtils, if it does
+    pub fn environment_init(self) -> Option<EnvironmentInit> {
+        match (self.operator().module, self.operator().binding) {
+            ("IOUtils", Binding::Evaluation) => Some(EnvironmentInit::BeforeArguments),
+            ("IOUtils", Binding::Operator) => Some(EnvironmentInit::AfterArguments),
+            _ => None,
+        }
+    }
+
     /// Whether the Java callback can request evaluation of the TLA+ body
     pub const fn has_fallback(self) -> bool {
         matches!(self, Self::ReplaceFirstSubSeq | Self::ReplaceAllSubSeqs)
@@ -544,35 +562,99 @@ pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<Str
     }
 }
 
-/// Internal application of a string callback with the original body as its last argument
-pub const STRING_CALLBACK: &str = "!java-string-callback";
+/// The value SpecProcessor attaches directly to an expression node at startup
+pub enum StartupLiteral<'a> {
+    /// A numeral in TLC's integer range
+    Number(i32),
+    /// A string literal
+    Text(&'a str),
+}
 
-/// Preserves the source body for the cases where Java returns null
+impl<'a> StartupLiteral<'a> {
+    /// Tool.lookup returns this value even when a definition is passed as an operator
+    pub fn of(body: &'a warpspec_syntax::lower::Ast) -> Option<Self> {
+        use warpspec_syntax::lower::Ast;
+        match body {
+            Ast::Num(n) => i32::try_from(*n).ok().map(Self::Number),
+            Ast::Str(s) => Some(Self::Text(s)),
+            _ => None,
+        }
+    }
+}
+
+/// Java conversions performed before evaluating the corresponding Bags definition
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BagCheck {
+    /// Convert the bag to a function without inspecting its counts
+    Function,
+    /// Map each domain element and combine counts only for equal images
+    Image,
+    /// Convert both operands before inspecting the counts at matching keys
+    Difference,
+    /// Compare counts with Java's signed 32-bit subtraction
+    Subset,
+    /// Convert the input to a set enumeration
+    Set,
+    /// Normalize the enumeration and return a sole member unchanged
+    Union,
+}
+
+impl BagCheck {
+    /// Arguments evaluated as values, excluding the mapping operator of BagOfAll
+    pub fn values<T>(self, params: &[T]) -> &[T] {
+        match self {
+            Self::Image => &params[1..],
+            Self::Function | Self::Union | Self::Difference | Self::Set | Self::Subset => params,
+        }
+    }
+
+    /// The Java contract for a Bags operation whose result uses the TLA+ body
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match JavaOverride::lookup("Bags", name)? {
+            JavaOverride::BagToSet => Self::Function,
+            JavaOverride::BagOfAll => Self::Image,
+            JavaOverride::BagDiff => Self::Difference,
+            JavaOverride::SubBagEq => Self::Subset,
+            JavaOverride::SetToBag => Self::Set,
+            JavaOverride::BagUnion => Self::Union,
+            _ => return None,
+        })
+    }
+}
+
+/// Preserves source bodies used by Java overrides
 pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
-    use std::rc::Rc;
+    use std::sync::Arc;
     use warpspec_syntax::lower::Ast;
     for def in &mut module.defs {
-        if let OverrideResolution::Native(id) = resolve_declaration(
+        let OverrideResolution::Native(id) = resolve_declaration(
             &module.name,
             &def.name,
             def.params.len(),
             ConfigBinding::None,
-        ) && id.has_fallback()
-        {
-            let d = &**def;
-            let mut args = vec![Ast::Str(d.name.clone())];
-            args.extend(d.params.iter().cloned().map(Ast::Ident));
-            args.push(d.body.clone());
-            *def = Rc::new(warpspec_syntax::lower::Def {
-                name: d.name.clone(),
-                params: d.params.clone(),
-                op_arity: d.op_arity.clone(),
-                body: Ast::Apply(STRING_CALLBACK.into(), args),
-                in_recursive: d.in_recursive,
-                instance: d.instance,
-                origin: d.origin.clone(),
-            });
-        }
+        ) else {
+            continue;
+        };
+        let marker = if id.has_fallback() {
+            warpspec_syntax::lower::Intrinsic::StringCallback
+        } else if module.name == "Bags" && BagCheck::of(&def.name).is_some() {
+            warpspec_syntax::lower::Intrinsic::BagMethod
+        } else {
+            continue;
+        };
+        let d = &**def;
+        let mut args = vec![Ast::Str(d.name.clone())];
+        args.extend(d.params.iter().cloned().map(Ast::Ident));
+        args.push(d.body.clone());
+        *def = Arc::new(warpspec_syntax::lower::Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            body: Ast::Intrinsic(marker, args),
+            in_recursive: d.in_recursive,
+            instance: d.instance,
+            origin: d.origin.clone(),
+        });
     }
 }
 

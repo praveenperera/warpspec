@@ -134,7 +134,7 @@ impl Rebuild {
             crate::outcome::TraceRebuild::NullSuccessor
             | crate::outcome::TraceRebuild::RecoveredNull => (
                 "java.lang.NullPointerException",
-                r#"Cannot read field "state" because "currentStateInfo" is null"#,
+                r#"Cannot read field "state" because "current" is null"#,
             ),
             crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Assert) => (
                 "tlc2.tool.EvalException",
@@ -166,13 +166,79 @@ impl Rebuild {
     }
 }
 
+/// What the interpreter's finalizers printed, read off their transcript in TLC's order: the
+/// lines before the error header, before each state the printer showed, before the printer's
+/// error, after the trace before the checks, and those the checks printed
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FinalOutput {
+    /// The lines printed before TLC's error header: an initial state's or a lasso's ALIAS
+    pub(crate) before_header: Vec<String>,
+    /// The lines printed between TLC's error header and "The behavior up to this point is:"
+    /// (prefix recovery prints)
+    pub(crate) before_behavior: Vec<String>,
+    /// The lines printed before each state of the trace, the state's ALIAS's last
+    pub(crate) rows: Vec<Vec<String>>,
+    /// The lines printed after the last state shown, before the printer's error
+    pub(crate) interrupted: Vec<String>,
+    /// The lines the worker's walk of the counterexample printed, after the trace
+    pub(crate) walk: Vec<String>,
+    /// The lines the `_POSSIBLE` checks and POSTCONDITIONs printed
+    pub(crate) checks: Vec<String>,
+}
+
+impl FinalOutput {
+    /// The transcript's prints, each as the lines TLC writes for it, placed by the events
+    /// around them
+    pub(crate) fn of(transcript: &warpspec_interp::Transcript) -> Self {
+        use warpspec_abi::finalization::OutputEvent;
+        let mut out = FinalOutput::default();
+        let mut pending = Vec::new();
+        let mut checking = false;
+        for event in transcript.events() {
+            match event {
+                OutputEvent::Print(values) => {
+                    let lines = crate::interp::print_lines(std::slice::from_ref(values));
+                    match checking {
+                        true => out.checks.extend(lines),
+                        false => pending.extend(lines),
+                    }
+                }
+                OutputEvent::Header => out.before_header = std::mem::take(&mut pending),
+                OutputEvent::Behavior => out.before_behavior = std::mem::take(&mut pending),
+                OutputEvent::Row => out.rows.push(std::mem::take(&mut pending)),
+                OutputEvent::Interrupted => {
+                    out.interrupted = std::mem::take(&mut pending);
+                }
+                OutputEvent::Checking => checking = true,
+                OutputEvent::Checked => {}
+            }
+        }
+        out.walk = pending;
+        out
+    }
+
+    /// The lines printed before any check, in order
+    pub(crate) fn before_checks(&self) -> impl Iterator<Item = &String> {
+        self.before_header
+            .iter()
+            .chain(&self.before_behavior)
+            .chain(self.rows.iter().flatten())
+            .chain(&self.interrupted)
+            .chain(&self.walk)
+    }
+}
+
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
     pub(crate) pending_writes: warpspec_interp::PendingWrites,
     pub(crate) finalizer_writes: warpspec_gen::FinalizerWrites,
-    /// Suffix of prints that TLC emits at the diagnostic rather than before the error
-    pub(crate) diagnostic_lines: usize,
+    /// What TLC prints replaying the failing step for its call stack, which it prints at that
+    /// diagnostic rather than with the search's prints
+    pub(crate) diagnostic_prints: Vec<String>,
+    /// What the interpreter's finalizers printed, placed among the trace's states and checks
+    /// as TLC prints it
+    pub(crate) finalized_output: FinalOutput,
     /// The spec as given, until it resolves; `None` when the arguments did not parse
     pub spec_arg: Option<PathBuf>,
     pub spec: Option<PathBuf>,
@@ -242,6 +308,9 @@ pub struct Draft {
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
     pub postcondition: Option<PostconditionReport>,
+    /// Whether the interpreter ran the cfg's ALIAS and POSTCONDITIONs itself, on the check's
+    /// own machine, so nothing after the check runs them again
+    pub interpreted_finalizers: bool,
     /// Where a `_POSSIBLE` predicate replayed after the search stopped TLC before the check's
     /// own answer, which decides what TLC wrote to `-dump`
     pub possible_stop: Option<crate::postcondition::PossibleStop>,
@@ -286,7 +355,8 @@ impl Draft {
             prints: Vec::new(),
             pending_writes: Default::default(),
             finalizer_writes: Default::default(),
-            diagnostic_lines: 0,
+            diagnostic_prints: Vec::new(),
+            finalized_output: FinalOutput::default(),
             gpu_ineligible: None,
             model_summary: None,
             cache: None,
@@ -311,6 +381,7 @@ impl Draft {
             tier0: None,
             trace_dumps: Vec::new(),
             postcondition: None,
+            interpreted_finalizers: false,
             possible_stop: None,
             possible_registers: None,
             symmetry_liveness: None,
@@ -363,11 +434,31 @@ impl Draft {
         }
     }
 
-    /// Puts what startup printed before any search in `prints`, which a stopped report keeps
-    /// as TLC prints it before any verdict
+    /// Adds what the search printed after startup, which TLC prints before any verdict
+    pub(crate) fn push_search_prints(&mut self, lines: Vec<String>) {
+        self.prints.extend(lines);
+    }
+
+    /// Every line printed, in order, but what the checks after the search printed: startup's
+    /// and the search's, the interpreter's finalizers' before their checks, and the call
+    /// stack's replay
+    pub(crate) fn all_prints(&self) -> impl Iterator<Item = &String> {
+        self.prints
+            .iter()
+            .chain(self.finalized_output.before_checks())
+            .chain(&self.diagnostic_prints)
+    }
+
+    /// Puts what startup printed before any search in `prints`, a line each, which a stopped
+    /// report keeps as TLC prints it before any verdict; a print TLC lays out over several
+    /// lines gives each of them
     pub fn set_startup_prints(&mut self, prints: Vec<String>) {
-        self.startup_prints = prints.len();
-        self.prints = prints;
+        self.prints = prints
+            .iter()
+            .flat_map(|p| p.split('\n'))
+            .map(str::to_string)
+            .collect();
+        self.startup_prints = self.prints.len();
     }
 
     /// Leaves a check that ended stopped with no part of an answer, once nothing after the
@@ -377,17 +468,16 @@ impl Draft {
     /// keeps what it printed on the way, as it printed it before it stopped
     pub fn close_stop(&mut self, verdict: &mut Verdict) {
         let reported = verdict.reported();
-        match reported.as_ref() {
+        let keep_prints = match reported.as_ref() {
             Verdict::Stopped(stop) => {
                 self.discard_formatted_trace();
-                if stop.kind != crate::outcome::StopKind::Capacity {
-                    self.prints.truncate(self.startup_prints);
-                }
+                stop.kind == crate::outcome::StopKind::Capacity
             }
             Verdict::EncodingLimit(_) => {
                 // the path to the limit and its prints still describe the run
                 self.verification_trace = None;
                 self.lasso_trace = None;
+                true
             }
             Verdict::Passed(_)
             | Verdict::Simulated
@@ -400,17 +490,16 @@ impl Draft {
             | Verdict::LivenessViolated { .. }
             | Verdict::PostconditionFailed { .. }
             | Verdict::Error(_) => return,
-        }
+        };
         // a continued search whose primary failure stopped the check has no final list or totals
         if let std::borrow::Cow::Owned(stop) = reported {
             *verdict = stop;
         }
         // only the typed fields below can describe a partial search
         self.runner = None;
-        self.diagnostic_lines = 0;
-        self.rebuild = None;
-        self.trace_dumps.clear();
+        self.clear_search_outputs(keep_prints);
         self.stopped_dfid = None;
+        // replay can place the stop even when a runtime effect leaves the verdict unsettled
         if self
             .stopped_bfs
             .as_ref()
@@ -432,17 +521,26 @@ impl Draft {
         }
     }
 
+    fn clear_search_outputs(&mut self, keep_prints: bool) {
+        if !keep_prints {
+            self.prints.truncate(self.startup_prints);
+        }
+        self.diagnostics.clear_outputs();
+        self.diagnostic_prints.clear();
+        self.finalized_output = FinalOutput::default();
+        self.rebuild = None;
+        self.trace_dumps.clear();
+    }
+
     /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
     /// totals, alias and postcondition reports, trace dumps) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
     pub fn clear_verdict_outputs(&mut self) {
+        self.clear_search_outputs(false);
         self.discard_formatted_trace();
-        self.rebuild = None;
         self.then_deadlocked = false;
         self.stopped_bfs = None;
         self.init_diagnostic = None;
-        self.diagnostic_lines = 0;
         self.postcondition = None;
-        self.trace_dumps.clear();
     }
 }
 
@@ -596,10 +694,13 @@ impl Report {
                 }
                 (Value::Null, error)
             }
-            Verdict::Stopped(s) => (
-                Value::Null,
-                json!({ "kind": s.kind, "message": s.message, "hint": s.hint }),
-            ),
+            Verdict::Stopped(s) => {
+                let mut error = json!({ "kind": s.kind, "message": s.message, "hint": s.hint });
+                if let Some(reason) = s.disposition {
+                    error["reason"] = json!(reason);
+                }
+                (Value::Null, error)
+            }
             Verdict::Violations { .. } => unreachable!("replaced by its primary failure"),
         }
     }
@@ -641,7 +742,7 @@ impl Report {
                 .iter()
                 .chain(&self.draft.pcal_warnings)
                 .collect::<Vec<_>>(),
-            "prints": self.draft.prints,
+            "prints": self.draft.all_prints().collect::<Vec<_>>(),
             "gpu_ineligible": self.draft.gpu_ineligible,
             "model": self.draft.model_summary,
             "cache": self.draft.cache.as_ref().map(|c| json!({ "key": c.key, "inputs_hit": c.inputs_hit, "hit": c.hit, "dir": c.dir.as_ref().map(|d| d.display().to_string()) })),
@@ -652,7 +753,7 @@ impl Report {
                 "search_s": self.draft.timings.search_s,
                 "total_s": self.draft.timings.total_s,
             },
-            "checkpoint": self.draft.runner.as_ref().and_then(|r| r.get("checkpoint")).cloned(),
+            "checkpoint": self.draft.diagnostics.checkpoint,
             "runner_log": self.draft.runner_log,
             "runner": self.draft.runner,
             "auto_widen": self.widened().map_or(Value::Null, |(log, room)| log.to_json(*room)),
@@ -769,7 +870,7 @@ impl Report {
         }
         // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
         // before its result
-        for line in &self.draft.prints {
+        for line in self.draft.all_prints() {
             println!("{line}");
         }
         for line in &self.draft.runner_log {
@@ -1635,10 +1736,10 @@ mod tests {
     fn a_late_stop_discards_the_runner_even_when_capacity_keeps_prints() {
         use crate::outcome::{Stop, StopKind};
 
-        for kind in [
-            StopKind::Generation,
-            StopKind::Unsettled,
-            StopKind::Capacity,
+        for stop in [
+            Stop::new(StopKind::Generation, "stopped"),
+            Stop::unsettled("stopped"),
+            Stop::new(StopKind::Capacity, "stopped"),
         ] {
             let mut draft = Draft::new(None);
             draft.runner = Some(serde_json::json!({
@@ -1650,9 +1751,24 @@ mod tests {
                 ..Default::default()
             });
             draft.trace_bare_end = true;
+            draft.diagnostics.coverage = Some(crate::outcome::Coverage {
+                actions: Vec::new(),
+                constraint_pruned: 3,
+            });
+            draft.diagnostics.dump_dot = Some(crate::outcome::DumpDot {
+                path: "graph".into(),
+                nodes: 2,
+                edges: 1,
+            });
+            draft.diagnostics.dump_states = Some(crate::outcome::DumpStates {
+                path: "states".into(),
+                states: 2,
+            });
             draft.set_startup_prints(vec!["startup".into()]);
             draft.prints.push("search".into());
-            draft.close_stop(&mut Verdict::Stopped(Stop::new(kind, "stopped")));
+            let kind = stop.kind;
+            let mut verdict = Verdict::Stopped(stop);
+            draft.close_stop(&mut verdict);
             assert_eq!(draft.runner, None);
             assert!(draft.alias.is_none() && !draft.trace_bare_end);
             if kind == StopKind::Capacity {
@@ -1660,6 +1776,19 @@ mod tests {
             } else {
                 assert_eq!(draft.prints, ["startup"]);
             }
+            let report = Report { draft, verdict }.to_json();
+            for field in [
+                "coverage",
+                "coverage_constraint_pruned",
+                "dump_states",
+                "dump_dot",
+            ] {
+                assert!(report.get(field).is_none(), "{field}");
+            }
+            assert_eq!(
+                report["error"]["reason"].as_str(),
+                (kind == StopKind::Runner).then_some("unsettled")
+            );
         }
     }
 

@@ -20,6 +20,9 @@ pub struct Options {
     /// Capture tlc-suite, cross-product, audit-K or a fuzz template
     #[arg(long, conflicts_with = "inventory")]
     run: Option<String>,
+    /// Reproduce a fuzz campaign with this seed
+    #[arg(long, requires = "run")]
+    seed: Option<u64>,
     /// Print the local test inventory, preserving the other platform
     #[arg(long)]
     inventory: bool,
@@ -193,6 +196,7 @@ fn test_result(root: &Path, head: CommitSha, index: Option<u32>) -> Result<Value
 #[derive(Deserialize)]
 struct FuzzReport {
     template: Template,
+    seed: u64,
     specs: u64,
     passed: bool,
     failures: Vec<String>,
@@ -225,6 +229,7 @@ fn campaign(path: &Path, commit_sha: CommitSha) -> Result<Campaign> {
     Ok(Campaign {
         commit_sha,
         template: report.template,
+        seed: Some(report.seed),
         specs: report.specs,
         passed: report.passed,
         failures: report.failures,
@@ -252,15 +257,48 @@ fn build(root: &Path) -> Result<PathBuf> {
     Ok(target.join("release/warpspec"))
 }
 
-fn capture(root: &Path, dir: &Path, name: &str) -> Result<()> {
+enum Capture {
+    CrossProduct,
+    Audit(u32),
+    TlcSuite,
+    Fuzz {
+        template: Template,
+        seed: Option<u64>,
+    },
+}
+
+impl Capture {
+    fn parse(name: &str, seed: Option<u64>) -> Result<Self> {
+        let suite = match (name, name.strip_prefix("audit-")) {
+            ("cross-product", _) => Self::CrossProduct,
+            ("tlc-suite", _) => Self::TlcSuite,
+            (_, Some(index)) => {
+                ensure!(
+                    index.bytes().all(|b| b.is_ascii_digit()),
+                    "invalid suite {name}"
+                );
+                Self::Audit(index.parse()?)
+            }
+            _ => {
+                let template = clap::ValueEnum::from_str(name, false).map_err(Report::msg)?;
+                return Ok(Self::Fuzz { template, seed });
+            }
+        };
+        ensure!(seed.is_none(), "--seed requires a fuzz template");
+        Ok(suite)
+    }
+}
+
+fn fuzz_args(cmd: &mut Command, template: Template, seed: Option<u64>) {
+    cmd.args(["fuzz", "diff", "--template", template.label()]);
+    if let Some(seed) = seed {
+        cmd.arg("--seed").arg(seed.to_string());
+    }
+}
+
+fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()> {
+    let suite = Capture::parse(name, seed)?;
     let head = revision(root)?;
-    ensure!(
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
-        "invalid suite {name}"
-    );
     let path = dir.join(format!("{name}.json"));
     ensure!(
         !path.exists(),
@@ -269,14 +307,12 @@ fn capture(root: &Path, dir: &Path, name: &str) -> Result<()> {
     );
     let work = tempfile::tempdir_in(dir)?;
 
-    let result = if name == "cross-product" {
-        test_result(root, head.clone(), None)?
-    } else if let Some(k) = name.strip_prefix("audit-") {
-        test_result(root, head.clone(), Some(k.parse()?))?
-    } else {
-        let mut cmd = Command::new(env::current_exe()?);
-        cmd.current_dir(root);
-        if name == "tlc-suite" {
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.current_dir(root);
+    let result = match suite {
+        Capture::CrossProduct => test_result(root, head.clone(), None)?,
+        Capture::Audit(index) => test_result(root, head.clone(), Some(index))?,
+        Capture::TlcSuite => {
             let tsv = work.path().join("tlc-suite.tsv");
             util::run_checked(
                 cmd.args(["verify", "tlc-suite", "--fetch", "--warpspec"])
@@ -301,10 +337,11 @@ fn capture(root: &Path, dir: &Path, name: &str) -> Result<()> {
                 revision: revision(&root.join("third_party/tlaplus"))?,
                 models
             })
-        } else {
-            let template: Template = serde_json::from_value(json!(name))?;
+        }
+        Capture::Fuzz { template, seed } => {
+            fuzz_args(&mut cmd, template, seed);
             util::run_checked(
-                cmd.args(["fuzz", "diff", "--template", template.label(), "--out"])
+                cmd.arg("--out")
                     .arg(work.path())
                     .arg("--warpspec")
                     .arg(build(root)?),
@@ -586,7 +623,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
     } else {
         let dir = opts.directory.canonicalize()?;
         if let Some(name) = opts.run {
-            capture(root, &dir, &name)?;
+            capture(root, &dir, &name, opts.seed)?;
         } else {
             println!("{}", serde_json::to_string(&collect(root, &dir)?)?);
         }
@@ -597,6 +634,46 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_fuzz_runs_accept_and_forward_a_seed() {
+        use crate::cli::{Cli, Cmd};
+        use clap::Parser;
+
+        let parse = |args: &[&str]| -> Result<Capture> {
+            let cli = Cli::try_parse_from(
+                ["xtask", "release-evidence", "."]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )?;
+            let Cmd::ReleaseEvidence(opts) = cli.cmd else {
+                unreachable!()
+            };
+            Capture::parse(opts.run.as_deref().expect("a run"), opts.seed)
+        };
+        let args = |values: &[&str]| {
+            let Capture::Fuzz { template, seed } = parse(values).unwrap() else {
+                panic!("expected a fuzz run")
+            };
+            let mut cmd = Command::new("xtask");
+            fuzz_args(&mut cmd, template, seed);
+            cmd.get_args().map(|a| a.to_owned()).collect::<Vec<_>>()
+        };
+        let max = "18446744073709551615";
+        assert_eq!(
+            args(&["--run", "temporal", "--seed", max]),
+            ["fuzz", "diff", "--template", "temporal", "--seed", max]
+        );
+        assert_eq!(
+            args(&["--run", "random"]),
+            ["fuzz", "diff", "--template", "random"]
+        );
+        for name in ["tlc-suite", "cross-product", "audit-1"] {
+            assert!(parse(&["--run", name, "--seed", "0"]).is_err());
+        }
+        assert!(parse(&["--seed", "0"]).is_err());
+        assert!(parse(&["--run", "random", "--seed", "18446744073709551616"]).is_err());
+    }
+
     #[test]
     fn collector_reads_the_producers_check_summary_and_libtest_output() {
         use crate::fuzz::diff::{
@@ -620,12 +697,19 @@ mod tests {
             cache: BTreeMap::from([("built", 100)]),
             shortfall: None,
         };
-        let raw = json!({"template":"random","specs":100,"passed":true,"failures":[],"mismatches":[],
+        let raw = json!({"template":"random","seed":u64::MAX,"specs":100,"passed":true,"failures":[],"mismatches":[],
                      "comparisons":row.outcomes,"per_check":{"jit":row}});
         fs::write(tmp.path().join("summary.json"), raw.to_string()).unwrap();
         let path = tmp.path().join("summary.json");
         let head: CommitSha = "a".repeat(40).parse().unwrap();
         let result = campaign(&path, head.clone()).unwrap();
+        let mut saved = json!(result);
+        assert_eq!(saved["seed"], u64::MAX);
+        saved.as_object_mut().unwrap().remove("seed");
+        assert_eq!(
+            serde_json::from_value::<Campaign>(saved).unwrap().seed,
+            None
+        );
         assert_eq!(result.per_check[&Check::Jit].matched_backend["jit"], 100);
         let mut bad = raw;
         bad["per_check"]["jit"]["shortfall"] = json!("missing");

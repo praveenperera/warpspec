@@ -15,8 +15,10 @@ warpspec-tableau = { workspace = true }
 warpspec-syntax = { workspace = true }
 # shared semantic resolution, UniqueString interning, and module shadowing checks
 warpspec-sema = { workspace = true }
-# canonical TLC value representation, ordering, equality, membership, and lazy sets
+# the canonical value core: TLC's error taxonomy, integers and value-kind tables
 warpspec-value = { workspace = true }
+# TLC's object model: values, lazy sets, receiver-dependent order and the standard modules
+warpspec-tlc-value = { workspace = true }
 # the modules TLC builds in, as the generator bundles them
 warpspec-modules = { workspace = true }
 # counterexample traces as the runner's JSON

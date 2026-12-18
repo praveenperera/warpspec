@@ -1,10 +1,11 @@
 //! Shared model planning for the Rust and direct LIR backends
 
-use crate::cv::{CV, Sym};
 use crate::stage::BindTy;
 use crate::stage::temp::{self, Temp};
 use crate::stage::{CheckStage, Cond, Kind, Raise, Root, StageExpr, Stmt};
 use crate::ty::Ty;
+use crate::univ::Staged;
+use crate::univ::{Lazy, Value};
 use crate::{Model, Slot};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -76,12 +77,6 @@ pub struct Block {
 }
 
 impl Block {
-    /// `stmt` with the dropped temps it reads renamed, or None where it is not written
-    pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
-        self.bind(stmt)
-            .map(|expr| format!("let {}: {} = {expr};", stmt.name(), stmt.ty()))
-    }
-
     pub(crate) fn alias(&self, t: Temp) -> Option<Temp> {
         self.ren.get(&t).copied()
     }
@@ -108,14 +103,6 @@ impl Block {
                 Some(rendered)
             }
         }
-    }
-
-    /// `code` reading the temps that hold the dropped temps' values
-    pub fn rename(&self, code: &str) -> String {
-        if self.ren.is_empty() {
-            return code.to_string();
-        }
-        temp::rename(code, |t| self.ren.get(&t).copied())
     }
 }
 
@@ -167,7 +154,7 @@ pub(crate) fn fault_cause(kind: Kind) -> warpspec_abi::FaultCause {
         Kind::Error(Raise::Module) => FaultCause::ModuleError,
         Kind::Error(Raise::Undefined) => FaultCause::UndefinedIdent,
         Kind::Error(Raise::Unknown) => FaultCause::UnknownError,
-        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
+        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated(_) | Kind::Constrained => {
             FaultCause::EncodingLimit
         }
     }
@@ -403,7 +390,7 @@ pub(crate) fn slot_checks<'a>(m: &'a Model, sl: &Slot, body: Body) -> SlotChecks
             sl.cx
                 .checks
                 .get(i)
-                .is_some_and(|(_, k)| k.overflows() || *k == Kind::Truncated)
+                .is_some_and(|(_, k)| k.overflows() || matches!(k, Kind::Truncated(_)))
         })
         .collect();
     // each error check, each successor left incomplete, each check a guard raised, and each
@@ -772,27 +759,27 @@ pub(crate) fn step_order(l: &crate::liveness::LiveCode) -> (Vec<usize>, usize) {
 const LISTED_MAX: usize = 1 << 12;
 
 /// The members of described set `c`, when it is finite and small enough to list
-pub(crate) fn listed(c: &CV) -> Option<Vec<CV>> {
+pub(crate) fn listed(c: &Value) -> Option<Vec<Value>> {
     c.elems().ok().filter(|xs| xs.len() <= LISTED_MAX)
 }
 
 /// Constant `c` as TLA+ text, with described sets written as TLA+ expressions
-pub(crate) fn cv_tla(c: &CV) -> String {
-    let join = |xs: &[CV], sep: &str| xs.iter().map(cv_tla).collect::<Vec<_>>().join(sep);
-    let CV::Sym(sym) = c else {
+pub(crate) fn cv_tla(c: &Value) -> String {
+    let join = |xs: &[Value], sep: &str| xs.iter().map(cv_tla).collect::<Vec<_>>().join(sep);
+    let Value::Lazy(sym) = c else {
         return match c {
-            CV::Tup(xs) => format!("<<{}>>", join(xs, ", ")),
-            CV::Set(xs) => format!("{{{}}}", join(xs, ", ")),
-            CV::Rec(fs) if fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => {
+            Value::Seq(xs, _) => format!("<<{}>>", join(xs, ", ")),
+            Value::Set(xs) => format!("{{{}}}", join(xs, ", ")),
+            Value::Rec(fs, _) => {
                 let fs: Vec<String> = fs
                     .iter()
                     .map(|(n, x)| format!("{n} |-> {}", cv_tla(x)))
                     .collect();
                 format!("[{}]", fs.join(", "))
             }
-            CV::Rec(_) | CV::Fun(_) => {
+            Value::Fun(_, _) => {
                 let kv: Vec<String> = c
-                    .graph()
+                    .stage_graph()
                     .unwrap()
                     .iter()
                     .map(|(k, x)| format!("{} :> {}", cv_tla(k), cv_tla(x)))
@@ -803,31 +790,36 @@ pub(crate) fn cv_tla(c: &CV) -> String {
         };
     };
     match &**sym {
-        Sym::Nat => "Nat".into(),
-        Sym::Int => "Int".into(),
-        Sym::Str => "STRING".into(),
-        Sym::Seq(e) => format!("Seq({})", cv_tla(e)),
-        Sym::FuncSet(d, r) => format!("[{} -> {}]", cv_tla(d), cv_tla(r)),
-        Sym::Subset(b) => format!("SUBSET {}", cv_tla(b)),
-        Sym::RecSet(fs) => {
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        Lazy::Nat => "Nat".into(),
+        Lazy::Int => "Int".into(),
+        Lazy::Strings => "STRING".into(),
+        Lazy::Seq(e) => format!("Seq({})", cv_tla(e)),
+        Lazy::FunSet(d, r) => format!("[{} -> {}]", cv_tla(d), cv_tla(r)),
+        Lazy::Subset(b) => format!("SUBSET {}", cv_tla(b)),
+        Lazy::RecSet(fs) => {
             let fs: Vec<String> = fs
                 .iter()
                 .map(|(n, x)| format!("{n} : {}", cv_tla(x)))
                 .collect();
             format!("[{}]", fs.join(", "))
         }
-        Sym::Product(xs) => format!("({})", join(xs, " \\X ")),
-        Sym::Cup(xs) => format!("({})", join(xs, " \\cup ")),
-        Sym::Unlisted(x) => cv_tla(x),
-        Sym::Diff(a, b) => format!("({} \\ {})", cv_tla(a), cv_tla(b)),
-        Sym::Perms(b) => format!("Permutations({})", cv_tla(b)),
-        Sym::Any => "Any".into(),
-        Sym::Interval(lo, hi) => format!("{lo}..{hi}"),
+        Lazy::Product(xs) => format!("({})", join(xs, " \\X ")),
+        Lazy::Union(sets) => format!("(UNION {})", cv_tla(sets)),
+        Lazy::Cup(a, b, _) => format!("({} \\cup {})", cv_tla(a), cv_tla(b)),
+        Lazy::Held(_, x) => cv_tla(x),
+        Lazy::Diff(a, b) => format!("({} \\ {})", cv_tla(a), cv_tla(b)),
+        Lazy::Perms(b) => format!("Permutations({})", cv_tla(b)),
+        Lazy::Any => "Any".into(),
+        Lazy::Interval(lo, hi) => format!("{lo}..{hi}"),
     }
 }
 
 /// How a function prints, as TLC prints it: one on 1..n, or on nothing, as a sequence, one
-/// on strings as a record, any other as `k :> v` pairs
+/// on field names as a record, any other as `k :> v` pairs
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shape {
     Seq,
@@ -836,11 +828,11 @@ pub(crate) enum Shape {
 }
 
 impl Shape {
-    pub(crate) fn of(keys: &[&CV]) -> Shape {
+    pub(crate) fn of(keys: &[&Value]) -> Shape {
         if keys
             .iter()
             .enumerate()
-            .all(|(i, k)| **k == CV::Int(i as i64 + 1))
+            .all(|(i, k)| **k == Value::Int(i as i64 + 1))
         {
             Shape::Seq
         } else if keys.iter().all(|k| is_field(k)) {
@@ -852,14 +844,17 @@ impl Shape {
 }
 
 /// Whether TLC prints a function whose domain holds `k` as a record, when every key is one
-pub(crate) fn is_field(k: &CV) -> bool {
-    matches!(k, CV::Str(n) if warpspec_intern::is_name(n))
+pub(crate) fn is_field(k: &Value) -> bool {
+    matches!(k, Value::Str(n) if crate::univ::Record::accepts(n))
 }
 
 /// A record's fields or a function's domain, as keys
-pub(crate) fn keys_of(t: &Ty) -> Vec<(CV, &Ty)> {
+pub(crate) fn keys_of<'a>(t: &'a Ty, order: &crate::stage::TlcOrder) -> Vec<(Value, &'a Ty)> {
     match t {
-        Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+        Ty::Rec(fs) => fs
+            .iter()
+            .map(|(n, t)| (order.string(n.clone()), t))
+            .collect(),
         Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
         _ => Vec::new(),
     }
@@ -868,7 +863,7 @@ pub(crate) fn keys_of(t: &Ty) -> Vec<(CV, &Ty)> {
 #[cfg(test)]
 mod tests {
     use super::{Block, Body, FaultStage, SlotEnd, SlotStep, needed, slot_checks};
-    use crate::stage::temp::{Temp, spell};
+    use crate::stage::temp::Temp;
     use crate::stage::{CheckStage, Cond, Cx, GENERATED_SITE, Kind, Raise};
     use crate::stage::{StageExpr, Stmt, Stmts};
     use crate::text;
@@ -876,8 +871,6 @@ mod tests {
     #[test]
     fn block_reuses_pure_stmts_and_keeps_impure_ones() {
         let t: Vec<Temp> = (0..6).map(Temp).collect();
-        // a spec string that spells the names of dropped temps
-        let lit = text::str_lit("v1 v3");
         let mut block = Block::default();
         use crate::stage::{BindTy, Root, expr::RuntimeOp};
         use warpspec_lir::ir::HostFn;
@@ -898,34 +891,21 @@ mod tests {
                 vec![Root::u64(1).into(), true.into(), StageExpr::temp(t[2])],
             )),
         );
-        let pushed = |b: &mut Block, s: &Stmt| b.push(s).map(|x| spell(&x));
-
-        assert_eq!(
-            pushed(&mut block, &a).as_deref(),
-            Some("let v0: i64 = 42i64;")
-        );
+        assert_eq!(block.bind(&a), Some(a.expr().clone()));
         // repeated pure expression aliases v1 onto v0
-        assert_eq!(pushed(&mut block, &b), None);
+        assert_eq!(block.bind(&b), None);
+        assert_eq!(block.alias(t[1]), Some(t[0]));
         assert_eq!(
-            pushed(&mut block, &c).as_deref(),
-            Some("let v2: i64 = v0.wrapping_add(1);")
+            block.bind(&c),
+            Some(Root::from(t[0]).wrapping_add(1).into())
         );
         // identical impure statements are never deduplicated
-        assert_eq!(
-            pushed(&mut block, &d).as_deref(),
-            Some("let v3: u64 = rt::pr_begin(true, 1u64);")
-        );
-        assert_eq!(
-            pushed(&mut block, &e).as_deref(),
-            Some("let v4: u64 = rt::pr_begin(true, 1u64);")
-        );
-        // the literal's text is no temp, so it stays as it is
-        assert_eq!(
-            pushed(&mut block, &f).as_deref(),
-            Some(r#"let v5: u64 = rt::pr_int(1u64, true, v2);"#)
-        );
-        let root = format!("{} + {} + {} + {lit}", t[1], t[2], t[4]);
-        assert_eq!(spell(&block.rename(&root)), r#"v0 + v2 + v4 + "v1 v3""#);
+        assert_eq!(block.bind(&d), Some(d.expr().clone()));
+        assert_eq!(block.bind(&e), Some(e.expr().clone()));
+        assert_eq!(block.alias(t[4]), None);
+        assert_eq!(block.bind(&f), Some(f.expr().clone()));
+        // a temp is bound once
+        assert_eq!(block.bind(&a), None);
 
         let stmts = vec![a, b, c, d, e, f];
         let keep = needed(&stmts, &[&t[2].to_string()]);
@@ -942,6 +922,7 @@ mod tests {
         assert!(!v2.temp(&t[0].to_string()) && !v2.temp(&t[5].to_string()));
         // code that is no temp's token is read by nothing
         assert!(!v2.temp(&format!("{} + 1", t[1])));
+        let lit = text::str_lit("v1 v3");
         assert!(!of(&[&lit]).temp(&t[1].to_string()));
         // several roots read what each of them reads
         let both = of(&[&t[0].to_string(), &t[5].to_string()]);

@@ -556,6 +556,7 @@ fn assert_closed_stop(report: &Value, startup: usize) {
     for field in [
         "stats",
         "stopped_bfs",
+        "checkpoint",
         "violation",
         "violations",
         "lasso_trace",
@@ -570,6 +571,48 @@ fn assert_closed_stop(report: &Value, startup: usize) {
         let prints = report["prints"].as_array().map(Vec::len);
         assert_eq!(prints, Some(startup), "{report:#}");
     }
+}
+
+#[test]
+fn a_postcondition_refusal_drops_the_completed_search_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Saved.tla");
+    let cfg = spec.with_extension("cfg");
+    let checkpoint = dir.path().join("ck");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Saved ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Post == TLCGet("config").seed >= 0
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let report = check(
+        &validator(),
+        &[
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--checkpoint",
+            checkpoint.to_str().unwrap(),
+            "--checkpoint-interval",
+            "0",
+        ],
+        1,
+        "stopped",
+    );
+    assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
+    assert!(report["runner"].is_null(), "{report:#}");
+    assert!(report["checkpoint"].is_null(), "{report:#}");
+    assert!(checkpoint.read_dir().unwrap().next().is_some());
 }
 
 /// A draw during the search makes the interpreter decline the run before it returns any output
@@ -609,8 +652,16 @@ Post == PrintT(<<"POST", Pick>>)
     for extra in [&[][..], &["--simulate", "--num-traces", "3", "--seed", "1"]] {
         let args = [&base[..], extra].concat();
         let report = check_tier0(&v, &args, &[], 1, "stopped");
-        assert_closed_stop(&report, 0);
+        // TLC folds constant-level `Post == PrintT(<<"POST", Pick>>)` at startup, so a
+        // post-startup refusal keeps that single startup print and discards all search prints
+        assert_closed_stop(&report, 1);
+        let prints = report["prints"].as_array().unwrap();
+        assert!(
+            prints[0].as_str().unwrap().starts_with("<<\"POST\", "),
+            "expected startup print only: {report:#}"
+        );
         assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
     }
 }
@@ -739,18 +790,23 @@ Late == x # 4
     };
 
     let continued = "INIT Init\nNEXT Next\nINVARIANT Early Quit Late\n";
-    let ordered = stopped(continued, &["--continue"]);
-    assert_eq!(
-        ordered["invariants_before_stop"],
-        serde_json::json!(["Early"])
-    );
-    assert_eq!(ordered["compiled_bfs"]["generated"], 3);
-    assert_eq!(ordered["compiled_bfs"]["distinct"], 3);
-    assert_eq!(ordered["compiled_bfs"]["depth"], 3);
-    assert!(ordered["stats"].is_null() && ordered["violations"].is_null());
+    for flags in [&["--continue"][..], &["--continue", "--no-trace"]] {
+        let ordered = stopped(continued, flags);
+        assert_eq!(ordered["error"]["reason"], "unsettled", "{ordered}");
+        assert_eq!(
+            ordered["invariants_before_stop"],
+            serde_json::json!(["Early"]),
+            "{ordered}"
+        );
+        for field in ["generated", "distinct", "depth"] {
+            assert_eq!(ordered["compiled_bfs"][field], 3, "{field}: {ordered}");
+        }
+        assert!(ordered["stats"].is_null() && ordered["violations"].is_null());
+    }
 
     // without enough replay to order the failures, even an empty list would claim too much
     let unknown = stopped(continued, &["--continue", "--trace-limit", "1"]);
+    assert_eq!(unknown["error"]["reason"], "unsettled", "{unknown}");
     assert!(unknown.get("invariants_before_stop").is_none(), "{unknown}");
     assert!(unknown["compiled_bfs"].is_null(), "{unknown}");
 

@@ -489,14 +489,7 @@ fn inv_code(w: u64) -> u32 {
     if w == ctl::NONE { 0 } else { w as u32 }
 }
 
-fn violation(kind: &str, property: &str) -> Value {
-    let status = if kind == "temporal" {
-        "liveness_violated"
-    } else {
-        "property_violated"
-    };
-    json!({"status": status, "kind": kind, "property": property})
-}
+use warpspec_abi::wire::{self, PropertyStatus};
 
 /// The whole pass on `dev`: the search with the graph recorded, then each check. One JSON
 /// object as `liveness::run` prints it, with `mode` naming the driver
@@ -621,7 +614,7 @@ pub fn run<P: Spec, D: Dev>(
                     crate::progress::stopped(Some(at));
                     let mut out = report(
                         &tot,
-                        violation("action", P::meta().live.action[k].0),
+                        PropertyStatus::PropertyViolated { kind: wire::Property::Action, property: P::meta().live.action[k].0.into() }.record(),
                         c[ctl::EDGES],
                         None,
                     );
@@ -637,13 +630,12 @@ pub fn run<P: Spec, D: Dev>(
                         crate::progress::stopped(Some(at));
                         return Err(crate::liveness::atom_overflow::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1));
                     }
-                    let raised = crate::generated::Raised::of(f.action_fault).map(crate::generated::Raised::name);
+                    let raised = crate::liveness::raised_name(f.action_fault);
                     if let Some(raised) = raised {
                         tot.depth = depth;
                         crate::progress::stopped(Some(at));
                         let property = P::meta().live.action[k].0;
-                        let mut v = json!({"status": "property_error", "kind": "action", "property": property, "raised": raised});
-                        v["violation"] = json!({"kind": "action property error", "name": property});
+                        let mut v = PropertyStatus::PropertyError { kind: wire::PropertyError::Action, property: property.into(), raised }.record();
                         if f.keep_call_stack == KeepCallStack::Cleared {
                             v["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
                         }
@@ -668,8 +660,7 @@ pub fn run<P: Spec, D: Dev>(
                 if let Some(raised) = crate::liveness::raised_name(a.fault) {
                     tot.depth = depth;
                     let name = crate::liveness::atom_name::<P>(a.base, a.code);
-                    let mut v = json!({"status": "property_error", "kind": "atom", "property": name, "raised": raised});
-                    v["violation"] = json!({"kind": "liveness atom error", "name": name});
+                    let v = PropertyStatus::PropertyError { kind: wire::PropertyError::Atom, property: name.into(), raised }.record();
                     let mut out = report(&tot, v, c[ctl::EDGES], None);
                     if let Some(snap) = crate::progress::last_level() {
                         out["stopped_bfs"] = snap;
@@ -714,8 +705,10 @@ pub fn run<P: Spec, D: Dev>(
                     chk.0
                 )
             })?;
-            let mut v = violation("temporal", chk.0);
-            v["lasso"] = json!({"stem": lasso.stem.len() - 1, "cycle": lasso.cycle.len() - 1});
+            let v = PropertyStatus::LivenessViolated {
+                kind: wire::Temporal::Temporal, property: chk.0.into(),
+                lasso: wire::Lasso { stem: (lasso.stem.len() - 1) as u64, cycle: (lasso.cycle.len() - 1) as u64 },
+            }.record();
             let mut out = report(&tot, v, m, Some((search_s, check_s, nodes, json!(steps))));
             out["check"] = json!(k);
             // the states by id, for a decoder to print; the stem ends where the cycle starts
@@ -727,7 +720,7 @@ pub fn run<P: Spec, D: Dev>(
 
     Ok(report(
         &tot,
-        json!({"status": "ok"}),
+        PropertyStatus::Ok.record(),
         m,
         Some((
             search_s,

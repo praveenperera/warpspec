@@ -11,7 +11,7 @@
 //! - x: no upper bound; encoded up to 31 (overflow is detected)
 //! - steps: no upper bound; encoded up to 31 (overflow is detected)
 //! - VIEW View: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's on the CPU (including across multiple threads in exact storage) but not on the GPU, which fixes no order
-//! - VIEW View: evaluating it on an initial state fails (4 not in the domain of (0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)), so the run stops there, as TLC does
+//! - VIEW View: evaluating it on an initial state fails (Attempted to apply function:\n(0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)\nto argument 4, which is not in the domain of the function.), so the run stops there, as TLC does
 //!
 //! Layout, 1 words ([c] marks a bound from CONSTRAINT):
 //! - word 0 bit  0: x: 5 bits
@@ -19,426 +19,485 @@
 //!
 //! Slots:
 //! - 0: Next
-#![allow(dead_code, unused_parens, unused_variables, unused_labels, unused_mut, clippy::all)]
+#![allow(dead_code, unused_parens, unused_variables, unused_labels, unused_mut, unused_assignments, unused_imports, unreachable_code, unused_comparisons, non_upper_case_globals, non_snake_case, clippy::all)]
 
-/// Words per state
-pub const W: usize = 1;
-/// Action slots, and the u64 words of the enabled mask
-pub const SLOTS: usize = 1;
-pub const MASK_WORDS: usize = 1;
-/// The cfg's CHECK_DEADLOCK
-pub const CHECK_DEADLOCK: bool = true;
-/// Whether `fingerprint` reduces by the cfg's SYMMETRY
-pub const SYMMETRY: bool = false;
-/// The state variables, in the order `trace::var` numbers them
-pub const VAR_NAMES: &[&str] = &["x", "steps"];
-/// Ordered TLC action index of each slot
-pub const TLC_ACTION_IDS: &[u32] = &[0];
-/// The TLC action each slot belongs to: the call with its constant arguments where TLC
-/// splits Next into one (`Send(p1,0)`), which a counterexample prints as its operator
-pub const SLOT_NAMES: &[&str] = &["Next"];
+/// The model's own code, as the module the generator lowered it to holds it
+mod lir {
+    // emitted from warpspec-lir
 
-pub type State = [u64; W];
+    pub type State = [u64; 1];
+
+    pub trait Sink {
+        const PRUNED: bool = true;
+        fn generated(&mut self);
+        fn emit(&mut self, s: &State);
+        fn overflow(&mut self);
+        fn pruned(&mut self, code: u32);
+    }
+
+
+    pub trait TraceSink {
+        fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;
+        fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;
+        fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;
+    }
+
+    /// # Safety
+    /// `ws_p` must point to 1 readable `u64` words.
+    #[inline(always)]
+    pub unsafe fn load(ws_p: *const u64) -> State {
+        unsafe { [*ws_p.add(0)] }
+    }
+
+    /// # Safety
+    /// `ws_p` must point to 1 writable `u64` words.
+    #[inline(always)]
+    pub unsafe fn store(ws_p: *mut u64, ws_s: &State) {
+        unsafe {
+            *ws_p.add(0) = ws_s[0];
+        }
+    }
+
+    #[inline(always)]
+    pub fn slot_of(ws_fp: u64, ws_cap: u64) -> u64 {
+        ((ws_fp >> 32) * ws_cap) >> 32
+    }
+
+    pub const BUILT: u32 = 0u32;
+    pub const CONSTRAINED: u32 = 1u32;
+    pub const DISABLED: u32 = 2u32;
+    pub const OVERFLOW: u32 = 3u32;
+    pub const FAULT_OVERFLOW: u32 = 1u32;
+    pub const FAULT_EVAL: u32 = 2u32;
+    pub const FAULT_ASSERT: u32 = 3u32;
+    pub const FAULT_CONSTRAINT: u32 = 4u32;
+    pub const FAULT_ACTION_CONSTRAINT: u32 = 8u32;
+    pub const FAULT_PRUNING: u32 = 12u32;
+    pub const FAULT_MODULE: u32 = 16u32;
+    pub const FAULT_UNDEFINED: u32 = 32u32;
+    pub const FAULT_UNKNOWN: u32 = 64u32;
+    pub const INV_EVAL_ERROR: u32 = 1073741824u32;
+    pub const INV_OVERFLOW: u32 = 536870912u32;
+    pub const PRUNED_PROPERTY: u32 = 268435456u32;
+    pub const PRUNED_TRUNCATED: u32 = 134217728u32;
+    pub const NO_SITE: u64 = 18446744073709551615u64;
+    pub const GENERATED_SITE: u64 = 18446744073709551610u64;
+    pub const COMPOSED_SITE: u64 = 18446744073709551611u64;
+    pub const INCOMPLETE_SITE: u64 = 18446744073709551612u64;
+    pub const FORK_SITE: u64 = 18446744073709551613u64;
+    pub const TRUNCATED_SITE: u64 = 18446744073709551614u64;
+    pub const W: usize = 1usize;
+    pub const SLOTS: u64 = 1u64;
+    pub const SYMMETRY: bool = false;
+    pub const INIT_ERROR: bool = true;
+    pub const INIT_GENERATED: u64 = 2u64;
+    pub const CHECK_DEADLOCK: bool = true;
+    pub const INV_ONE_CODE: bool = true;
+    pub const VIEW: bool = true;
+    pub const HAS_PRUNED_CHECKS: bool = false;
+    pub const MASK_WORDS: u64 = 1u64;
+
+    #[inline(always)]
+    pub fn enabled(s: &[u64; 1]) -> [u64; 1] {
+        let mut mask: [u64; 1] = [0u64; 1];
+        {
+            let v9: u64 = s[0u64 as usize] & 31u64;
+            let v10: i64 = (v9 as i64).wrapping_add(0i64);
+            let v11: bool = v10 < 5i64;
+            {
+                mask[0u64 as usize] = mask[0u64 as usize] | (v11 as u64).wrapping_shl(0u64 as u32);
+            }
+        }
+        return mask;
+    }
+
+    #[inline(always)]
+    pub fn view_ok(s: &[u64; 1]) -> bool {
+        let v0: u64 = s[0u64 as usize] & 31u64;
+        let v1: i64 = (v0 as i64).wrapping_add(0i64);
+        let v2: bool = v1 <= 3i64;
+        let v3: bool = v1 == 2i64;
+        let v4: i64 = if v3 { 20i64 } else { 30i64 };
+        let v5: bool = v1 == 1i64;
+        let v6: i64 = if v5 { 10i64 } else { v4 };
+        let v7: bool = v1 == 0i64;
+        let v8: i64 = if v7 { 0i64 } else { v6 };
+        return v2 && ((v8 >= 0i64) && (v8 <= 30i64));
+    }
+
+    #[inline(always)]
+    pub fn invariants_hold(s: &[u64; 1]) -> u32 {
+        let v16: u64 = s[0u64 as usize] & 31u64;
+        let v17: i64 = (v16 as i64).wrapping_add(0i64);
+        let v18: bool = v17 == 1i64;
+        let v19: bool = !v18;
+        if !v19 {
+            return 1u32;
+        }
+        return 0u32;
+    }
+
+    pub fn invariant_failed(s: &[u64; 1], k: u32) -> u32 {
+        let v16: u64 = s[0u64 as usize] & 31u64;
+        let v17: i64 = (v16 as i64).wrapping_add(0i64);
+        let v18: bool = v17 == 1i64;
+        let v19: bool = !v18;
+        if k == 1u32 {
+            if !v19 {
+                return 1u32;
+            }
+        }
+        return 0u32;
+    }
+
+    #[inline(always)]
+    pub fn build(s: &[u64; 1], t: &mut [u64; 1], k: u32) -> u32 {
+        match k {
+            0u32 => {
+                let v9: u64 = s[0u64 as usize] & 31u64;
+                let v10: i64 = (v9 as i64).wrapping_add(0i64);
+                let v12: i64 = v10.wrapping_add(1i64);
+                let v13: u64 = s[0u64 as usize].wrapping_shr(5u32) & 31u64;
+                let v14: i64 = (v13 as i64).wrapping_add(0i64);
+                let v15: i64 = v14.wrapping_add(1i64);
+                if !(v12 >= 0i64) {
+                    t[0u64 as usize] = 3u64;
+                    return 1u32.wrapping_shl(2u32) | 3u32;
+                }
+                if !(v12 <= 31i64) {
+                    t[0u64 as usize] = 4u64;
+                    return 1u32.wrapping_shl(2u32) | 3u32;
+                }
+                if !(v15 >= 0i64) {
+                    t[0u64 as usize] = 5u64;
+                    return 1u32.wrapping_shl(2u32) | 3u32;
+                }
+                if !(v15 <= 31i64) {
+                    t[0u64 as usize] = 6u64;
+                    return 1u32.wrapping_shl(2u32) | 3u32;
+                }
+                t[0u64 as usize] = (t[0u64 as usize] & 18446744073709551584u64) | ((v12.wrapping_sub(0i64) as u64) & 31u64);
+                t[0u64 as usize] = (t[0u64 as usize] & 18446744073709550623u64) | ((v15.wrapping_sub(0i64) as u64) & 31u64).wrapping_shl(5u32);
+                if !view_ok(&*t) {
+                    t[0u64 as usize] = 18446744073709551615u64;
+                    return 1u32.wrapping_shl(2u32) | 3u32;
+                }
+                return 1u32.wrapping_shl(2u32) | 0u32;
+            }
+            _ => {
+                return 3u32;
+            }
+        }
+    }
+
+    pub fn fault(s: &[u64; 1], t: &mut [u64; 1], k: u32) -> u32 {
+        match k {
+            0u32 => {
+                let v9: u64 = s[0u64 as usize] & 31u64;
+                let v10: i64 = (v9 as i64).wrapping_add(0i64);
+                let v12: i64 = v10.wrapping_add(1i64);
+                let v13: u64 = s[0u64 as usize].wrapping_shr(5u32) & 31u64;
+                let v14: i64 = (v13 as i64).wrapping_add(0i64);
+                let v15: i64 = v14.wrapping_add(1i64);
+                if !(v12 >= 0i64) {
+                    return 1u32;
+                }
+                if !(v12 <= 31i64) {
+                    return 1u32;
+                }
+                if !(v15 >= 0i64) {
+                    return 1u32;
+                }
+                if !(v15 <= 31i64) {
+                    return 1u32;
+                }
+                return 1u32;
+            }
+            _ => {
+                return 1u32;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn successors<S: Sink>(s: &[u64; 1], ws_sink: &mut S) -> u32 {
+        let mask: [u64; 1] = enabled(s);
+        let mut count: u32 = 0u32;
+        let mut k_cur: u32 = 0u32;
+        let k_end: u32 = 1u32;
+        while k_cur < k_end {
+            let k: u32 = k_cur;
+            k_cur = k_cur.wrapping_add(1u32);
+            if !((mask[(k.wrapping_shr(6u32) as u64) as usize] & 1u64.wrapping_shl(k & 63u32)) != 0u64) {
+                continue;
+            }
+            let mut t: [u64; 1] = *s;
+            let r: u32 = build(s, &mut t, k);
+            if (r & 3u32) != 2u32 {
+                let abi_a: u32 = count;
+                let abi_b: u32 = if r.wrapping_shr(2u32) == 0u32 { 1u32 } else { r.wrapping_shr(2u32) };
+                count = if abi_b > 4294967295u32.wrapping_sub(abi_a) { 4294967295u32 } else { abi_a.wrapping_add(abi_b) };
+                let mut copy_cur: u32 = 0u32;
+                let copy_end: u32 = if r.wrapping_shr(2u32) == 0u32 { 1u32 } else { r.wrapping_shr(2u32) };
+                while copy_cur < copy_end {
+                    let copy: u32 = copy_cur;
+                    copy_cur = copy_cur.wrapping_add(1u32);
+                    ws_sink.generated();
+                    if (r & 3u32) == 0u32 {
+                        ws_sink.emit(&{ t });
+                    }
+                    if (r & 3u32) == 3u32 {
+                        ws_sink.overflow();
+                    }
+                }
+                let fork: bool = (r.wrapping_shr(2u32) == 0u32) && ((r & 3u32) != 3u32);
+                if fork {
+                    ws_sink.overflow();
+                }
+            }
+        }
+        return count;
+    }
+
+    #[inline(always)]
+    pub fn fingerprint(s: &[u64; 1]) -> u64 {
+        let v0: u64 = s[0u64 as usize] & 31u64;
+        let v1: i64 = (v0 as i64).wrapping_add(0i64);
+        let v3: bool = v1 == 2i64;
+        let v4: i64 = if v3 { 20i64 } else { 30i64 };
+        let v5: bool = v1 == 1i64;
+        let v6: i64 = if v5 { 10i64 } else { v4 };
+        let v7: bool = v1 == 0i64;
+        let v8: i64 = if v7 { 0i64 } else { v6 };
+        let mut view: [u64; 1] = [0u64; 1];
+        view[0u64 as usize] = (view[0u64 as usize] & 18446744073709551584u64) | ((v8.wrapping_sub(0i64) as u64) & 31u64);
+        let mut hash: u64 = 11400714819323198485u64;
+        hash = hash ^ view[0u64 as usize];
+        hash = (hash ^ hash.wrapping_shr(30u32)).wrapping_mul(13787848793156543929u64);
+        hash = (hash ^ hash.wrapping_shr(27u32)).wrapping_mul(10723151780598845931u64);
+        hash = hash ^ hash.wrapping_shr(31u32);
+        return hash;
+    }
+
+    #[inline(always)]
+    pub fn fingerprint_hi(s: &[u64; 1]) -> u64 {
+        let v0: u64 = s[0u64 as usize] & 31u64;
+        let v1: i64 = (v0 as i64).wrapping_add(0i64);
+        let v3: bool = v1 == 2i64;
+        let v4: i64 = if v3 { 20i64 } else { 30i64 };
+        let v5: bool = v1 == 1i64;
+        let v6: i64 = if v5 { 10i64 } else { v4 };
+        let v7: bool = v1 == 0i64;
+        let v8: i64 = if v7 { 0i64 } else { v6 };
+        let mut view: [u64; 1] = [0u64; 1];
+        view[0u64 as usize] = (view[0u64 as usize] & 18446744073709551584u64) | ((v8.wrapping_sub(0i64) as u64) & 31u64);
+        let mut hash: u64 = 7640891576956012809u64;
+        hash = hash ^ view[0u64 as usize];
+        hash = (hash ^ hash.wrapping_shr(33u32)).wrapping_mul(18397679294719823053u64);
+        hash = (hash ^ hash.wrapping_shr(33u32)).wrapping_mul(14181476777654086739u64);
+        hash = hash ^ hash.wrapping_shr(33u32);
+        if hash == 0u64 {
+            return 1u64;
+        }
+        return hash;
+    }
+
+    pub fn traced_successors<S: TraceSink>(s: &[u64; 1], ws_sink: &mut S) -> u32 {
+        let mut n: u32 = 0u32;
+        let m: [u64; 1] = enabled(s);
+        let mut w: u64 = 0u64;
+        while w < 1u64 {
+            let mut b: u64 = m[w as usize];
+            while b != 0u64 {
+                let k: u32 = (w as u32).wrapping_mul(64u32).wrapping_add(b.trailing_zeros());
+                b = b & b.wrapping_sub(1u64);
+                let from: [u64; 1] = [0u64; 1];
+                let mut t: [u64; 1] = *s;
+                let r: u32 = build(s, &mut t, k);
+                let c: u32 = r & 3u32;
+                let mut j: u32 = r.wrapping_shr(2u32);
+                let wide: bool = (c != 2u32) && (j == 0u32);
+                if wide {
+                    j = 1u32;
+                }
+                if c != 2u32 {
+                    n = if n > 4294967295u32.wrapping_sub(j) { 4294967295u32 } else { n.wrapping_add(j) };
+                }
+                if c == 0u32 {
+                    if { let ev0: u32 = k; let ev1: u32 = j; let ev2: [u64; 1] = t; ws_sink.trace_kept(ev0, ev1, &ev2) } {
+                        return n;
+                    }
+                }
+                if (c == 3u32) || wide {
+                    if { let ev3: u32 = k; let ev4: u64 = if c == 3u32 { t[0u64 as usize] } else { 18446744073709551613u64 }; let ev5: bool = c == 3u32; let ev6: [u64; 1] = from; ws_sink.trace_overflow(ev3, ev4, ev5, &ev6) } {
+                        return n;
+                    }
+                }
+            }
+            w = w.wrapping_add(1u64);
+        }
+        return n;
+    }
+
+    pub fn traced_builds<S: TraceSink>(s: &[u64; 1], ws_sink: &mut S) -> u32 {
+        let mut n: u32 = 0u32;
+        let m: [u64; 1] = enabled(s);
+        let mut w: u64 = 0u64;
+        while w < 1u64 {
+            let mut b: u64 = m[w as usize];
+            while b != 0u64 {
+                let k: u32 = (w as u32).wrapping_mul(64u32).wrapping_add(b.trailing_zeros());
+                b = b & b.wrapping_sub(1u64);
+                let from: [u64; 1] = [0u64; 1];
+                let mut t: [u64; 1] = *s;
+                let r: u32 = build(s, &mut t, k);
+                let c: u32 = r & 3u32;
+                let mut j: u32 = r.wrapping_shr(2u32);
+                let wide: bool = (c != 2u32) && (j == 0u32);
+                if wide {
+                    j = 1u32;
+                }
+                if c != 2u32 {
+                    n = if n > 4294967295u32.wrapping_sub(j) { 4294967295u32 } else { n.wrapping_add(j) };
+                }
+                if c == 0u32 {
+                    if { let ev0: u32 = k; let ev1: u32 = j; let ev2: [u64; 1] = t; ws_sink.trace_kept(ev0, ev1, &ev2) } {
+                        return n;
+                    }
+                }
+                if (c == 3u32) || wide {
+                    if { let ev3: u32 = k; let ev4: u64 = if c == 3u32 { t[0u64 as usize] } else { 18446744073709551613u64 }; let ev5: bool = c == 3u32; let ev6: [u64; 1] = from; ws_sink.trace_overflow(ev3, ev4, ev5, &ev6) } {
+                        return n;
+                    }
+                }
+            }
+            w = w.wrapping_add(1u64);
+        }
+        return n;
+    }
+
+    pub fn trace_fault(s: &[u64; 1], k: u32, from: &[u64; 1]) -> u32 {
+        let mut t: [u64; 1] = *s;
+        return fault(s, &mut t, k);
+    }
+
+}
+
+pub use lir::*;
 
 /// The cfg's constants are compiled in
 #[derive(Clone, Copy)]
 pub struct Params;
 
-/// Receives what the next-state relation produces from one state
-pub trait Sink {
-    /// One successor produced by Next, before the state constraint
-    fn generated(&mut self);
-    /// A successor that satisfies the CONSTRAINT
-    fn emit(&mut self, s: &State);
-    /// A value left the range its encoding holds
-    fn overflow(&mut self);
-    /// Whether `successors` runs the checks TLC still makes on a successor CONSTRAINT or
-    /// ACTION_CONSTRAINT prunes, and reports their failures to `pruned`
-    const PRUNED: bool;
-    /// A successor CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes on
-    /// it, with the code `pruned` gives; called once for each time the successor is generated
-    fn pruned(&mut self, code: u32);
-}
-
-const BUILT: u32 = 0;
-const CONSTRAINED: u32 = 1;
-const DISABLED: u32 = 2;
-const OVERFLOW: u32 = 3;
-/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
-/// 0 for an error TLC raises
-#[allow(dead_code)]
-const NO_SITE: u64 = u64::MAX;
-/// The site `trace::overflows` names for a pruned successor whose sequence its slot cut
-/// short, which no entry of the generator's `site:` table names; the host's TRUNCATED_SITE
-#[allow(dead_code)]
-const TRUNCATED_SITE: u64 = u64::MAX - 1;
-/// The site `trace::overflows` names for a build whose branch count passed MULT_MAX, which
-/// no check failed for, so `t[0]` holds no site; the host's FORK_SITE
-#[allow(dead_code)]
-const FORK_SITE: u64 = u64::MAX - 2;
-
-/// `fault`'s codes: a value outside the state encoding, an error TLC raises, a false Assert
-pub const FAULT_OVERFLOW: u32 = 1;
-pub const FAULT_EVAL: u32 = 2;
-pub const FAULT_ASSERT: u32 = 3;
-/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
-/// so TLC counts that successor as generated and its trace ends there
-pub const FAULT_CONSTRAINT: u32 = 4;
-/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
-/// built, so TLC counts that successor as generated and its trace ends there
-pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
-/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
-pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
-/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
-/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
-/// identity leaves exactly this line out, so a model that never sets it keeps its identity
-#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
-#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;
-#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;
-
-/// Reads one state from `W` consecutive words
-///
-/// # Safety
-/// `p` must point to `W` readable words
+/// Every successor of `s` that Next builds, emitted to `sink`; the copies TLC counts generated
 #[inline(always)]
-pub unsafe fn load(p: *const u64) -> State {
-    unsafe { [*p.add(0)] }
+pub fn successors<S: Sink>(s: &State, _: &Params, sink: &mut S) -> u32 {
+    lir::successors(s, sink)
 }
 
-/// Writes one state to `W` consecutive words
-///
-/// # Safety
-/// `p` must point to `W` writable words
+/// `successors`: the model has one copy of its slots, which `--inline` runs too
 #[inline(always)]
-pub unsafe fn store(p: *mut u64, s: &State) {
-    unsafe {
-        *p.add(0) = s[0];
-    }
+pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
+    successors(s, p, sink)
 }
 
+/// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
+/// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set when a
+/// check its evaluation raised failed
+#[inline(always)]
+pub fn invariants_hold(s: &State, _: &Params) -> u32 {
+    lir::invariants_hold(s)
+}
+
+/// Invariant `k` (1-based) alone: 0 when it holds, else its code as `invariants_hold` gives it
+pub fn invariant_failed(s: &State, _: &Params, k: u32) -> u32 {
+    lir::invariant_failed(s, k)
+}
+
+/// TLC's error the branch of Init after the last of `INIT` raises, or empty where none does
+pub const INIT_EVAL_ERROR: &str = "";
+/// The cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order `invariants_hold` checks them
+pub const INVARIANT_NAMES: &[&str] = &["Inv"];
+/// The state variables, in the order `trace::var` numbers them
+pub const VAR_NAMES: &[&str] = &["x", "steps"];
+/// The TLC action each slot belongs to, which a counterexample prints as its operator
+pub const SLOT_NAMES: &[&str] = &["Next"];
+/// Ordered TLC action index of each slot
+pub const TLC_ACTION_IDS: &[u32] = &[0];
+/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code each
+pub const INIT_PRUNED: &[u32] = &[];
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry; empty when the places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
 /// Init's states that satisfy the CONSTRAINT
 pub const INIT: [State; 1] = [
     [0x1],
 ];
-/// Init's states as TLC counts them generated, before the CONSTRAINT
-pub const INIT_GENERATED: u64 = 2;
-/// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
-/// `INIT`, once `INIT` is checked
-pub const INIT_ERROR: bool = true;
-/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or
-/// empty where none does
-pub const INIT_EVAL_ERROR: &str = "";
-/// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
-pub const VIEW: bool = true;
 
-/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
-/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
-pub const INIT_PRUNED: &[u32] = &[];
+/// The liveness checks: the atoms each state and step is tested against, and the tableaux
+pub mod live {
+    use super::State;
 
-/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
-/// how many initial states Init generated before its state, so the run checks them, and runs
-/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
-/// places are the states' own indices
-pub const INIT_AT: &[u32] = &[];
-
-/// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
-/// `pruned` check or an `INIT_PRUNED` state
-pub const HAS_PRUNED_CHECKS: bool = false;
-
-/// Bit k of word k / 64 set when slot k's guards over the current state hold
-#[inline(always)]
-pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
-    let mut m = [0u64; MASK_WORDS];
-    {
-    // Next
-    let v9: u64 = (s[0] >> 0) & 0x1f;
-    let v10: i64 = ((v9 as i64) + 0);
-    let v11: bool = (v10 < 5i64);
-    m[0] |= (((v11)) as u64) << 0;
-    }
-    m
-}
-
-/// Builds enabled slot `k`'s successor into `t`, a copy of `s`
-#[inline(always)]
-fn build(s: &State, t: &mut State, k: u32) -> u32 {
-    match k {
-        0 => 'b: {
-            let v9: u64 = (s[0] >> 0) & 0x1f;
-            let v10: i64 = ((v9 as i64) + 0);
-            let v12: i64 = v10.wrapping_add(1i64);
-            let v13: u64 = (s[0] >> 5) & 0x1f;
-            let v14: i64 = ((v13 as i64) + 0);
-            let v15: i64 = v14.wrapping_add(1i64);
-            if !((v12 >= 0)) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !((v12 <= 31)) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
-            if !((v15 >= 0)) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
-            if !((v15 <= 31)) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (((v12 - 0) as u64) << 0);
-            t[0] = (t[0] & !0x3e0) | (((v15 - 0) as u64) << 5);
-            if !view_ok(t) { t[0] = NO_SITE; break 'b (1 << 2) | OVERFLOW; }
-            (1 << 2) | BUILT
-        },
-        _ => OVERFLOW,
-    }
-}
-
-/// The `FAULT_*` code of the first check that stops the run as slot `k` builds its successor
-/// from `s`, as `build` does, which reports any of them as OVERFLOW; 0 when none does
-pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
-    match k {
-        0 => 'b: {
-            let v9: u64 = (s[0] >> 0) & 0x1f;
-            let v10: i64 = ((v9 as i64) + 0);
-            let v12: i64 = v10.wrapping_add(1i64);
-            let v13: u64 = (s[0] >> 5) & 0x1f;
-            let v14: i64 = ((v13 as i64) + 0);
-            let v15: i64 = v14.wrapping_add(1i64);
-            if !((v12 >= 0)) { break 'b FAULT_OVERFLOW; }
-            if !((v12 <= 31)) { break 'b FAULT_OVERFLOW; }
-            if !((v15 >= 0)) { break 'b FAULT_OVERFLOW; }
-            if !((v15 <= 31)) { break 'b FAULT_OVERFLOW; }
-            1
-        },
-        _ => FAULT_OVERFLOW,
-    }
-}
-
-/// The code of the first check TLC still makes that fails on the successor slot `k`
-/// builds from `s`, with its cursor at `it`, when CONSTRAINT or ACTION_CONSTRAINT prunes it:
-/// an `invariants_hold` code, `PRUNED_PROPERTY` | 1 + an index into `live::ACTION`, or
-/// `PRUNED_TRUNCATED`; 0 when every check holds
-#[cfg_attr(warpspec_gpu_pruned_checks, inline(always))]
-pub fn pruned(s: &State, k: u32, it: &[u64]) -> u32 {
-    match k {
-        _ => 0,
-    }
-}
-
-/// Every successor of `s`, one per enabled slot, all emitted from one call site;
-/// returns how many were generated (0 is a deadlock)
-#[inline(always)]
-pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
-    let m = enabled(s);
-    let mut n = 0u32;
-    let mut w = 0;
-    while w < MASK_WORDS {
-        let mut b = m[w];
-        while b != 0 {
-            let k = (w as u32) * 64 + b.trailing_zeros();
-            b &= b - 1;
-            let mut t = *s;
-            let r = build(s, &mut t, k);
-            let c = r & 3;
-            if c != DISABLED {
-                let wide = r >> 2 == 0;
-                let mut j = if wide { 1 } else { r >> 2 };
-                // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
-                n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
-                while j > 0 {
-                    j -= 1;
-                    sink.generated();
-                    if c == BUILT {
-                        sink.emit(&t);
-                    } else if c == OVERFLOW {
-                        sink.overflow();
-                    }
-                }
-                if wide && c != OVERFLOW {
-                    sink.overflow();
-                }
-                if S::PRUNED && c == CONSTRAINED {
-                    let code = pruned(s, k, &[]);
-                    let mut j = if wide { 1 } else { r >> 2 };
-                    while code != 0 && j > 0 {
-                        j -= 1;
-                        sink.pruned(code);
-                    }
-                }
-            }
+    /// `hook` on the first `N` words of a buffer the host passes, which holds the module's
+    /// width, through an array of them: a copy in and out, so no length check can panic in a
+    /// kernel
+    #[inline(always)]
+    fn ws_words<const N: usize>(out: &mut [u64], hook: impl FnOnce(&mut [u64; N]) -> u32) -> u32 {
+        let mut words = [0u64; N];
+        for (w, o) in words.iter_mut().zip(out.iter()) {
+            *w = *o;
         }
-        w += 1;
-    }
-    n
-}
-
-/// `successors` with the emit code at every slot, the ablation
-#[inline(always)]
-pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
-    let m = enabled(s);
-    let mut n = 0u32;
-    if (m[0] >> 0) & 1 != 0 {
-        let mut t = *s;
-        let t = &mut t;
-        let r: u32 = 'b: {
-            let v9: u64 = (s[0] >> 0) & 0x1f;
-            let v10: i64 = ((v9 as i64) + 0);
-            let v12: i64 = v10.wrapping_add(1i64);
-            let v13: u64 = (s[0] >> 5) & 0x1f;
-            let v14: i64 = ((v13 as i64) + 0);
-            let v15: i64 = v14.wrapping_add(1i64);
-            if !((v12 >= 0)) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !((v12 <= 31)) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
-            if !((v15 >= 0)) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
-            if !((v15 <= 31)) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (((v12 - 0) as u64) << 0);
-            t[0] = (t[0] & !0x3e0) | (((v15 - 0) as u64) << 5);
-            if !view_ok(t) { t[0] = NO_SITE; break 'b (1 << 2) | OVERFLOW; }
-            (1 << 2) | BUILT
-        };
-        let c = r & 3;
-        if c != DISABLED {
-            let wide = r >> 2 == 0;
-            let mut j = if wide { 1 } else { r >> 2 };
-            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
-            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
-            while j > 0 {
-                j -= 1;
-                sink.generated();
-                if c == BUILT {
-                    sink.emit(t);
-                } else if c == OVERFLOW {
-                    sink.overflow();
-                }
-            }
-            if wide && c != OVERFLOW {
-                sink.overflow();
-            }
+        let r = hook(&mut words);
+        for (o, w) in out.iter_mut().zip(words) {
+            *o = w;
         }
+        r
     }
-    n
-}
 
-/// Whether evaluating the cfg's VIEW on `s` raises no error TLC reports and gives a value its
-/// encoding holds
-#[inline(always)]
-fn view_ok(s: &State) -> bool {
-    let v0: u64 = (s[0] >> 0) & 0x1f;
-    let v1: i64 = ((v0 as i64) + 0);
-    let v2: bool = (v1 <= 3i64);
-    let v3: bool = (v1 == 2i64);
-    let v4: i64 = (if v3 { 20i64 } else { 30i64 });
-    let v5: bool = (v1 == 1i64);
-    let v6: i64 = (if v5 { 10i64 } else { v4 });
-    let v7: bool = (v1 == 0i64);
-    let v8: i64 = (if v7 { 0i64 } else { v6 });
-    (v2 & ((v8 >= 0) & (v8 <= 30)))
-}
-
-/// The cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order `invariants_hold` checks them
-pub const INVARIANT_NAMES: &[&str] = &["Inv"];
-
-/// Set in an `invariants_hold` code when evaluating the invariant raised an error TLC
-/// reports too, such as a failed Assert or a function applied outside its domain
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-/// Set in an `invariants_hold` code when evaluating the invariant gave a value outside the
-/// state encoding
-pub const INV_OVERFLOW: u32 = 1 << 29;
-/// Set in the code of a failed check on a pruned state (`Sink::pruned`, `INIT_PRUNED`) when it
-/// names a PROPERTY conjunct rather than an invariant; then `INV_EVAL_ERROR` marks an error
-/// evaluating it that TLC raises, a false Assert with `INV_OVERFLOW` too, and `INV_OVERFLOW`
-/// alone a value outside the encoding
-pub const PRUNED_PROPERTY: u32 = 1 << 28;
-/// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
-/// its capacity, so no check can run on it: an encoding overflow
-pub const PRUNED_TRUNCATED: u32 = 1 << 27;
-
-/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
-/// raises no error and gives no value outside the encoding
-pub const INV_ONE_CODE: bool = true;
-
-/// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
-/// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set
-/// when a check its evaluation raised failed
-#[inline(always)]
-pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v16: u64 = (s[0] >> 0) & 0x1f;
-    let v17: i64 = ((v16 as i64) + 0);
-    let v18: bool = (v17 == 1i64);
-    let v19: bool = (!v18);
-    if !(v19) {
-        return 1;
+    pub const ON: bool = false;
+    pub const STATE_ATOMS: usize = 0;
+    pub const STEP_ATOMS: usize = 0;
+    pub const ATOM_NAMES: &[&str] = &[];
+    pub const FAIR: &[(bool, u32, u32)] = &[];
+    pub const TABLEAU_ATOMS: &[u32] = &[];
+    pub const INIT: &[(&str, u32)] = &[];
+    pub const ACTION: &[(&str, u32)] = &[];
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[];
+    pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[];
+    pub const SAFETY_SINKS: &[u32] = &[];
+    pub const ACTION_ATOMS: [u32; 0] = [];
+    #[inline(always)]
+    pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
+        0
     }
-    0
-}
-
-/// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
-/// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
-/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
-pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    if k == 1 {
-        return invariants_hold(s, p);
+    #[inline(always)]
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {
+        0
     }
-    0
+    #[inline(always)]
+    pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
+        0
+    }
+    #[inline(always)]
+    pub fn step_fault(s: &State, t: &State) -> u32 {
+        0
+    }
+    #[inline(always)]
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
+        0
+    }
+    #[inline(always)]
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
 }
-
-/// splitmix64's finalizer, a bijection on u64
-#[inline(always)]
-fn fmix(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-/// 64-bit fingerprint of the cfg's VIEW of `s`, packed into words of its own: states with one
-/// view share it, and it is never 0 (0 marks an empty slot)
-#[inline(always)]
-pub fn fingerprint(s: &State) -> u64 {
-    let v0: u64 = (s[0] >> 0) & 0x1f;
-    let v1: i64 = ((v0 as i64) + 0);
-    let v3: bool = (v1 == 2i64);
-    let v4: i64 = (if v3 { 20i64 } else { 30i64 });
-    let v5: bool = (v1 == 1i64);
-    let v6: i64 = (if v5 { 10i64 } else { v4 });
-    let v7: bool = (v1 == 0i64);
-    let v8: i64 = (if v7 { 0i64 } else { v6 });
-    let mut view = [0u64; 1];
-    view[0] |= (((v8 - 0) as u64)) << 0;
-    fmix(0x9e37_79b9_7f4a_7c15 ^ view[0])
-}
-
-/// MurmurHash3's 64-bit finalizer, a bijection on u64 independent of `fmix`
-#[inline(always)]
-fn fmix_hi(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^ (x >> 33)
-}
-
-/// A second 64-bit hash of the words `fingerprint` hashes, independent of it, never 0: with
-/// `fingerprint` the 128-bit fingerprint a `--fp128` run keys its visited set on
-#[inline(always)]
-pub fn fingerprint_hi(s: &State) -> u64 {
-    let v0: u64 = (s[0] >> 0) & 0x1f;
-    let v1: i64 = ((v0 as i64) + 0);
-    let v3: bool = (v1 == 2i64);
-    let v4: i64 = (if v3 { 20i64 } else { 30i64 });
-    let v5: bool = (v1 == 1i64);
-    let v6: i64 = (if v5 { 10i64 } else { v4 });
-    let v7: bool = (v1 == 0i64);
-    let v8: i64 = (if v7 { 0i64 } else { v6 });
-    let mut view = [0u64; 1];
-    view[0] |= (((v8 - 0) as u64)) << 0;
-    let mut h = 0x6a09_e667_f3bc_c909u64;
-    h = fmix_hi(h ^ view[0]);
-    if h == 0 { 1 } else { h }
-}
-
 
 /// State decoding and slot-tagged successors for counterexample traces, compiled for the
 /// host only so the device code is unchanged
 #[cfg(not(target_arch = "nvptx64"))]
 pub mod trace {
-    use super::{State, MASK_WORDS};
+    #[allow(unused_imports)]
+    use super::State;
     use core::fmt::{self, Write};
-
-    /// How deep values nest in this model's states
-    pub const DEPTH: usize = 1;
 
     /// The kind of a compound TLA+ value
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,28 +522,17 @@ pub mod trace {
         fn close(&mut self);
     }
 
-    /// Decodes variable `i` (an index into `VAR_NAMES`) of `s`
-    pub fn var<V: Visit>(s: &State, i: usize, v: &mut V) {
-        match i {
-            0 => { v.int((((s[0] >> 0) & 0x1f)) as i64 + 0); }
-            1 => { v.int((((s[0] >> 5) & 0x1f)) as i64 + 0); }
-            _ => {}
-        }
-    }
-
-
-
     /// Writes a decoded value as TLA+ text, the way TLC prints it
     pub struct Text<'a, W: Write> {
         w: &'a mut W,
-        stack: [(Kind, u32); DEPTH],
-        top: usize,
+        /// Each open compound value's kind and the members written so far
+        stack: Vec<(Kind, u32)>,
         res: fmt::Result,
     }
 
     impl<'a, W: Write> Text<'a, W> {
         pub fn new(w: &'a mut W) -> Self {
-            Text { w, stack: [(Kind::Set, 0); DEPTH], top: 0, res: Ok(()) }
+            Text { w, stack: Vec::new(), res: Ok(()) }
         }
 
         /// The first write error, if any
@@ -500,10 +548,9 @@ pub mod trace {
 
         /// The separator before the next member of the innermost compound value
         fn item(&mut self) {
-            if self.top == 0 {
+            let Some(&(k, n)) = self.stack.last() else {
                 return;
-            }
-            let (k, n) = self.stack[self.top - 1];
+            };
             match k {
                 Kind::Set | Kind::Seq if n > 0 => self.put(", "),
                 Kind::Fun if n % 2 == 1 => self.put(" :> "),
@@ -511,8 +558,10 @@ pub mod trace {
                 _ => {}
             }
             // a record counts its fields as they are named
-            if k != Kind::Rec {
-                self.stack[self.top - 1].1 = n + 1;
+            if k != Kind::Rec
+                && let Some(top) = self.stack.last_mut()
+            {
+                top.1 = n + 1;
             }
         }
     }
@@ -534,21 +583,20 @@ pub mod trace {
             self.item();
             self.put("\"");
             // TLC escapes a string's quotes, backslashes and control characters
-            let mut rest = s;
-            while let Some(i) = rest.find(|c: char| matches!(c, '"' | '\\' | '\n' | '\r' | '\t' | '\x0c')) {
-                self.put(&rest[..i]);
-                let c = rest[i..].chars().next().unwrap_or('"');
-                self.put(match c {
-                    '"' => "\\\"",
-                    '\\' => "\\\\",
-                    '\n' => "\\n",
-                    '\r' => "\\r",
-                    '\t' => "\\t",
-                    _ => "\\f",
-                });
-                rest = &rest[i + 1..];
+            for c in s.chars() {
+                match c {
+                    '"' => self.put("\\\""),
+                    '\\' => self.put("\\\\"),
+                    '\n' => self.put("\\n"),
+                    '\r' => self.put("\\r"),
+                    '\t' => self.put("\\t"),
+                    '\x0c' => self.put("\\f"),
+                    c => {
+                        let mut b = [0u8; 4];
+                        self.put(c.encode_utf8(&mut b));
+                    }
+                }
             }
-            self.put(rest);
             self.put("\"");
         }
 
@@ -565,29 +613,37 @@ pub mod trace {
                 Kind::Rec => "[",
                 Kind::Fun => "(",
             });
-            self.stack[self.top] = (k, 0);
-            self.top += 1;
+            self.stack.push((k, 0));
         }
 
         fn field(&mut self, name: &'static str) {
-            let n = self.stack[self.top - 1].1;
+            let n = self.stack.last().map_or(0, |t| t.1);
             if n > 0 {
                 self.put(", ");
             }
             self.put(name);
             self.put(" |-> ");
-            self.stack[self.top - 1].1 = n + 1;
+            if let Some(top) = self.stack.last_mut() {
+                top.1 = n + 1;
+            }
         }
 
         fn close(&mut self) {
-            self.top -= 1;
-            self.put(match self.stack[self.top].0 {
+            let Some((k, _)) = self.stack.pop() else {
+                return;
+            };
+            self.put(match k {
                 Kind::Set => "}",
                 Kind::Seq => ">>",
                 Kind::Rec => "]",
                 Kind::Fun => ")",
             });
         }
+    }
+
+    /// Decodes variable `i` (an index into `VAR_NAMES`) of `s`
+    pub fn var<V: Visit>(s: &State, i: usize, v: &mut V) {
+        ws_var(s, i, v)
     }
 
     /// Writes variable `i` of `s` as TLA+ text
@@ -597,65 +653,35 @@ pub mod trace {
         t.finish()
     }
 
-    /// Every successor of `s` that Next builds and the CONSTRAINT keeps, each with the slot
-    /// that built it (an index into `SLOT_NAMES`), in the order `successors` emits them and
-    /// as many times
-    pub fn successors<F: FnMut(u32, &State)>(s: &State, mut f: F) {
-        let m = super::enabled(s);
-        let mut w = 0;
-        while w < MASK_WORDS {
-            let mut b = m[w];
-            while b != 0 {
-                let k = (w as u32) * 64 + b.trailing_zeros();
-                b &= b - 1;
-                let mut t = *s;
-                let r = super::build(s, &mut t, k);
-                if r & 3 == super::BUILT {
-                    for _ in 0..(r >> 2).max(1) { f(k, &t); }
-                }
-            }
-            w += 1;
-        }
+    /// The cursor words a trace event carries, as the module's functions take them
+    const FAMW: usize = 1;
+
+    /// Whether the slots build one successor per value a cursor walks
+    const FAMILY: bool = false;
+
+    /// `it` as a cursor of the module's width, zero past its end
+    fn ws_cursor(it: &[u64]) -> [u64; FAMW] {
+        let mut c = [0u64; FAMW];
+        let n = it.len().min(FAMW);
+        c[..n].copy_from_slice(&it[..n]);
+        c
     }
 
-    /// Every successor of `s` that CONSTRAINT or ACTION_CONSTRAINT prunes and that fails a
-    /// check TLC still makes on it: its slot, the failure's code as `Sink::pruned` takes it and
-    /// the cursor its slot started from, in the order `successors` reaches them
-    pub fn pruned<F: FnMut(u32, u32, &[u64])>(s: &State, mut f: F) {
-        let m = super::enabled(s);
-        let mut w = 0;
-        while w < MASK_WORDS {
-            let mut b = m[w];
-            while b != 0 {
-                let k = (w as u32) * 64 + b.trailing_zeros();
-                b &= b - 1;
-                let mut t = *s;
-                let r = super::build(s, &mut t, k);
-                let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &[]) } else { 0 };
-                if code != 0 {
-                    f(k, code, &[]);
-                }
-            }
-            w += 1;
-        }
+    /// The cursor an event names to the host: a family's, none for a model without families
+    fn ws_named(cursor: &[u64]) -> &[u64] {
+        if FAMILY { cursor } else { &[] }
     }
 
-    /// Decodes variable `i` (an index into `VAR_NAMES`) of the successor slot `k` builds from
-    /// `s` with its cursor at `it`, from the values the slot computes before encoding them, so a
+    /// Decodes variable `i` (an index into `VAR_NAMES`) of the successor slot `k` builds from `s`
+    /// with its cursor at `it`, from the values the slot computes before encoding them, so a
     /// successor past a CONSTRAINT bound decodes too
     pub fn pruned_var<V: Visit>(s: &State, k: u32, it: &[u64], i: usize, v: &mut V) {
-        match k {
-
-            _ => {}
-        }
+        ws_pruned::pruned_var(s, k, &ws_cursor(it), i as u64, v)
     }
 
     /// Decodes variable `i` of the initial state at index `j` of `INIT_PRUNED`
     pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) {
-        match (j, i) {
-
-            _ => {}
-        }
+        ws_pruned::init_pruned_var(j, i, v)
     }
 
     /// Writes `pruned_var` as TLA+ text
@@ -672,123 +698,201 @@ pub mod trace {
         t.finish()
     }
 
-    /// Every build whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
-    /// its slot, the `FAULT_*` code of the check that failed, the overflow site it left (0
-    /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
-    /// past MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the
-    /// successor of when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned
-    /// successor whose sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
-    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
-        let m = super::enabled(s);
-        let mut w = 0;
-        while w < MASK_WORDS {
-            let mut b = m[w];
-            while b != 0 {
-                let k = (w as u32) * 64 + b.trailing_zeros();
-                b &= b - 1;
-                let mut t = *s;
-                let r = super::build(s, &mut t, k);
-                if r & 3 == super::OVERFLOW {
-                    let site = t[0];
-                    let mut t = *s;
-                    f(k, super::fault(s, &mut t, k), site, &[]);
-                } else if r & 3 != super::DISABLED && r >> 2 == 0 {
-                    f(k, super::FAULT_OVERFLOW, super::FORK_SITE, &[]);
-                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {
-                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);
-                }
+    /// Calls its closure with each kept successor, once per copy
+    struct WsKept<'f, F>(&'f mut F);
+
+    impl<F: FnMut(u32, &State)> super::TraceSink for WsKept<'_, F> {
+        fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool {
+            for _ in 0..copies {
+                (self.0)(slot, state);
             }
-            w += 1;
+            false
+        }
+
+        fn trace_overflow(&mut self, _: u32, _: u64, _: bool, _: &[u64]) -> bool {
+            false
+        }
+
+        fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
+            false
         }
     }
-}
 
-/// Slot for fingerprint `fp` in a table of `cap` slots (cap <= 2^32)
-#[inline(always)]
-pub fn slot_of(fp: u64, cap: u64) -> u64 {
-    ((fp >> 32) * cap) >> 32
-}
-
-/// The liveness pass: atoms over states and steps, the SPECIFICATION's fairness and a tableau
-/// per check; see gen/src/liveness.rs
-pub mod live {
-    use super::*;
-
-    /// Whether the cfg's PROPERTIES need the liveness pass
-    pub const ON: bool = false;
-    /// State atoms, over one state
-    pub const STATE_ATOMS: usize = 0;
-    /// Step atoms, over a step `s -> t`
-    pub const STEP_ATOMS: usize = 0;
-    /// Labels of the state atoms, then the step atoms
-    pub const ATOM_NAMES: &[&str] = &[];
-
-    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
-    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
-    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
-    /// predicates, then each solution's expansion-time atoms in solution order
-    #[inline(always)]
-    pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
-        0
+    /// Every successor of `s` that Next builds and the CONSTRAINT keeps, each with the slot that
+    /// built it (an index into `SLOT_NAMES`), in the order `successors` emits them and as many
+    /// times
+    pub fn successors<F: FnMut(u32, &State)>(s: &State, mut f: F) {
+        super::traced_builds(s, &mut WsKept(&mut f));
     }
 
-    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
-    /// evaluating no other atom; returns as `state` on a state that is not initial
-    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
-        0
+    /// Calls its closure with each pruned successor that fails a check TLC still makes on it
+    struct WsPruned<'f, F>(&'f mut F);
+
+    impl<F: FnMut(u32, u32, &[u64])> super::TraceSink for WsPruned<'_, F> {
+        fn trace_kept(&mut self, _: u32, _: u32, _: &State) -> bool {
+            false
+        }
+
+        fn trace_overflow(&mut self, _: u32, _: u64, _: bool, _: &[u64]) -> bool {
+            false
+        }
+
+        fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool {
+            (self.0)(slot, code, ws_named(cursor));
+            false
+        }
     }
 
-    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
-    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
-    /// index of the first whose evaluation raised an error, past which none is evaluated
-    pub fn init(s: &State, out: &mut [u64]) -> u32 {
-        0
+    /// Every successor of `s` that CONSTRAINT or ACTION_CONSTRAINT prunes and that fails a check
+    /// TLC still makes on it: its slot, the failure's code as `Sink::pruned` takes it and the
+    /// cursor its slot started from, in the order `successors` reaches them
+    pub fn pruned<F: FnMut(u32, u32, &[u64])>(s: &State, mut f: F) {
+        if false {
+            super::traced_successors(s, &mut WsPruned(&mut f));
+        }
     }
 
-    /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
-    /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
-    /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated; remaining step atoms follow TLC's solution order
-    #[inline(always)]
-    pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
-        0
+    /// Calls its closure with each build that stops the search
+    struct WsOverflows<'a, F> {
+        s: &'a State,
+        cuts: bool,
+        f: &'a mut F,
     }
 
-    /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
-    /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
-    pub fn step_fault(s: &State, t: &State) -> u32 {
-        0
+    impl<F: FnMut(u32, u32, u64, &[u64])> super::TraceSink for WsOverflows<'_, F> {
+        fn trace_kept(&mut self, _: u32, _: u32, _: &State) -> bool {
+            false
+        }
+
+        fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool {
+            // a failed check names its fault; a count past MULT_MAX overflows at FORK_SITE
+            let code = if check {
+                super::trace_fault(self.s, slot, &ws_cursor(cursor))
+            } else {
+                1
+            };
+            (self.f)(slot, code, site, ws_named(cursor));
+            false
+        }
+
+        fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool {
+            if self.cuts && code == 0 {
+                (self.f)(slot, 1, 18446744073709551614, ws_named(cursor));
+            }
+            false
+        }
     }
 
-    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
-    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
-    /// atom on the step `s -> t`; 0 when none does
-    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
-        0
+    /// Every build whose action, from `s`, gives a value outside the state encoding or raises an
+    /// evaluation error, in the order `successors` makes them, a family's copy by copy, with its
+    /// slot, the `FAULT_*` code of the check that failed, the overflow site it left (0 for an
+    /// error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count past
+    /// MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the successor of
+    /// when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned successor whose
+    /// sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
+        let mut sink = WsOverflows { s, cuts, f: &mut f };
+        if cuts && false {
+            super::traced_successors(s, &mut sink);
+        } else {
+            super::traced_builds(s, &mut sink);
+        }
+    }
+    /// Decodes variable `i` (an index into `VAR_NAMES`) of `s`
+    pub fn ws_var<V: Visit>(s: &State, i: usize, v: &mut V) {
+        match i {
+            0 => ws_var0(s, v),
+            1 => ws_var1(s, v),
+            _ => {}
+        }
     }
 
-    /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
-    pub const FAIR: &[(bool, u32, u32)] = &[];
-    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
-    /// generates it rather than on the state its VIEW stands for
-    pub const TABLEAU_ATOMS: &[u32] = &[];
-    /// Property conjuncts checked on the initial states: (property, state atom)
-    pub const INIT: &[(&str, u32)] = &[];
-    /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
-    pub const ACTION: &[(&str, u32)] = &[];
-    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
-    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
-    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
-    /// node an ordered slice of state literals `atom << 1 | positive`
-    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[
-    ];
-    /// The step atoms of `ACTION`, in order
-    pub const ACTION_ATOMS: [u32; 0] = [];
-    /// One tableau per check: the property, its nodes as (initial, literals, successors) with
-    /// a literal `atom << 2 | step << 1 | positive`, and its acceptance sets
-    pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[
-    ];
-    pub const SAFETY_SINKS: &[u32] = &[];
+    /// Bits `off..off + width` of `x`, 0 for an empty field
+    fn ws_bits(x: u128, off: u32, width: u32) -> u128 {
+        if width == 0 {
+            return 0;
+        }
+        let mask = if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+        x.checked_shr(off).unwrap_or(0) & mask
+    }
+
+    /// Bits `off..off + width` of state word `word`
+    fn ws_leaf(s: &State, word: usize, off: u32, width: u32) -> u128 {
+        ws_bits(u128::from(s[word]), off, width)
+    }
+
+    /// Bits `off..off + width` of the words `ws`, low word first, for `width` at most 64; 0 past
+    /// them
+    fn ws_words_bits(ws: &[u64], off: u32, width: u32) -> u128 {
+        let i = (off / 64) as usize;
+        let Some(&lo) = ws.get(i) else { return 0 };
+        let hi = ws.get(i + 1).copied().unwrap_or(0);
+        ws_bits(u128::from(lo) | (u128::from(hi) << 64), off % 64, width.min(64))
+    }
+
+    /// The offset of element `i` of `elem_bits` bits each after a `len_bits` length, saturating
+    fn ws_at(len_bits: u32, elem_bits: u32, i: u32) -> u32 {
+        elem_bits
+            .checked_mul(i)
+            .and_then(|o| o.checked_add(len_bits))
+            .unwrap_or(u32::MAX)
+    }
+
+    /// A sparse set member's packed bits from its order key: each part `(key_off, off, width,
+    /// set)` moves `width` key bits to `off`, a bitset's reversed and complemented
+    fn ws_member_bits(key: &[(u32, u32, u32, bool)], k: u128) -> u128 {
+        key.iter().fold(0, |c, &(key_off, off, width, set)| {
+            let b = ws_bits(k, key_off, width);
+            let b = if set {
+                (!b & ws_bits(u128::MAX, 0, width))
+                    .reverse_bits()
+                    .checked_shr(128 - width)
+                    .unwrap_or(0)
+            } else {
+                b
+            };
+            c | b << off
+        })
+    }
+
+    /// Which of a variable domain's present keys `has` the value keys as a sequence (`Kind::Seq`,
+    /// over the universe positions `pre` of keys 1, 2, ...), a record (`Kind::Rec`, when every
+    /// present key is a name) or `k :> v` pairs, as `warpspec_trace::layout` keys a function
+    fn ws_dom_kind(len: usize, pre: &[usize], names: &[bool], has: &dyn Fn(usize) -> bool) -> Kind {
+        let n = (0..len).filter(|&i| has(i)).count();
+        if n <= pre.len() && pre[..n].iter().all(|&i| has(i)) {
+            Kind::Seq
+        } else if (0..len).filter(|&i| has(i)).all(|i| names[i]) {
+            Kind::Rec
+        } else {
+            Kind::Fun
+        }
+    }
+
+    /// Decodes variable "x"
+    fn ws_var0<V: Visit>(s: &State, v: &mut V) {
+        let r1: u128 = ws_leaf(s, 0, 0, 5);
+        v.int((r1 as u64 as i64).wrapping_add(0i64));
+    }
+
+    /// Decodes variable "steps"
+    fn ws_var1<V: Visit>(s: &State, v: &mut V) {
+        let r2: u128 = ws_leaf(s, 0, 5, 5);
+        v.int((r2 as u64 as i64).wrapping_add(0i64));
+    }
+
+
+    /// The module's decoders of pruned successors
+    mod ws_pruned {
+        use super::{Kind, Visit};
+        use super::super::*;
+
+        pub fn pruned_var<V: Visit>(s: &State, k: u32, it: &[u64; 1], i: u64, v: &mut V) {}
+
+        pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) {}
+    }
 }

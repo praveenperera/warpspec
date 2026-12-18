@@ -1,6 +1,6 @@
 //! Shared TLA+ semantic core for `warpspec`:
 //!
-//! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `NameOrder`, `TlcNameOrder`,
+//! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `TlcNameOrder`,
 //!   `Atom`, `Interner`, `model_type`).
 //! - [`overrides`]: Java operator identities, effects and binding precedence
 //! - [`shadow`]: module ownership and built-in identity checks (`same_module_text`, `STANDARD`,
@@ -11,26 +11,43 @@
 //! - [`liveness`]: TLC property classification, specification assumptions and setup order.
 //! - [`level`]: the level of an expression under SANY's rules or TLC's bound
 //!   (`LevelSemantics`), one walk every engine shares.
-//! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
+//! - [`binding`]: what the cfg binds each declaration and body to, in TLC's order and with
+//!   TLC's errors (`SpecProcessor::plan`, `BindingPlan`), which every engine reads.
+//! - [`hir`]: the resolved program every engine reads (`Expr`, `ExprId`, `OpId`, `BuiltinId`),
+//!   with no evaluated value and no cache in it.
+//! - [`resolve`]: binds the lowered tree's names into [`hir`] once, when the spec loads.
+//! - [`plan`]: the resolved program and the cfg parts a check evaluates against it
+//!   (`ResolvedProgram`, `CheckPlan`), with TLC's startup order (`StartupOrder`).
+//! - [`scoped`]: the cfg's module-scoped replacements (`X <-[M] Y`) applied once to the lowered
+//!   modules, for every engine.
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
 
 pub mod actions;
+pub mod binding;
 pub mod cfg;
 pub mod evaluation;
+pub mod hir;
 pub mod jvm;
 pub mod let_instance;
 pub mod level;
 pub mod liveness;
 pub mod order;
 pub mod overrides;
+pub mod plan;
+pub mod resolve;
+pub mod scoped;
 pub mod scopes;
 pub mod shadow;
-pub mod spec_processor;
+pub mod startup;
 
 pub use actions::{
     Action, ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden,
     Refusal, SplitError, Step, Stop, Thrown, Written,
+};
+pub use binding::{
+    Binding, BindingPlan, OverrideEntry, OverrideKind, PlanError, ResolvedOverride, SanyTables,
+    SpecProcessor,
 };
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
 pub use jvm::{
@@ -38,12 +55,10 @@ pub use jvm::{
     is_jvm_owned_property,
 };
 pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
-pub use order::{
-    Atom, Interner, MadeAt, NameOrder, NameRanks, TlcNameOrder, model_type, name_cmp, sort_fields,
-};
+pub use order::{Atom, Interner, MadeAt, NameRanks, TlcNameOrder, model_type};
 pub use scopes::{DeclId, ModuleId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
     JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_te_spec_file,
     same_module_text, shadowed_tlc_trace, user_module_override,
 };
-pub use spec_processor::{OverrideEntry, OverrideKind, ResolvedOverride, SpecProcessor};
+pub use startup::{CanonStartup, CheckerOptions, CompilerInput, StartupOutput, StartupRegister};

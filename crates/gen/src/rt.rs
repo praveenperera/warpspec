@@ -16,9 +16,11 @@
 //! print's text is TLC's one-line form of the value, passed as bytes, with the integers left
 //! to the runtime; the runtime wraps it at 80 columns as TLC does
 
+use crate::plan::Shape;
 use crate::stage::BindTy;
 use crate::stage::Root;
 use crate::stage::{StageExpr, expr::RuntimeOp};
+use crate::univ::Staged;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -28,9 +30,9 @@ use warpspec_lir::ir::HostFn;
 use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
-use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, NextLevel, TlcOrder, V};
+use crate::stage::{Cx, Env, Gen, Kind, NextLevel, V};
 use crate::ty::Ty;
+use crate::univ::{R, Univ, Value, eval_error};
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,8 +219,8 @@ pub struct Runtime {
 
 impl Runtime {
     /// Sets register `i` to `v` before Init, as an ASSUME's `TLCSet` leaves it
-    pub fn seed(&self, i: i64, v: &CV) {
-        let CV::Int(n) = v else {
+    pub fn seed(&self, i: i64, v: &Value) {
+        let Value::Int(n) = v else {
             self.opaque.borrow_mut().insert(i, tlc_text(v));
             return;
         };
@@ -451,11 +453,14 @@ enum Key {
     Reg(i64),
     /// A key evaluated to a constant that names no register or counter, such as `"config"`
     /// or one TLC refuses, which the builtins answer without evaluating it again
-    Const(CV),
+    Const(Value),
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
-    Gen<'a, B, C>
+impl<
+    'a,
+    B: crate::const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
+> Gen<'a, B, C>
 {
     /// `TLCGet`, `TLCSet`, `Print` and `PrintT` where TLC evaluates them for a state, or
     /// `None` to leave the call to the rest of the evaluator
@@ -472,7 +477,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     NextLevel::Past(p) => l + p,
                     NextLevel::Fixed(f) => f,
                 };
-                return Some(Ok(V::C(CV::Int(level))));
+                return Some(Ok(V::C(Value::Int(level))));
             }
             return None;
         }
@@ -498,7 +503,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             ("TLCSet", [Ast::Str(_), _]) => None,
             ("TLCSet", [k, v]) => {
                 let i = match self.ev(cx, env, k) {
-                    Ok(V::C(CV::Int(i))) => i,
+                    Ok(V::C(Value::Int(i))) => i,
                     Ok(V::C(_)) => return None,
                     Ok(v) => {
                         return Some(Err(format!(
@@ -510,23 +515,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 };
                 Some(self.reg_set(cx, env, i, v))
             }
-            ("PrintT", [x]) => Some((|| {
-                let x = self.ev(cx, env, x)?;
+            ("PrintT", [x_ast]) => Some((|| {
+                let x = self.ev(cx, env, x_ast)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 self.record_print_norm(cx, &x, &x_orig)?;
-                self.print(cx, "PrintT", &[x])?;
-                Ok(V::C(CV::Bool(true)))
+                self.print(cx, env, "PrintT", &[(x_ast, x)])?;
+                Ok(V::C(Value::Bool(true)))
             })()),
-            ("Print", [o, x]) => Some((|| {
-                let o = self.ev(cx, env, o)?;
+            ("Print", [o_ast, x_ast]) => Some((|| {
+                let o = self.ev(cx, env, o_ast)?;
                 let o_orig = std::mem::take(&mut cx.fn_origins);
-                let x = self.ev(cx, env, x)?;
+                let x = self.ev(cx, env, x_ast)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 let x_lazy = cx.lazy_dom.take();
                 // TLC evaluates both arguments before `Print` formats the first, so the
                 // second sees a function the first holds as it was
                 self.record_print_norm(cx, &o, &o_orig)?;
-                self.print(cx, "Print", &[o, x.clone()])?;
+                self.record_print_norm(cx, &x, &x_orig)?;
+                self.print(cx, env, "Print", &[(o_ast, o), (x_ast, x.clone())])?;
                 cx.fn_origins = x_orig;
                 cx.lazy_dom = x_lazy;
                 Ok(x)
@@ -547,9 +553,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Ast::Str(s) => named(s),
             Ast::Num(i) => Some(Key::Reg(*i)),
             _ => match self.ev(cx, env, k)? {
-                V::C(CV::Int(i)) => Some(Key::Reg(i)),
+                V::C(Value::Int(i)) => Some(Key::Reg(i)),
                 V::C(c) => match &c {
-                    CV::Str(s) => named(s),
+                    Value::Str(s) => named(s),
                     _ => None,
                 }
                 .or(Some(Key::Const(c))),
@@ -571,7 +577,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// `TLCGet` of the constant `c` its argument evaluated to, which the TLC module's builtins
     /// answer: evaluating the argument again would run its effects, such as a `Print`, twice
-    fn const_get(&self, cx: &mut Cx, c: CV) -> R<V> {
+    fn const_get(&self, cx: &mut Cx, c: Value) -> R<V> {
         // a string or a value TLC refuses holds no function the result could share
         cx.fn_origins = Default::default();
         let args = [c];
@@ -602,17 +608,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let past = match cx.when {
             When::Next if cx.primed => match cx.step_levels.next {
                 NextLevel::Past(p) => Some(p),
-                NextLevel::Fixed(f) => return Ok(V::C(CV::Int(f))),
+                NextLevel::Fixed(f) => return Ok(V::C(Value::Int(f))),
             },
             When::Next => Some(cx.step_levels.now),
             _ => None,
         };
         if let Some(l) = cx.level {
-            return Ok(V::C(CV::Int(l + past.unwrap_or(0))));
+            return Ok(V::C(Value::Int(l + past.unwrap_or(0))));
         }
         Ok(match cx.when {
-            When::Init => V::C(CV::Int(0)),
-            When::InitState => V::C(CV::Int(1)),
+            When::Init => V::C(Value::Int(0)),
+            When::InitState => V::C(Value::Int(1)),
             // `TLCGet("level")'` is the level of the successor, as TLC evaluates it there
             When::Next => {
                 self.rt.note("TLCGet(\"level\")");
@@ -664,7 +670,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         if !cx.when.runs() {
             return match self.rt.regs.borrow().get(&i) {
-                Some(&v) => Ok(V::C(CV::Int(v))),
+                Some(&v) => Ok(V::C(Value::Int(v))),
                 // TLC's TLCGet override re-raises its EvalException as a runtime exception
                 None => Err(eval_error(format!("TLCGet({i}) was undefined."))),
             };
@@ -694,9 +700,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             // TLCSet's override raises TLCGetSet's EvalException as is, a module's error
             if cx.when.runs() {
                 self.check(cx, false.into(), Kind::Error(crate::stage::Raise::Module));
-                return Ok(V::C(CV::Bool(true)));
+                return Ok(V::C(Value::Bool(true)));
             }
-            return Err(crate::cv::module_error(format!(
+            return Err(crate::univ::module_error(format!(
                 "The first argument of TLCSet should be a nonnegative integer, but instead it is:\n{i}"
             )));
         }
@@ -707,7 +713,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         self.rt.note("TLCSet");
         self.rt.writes.set(true);
         if !cx.when.runs() {
-            let V::C(CV::Int(v)) = x else {
+            let V::C(Value::Int(v)) = x else {
                 return Err(
                     format!("TLCSet({i}, {x:?}): only integer registers are supported").into(),
                 );
@@ -720,10 +726,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     what: StartKind::Set(i, v),
                 });
             }
-            return Ok(V::C(CV::Bool(true)));
+            return Ok(V::C(Value::Bool(true)));
         }
         let code = match &x {
-            V::C(CV::Int(v)) => Root::i64(v),
+            V::C(Value::Int(v)) => Root::i64(v),
             V::I(c) => c.clone(),
             _ => {
                 return Err(
@@ -740,12 +746,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             );
             Effects::push_run(cx, t.to_string());
         }
-        Ok(V::C(CV::Bool(true)))
+        Ok(V::C(Value::Bool(true)))
     }
 
     /// `Print` (two values) or `PrintT` (one)
-    fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
+    fn print(&self, cx: &mut Cx, env: &Env<'a>, op: &str, vals: &[(&'a Ast, V)]) -> R<()> {
         self.volatile();
+        // the effect guard includes all preceding checks. Both values must
+        // format successfully before PrBegin can start a line
+        for (_, v) in vals {
+            self.check_print(cx, v)?;
+        }
         if cx.mute_prints {
             if cx.live {
                 return Err(
@@ -757,58 +768,65 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 return Ok(());
             };
             let mut o = Out {
+                op,
                 tok: Root::u64(0),
                 text: String::new(),
                 on: true.into(),
                 muted: true,
+                interval_free: false,
             };
-            for v in vals {
+            for (_, v) in vals {
                 self.print_value(cx, &mut o, &on, v)?;
             }
             return Ok(());
         }
         self.rt.note(op);
         if !cx.when.runs() {
+            if cx.always_raises().is_some() || !self.fires_now(cx)? {
+                return Ok(());
+            }
             let mut parts = Vec::new();
-            for v in vals {
-                match v {
-                    V::C(c) => parts.push(tlc_text(c)),
-                    _ => {
+            for (ast, v) in vals {
+                match self.const_for_format(v) {
+                    Some(c) => {
+                        let c = self.resolve_int_set_format(Some(cx), env, ast, &c, op)?;
+                        parts.push(self.read_builtins(|b| b.normalized_string(&c))?);
+                    }
+                    None => {
                         return Err(
                             format!("{op} of a value known only at run time in Init").into()
                         );
                     }
                 }
             }
-            if self.fires_now(cx)? {
-                let id = self.rt.next_fx();
-                cx.effects.push_start(Start {
-                    id,
-                    what: StartKind::Print(parts),
-                });
-            }
+            let id = self.rt.next_fx();
+            cx.effects.push_start(Start {
+                id,
+                what: StartKind::Print(parts),
+            });
             return Ok(());
         }
-        // a print the search runs, whose place among the successors' checks is TLC's only
-        // while one worker checks each as Next generates it
-        self.rt.prints.set(true);
         let Some(on) = self.effect_guard(cx)? else {
             return Ok(());
         };
+        // only reachable prints constrain the order of successor checks
+        self.rt.prints.set(true);
         let fx = self.effect_id(cx);
         let tok = self.host(cx, HostFn::PrBegin, [on.into(), fx]);
         let mut o = Out {
+            op,
             tok,
             text: String::new(),
             on: true.into(),
             muted: false,
+            interval_free: false,
         };
-        for (i, v) in vals.iter().enumerate() {
+        for (i, (ast, v)) in vals.iter().enumerate() {
             if i > 0 {
                 self.flush(cx, &mut o);
                 o.tok = self.host(cx, HostFn::PrNext, [o.tok.into(), StageExpr::from(true)]);
             }
-            self.print_value(cx, &mut o, &true.into(), v)?;
+            self.print_root_value(cx, env, &mut o, &true.into(), ast, v)?;
         }
         self.flush(cx, &mut o);
         let end = self.host(cx, HostFn::PrEnd, [o.tok.into(), StageExpr::from(true)]);
@@ -930,7 +948,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// Appends `s` to the print, printed where `on` holds
-    fn put(&self, cx: &mut Cx, o: &mut Out, on: &Root, s: &str) {
+    fn put(&self, cx: &mut Cx, o: &mut Out<'_>, on: &Root, s: &str) {
         if o.muted || s.is_empty() {
             return;
         }
@@ -942,7 +960,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// Passes the text gathered so far to the runtime, eight bytes a call
-    fn flush(&self, cx: &mut Cx, o: &mut Out) {
+    fn flush(&self, cx: &mut Cx, o: &mut Out<'_>) {
         if o.muted {
             o.text.clear();
             return;
@@ -978,10 +996,144 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         )
     }
 
-    /// Appends value `v` as TLC prints it, where `on` holds
-    fn print_value(&self, cx: &mut Cx, o: &mut Out, on: &Root, v: &V) -> R<()> {
+    // a failing alternative is excluded by check_print at run time. It
+    // must not prevent other alternatives from producing their own text
+    fn print_constant(&self, cx: &mut Cx, o: &mut Out<'_>, on: &Root, c: &Value) -> R<()> {
+        if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
+            if !o.muted && !o.interval_free {
+                crate::stage::check_constant_int_set_format(c, o.op)?;
+            }
+            let text = self.read_builtins(|b| b.normalized_string(c))?;
+            self.put(cx, o, on, &text);
+        }
+        Ok(())
+    }
+
+    /// Appends a top-level printed argument `v` whose source expression is `ast`: proven
+    /// intervals format as `a..b`, proven listed sets format as `{...}`, and unproved integer
+    /// sets are refused cleanly
+    fn print_root_value(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        o: &mut Out<'_>,
+        on: &Root,
+        ast: &'a Ast,
+        v: &V,
+    ) -> R<()> {
+        let prev_free = o.interval_free;
+        if !prev_free && self.expr_free_of_intervals(env, ast) {
+            o.interval_free = true;
+        }
+        let res = self.print_root_value_inner(cx, env, o, on, ast, v);
+        o.interval_free = prev_free;
+        res
+    }
+
+    fn print_root_value_inner(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        o: &mut Out<'_>,
+        on: &Root,
+        ast: &'a Ast,
+        v: &V,
+    ) -> R<()> {
         match v {
-            V::C(c) => self.put(cx, o, on, &tlc_text(c)),
+            V::C(c) => {
+                if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
+                    let text = if o.muted {
+                        self.read_builtins(|b| b.normalized_string(c))?
+                    } else {
+                        let c = self.resolve_int_set_format(Some(cx), env, ast, c, o.op)?;
+                        self.read_builtins(|b| b.normalized_string(&c))?
+                    };
+                    self.put(cx, o, on, &text);
+                }
+                Ok(())
+            }
+            V::E(u, c) => {
+                if u.list.len() > MAX_LISTED {
+                    return Err(format!(
+                        "printing a value of {} possible values, past the {MAX_LISTED} a print lists",
+                        u.list.len()
+                    )
+                    .into());
+                }
+                if !o.muted {
+                    for (j, x) in u.list.iter().enumerate() {
+                        let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
+                        if !crate::univ::Formatting::Print.raises_core(x, &self.order)? {
+                            let x = self.resolve_int_set_format(Some(cx), env, ast, x, o.op)?;
+                            let text = self.read_builtins(|b| b.normalized_string(&x))?;
+                            self.put(cx, o, &g, &text);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            V::Set(u, ws) => {
+                if !o.muted
+                    && let Some(c) = self.const_bitset(u, ws)
+                {
+                    if !crate::univ::Formatting::Print.raises_core(&c, &self.order)? {
+                        let c = self.resolve_int_set_format(Some(cx), env, ast, &c, o.op)?;
+                        let text = self.read_builtins(|b| b.normalized_string(&c))?;
+                        self.put(cx, o, on, &text);
+                    }
+                    return Ok(());
+                }
+                let rep = self.set_rep_for_format(Some(cx), env, ast);
+                self.print_set(cx, o, on, u, ws, rep)
+            }
+            V::Elems(_) | V::X(_) => {
+                let m = self.materialize(cx, v)?;
+                self.print_root_value(cx, env, o, on, ast, &m)
+            }
+            V::Tup(xs)
+                if let Some((Ast::Tuple(asts), e2)) = self.set_form_env(env, ast)
+                    && xs.len() == asts.len() =>
+            {
+                self.put(cx, o, on, "<<");
+                for (i, (a, x)) in asts.iter().zip(xs.iter()).enumerate() {
+                    if i > 0 {
+                        self.put(cx, o, on, ", ");
+                    }
+                    self.print_root_value(cx, &e2, o, on, a, x)?;
+                }
+                self.put(cx, o, on, ">>");
+                Ok(())
+            }
+            V::Rec(fs)
+                if let Some((Ast::Record(field_asts), e2)) = self.set_form_env(env, ast)
+                    && fs.len() == field_asts.len()
+                    && fs
+                        .iter()
+                        .all(|(k, _)| field_asts.iter().any(|(fk, _)| fk == k)) =>
+            {
+                self.put(cx, o, on, "[");
+                for (i, (k, x)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        self.put(cx, o, on, ", ");
+                    }
+                    let (_, fa) = field_asts
+                        .iter()
+                        .find(|(fk, _)| fk == k)
+                        .expect("matched record field");
+                    self.put(cx, o, on, &format!("{k} |-> "));
+                    self.print_root_value(cx, &e2, o, on, fa, x)?;
+                }
+                self.put(cx, o, on, "]");
+                Ok(())
+            }
+            _ => self.print_value(cx, o, on, v),
+        }
+    }
+
+    /// Appends value `v` as TLC prints it, where `on` holds
+    fn print_value(&self, cx: &mut Cx, o: &mut Out<'_>, on: &Root, v: &V) -> R<()> {
+        match v {
+            V::C(c) => self.print_constant(cx, o, on, c)?,
             V::I(c) => {
                 if !o.muted {
                     self.flush(cx, o);
@@ -1010,7 +1162,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 if !o.muted {
                     for (j, x) in u.list.iter().enumerate() {
                         let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
-                        self.put(cx, o, &g, &tlc_text(x));
+                        self.print_constant(cx, o, &g, x)?;
                     }
                 }
             }
@@ -1025,13 +1177,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.put(cx, o, on, ">>");
             }
             V::Rec(fs) => {
-                let kv: Vec<(CV, V)> = fs
+                let kv: Vec<(Value, V)> = fs
                     .iter()
-                    .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
+                    .map(|(n, x)| (self.order.string(n.clone()), x.clone()))
                     .collect();
-                self.print_fun(cx, o, on, &kv)?;
+                self.print_fun(cx, o, on, &kv, Shape::Rec)?;
             }
-            V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
+            V::Fun(kv) => self.print_fun(
+                cx,
+                o,
+                on,
+                kv,
+                Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>()),
+            )?,
             V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
                     return Err(format!("printing a sequence of type {t:?}").into());
@@ -1045,12 +1203,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     if k > 1 {
                         self.put(cx, o, &here, ", ");
                     }
-                    let x = self.seq_at(cx, t, c, &V::C(CV::Int(k as i64)))?;
+                    let x = self.seq_at(cx, t, c, &V::C(Value::Int(k as i64)))?;
                     self.print_value(cx, o, &here, &x)?;
                 }
                 self.put(cx, o, on, ">>");
             }
-            V::Set(u, ws) => self.print_set(cx, o, on, u, ws)?,
+            V::Set(u, ws) => self.print_set(cx, o, on, u, ws, None)?,
             V::Elems(_) | V::X(_) => {
                 let m = self.materialize(cx, v)?;
                 self.print_value(cx, o, on, &m)?;
@@ -1072,19 +1230,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 for (j, shape) in u.list.iter().enumerate() {
                     let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
                     if crate::ty::is_atom_shape(shape) {
-                        self.put(cx, o, &g, &tlc_text(shape));
+                        self.print_constant(cx, o, &g, shape)?;
                         continue;
                     }
-                    let kv: Vec<(CV, V)> = fields
+                    let kv: Vec<(Value, V)> = fields
                         .iter()
                         .filter(|(n, _)| {
-                            CV::Str(n.clone())
-                                .member(shape, &TlcOrder::default())
+                            self.order
+                                .string(n.clone())
+                                .member(shape, &self.order)
                                 .unwrap_or(false)
                         })
-                        .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
+                        .map(|(n, x)| (self.order.string(n.clone()), x.clone()))
                         .collect();
-                    self.print_fun(cx, o, &g, &kv)?;
+                    self.print_fun(cx, o, &g, &kv, Shape::Rec)?;
                 }
             }
         }
@@ -1093,14 +1252,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// Appends a function over constant keys, as TLC prints one: on 1..n (or nothing) as a
     /// sequence, on names as a record, any other as `k :> v` pairs
-    fn print_fun(&self, cx: &mut Cx, o: &mut Out, on: &Root, kv: &[(CV, V)]) -> R<()> {
-        let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-        let (open, close, sep) = match shape(&keys) {
+    fn print_fun(
+        &self,
+        cx: &mut Cx,
+        o: &mut Out<'_>,
+        on: &Root,
+        kv: &[(Value, V)],
+        sh: Shape,
+    ) -> R<()> {
+        let (open, close, sep) = match sh {
             Shape::Seq => ("<<", ">>", ", "),
             Shape::Rec => ("[", "]", ", "),
             Shape::Fun => ("(", ")", " @@ "),
         };
-        let sh = shape(&keys);
         self.put(cx, o, on, open);
         for (i, (k, x)) in kv.iter().enumerate() {
             if i > 0 {
@@ -1108,8 +1272,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             match (sh, k) {
                 (Shape::Seq, _) => {}
-                (Shape::Rec, CV::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
-                _ => self.put(cx, o, on, &format!("{} :> ", tlc_text(k))),
+                (Shape::Rec, Value::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
+                _ => {
+                    if kv.len() == 1 {
+                        if !o.muted && !o.interval_free {
+                            crate::stage::check_constant_int_set_format(k, o.op)?;
+                        }
+                        let text = self.read_builtins(|b| b.singleton_key_string(k))?;
+                        self.put(cx, o, on, &text);
+                    } else {
+                        self.print_constant(cx, o, on, k)?;
+                    }
+                    self.put(cx, o, on, " :> ");
+                }
             }
             self.print_value(cx, o, on, x)?;
         }
@@ -1121,10 +1296,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     fn print_set(
         &self,
         cx: &mut Cx,
-        o: &mut Out,
+        o: &mut Out<'_>,
         on: &Root,
         u: &Rc<Univ>,
         ws: &[(Root, u64)],
+        rep: Option<warpspec_value::kind::SetRep>,
     ) -> R<()> {
         let n = ws
             .iter()
@@ -1138,6 +1314,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         if o.muted {
             return Ok(());
+        }
+        if !o.interval_free {
+            crate::stage::check_runtime_int_set_format(u, rep, o.op)?;
         }
         self.put(cx, o, on, "{");
         // whether a member before this one is present, so this one follows a separator
@@ -1164,7 +1343,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 );
                 self.put(cx, o, &sep, ", ");
             }
-            self.put(cx, o, &here, &tlc_text(x));
+            self.print_constant(cx, o, &here, x)?;
             before = Some(match before {
                 None => here,
                 Some(b) => self.t(
@@ -1234,50 +1413,29 @@ pub fn blockers(ops: &[RtOp], spec: &std::path::Path, backend: &str) -> Vec<Bloc
 
 /// A print being staged: the temp of its last call, and text not yet passed with the
 /// condition it prints under
-struct Out {
+struct Out<'o> {
+    op: &'o str,
     tok: Root,
     text: String,
     on: Root,
     muted: bool,
-}
-
-/// How TLC prints a function
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Seq,
-    Rec,
-    Fun,
-}
-
-fn shape(keys: &[&CV]) -> Shape {
-    if keys
-        .iter()
-        .enumerate()
-        .all(|(i, k)| **k == CV::Int(i as i64 + 1))
-    {
-        Shape::Seq
-    } else if keys
-        .iter()
-        .all(|k| matches!(k, CV::Str(n) if warpspec_intern::is_name(n)))
-    {
-        Shape::Rec
-    } else {
-        Shape::Fun
-    }
+    /// When true, the top-level argument is positively proven never to hold a TLC `IntervalValue`
+    interval_free: bool,
 }
 
 /// Constant `c` on one line, as TLC's `toString` writes it
-pub fn tlc_text(c: &CV) -> String {
+pub fn tlc_text(c: &Value) -> String {
     let mut o = String::new();
     write_tlc(c, &mut o);
     o
 }
 
-fn write_tlc(c: &CV, o: &mut String) {
+fn write_tlc(c: &Value, o: &mut String) {
     match c {
-        CV::Bool(b) => o.push_str(if *b { "TRUE" } else { "FALSE" }),
-        CV::Int(i) => o.push_str(&i.to_string()),
-        CV::Str(s) => {
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Bool(b) => o.push_str(if *b { "TRUE" } else { "FALSE" }),
+        Value::Int(i) => o.push_str(&i.to_string()),
+        Value::Str(s) => {
             o.push('"');
             for ch in s.chars() {
                 match ch {
@@ -1292,8 +1450,8 @@ fn write_tlc(c: &CV, o: &mut String) {
             }
             o.push('"');
         }
-        CV::Model(s) => o.push_str(s),
-        CV::Set(xs) => {
+        Value::Model(s) => o.push_str(s),
+        Value::Set(xs) => {
             o.push('{');
             for (i, x) in xs.iter().enumerate() {
                 if i > 0 {
@@ -1303,10 +1461,14 @@ fn write_tlc(c: &CV, o: &mut String) {
             }
             o.push('}');
         }
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => {
-            let kv = c.graph().unwrap_or_default();
-            let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-            let sh = shape(&keys);
+        Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => {
+            let kv = c.stage_graph().unwrap_or_default();
+            let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
+            let sh = if matches!(c, Value::Rec(_, warpspec_tlc_value::RecordForm::Record)) {
+                Shape::Rec
+            } else {
+                Shape::of(&keys)
+            };
             let (open, close, sep) = match sh {
                 Shape::Seq => ("<<", ">>", ", "),
                 Shape::Rec => ("[", "]", ", "),
@@ -1319,7 +1481,7 @@ fn write_tlc(c: &CV, o: &mut String) {
                 }
                 match (sh, k) {
                     (Shape::Seq, _) => {}
-                    (Shape::Rec, CV::Str(n)) => {
+                    (Shape::Rec, Value::Str(n)) => {
                         o.push_str(n);
                         o.push_str(" |-> ");
                     }
@@ -1332,8 +1494,8 @@ fn write_tlc(c: &CV, o: &mut String) {
             }
             o.push_str(close);
         }
-        CV::Sym(_) => match crate::plan::listed(c) {
-            Some(xs) => write_tlc(&CV::Set(xs), o),
+        Value::Lazy(_) => match crate::plan::listed(c) {
+            Some(xs) => write_tlc(&Value::set_entries(xs), o),
             None => o.push_str(&crate::plan::cv_tla(c)),
         },
     }
@@ -1409,12 +1571,23 @@ mod tests {
 
     #[test]
     fn text_is_tlcs_one_line_form() {
-        let v = CV::Tup(vec![
-            CV::Str("a\"b".into()),
-            CV::Int(-3),
-            CV::set(vec![CV::Int(2), CV::Int(1)]),
-            CV::Rec(vec![("x".into(), CV::Bool(true))]),
-            CV::Fun(vec![(CV::Model("p".into()), CV::Int(1))]),
+        let empty_key = Value::Rec(
+            warpspec_tlc_value::Items::small(vec![(
+                crate::stage::TlcOrder::default().name(String::new()),
+                Value::Int(1),
+            )]),
+            warpspec_tlc_value::RecordForm::Function,
+        );
+        assert_eq!(tlc_text(&empty_key), r#"("" :> 1)"#);
+        let v = Value::tuple_entries(vec![
+            crate::stage::TlcOrder::default().string("a\"b".into()),
+            Value::Int(-3),
+            Value::stage_listed(vec![Value::Int(2), Value::Int(1)]),
+            crate::stage::TlcOrder::default().record(vec![("x".into(), Value::Bool(true))]),
+            Value::function_entries(vec![(
+                crate::stage::TlcOrder::default().model("p".into()),
+                Value::Int(1),
+            )]),
         ]);
         assert_eq!(
             tlc_text(&v),

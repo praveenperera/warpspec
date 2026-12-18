@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
+use warpspec_lir::{GpuModule, ProbeModule, Purpose, VerdictReady, Verified, verify};
 
 use crate::Target;
 use crate::isa::{Body, Class, Function, Inst, It, Kind, Module as Ptx, Reg, Src};
@@ -35,7 +36,17 @@ mod curated;
 #[path = "../../lir/tests/diff_fuzz/random.rs"]
 mod random;
 
-fn models() -> Vec<(String, Module)> {
+/// `m` as the GPU emitters take it
+fn gpu<P: Purpose>(m: &Verified<P>) -> GpuModule<P> {
+    GpuModule::try_from(m.clone()).expect("a GPU module")
+}
+
+/// The probe `m`, which keeps its pruned checks, as a verdict's emitters take it
+fn verdict(m: &ProbeModule) -> GpuModule<VerdictReady> {
+    gpu(&verify(m.clone().into_module()).expect("a verdict module"))
+}
+
+fn models() -> Vec<(String, ProbeModule)> {
     let rs_in = |dir: &Path| -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -67,7 +78,9 @@ fn models() -> Vec<(String, Module)> {
             {
                 warpspec_gen::fixtures::probe(&name)
             } else {
-                warpspec_lir::wire::read_gpu(p).expect("external GPU module")
+                warpspec_lir::wire::read_gpu(p)
+                    .expect("external GPU module")
+                    .into()
             };
             (name, m)
         })
@@ -898,7 +911,7 @@ fn level_kernels_take_their_size_and_deadlock_at_run_time() {
         .into_iter()
         .find(|(n, _)| n == "kvs_small")
         .expect("kvs_small");
-    let text = crate::emit(&m, Target::parse("sm_80").expect("sm_80")).expect("PTX");
+    let text = crate::emit(&verdict(&m), Target::parse("sm_80").expect("sm_80")).expect("PTX");
     for k in ["ws_seed", "ws_expand", "ws_step", "ws_rehash"] {
         assert!(text.contains(&format!(".entry {k}(")), "{k}");
     }
@@ -1006,7 +1019,7 @@ fn targets_parse_to_the_nearest_known_arch() {
 fn wide_integer_models_emit() {
     let m = warpspec_gen::fixtures::module("variant_msgs");
     assert_eq!(m.widest_int(), 128);
-    let ptx = crate::emit(&m, Target::new(89).unwrap()).unwrap();
+    let ptx = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
     assert!(ptx.contains("shl.b64"), "128-bit shifts of both halves");
 }
 
@@ -1380,7 +1393,8 @@ fn liveness_modules_emit_and_assemble() {
             continue;
         }
         if m.meta.symmetry {
-            let e = crate::emit_live(&m, target).expect_err("a SYMMETRY model is refused");
+            let e =
+                crate::emit_live(&verdict(&m), target).expect_err("a SYMMETRY model is refused");
             assert!(e.reason.contains("SYMMETRY"), "{name}: {e}");
             continue;
         }
@@ -1759,21 +1773,17 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
 }
 
+/// The trace kernels walk the model's pruned checks, so a model lowered with them but without
+/// its `pruned` callback never verifies, and so never reaches an emitter
 #[test]
 fn trace_kernels_refuse_a_missing_pruned_callback() {
-    use warpspec_lir::{Dialect, lower_module};
-
-    let mut model = warpspec_gen::fixtures::module("trace_pruned");
+    let mut model = warpspec_gen::fixtures::module("trace_pruned").into_module();
     model.funcs.retain(|f| f.name != "pruned");
-    let expected = "missing pruned successor callback";
-    for dialect in [Dialect::Cuda, Dialect::Msl] {
-        let err = lower_module(model.clone(), "trace_pruned", dialect)
-            .err()
-            .unwrap();
-        assert!(err.reason.contains(expected), "{err}");
-    }
-    let err = crate::emit(&model, Target::new(89).unwrap()).unwrap_err();
-    assert!(err.reason.contains(expected), "{err}");
+    let err = verify(model).unwrap_err();
+    assert!(
+        matches!(&err, warpspec_lir::VerifyError::Malformed { reason, .. } if reason.contains("missing pruned successor callback")),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1990,6 +2000,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         ("QuantSparse", 1, 65),
         ("QuantShapes", 1, 2),
         ("QuantMaps", 1, 2),
+        ("swap_keys", 7, 33),
     ] {
         let m = warpspec_gen::fixtures::module(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {

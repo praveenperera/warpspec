@@ -1,7 +1,7 @@
 //! Resolution of local INSTANCE definitions shared by both CPU front ends
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_syntax::lower::{self, Ast, Def, Instance, Module, children, pinst};
 
@@ -11,7 +11,7 @@ use crate::{DeclId, Node, Scopes, SymKind, shadow};
 #[derive(Default)]
 pub struct LetOverrides {
     targets: HashSet<DeclId>,
-    forwards: BTreeMap<String, Rc<Def>>,
+    forwards: BTreeMap<String, Arc<Def>>,
 }
 
 impl Scopes<'_> {
@@ -118,7 +118,7 @@ impl LetOverrides {
                 let params: Vec<_> = (0..target.params.len())
                     .map(|i| format!("$arg{i}"))
                     .collect();
-                Rc::new(Def {
+                Arc::new(Def {
                     name: format!("$root/{}", r.name),
                     body: if params.is_empty() {
                         Ast::Ident(r.name.clone())
@@ -137,7 +137,7 @@ impl LetOverrides {
             });
             for d in x.defs.iter_mut().filter(|d| d.name == r.def) {
                 let body = lower::rename(&d.body, &r.names, &forward.name)?;
-                *d = Rc::new(Def {
+                *d = Arc::new(Def {
                     name: d.name.clone(),
                     params: d.params.clone(),
                     op_arity: d.op_arity.clone(),

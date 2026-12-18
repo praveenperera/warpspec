@@ -25,20 +25,21 @@
 //! What the stager cannot fold, or a `_format` Java rejects, is no TLC trace: such a state
 //! prints its variables, and the check reports why
 
+use crate::univ::Staged;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value as JsonValue, json};
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
     Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
 };
+use crate::univ::{Lazy, R, Value, eval_error};
 
 /// The ALIAS's error where a check TLC raises fails evaluating it
 const ALIAS_CHECK_FAILS: &str =
@@ -85,15 +86,12 @@ pub struct Alias<'a> {
 /// What one state aliases to
 #[derive(Debug, PartialEq)]
 pub enum Aliased {
-    /// A record's fields, in the order TLC prints them, and the `_format` it gave
-    Fields {
-        fields: Vec<(String, Val)>,
-        format: Option<Val>,
-    },
+    /// All fields in TLC order, including the optional display format
+    Fields { fields: Vec<(String, Val)> },
     /// TLC's evaluation error, which prints the state's variables and the message
     EvalError(String),
     /// A value that is no record, which prints the state's variables
-    NotRecord(CV),
+    NotRecord(Value),
     /// A state the stager cannot fold the ALIAS on, which TLC would evaluate, or whose
     /// `_format` cannot print it; it prints the state's variables, and the check reports why
     Refused(String),
@@ -159,7 +157,7 @@ fn order(v: Val, h: &Hint) -> Val {
 }
 
 /// A value with the field order of the record constructors that built it, which TLC prints,
-/// where a [`CV`]'s record fields are sorted
+/// where a [`Value`]'s record fields are sorted
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Shaped {
     /// A record constructor's fields, in the order written
@@ -168,7 +166,7 @@ pub(crate) enum Shaped {
     Tup(Vec<Shaped>),
     /// Any other value, with what is known of its records' order
     Val {
-        value: CV,
+        value: Value,
         hint: Hint,
         /// Built by a function constructor over a domain that is no interval, which TLC
         /// holds as a function even when the domain is empty, where `<<>>` and a function
@@ -178,7 +176,7 @@ pub(crate) enum Shaped {
 }
 
 impl Shaped {
-    fn plain(value: CV) -> Self {
+    fn plain(value: Value) -> Self {
         Shaped::Val {
             value,
             hint: Hint::None,
@@ -196,10 +194,12 @@ impl Shaped {
         }
     }
 
-    fn cv(&self) -> CV {
+    fn cv(&self, order: &crate::stage::TlcOrder) -> Value {
         match self {
-            Shaped::Rec(fs) => CV::rec(fs.iter().map(|(n, v)| (n.clone(), v.cv())).collect()),
-            Shaped::Tup(xs) => CV::Tup(xs.iter().map(Shaped::cv).collect()),
+            Shaped::Rec(fs) => {
+                order.record(fs.iter().map(|(n, v)| (n.clone(), v.cv(order))).collect())
+            }
+            Shaped::Tup(xs) => Value::tuple_entries(xs.iter().map(|s| s.cv(order)).collect()),
             Shaped::Val { value, .. } => value.clone(),
         }
     }
@@ -218,12 +218,13 @@ impl Shaped {
             Shaped::Rec(fs) => Some(fs.into_iter().map(|(n, v)| (n, v.val())).collect()),
             Shaped::Tup(_) => None,
             Shaped::Val {
-                value: CV::Tup(xs),
+                value: Value::Seq(xs, _),
                 fun: true,
                 ..
             } if xs.is_empty() => Some(Vec::new()),
             v @ Shaped::Val {
-                value: CV::Rec(_), ..
+                value: Value::Rec(_, _) | Value::Fun(_, _),
+                ..
             } => match v.val() {
                 Val::Rec(fs) => Some(fs),
                 // a function on strings that are no names prints as pairs, but is a record
@@ -244,16 +245,12 @@ impl Shaped {
     fn field(&self, f: &str) -> Option<Shaped> {
         match self {
             Shaped::Rec(fs) => fs.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone()),
-            Shaped::Val {
-                value: CV::Rec(fs),
-                hint,
-                ..
-            } => fs.iter().find(|(n, _)| n == f).map(|(_, v)| Shaped::Val {
-                value: v.clone(),
+            Shaped::Val { value, hint, .. } => value.field_of(f).map(|v| Shaped::Val {
+                value: v,
                 hint: hint.field(f),
                 fun: false,
             }),
-            _ => None,
+            Shaped::Tup(_) => None,
         }
     }
 }
@@ -334,8 +331,8 @@ impl<'a> Alias<'a> {
     pub fn eval(
         &self,
         g: &Gen<'a>,
-        cur: &BTreeMap<String, CV>,
-        next: &BTreeMap<String, CV>,
+        cur: &BTreeMap<String, Value>,
+        next: &BTreeMap<String, Value>,
         levels: StepLevel,
     ) -> R<Aliased> {
         if let Some(op) = &self.undefined {
@@ -382,7 +379,7 @@ impl<'a> Alias<'a> {
         let v = match v {
             Ok(v) => v,
             Err(m) => {
-                return match crate::cv::eval_message(&m) {
+                return match crate::univ::eval_message(&m) {
                     Some(m) => Ok(Aliased::EvalError(m.to_string())),
                     None => Err(self.refusal(m.message()).into()),
                 };
@@ -403,20 +400,9 @@ impl<'a> Alias<'a> {
             }
         }
         let Some(fields) = v.clone().fields() else {
-            return Ok(Aliased::NotRecord(v.cv()));
+            return Ok(Aliased::NotRecord(v.cv(&g.order)));
         };
-        let mut format = None;
-        let mut rest = Vec::new();
-        for (n, v) in fields {
-            match n == FORMAT {
-                true => format = Some(v),
-                false => rest.push((n, v)),
-            }
-        }
-        Ok(Aliased::Fields {
-            fields: rest,
-            format,
-        })
+        Ok(Aliased::Fields { fields })
     }
 
     /// The ALIAS on one step as `--eval-alias` reports it: what it aliased to (`kind`), the
@@ -425,11 +411,11 @@ impl<'a> Alias<'a> {
     pub fn step(
         &self,
         g: &Gen<'a>,
-        cur: &BTreeMap<String, CV>,
-        next: &BTreeMap<String, CV>,
+        cur: &BTreeMap<String, Value>,
+        next: &BTreeMap<String, Value>,
         levels: StepLevel,
-        state: &[(String, CV)],
-    ) -> Value {
+        state: &[(String, Value)],
+    ) -> JsonValue {
         let aliased = self
             .eval(g, cur, next, levels)
             .unwrap_or_else(|m| Aliased::Refused(m.message().to_owned()));
@@ -515,7 +501,7 @@ pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str, slot: DefinitionSlot) -> Op
     }
     let done = match (outcome, &v) {
         (Ok(crate::const_eval::Leave::Memoize), Ok(s)) => {
-            g.memo.borrow_mut().insert(n.to_string(), s.cv());
+            g.memo.borrow_mut().insert(n.to_string(), s.cv(&g.order));
             StartupDef::Cached(s.clone())
         }
         (Ok(crate::const_eval::Leave::Retry), _) => StartupDef::Retry,
@@ -538,8 +524,8 @@ fn shaped<'a>(
 ) -> R<Shaped> {
     // `e`'s value, reusing the values `known` holds for the parts this call has already
     // evaluated, so an effectful condition or argument runs once
-    let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<CV> {
-        fold(g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
+    let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<Value> {
+        fold(&g.order, g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
             "its value depends on more than the state's variables and their successors".into()
         })
     };
@@ -552,6 +538,7 @@ fn shaped<'a>(
         Ast::Record(fs) => {
             let mut out = Vec::new();
             for (n, x) in fs {
+                crate::univ::Record::check_name(n)?;
                 out.push((n.clone(), shaped(g, cx, env, x, d, in_startup)?));
             }
             Ok(Shaped::Rec(out))
@@ -568,17 +555,18 @@ fn shaped<'a>(
             hint: Hint::Elems(Box::new(hint(g, env, body, d))),
             fun: matches!(&bounds[..], [b] if !is_interval(g, env, b, d)),
         }),
+        Ast::Field(r, _) if g.is_io_env(env, r) => leaf(cx).map(Shaped::plain),
         Ast::Field(r, f) => {
             let rec = shaped(g, cx, env, r, d, in_startup)?;
             match rec.field(f) {
                 Some(v) => Ok(v),
                 // TLC's error for a field the value lacks
-                None => leaf_after(cx, vec![(&**r, V::C(rec.cv()))]).map(Shaped::plain),
+                None => leaf_after(cx, vec![(&**r, V::C(rec.cv(&g.order)))]).map(Shaped::plain),
             }
         }
         Ast::If(c, a, b) => match g.ev(cx, env, c)? {
-            V::C(CV::Bool(true)) => shaped(g, cx, env, a, d, in_startup),
-            V::C(CV::Bool(false)) => shaped(g, cx, env, b, d, in_startup),
+            V::C(Value::Bool(true)) => shaped(g, cx, env, a, d, in_startup),
+            V::C(Value::Bool(false)) => shaped(g, cx, env, b, d, in_startup),
             cv => leaf_after(cx, vec![(&**c, cv)]).map(Shaped::plain),
         },
         // TLC takes the first arm whose condition holds
@@ -586,8 +574,8 @@ fn shaped<'a>(
             let mut known = Vec::new();
             for (c, x) in arms {
                 match g.ev(cx, env, c)? {
-                    V::C(CV::Bool(true)) => return shaped(g, cx, env, x, d, in_startup),
-                    V::C(CV::Bool(false)) => known.push((c, V::C(CV::Bool(false)))),
+                    V::C(Value::Bool(true)) => return shaped(g, cx, env, x, d, in_startup),
+                    V::C(Value::Bool(false)) => known.push((c, V::C(Value::Bool(false)))),
                     cv => {
                         known.push((c, cv));
                         return leaf_after(cx, known).map(Shaped::plain);
@@ -649,8 +637,8 @@ fn shaped<'a>(
         // TLC's own message, where the stager raises a check
         Ast::Apply(n, args) if n == "Assert" && args.len() == 2 && lookup(env, n).is_none() => {
             match g.ev(cx, env, &args[0])? {
-                V::C(CV::Bool(false)) => {
-                    let out = fold(g.ev(cx, env, &args[1])?)
+                V::C(Value::Bool(false)) => {
+                    let out = fold(&g.order, g.ev(cx, env, &args[1])?)
                         .map_or_else(String::new, |m| value(&m).to_tla());
                     Err(eval_error(format!(
                         "The first argument of Assert evaluated to FALSE; the second argument was:\n{out}"
@@ -845,25 +833,37 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 }
 
 /// `v` as a constant, when every part of it is one
-pub fn fold(v: V) -> Option<CV> {
+pub fn fold(order: &crate::stage::TlcOrder, v: V) -> Option<Value> {
     Some(match v {
         V::C(c) => c,
-        V::Rec(fs) => CV::rec(
-            fs.into_iter()
-                .map(|(k, v)| Some((k, fold(v)?)))
+        V::Rec(fs) => order
+            .try_record(
+                fs.into_iter()
+                    .map(|(k, v)| Some((k, fold(order, v)?)))
+                    .collect::<Option<_>>()?,
+            )
+            .ok()?,
+        V::Fun(kv) => order.tracker.fold_graph(
+            &kv,
+            kv.iter()
+                .cloned()
+                .map(|(k, v)| Some((k, fold(order, v)?)))
                 .collect::<Option<_>>()?,
         ),
-        V::Fun(kv) => CV::fun(
-            kv.into_iter()
-                .map(|(k, v)| Some((k, fold(v)?)))
+        V::Tup(xs) => Value::tuple_entries(
+            xs.into_iter()
+                .map(|v| fold(order, v))
                 .collect::<Option<_>>()?,
         ),
-        V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
-        V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
-        V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
+        V::Elems(xs) => order.tracker.stage_set(
+            xs.into_iter()
+                .map(|v| fold(order, v))
+                .collect::<Option<_>>()?,
+        ),
+        V::Map { keys, repr, .. } if keys.is_empty() => repr.empty_value()?,
         // a set read from a state variable is its members, as the trace prints it
         V::X(sx) => match *sx {
-            SetX::Tagged { set, .. } => fold(*set)?,
+            SetX::Tagged { set, .. } => fold(order, *set)?,
             _ => return None,
         },
         _ => return None,
@@ -873,19 +873,22 @@ pub fn fold(v: V) -> Option<CV> {
 /// One state as TLC prints it through the ALIAS, and as the trace's JSON `tla` and `vars`
 pub struct Printed {
     pub text: String,
-    pub tla: Value,
-    pub vars: Value,
+    pub tla: JsonValue,
+    pub vars: JsonValue,
 }
 
 /// `a` printed as TLC prints it, `state` being the state's variables in declaration order.
 /// The text is what TLC prints before the newline that ends a state: a line per field, or
 /// whatever a `_format` writes; a `_format` that is no string, or that Java rejects, is an
 /// error
-pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
+pub fn print(a: &Aliased, state: &[(String, Value)]) -> R<Printed> {
     let raw =
         || -> Vec<(String, Val)> { state.iter().map(|(n, v)| (n.clone(), value(v))).collect() };
     let (fields, format) = match a {
-        Aliased::Fields { fields, format } => (fields.clone(), format.as_ref()),
+        Aliased::Fields { fields } => {
+            let format = fields.iter().find(|(n, _)| n == FORMAT).map(|(_, v)| v);
+            (fields.clone(), format)
+        }
         Aliased::EvalError(m) => {
             let mut fs = raw();
             fs.push((EVAL_ERROR_FIELD.to_string(), Val::Str(m.clone())));
@@ -906,6 +909,7 @@ pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
     };
     let shown: Vec<(&str, String)> = fields
         .iter()
+        .filter(|(n, _)| format.is_none() || n != FORMAT)
         .map(|(n, v)| (n.as_str(), v.to_tla()))
         .collect();
     let mut text = String::new();
@@ -916,21 +920,11 @@ pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
             None => text.push_str(&format!("/\\ {n} = {v}\n")),
         }
     }
-    // the record keeps its `_format` field, as TLC's `-dumpTrace` writes it
-    let kept: Vec<(String, Val)> = match format {
-        Some(f) => fields
-            .iter()
-            .cloned()
-            .chain([(FORMAT.to_string(), Val::Str(f.to_string()))])
-            .collect(),
-        None => fields.clone(),
-    };
-    let object = |f: &dyn Fn(&Val) -> Value| {
-        Value::Object(
-            kept.iter()
+    let object = |f: &dyn Fn(&Val) -> JsonValue| {
+        JsonValue::Object(
+            fields
+                .iter()
                 .map(|(n, v)| (n.clone(), f(v)))
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
                 .collect::<Map<_, _>>(),
         )
     };
@@ -1065,7 +1059,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
 /// it stores that the model's generation wrote, says, so an evaluation over a printed state,
 /// which lists every set, reads it as the model did. A request without one comes from a check
 /// no generation settled, whose printed sets are read as listed
-pub fn hold_stored_sets(g: &Gen, req: &Value) -> color_eyre::Result<()> {
+pub fn hold_stored_sets(g: &Gen, req: &JsonValue) -> color_eyre::Result<()> {
     if let Some(sets) = req.get("stored_sets").filter(|s| !s.is_null()) {
         let sets: warpspec_trace::gen_meta::StoredSets = serde_json::from_value(sets.clone())
             .map_err(|e| color_eyre::eyre::eyre!("the request's stored_sets: {e}"))?;
@@ -1077,14 +1071,14 @@ pub fn hold_stored_sets(g: &Gen, req: &Value) -> color_eyre::Result<()> {
 /// The model values the cfg gives the constants, which a trace prints by name; a model value
 /// may be named as a set is, such as `Nat`
 pub fn model_values(g: &Gen) -> HashSet<String> {
-    fn walk(c: &CV, out: &mut HashSet<String>) {
+    fn walk(c: &Value, out: &mut HashSet<String>) {
         match c {
-            CV::Model(m) => {
-                out.insert(m.clone());
+            Value::Model(m) => {
+                out.insert(m.to_string());
             }
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
-            CV::Rec(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
-            CV::Fun(kv) => kv.iter().for_each(|(k, x)| {
+            Value::Seq(xs, _) | Value::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
+            Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| walk(x, out)),
+            Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
                 walk(k, out);
                 walk(x, out);
             }),
@@ -1096,16 +1090,27 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
     out
 }
 
-/// A value as a trace prints it (`warpspec_trace::Val::to_tla`), read back as a constant;
+/// A printed trace, register or startup value read back for replay only
+///
 /// `models` are the model values a name reads as before any set it could name
-pub fn parse_value(text: &str, models: &HashSet<String>) -> R<CV> {
-    parse_value_with_bound(text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
+pub fn parse_value(
+    order: &crate::stage::TlcOrder,
+    text: &str,
+    models: &HashSet<String>,
+) -> R<Value> {
+    parse_value_with_bound(order, text, models, crate::univ::DEFAULT_MAX_SET_SIZE)
 }
 
 /// [`parse_value`] keeping integer intervals longer than `value_vec_bound` symbolic
-/// (`Sym::Interval`), matching how the stager represents constant intervals
-pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bound: u64) -> R<CV> {
+/// (`Lazy::Interval`), matching how the stager represents constant intervals
+pub fn parse_value_with_bound(
+    order: &crate::stage::TlcOrder,
+    text: &str,
+    models: &HashSet<String>,
+    value_vec_bound: u64,
+) -> R<Value> {
     let mut p = Parser {
+        order,
         s: text.as_bytes(),
         at: 0,
         text,
@@ -1121,6 +1126,7 @@ pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bo
 }
 
 struct Parser<'t> {
+    order: &'t crate::stage::TlcOrder,
     s: &'t [u8],
     at: usize,
     text: &'t str,
@@ -1174,6 +1180,40 @@ impl Parser<'_> {
         }
     }
 
+    /// Trace records print field names verbatim, including empty names and spaces
+    fn record(&mut self) -> R<Value> {
+        self.at += 1;
+        let mut fs = Vec::new();
+        if self.s.get(self.at) == Some(&b']') {
+            return Err("an empty trace record that TLC prints unlike <<>>".into());
+        }
+        loop {
+            let (raw, _) = self.text[self.at..]
+                .split_once("|->")
+                .ok_or_else(|| self.err("a record field followed by |->"))?;
+            self.at += raw.len() + "|->".len();
+            // remove only the two separator spaces the printer supplies
+            let field = raw.strip_suffix(' ').unwrap_or(raw);
+            fs.push((self.order.name(field.to_owned()), self.value()?));
+            if self.eat("]") {
+                break;
+            }
+            self.expect(",")?;
+            if self.s.get(self.at) == Some(&b' ') {
+                self.at += 1;
+            }
+        }
+        let b = warpspec_tlc_value::Budget::OUTSIDE_EVAL;
+        // search-only names have no rank in the replay interner. Normalizing
+        // their storage slots would replace the observed order with text order
+        let names: Vec<_> = fs.iter().map(|(name, _)| name.as_str()).collect();
+        if self.order.fields(&names).is_none() {
+            Value::replayed_record(fs, b)
+        } else {
+            Value::insertion_record(fs, b)
+        }
+    }
+
     fn name(&mut self) -> R<String> {
         self.ws();
         let start = self.at;
@@ -1190,7 +1230,7 @@ impl Parser<'_> {
         Ok(self.text[start..self.at].to_string())
     }
 
-    fn value(&mut self) -> R<CV> {
+    fn value(&mut self) -> R<Value> {
         self.ws();
         let Some(&c) = self.s.get(self.at) else {
             return Err(self.err("a value").into());
@@ -1203,7 +1243,7 @@ impl Parser<'_> {
                     xs.push(p.value()?);
                     Ok(())
                 })?;
-                Ok(CV::set(xs))
+                Ok(self.order.tracker.stage_set(xs))
             }
             b'<' => {
                 self.expect("<<")?;
@@ -1212,19 +1252,9 @@ impl Parser<'_> {
                     xs.push(p.value()?);
                     Ok(())
                 })?;
-                Ok(CV::Tup(xs))
+                Ok(Value::tuple_entries(xs))
             }
-            b'[' => {
-                self.at += 1;
-                let mut fs = Vec::new();
-                self.list(",", "]", |p| {
-                    let n = p.name()?;
-                    p.expect("|->")?;
-                    fs.push((n, p.value()?));
-                    Ok(())
-                })?;
-                Ok(CV::rec(fs))
-            }
+            b'[' => self.record(),
             b'(' => {
                 self.at += 1;
                 let mut kv = Vec::new();
@@ -1234,7 +1264,7 @@ impl Parser<'_> {
                     kv.push((k, p.value()?));
                     Ok(())
                 })?;
-                Ok(CV::fun(kv))
+                self.order.tlc(|b| Value::insertion_function(kv, b))
             }
             b'"' => self.string(),
             b'-' | b'0'..=b'9' => {
@@ -1242,11 +1272,11 @@ impl Parser<'_> {
                 if self.eat("..") {
                     let hi = self.int()?;
                     if hi < lo {
-                        return Ok(CV::Set(Vec::new()));
+                        return Ok(Value::set_entries(Vec::new()));
                     }
                     let span = i128::from(hi) - i128::from(lo) + 1;
                     if span > i128::from(self.value_vec_bound) {
-                        Ok(CV::Sym(Box::new(Sym::Interval(lo, hi))))
+                        Ok(self.order.tracker.describe(Lazy::Interval(lo, hi)))
                     } else if span > i128::from(warpspec_value::LIST_LIMIT) {
                         Err(format!(
                             "cannot read the state value {:?}: the interval {lo}..{hi} has {span} members, more than the {} warpspec lists",
@@ -1254,29 +1284,29 @@ impl Parser<'_> {
                             warpspec_value::LIST_LIMIT
                         ).into())
                     } else {
-                        Ok(CV::Set((lo..=hi).map(CV::Int).collect()))
+                        Ok(Value::set_entries((lo..=hi).map(Value::Int).collect()))
                     }
                 } else {
-                    Ok(CV::Int(lo))
+                    Ok(Value::Int(lo))
                 }
             }
             _ => {
                 let n = self.name()?;
                 Ok(match n.as_str() {
-                    "TRUE" => CV::Bool(true),
-                    "FALSE" => CV::Bool(false),
-                    _ if self.models.contains(&n) => CV::Model(n),
+                    "TRUE" => Value::Bool(true),
+                    "FALSE" => Value::Bool(false),
+                    _ if self.models.contains(&n) => Value::Model(self.order.name(n)),
                     // a set the trace printed by its description
-                    "Nat" => CV::Sym(Box::new(Sym::Nat)),
-                    "Int" => CV::Sym(Box::new(Sym::Int)),
-                    "STRING" => CV::Sym(Box::new(Sym::Str)),
+                    "Nat" => self.order.tracker.describe(Lazy::Nat),
+                    "Int" => self.order.tracker.describe(Lazy::Int),
+                    "STRING" => self.order.tracker.describe(Lazy::Strings),
                     "Real" | "BOOLEAN" | "SUBSET" | "UNION" | "Seq" => {
                         return Err(format!(
                             "cannot read the state value {:?}: it holds a set printed as its description",
                             self.text
                         ).into());
                     }
-                    _ => CV::Model(n),
+                    _ => Value::Model(self.order.name(n)),
                 })
             }
         }
@@ -1300,7 +1330,7 @@ impl Parser<'_> {
             .map_err(|_| self.err("an integer").into())
     }
 
-    fn string(&mut self) -> R<CV> {
+    fn string(&mut self) -> R<Value> {
         self.at += 1;
         let mut out = String::new();
         let mut chars = self.text[self.at..].char_indices();
@@ -1308,7 +1338,7 @@ impl Parser<'_> {
             match c {
                 '"' => {
                     self.at += i + 1;
-                    return Ok(CV::Str(out));
+                    return Ok(self.order.string(out));
                 }
                 '\\' => out.push(match chars.next().map(|(_, c)| c) {
                     Some('"') => '"',
@@ -1328,33 +1358,36 @@ impl Parser<'_> {
 
 /// Whether a packed trace lost the distinction between a listed set and a SUBSET
 /// expression TLC displays by its base, including inside a tuple, record or function
-pub fn ambiguous_powerset(step: &Value) -> bool {
-    use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
+pub fn ambiguous_powerset(step: &JsonValue) -> bool {
+    use warpspec_tlc_value::val::TLC_LISTED_SUBSET_BASE;
 
     // avoid parsing ordinary traces. A listed powerset has a power of two members,
     // each of which is a set, including the empty set
-    fn candidate(v: &Value) -> bool {
+    fn candidate(v: &JsonValue) -> bool {
         match v {
-            Value::Object(fs) => fs.values().any(candidate),
-            Value::Array(xs) => {
+            JsonValue::Object(fs) => fs.values().any(candidate),
+            JsonValue::Array(xs) => {
                 (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE
                     && xs.len().is_power_of_two()
-                    && xs.iter().all(Value::is_array))
+                    && xs.iter().all(JsonValue::is_array))
                     || xs.iter().any(candidate)
             }
             _ => false,
         }
     }
-    fn ambiguous(v: &CV) -> bool {
+    fn ambiguous(v: &Value) -> bool {
         match v {
-            CV::Set(xs) => {
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Set(xs) => {
                 (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE && v.powerset_base().is_some())
                     || xs.iter().any(ambiguous)
             }
-            CV::Tup(xs) => xs.iter().any(ambiguous),
-            CV::Rec(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
-            CV::Fun(fs) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
-            CV::Bool(_) | CV::Int(_) | CV::Model(_) | CV::Str(_) | CV::Sym(_) => false,
+            Value::Seq(xs, _) => xs.iter().any(ambiguous),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| ambiguous(x)),
+            Value::Fun(fs, _) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
+            Value::Bool(_) | Value::Int(_) | Value::Model(_) | Value::Str(_) | Value::Lazy(_) => {
+                false
+            }
         }
     }
     step["vars"].as_object().is_some_and(|vars| {
@@ -1362,7 +1395,7 @@ pub fn ambiguous_powerset(step: &Value) -> bool {
             candidate(v)
                 && step["tla"][name]
                     .as_str()
-                    .and_then(|s| parse_value(s, &HashSet::new()).ok())
+                    .and_then(|s| parse_value(&Default::default(), s, &HashSet::new()).ok())
                     .is_none_or(|v| ambiguous(&v))
         })
     })
@@ -1370,6 +1403,23 @@ pub fn ambiguous_powerset(step: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_keeps_nested_fields_in_trace_order() {
+        let order = crate::stage::TlcOrder::new(["a".into(), "z".into()]);
+        let text = "[z |-> [z |-> 2, a |-> 1], a |-> 0]";
+        let record = parse_value(&order, text, &HashSet::new()).unwrap();
+        assert_eq!(value(&record).to_tla(), text);
+        assert_eq!(crate::const_eval::to_tlc_string(&record), text);
+
+        order.close();
+        let text = "[z_dyn |-> [y_dyn |-> 2, b_dyn |-> 1], a_dyn |-> 0]";
+        let record = parse_value(&order, text, &HashSet::new()).unwrap();
+        order.tlc(|b| record.deep_normalize(b)).unwrap();
+        assert_eq!(value(&record).to_tla(), text);
+        assert_eq!(crate::const_eval::to_tlc_string(&record), text);
+        assert_eq!(order.names(), ["a", "z"]);
+    }
 
     #[test]
     fn values_read_back_as_traces_print_them() {
@@ -1385,65 +1435,76 @@ mod tests {
             "<<>>",
             "<<1, <<a, b>>>>",
             "[n |-> 0, who |-> p1]",
+            "[0 |-> 1]",
+            "<<[ |-> 1], [a b |-> [a-b |-> 2]], [  λ  |-> 3]>>",
             r#"("node-1" :> 0 @@ "ok" :> -3)"#,
             "(p :> 1 @@ q :> {FALSE, TRUE})",
+            "(q :> 1 @@ p :> 2)",
+            "([a |-> 0] :> 0 @@ <<0, 0>> :> 0)",
             "{[a |-> {}], [a |-> {1}]}",
             "Nat",
         ];
         for text in cases {
-            let cv = parse_value(text, &none).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let cv = parse_value(&Default::default(), text, &none)
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(value(&cv).to_tla(), text, "{cv:?}");
         }
         // TLC's equalities hold on the values read: a function on 1..n is a tuple, and one
         // on names a record
         assert_eq!(
-            parse_value("(1 :> a @@ 2 :> b)", &none).unwrap(),
-            parse_value("<<a, b>>", &none).unwrap()
+            parse_value(&Default::default(), "(1 :> a @@ 2 :> b)", &none).unwrap(),
+            parse_value(&Default::default(), "<<a, b>>", &none).unwrap()
         );
         assert_eq!(
-            parse_value(r#"("a" :> 1)"#, &none).unwrap(),
-            parse_value("[a |-> 1]", &none).unwrap()
+            parse_value(&Default::default(), r#"("a" :> 1)"#, &none).unwrap(),
+            parse_value(&Default::default(), "[a |-> 1]", &none).unwrap()
         );
         // a name is the set it names unless the cfg declares a model value of that name
         assert_eq!(
-            parse_value("Nat", &none).unwrap(),
-            CV::Sym(Box::new(Sym::Nat))
+            parse_value(&Default::default(), "Nat", &none).unwrap(),
+            crate::univ::OrderTracker::default().describe(Lazy::Nat)
         );
         let models = HashSet::from(["Nat".to_string(), "BOOLEAN".to_string()]);
         assert_eq!(
-            parse_value("<<Nat, BOOLEAN>>", &models).unwrap(),
-            CV::Tup(vec![CV::Model("Nat".into()), CV::Model("BOOLEAN".into())])
+            parse_value(&Default::default(), "<<Nat, BOOLEAN>>", &models).unwrap(),
+            Value::tuple_entries(vec![
+                crate::stage::TlcOrder::default().model("Nat".into()),
+                crate::stage::TlcOrder::default().model("BOOLEAN".into())
+            ])
         );
         // intervals read back as sets (or symbolic intervals past value_vec_bound),
         // including inside aggregates
         assert_eq!(
-            parse_value("1..2", &none).unwrap(),
-            CV::Set(vec![CV::Int(1), CV::Int(2)])
+            parse_value(&Default::default(), "1..2", &none).unwrap(),
+            Value::set_entries(vec![Value::Int(1), Value::Int(2)])
         );
         assert_eq!(
-            parse_value("-2..0", &none).unwrap(),
-            CV::Set(vec![CV::Int(-2), CV::Int(-1), CV::Int(0)])
-        );
-        assert_eq!(parse_value("2..1", &none).unwrap(), CV::Set(Vec::new()));
-        assert_eq!(
-            parse_value("<<1..2, [r |-> -1..0]>>", &none).unwrap(),
-            parse_value("<<{1, 2}, [r |-> {-1, 0}]>>", &none).unwrap()
+            parse_value(&Default::default(), "-2..0", &none).unwrap(),
+            Value::set_entries(vec![Value::Int(-2), Value::Int(-1), Value::Int(0)])
         );
         assert_eq!(
-            parse_value("{1..2, {1, 2}}", &none).unwrap(),
-            parse_value("{{1, 2}}", &none).unwrap()
+            parse_value(&Default::default(), "2..1", &none).unwrap(),
+            Value::set_entries(Vec::new())
         );
         assert_eq!(
-            parse_value("(1..2 :> 3)", &none).unwrap(),
-            parse_value("({1, 2} :> 3)", &none).unwrap()
+            parse_value(&Default::default(), "<<1..2, [r |-> -1..0]>>", &none).unwrap(),
+            parse_value(&Default::default(), "<<{1, 2}, [r |-> {-1, 0}]>>", &none).unwrap()
         );
         assert_eq!(
-            parse_value_with_bound("1..20", &none, 10).unwrap(),
-            CV::Sym(Box::new(Sym::Interval(1, 20)))
+            parse_value(&Default::default(), "{1..2, {1, 2}}", &none).unwrap(),
+            parse_value(&Default::default(), "{{1, 2}}", &none).unwrap()
         );
         assert_eq!(
-            parse_value("0..1000000", &none).unwrap(),
-            CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))
+            parse_value(&Default::default(), "(1..2 :> 3)", &none).unwrap(),
+            parse_value(&Default::default(), "({1, 2} :> 3)", &none).unwrap()
+        );
+        assert_eq!(
+            parse_value_with_bound(&Default::default(), "1..20", &none, 10).unwrap(),
+            crate::univ::OrderTracker::default().describe(Lazy::Interval(1, 20))
+        );
+        assert_eq!(
+            parse_value(&Default::default(), "0..1000000", &none).unwrap(),
+            crate::univ::OrderTracker::default().describe(Lazy::Interval(0, 1_000_000))
         );
         for bad in [
             "Real",
@@ -1451,12 +1512,16 @@ mod tests {
             "{1,",
             "\"open",
             "[a |-> ]",
+            "[]",
             "1 2",
             "1..",
             "1..2..3",
             "1..a",
         ] {
-            assert!(parse_value(bad, &none).is_err(), "{bad}");
+            assert!(
+                parse_value(&Default::default(), bad, &none).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -1464,25 +1529,20 @@ mod tests {
     fn records_print_as_tlc_prints_an_aliased_state() {
         let two = Aliased::Fields {
             fields: vec![("sum".into(), Val::Int(2)), ("nx".into(), Val::Int(0))],
-            format: None,
         };
         let p = print(&two, &[]).unwrap();
         assert_eq!(p.text, "/\\ sum = 2\n/\\ nx = 0\n");
-        assert_eq!(p.tla.to_string(), r#"{"nx":"0","sum":"2"}"#);
-        assert_eq!(p.vars.to_string(), r#"{"nx":0,"sum":2}"#);
+        assert_eq!(p.tla.to_string(), r#"{"sum":"2","nx":"0"}"#);
+        assert_eq!(p.vars.to_string(), r#"{"sum":2,"nx":0}"#);
 
         let one = Aliased::Fields {
             fields: vec![("a".into(), Val::Str("q\"z".into()))],
-            format: None,
         };
         assert_eq!(print(&one, &[]).unwrap().text, "a = \"q\\\"z\"\n");
-        let empty = Aliased::Fields {
-            fields: Vec::new(),
-            format: None,
-        };
+        let empty = Aliased::Fields { fields: Vec::new() };
         assert_eq!(print(&empty, &[]).unwrap().text, "");
 
-        let state = [("x".to_string(), CV::Int(1))];
+        let state = [("x".to_string(), Value::Int(1))];
         let err = Aliased::EvalError("The second argument of \\div is 0.".into());
         let p = print(&err, &state).unwrap();
         assert_eq!(
@@ -1493,7 +1553,7 @@ mod tests {
             p.vars["_ALIASEvalError"],
             "The second argument of \\div is 0."
         );
-        let p = print(&Aliased::NotRecord(CV::Int(7)), &state).unwrap();
+        let p = print(&Aliased::NotRecord(Value::Int(7)), &state).unwrap();
         assert_eq!(p.text, "x = 1\n");
         assert_eq!(p.vars.to_string(), r#"{"x":1}"#);
         let p = print(&Aliased::Refused("why".into()), &state).unwrap();
@@ -1505,7 +1565,6 @@ mod tests {
                 "r".into(),
                 Val::Rec(vec![("z".into(), Val::Int(0)), ("a".into(), Val::Int(1))]),
             )],
-            format: None,
         };
         assert_eq!(
             print(&nested, &[]).unwrap().text,
@@ -1513,18 +1572,23 @@ mod tests {
         );
 
         let fmt = Aliased::Fields {
-            fields: vec![("a".into(), Val::Int(0)), ("b".into(), Val::Int(2))],
-            format: Some(Val::Str("%2$s<-%1$s%n".into())),
+            fields: vec![
+                (FORMAT.into(), Val::Str("%2$s<-%1$s%n".into())),
+                ("a".into(), Val::Int(0)),
+                ("b".into(), Val::Int(2)),
+            ],
         };
         assert_eq!(print(&fmt, &[]).unwrap().text, "0<-a\n2<-b\n");
         let line = Aliased::Fields {
-            fields: vec![("a".into(), Val::Int(0)), ("b".into(), Val::Int(2))],
-            format: Some(Val::Str("%s=%s".into())),
+            fields: vec![
+                ("a".into(), Val::Int(0)),
+                (FORMAT.into(), Val::Str("%s=%s".into())),
+                ("b".into(), Val::Int(2)),
+            ],
         };
         assert_eq!(print(&line, &[]).unwrap().text, "a=0b=2");
         let not_text = Aliased::Fields {
-            fields: Vec::new(),
-            format: Some(Val::Int(1)),
+            fields: vec![(FORMAT.into(), Val::Int(1))],
         };
         assert!(print(&not_text, &[]).is_err());
     }

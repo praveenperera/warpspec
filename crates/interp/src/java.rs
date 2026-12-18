@@ -15,22 +15,28 @@
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
 //! record would pass) the operator is refused with the reason
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use warpspec_value::draw::DrawCall;
+use warpspec_tlc_value::{RecordForm, draw::DrawCall};
+use warpspec_tlc_value::{bags, stdlib};
 
+use crate::action::Label;
+use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, let_frame, lookup, push,
+    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
+    let_frame, lookup, push,
 };
-use crate::ir::{Bi, Expr, PathEl};
+use crate::execution::{Behavior, Context, Counterexample, Final, TraceBinding};
+use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
-use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
+use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
 use crate::{cbor, formats};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSlot, PathEl};
 
-use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect, Observation};
+use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
+use warpspec_tlc_value::file::{self, FileWas, FileWriter, Unopened, Update};
+use warpspec_tlc_value::memory::admit_hashmap_insert;
 
 /// Whether a file operation still needs permission to change the world
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,199 +49,38 @@ pub enum StartupWrite {
 
 /// The caller that owns the run and decides whether a startup operation can proceed
 pub trait EffectObserver: std::fmt::Debug + Send + Sync {
-    /// Retains the original file for read-only replay of this startup
-    fn before_write(&self, path: &Path);
+    /// Execute one startup write while the owner holds its permit
+    fn write(&self, path: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>))
+    -> Result<(), String>;
+
+    /// Launch one command while the owner holds the permit for `grant`
+    fn process(
+        &self,
+        grant: ProcessGrant,
+        launch: &mut dyn FnMut(ProcessPermit<'_>),
+    ) -> Result<(), String>;
+
+    /// Keep the structured line with this evaluation until publication
+    fn print(
+        &self,
+        startup: bool,
+        output: &mut Vec<Vec<String>>,
+        line: Vec<String>,
+    ) -> Result<(), String>;
 
     /// Accounts for a successful file write the earlier owner already performed
     fn startup_write(&self, path: &Path) -> StartupWrite;
 
     /// Accounts for an event before it happens, refusing any unavailable effect
     fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String>;
+
+    /// Lets the checker create its own output file `path`, a `-dump` or a simulated trace
+    /// that no spec evaluation writes, or refuses it with why
+    fn permit_output(&self, path: &Path) -> Result<(), String>;
 }
 
-/// The enclosing check owns external effects. Without an owner no world effect can run
-pub type EffectPolicy = Option<std::sync::Arc<dyn EffectObserver>>;
-
-use warpspec_sema::overrides::JavaOverride as Id;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
-
-// the interpreter implements a subset of the catalog plus two projections of IOEnv
-macro_rules! implemented {
-    ($($op:ident),* $(,)?) => {
-        /// Java operations implemented by the interpreter
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Java {
-            /// Read one field of IOEnv
-            IoEnvField,
-            /// Test for a field of IOEnv
-            IoEnvHas,
-            $(#[doc = concat!("Implementation of the catalog entry ", stringify!($op))]
-            $op,)*
-        }
-        impl Java {
-            pub(crate) fn id(self) -> Id {
-                match self {
-                    Self::IoEnvField | Self::IoEnvHas => Id::IoEnv,
-                    $(Self::$op => Id::$op,)*
-                }
-            }
-            fn implementation(id: Id) -> Option<Self> {
-                match id {
-                    $(Id::$op => Some(Self::$op),)*
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-implemented! {
-    IoEnv,
-    IoExec,
-    IoEnvExec,
-    IoExecTemplate,
-    IoEnvExecTemplate,
-    Serialize,
-    Deserialize,
-    Atoi,
-    CsvWrite,
-    CsvWriteRecord,
-    CsvRead,
-    CsvRecords,
-    ToJson,
-    ToJsonArray,
-    ToJsonObject,
-    JsonSerialize,
-    JsonDeserialize,
-    NdJsonSerialize,
-    NdJsonDeserialize,
-    ToCbor,
-    FromCbor,
-    CborSerialize,
-    CborDeserialize,
-    SvgElemToString,
-    NodeOfRingNetwork,
-    PointOnLine,
-    ChiSquare,
-    TlcModelValue,
-    TlcGetOrDefault,
-    SetToSeq,
-    SetToSeqs,
-    DyadicReduce,
-    ConnectedComponents,
-    CausalOrder,
-    LongestCommonPrefix,
-    IsABag,
-    BagIn,
-    CopiesIn,
-    BagCardinality,
-    BagCup,
-    IsInjective,
-    AssertError,
-    TlcDefer,
-    TlcCache,
-    TlcFp,
-    PickSuccessor,
-    Trace,
-    CounterExample,
-    ToTrace,
-    IoSerialize,
-    IoDeserialize,
-    RandomSubset,
-    RandomSetOfSubsets,
-    RandomSubsetSet,
-    And,
-    Or,
-    Xor,
-    BitNot,
-    BitShiftR,
-    AreConnectedIn,
-    KSubset,
-    ReplaceFirstSubSeq,
-    ReplaceAllSubSeqs,
-}
-
-impl Java {
-    /// Returns the native implementation and arity for a method without a source fallback
-    pub fn of(module: &str, op: &str) -> Option<(Java, usize)> {
-        let id = Id::lookup(module, op)?;
-        if id.has_fallback() {
-            return None;
-        }
-        Some((Self::implementation(id)?, id.operator().arity))
-    }
-
-    pub(crate) fn overrides(module: &str, name: &str) -> bool {
-        Id::lookup(module, name).is_some_and(|id| {
-            id.direct() && !id.has_fallback() && Self::implementation(id).is_some()
-        })
-    }
-
-    /// Whether any implemented Java method has this unqualified name
-    pub fn has_op_name(op: &str) -> bool {
-        Id::ALL
-            .iter()
-            .any(|&id| id.operator().name == op && Self::implementation(id).is_some())
-    }
-
-    pub(crate) fn source(self) -> Option<(&'static str, &'static str)> {
-        let op = self.id().operator();
-        (!matches!(self, Self::IoEnvField | Self::IoEnvHas)).then_some((op.module, op.name))
-    }
-
-    /// The module-qualified operator name
-    pub fn name(self) -> String {
-        let op = self.id().operator();
-        format!("{}!{}", op.module, op.name)
-    }
-
-    /// Whether it gives the record of `exitValue`, `stdout` and `stderr` the Java builds
-    pub(crate) fn gives_result_record(self) -> bool {
-        use Java::*;
-        matches!(
-            self,
-            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate | Serialize | Deserialize
-        )
-    }
-
-    /// Whether its value is the same wherever it is evaluated and it interns no new
-    /// string: no effect, no read, no register, and a value of numbers, Booleans or the
-    /// strings it was given
-    pub(crate) fn same_everywhere(self) -> bool {
-        use Java::*;
-        self.reach() == Reach::Pure
-            && matches!(
-                self,
-                Atoi | ToCbor
-                    | ChiSquare
-                    | SetToSeq
-                    | SetToSeqs
-                    | NodeOfRingNetwork
-                    | PointOnLine
-                    | DyadicReduce
-                    | ConnectedComponents
-                    | LongestCommonPrefix
-                    | IsABag
-                    | IsInjective
-                    | BagIn
-                    | CopiesIn
-                    | BagCardinality
-                    | BagCup
-                    | And
-                    | Or
-                    | Xor
-                    | BitNot
-                    | BitShiftR
-                    | AreConnectedIn
-                    | KSubset
-            )
-    }
-
-    /// The effects and external dependencies that constrain evaluation order and reuse
-    pub fn reach(self) -> Reach {
-        self.id().operator().effect
-    }
-}
+use warpspec_sema::overrides::{EnvironmentInit, JavaOverride};
 
 /// The text of the bytes read from `p`, or `op`'s error for bytes that are not UTF-8
 fn utf8(bytes: Vec<u8>, p: &Path, op: &str) -> R<String> {
@@ -245,41 +90,6 @@ fn utf8(bytes: Vec<u8>, p: &Path, op: &str) -> R<String> {
             p.display()
         ))
     })
-}
-
-/// The program Java's launcher runs for `name`: a name with a slash as it is, any other
-/// the first executable file of that name on this process's `PATH`, not the one the
-/// command's environment sets; None where there is none
-fn java_program(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        return Some(PathBuf::from(name));
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path) {
-        // an empty entry is the working directory
-        let f = if dir.as_os_str().is_empty() {
-            PathBuf::from(name)
-        } else {
-            dir.join(name)
-        };
-        if std::fs::metadata(&f).is_ok_and(|m| executable(&m)) {
-            return Some(f);
-        }
-    }
-    None
-}
-
-/// Whether a file Java's launcher finds on `PATH` is one it runs: a file with an execute bit
-#[cfg(unix)]
-fn executable(m: &std::fs::Metadata) -> bool {
-    m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
-}
-
-/// Whether a file Java's launcher finds on `PATH` is one it runs, which elsewhere than Unix
-/// the process operators refuse before they look
-#[cfg(not(unix))]
-fn executable(m: &std::fs::Metadata) -> bool {
-    m.is_file()
 }
 
 /// How much of a Java operator's value its caller takes
@@ -309,107 +119,72 @@ impl Held {
 /// How far [`Machine::held`] follows definitions and arguments
 const HELD_DEPTH: u32 = 64;
 
-/// What a path held when an operator looked at it
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FileWas {
+impl PendingWrite {
+    fn pending(&self) -> file::Write<'_> {
+        file::Write {
+            path: &self.path,
+            data: &self.data,
+            update: match (self.mode, self.create_parents) {
+                (WriteMode::Append, _) => Update::Append,
+                (WriteMode::Replace, true) => Update::ReplaceWithParents,
+                (WriteMode::Replace, false) => Update::Replace,
+            },
+        }
+    }
+
+    fn appends(&self) -> bool {
+        self.mode == WriteMode::Append
+    }
+
+    /// Whether the search made it, which TLC repeats when it rebuilds a trace
+    pub(crate) fn by_search(&self) -> bool {
+        self.by == HeldBy::Search
+    }
+}
+
+/// The directory a writer opens its file in
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parent {
+    Present,
     Missing,
-    Dir,
-    Bytes(Vec<u8>),
-    /// A file reading gave this error for
-    Unreadable(String),
 }
 
-/// What file `p` holds on disk now
-fn file_was(p: &Path) -> FileWas {
-    if p.is_dir() {
-        return FileWas::Dir;
-    }
-    match std::fs::read(p) {
-        Ok(b) => FileWas::Bytes(b),
-        // a name under a file is missing too, as Java's `File.exists` finds it
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            FileWas::Missing
-        }
-        Err(e) => FileWas::Unreadable(e.to_string()),
+/// The writer `op` is, if it writes a file
+fn file_writer(op: JavaNative) -> Option<FileWriter> {
+    Some(match op {
+        JavaNative::JsonSerialize => FileWriter::Json,
+        JavaNative::NdJsonSerialize => FileWriter::NdJson,
+        JavaNative::CborSerialize => FileWriter::Cbor,
+        JavaNative::IoSerialize => FileWriter::IoSerialize,
+        JavaNative::CsvWrite => FileWriter::CsvWrite,
+        JavaNative::CsvWriteRecord => FileWriter::CsvWriteRecord,
+        _ => return None,
+    })
+}
+
+/// How `writer` changes the file it opens
+fn write_mode(writer: FileWriter) -> WriteMode {
+    if writer.appends() {
+        WriteMode::Append
+    } else {
+        WriteMode::Replace
     }
 }
 
-/// Whether `p` leads to something other than a file or a directory: a pipe, socket or
-/// device, whose read takes what it gives from every later reader
-fn is_special(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir())
-}
-
-/// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it leads
-/// nowhere
-fn is_link(p: &Path) -> bool {
-    p.symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-}
-
-/// Whether this user may not open file `p` to write, which Java fails on
-fn write_denied(p: &Path) -> bool {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(p)
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-}
-
-/// `p` with the part of it that exists spelled canonically, links followed
-fn on_disk(p: &Path) -> PathBuf {
-    let mut base = p.to_path_buf();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(mut c) = base.canonicalize() {
-            for r in rest.iter().rev() {
-                c.push(r);
-            }
-            return c;
-        }
-        match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
-            (Some(f), Some(up)) => {
-                rest.push(f);
-                base = up.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-}
-
-/// The exit value Java's `Process.waitFor` gives
-fn exit_value(s: &std::process::ExitStatus) -> i64 {
-    if let Some(c) = s.code() {
-        return c as i64;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        if let Some(sig) = s.signal() {
-            return 128 + sig as i64;
-        }
-    }
-    -1
-}
-
-/// The line break Java's `System.lineSeparator` gives, which the CSV operators end lines with
-const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
-
-/// One ordered write whose multiplicity depends on whether TLC recovers a trace
+/// One write the check holds until it publishes its verdict: an ordered search's, whose
+/// multiplicity depends on whether TLC recovers a trace, or a finalizer's
 #[derive(Debug, PartialEq)]
 pub(crate) struct PendingWrite {
-    op: Java,
     path: PathBuf,
     data: Vec<u8>,
+    mode: WriteMode,
+    create_parents: bool,
+    by: HeldBy,
 }
 
 /// The refusal of what an argument's error becomes in an operator that turns any exception
 /// into its own result record, whose Java text tier 0 does not reproduce
-fn caught(op: Java, f: Fault) -> Fault {
+fn caught(op: JavaNative, f: Fault) -> Fault {
     match f {
         Fault::Eval(m) | Fault::Undefined(m) | Fault::Assert(m) => Fault::unsupported(format!(
             "{}'s argument failing ({m}), which TLC's Java reports in its result as the Java exception's text",
@@ -424,43 +199,52 @@ impl<'p> Machine<'p> {
     /// `taken` says
     pub(crate) fn java(
         &self,
-        op: Java,
+        op: JavaNative,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
         taken: Taken,
     ) -> R<Value> {
-        if self.stage.get() == Stage::Startup && op.reach() == Reach::Read {
-            self.observe(EffectEvent::Observe(Observation::World))?;
+        match op.reach() {
+            // a machine refuses before the operator reaches the host in a way it may not,
+            // whatever stage it is in
+            Reach::Read if !self.may_read(op) => {
+                return Err(Fault::unsupported(format!(
+                    "{} in an evaluation that may not read the host",
+                    op.name()
+                )));
+            }
+            Reach::Write | Reach::Process if self.authority.host().is_none() => {
+                return Err(Fault::unsupported(format!(
+                    "{} in an evaluation that may not change the host",
+                    op.name()
+                )));
+            }
+            Reach::Read if self.stage.get() == Stage::Startup => {
+                self.observe(EffectEvent::Observe(Observation::World))?;
+            }
+            _ => {}
         }
         // the names' order is fixed at load, so this refuses before any effect
         if taken == Taken::Whole && op.gives_result_record() {
             self.result_order(op)?;
         }
+        if op.id().environment_init() == Some(EnvironmentInit::BeforeArguments) {
+            self.initialize_io_utils()?;
+        }
         // the Java of these turns its arguments' errors into its result record, reads
         // its options first, or controls argument evaluation directly
         match op {
-            Java::Serialize => return self.serialize(args, env, cx),
-            Java::Deserialize => return self.deserialize(args, env, cx),
+            JavaNative::Serialize => return self.serialize(args, env, cx),
+            JavaNative::Deserialize => return self.deserialize(args, env, cx),
             // its last three arguments are operators, which it applies
-            Java::CausalOrder => return self.causal_order(args, env, cx),
-            Java::AssertError => return self.assert_error(args, env, cx),
-            Java::TlcDefer => return Ok(Value::TRUE),
-            // IsABag inspects only the counts. TLC does not normalize a sum's keys
-            // until a caller uses the result as a function
-            Java::IsABag
-                if let [Expr::Builtin(Bi::Java(Java::BagCup), operands)] = args
-                    && let [left, right] = operands.as_slice() =>
-            {
-                let left = self.eval(left, env, cx)?;
-                let right = self.eval(right, env, cx)?;
-                merge_bags(&left, &right, self.budget())?;
-                return Ok(Value::TRUE);
-            }
-            Java::TlcCache => return self.tlc_cache(args, env, cx),
-            Java::PickSuccessor => return self.pick_successor(args, env, cx),
-            Java::ToTrace => return self.to_trace_arg(args, env, cx),
-            Java::KSubset => {
+            JavaNative::CausalOrder => return self.causal_order(args, env, cx),
+            JavaNative::AssertError => return self.assert_error(args, env, cx),
+            JavaNative::TlcDefer => return Ok(Value::TRUE),
+            JavaNative::TlcCache => return self.tlc_cache(args, env, cx),
+            JavaNative::PickSuccessor => return self.pick_successor(args, env, cx),
+            JavaNative::ToTrace => return self.to_trace_arg(args, env, cx),
+            JavaNative::KSubset => {
                 return Err(Fault::unsupported(
                     "FiniteSetsExt!kSubset is implemented by TLC in Java as a lazy KSubsetValue, \
                      which the interpreter does not evaluate",
@@ -480,7 +264,7 @@ impl<'p> Machine<'p> {
                 // Java evaluates the caller's expressions before TLC creates the
                 // source body's LazyValues, so leave the parameter memos untouched
                 if fallback.is_some()
-                    && let Expr::Local(slot) = a
+                    && let ExprKind::Local(slot) = &a.kind
                     && let Binding::Arg(expr, outer, _) = lookup(env, *slot).0
                 {
                     return self.eval(expr, outer, cx);
@@ -488,23 +272,8 @@ impl<'p> Machine<'p> {
                 self.eval(a, env, cx)
             })
             .collect::<R<Vec<Value>>>()?;
-        match (op, vals.as_slice()) {
-            (
-                Java::ToJson
-                | Java::ToJsonArray
-                | Java::ToJsonObject
-                | Java::JsonSerialize
-                | Java::NdJsonSerialize
-                | Java::CsvWrite,
-                vs,
-            ) => vs
-                .iter()
-                .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
-            (Java::SvgElemToString, [e]) => self.svg_attrs_order_holds(e)?,
-            (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars), ..]) => vars
-                .iter()
-                .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?,
-            _ => {}
+        if op.id().environment_init() == Some(EnvironmentInit::AfterArguments) {
+            self.initialize_io_utils()?;
         }
         let i = &self.prog.interner;
         let budget = self.budget();
@@ -519,138 +288,128 @@ impl<'p> Machine<'p> {
                     .join(", ")
             ))
         };
+        if let Some(result) = stdlib::community_method(op.id(), &vals, budget) {
+            return result;
+        }
         match (op, vals.as_slice()) {
-            (Java::IoEnv, []) => Err(Fault::unsupported(
+            (JavaNative::IoEnv, []) => Err(Fault::unsupported(
                 "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
             )),
-            (Java::IoEnvField, [Value::Str(name)]) => self.env_var(name),
-            (Java::IoEnvHas, [Value::Str(name)]) => self.env_has(name).map(Value::Bool),
+            (JavaNative::IoEnvField, [Value::Str(name)]) => self.env_var(name),
+            (JavaNative::IoEnvHas, [Value::Str(name)]) => self.env_has(name).map(Value::Bool),
             // TLC tests another value against the record's string names, which tier 0 does
             // not compare
-            (Java::IoEnvHas, [v]) => Err(Fault::unsupported(format!(
+            (JavaNative::IoEnvHas, [v]) => Err(Fault::unsupported(format!(
                 "{v} \\in DOMAIN IOEnv, a value other than a string tested against the environment's names"
             ))),
-            (Java::IoExec, [cmd]) => self.exec(op, None, cmd, &args[0], None, env),
-            (Java::IoEnvExec, [vars, cmd]) => self.exec(op, Some(vars), cmd, &args[1], None, env),
-            (Java::IoExecTemplate, [cmd, ps]) => {
+            (JavaNative::IoExec, [cmd]) => self.exec(op, None, cmd, &args[0], None, env),
+            (JavaNative::IoEnvExec, [vars, cmd]) => {
+                self.exec(op, Some(vars), cmd, &args[1], None, env)
+            }
+            (JavaNative::IoExecTemplate, [cmd, ps]) => {
                 self.exec(op, None, cmd, &args[0], Some((ps, &args[1])), env)
             }
-            (Java::IoEnvExecTemplate, [vars, cmd, ps]) => {
+            (JavaNative::IoEnvExecTemplate, [vars, cmd, ps]) => {
                 self.exec(op, Some(vars), cmd, &args[1], Some((ps, &args[2])), env)
             }
             // Java parses every Unicode decimal digit, which this does not
-            (Java::Atoi, [Value::Str(s)]) if !s.as_str().is_ascii() => {
+            (JavaNative::Atoi, [Value::Str(s)]) if !s.as_str().is_ascii() => {
                 Err(Fault::unsupported(format!(
                     "atoi of \"{}\", which holds characters past ASCII",
                     s.as_str()
                 )))
             }
-            (Java::Atoi, [Value::Str(s)]) => s
+            (JavaNative::Atoi, [Value::Str(s)]) => s
                 .as_str()
                 .parse::<i32>()
                 .map(|n| Value::Int(n.into()))
                 .map_err(|_| Fault::eval(format!("atoi of \"{}\"", s.as_str()))),
-            (Java::Atoi, [v]) => Err(Fault::eval(format!("atoi of a non-string {v}"))),
-            (Java::DyadicReduce, [p]) => self.dyadic_reduce(p),
-            (Java::ConnectedComponents, [g]) => self.connected_components(g),
-            (Java::CsvWrite, [Value::Str(t), v, Value::Str(p)]) => self.csv_write(t.as_str(), v, p),
-            (Java::CsvWriteRecord, [r, Value::Str(d), Value::Bool(h), Value::Str(p)]) => {
+            (JavaNative::Atoi, [v]) => Err(Fault::eval(format!("atoi of a non-string {v}"))),
+            (JavaNative::DyadicReduce, [p]) => self.dyadic_reduce(p),
+            (JavaNative::ConnectedComponents, [g]) => self.connected_components(g),
+            (JavaNative::CsvWrite, [Value::Str(t), v, Value::Str(p)]) => {
+                self.csv_write(t.as_str(), v, p)
+            }
+            (JavaNative::CsvWriteRecord, [r, Value::Str(d), Value::Bool(h), Value::Str(p)]) => {
                 self.csv_write_record(r, d.as_str(), *h, p)
             }
-            (Java::CsvRead, [cols, Value::Str(d), Value::Str(p)]) => {
+            (JavaNative::CsvRead, [cols, Value::Str(d), Value::Str(p)]) => {
                 self.csv_read(cols, d.as_str(), p.as_str())
             }
-            (Java::CsvRecords, [Value::Str(p)]) => Ok(Value::Int(
+            (JavaNative::CsvRecords, [Value::Str(p)]) => Ok(Value::Int(
                 match self.read_if_exists(p.as_str(), "CSVRecords")? {
                     Some(text) => formats::java_lines(&text).len() as i64,
                     None => 0,
                 },
             )),
-            (Java::ToJson, [v]) => Ok(str_of(&formats::to_json(v, budget)?)),
+            (JavaNative::ToJson, [v]) => Ok(str_of(&formats::to_json(v, budget)?)),
             // the Java picks the JSON form by how TLC holds the value: a function on 1..n is
             // an array, a tuple an object keyed from 0, a function on strings an object and a
             // record no array
-            (Java::ToJsonArray, [v @ Value::Rec(_)]) => {
-                match self.held_if_ambiguous(v, &args[0], env) {
-                    Held::Function => Ok(str_of(&formats::to_json_object(v, budget)?)),
-                    Held::Plain => Ok(str_of(&formats::to_json_array(v, budget)?)),
-                    Held::Unknown => Err(unheld(op, v)),
-                }
-            }
-            (Java::ToJsonArray, [v]) => Ok(str_of(&formats::to_json_array(v, budget)?)),
-            (Java::ToJsonObject, [v @ Value::Seq(..)]) => {
+            (JavaNative::ToJsonArray, [v]) => Ok(str_of(&formats::to_json_array(v, budget)?)),
+            (JavaNative::ToJsonObject, [v @ Value::Seq(..)]) => {
                 match self.held_if_ambiguous(v, &args[0], env) {
                     Held::Function => Ok(str_of(&formats::to_json(v, budget)?)),
                     Held::Plain => Ok(str_of(&formats::to_json_object(v, budget)?)),
                     Held::Unknown => Err(unheld(op, v)),
                 }
             }
-            (Java::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v, budget)?)),
-            (Java::JsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..) | Value::Rec(_)) {
-                    return Err(Fault::eval(format!(
-                        "JsonSerialize of {v}, which is not a sequence or record"
-                    )));
-                }
-                let text = formats::json_file_text(v, budget)?;
+            (JavaNative::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v, budget)?)),
+            (JavaNative::JsonSerialize, [Value::Str(p), v]) => {
+                let text = match self.to_tuple(v)? {
+                    Some(xs) => formats::json_file_text(&Value::tuple(xs), budget)?,
+                    None => {
+                        formats::json_file_text(concrete_function(v, budget)?.as_ref(), budget)?
+                    }
+                };
                 self.write_file(op, p, text.into_bytes())?;
                 Ok(Value::TRUE)
             }
-            (Java::NdJsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..)) {
+            (JavaNative::NdJsonSerialize, [Value::Str(p), v]) => {
+                let Some(xs) = self.to_tuple(v)? else {
                     return Err(Fault::eval(format!(
                         "ndJsonSerialize of {v}, which is not a sequence"
                     )));
-                }
-                let text = formats::nd_json_file_text(v, budget)?;
+                };
+                let text = formats::nd_json_file_text(&Value::tuple(xs), budget)?;
                 self.write_file(op, p, text.into_bytes())?;
                 Ok(Value::TRUE)
             }
-            (Java::JsonDeserialize, [Value::Str(p)]) => {
+            (JavaNative::JsonDeserialize, [Value::Str(p)]) => {
                 let text = self.read_file(p.as_str(), "JsonDeserialize")?;
                 formats::json_file_value(&text, p.as_str(), i, budget)
             }
-            (Java::NdJsonDeserialize, [Value::Str(p)]) => {
+            (JavaNative::NdJsonDeserialize, [Value::Str(p)]) => {
                 let text = self.read_file(p.as_str(), "ndJsonDeserialize")?;
                 formats::nd_json_file_value(&text, p.as_str(), i, budget)
             }
-            (Java::ToCbor, [v]) => bytes_tuple(cbor::encode(v, "ToCBOR", budget)?, budget),
-            (Java::FromCbor, [v]) => self.decode_cbor(v),
-            (Java::CborSerialize, [Value::Str(p), v]) => {
+            (JavaNative::ToCbor, [v]) => bytes_tuple(cbor::encode(v, "ToCBOR", budget)?, budget),
+            (JavaNative::FromCbor, [v]) => self.decode_cbor(v),
+            (JavaNative::CborSerialize, [Value::Str(p), v]) => {
                 // encoded whole first, so a value the Java refuses leaves the file as it was
                 let bytes = cbor::encode(v, "CBORSerialize", budget)?;
                 self.write_file(op, p, bytes)?;
                 Ok(Value::TRUE)
             }
-            (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
-            (Java::SvgElemToString, [e]) => {
-                match self.svg_held(e, &args[0], env, 0) {
-                    Held::Function => {
-                        return Err(Fault::eval(format!(
-                            "SVGElemToString of {e}, an element of which is a function rather than a record"
-                        )));
-                    }
-                    Held::Unknown => return Err(unheld(op, e)),
-                    Held::Plain => {}
-                }
-                Ok(str_of(&formats::svg_elem(e)?))
+            (JavaNative::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
+            (JavaNative::SvgElemToString, [e]) => {
+                // each child's text is interned as it returns, before its parent's, so
+                // later strings rank after it as TLC's do
+                let made = |child: &str| {
+                    i.atom(child);
+                };
+                Ok(str_of(&formats::svg_elem_made(e, budget, &made)?))
             }
-            (Java::NodeOfRingNetwork, [a, b, c, d, e]) => {
+            (JavaNative::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
             }
-            // the Java casts both points to records
-            (Java::PointOnLine, [from, to, k]) => {
-                for (v, e) in [(from, &args[0]), (to, &args[1])] {
-                    if self.held_if_ambiguous(v, e, env) != Held::Plain {
-                        return Err(unheld(op, v));
-                    }
-                }
+            (JavaNative::PointOnLine, [from, to, k]) => {
                 formats::point_on_line(from, to, k, i, budget)
             }
-            (Java::ChiSquare, [e, a, Value::Str(alpha)]) => {
+            (JavaNative::ChiSquare, [e, a, Value::Str(alpha)]) => {
                 formats::chi_square(e, a, alpha.as_str(), budget)
             }
-            (Java::TlcModelValue, [Value::Str(m)]) => {
+            (JavaNative::TlcModelValue, [Value::Str(m)]) => {
                 if self.made_models.borrow_mut().insert(m.as_str().to_string()) {
                     self.made_models_order
                         .borrow_mut()
@@ -658,22 +417,17 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Model(m.clone()))
             }
-            (Java::TlcModelValue, [v]) => {
-                Err(Fault::eval(format!("TLCModelValue of a non-string {v}")))
-            }
+            (JavaNative::TlcModelValue, [v]) => Err(Value::module_fault(
+                v,
+                format!("TLCModelValue of a non-string {v}"),
+            )),
             // a key that names no register, a negative index included, gives the default
-            (Java::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
+            (JavaNative::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
                 .and_then(|r| self.regs.borrow().get(&r).cloned())
                 .unwrap_or_else(|| d.clone())),
-            (Java::SetToSeq, [s]) => {
-                if !s.is_set() {
-                    return Err(Fault::eval(format!("SetToSeq of {s}, which is not a set")));
-                }
-                // the Java lists the set as TLC normalizes it, which is its order here
-                Ok(Value::tuple(s.members(budget)?))
-            }
+            (JavaNative::SetToSeq, [s]) => stdlib::set_to_seq(s, budget),
             (
-                Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs,
+                JavaNative::ReplaceFirstSubSeq | JavaNative::ReplaceAllSubSeqs,
                 [Value::Str(r), Value::Str(s), Value::Str(t)],
             ) => {
                 let value = warpspec_sema::overrides::replace_string(
@@ -685,60 +439,68 @@ impl<'p> Machine<'p> {
                 .ok_or_else(|| Fault::unsupported(op.name()))?;
                 Ok(str_of(&value))
             }
-            (Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs, _) => {
+            (JavaNative::ReplaceFirstSubSeq | JavaNative::ReplaceAllSubSeqs, _) => {
                 self.eval(fallback.expect("callback body"), env, cx)
             }
-            (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
-            (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
-            (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v, self.budget())?)),
-            (Java::BagIn | Java::CopiesIn, [element, bag]) => {
-                let mut count = 0;
-                for (key, value) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
-                    if eq(element, &key, budget)? {
-                        count = crate::builtins::mod_int(&value)?;
-                        break;
-                    }
-                }
-                Ok(if op == Java::BagIn {
-                    Value::Bool(count > 0)
-                } else {
-                    Value::Int(count)
-                })
-            }
-            (Java::BagCardinality, [bag]) => {
-                let mut total = 0;
-                for (_, count) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
-                    total = add_counts(total, crate::builtins::mod_int(&count)?)?;
-                }
-                Ok(Value::Int(total))
-            }
-            (Java::BagCup, [left, right]) => {
-                let entries = merge_bags(left, right, budget)?;
-                Value::merged_function(entries, budget)
-            }
-            (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
-            (Java::TlcFp, [v]) => {
+            (JavaNative::LongestCommonPrefix, [s]) => stdlib::longest_common_prefix(s, i, budget),
+            (JavaNative::IsABag, [v]) => bags::is_a_bag(v, budget).map(Value::Bool),
+            (JavaNative::BagIn, [x, bag]) => bags::bag_in(x, bag, budget).map(Value::Bool),
+            (JavaNative::CopiesIn, [x, bag]) => bags::copies_in(x, bag, budget),
+            (JavaNative::BagCardinality, [bag]) => bags::bag_cardinality(bag, budget),
+            (JavaNative::BagCup, [a, b]) => bags::bag_cup(a, b, budget),
+            (JavaNative::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
                 }
-                let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+                let fp64 = warpspec_tlc_value::tlc_ext::ValueFp64::new(usize::from(
+                    self.prog.fp.unwrap_or(0),
+                ))?;
                 let fp = fp64.fingerprint(v, budget)?;
                 Ok(Value::Int(i64::from(fp as i32)))
             }
-            (Java::Trace, []) => {
+            (JavaNative::Trace, []) => {
+                match &*self.context() {
+                    // the printer binds `Trace` to the trace it prints, and the worker's pass
+                    // reads TLC's own lookup of the state
+                    Context::Alias(frame) => {
+                        let records = match &frame.trace {
+                            TraceBinding::Supplied(records) => records.clone(),
+                            TraceBinding::Lookup(Ok(records)) => records.clone(),
+                            TraceBinding::Lookup(Err(why)) => {
+                                frame.lookup_raised.set(true);
+                                return Err(Fault::unsupported(format!(
+                                    "TLCExt!Trace in the worker's ALIAS on {why}"
+                                )));
+                            }
+                        };
+                        return Ok(Value::tuple(budget.items(records)?));
+                    }
+                    Context::Postcondition(_) => {
+                        return Err(Fault::unsupported(
+                            "TLCExt!Trace in a POSTCONDITION, which has no current state",
+                        ));
+                    }
+                    Context::Running => {}
+                }
                 if let Some(prefix) = self.trace_prefix.borrow().clone() {
-                    return Ok(Value::tuple(budget.items(prefix)?));
+                    // TLC builds each state's record afresh on every call, so no comparison
+                    // made on an earlier call has normalized the one this call shows
+                    let fresh = prefix
+                        .iter()
+                        .map(|rec| self.fresh_state_record(rec))
+                        .collect::<R<Vec<Value>>>()?;
+                    return Ok(Value::tuple(budget.items(fresh)?));
                 }
                 // Inside Init once all state variables are assigned, TLC exposes the 1-state
                 // prefix `<<[v1 |-> ..., ...]>>`.
                 let current_vals: Option<Vec<Value>> = match cx.cur {
                     crate::eval::St::Full(s) => Some(s.to_vec()),
                     crate::eval::St::Partial(p)
-                        if p.len() >= self.prog.vars.len()
-                            && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+                        if p.len() >= self.prog.hir.vars.len()
+                            && p[..self.prog.hir.vars.len()].iter().all(Option::is_some) =>
                     {
                         Some(
-                            p[..self.prog.vars.len()]
+                            p[..self.prog.hir.vars.len()]
                                 .iter()
                                 .map(|o| o.clone().expect("checked all Some"))
                                 .collect(),
@@ -754,74 +516,108 @@ impl<'p> Machine<'p> {
                     "Trace cannot be evaluated without a current state",
                 ))
             }
-            (Java::CounterExample, []) => Value::rec(
-                vec![
-                    (i.atom("state"), Value::empty_set()),
-                    (i.atom("action"), Value::empty_set()),
-                ],
-                budget,
-            ),
-            (Java::ToTrace, _) => unreachable!("handled above"),
-            (Java::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
+            (JavaNative::CounterExample, []) => match &*self.context() {
+                // TLC's counterexample is empty until a POSTCONDITION reads a failure's
+                Context::Running
+                | Context::Postcondition(Final {
+                    counterexample: Counterexample::Empty,
+                    ..
+                }) => {
+                    // leave the empty record unnormalized as TLC does ([action |-> {}, state |-> {}]);
+                    // when SpecTE is enabled, TLC has already interned "state" before "action"
+                    let (action, state) = if self.prog.generate_spec_te {
+                        let state = i.atom("state");
+                        let action = i.atom("action");
+                        (action, state)
+                    } else {
+                        let action = i.atom("action");
+                        let state = i.atom("state");
+                        (action, state)
+                    };
+                    Value::insertion_record(
+                        vec![(action, Value::empty_set()), (state, Value::empty_set())],
+                        budget,
+                    )
+                }
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::States(behavior),
+                    ..
+                }) => self.counter_example(behavior),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Lasso,
+                    ..
+                }) => Err(Fault::unsupported(
+                    "TLCExt!CounterExample of a temporal property's lasso, whose closing step \
+                     the interpreter does not keep",
+                )),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Unreadable,
+                    ..
+                }) => Err(Fault::unsupported(UNREADABLE)),
+                Context::Alias(_) => Err(Fault::unsupported("TLCExt!CounterExample in an ALIAS")),
+            },
+            (JavaNative::ToTrace, _) => unreachable!("handled above"),
+            (JavaNative::Counts, []) => self.possible_counts(),
+            (JavaNative::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
                 let mv_idx = |name: &str| self.model_index(name);
                 let bytes = crate::tlc_bin::encode(val, &mv_idx, *compress, budget)?;
-                self.write_file(Java::IoSerialize, path, bytes)?;
+                self.write_file(JavaNative::IoSerialize, path, bytes)?;
                 Ok(Value::TRUE)
             }
-            (Java::IoDeserialize, [Value::Str(path), Value::Bool(compressed)]) => {
+            (JavaNative::IoDeserialize, [Value::Str(path), Value::Bool(compressed)]) => {
                 let p = self.path(path.as_str(), "IODeserialize")?;
                 let bytes =
                     self.bytes_of(&p, self.read_was(&p, "IODeserialize")?, "IODeserialize")?;
                 let models = self.all_models();
                 crate::tlc_bin::decode(&bytes, *compressed, i, &models, budget)
             }
-            (Java::RandomSubset, [k, s]) => {
+            (JavaNative::RandomSubset, [k, s]) => {
                 self.record_draw(DrawCall::RandomSubset(k, s), self.random_subset(k, s)?)
             }
-            (Java::RandomSetOfSubsets, [k, n, s]) => self.record_draw(
+            (JavaNative::RandomSetOfSubsets, [k, n, s]) => self.record_draw(
                 DrawCall::RandomSetOfSubsets(k, n, s),
                 self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)?,
             ),
-            (Java::RandomSubsetSet, [k, p, s]) => self.record_draw(
+            (JavaNative::RandomSubsetSet, [k, p, s]) => self.record_draw(
                 DrawCall::RandomSubsetSet(k, p, s),
                 self.random_subset_set(k, p, s)?,
             ),
-            (Java::And, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
+            (JavaNative::And, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
                 Ok(Value::Int(i64::from((*a as i32) & (*b as i32))))
             }
-            (Java::Or, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
+            (JavaNative::Or, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
                 Ok(Value::Int(i64::from((*a as i32) | (*b as i32))))
             }
-            (Java::Xor, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
+            (JavaNative::Xor, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
                 Ok(Value::Int(i64::from((*a as i32) ^ (*b as i32))))
             }
-            (Java::BitNot, [Value::Int(a)]) => {
+            (JavaNative::BitNot, [Value::Int(a)]) => {
                 let x = *a as i32;
                 let shift = (x.leading_zeros() as i32).wrapping_sub(1) & 31;
                 let mask = i32::MAX >> shift;
                 Ok(Value::Int(i64::from((!x) & mask)))
             }
-            (Java::BitShiftR, [Value::Int(n), Value::Int(pos)]) => {
+            (JavaNative::BitShiftR, [Value::Int(n), Value::Int(pos)]) => {
                 let res = ((*n as i32 as u32) >> ((*pos as i32) & 31)) as i32;
                 Ok(Value::Int(i64::from(res)))
             }
-            (Java::AreConnectedIn, [m, n, g]) => self.are_connected_in(m, n, g),
+            (JavaNative::AreConnectedIn, [m, n, g]) => self.are_connected_in(m, n, g),
             (
-                Java::JsonSerialize
-                | Java::NdJsonSerialize
-                | Java::JsonDeserialize
-                | Java::NdJsonDeserialize
-                | Java::CsvWrite
-                | Java::CsvWriteRecord
-                | Java::CsvRead
-                | Java::CsvRecords
-                | Java::CborSerialize
-                | Java::CborDeserialize
-                | Java::ChiSquare
-                | Java::IoSerialize
-                | Java::IoDeserialize
-                | Java::BitNot
-                | Java::BitShiftR,
+                JavaNative::JsonSerialize
+                | JavaNative::NdJsonSerialize
+                | JavaNative::JsonDeserialize
+                | JavaNative::NdJsonDeserialize
+                | JavaNative::CsvWrite
+                | JavaNative::CsvWriteRecord
+                | JavaNative::CsvRead
+                | JavaNative::CsvRecords
+                | JavaNative::CborSerialize
+                | JavaNative::CborDeserialize
+                | JavaNative::ChiSquare
+                | JavaNative::IoSerialize
+                | JavaNative::IoDeserialize
+                | JavaNative::BitNot
+                | JavaNative::BitShiftR,
                 _,
             ) => Err(typed()),
             _ => Err(Fault::unsupported(format!(
@@ -833,73 +629,241 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn observe(&self, event: EffectEvent) -> R<()> {
-        if let Some(owner) = &self.prog.effects {
-            owner
-                .record(event, self.stage.get() == Stage::Startup)
-                .map_err(Fault::unsupported)?;
-        }
-        Ok(())
+        self.authority
+            .record(event, self.stage.get() == Stage::Startup)
+            .map_err(Fault::unsupported)
     }
 
-    /// Refuses an operator that changes what lies outside the spec where tier 0 does not
-    /// perform it: during Init or Search, or when the enclosing check denies it
-    fn changes_world(&self, op: Java, what: &str) -> R<()> {
-        // ordered state writers buffer their bytes and never enter this path
-        if self.stage.get() != Stage::Startup || self.cancellable() {
-            return Err(Fault::unsupported(format!(
-                "{} {what}, which cannot run for each state outside ordered evaluation",
-                op.name()
-            )));
+    pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
+        let mut output = self.prints.borrow_mut();
+        self.authority
+            .print(self.stage.get() == Stage::Startup, &mut output, line)
+            .map_err(Fault::unsupported)
+    }
+
+    /// The run's host, which `op` needs to `what`; refused where this machine may not change it
+    fn host(&self, op: &str, what: &str) -> R<&'p HostServices> {
+        self.authority.host().ok_or_else(|| {
+            Fault::unsupported(format!(
+                "{op} {what}, in an evaluation that may not change the host"
+            ))
+        })
+    }
+
+    /// What the run reads of the host, which `op` needs to `what`; refused where this machine
+    /// may not read it
+    fn reads(&self, op: &str, what: &str) -> R<&HostReads> {
+        self.authority.reads().ok_or_else(|| {
+            Fault::unsupported(format!(
+                "{op} {what}, in an evaluation that may not read the host"
+            ))
+        })
+    }
+
+    /// TLC's `CounterExample` over `behavior` (`tlc2.value.impl.CounterExample`): each state
+    /// numbered from 1, each step as the action that took it between its two states, and
+    /// `console |-> FALSE` where the worker that reads it did not report the failure
+    fn counter_example(&self, behavior: &Behavior) -> R<Value> {
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        let states = behavior.states();
+        let numbered = |k: usize| -> R<Value> {
+            let n = i64::try_from(k + 1).map_err(|_| Fault::unsupported("a state number"))?;
+            Ok(Value::tuple(
+                budget.items(vec![Value::Int(n), states[k].clone()])?,
+            ))
+        };
+        let mut numbered_states = Vec::new();
+        for k in 0..states.len() {
+            budget.push(&mut numbered_states, numbered(k)?)?;
         }
-        match &self.prog.effects {
-            Some(owner) => {
-                let effect = match op.reach() {
-                    Reach::Process => ExternalEffect::PROCESS_RUN,
-                    _ => ExternalEffect::FILE_WRITE,
-                };
-                owner
-                    .record(
-                        EffectEvent::External(effect),
-                        self.stage.get() == Stage::Startup,
-                    )
-                    .map_err(|why| Fault::unsupported(format!("{} {what}, {why}", op.name())))?;
-                self.changed_world.set(true);
-                Ok(())
+        let mut steps = Vec::new();
+        for (k, label) in behavior.steps().iter().enumerate() {
+            let step = budget.items(vec![
+                numbered(k)?,
+                self.action_record(label)?,
+                numbered(k + 1)?,
+            ])?;
+            budget.push(&mut steps, Value::tuple(step))?;
+        }
+        // TLC constructs CounterExample unnormalized as [action, state] (+ console when
+        // !reported). When SpecTE is enabled (default, not -noGenerateSpecTE/-noTE/-tool/-continue)
+        // and the counterexample was reported, TLC's SpecTE interns "state" before "action" and
+        // deep-normalizes the record (sorting top-level fields by intern order and normalizing
+        // inner aliased records); otherwise TLC leaves it unnormalized with "action" first
+        let (action, state) = if self.prog.generate_spec_te {
+            let state = i.atom("state");
+            let action = i.atom("action");
+            (action, state)
+        } else {
+            let action = i.atom("action");
+            let state = i.atom("state");
+            (action, state)
+        };
+        let mut fields = vec![
+            (action, Value::set_sorted(budget.items(steps)?)),
+            (state, Value::set_sorted(budget.items(numbered_states)?)),
+        ];
+        if !behavior.reported() {
+            fields.push((i.atom("console"), Value::FALSE));
+            return Value::insertion_record(fields, budget);
+        }
+        let rec = Value::insertion_record(fields, budget)?;
+        if self.prog.generate_spec_te {
+            crate::fingerprint::settle_counterexample(rec, budget)
+        } else {
+            Ok(rec)
+        }
+    }
+
+    /// TLC's record of the action a counterexample's step took, `RecordValue(Action)`: its
+    /// name and where its definition is, from TLC's split of Next where the interpreter
+    /// knows it
+    fn action_record(&self, label: &Option<Label>) -> R<Value> {
+        let refuse =
+            |why: &str| Fault::unsupported(format!("TLCExt!CounterExample's action record {why}"));
+        let label = label
+            .as_ref()
+            .ok_or_else(|| refuse("of a step whose action the search did not keep"))?;
+        // TLC adds the context and parameters of an action that has them
+        if label.args.is_some() {
+            return Err(refuse(&format!("of {}, which has parameters", label.name)));
+        }
+        let entries = self.prog.spec_info.actions.as_deref().ok_or_else(|| {
+            refuse("of an action TLC's split of Next gives, which the interpreter does not know")
+        })?;
+        let mut named = entries.iter().filter(|e| *e.name == *label.name);
+        match (named.next(), named.next()) {
+            (Some(entry), None) => self.spec_entry_record(entry),
+            _ => Err(refuse(&format!(
+                "of {}, which is not one action of TLC's split of Next",
+                label.name
+            ))),
+        }
+    }
+
+    /// The host that runs a process for `op`, and when: once at startup, or in a POSTCONDITION
+    /// of a check that found nothing once nothing the check holds is left unwritten, since
+    /// TLC's process sees every file the check wrote before it, and a held write or staged
+    /// dump has not reached the disk; never for each state, nor in a run the caller may discard
+    fn process_grant(&self, op: JavaNative, what: &str) -> R<(&'p HostServices, ProcessGrant)> {
+        let refuse = |why: &str| Err(Fault::unsupported(format!("{} {what}, {why}", op.name())));
+        let grant = match &*self.context() {
+            Context::Postcondition(Final {
+                counterexample: Counterexample::Empty,
+                ..
+            }) => ProcessGrant::Finalizer,
+            // TLC wrote the trace files of its counterexample before the POSTCONDITION
+            Context::Postcondition(_) => {
+                return refuse("which would run before the trace files TLC writes first");
             }
-            None => Err(Fault::unsupported(format!(
-                "{} {what}, an effect this speculative interpreter check does not perform",
+            Context::Running if self.stage.get() == Stage::Startup => ProcessGrant::Startup,
+            Context::Alias(_) | Context::Running => {
+                return refuse("which cannot run for each state outside ordered evaluation");
+            }
+        };
+        if self.cancellable() {
+            return refuse("which cannot run for each state outside ordered evaluation");
+        }
+        if grant == ProcessGrant::Finalizer
+            && (!self.pending_writes.borrow().is_empty() || self.prog.dump.is_some())
+        {
+            return refuse("which would run before a write the check holds reaches the disk");
+        }
+        Ok((self.host(&op.name(), what)?, grant))
+    }
+
+    /// The grant for a file write of `op`: startup's, which runs once, or a hold on the write
+    /// of an ALIAS in one of TLC's passes over a counterexample or of a POSTCONDITION; never
+    /// one for each state, nor in a run the caller may discard
+    fn write_grant(&self, op: JavaNative, what: &str) -> R<(&'p HostServices, WriteGrant)> {
+        let grant = match &*self.context() {
+            Context::Alias(_) | Context::Postcondition(_) => {
+                Some(WriteGrant::Held(HeldBy::Finalizer))
+            }
+            Context::Running if self.stage.get() == Stage::Startup => Some(WriteGrant::Startup),
+            Context::Running => None,
+        };
+        match grant {
+            Some(grant) if !self.cancellable() => Ok((self.host(&op.name(), what)?, grant)),
+            Some(_) | None => Err(Fault::unsupported(format!(
+                "{} {what}, which cannot run for each state outside ordered evaluation",
                 op.name()
             ))),
         }
     }
 
-    /// One environment variable, `IOEnv.name`. TLC interns every variable's value when it
-    /// loads IOUtils, before it evaluates anything, so a value is new to tier 0 only while
-    /// no evaluation has interned a string, else it would rank after strings TLC ranks it
-    /// before
+    fn write_with<T>(
+        &self,
+        op: JavaNative,
+        path: &Path,
+        shown: &str,
+        mut apply: impl FnMut(GrantedWrite<'_>) -> R<T>,
+    ) -> R<T> {
+        let (host, grant) = self.write_grant(op, &format!("writes {shown}"))?;
+        let by = match grant {
+            WriteGrant::Startup => {
+                let mut result = None;
+                host.write(path, &mut |granted| {
+                    self.changed_world.set(true);
+                    result = Some(apply(granted));
+                })
+                .map_err(|why| {
+                    Fault::unsupported(format!("{} writes {shown}, {why}", op.name()))
+                })?;
+                return result.ok_or_else(|| Fault::unsupported("missing startup write permit"))?;
+            }
+            WriteGrant::Held(by) => by,
+        };
+        let mut slot = None;
+        let result = apply(GrantedWrite::held(host, &mut slot))?;
+        if let Some(held) = slot {
+            self.hold(PendingWrite {
+                path: held.path,
+                data: held.data,
+                mode: held.mode,
+                create_parents: held.create_parents,
+                by,
+            })?;
+        }
+        Ok(result)
+    }
+
+    /// The value of the environment variable `name` as the run reads the host; IOUtils interned
+    /// it already
+    fn env_lookup(&self, name: &str) -> R<Option<String>> {
+        let env = self.authority.environment().ok_or_else(|| {
+            Fault::unsupported(format!(
+                "IOUtils!IOEnv reading {name}, in an evaluation that may not read the host"
+            ))
+        })?;
+        env.var(name).map_err(|why| {
+            Fault::unsupported(format!(
+                "IOUtils!IOEnv reading {name} from a captured environment IOUtils cannot read: \
+                 {why}"
+            ))
+        })
+    }
+
+    /// Whether this machine may make `op`'s read: IOEnv reads the run's environment, which a
+    /// recorded run may have been given, and any other read needs the live host
+    fn may_read(&self, op: JavaNative) -> bool {
+        if op.id() == JavaOverride::IoEnv {
+            self.authority.environment().is_some()
+        } else {
+            self.authority.reads().is_some()
+        }
+    }
+
+    /// A projection from the environment already interned by IOUtils
     fn env_var(&self, name: &Atom) -> R<Value> {
-        let Some(v) = std::env::var_os(name.as_str()) else {
+        let Some(v) = self.env_lookup(name.as_str())? else {
             return Err(Fault::eval(format!(
                 "Attempted to access nonexistent field {} of the record IOEnv",
                 name.as_str()
             )));
         };
-        let v = v.to_string_lossy();
-        let i = &self.prog.interner;
-        // TLC interned it as it loaded IOUtils, after the spec's own strings and before any
-        // it evaluates, which tier 0 matches only for a string interned by then or the first
-        // one after
-        let fresh = match i.get(&v) {
-            Some(a) => a.rank() > self.prog.interned_at_load,
-            None => i.ranked() > self.prog.interned_at_load,
-        };
-        if fresh {
-            return Err(Fault::unsupported(format!(
-                "IOEnv.{}, a string TLC interned when it loaded IOUtils, before the strings this check has made since",
-                name.as_str()
-            )));
-        }
-        Ok(Value::Str(i.atom(&v)))
+        Ok(Value::Str(self.prog.interner.atom(&v)))
     }
 
     /// DyadicRationals!Reduce as its Java computes it: `p` itself when `gcd(p.num, p.den)` is
@@ -912,9 +876,11 @@ impl<'p> Machine<'p> {
                 "DyadicRationals!Reduce of {p}, {why}, which TLC's Java reports in its own words"
             )))
         };
-        let Value::Rec(fs) = p else {
+        let Value::Rec(fs, _) = p else {
             return decline("no record");
         };
+        // the Java normalizes its argument in place before reading it
+        p.normalize_order_in(self.budget())?;
         let i = &self.prog.interner;
         let (Some(den), Some(num)) = (i.get("den"), i.get("num")) else {
             return decline("a record without den and num");
@@ -935,7 +901,8 @@ impl<'p> Machine<'p> {
             return decline("whose gcd Java cannot divide by or hold");
         }
         let g = gcd as i64;
-        Value::rec(
+        // the Java builds the result unnormalized, den before num
+        Value::insertion_record(
             vec![(den, Value::Int(d / g)), (num, Value::Int(n / g))],
             self.budget(),
         )
@@ -965,7 +932,7 @@ impl<'p> Machine<'p> {
         // the Java takes the log only as a tuple
         match self.held_if_ambiguous(&log, &args[0], env) {
             Held::Plain => {}
-            Held::Function | Held::Unknown => return Err(unheld(Java::CausalOrder, &log)),
+            Held::Function | Held::Unknown => return Err(unheld(JavaNative::CausalOrder, &log)),
         }
         let Value::Seq(xs, _) = &log else {
             return Err(decline(format!("of {log}, which is no tuple")));
@@ -1066,17 +1033,11 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let node_k = self.prog.interner.atom("node");
         let edge_k = self.prog.interner.atom("edge");
-        let g_mat;
-        let g = match g {
-            Value::LazyFun(id) => {
-                g_mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                &g_mat
-            }
-            other => other,
-        };
+        let graph = concrete_function(g, budget)?;
+        let g = graph.as_ref();
         fn lookup_field(g: &Value, key: crate::value::Atom) -> R<Option<&Value>> {
             match g {
-                Value::Rec(fs) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
+                Value::Rec(fs, _) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
                 Value::Fun(es, _) if es.iter().all(|(k, _)| matches!(k, Value::Str(_))) => Ok(es
                     .iter()
                     .find(|(k, _)| matches!(k, Value::Str(a) if *a == key))
@@ -1114,14 +1075,8 @@ impl<'p> Machine<'p> {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         for e in edges.iter() {
             budget.tick()?;
-            let e_mat;
-            let e = match e {
-                Value::LazyFun(id) => {
-                    e_mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                    &e_mat
-                }
-                other => other,
-            };
+            let tuple = self.to_tuple(e)?.map(Value::tuple);
+            let e = tuple.as_ref().unwrap_or(e);
             let endpoints = match e {
                 Value::Seq(xs, _) if xs.len() == 2 => Some((&xs[0], &xs[1])),
                 Value::Fun(es, _)
@@ -1169,7 +1124,8 @@ impl<'p> Machine<'p> {
         };
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs) = g else {
+        let graph = concrete_function(g, budget)?;
+        let Value::Rec(fs, _) = graph.as_ref() else {
             return decline("which is no record");
         };
         let field = |n: &str| {
@@ -1269,7 +1225,7 @@ impl<'p> Machine<'p> {
                 "\"{n}\" \\in DOMAIN IOEnv, a name no environment variable can have"
             )));
         }
-        Ok(std::env::var_os(n).is_some())
+        Ok(self.env_lookup(n)?.is_some())
     }
 
     /// `p` resolved against the working directory as the system resolves it: a `..` steps
@@ -1289,11 +1245,12 @@ impl<'p> Machine<'p> {
                 "{op} of the path {p:?}, spelled empty, with a `.`, an empty name or a trailing slash, which Java resolves otherwise than the interpreter does"
             )));
         }
+        let host = self.reads(op, &format!("resolving {p:?}"))?;
         let raw = Path::new(p);
         let full = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
-            std::path::absolute(raw).unwrap_or_else(|_| raw.to_path_buf())
+            host.absolute(raw)
         };
         let missing = || Fault::eval(format!("{op}: {p}: No such file or directory"));
         let mut cur = PathBuf::new();
@@ -1301,154 +1258,97 @@ impl<'p> Machine<'p> {
             match c {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if !cur.is_dir() {
-                        return Err(missing());
+                    if host.is_dir(&cur) {
+                        cur = host.canonicalize(&cur).map_err(|_| missing())?;
+                    } else {
+                        cur = host.on_disk(&cur);
+                        if !self.pending_directory(host, &cur)? {
+                            return Err(missing());
+                        }
                     }
-                    cur = cur.canonicalize().map_err(|_| missing())?;
                     cur.pop();
                 }
                 c => cur.push(c),
             }
         }
-        Ok(on_disk(&cur))
+        Ok(host.on_disk(&cur))
     }
 
     /// Retains the encoded bytes until trace recovery can no longer repeat the write
-    fn write_file(&self, op: Java, path: &Atom, data: Vec<u8>) -> R<()> {
+    fn write_file(&self, op: JavaNative, path: &Atom, data: Vec<u8>) -> R<()> {
+        let writer = file_writer(op)
+            .ok_or_else(|| Fault::unsupported(format!("{} writes no file", op.name())))?;
         if self.stage.get() == Stage::Ordered {
-            if !op.id().runtime_writer() || self.prog.effects.is_none() {
+            if !op.id().runtime_writer() || !self.authority.is_live() {
                 return Err(Fault::unsupported("runtime write without an ordered check"));
             }
             let path = self.path(path.as_str(), &op.name())?;
-            let bytes = data.capacity().saturating_add(path.capacity()) as u64;
-            let label = || "pending runtime file writes".to_string();
-            self.memory.admit_value_growth(bytes, label)?;
-            self.pending_writes.borrow_mut().push(
-                PendingWrite { op, path, data },
-                Some(&self.memory),
-                label,
-            )?;
-            self.memory.record_growth(bytes);
-            return Ok(());
+            return self.hold(PendingWrite {
+                path,
+                data,
+                mode: write_mode(writer),
+                create_parents: writer.creates_parents(),
+                by: HeldBy::Search,
+            });
         }
-        if self.stage.get() != Stage::Startup {
-            self.changes_world(op, &format!("writes {}", path.as_str()))?;
-        }
-        self.write_now(op, path.as_str(), &data)
+        self.write_now(op, writer, path.as_str(), &data)
+    }
+
+    /// Holds `w` until the check publishes its verdict, within the search's memory budget
+    fn hold(&self, w: PendingWrite) -> R<()> {
+        let bytes = w.data.capacity().saturating_add(w.path.capacity()) as u64;
+        let label = || "pending runtime file writes".to_string();
+        self.memory.admit_value_growth(bytes, label)?;
+        self.pending_writes
+            .borrow_mut()
+            .push(w, Some(&self.memory), label)?;
+        self.memory.record_growth(bytes);
+        Ok(())
     }
 
     /// Checks the destinations while the search memory budget still applies
     pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
         let writes = self.pending_writes.take();
-        // check the whole sequence before changing the first file. JSON and CBOR
-        // can create directories that a later CSV append needs
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Destination {
-            File,
-            Directory,
+        if writes.is_empty() {
+            return Ok(PendingWrites(writes));
         }
-        let mut planned = HashMap::new();
-        for w in writes.iter() {
-            let name = w.op.name();
-            let path = w.path.as_path();
-            let invalid =
-                |p: &Path| Fault::unsupported(format!("{name}: cannot write to {}", p.display()));
-            for p in path.ancestors() {
-                let kind = if p == path {
-                    Destination::File
-                } else {
-                    Destination::Directory
-                };
-                if let Some(previous) = planned.get(p) {
-                    if *previous != kind {
-                        return Err(invalid(p));
-                    }
-                    break;
-                }
-                match p.symlink_metadata() {
-                    Ok(m) if m.is_dir() && kind == Destination::Directory => break,
-                    Ok(m) if m.is_file() && kind == Destination::File => {
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(p)
-                            .map_err(|_| invalid(p))?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if kind == Destination::Directory
-                            && matches!(w.op, Java::CsvWrite | Java::CsvWriteRecord)
-                        {
-                            return Err(invalid(p));
-                        }
-                    }
-                    _ => return Err(invalid(p)),
-                }
-                admit_hashmap_insert(&mut planned, p.to_owned(), kind, &self.memory, || {
-                    "runtime file destinations".into()
-                })?;
-            }
-        }
+        let host = self.host("a runtime write", "checking where it writes")?;
+        file::check_destinations(
+            writes.iter().map(PendingWrite::pending),
+            &self.memory,
+            |p| host.probe_write(p),
+        )?;
         Ok(PendingWrites(writes))
     }
 
-    fn write_now(&self, op: Java, path: &str, data: &[u8]) -> R<()> {
+    fn write_now(&self, op: JavaNative, writer: FileWriter, path: &str, data: &[u8]) -> R<()> {
         let name = op.name();
         let short = name.rsplit('!').next().unwrap_or(&name);
         let p = self.path(path, short)?;
         // CSV, Json and CBOR writers return TRUE on success, unlike Serialize and IOExec
         if self.stage.get() == Stage::Startup
-            && let Some(owner) = &self.prog.effects
-            && owner.startup_write(&p) == StartupWrite::Committed
+            && let Some(host) = self.authority.host()
+            && host.startup_write(&p) == StartupWrite::Committed
         {
             return Ok(());
         }
-        if self.stage.get() == Stage::Startup {
-            self.changes_world(op, &format!("writes {path}"))?;
-        }
-        if let Some(owner) = &self.prog.effects {
-            owner.before_write(&p);
-        }
-        write_bytes(op, &p, data)
+        self.write_with(op, &p, path, |granted| {
+            let reads = granted.host().reads();
+            if self.directory_at(reads, &p)? {
+                return Err(Fault::eval(writer.unopened(path, Unopened::Directory)));
+            }
+            if !writer.creates_parents() && self.parent_of(op, reads, &p, path)? == Parent::Missing
+            {
+                return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
+            }
+            let r = granted.write_bytes(&p, data, write_mode(writer), writer.creates_parents());
+            r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
+        })
     }
-}
-
-fn write_bytes(op: Java, p: &Path, data: &[u8]) -> R<()> {
-    let append = matches!(op, Java::CsvWrite | Java::CsvWriteRecord);
-    let name = op.name();
-    let short = name.rsplit('!').next().unwrap_or(&name);
-    if let Some(dir) = p.parent()
-        && !dir.as_os_str().is_empty()
-        && !dir.is_dir()
-    {
-        if append {
-            return Err(Fault::eval(format!(
-                "{short}: {}: no such directory",
-                p.display()
-            )));
-        }
-        std::fs::create_dir_all(dir)
-            .map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", dir.display())))?;
-    }
-    if p.is_dir() {
-        return Err(Fault::eval(format!(
-            "{short}: {}: is a directory",
-            p.display()
-        )));
-    }
-    let r = if append {
-        use std::io::Write as _;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .and_then(|mut f| f.write_all(data))
-    } else {
-        std::fs::write(p, data)
-    };
-    r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
 }
 
 impl<'p> Machine<'p> {
-    /// The bytes [`file_was`] found at `p`, or the error reading them gives
+    /// The bytes [`HostServices::file_was`] found at `p`, or the error reading them gives
     fn bytes_of(&self, p: &Path, was: FileWas, op: &str) -> R<Vec<u8>> {
         match was {
             FileWas::Bytes(b) => Ok(b),
@@ -1469,18 +1369,66 @@ impl<'p> Machine<'p> {
     /// one that may read it more or fewer times than TLC, would take input TLC or the
     /// pipeline after it reads, so tier 0 refuses one before it opens it
     fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
-        if !self.pending_writes.borrow().is_empty() {
-            return Err(Fault::unsupported(format!(
-                "{op} after a pending state write may read stale data"
-            )));
-        }
-        if is_special(p) {
+        let host = self.reads(op, &format!("reading {}", p.display()))?;
+        if host.is_special(p) {
             return Err(Fault::unsupported(format!(
                 "{op} reading {}, which is no regular file, so reading it takes what it holds from every later reader",
                 p.display()
             )));
         }
-        Ok(file_was(p))
+        host.file_was(p).overlay(
+            p,
+            self.pending_writes
+                .borrow()
+                .iter()
+                .map(PendingWrite::pending),
+            |p| host.identity(p),
+        )
+    }
+
+    fn pending_directory(&self, host: &HostReads, p: &Path) -> R<bool> {
+        for w in self.pending_writes.borrow().iter() {
+            if w.pending()
+                .creates_directory(p, &mut |p| host.identity(p))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `p` is a directory once the writes the check holds have landed, as TLC, which
+    /// made them already, finds it
+    fn directory_at(&self, host: &HostReads, p: &Path) -> R<bool> {
+        Ok(host.is_dir(p) || self.pending_directory(host, p)?)
+    }
+
+    /// The directory a writer that makes none opens `p` in, once the writes the check holds
+    /// have landed; one that is neither there nor missing, such as a file, is refused, since
+    /// Java's error for it is not modelled
+    fn parent_of(&self, op: JavaNative, host: &HostReads, p: &Path, shown: &str) -> R<Parent> {
+        let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return Ok(Parent::Present);
+        };
+        if self.directory_at(host, dir)? {
+            return Ok(Parent::Present);
+        }
+        let held = FileWas::Missing.overlay(
+            dir,
+            self.pending_writes
+                .borrow()
+                .iter()
+                .map(PendingWrite::pending),
+            |p| host.identity(p),
+        )?;
+        match (host.identity(dir), held) {
+            (file::Identity::Missing { .. }, FileWas::Missing) => Ok(Parent::Missing),
+            _ => Err(Fault::unsupported(format!(
+                "{} writes {shown}, in {}, which is no directory",
+                op.name(),
+                dir.display()
+            ))),
+        }
     }
 
     /// The text of a file
@@ -1503,47 +1451,23 @@ impl<'p> Machine<'p> {
     /// CSVWrite: the sequence's members, each as TLC prints it, formatted into the template
     /// and appended as a line
     fn csv_write(&self, template: &str, v: &Value, path: &Atom) -> R<Value> {
-        let Value::Seq(xs, _) = v else {
-            return Err(Fault::eval(format!(
-                "CSVWrite of {v}, which is not a sequence"
-            )));
-        };
-        let params: Vec<String> = xs.iter().map(Value::to_string).collect();
-        let mut line = formats::java_format(template, &params)?;
-        line.push_str(NL);
-        self.write_file(Java::CsvWrite, path, line.into_bytes())?;
+        let line = formats::csv_write(template, v, self.budget())?;
+        self.write_file(JavaNative::CsvWrite, path, line.into_bytes())?;
         Ok(Value::TRUE)
     }
 
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
     /// each as TLC prints it, joined by `delim`, appended as lines in TLC's order of the names
     fn csv_write_record(&self, r: &Value, delim: &str, headers: bool, path: &Atom) -> R<Value> {
-        let fields: Vec<(Atom, Value)> = match r {
-            Value::Rec(fs) => fs.to_vec(),
-            Value::Seq(xs, _) if xs.is_empty() => Vec::new(),
-            _ => {
-                return Err(Fault::eval(format!(
-                    "CSVWriteRecord of {r}, which is not a record"
-                )));
-            }
-        };
-        let mut text = String::new();
-        if headers {
-            let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
-            text.push_str(&names.join(delim));
-            text.push_str(NL);
-        }
-        let vals: Vec<String> = fields.iter().map(|(_, v)| v.to_string()).collect();
-        text.push_str(&vals.join(delim));
-        text.push_str(NL);
-        self.write_file(Java::CsvWriteRecord, path, text.into_bytes())?;
+        let text = formats::csv_write_record(r, delim, headers, self.budget())?;
+        self.write_file(JavaNative::CsvWriteRecord, path, text.into_bytes())?;
         Ok(Value::TRUE)
     }
 
     /// CSVRead: each line of the file, split where Java's `String.split` splits it on
     /// `delim`, as a record of `columns`; `<<>>` for a file that does not exist
     fn csv_read(&self, columns: &Value, delim: &str, path: &str) -> R<Value> {
-        let Value::Seq(cols, _) = columns else {
+        let Some(cols) = self.to_tuple(columns)? else {
             return Err(Fault::eval(format!(
                 "CSVRead of the columns {columns}, which are not a sequence"
             )));
@@ -1555,14 +1479,16 @@ impl<'p> Machine<'p> {
         let names = cols
             .iter()
             .map(|c| match c {
-                Value::Str(n) => warpspec_value::external_field(n.as_str()).map(|_| n.clone()),
+                Value::Str(n) => Ok(n.clone()),
                 _ => Err(Fault::eval(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
             })
             .collect::<R<Vec<Atom>>>()?;
+        let lines = formats::java_lines(&text);
+        formats::csv_names_shared(&names, lines.len())?;
         let mut out = Vec::new();
-        for line in formats::java_lines(&text) {
+        for line in lines {
             let vals = formats::java_split(line, delim)?;
             // TLC's Java pairs the names and the values as given, which leaves a record it
             // cannot use when their counts differ
@@ -1574,14 +1500,18 @@ impl<'p> Machine<'p> {
                 )));
             }
             let i = &self.prog.interner;
-            out.push(Value::rec(
-                names
-                    .iter()
-                    .cloned()
-                    .zip(vals.iter().map(|v| Value::Str(i.atom(v))))
-                    .collect(),
-                self.budget(),
-            )?);
+            out.push(if names.is_empty() {
+                Value::empty_seq()
+            } else {
+                Value::insertion_record(
+                    names
+                        .iter()
+                        .cloned()
+                        .zip(vals.iter().map(|v| Value::Str(i.atom(v))))
+                        .collect(),
+                    self.budget(),
+                )?
+            });
         }
         Value::seq(out, self.budget())
     }
@@ -1642,91 +1572,36 @@ impl<'p> Machine<'p> {
         )
     }
 
-    /// SetToSeqs: every sequence holding each member of the finite set once, as a set
-    /// SequencesExt's LongestCommonPrefix as TLC's Java computes it: over the set's members in
-    /// the order TLC normalizes it, whose first is a shortest sequence, the prefix of the
-    /// first that every other shares. What the Java fails on, or computes otherwise than its
-    /// definition (strings, which TLC orders by when they were interned rather than by
-    /// length), is refused rather than worded as TLC words it
-    fn longest_common_prefix(&self, s: &Value) -> R<Value> {
-        let refuse = |why: &str| {
-            Err(Fault::unsupported(format!(
-                "LongestCommonPrefix of {s}, {why}, whose Java error the interpreter does not word as TLC does"
-            )))
+    /// The state record `rec` of the trace rebuilt as a new record, unnormalized in the
+    /// variables' order as TLC builds it
+    fn fresh_state_record(&self, rec: &Value) -> R<Value> {
+        let Value::Rec(fs, _) = rec else {
+            return Ok(rec.clone());
         };
-        if !s.is_set() {
-            return refuse("which is not a set");
-        }
-        let budget = self.budget();
-        if !matches!(crate::value::finite_val(s, budget), Ok(true)) {
-            return refuse("a set TLC cannot list");
-        }
-        let members = s.members(budget)?;
-        let mut seqs = Vec::with_capacity(members.len());
-        for m in members.iter() {
-            match m {
-                Value::Seq(xs, _) => seqs.push(xs.clone()),
-                _ => return refuse("a set of other values than sequences"),
-            }
-        }
-        let Some((first, rest)) = seqs.split_first() else {
-            return refuse("the empty set");
-        };
-        if rest.iter().any(|o| o.len() < first.len()) {
-            return refuse("whose first member as TLC orders it is not a shortest");
-        }
-        let mut upper = first.len();
-        for other in rest {
-            let mut idx = 0;
-            while idx < upper {
-                if !crate::value::eq(&first[idx], &other[idx], budget)? {
-                    upper = idx;
-                }
-                idx += 1;
-            }
-        }
-        Ok(Value::tuple(
-            budget.items_from(upper, first.iter().take(upper).cloned())?,
-        ))
+        let i = &self.prog.interner;
+        let vals = self
+            .prog
+            .hir
+            .vars
+            .iter()
+            .map(|name| {
+                let a = i.atom(name);
+                fs.iter()
+                    .find(|(k, _)| *k == a)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| Fault::eval(format!("a trace state without {name}")))
+            })
+            .collect::<R<Vec<Value>>>()?;
+        self.state_record(&vals)
     }
 
-    fn set_to_seqs(&self, s: &Value) -> R<Value> {
-        if !s.is_set() {
-            return Err(Fault::unsupported(format!(
-                "SetToSeqs of {s}, which is not a set, whose Java error the interpreter does not word as TLC does"
-            )));
-        }
-        // TLC fails on a set it cannot list, in words tier 0 does not give
-        if !matches!(crate::value::finite_val(s, self.budget()), Ok(true)) {
-            return Err(Fault::unsupported(format!(
-                "SetToSeqs of the infinite set {s}"
-            )));
-        }
-        let budget = self.budget();
-        let xs = s.members(budget)?;
-        let n = xs.len();
-        if n > 9 {
-            return Err(Fault::unsupported(format!(
-                "SetToSeqs of a set of {n} members"
-            )));
-        }
-        let mut out = Vec::new();
-        let mut idx: Vec<usize> = (0..n).collect();
-        crate::builtins::permute(&mut idx, 0, &mut |p| {
-            out.push(Value::tuple(
-                budget.items_from(p.len(), p.iter().map(|&j| xs[j].clone()))?,
-            ));
-            Ok(())
-        })?;
-        Value::set(out, budget, true)
-    }
-
-    /// The record IOUtils' process and serialization operators give, its fields in TLC's
-    /// order of their names; [`Machine::java`] refuses it whole where that order is not the
-    /// Java's
+    /// The record IOUtils' process and serialization operators give, its fields in the Java's
+    /// order; [`Machine::java`] refuses it whole where that order is not TLC's order of their
+    /// names, as every such record shares the Java's one array of names, which normalizing
+    /// any of them would reorder under the others
     fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
-        Value::rec(
+        Value::insertion_record(
             vec![
                 (i.atom("exitValue"), Value::Int(exit)),
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
@@ -1737,10 +1612,10 @@ impl<'p> Machine<'p> {
     }
 
     /// Refuses `op`'s result record taken whole where TLC's order of the names `exitValue`,
-    /// `stdout`, `stderr` is not the Java's. The Java builds the record unnormalized, so
-    /// ToString and the JSON and CSV writers show the Java's order, while Print, equality and
-    /// a state normalize it; tier 0 holds only the normalized one
-    fn result_order(&self, op: Java) -> R<()> {
+    /// `stdout`, `stderr` is not the Java's. Every such record shares one static array of
+    /// those names, which normalizing any of them sorts in place under all the others, whose
+    /// values then pair with the wrong names
+    fn result_order(&self, op: JavaNative) -> R<()> {
         let i = &self.prog.interner;
         let names = [i.atom("exitValue"), i.atom("stdout"), i.atom("stderr")];
         if names[0] < names[1] && names[1] < names[2] {
@@ -1752,63 +1627,12 @@ impl<'p> Machine<'p> {
         )))
     }
 
-    /// Refuses `what` of `v` where `v` holds a record TLC may print in the order it was
-    /// built, unlike tier 0
-    pub(crate) fn record_order_holds(&self, what: &str, v: &Value) -> R<()> {
-        match &self.prog.record_order {
-            RecordOrder::MayDiffer(why)
-                if crate::value::holds_multi_field_record(v) || v.has_opaque_lazy() =>
-            {
-                Err(Fault::unsupported(format!(
-                    "{what} of a record, which TLC writes with its fields in the order it was built where nothing normalized it, while the interpreter holds only TLC's order of their names; this spec has {why}"
-                )))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// [`Machine::record_order_holds`] for SVGElemToString, which writes each element's
-    /// attributes in their order and reads the rest of an element by name
-    fn svg_attrs_order_holds(&self, e: &Value) -> R<()> {
-        let Value::Rec(fs) = e else {
-            return Ok(());
-        };
-        for (k, v) in fs.iter() {
-            match k.as_str() {
-                "attrs" => self.record_order_holds("SVG!SVGElemToString", v)?,
-                "children" => match v {
-                    Value::Seq(xs, _) | Value::Set(xs) => {
-                        xs.iter().try_for_each(|c| self.svg_attrs_order_holds(c))?
-                    }
-                    Value::Rec(cs) => {
-                        // the Java writes children held in a record in that record's order
-                        if cs.len() > 1 {
-                            self.record_order_holds("SVG!SVGElemToString", v)?;
-                        }
-                        cs.iter()
-                            .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?
-                    }
-                    Value::Fun(cs, _) => cs
-                        .iter()
-                        .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
-                    Value::LazyFun(id) => {
-                        let mat = self.budget().lazy_eval()?.fun_materialize(*id)?;
-                        self.svg_attrs_order_holds(&mat)?;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted
     /// with `params` as Java's `String.format` does for the template operators, in the
     /// working directory with the environment plus `vars`, and gives its exit value and output
     fn exec(
         &self,
-        op: Java,
+        op: JavaNative,
         vars: Option<&Value>,
         cmd: &Value,
         cmd_expr: &'p Expr,
@@ -1854,19 +1678,22 @@ impl<'p> Machine<'p> {
                 })?;
             }
         }
-        let vars: Vec<(String, String)> = match vars {
+        let vars = vars
+            .map(|v| concrete_function(v, self.budget()))
+            .transpose()?;
+        let vars: Vec<(String, String)> = match vars.as_deref() {
             None => Vec::new(),
-            Some(Value::Rec(fs)) => fs
+            Some(Value::Rec(fs, _)) => fs
                 .iter()
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| {
                     let v = match v {
                         Value::Str(s) => s.as_str().to_string(),
-                        v => v.to_string(),
+                        v => v.to_tla_string(self.budget())?,
                     };
-                    (k.as_str().to_string(), v)
+                    Ok((k.as_str().to_string(), v))
                 })
-                .collect(),
+                .collect::<R<_>>()?,
             Some(Value::Seq(xs, _)) if xs.is_empty() => Vec::new(),
             Some(e) => {
                 return Err(Fault::eval(format!(
@@ -1885,35 +1712,28 @@ impl<'p> Machine<'p> {
                 argv[0]
             )));
         }
-        self.changes_world(op, &format!("runs {}", argv.join(" ")))?;
-        let Some(program) = java_program(&argv[0]) else {
+        let (host, grant) = self.process_grant(op, &format!("runs {}", argv.join(" ")))?;
+        let Some(program) = host.program(&argv[0]) else {
             return Err(Fault::eval(format!(
                 "{short}: Cannot run program \"{}\": error=2, No such file or directory",
                 argv[0]
             )));
         };
-        let run = |shell: bool| {
-            let mut cmd = if shell {
-                let mut c = std::process::Command::new("/bin/sh");
-                c.arg(&program);
-                c
-            } else {
-                std::process::Command::new(&program)
-            };
-            cmd.args(&argv[1..])
-                .envs(vars.iter().map(|(k, v)| (k, v)))
-                .stdin(std::process::Stdio::null())
-                .output()
-        };
-        // as Java's launcher, a file the kernel will not run is read by the shell
-        const ENOEXEC: i32 = 8;
-        let out = match run(false) {
-            Err(e) if e.raw_os_error() == Some(ENOEXEC) => run(true),
-            r => r,
-        }
-        .map_err(|e| Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0])))?;
+        let args: Vec<_> = argv[1..].iter().map(Into::into).collect();
+        let env: Vec<_> = vars
+            .into_iter()
+            .map(|(k, v)| (k.into(), Some(v.into())))
+            .collect();
+        let out = host
+            .run(grant, program.as_os_str(), &args, &env, &mut || {
+                self.changed_world.set(true)
+            })
+            .map_err(Fault::unsupported)?
+            .map_err(|e| {
+                Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0]))
+            })?;
         self.exec_record(
-            exit_value(&out.status),
+            out.exit,
             &String::from_utf8_lossy(&out.stdout),
             &String::from_utf8_lossy(&out.stderr),
         )
@@ -1921,7 +1741,7 @@ impl<'p> Machine<'p> {
 
     /// Evaluates argument `a` of `op`, an operator whose Java turns an argument's error into
     /// its result record
-    fn caught_arg(&self, op: Java, a: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    fn caught_arg(&self, op: JavaNative, a: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         self.eval(a, env, cx).map_err(|f| caught(op, f))
     }
 
@@ -1929,7 +1749,7 @@ impl<'p> Machine<'p> {
     /// `Err` holds what the operator gives instead
     fn txt_options(
         &self,
-        op: Java,
+        op: JavaNative,
         opts: &Value,
         e: &'p Expr,
         env: &Env<'p>,
@@ -1959,7 +1779,7 @@ impl<'p> Machine<'p> {
     /// IOUtils' Serialize in the TXT format, which writes string `v` to `dest` with the
     /// options' charset and open options and reports how that went
     fn serialize(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let op = Java::Serialize;
+        let op = JavaNative::Serialize;
         // the Java reads the options first
         let opts = self.caught_arg(op, &args[2], env, cx)?;
         let txt = match self.txt_options(op, &opts, &args[2], env)? {
@@ -2032,17 +1852,29 @@ impl<'p> Machine<'p> {
                 "Serialize with the open options {open:?}, which change how the file is kept on disk"
             )));
         }
-        self.changes_world(op, &format!("writes {path}"))?;
+
         let p = match self.path(path, "Serialize") {
             Ok(p) => p,
             Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        if let Some(owner) = &self.prog.effects {
-            owner.before_write(&p);
-        }
+        self.write_with(op, &p, path, |granted| {
+            self.serialize_file(granted, &p, path, payload, has, failed)
+        })
+    }
+
+    fn serialize_file(
+        &self,
+        granted: GrantedWrite<'_>,
+        p: &Path,
+        path: &str,
+        payload: &str,
+        has: impl Fn(&str) -> bool,
+        failed: impl Fn(String) -> R<Value>,
+    ) -> R<Value> {
+        let host = granted.host();
         // Java writes without reading what was there, where reading a pipe would take it
-        let was = self.read_was(&p, "Serialize")?;
+        let was = self.read_was(p, "Serialize")?;
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
         // it reads none, so a file it may write but not read takes a write that replaces or
@@ -2050,13 +1882,13 @@ impl<'p> Machine<'p> {
         let whole = has("TRUNCATE_EXISTING") || has("APPEND");
         let prior = match was {
             // CREATE_NEW finds the link itself and makes nothing where it leads
-            FileWas::Missing if has("CREATE_NEW") && is_link(&p) => {
+            FileWas::Missing if has("CREATE_NEW") && host.reads().is_link(p) => {
                 return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
             }
             FileWas::Missing => None,
             FileWas::Dir => Some(Vec::new()),
             FileWas::Bytes(b) => Some(b),
-            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || write_denied(&p) => {
+            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || host.write_denied(p) => {
                 Some(Vec::new())
             }
             FileWas::Unreadable(e) => {
@@ -2066,11 +1898,12 @@ impl<'p> Machine<'p> {
                 )));
             }
         };
-        let missing_dir = p
-            .parent()
-            .is_some_and(|d| !d.as_os_str().is_empty() && !d.is_dir());
+        let missing_dir = || {
+            self.parent_of(JavaNative::Serialize, host.reads(), p, path)
+                .map(|parent| parent == Parent::Missing)
+        };
         match &prior {
-            None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
+            None if !(has("CREATE") || has("CREATE_NEW")) || missing_dir()? => {
                 return failed(format!("java.nio.file.NoSuchFileException: {path}"));
             }
             Some(_) if has("CREATE_NEW") => {
@@ -2082,7 +1915,7 @@ impl<'p> Machine<'p> {
                 ));
             }
             // a file this user may not write, which Java opens and fails on
-            Some(_) if write_denied(&p) => {
+            Some(_) if host.write_denied(p) => {
                 return failed(format!("java.nio.file.AccessDeniedException: {path}"));
             }
             _ => {}
@@ -2097,15 +1930,12 @@ impl<'p> Machine<'p> {
             }
             _ => (bytes.to_vec(), false),
         };
-        let r = if append {
-            use std::io::Write as _;
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&p)
-                .and_then(|mut f| f.write_all(&data))
+        let mode = if append {
+            WriteMode::Append
         } else {
-            std::fs::write(&p, &data)
+            WriteMode::Replace
         };
+        let r = granted.write_bytes(p, &data, mode, false);
         r.map_err(|e| Fault::unsupported(format!("Serialize: {}: {e}", p.display())))?;
         self.exec_record(0, "Finish writing to the file with success!", "")
     }
@@ -2113,7 +1943,7 @@ impl<'p> Machine<'p> {
     /// IOUtils' Deserialize in the TXT format: the file's text as `stdout`, or the error
     /// reading it gave
     fn deserialize(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let op = Java::Deserialize;
+        let op = JavaNative::Deserialize;
         let opts = self.caught_arg(op, &args[1], env, cx)?;
         let txt = match self.txt_options(op, &opts, &args[1], env)? {
             Ok(t) => t,
@@ -2159,12 +1989,13 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// [`Self::held`] of `e`, whose value is `v`, where TLC could hold `v` as either a
-    /// function or the tuple or record it equals; any other value is the one it is
+    /// A sequence may still stand for a function on 1..n. Records carry their Java class
     fn held_if_ambiguous(&self, v: &Value, e: &'p Expr, env: &Env<'p>) -> Held {
         match v {
-            Value::Seq(..) | Value::Rec(_) => self.held(e, env, 0),
-            Value::Fun(..) | Value::LazyFun(_) => Held::Function,
+            Value::Seq(..) => self.held(e, env, 0),
+            Value::Rec(_, RecordForm::Function) | Value::Fun(..) | Value::LazyFun(_) => {
+                Held::Function
+            }
             _ => Held::Plain,
         }
     }
@@ -2172,8 +2003,8 @@ impl<'p> Machine<'p> {
     /// The expression and environment `e` stands for one step on: the body of the
     /// definition or LET it names, the argument a parameter was passed, or a LET's body
     fn follow(&self, e: &'p Expr, env: &Env<'p>) -> Option<(&'p Expr, Env<'p>)> {
-        match e {
-            Expr::Local(s) => {
+        match &e.kind {
+            ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Arg(x, xenv, _) | Binding::Thunk(x, xenv) => Some((x, xenv.clone())),
@@ -2183,15 +2014,15 @@ impl<'p> Machine<'p> {
                     _ => None,
                 }
             }
-            Expr::Call(id, args) => {
-                let op = &self.prog.ops[*id as usize];
+            ExprKind::Call(id, args) => {
+                let op = &self.prog.hir.ops[*id];
                 if op.params.is_empty() {
                     return Some((&op.body, None));
                 }
                 let slots = self.unevaluated(args, &op.params, env)?;
                 Some((&op.body, push(&None, slots)))
             }
-            Expr::CallLocal(s, args) => {
+            ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Let(d, ..) if !d.params.is_empty() => {
@@ -2203,14 +2034,14 @@ impl<'p> Machine<'p> {
                         Some((&l.body, push(lenv, slots)))
                     }
                     Binding::Op(Closure::Global(id)) => {
-                        let op = &self.prog.ops[*id as usize];
+                        let op = &self.prog.hir.ops[*id];
                         let slots = self.unevaluated(args, &op.params, env)?;
                         Some((&op.body, push(&None, slots)))
                     }
                     _ => None,
                 }
             }
-            Expr::Let(g, body) => Some((body, let_frame(g, env, LetFrom::Expression))),
+            ExprKind::Let(g, body) => Some((body, let_frame(g, env, LetFrom::Expression))),
             _ => None,
         }
     }
@@ -2242,25 +2073,39 @@ impl<'p> Machine<'p> {
         if depth > HELD_DEPTH {
             return Held::Unknown;
         }
-        match e {
-            Expr::FuncCons(..) | Expr::Builtin(Bi::ColonGt | Bi::AtAt, _) => Held::Function,
-            Expr::Tuple(_) | Expr::Record(_) | Expr::Lit(_) => Held::Plain,
-            // TLC's Sequences operators build tuples, and the Java builds tuples and records
-            Expr::Builtin(
-                Bi::Append
-                | Bi::Tail
-                | Bi::SubSeq
-                | Bi::Concat
-                | Bi::SelectSeq
-                | Bi::SortSeq
-                | Bi::Java(_),
+        match &e.kind {
+            ExprKind::FuncCons(..) | ExprKind::Builtin(BuiltinId::ColonGt | BuiltinId::AtAt, _) => {
+                Held::Function
+            }
+            ExprKind::Tuple(_) | ExprKind::Record(_) | ExprKind::Lit(_) | ExprKind::Const(_) => {
+                Held::Plain
+            }
+            // these overrides can return a function on 1..n that looks like a tuple
+            ExprKind::Builtin(
+                BuiltinId::Java(
+                    JavaNative::TlcGetOrDefault
+                    | JavaNative::IoDeserialize
+                    | JavaNative::FromCbor
+                    | JavaNative::CborDeserialize,
+                ),
+                _,
+            ) => Held::Unknown,
+            ExprKind::Builtin(
+                BuiltinId::Append
+                | BuiltinId::Tail
+                | BuiltinId::SubSeq
+                | BuiltinId::Concat
+                | BuiltinId::SelectSeq
+                | BuiltinId::SortSeq
+                | BuiltinId::Java(_),
                 _,
             ) => Held::Plain,
-            Expr::Except(base, _) => self.held(base, env, depth + 1),
-            Expr::If(_, a, b) => self
-                .held(a, env, depth + 1)
-                .join(self.held(b, env, depth + 1)),
-            Expr::Case(arms, other) => {
+            ExprKind::Except(base, _) => self.held(base, env, depth + 1),
+            ExprKind::If(_, a, b) => {
+                self.held(a, env, depth + 1)
+                    .join(self.held(b, env, depth + 1))
+            }
+            ExprKind::Case(arms, other) => {
                 let mut h: Option<Held> = None;
                 for x in arms.iter().map(|(_, x)| x).chain(other.as_deref()) {
                     let hx = self.held(x, env, depth + 1);
@@ -2272,108 +2117,6 @@ impl<'p> Machine<'p> {
                 Some((x, xenv)) => self.held(x, &xenv, depth + 1),
                 None => Held::Unknown,
             },
-        }
-    }
-
-    /// How TLC holds the SVG element `v`, which `e` builds, and each of its children: a
-    /// child the Java finds held as a function fails its cast to a record
-    fn svg_held(&self, v: &Value, e: &'p Expr, env: &Env<'p>, depth: u32) -> Held {
-        let h = self.held_if_ambiguous(v, e, env);
-        if h != Held::Plain || depth > HELD_DEPTH {
-            return if h == Held::Plain { Held::Unknown } else { h };
-        }
-        let Value::Rec(fs) = v else {
-            return Held::Plain;
-        };
-        let Some(kids) = fs
-            .iter()
-            .find(|(n, _)| n.as_str() == "children")
-            .map(|(_, c)| c)
-        else {
-            return Held::Plain;
-        };
-        let kids: Vec<&Value> = match kids {
-            Value::Seq(xs, _) => xs.iter().collect(),
-            Value::Rec(cs) => cs.iter().map(|(_, c)| c).collect(),
-            _ => return Held::Plain,
-        };
-        if kids.is_empty() {
-            return Held::Plain;
-        }
-        let field = fs
-            .iter()
-            .find(|(n, _)| n.as_str() == "children")
-            .map(|(n, _)| n);
-        let Some((ce, cenv)) = field.and_then(|f| self.field_expr(e, env, f, depth)) else {
-            return Held::Unknown;
-        };
-        let Some((ce, cenv)) = self.resolve(ce, cenv, depth) else {
-            return Held::Unknown;
-        };
-        let exprs: Vec<(&'p Expr, Env<'p>)> = match ce {
-            // a constant TLC built, as `held` takes it
-            Expr::Lit(_) => return Held::Plain,
-            Expr::Tuple(xs) => xs.iter().map(|x| (x, cenv.clone())).collect(),
-            Expr::Record(cs) => cs.iter().map(|(_, x)| (x, cenv.clone())).collect(),
-            // children a function gives, which the Java takes as it takes a tuple: each is
-            // the body, its bound names standing for keys whose form is not followed
-            Expr::FuncCons(binds, body) => {
-                let env = binds.iter().fold(cenv, |env, b| {
-                    push(&env, (0..b.n).map(|_| Binding::Val(Value::TRUE)).collect())
-                });
-                vec![(&**body, env); kids.len()]
-            }
-            _ => return Held::Unknown,
-        };
-        if exprs.len() != kids.len() {
-            return Held::Unknown;
-        }
-        // one child held as a function fails the whole element, unless another is unknown
-        let held: Vec<Held> = kids
-            .iter()
-            .zip(&exprs)
-            .map(|(k, (x, xenv))| self.svg_held(k, x, xenv, depth + 1))
-            .collect();
-        if held.contains(&Held::Unknown) {
-            Held::Unknown
-        } else if held.contains(&Held::Function) {
-            Held::Function
-        } else {
-            Held::Plain
-        }
-    }
-
-    /// The expression and environment of field `field` of the record `e` builds, where tier
-    /// 0 can follow it to a record literal
-    fn field_expr(
-        &self,
-        e: &'p Expr,
-        env: &Env<'p>,
-        field: &Atom,
-        depth: u32,
-    ) -> Option<(&'p Expr, Env<'p>)> {
-        if depth > HELD_DEPTH {
-            return None;
-        }
-        match e {
-            Expr::Record(fs) => fs
-                .iter()
-                .find(|(n, _)| n == field)
-                .map(|(_, x)| (x, env.clone())),
-            Expr::Except(base, ups) => {
-                let touched = ups.iter().any(|(path, _)| match path.first() {
-                    Some(PathEl::Field(f)) => f == field,
-                    _ => true,
-                });
-                if touched {
-                    return None;
-                }
-                self.field_expr(base, env, field, depth + 1)
-            }
-            _ => {
-                let (x, xenv) = self.follow(e, env)?;
-                self.field_expr(x, &xenv, field, depth + 1)
-            }
         }
     }
 
@@ -2394,21 +2137,23 @@ impl<'p> Machine<'p> {
         if depth > HELD_DEPTH {
             return Held::Unknown;
         }
-        match e {
-            Expr::Record(fs) => fs
+        match &e.kind {
+            ExprKind::Record(fs) => fs
                 .iter()
-                .find(|(n, _)| n == field)
+                .find(|(n, _)| self.prog.atom(*n) == field)
                 .map_or(Held::Unknown, |(_, x)| self.held(x, env, depth + 1)),
-            Expr::Except(base, ups) => {
+            ExprKind::Except(base, ups) => {
                 for (path, x) in ups.iter().rev() {
                     match path.as_slice() {
-                        [PathEl::Field(f)] if f == field => {
+                        [PathEl::Field(f)] if self.prog.atom(*f) == field => {
                             // the new value is in a frame of its own, `@`, which is the old
                             // value, whose form is not followed
                             let at = push(env, vec![Binding::Val(Value::TRUE)]);
                             return self.held(x, &at, depth + 1);
                         }
-                        [PathEl::Field(f), ..] if f == field => return Held::Unknown,
+                        [PathEl::Field(f), ..] if self.prog.atom(*f) == field => {
+                            return Held::Unknown;
+                        }
                         [PathEl::Field(_), ..] => {}
                         _ => return Held::Unknown,
                     }
@@ -2425,7 +2170,7 @@ impl<'p> Machine<'p> {
 
 /// The refusal of `v` passed to `op`, whose Java takes only a tuple or record, where tier 0
 /// cannot tell whether TLC holds it as a function
-fn unheld(op: Java, v: &Value) -> Fault {
+fn unheld(op: JavaNative, v: &Value) -> Fault {
     Fault::unsupported(format!(
         "{} of {v}, which TLC's Java takes only as a tuple or record, where the interpreter cannot tell whether TLC holds it as a function",
         op.name()
@@ -2448,8 +2193,8 @@ impl<'p> Machine<'p> {
     /// site (rejecting computed strings before evaluating `exp`), and returns `TRUE` iff
     /// evaluating `exp` raises a TLC evaluation/module/assert error whose message equals `err`.
     fn assert_error(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let want = match &args[0] {
-            Expr::Lit(Value::Str(s)) => s,
+        let want = match &args[0].kind {
+            ExprKind::Lit(Literal::Str(s)) => self.prog.atom(*s),
             _ => {
                 return Err(Fault::eval(
                     "In computing AssertError, a non-string literal expression was used as the err of an AssertError(err, exp).",
@@ -2460,6 +2205,7 @@ impl<'p> Machine<'p> {
             Ok(_) => Ok(Value::FALSE),
             Err(
                 Fault::Eval(m)
+                | Fault::Method(m)
                 | Fault::Sourced(m)
                 | Fault::Undefined(m)
                 | Fault::Module(m)
@@ -2490,12 +2236,12 @@ impl<'p> Machine<'p> {
     ///   evaluates `expr` twice without caching, matching default BFS TLC (`TLCStateMut.setCached`
     ///   returns `null`, causing `Tool.java` to fall back to `TLCCache(e, d) == e`).
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if expr_reaches_cfg_replace(&args[0], env, &self.prog.ops) {
+        if expr_reaches_cfg_replace(&args[0], env, self.prog.hir.ops.defs()) {
             return Err(Fault::unsupported(
                 "TLCExt!TLCCache over an expression referencing a cfg-replaced operator, whose pre-replacement SANY level differs",
             ));
         }
-        let key_expr = std::ptr::from_ref(&args[0]) as usize;
+        let key_expr = args[0].id();
         // SANY's level of the expression as written: the definition's parameters and bound
         // names are constants, whatever this run bound them to (`SemanticNode.getLevel`)
         let expr_lvl = *self
@@ -2504,7 +2250,7 @@ impl<'p> Machine<'p> {
             .entry(key_expr)
             .or_insert_with(|| {
                 level::expr_level(
-                    &self.prog.ops,
+                    self.prog.hir.ops.defs(),
                     &args[0],
                     env,
                     LevelSemantics::SanyLexical,
@@ -2562,16 +2308,16 @@ impl<'p> Machine<'p> {
                 "TLCStateFun.fingerPrint: PickSuccessor cannot fingerprint an ENABLED witness state",
             ));
         }
-        let next_vals: Vec<Value> = if self.prog.vars.is_empty() {
+        let next_vals: Vec<Value> = if self.prog.hir.vars.is_empty() {
             Vec::new()
         } else {
             match cx.next {
                 crate::eval::St::Full(s) => s.to_vec(),
                 crate::eval::St::Partial(p)
-                    if p.len() >= self.prog.vars.len()
-                        && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+                    if p.len() >= self.prog.hir.vars.len()
+                        && p[..self.prog.hir.vars.len()].iter().all(Option::is_some) =>
                 {
-                    p[..self.prog.vars.len()]
+                    p[..self.prog.hir.vars.len()]
                         .iter()
                         .map(|o| o.clone().expect("checked all Some"))
                         .collect()
@@ -2583,7 +2329,7 @@ impl<'p> Machine<'p> {
                 }
             }
         };
-        if self.prog.view.is_some() || self.prog.symmetry.is_some() {
+        if self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some() {
             return Err(Fault::unsupported(
                 "TLCExt!PickSuccessor with VIEW or SYMMETRY",
             ));
@@ -2593,6 +2339,7 @@ impl<'p> Machine<'p> {
         for v in &next_vals {
             crate::value::fingerprinted(v);
         }
+        // an ALIAS reads the fingerprint set the search left, where a pruned successor is not
         if self.seen_states.borrow().contains(&next_vals) {
             return Ok(Value::TRUE);
         }
@@ -2605,6 +2352,93 @@ impl<'p> Machine<'p> {
         ))
     }
 
+    /// `_Possible!_Counts`: mirrors `tlc2.module._Possible.counts`, normalizing each worker's
+    /// `"s:_possible"` `FcnRcdValue` register and summing its integer entries across workers,
+    /// stopping on non-integer entries, interval-backed functions, or 32-bit integer overflow
+    fn possible_counts(&self) -> R<Value> {
+        let budget = self.budget();
+        if self.stage.get() == Stage::Startup {
+            return Value::fun(Vec::new(), Dom::Listed, budget);
+        }
+        let workers = self.prog.workers.max(1);
+        if matches!(&*self.context(), crate::execution::Context::Running) && workers > 1 {
+            return Err(Fault::unsupported(
+                "_Possible!_Counts during search with multiple workers",
+            ));
+        }
+        let atom = self.prog.interner.atom(crate::check::POSSIBLE_REGISTER);
+        let key = Register::Named(atom.clone());
+        let sources = self.named_register_copies(&key, &atom, false, "_Possible!_Counts")?;
+        let mut totals: Vec<(Value, i32)> = Vec::new();
+        let mut add = |k: Value, v: &Value, mult: u32| -> R<()> {
+            let Value::Int(n) = v else {
+                return Err(Fault::unsupported(
+                    "_Possible!_Counts: non-integer entry in \"s:_possible\"",
+                ));
+            };
+            let n32 = i32::try_from(*n)
+                .ok()
+                .and_then(|v| i32::try_from(mult).ok().and_then(|m| v.checked_mul(m)))
+                .ok_or_else(|| Fault::unsupported("_Possible!_Counts integer overflow"))?;
+            if let Some((_, entry)) = totals.iter_mut().find(|(existing, _)| existing == &k) {
+                *entry = entry
+                    .checked_add(n32)
+                    .ok_or_else(|| Fault::unsupported("_Possible!_Counts integer overflow"))?;
+            } else {
+                totals.push((k, n32));
+            }
+            Ok(())
+        };
+        for (val, mult) in sources {
+            match &val {
+                Value::Fun(kv, Dom::Listed) => {
+                    val.normalize_order_in(budget)?;
+                    for (k, v) in kv.iter() {
+                        add(k.clone(), v, mult)?;
+                    }
+                }
+                Value::Rec(fs, RecordForm::Function) => {
+                    val.normalize_order_in(budget)?;
+                    for (k, v) in fs.iter() {
+                        add(Value::Str(k.clone()), v, mult)?;
+                    }
+                }
+                Value::Seq(xs, Dom::Listed) => {
+                    val.normalize_order_in(budget)?;
+                    for (idx, v) in xs.iter().enumerate() {
+                        add(Value::Int(idx as i64 + 1), v, mult)?;
+                    }
+                }
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval) => {
+                    // `FcnRcdValue` with `intv != null` has `domain == null` in TLC's Java
+                    return Err(Fault::unsupported(
+                        "_Possible!_Counts: interval-backed function in \"s:_possible\"",
+                    ));
+                }
+                // TLC's `_Possible.counts` inspects only `FcnRcdValue` entries and skips tuples,
+                // records, unbuilt lambdas, and non-function values
+                Value::Fun(_, Dom::Tuple | Dom::Unbuilt)
+                | Value::Seq(_, Dom::Tuple | Dom::Unbuilt)
+                | Value::Rec(_, RecordForm::Record)
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Str(_)
+                | Value::Model(_)
+                | Value::Set(_)
+                | Value::Lazy(_)
+                | Value::LazyFun(_) => {}
+            }
+        }
+        if totals.is_empty() {
+            return Value::fun(Vec::new(), Dom::Listed, budget);
+        }
+        let entries: Vec<(Value, Value)> = totals
+            .into_iter()
+            .map(|(k, n)| (k, Value::Int(i64::from(n))))
+            .collect();
+        Value::fun(entries, Dom::Listed, budget)
+    }
+
     /// `TLCExt!ToTrace(CE)`: TLC accepts only a native `CounterExample` value (returning `<<>>`
     /// during startup/search when no counterexample exists) and rejects ordinary records. When
     /// the argument evaluates to the empty counterexample shape `[state |-> {}, action |-> {}]`
@@ -2612,14 +2446,39 @@ impl<'p> Machine<'p> {
     /// cleanly instead of falsely accepting or rejecting.
     fn to_trace_arg(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let is_ce = self.resolve(&args[0], env.clone(), 0).is_some_and(
-            |(e, _)| matches!(e, Expr::Builtin(Bi::Java(Java::CounterExample), a) if a.is_empty()),
+            |(e, _)| matches!(&e.kind, ExprKind::Builtin(BuiltinId::Java(JavaNative::CounterExample), a) if a.is_empty()),
         );
-        let ce = self.eval(&args[0], env, cx)?;
         if is_ce {
-            return Ok(Value::empty_seq());
+            return match &*self.context() {
+                Context::Running
+                | Context::Postcondition(Final {
+                    counterexample: Counterexample::Empty,
+                    ..
+                }) => Ok(Value::empty_seq()),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::States(behavior),
+                    ..
+                }) => Ok(Value::tuple(
+                    self.budget().items(behavior.states().to_vec())?,
+                )),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Lasso,
+                    ..
+                }) => Err(Fault::unsupported(
+                    "TLCExt!ToTrace of a temporal property's lasso",
+                )),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::Unreadable,
+                    ..
+                }) => Err(Fault::unsupported(UNREADABLE)),
+                Context::Alias(_) => Err(Fault::unsupported(
+                    "TLCExt!ToTrace(CounterExample) in an ALIAS",
+                )),
+            };
         }
+        let ce = self.eval(&args[0], env, cx)?;
         let i = &self.prog.interner;
-        let is_empty_ce_shape = if let Value::Rec(fs) = &ce {
+        let is_empty_ce_shape = if let Value::Rec(fs, _) = &ce {
             fs.len() == 2
                 && i.get("state").is_some_and(|sa| {
                     fs.iter()
@@ -2637,12 +2496,13 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Fault::eval(format!(
-            "ToTrace: {ce} is not a TLC CounterExample"
-        )))
+        Err(Value::module_fault(
+            &ce,
+            format!("ToTrace: {ce} is not a TLC CounterExample"),
+        ))
     }
 
-    /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
+    /// Ensures Randomization draws only run unseeded (matching `BuiltinId::RandomElement`'s seeded
     /// soundness contract: an explicit `-seed` depends on TLC's Java `RandomGenerator`).
     fn check_randomization_allowed(&self, op: &str) -> R<()> {
         if self.prog.seed.is_some() {
@@ -2653,16 +2513,32 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Randomization requires a finite EnumerableValue before it attempts a draw
+    fn random_domain(&self, s: &Value) -> R<()> {
+        if !warpspec_tlc_value::tlc_enumerable(s)
+            || !warpspec_tlc_value::finite_val(s, self.budget())?
+        {
+            return Err(Value::module_fault(
+                s,
+                format!("Expected a finite enumerable set, got {s}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// `Randomization!RandomSubset(k, S)`: draws `k` elements of finite set `S` without
     /// replacement (or all of `S` if `k >= Cardinality(S)`), sampling lazily over intervals,
     /// Cartesian products, function sets, record sets, and power sets without enumerating them.
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
-            return Err(Fault::eval(format!(
-                "RandomSubset of {k}, which is no integer"
-            )));
+            return Err(Value::module_fault(
+                k,
+                format!("RandomSubset of {k}, which is no integer"),
+            ));
         };
+        self.random_domain(s)?;
+        // RandomSubset passes negative integers to the sampler, which throws at runtime
         if *k < 0 {
             return Err(Fault::eval(format!(
                 "Attempted to apply the operator overridden by the Java method\n\
@@ -2702,6 +2578,22 @@ impl<'p> Machine<'p> {
                 | crate::value::Lazy::Subset(_)
         ) {
             return Ok(None);
+        }
+        // even a zero draw constructs the enumerator. Product samplers
+        // can use a big integer for the product, but list its factors
+        if crate::value::tlc_is_empty(s, budget)? {
+            return Ok(Some(Value::empty_set()));
+        }
+        let size = |v: &Value| crate::value::tlc_size(v, budget).map(|_| ());
+        match &**l {
+            crate::value::Lazy::Subset(_) | crate::value::Lazy::Interval(..) => size(s)?,
+            crate::value::Lazy::FunSet(d, r) => {
+                size(d)?;
+                size(r)?;
+            }
+            crate::value::Lazy::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
+            crate::value::Lazy::Product(sets) => sets.iter().try_for_each(size)?,
+            _ => return Ok(None),
         }
         let Some(card) = lazy_card_u128(s, budget)? else {
             return Ok(None);
@@ -2844,37 +2736,37 @@ impl<'p> Machine<'p> {
     /// every element independently with probability `n / Cardinality(S)`.
     fn random_set_of_subsets(&self, op: &str, k: &Value, n: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed(&format!("Randomization!{op}"))?;
-        let (Value::Int(k), Value::Int(n)) = (k, n) else {
-            return Err(Fault::eval(format!(
-                "{op} of {k} and {n}, which are not integers"
-            )));
+        // TLC checks both type and sign before moving to the next argument
+        let natural = |arg: &Value| match arg {
+            Value::Int(n @ 0..) => Ok(*n),
+            _ => Err(Value::module_fault(
+                arg,
+                format!("{op} expects a natural number, got {arg}"),
+            )),
         };
-        if *k < 0 || *n < 0 {
-            return Err(Fault::eval(format!(
-                "{op} of {k} and {n}, which are not natural"
-            )));
-        }
+        let (k, n) = (natural(k)?, natural(n)?);
+        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
-        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
-            return Err(Fault::eval(format!(
+        if xs.len() < 63 && (k as u128) > (1u128 << xs.len()) {
+            return Err(Fault::module(format!(
                 "{op} of {k} picks from the {} subsets of {s}",
                 1u128 << xs.len()
             )));
         }
-        if (*n as usize) > xs.len() {
-            return Err(Fault::eval(format!(
+        if (n as usize) > xs.len() {
+            return Err(Fault::module(format!(
                 "{op} of {n} out of {} elements",
                 xs.len()
             )));
         }
-        let mut out = Vec::with_capacity((*k as usize).min(1024));
+        let mut out = Vec::with_capacity((k as usize).min(1024));
         let len = xs.len() as u64;
-        for _ in 0..*k {
+        for _ in 0..k {
             budget.tick()?;
             let mut sub = Vec::new();
             for x in xs.iter() {
-                if len > 0 && self.draw_below(len) < (*n as u64) {
+                if len > 0 && self.draw_below(len) < (n as u64) {
                     sub.push(x.clone());
                 }
             }
@@ -2890,31 +2782,39 @@ impl<'p> Machine<'p> {
         self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
-            return Err(Fault::eval(format!(
-                "RandomSubsetSet of {k}, which is no integer"
-            )));
+            return Err(Value::module_fault(
+                k,
+                format!("RandomSubsetSet of {k}, which is no integer"),
+            ));
         };
         if *k < 0 {
-            return Err(Fault::eval(format!("RandomSubsetSet of {k} subsets")));
+            return Err(Fault::module(format!("RandomSubsetSet of {k} subsets")));
         }
         let Value::Str(ps) = p else {
-            return Err(Fault::eval(format!(
-                "RandomSubsetSet probability {p} is not a string"
-            )));
+            return Err(Value::module_fault(
+                p,
+                format!("RandomSubsetSet probability {p} is not a string"),
+            ));
         };
         let prob: f64 = ps.as_str().trim().parse().map_err(|_| {
-            Fault::eval(format!(
+            Fault::module(format!(
                 "RandomSubsetSet probability \"{}\" is not a number",
                 ps.as_str()
             ))
         })?;
         if !(0.0..=1.0).contains(&prob) {
-            return Err(Fault::eval(format!(
+            return Err(Fault::module(format!(
                 "RandomSubsetSet probability {prob} is outside [0, 1]"
             )));
         }
+        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
+        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
+            return Err(Fault::module(format!(
+                "RandomSubsetSet of {k} picks from SUBSET {s}"
+            )));
+        }
         let mut out = Vec::with_capacity((*k as usize).min(1024));
         for _ in 0..*k {
             budget.tick()?;
@@ -2932,7 +2832,7 @@ impl<'p> Machine<'p> {
     /// The greatest common divisor helper is below; keep `Machine::java_gated` clean.
     pub(crate) fn java_gated(
         &self,
-        op: Java,
+        op: JavaNative,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -2954,41 +2854,13 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// Inserts `(key, val)` into `map`, admitting worst-case hashbrown bucket-table resize growth
-/// through `memory` before calling fallible `try_reserve(1)`, and recording actual growth.
-fn admit_hashmap_insert<K, V>(
-    map: &mut HashMap<K, V>,
-    key: K,
-    val: V,
-    memory: &crate::memory::Gate,
-    what: impl FnOnce() -> String,
-) -> R<()>
-where
-    K: Eq + std::hash::Hash,
-{
-    let old_cap = map.capacity();
-    let entry_bytes = std::mem::size_of::<(K, V)>() + 8;
-    if map.len() >= old_cap {
-        // hashbrown capacities follow `2^k - 1` (0, 3, 7, 15, ...), so growing past `old_cap`
-        // adds `old_cap + 1` slots (at least 4 from empty).
-        let worst_delta = old_cap.saturating_add(1).max(4);
-        let delta = worst_delta.saturating_mul(entry_bytes) as u64;
-        memory.admit(delta, what)?;
-    }
-    map.try_reserve(1)
-        .map_err(|_| Fault::unsupported("TLCCache allocation failed"))?;
-    let new_cap = map.capacity();
-    if new_cap > old_cap {
-        let actual_delta = (new_cap - old_cap).saturating_mul(entry_bytes) as u64;
-        memory.record_growth(actual_delta);
-    }
-    map.insert(key, val);
-    Ok(())
-}
-
 /// Whether `e` transitively references any global or local LET operator whose body resolved
 /// a cfg replacement/override (so TLC's pre-replacement SANY level can differ).
-fn expr_reaches_cfg_replace<'p>(e: &'p Expr, env: &Env<'p>, ops: &[crate::ir::OpDef]) -> bool {
+fn expr_reaches_cfg_replace<'p>(
+    e: &'p Expr,
+    env: &Env<'p>,
+    ops: &[warpspec_sema::hir::OpDef],
+) -> bool {
     let any_op = ops.iter().any(|op| op.uses_cfg_replace);
     if !any_op && env.is_none() {
         return false;
@@ -3023,11 +2895,11 @@ fn expr_reaches_cfg_replace<'p>(e: &'p Expr, env: &Env<'p>, ops: &[crate::ir::Op
 }
 
 fn expr_mentions_op(e: &Expr, op_hit: &[bool]) -> bool {
-    match e {
-        Expr::Call(id, args) => {
-            op_hit[*id as usize] || args.iter().any(|a| expr_mentions_op(a, op_hit))
+    match &e.kind {
+        ExprKind::Call(id, args) => {
+            op_hit[id.index()] || args.iter().any(|a| expr_mentions_op(a, op_hit))
         }
-        Expr::OpRef(id) => op_hit[*id as usize],
+        ExprKind::OpRef(id) => op_hit[id.index()],
         _ => {
             let mut hit = false;
             e.each_child(&mut |c| {
@@ -3045,22 +2917,22 @@ fn expr_mentions_op_with_env<'p>(
     env: &Env<'p>,
     inner: u32,
     op_hit: &[bool],
-    seen_lets: &mut std::collections::HashSet<*const crate::ir::LetDef>,
-    memo: &mut HashMap<(*const crate::ir::LetDef, usize), bool>,
+    seen_lets: &mut std::collections::HashSet<*const warpspec_sema::hir::LetDef>,
+    memo: &mut HashMap<(*const warpspec_sema::hir::LetDef, usize), bool>,
     hit_cycle: &mut bool,
 ) -> bool {
-    match e {
-        Expr::Call(id, args) => {
-            op_hit[*id as usize]
+    match &e.kind {
+        ExprKind::Call(id, args) => {
+            op_hit[id.index()]
                 || args.iter().any(|a| {
                     expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets, memo, hit_cycle)
                 })
         }
-        Expr::OpRef(id) => op_hit[*id as usize],
-        Expr::Local(s) | Expr::CallLocal(s, _) => {
+        ExprKind::OpRef(id) => op_hit[id.index()],
+        ExprKind::Local(s) | ExprKind::CallLocal(s, _) => {
             let mut hit = false;
             if s.depth >= inner {
-                let outer = crate::ir::Slot {
+                let outer = LocalSlot {
                     depth: s.depth - inner,
                     idx: s.idx,
                 };
@@ -3097,14 +2969,14 @@ fn expr_mentions_op_with_env<'p>(
                     }
                 }
             }
-            if !hit && let Expr::CallLocal(_, args) = e {
+            if !hit && let ExprKind::CallLocal(_, args) = &e.kind {
                 hit = args.iter().any(|a| {
                     expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets, memo, hit_cycle)
                 });
             }
             hit
         }
-        Expr::Let(g, body) => {
+        ExprKind::Let(g, body) => {
             g.defs.iter().any(|d| {
                 d.uses_cfg_replace
                     || expr_mentions_op_with_env(
@@ -3126,7 +2998,7 @@ fn expr_mentions_op_with_env<'p>(
                 hit_cycle,
             )
         }
-        Expr::Lambda(lam) => expr_mentions_op_with_env(
+        ExprKind::Lambda(lam) => expr_mentions_op_with_env(
             &lam.body,
             env,
             inner + 1,
@@ -3135,7 +3007,9 @@ fn expr_mentions_op_with_env<'p>(
             memo,
             hit_cycle,
         ),
-        Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+        ExprKind::Quant(_, bs, body)
+        | ExprKind::FuncCons(bs, body)
+        | ExprKind::SetMap(body, bs) => {
             bs.iter().any(|b| {
                 expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets, memo, hit_cycle)
             }) || expr_mentions_op_with_env(
@@ -3148,7 +3022,7 @@ fn expr_mentions_op_with_env<'p>(
                 hit_cycle,
             )
         }
-        Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
             expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets, memo, hit_cycle)
                 || expr_mentions_op_with_env(
                     body,
@@ -3160,7 +3034,7 @@ fn expr_mentions_op_with_env<'p>(
                     hit_cycle,
                 )
         }
-        Expr::Except(g, ups) => {
+        ExprKind::Except(g, ups) => {
             expr_mentions_op_with_env(g, env, inner, op_hit, seen_lets, memo, hit_cycle)
                 || ups.iter().any(|(path, x)| {
                     path.iter().any(|el| match el {
@@ -3193,130 +3067,6 @@ fn expr_mentions_op_with_env<'p>(
             hit
         }
     }
-}
-
-/// The positive entries of a bag sum, before TLC normalizes its domain
-fn merge_bags(left: &Value, right: &Value, budget: Budget<'_>) -> R<Vec<(Value, Value)>> {
-    if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
-        return Err(not_a_bag());
-    }
-    // graph keys are distinct and already in TLC order
-    let mut left = left
-        .graph(budget)?
-        .ok_or_else(not_a_bag)?
-        .into_iter()
-        .peekable();
-    let mut right = right
-        .graph(budget)?
-        .ok_or_else(not_a_bag)?
-        .into_iter()
-        .peekable();
-    let mut entries = Vec::new();
-    while let (Some((a, _)), Some((b, _))) = (left.peek(), right.peek()) {
-        // TLC calls equals on the right key. Conversion can fail on
-        // that side alone, for example a lazy key and a model value
-        let entry = match cmp(b, a, budget)? {
-            Ordering::Greater => left.next().unwrap(),
-            Ordering::Less => right.next().unwrap(),
-            Ordering::Equal => {
-                let (key, l) = left.next().unwrap();
-                let (_, r) = right.next().unwrap();
-                (key, Value::Int(add_counts(l.as_int()?, r.as_int()?)?))
-            }
-        };
-        budget.push(&mut entries, entry)?;
-    }
-    for entry in left.chain(right) {
-        budget.push(&mut entries, entry)?;
-    }
-    Ok(entries)
-}
-
-fn not_a_bag() -> Fault {
-    Fault::module("expected a bag of positive counts")
-}
-
-fn add_counts(total: i64, count: i64) -> R<i64> {
-    if count <= 0 {
-        return Err(Fault::module(format!(
-            "expected a positive bag count, got {count}"
-        )));
-    }
-    if count > i64::from(i32::MAX) - total {
-        // Java's Bags.addCounts uses Math.addExact in both integer modes.
-        // its EvalException is a module error even without --tlc-ints
-        return Err(Fault::module(format!(
-            "Overflow when computing {total}+{count}"
-        )));
-    }
-    Ok(total + count)
-}
-
-/// `Bags!IsABag(v)`: `TRUE` iff `v` is a function (sequence, record, or general function)
-/// whose every image value is a positive integer (`n > 0`), and `FALSE` for any other value.
-fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
-    let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
-    match v {
-        Value::Seq(xs, _) => Ok(xs.iter().all(pos_int)),
-        Value::Rec(fs) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
-        Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
-        Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            is_a_bag(&mat, budget)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// `Functions!IsInjective(v)` as TLC's Java computes it: whether no two of the values of the
-/// function, tuple or record `v`, or of the sets a set of records `[a : S, ...]` gives its
-/// fields, are equal. TLC fails on any other value, and on two values it cannot compare,
-/// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
-/// rather than word TLC's error
-fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-        return is_injective(&mat, budget);
-    }
-    let values: Vec<&Value> = match v {
-        Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(fs) => fs.iter().map(|(_, x)| x).collect(),
-        Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
-        Value::Lazy(l) => match &**l {
-            Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),
-            _ => {
-                return Err(Fault::unsupported(format!(
-                    "Functions!IsInjective of the set {v}, which TLC's Java fails on"
-                )));
-            }
-        },
-        _ => {
-            return Err(Fault::unsupported(format!(
-                "Functions!IsInjective of {v}, which is not a function and which TLC's Java fails on"
-            )));
-        }
-    };
-    // every pair is compared, even past a duplicate: TLC's Java visits the values in its own
-    // order, so an incomparable pair anywhere may fail there before any duplicate is found
-    let mut injective = true;
-    for (i, a) in values.iter().enumerate() {
-        for b in &values[i + 1..] {
-            // the pairs grow as the square of the length, so a long tuple must still see the
-            // deadline and cancellation
-            budget.tick()?;
-            match crate::value::eq(a, b, budget) {
-                Ok(true) => injective = false,
-                Ok(false) => {}
-                Err(Fault::Eval(m)) => {
-                    return Err(Fault::unsupported(format!(
-                        "Functions!IsInjective over values TLC's Java may compare in another order: {m}"
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(injective)
 }
 
 /// Exact finite cardinality of a lazy set for `RandomSubset` unranking.
@@ -3556,20 +3306,20 @@ pub struct PendingWrites(crate::memory::BudgetedVec<PendingWrite>);
 impl PendingWrites {
     /// Destinations in evaluation order, including repeated appends
     pub fn entries(&self) -> impl Iterator<Item = (&Path, &[u8], bool)> {
-        self.0.iter().map(|w| {
-            (
-                w.path.as_path(),
-                w.data.as_slice(),
-                matches!(w.op, Java::CsvWrite | Java::CsvWriteRecord),
-            )
-        })
+        self.0
+            .iter()
+            .map(|w| (w.path.as_path(), w.data.as_slice(), w.appends()))
     }
 
-    /// Consumes the batch once the gate has approved publication
-    pub fn commit(self, _permit: &warpspec_abi::effect_gate::PublishOutput) -> Result<(), String> {
-        for w in self.0.iter() {
-            write_bytes(w.op, &w.path, &w.data).map_err(|f| f.message().to_owned())?;
-        }
-        Ok(())
+    /// Transfer the encoded bytes to the selected search for reservation
+    pub fn into_entries(self) -> impl Iterator<Item = (PathBuf, Vec<u8>, bool)> {
+        self.0.into_iter().map(|w| {
+            let append = w.appends();
+            (w.path, w.data, append)
+        })
     }
 }
+
+/// Why a counterexample whose ALIAS raised is refused
+const UNREADABLE: &str = "a counterexample on whose state the worker's ALIAS raised, which TLC \
+                          keeps as an _ALIASEvalError record";

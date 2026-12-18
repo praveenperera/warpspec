@@ -13,12 +13,13 @@
 //! the bit. Any coupling, down to one field whose position one set picks and whose value the
 //! other remaps, keeps the whole group's images
 
-use crate::cv::{CV, R, Sym, Univ};
 use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
+use crate::univ::Staged;
+use crate::univ::{Lazy, R, Univ, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::rc::Rc;
 use warpspec_abi::FaultCause;
+use warpspec_tlc_value::{Budget, DomainOrder, Items};
 
 /// A permutation of model values; points it fixes are left out
 pub type Perm = BTreeMap<String, String>;
@@ -27,11 +28,11 @@ pub type Perm = BTreeMap<String, String>;
 const MAX_GROUP: usize = 40320;
 
 /// The adjacent transpositions of `vals`, which generate every permutation of it
-pub fn generators(vals: &[CV]) -> R<Vec<Perm>> {
+pub fn generators(vals: &[Value]) -> R<Vec<Perm>> {
     let names: Vec<String> = vals
         .iter()
         .map(|v| match v {
-            CV::Model(m) => Ok(m.clone()),
+            Value::Model(m) => Ok(m.to_string()),
             v => Err(format!("SYMMETRY permutes model values only, not {v}").into()),
         })
         .collect::<R<_>>()?;
@@ -42,24 +43,24 @@ pub fn generators(vals: &[CV]) -> R<Vec<Perm>> {
 }
 
 /// A permutation given as a constant function from model values to model values
-pub fn from_fun(f: &CV) -> R<Perm> {
+pub fn from_fun(f: &Value) -> R<Perm> {
     let g = f
-        .graph()
+        .stage_graph()
         .ok_or_else(|| format!("SYMMETRY: {f} is not a function"))?;
     // TLC takes a member that merges or leaves its domain as given, and then finds orbits
     // that are not ones, so only a bijection of the domain onto itself is taken
-    let domain: BTreeSet<&CV> = g.iter().map(|(k, _)| k).collect();
-    let image: BTreeSet<&CV> = g.iter().map(|(_, v)| v).collect();
+    let domain: BTreeSet<&Value> = g.iter().map(|(k, _)| k).collect();
+    let image: BTreeSet<&Value> = g.iter().map(|(_, v)| v).collect();
     if domain != image || domain.len() != g.len() {
         return Err(format!("SYMMETRY: {f} is not a permutation of its domain").into());
     }
     let mut p = Perm::new();
     for (k, v) in g {
         match (k, v) {
-            (CV::Model(a), CV::Model(b)) if a != b => {
-                p.insert(a, b);
+            (Value::Model(a), Value::Model(b)) if a != b => {
+                p.insert(a.to_string(), b.to_string());
             }
-            (CV::Model(_), CV::Model(_)) => {}
+            (Value::Model(_), Value::Model(_)) => {}
             (k, v) => {
                 return Err(
                     format!("SYMMETRY: {k} :> {v} does not map a model value to one").into(),
@@ -110,33 +111,72 @@ pub fn group(gens: &[Perm]) -> R<Vec<Perm>> {
 }
 
 /// `c` with every model value renamed by `p`
-pub fn apply(c: &CV, p: &Perm) -> CV {
-    match c {
-        CV::Model(m) => CV::Model(p.get(m).unwrap_or(m).clone()),
-        CV::Tup(xs) => CV::Tup(xs.iter().map(|x| apply(x, p)).collect()),
-        CV::Rec(fs) => CV::rec(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect()),
-        CV::Fun(kv) => CV::fun(kv.iter().map(|(k, v)| (apply(k, p), apply(v, p))).collect()),
-        CV::Set(xs) => CV::set(xs.iter().map(|x| apply(x, p)).collect()),
-        CV::Sym(s) => CV::Sym(Box::new(apply_sym(s, p))),
-        CV::Bool(_) | CV::Int(_) | CV::Str(_) => c.clone(),
-    }
+fn apply(c: &Value, p: &Perm) -> R<Value> {
+    let b = Budget::OUTSIDE_EVAL;
+    Ok(match c {
+        warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Model(m) => p
+            .get(m.as_str())
+            .cloned()
+            .map_or_else(|| c.clone(), |name| Value::Model(m.renamed(name))),
+        Value::Seq(xs, dom) => Value::Seq(
+            xs.updated(b.try_collect(xs.iter().map(|x| apply(x, p)))?, b)?,
+            *dom,
+        ),
+        Value::Rec(fs, form) => Value::Rec(
+            fs.updated(
+                b.try_collect(fs.iter().map(|(k, x)| Ok((k.clone(), apply(x, p)?))))?,
+                b,
+            )?,
+            *form,
+        ),
+        Value::Fun(kv, dom) => {
+            let entries = b.try_collect(
+                kv.snapshot_iter()
+                    .map(|(k, v)| Ok((apply(k, p)?, apply(v, p)?))),
+            )?;
+            // a renamed key can change the canonical slot, but never the order TLC has observed
+            let graph = crate::stage::TlcOrder::default().tlc(|b| match kv.domain_order() {
+                DomainOrder::Insertion | DomainOrder::Failed => Items::insertion_graph(entries, b),
+                DomainOrder::Normalized => Items::normalized_graph(entries, b),
+                DomainOrder::Unchecked => b.items(Items::normalized_graph(entries, b)?.to_vec()),
+            })?;
+            Value::Fun(graph, *dom)
+        }
+        Value::Set(xs) => Value::stage_listed(b.try_collect(xs.iter().map(|x| apply(x, p)))?),
+        Value::Lazy(s) => Value::Lazy(s.described_like(apply_sym(s, p)?)),
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) => c.clone(),
+    })
 }
 
 /// A described set with every model value in its parameters renamed by `p`, so that
 /// `SUBSET {a}` and `[{a} -> BOOLEAN]` move with `a` the way their elements would
-fn apply_sym(s: &Sym, p: &Perm) -> Sym {
-    match s {
-        Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => s.clone(),
-        Sym::Seq(x) => Sym::Seq(apply(x, p)),
-        Sym::FuncSet(d, r) => Sym::FuncSet(apply(d, p), apply(r, p)),
-        Sym::Subset(x) => Sym::Subset(apply(x, p)),
-        Sym::RecSet(fs) => Sym::RecSet(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect()),
-        Sym::Product(xs) => Sym::Product(xs.iter().map(|x| apply(x, p)).collect()),
-        Sym::Cup(xs) => Sym::Cup(xs.iter().map(|x| apply(x, p)).collect()),
-        Sym::Unlisted(x) => Sym::Unlisted(apply(x, p)),
-        Sym::Diff(a, b) => Sym::Diff(apply(a, p), apply(b, p)),
-        Sym::Perms(b) => Sym::Perms(apply(b, p)),
-    }
+fn apply_sym(s: &Lazy, p: &Perm) -> R<Lazy> {
+    Ok(match s {
+        warpspec_tlc_value::Lazy::Cap(..)
+        | warpspec_tlc_value::Lazy::Filter(_)
+        | warpspec_tlc_value::Lazy::FailedFilter(..)
+        | warpspec_tlc_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any | Lazy::Interval(..) => s.clone(),
+        Lazy::Seq(x) => Lazy::Seq(apply(x, p)?),
+        Lazy::FunSet(d, r) => Lazy::FunSet(apply(d, p)?, apply(r, p)?),
+        Lazy::Subset(x) => Lazy::Subset(apply(x, p)?),
+        Lazy::RecSet(fs) => Lazy::RecSet(
+            fs.iter()
+                .map(|(n, x)| Ok((n.clone(), apply(x, p)?)))
+                .collect::<R<_>>()?,
+        ),
+        Lazy::Product(xs) => Lazy::Product(xs.iter().map(|x| apply(x, p)).collect::<R<_>>()?),
+        Lazy::Union(sets) => Lazy::Union(apply(sets, p)?),
+        Lazy::Cup(a, b, _) => Lazy::cup(apply(a, p)?, apply(b, p)?),
+        Lazy::Held(_, x) => {
+            let v = apply(x, p)?;
+            let Value::Set(xs) = &v else { unreachable!() };
+            Lazy::Held(xs.clone(), v)
+        }
+        Lazy::Diff(a, b) => Lazy::Diff(apply(a, p)?, apply(b, p)?),
+        Lazy::Perms(b) => Lazy::Perms(apply(b, p)?),
+    })
 }
 
 /// `t` without where its bounds came from: that changes what crossing a bound means, not how
@@ -172,29 +212,23 @@ fn encoding(t: &Ty) -> Ty {
     }
 }
 
-/// Shared caches across one `canon` or `fixed_vars` pass over a `Layout`: O(1) element
-/// index tables per `Univ` (avoiding repeated `BTreeMap` / `CV::cmp` lookups) and cached
-/// self-comparability results for large universes
+/// Self-comparability results shared across one pass over a layout
 #[derive(Default)]
-struct SymCache<'a> {
-    univ_idx: HashMap<*const Univ, HashMap<&'a CV, usize>>,
+struct SymCache {
+    feedback: Rc<crate::ctx::Feedback>,
     comparable: HashMap<*const Univ, bool>,
     comparable_dom: HashMap<*const Univ, bool>,
 }
 
-impl<'a> SymCache<'a> {
+impl SymCache {
     /// Where each element of `u` goes under `p`, by index, using a cached hash index for `u`
-    fn remap(&mut self, u: &'a Univ, p: &Perm, path: &str) -> R<Vec<usize>> {
-        let idx = self
-            .univ_idx
-            .entry(u as *const Univ)
-            .or_insert_with(|| u.list.iter().enumerate().map(|(i, x)| (x, i)).collect());
+    fn remap(&mut self, u: &Univ, p: &Perm, path: &str) -> R<Vec<usize>> {
         u.list
             .iter()
             .map(|x| {
-                let y = apply(x, p);
-                idx.get(&y).copied().ok_or_else(|| {
-                    crate::stage::want(u, &y);
+                let y = apply(x, p)?;
+                u.code_of(&y)?.ok_or_else(|| {
+                    self.feedback.want(u, &y);
                     format!(
                         "{path}: holds {x} but not its symmetric image {y}, so SYMMETRY does not apply"
                     ).into()
@@ -203,21 +237,21 @@ impl<'a> SymCache<'a> {
             .collect()
     }
 
-    fn univ_comparable(&mut self, u: &'a Univ) -> bool {
+    fn univ_comparable(&mut self, u: &Univ) -> bool {
         *self
             .comparable
             .entry(u as *const Univ)
             .or_insert_with(|| <crate::stage::Gen>::cvs_compare(u.list.iter()))
     }
 
-    fn univ_comparable_dom(&mut self, u: &'a Univ) -> bool {
+    fn univ_comparable_dom(&mut self, u: &Univ) -> bool {
         *self
             .comparable_dom
             .entry(u as *const Univ)
             .or_insert_with(|| <crate::stage::Gen>::cvs_compare_dom(u.list.iter()))
     }
 
-    fn ty_self_comparable(&mut self, t: &'a Ty) -> bool {
+    fn ty_self_comparable(&mut self, t: &Ty) -> bool {
         match t {
             Ty::Int { .. } | Ty::Bool | Ty::Dyn => true,
             Ty::Enum(u) | Ty::Set(u) => self.univ_comparable(u),
@@ -230,8 +264,8 @@ impl<'a> SymCache<'a> {
             Ty::Map { keys, val } => self.univ_comparable_dom(keys) && self.ty_self_comparable(val),
             Ty::Var { shapes, fields } => {
                 shapes.list.iter().all(|sh| {
-                    matches!(sh, CV::Set(ns) if ns.iter().all(|n| matches!(n, CV::Str(_))))
-                        || matches!(sh, CV::Model(m) if crate::cv::model_type(m).is_none())
+                    matches!(sh, Value::Set(ns) if ns.iter().all(|n| matches!(n, Value::Str(_))))
+                        || matches!(sh, Value::Model(m) if crate::univ::model_type(m).is_none())
                 }) && fields.iter().all(|(_, ft)| self.ty_self_comparable(ft))
             }
         }
@@ -306,7 +340,7 @@ struct Look {
 /// The image of one group element over the packed layout: bit runs copied by a shift, which
 /// merge into one masked shift per (source word, destination word, distance), and fields
 /// remapped through tables
-struct Emit<'a, 'b> {
+struct Emit<'b> {
     p: &'b Perm,
     /// (destination word, source word, distance) -> the source bits moved that far
     shifts: BTreeMap<(usize, usize, i32), u64>,
@@ -320,7 +354,7 @@ struct Emit<'a, 'b> {
     /// the image
     sorts: Vec<(Pos, Vec<Pos>)>,
     /// shared caches across group elements
-    cache: &'b mut SymCache<'a>,
+    cache: &'b mut SymCache,
     /// per-element remap cache, keyed by `Univ` identity
     remaps: HashMap<*const Univ, Rc<Vec<usize>>>,
     /// per-element table offset cache, keyed by `(Univ, field width)`
@@ -364,9 +398,9 @@ fn ends(s: &Span) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-impl<'a> Emit<'a, '_> {
+impl Emit<'_> {
     /// Cached remap of `u` under `self.p`
-    fn remap(&mut self, u: &'a Univ, path: &str) -> R<Rc<Vec<usize>>> {
+    fn remap(&mut self, u: &Univ, path: &str) -> R<Rc<Vec<usize>>> {
         let key = u as *const Univ;
         if let Some(m) = self.remaps.get(&key) {
             return Ok(Rc::clone(m));
@@ -377,7 +411,7 @@ impl<'a> Emit<'a, '_> {
     }
 
     /// Cached table offset for remapping `u` in a `width`-bit field under `self.p`
-    fn table_for(&mut self, u: &'a Univ, m: &[usize], width: u32) -> (u32, bool) {
+    fn table_for(&mut self, u: &Univ, m: &[usize], width: u32) -> (u32, bool) {
         let key = (u as *const Univ, width);
         if let Some(&res) = self.univ_tables.get(&key) {
             return res;
@@ -456,7 +490,7 @@ impl<'a> Emit<'a, '_> {
     /// Whether `p` leaves every value of `t` unchanged; an error when it takes some value of
     /// `t` outside `t`. Every part is checked, a zero-width one included, since a part `p`
     /// fixes can still be one whose image is missing
-    fn fixed(&mut self, t: &'a Ty, path: &str) -> R<bool> {
+    fn fixed(&mut self, t: &Ty, path: &str) -> R<bool> {
         Ok(match t {
             // a handle's value is only in the arena, which `canon` permutes at run time
             Ty::Dyn => false,
@@ -480,8 +514,9 @@ impl<'a> Emit<'a, '_> {
             Ty::Fun(kv) => {
                 let mut all = true;
                 for (k, t) in kv {
-                    let k2 = apply(k, self.p);
-                    let Some((_, target)) = kv.iter().find(|(k, _)| *k == k2) else {
+                    let k2 = apply(k, self.p)?;
+                    let Some((_, target)) = kv.iter().find(|(k, _)| k.same_runtime_identity(&k2))
+                    else {
                         return Err(format!(
                             "{path}: domain holds {k} but not its symmetric image {k2}"
                         )
@@ -508,7 +543,7 @@ impl<'a> Emit<'a, '_> {
     /// Whether the image of a value of type `t` reads the conditions `leaf` is given: whether
     /// a lookup in it could turn the zero bits of an absent value into nonzero ones. Shifts,
     /// and a set's moved bits, keep zero bits zero, and so does a table that maps 0 to itself
-    fn reads_conds(&mut self, t: &'a Ty, path: &str) -> R<bool> {
+    fn reads_conds(&mut self, t: &Ty, path: &str) -> R<bool> {
         if t.width()? == 0 || self.fixed(t, path)? {
             return Ok(false);
         }
@@ -547,7 +582,7 @@ impl<'a> Emit<'a, '_> {
     /// Whether every two values of `t` compare in TLC without an error; refused when
     /// permuting states under SYMMETRY could compare incomparable types where packed `canon`
     /// would silently order their bit patterns
-    fn check_comparable_ty(&mut self, t: &'a Ty, path: &str) -> R<()> {
+    fn check_comparable_ty(&mut self, t: &Ty, path: &str) -> R<()> {
         if !self.cache.ty_self_comparable(t) {
             return Err(format!(
                 "{path}: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
@@ -561,7 +596,7 @@ impl<'a> Emit<'a, '_> {
     /// container already moves this value to a different slot under `self.p`
     fn leaf(
         &mut self,
-        t: &'a Ty,
+        t: &Ty,
         a: &Span,
         b: &Span,
         conds: &[Cond],
@@ -623,10 +658,13 @@ impl<'a> Emit<'a, '_> {
                     off += ft.width()?;
                 }
                 for (i, (k, ft)) in kv.iter().enumerate() {
-                    let k2 = apply(k, self.p);
-                    let j = kv.iter().position(|(k, _)| *k == k2).ok_or_else(|| {
-                        format!("{path}: domain holds {k} but not its symmetric image {k2}")
-                    })?;
+                    let k2 = apply(k, self.p)?;
+                    let j = kv
+                        .iter()
+                        .position(|(k, _)| k.same_runtime_identity(&k2))
+                        .ok_or_else(|| {
+                            format!("{path}: domain holds {k} but not its symmetric image {k2}")
+                        })?;
                     let fw = ft.width()?;
                     let (x, y) = (sub(a, offs[i], fw), sub(b, offs[j], fw));
                     self.leaf(ft, &x, &y, conds, moved || i != j, &format!("{path}[{k}]"))?;
@@ -706,7 +744,11 @@ impl<'a> Emit<'a, '_> {
                     let has: Vec<bool> = shapes
                         .list
                         .iter()
-                        .map(|s| s.elems().is_ok_and(|xs| xs.contains(&CV::Str(n.clone()))))
+                        .map(|s| {
+                            s.elems().is_ok_and(|xs| {
+                                xs.iter().any(|x| matches!(x, Value::Str(k) if k == n))
+                            })
+                        })
                         .collect();
                     let mut c = conds.to_vec();
                     let path_n = format!("{path}.{n}");
@@ -747,7 +789,7 @@ impl<'a> Emit<'a, '_> {
     /// `leaf` builds any value's, and each bit it moves, and each field it looks up, is then
     /// placed where the key holds it. An empty slot's lookups can write nonzero bits, which
     /// the image clears when it sorts the slots
-    fn sparse(&mut self, t: &'a Ty, ps: &[Pos], qs: &[Pos], path: &str) -> R<()> {
+    fn sparse(&mut self, t: &Ty, ps: &[Pos], qs: &[Pos], path: &str) -> R<()> {
         let cw = t.width()?;
         // the key bit of each code bit
         let mut kb = vec![None; cw as usize];
@@ -852,7 +894,7 @@ impl<'a> Emit<'a, '_> {
     }
 
     /// Moves the image of the value at `src` into `dst`, which has the same type
-    fn mv(&mut self, src: &'a Lay, dst: &'a Lay, moved: bool, path: &str) -> R<()> {
+    fn mv(&mut self, src: &Lay, dst: &Lay, moved: bool, path: &str) -> R<()> {
         match (src, dst) {
             // a field and its image can have different encodings (bounds inferred per
             // argument, say 0..2 at f[a] and 1..3 at f[b]); copying bits between them would
@@ -1009,10 +1051,10 @@ impl<'a> Emit<'a, '_> {
             }
             (Lay::Fun(kv), Lay::Fun(kv2)) => {
                 for (k, a) in kv {
-                    let k2 = apply(k, self.p);
+                    let k2 = apply(k, self.p)?;
                     let b = kv2
                         .iter()
-                        .find(|(k, _)| *k == k2)
+                        .find(|(k, _)| k.same_runtime_identity(&k2))
                         .map(|(_, l)| l)
                         .ok_or_else(|| {
                             format!("{path}: domain holds {k} but not its symmetric image {k2}")
@@ -1107,61 +1149,16 @@ impl Tables {
             self.sorts.entry(n.id).or_insert((*n, slots.clone()));
         }
     }
-
-    /// Whether some lookup reads or writes a field in two parts, or some image must sort a
-    /// sparse set's slots, which only the extended `canon` does
-    fn extended(&self) -> bool {
-        !self.sorts.is_empty()
-            || self
-                .looks
-                .iter()
-                .any(|l| l.src.hi().is_some() || l.dshr != 0)
-    }
-}
-
-fn row<T: std::fmt::Debug>(xs: impl IntoIterator<Item = T>) -> String {
-    xs.into_iter()
-        .map(|x| format!("{x:?}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// A `const` array of `items`, or of the single `zero` when there are none: the `_AT` bounds
-/// never reach that entry, and the C-family lowerings have no type for an empty array
-fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
-    let items = if items.is_empty() {
-        vec![zero.to_string()]
-    } else {
-        items
-    };
-    format!(
-        "const {name}: [{ty}; {}] = [{}];\n",
-        items.len(),
-        items.join(", ")
-    )
-}
-
-/// Rust source for `canon`, the least of a state and its images under `group`. Each image
-/// is a few masked shifts and table lookups per word, read from tables rather than unrolled,
-/// so code size does not grow with the group. Images are built a word at a time and
-/// compared with the least so far as they go, so most stop after their first word
-#[cfg(test)]
-pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
-    let mut tables = HashMap::new();
-    let mut flat = Vec::new();
-    let mut cache = SymCache::default();
-    let images = images(layout, group, &mut tables, &mut flat, &mut cache)?;
-    Ok(plan(layout, &[images], flat).source())
 }
 
 /// The images of the elements of `group` over `layout`, their remap tables added to `tables`
 /// and `flat`
-fn images<'a>(
-    layout: &'a Layout,
+fn images(
+    layout: &Layout,
     group: &[Perm],
     tables: &mut HashMap<Vec<u64>, u32>,
     flat: &mut Vec<u64>,
-    cache: &mut SymCache<'a>,
+    cache: &mut SymCache,
 ) -> R<Vec<Image>> {
     let mut out = Vec::new();
     for p in group {
@@ -1184,9 +1181,12 @@ fn images<'a>(
                     l,
                     Lay::Leaf(_, Ty::Seq { .. }) | Lay::Wide(_, Ty::Seq { .. })
                 ) {
-                    crate::stage::DYN_WANT.with(|w| {
-                        w.borrow_mut().insert(n.clone(), why.to_string());
-                    });
+                    cache
+                        .feedback
+                        .encoding
+                        .dyn_want
+                        .borrow_mut()
+                        .insert(n.clone(), why.to_string());
                 }
                 return Err(why);
             }
@@ -1264,8 +1264,12 @@ fn decimal_product(xs: &[usize]) -> String {
 }
 
 /// State variables whose packed values every generator in `gens` leaves unchanged
-pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
-    fn ty_fixed<'a>(t: &'a Ty, p: &Perm, path: &str, cache: &mut SymCache<'a>) -> R<bool> {
+pub fn fixed_vars(
+    feedback: Rc<crate::ctx::Feedback>,
+    layout: &Layout,
+    gens: &[Perm],
+) -> R<BTreeSet<String>> {
+    fn ty_fixed(t: &Ty, p: &Perm, path: &str, cache: &mut SymCache) -> R<bool> {
         Ok(match t {
             Ty::Dyn => false,
             Ty::Int { .. } | Ty::Bool => true,
@@ -1287,7 +1291,7 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
             Ty::Fun(kv) => {
                 let mut all = true;
                 for (k, ft) in kv {
-                    all &= apply(k, p) == *k;
+                    all &= apply(k, p)?.same_runtime_identity(k);
                     all &= ty_fixed(ft, p, &format!("{path}[{k}]"), cache)?;
                 }
                 all
@@ -1299,7 +1303,7 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
             Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => ty_fixed(elem, p, path, cache)?,
         })
     }
-    fn lay_fixed<'a>(l: &'a Lay, p: &Perm, path: &str, cache: &mut SymCache<'a>) -> R<bool> {
+    fn lay_fixed(l: &Lay, p: &Perm, path: &str, cache: &mut SymCache) -> R<bool> {
         Ok(match l {
             Lay::Leaf(_, t) | Lay::Wide(_, t) => ty_fixed(t, p, path, cache)?,
             Lay::Set(u, _) => is_id(&cache.remap(u, p, path)?),
@@ -1317,14 +1321,17 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
             Lay::Fun(kv) => {
                 let mut all = true;
                 for (k, f) in kv {
-                    all &= apply(k, p) == *k;
+                    all &= apply(k, p)?.same_runtime_identity(k);
                     all &= lay_fixed(f, p, &format!("{path}[{k}]"), cache)?;
                 }
                 all
             }
         })
     }
-    let mut cache = SymCache::default();
+    let mut cache = SymCache {
+        feedback,
+        ..Default::default()
+    };
     let mut out = BTreeSet::new();
     for (n, l) in &layout.vars {
         let mut is_fixed = true;
@@ -1344,13 +1351,16 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
 /// `canon` for the group the generators `gens` generate: factor by factor when the group is a
 /// direct product whose factors' images are independent over `layout` ([`independent`]), else
 /// over every element of the group
-pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
+pub fn canon(feedback: Rc<crate::ctx::Feedback>, layout: &Layout, gens: &[Perm]) -> R<Canon> {
     for (name, l) in &layout.vars {
         if l.holds_dyn() && !matches!(l, Lay::Leaf(_, Ty::Dyn)) {
             return Err(format!("{name}: SYMMETRY needs the whole variable in the arena").into());
         }
     }
-    let mut cache = SymCache::default();
+    let mut cache = SymCache {
+        feedback,
+        ..Default::default()
+    };
     let comps = components(gens);
     if comps.len() > 1 {
         let mut tables = HashMap::new();
@@ -1565,393 +1575,7 @@ impl Canon {
     pub(crate) fn checks_orbit(&self) -> bool {
         !self.handles.is_empty()
     }
-
-    pub(crate) fn source(&self) -> String {
-        let Self {
-            tables: t,
-            flat,
-            group,
-            at,
-            ..
-        } = self;
-        let group_len = group.len();
-        let interned = self.checks_orbit();
-
-        let mut o = String::new();
-        let hex = |m: u64| format!("{m:#x}");
-        writeln!(
-            o,
-            "/// SYMMETRY: the group's elements other than the identity"
-        )
-        .unwrap();
-        writeln!(o, "const SYM_N: usize = {group_len};").unwrap();
-        writeln!(
-        o,
-        "/// Where the masked shifts building word w of element k's image start: entry k * W + w"
-    )
-    .unwrap();
-        writeln!(
-            o,
-            "const SYM_SHIFT_AT: [u32; {}] = [{}];",
-            t.shift_at.len(),
-            row(&t.shift_at)
-        )
-        .unwrap();
-        writeln!(o, "/// (source word, left shift, right shift, source mask)").unwrap();
-        o.push_str(&table_const(
-            "SYM_SHIFT",
-            "(u32, u32, u32, u64)",
-            t.shifts
-                .iter()
-                .map(|(w, l, r, m)| format!("({w}, {l}, {r}, {})", hex(*m)))
-                .collect(),
-            "(0, 0, 0, 0)",
-        ));
-        writeln!(
-            o,
-            "/// Where the table lookups building word w of element k's image start"
-        )
-        .unwrap();
-        writeln!(
-            o,
-            "const SYM_LOOK_AT: [u32; {}] = [{}];",
-            t.look_at.len(),
-            row(&t.look_at)
-        )
-        .unwrap();
-        let ext = t.extended();
-        if ext {
-            writeln!(
-            o,
-            "/// (source word, source bit, width, high part's word, bit, width, destination bit, right shift, destination mask, table offset, first condition, end)"
-        )
-        .unwrap();
-            o.push_str(&table_const(
-                "SYM_LOOK",
-                "(u32, u32, u32, u32, u32, u32, u32, u32, u64, u32, u32, u32)",
-                t.looks
-                    .iter()
-                    .map(|l| {
-                        let hi = l.src.hi().unwrap_or(Pos {
-                            id: 0,
-                            w: 0,
-                            off: 0,
-                            width: 0,
-                        });
-                        format!(
-                            "({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
-                            l.src.lo().w,
-                            l.src.lo().off,
-                            l.src.lo().width,
-                            hi.w,
-                            hi.off,
-                            hi.width,
-                            l.dst.off,
-                            l.dshr,
-                            hex(crate::stage::mask(l.dst.width)),
-                            l.tab,
-                            l.c0,
-                            l.c1
-                        )
-                    })
-                    .collect(),
-                "(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
-            ));
-            let mut sorts = Vec::new();
-            let mut slots = Vec::new();
-            for (n, qs) in t.sorts.values() {
-                sorts.push(format!(
-                    "({}, {}, {}, {}, {})",
-                    n.w,
-                    n.off,
-                    n.width,
-                    slots.len(),
-                    qs.len()
-                ));
-                slots.extend(
-                    qs.iter()
-                        .map(|q| format!("({}, {}, {})", q.w, q.off, q.width)),
-                );
-            }
-            writeln!(o, "/// The sparse sets whose slots an image sorts again").unwrap();
-            writeln!(o, "const SYM_SORT_N: usize = {};", sorts.len()).unwrap();
-            writeln!(
-                o,
-                "/// (member count's word, bit, width, first slot, slots)"
-            )
-            .unwrap();
-            o.push_str(&table_const(
-                "SYM_SORT",
-                "(u32, u32, u32, u32, u32)",
-                sorts,
-                "(0, 0, 0, 0, 0)",
-            ));
-            writeln!(o, "/// (word, bit, width) of each slot").unwrap();
-            o.push_str(&table_const(
-                "SYM_SLOT",
-                "(u32, u32, u32)",
-                slots,
-                "(0, 0, 0)",
-            ));
-        } else {
-            writeln!(
-            o,
-            "/// (source word, source bit, width, destination bit, table offset, first condition, end)"
-        )
-        .unwrap();
-            o.push_str(&table_const(
-                "SYM_LOOK",
-                "(u32, u32, u32, u32, u32, u32, u32)",
-                t.looks
-                    .iter()
-                    .map(|l| {
-                        format!(
-                            "({}, {}, {}, {}, {}, {}, {})",
-                            l.src.lo().w,
-                            l.src.lo().off,
-                            l.src.lo().width,
-                            l.dst.off,
-                            l.tab,
-                            l.c0,
-                            l.c1
-                        )
-                    })
-                    .collect(),
-                "(0, 0, 0, 0, 0, 0, 0)",
-            ));
-        }
-        writeln!(
-        o,
-        "/// (word, bit, width, codes): a lookup applies only when each of its fields holds one of the codes"
-    )
-    .unwrap();
-        o.push_str(&table_const(
-            "SYM_COND",
-            "(u32, u32, u32, u64)",
-            t.conds
-                .iter()
-                .map(|c| format!("({}, {}, {}, {})", c.w, c.off, c.width, hex(c.mask)))
-                .collect(),
-            "(0, 0, 0, 0)",
-        ));
-        writeln!(o, "/// Remap tables, flat").unwrap();
-        o.push_str(&table_const(
-            "SYM_TAB",
-            "u64",
-            flat.iter().map(|x| hex(*x)).collect(),
-            "0",
-        ));
-        if interned {
-            o.push_str(&dyn_src(self, t, group));
-        }
-        o.push_str(SYM_FIELD);
-        if at.len() == 2 {
-            let dyn_loop = if interned {
-                "            x |= sym_dyn(s, k, g);\n"
-            } else {
-                ""
-            };
-            o.push_str(
-                &(if ext { CANON_EXT } else { CANON })
-                    .replace("@DYN@", dyn_loop)
-                    .replace(
-                        "@COMPARE@",
-                        match (ext, interned) {
-                            (false, false) => "x > m[w]",
-                            (false, true) => "sym_less(m[w], x, w)",
-                            (true, false) => "t[w] < m[w]",
-                            (true, true) => "sym_less(t[w], m[w], w)",
-                        },
-                    ),
-            );
-        } else {
-            debug_assert!(!ext && !interned);
-            writeln!(
-            o,
-            "/// SYMMETRY: the factors of the group, a direct product, whose least images `canon` finds in turn"
-        )
-        .unwrap();
-            writeln!(o, "const SYM_FACTORS: usize = {};", at.len() - 1).unwrap();
-            writeln!(
-                o,
-                "/// Where each factor's elements start among the elements, and where the last ends"
-            )
-            .unwrap();
-            writeln!(
-                o,
-                "const SYM_FACTOR_AT: [u32; {}] = [{}];",
-                at.len(),
-                row(at)
-            )
-            .unwrap();
-            o.push_str(FACTORED);
-        }
-        o
-    }
 }
-
-/// Reads a single-word field from `s`
-const SYM_FIELD: &str = r#"
-#[inline(always)]
-fn sym_field(s: &State, w: u32, off: u32, width: u32) -> u64 {
-    let m = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
-    (s[w as usize] >> off) & m
-}
-"#;
-
-/// `canon` over a layout of single-field lookups and no sparse set to sort
-const CANON: &str = r#"
-/// The least of `s` and its images under the other elements of the SYMMETRY group, which
-/// TLC fingerprints. An image is built a word at a time and dropped at the first word above
-/// the least so far. Inlined because the GPU build allows no calls in the PTX; the body is
-/// a walk over the tables, so each copy stays small whatever the group's size
-#[inline(always)]
-pub fn canon(s: &State) -> State {
-    let mut m = *s;
-    let mut k = 0;
-    while k < SYM_N {
-        let mut t = [0u64; W];
-        // whether the image's words so far equal the least's
-        let mut tie = true;
-        let mut w = 0;
-        while w < W {
-            let g = k * W + w;
-            let mut x = 0u64;
-            let mut i = SYM_SHIFT_AT[g] as usize;
-            while i < SYM_SHIFT_AT[g + 1] as usize {
-                let (sw, l, r, mask) = SYM_SHIFT[i];
-                x |= ((s[sw as usize] & mask) << l) >> r;
-                i += 1;
-            }
-            let mut i = SYM_LOOK_AT[g] as usize;
-            while i < SYM_LOOK_AT[g + 1] as usize {
-                let (sw, so, width, dof, tab, c0, c1) = SYM_LOOK[i];
-                let mut on = true;
-                let mut c = c0 as usize;
-                while c < c1 as usize {
-                    let (cw, co, cwidth, codes) = SYM_COND[c];
-                    on &= (codes >> sym_field(s, cw, co, cwidth)) & 1 != 0;
-                    c += 1;
-                }
-                if on {
-                    x |= SYM_TAB[tab as usize + sym_field(s, sw, so, width) as usize] << dof;
-                }
-                i += 1;
-            }
-@DYN@            t[w] = x;
-            if tie {
-                if @COMPARE@ {
-                    break;
-                }
-                tie = x == m[w];
-            }
-            w += 1;
-        }
-        // an image that stopped early is above the least; one equal to it changes nothing
-        if !tie {
-            m = t;
-        }
-        k += 1;
-    }
-    m
-}
-
-"#;
-
-/// `canon` where a lookup reads or writes a field split across two words, or a sparse set's
-/// slots must be sorted again: each image is built whole, its sparse sets' slots past the
-/// member count cleared and the rest sorted, and only then compared with the least
-const CANON_EXT: &str = r#"
-/// The least of `s` and its images under the other elements of the SYMMETRY group, which
-/// TLC fingerprints. Inlined because the GPU build allows no calls in the PTX; the body is a
-/// walk over the tables, so each copy stays small whatever the group's size
-#[inline(always)]
-pub fn canon(s: &State) -> State {
-    let mut m = *s;
-    let mut k = 0;
-    while k < SYM_N {
-        let mut t = [0u64; W];
-        let mut w = 0;
-        while w < W {
-            let g = k * W + w;
-            let mut x = 0u64;
-            let mut i = SYM_SHIFT_AT[g] as usize;
-            while i < SYM_SHIFT_AT[g + 1] as usize {
-                let (sw, l, r, mask) = SYM_SHIFT[i];
-                x |= ((s[sw as usize] & mask) << l) >> r;
-                i += 1;
-            }
-            let mut i = SYM_LOOK_AT[g] as usize;
-            while i < SYM_LOOK_AT[g + 1] as usize {
-                let (sw, so, width, hw, ho, hwidth, dof, dshr, dmask, tab, c0, c1) = SYM_LOOK[i];
-                let mut on = true;
-                let mut c = c0 as usize;
-                while c < c1 as usize {
-                    let (cw, co, cwidth, codes) = SYM_COND[c];
-                    on &= (codes >> sym_field(s, cw, co, cwidth)) & 1 != 0;
-                    c += 1;
-                }
-                if on {
-                    let mut f = sym_field(s, sw, so, width);
-                    if hwidth > 0 {
-                        f |= sym_field(s, hw, ho, hwidth) << width;
-                    }
-                    x |= ((SYM_TAB[tab as usize + f as usize] >> dshr) & dmask) << dof;
-                }
-                i += 1;
-            }
-@DYN@            t[w] = x;
-            w += 1;
-        }
-        // a sparse set's slots hold its members' keys ascending, then zeros
-        let mut j = 0;
-        while j < SYM_SORT_N {
-            let (nw, no, nwidth, s0, ns) = SYM_SORT[j];
-            let n = ((t[nw as usize] >> no) & ((1u64 << nwidth) - 1)) as u32;
-            let mut a = 0;
-            while a < ns {
-                let (aw, ao, awidth) = SYM_SLOT[(s0 + a) as usize];
-                let am = if awidth >= 64 { u64::MAX } else { (1u64 << awidth) - 1 };
-                let v = (t[aw as usize] >> ao) & am;
-                if a >= n {
-                    t[aw as usize] &= !(am << ao);
-                } else {
-                    // insertion: the slots before `a` are sorted, so larger keys move up one
-                    let mut b = a;
-                    while b > 0 {
-                        let (pw, po, pwidth) = SYM_SLOT[(s0 + b - 1) as usize];
-                        let pm = if pwidth >= 64 { u64::MAX } else { (1u64 << pwidth) - 1 };
-                        let u = (t[pw as usize] >> po) & pm;
-                        if u <= v {
-                            break;
-                        }
-                        let (bw, bo, _) = SYM_SLOT[(s0 + b) as usize];
-                        t[bw as usize] = (t[bw as usize] & !(pm << bo)) | (u << bo);
-                        b -= 1;
-                    }
-                    let (bw, bo, _) = SYM_SLOT[(s0 + b) as usize];
-                    t[bw as usize] = (t[bw as usize] & !(am << bo)) | (v << bo);
-                }
-                a += 1;
-            }
-            j += 1;
-        }
-        let mut w = 0;
-        while w < W {
-            if t[w] != m[w] {
-                if @COMPARE@ {
-                    m = t;
-                }
-                break;
-            }
-            w += 1;
-        }
-        k += 1;
-    }
-    m
-}
-
-"#;
 
 /// The whole handles a state stores, independent of the packing of adjacent fields
 fn handles(layout: &Layout) -> impl Iterator<Item = (&str, Pos)> {
@@ -1997,174 +1621,6 @@ impl Canon {
         Ok(())
     }
 }
-/// The tables and code that permute the handles a state holds into the interned arena:
-/// each group element's permutation, built in the arena once, and `sym_dyn`, the handles'
-/// images in word `g` of element `k`'s image. An image the arena cannot build stops the run
-fn dyn_src(plan: &Canon, t: &Tables, group: &[Perm]) -> String {
-    let mut o = String::new();
-    let fault = plan.comparison_fault.to_base_code();
-    writeln!(o, "fn sym_fault(s: &State) -> u32 {{").unwrap();
-    for (_, Pos { w, off, .. }) in &plan.handles {
-        writeln!(o, "    let (comparable, built) = gm::orbit_ok(arena(), (s[{w}] >> {off}) as u32, sym_perms());
-    if !built {{
-        if !comparable {{ return FAULT_EVAL | FAULT_UNKNOWN; }}
-        return FAULT_OVERFLOW;
-    }}
-    if !comparable {{ return {fault}; }}").unwrap();
-    }
-    o.push_str("    0\n}\n");
-    // equal handles name the same value, so only packed bits can decide the final tie
-    o.push_str("fn sym_less(left: u64, right: u64, w: usize) -> bool {\n");
-    for (_, Pos { w, off, .. }) in &plan.handles {
-        writeln!(
-            o,
-            "    if w == {w} {{
-        let x = (left >> {off}) as u32;
-        let y = (right >> {off}) as u32;
-        if x != y {{ return gm::sym_less(arena(), x, y); }}
-    }}"
-        )
-        .unwrap();
-    }
-    o.push_str("    left < right\n}\n");
-    writeln!(
-        o,
-        "/// Where the permuted handles of word w of element k's image start"
-    )
-    .unwrap();
-    writeln!(
-        o,
-        "const SYM_DYN_AT: [u32; {}] = [{}];",
-        t.dyn_at.len(),
-        row(&t.dyn_at)
-    )
-    .unwrap();
-    writeln!(
-        o,
-        "/// (source word, source bit, destination bit, first condition, end)"
-    )
-    .unwrap();
-    o.push_str(&table_const(
-        "SYM_DYN",
-        "(u32, u32, u32, u32, u32)",
-        t.dyns.iter().map(|x| format!("{x:?}")).collect(),
-        "(0, 0, 0, 0, 0)",
-    ));
-    let perms: Vec<String> = group
-        .iter()
-        .map(|p| {
-            let pairs: Vec<String> = p.iter().map(|(a, b)| format!("({a:?}, {b:?})")).collect();
-            format!("&[{}]", pairs.join(", "))
-        })
-        .collect();
-    writeln!(
-        o,
-        "/// Each group element as pairs of model values\nconst SYM_PERM: [&[(&str, &str)]; {}] = [{}];",
-        perms.len(),
-        perms.join(", ")
-    )
-    .unwrap();
-    o.push_str(
-        r#"
-/// The group's elements as permutations of the arena's model values, built once
-fn sym_perms() -> &'static [::warpspec_intern::Perm] {
-    static P: std::sync::OnceLock<Vec<::warpspec_intern::Perm>> = std::sync::OnceLock::new();
-    P.get_or_init(|| SYM_PERM.iter().map(|p| gm::perm_named(arena(), p)).collect())
-}
-
-/// The permuted handles of word `g` of element `k`'s image of `s`
-#[inline(always)]
-fn sym_dyn(s: &State, k: usize, g: usize) -> u64 {
-    let mut x = 0u64;
-    let mut i = SYM_DYN_AT[g] as usize;
-    while i < SYM_DYN_AT[g + 1] as usize {
-        let (sw, so, dof, c0, c1) = SYM_DYN[i];
-        let mut on = true;
-        let mut c = c0 as usize;
-        while c < c1 as usize {
-            let (cw, co, cwidth, codes) = SYM_COND[c];
-            on &= (codes >> sym_field(s, cw, co, cwidth)) & 1 != 0;
-            c += 1;
-        }
-        if on {
-            let h = sym_field(s, sw, so, 32) as u32;
-            x |= (gm::permute(arena(), h, &sym_perms()[k]) as u64) << dof;
-        }
-        i += 1;
-    }
-    x
-}
-"#,
-    );
-    o
-}
-
-/// `canon` factor by factor
-const FACTORED: &str = r#"
-/// The least of `s` and its images under the other elements of the SYMMETRY group, which
-/// TLC fingerprints, found factor by factor: the group is the direct product of the factors,
-/// whose images change disjoint bits and read none another changes, so each factor's least
-/// image of what the factors before it left is the least image under the whole group. An
-/// image is built a word at a time and dropped at the first word above the least so far.
-/// Inlined because the GPU build allows no calls in the PTX
-#[inline(always)]
-pub fn canon(s: &State) -> State {
-    let mut m = *s;
-    let mut f = 0;
-    while f < SYM_FACTORS {
-        // the least image so far, which this factor's elements map
-        let src = m;
-        let mut k = SYM_FACTOR_AT[f] as usize;
-        while k < SYM_FACTOR_AT[f + 1] as usize {
-            let mut t = [0u64; W];
-            // whether the image's words so far equal the least's
-            let mut tie = true;
-            let mut w = 0;
-            while w < W {
-                let g = k * W + w;
-                let mut x = 0u64;
-                let mut i = SYM_SHIFT_AT[g] as usize;
-                while i < SYM_SHIFT_AT[g + 1] as usize {
-                    let (sw, l, r, mask) = SYM_SHIFT[i];
-                    x |= ((src[sw as usize] & mask) << l) >> r;
-                    i += 1;
-                }
-                let mut i = SYM_LOOK_AT[g] as usize;
-                while i < SYM_LOOK_AT[g + 1] as usize {
-                    let (sw, so, width, dof, tab, c0, c1) = SYM_LOOK[i];
-                    let mut on = true;
-                    let mut c = c0 as usize;
-                    while c < c1 as usize {
-                        let (cw, co, cwidth, codes) = SYM_COND[c];
-                        on &= (codes >> sym_field(&src, cw, co, cwidth)) & 1 != 0;
-                        c += 1;
-                    }
-                    if on {
-                        x |= SYM_TAB[tab as usize + sym_field(&src, sw, so, width) as usize] << dof;
-                    }
-                    i += 1;
-                }
-                t[w] = x;
-                if tie {
-                    if x > m[w] {
-                        break;
-                    }
-                    tie = x == m[w];
-                }
-                w += 1;
-            }
-            // an image that stopped early is above the least; one equal to it changes nothing
-            if !tie {
-                m = t;
-            }
-            k += 1;
-        }
-        f += 1;
-    }
-    m
-}
-
-"#;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -2324,10 +1780,19 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{canon_src, generators};
-    use crate::cv::CV;
+    use super::{Image, Perm, R, SymCache, generators, images};
     use crate::ty::{Lay, Layout, Pos, Ty};
+    use crate::univ::Value;
+    use std::collections::HashMap;
     use std::rc::Rc;
+
+    /// The images of `group`'s elements over `layout`, or why some element has none
+    fn canon_images(layout: &Layout, group: &[Perm]) -> R<Vec<Image>> {
+        let mut tables = HashMap::new();
+        let mut flat = Vec::new();
+        let mut cache = SymCache::default();
+        images(layout, group, &mut tables, &mut flat, &mut cache)
+    }
 
     /// f[a] and f[b] are sparse sets of integers with different bounds, so their slot keys
     /// encode a member differently; copying keys between them would give symmetric states
@@ -2348,7 +1813,7 @@ mod tests {
         };
         let key = |name: &str, t, w| {
             (
-                CV::Model(name.into()),
+                crate::stage::TlcOrder::default().model(name.into()),
                 Lay::Sparse(t, at(w), vec![at(w + 1)]),
             )
         };
@@ -2361,31 +1826,43 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
-        let group = generators(&[CV::Model("a".into()), CV::Model("b".into())]).unwrap();
-        let err = canon_src(&layout(sparse(1, 10000)), &group)
-            .expect_err("sparse sets of different encodings must be refused");
+        let group = generators(&[
+            crate::stage::TlcOrder::default().model("a".into()),
+            crate::stage::TlcOrder::default().model("b".into()),
+        ])
+        .unwrap();
+        let Err(err) = canon_images(&layout(sparse(1, 10000)), &group) else {
+            panic!("sparse sets of different encodings must be refused")
+        };
         assert!(
             err.message()
                 .contains("f[a]: its type differs from its symmetric image's"),
             "{err}"
         );
         // the same encoding at both keys copies slot by slot
-        assert!(canon_src(&layout(sparse(0, 9999)), &group).is_ok());
+        let images = canon_images(&layout(sparse(0, 9999)), &group).expect("one encoding copies");
+        assert_eq!(images.len(), group.len());
     }
 
     #[test]
     fn canon_and_fixed_vars_reuse_cached_remaps_for_repeated_enum_sequences() {
         use super::{canon, fixed_vars};
-        use crate::cv::Univ;
+        use crate::univ::Univ;
         use std::collections::BTreeSet;
 
-        let vals: Vec<CV> = ["a1", "a2", "a3"]
+        let vals: Vec<Value> = ["a1", "a2", "a3"]
             .into_iter()
             .flat_map(|a| {
                 ["p1", "p2"].into_iter().map(move |p| {
-                    CV::Rec(vec![
-                        ("addr".into(), CV::Model(a.into())),
-                        ("proc".into(), CV::Model(p.into())),
+                    crate::stage::TlcOrder::default().record(vec![
+                        (
+                            "addr".into(),
+                            crate::stage::TlcOrder::default().model(a.into()),
+                        ),
+                        (
+                            "proc".into(),
+                            crate::stage::TlcOrder::default().model(p.into()),
+                        ),
                     ])
                 })
             })
@@ -2407,8 +1884,14 @@ mod tests {
                 (
                     "stack".into(),
                     Lay::Fun(vec![
-                        (CV::Model("p1".into()), Lay::Leaf(pos(0, 0), seq_ty.clone())),
-                        (CV::Model("p2".into()), Lay::Leaf(pos(1, 1), seq_ty)),
+                        (
+                            crate::stage::TlcOrder::default().model("p1".into()),
+                            Lay::Leaf(pos(0, 0), seq_ty.clone()),
+                        ),
+                        (
+                            crate::stage::TlcOrder::default().model("p2".into()),
+                            Lay::Leaf(pos(1, 1), seq_ty),
+                        ),
                     ]),
                 ),
                 ("count".into(), Lay::Leaf(pos(2, 2), Ty::int_range(0, 3))),
@@ -2417,18 +1900,23 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
-        let mut gens = generators(&[CV::Model("p1".into()), CV::Model("p2".into())]).unwrap();
+        let mut gens = generators(&[
+            crate::stage::TlcOrder::default().model("p1".into()),
+            crate::stage::TlcOrder::default().model("p2".into()),
+        ])
+        .unwrap();
         gens.extend(
             generators(&[
-                CV::Model("a1".into()),
-                CV::Model("a2".into()),
-                CV::Model("a3".into()),
+                crate::stage::TlcOrder::default().model("a1".into()),
+                crate::stage::TlcOrder::default().model("a2".into()),
+                crate::stage::TlcOrder::default().model("a3".into()),
             ])
             .unwrap(),
         );
-        let c = canon(&layout, &gens).expect("coupled two-component symmetry canonicalizes");
+        let c = canon(Default::default(), &layout, &gens)
+            .expect("coupled two-component symmetry canonicalizes");
         assert_eq!(c.walk.images(), 12);
-        let fixed = fixed_vars(&layout, &gens).expect("fixed_vars succeeds");
+        let fixed = fixed_vars(Default::default(), &layout, &gens).expect("fixed_vars succeeds");
         assert_eq!(fixed, BTreeSet::from(["count".to_string()]));
     }
 }

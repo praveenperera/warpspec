@@ -36,6 +36,7 @@ use warpspec_host::model_abi::{
 };
 use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_intern::{ArenaVal, InternArena, gm};
+use warpspec_lir::VerifiedModule;
 use warpspec_lir::interp;
 use warpspec_lir::ir::{ArenaFn, HostFn, Module, VisitOp};
 use warpspec_lir::meta::{LiveMeta, Liveness};
@@ -59,7 +60,7 @@ struct JitModel {
     src: &'static str,
     lir: String,
     /// The IR: this process's lowering, or lowered the first time a trace needs it
-    module: OnceLock<Option<Module>>,
+    module: OnceLock<Option<VerifiedModule>>,
     /// For `traced_successors`, compiled the first time a trace asks
     traced: OnceLock<Option<TracedModel>>,
     layout: Layout,
@@ -74,7 +75,7 @@ struct JitModel {
 
 impl JitModel {
     /// The model's IR, lowered on a large stack the first time it is needed
-    fn module(&self) -> Option<&Module> {
+    fn module(&self) -> Option<&VerifiedModule> {
         self.module
             .get_or_init(|| on_big_stack(|| module(self.src, &self.lir)).ok())
             .as_ref()
@@ -134,13 +135,9 @@ fn leak_names<'a>(names: impl Iterator<Item = &'a str>) -> (*const StrRef, usize
     (v.as_ptr(), v.len())
 }
 
-/// Read only the matching IR with all verdict checks intact
-fn module(src: &str, text: &str) -> Result<Module> {
-    let module = warpspec_lir::wire::from_str(text, src).map_err(|e| eyre!("{e}"))?;
-    if module.meta.pruned_checks && !module.meta.pruned_lowered {
-        return Err(eyre!("model IR omits pruned-state checks"));
-    }
-    Ok(module)
+/// Read only the matching IR, verified with all verdict checks intact
+fn module(src: &str, text: &str) -> Result<VerifiedModule> {
+    warpspec_lir::wire::from_str(text, src).map_err(|e| eyre!("{e}"))
 }
 
 /// The stack lowering, compiling, cloning and dropping a model's IR run on: they recurse as
@@ -164,7 +161,7 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 /// its IR, and its code with its liveness atoms when the PROPERTIES need them
 ///
 /// A module it refuses is dropped there too, as dropping it recurses as deeply as building it
-fn build(src: &str, lir: &str, desc: &Description) -> Result<(Module, Artifact)> {
+fn build(src: &str, lir: &str, desc: &Description) -> Result<(VerifiedModule, Artifact)> {
     on_big_stack(|| {
         let module = module(src, lir)?;
         check_codes(&module)?;
@@ -276,7 +273,7 @@ fn leak_liveness(l: &LiveMeta) -> &'static LivenessTables {
 /// The liveness atoms of `module`, compiled: `None` for a model without a pass, and an error,
 /// never a model without its checks, when the atoms do not compile or the description's tables
 /// are not the model's, which the install reads them from
-fn compile_live(module: &Module, liveness: Option<&Liveness>) -> Result<Option<LiveImage>> {
+fn compile_live(module: &VerifiedModule, liveness: Option<&Liveness>) -> Result<Option<LiveImage>> {
     let live = LiveImage::compile(module)
         .map_err(|e| eyre!("compile the liveness atoms with Cranelift: {e}"))?;
     let tables = match &module.live {
@@ -305,7 +302,7 @@ fn compile_live(module: &Module, liveness: Option<&Liveness>) -> Result<Option<L
 pub struct Ready {
     artifact: Artifact,
     /// The IR, when this process lowered it
-    module: Option<Module>,
+    module: Option<VerifiedModule>,
     src: String,
     lir: String,
     desc: Description,
@@ -617,6 +614,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             Box::leak(Box::new(ModelIntern {
                 export: Some(intern_export),
                 install: Some(intern_install),
+                unanswered: Some(intern_unanswered),
             }))
         } else {
             std::ptr::null()
@@ -764,6 +762,20 @@ unsafe extern "C" fn intern_export(ctx: *mut c_void, write: WriteBytes, user: *m
     0
 }
 
+unsafe extern "C" fn intern_unanswered(
+    ctx: *mut c_void,
+    write: WriteBytes,
+    user: *mut c_void,
+) -> u32 {
+    let Some(why) = arena_of(ctx).unanswered() else {
+        return 0;
+    };
+    let why = why.to_string();
+    // SAFETY: the ABI's unanswered contract; `why` outlives the call
+    unsafe { write(user, why.as_ptr(), why.len()) };
+    1
+}
+
 unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32 {
     let bytes = if len == 0 {
         &[][..]
@@ -787,6 +799,16 @@ pub(crate) fn arena_val(a: &InternArena, x: u32) -> Val {
         ArenaVal::Model(m) => Val::Model(gm::model_name(a, *m).to_string()),
         ArenaVal::Set(xs) => Val::Set(each(xs)),
         ArenaVal::Seq(xs) => Val::Seq(each(xs)),
+        ArenaVal::Record(fs) if !a.prints_as_record(fs) => Val::Fun(
+            fs.iter()
+                .map(|(n, x)| {
+                    (
+                        Val::Str(gm::str_of(a, *n).to_string()),
+                        arena_val(a, x.raw()),
+                    )
+                })
+                .collect(),
+        ),
         ArenaVal::Record(fs) => Val::Rec(
             fs.iter()
                 .map(|(n, x)| (gm::str_of(a, *n).to_string(), arena_val(a, x.raw())))
@@ -1385,7 +1407,7 @@ mod tests {
                 f.body().ret(s.get().index(V::u64(0))?)
             })
             .unwrap();
-        let m = builder.finish().unwrap();
+        let m = warpspec_lir::verify(builder.finish().unwrap()).expect("a verified test model");
         let compiled = warpspec_cranelift::CompiledModel::compile(&m).expect("compile test model");
         assert_eq!(compiled.words(), words);
         let entry = compiled.entry_points();

@@ -950,23 +950,7 @@ fn par_range<S: Send>(
     out
 }
 
-/// A violation of a property, as the run reports it
-struct Violation {
-    status: &'static str,
-    kind: &'static str,
-    property: &'static str,
-    lasso: Option<(u64, u64)>,
-}
-
-impl Violation {
-    fn json(&self) -> Value {
-        let mut v = json!({"status": self.status, "kind": self.kind, "property": self.property});
-        if let Some((stem, cycle)) = self.lasso {
-            v["lasso"] = json!({"stem": stem, "cycle": cycle});
-        }
-        v
-    }
-}
+use warpspec_abi::wire::{self, PropertyStatus};
 
 /// The graph as the level loop records it: `w` words per state, `sbw` bytes of state atom
 /// bits per state, state i's successors at `dst[off[i]..off[i + 1]]`, `ebw` bytes of step
@@ -1140,14 +1124,13 @@ fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Total
     let name = atom_name::<P>(base, code);
     let counts = (g.states(), g.edges());
     let g = g.finish(mem)?;
-    let mut out = report::<P>(tot, counts, start, json!({"status": "property_error", "kind": "atom", "property": name, "raised": kind}), None, mem);
+    let mut out = report::<P>(tot, counts, start, PropertyStatus::PropertyError { kind: wire::PropertyError::Atom, property: name.into(), raised: kind }.record(), None, mem);
     if let Some(at) = crate::progress::last_level() {
         out["stopped_bfs"] = at;
     }
-    out["violation"] = json!({"kind": "liveness atom error", "name": name});
     if let Some(text) = text {
         let mut head = format!("Error: Evaluating the liveness check {name} failed.");
-        if kind == "assert" {
+        if kind == warpspec_abi::RaisedKind::Assert {
             head.push_str("\nThe first argument of Assert evaluated to FALSE.");
         }
         let path = behavior_at::<P>(&g, src, mem)
@@ -1213,8 +1196,8 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
             }
             Live::Property(k) => {
                 let name = live.init[k].0;
-                let v = Violation { status: "property_violated", kind: "initial", property: name, lasso: None };
-                let mut out = report(stop.cutoff::<P>(), v.json());
+                let v = PropertyStatus::PropertyViolated { kind: wire::Property::Initial, property: name.into() };
+                let mut out = report(stop.cutoff::<P>(), v.record());
                 shown(text, &mut out, render_initial_property::<P>(name, crate::trace::Initial::of::<P>(stop.item)));
                 Ok(Some(out))
             }
@@ -1222,13 +1205,14 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
         LiveInit::Raised { atom, replay, cutoff } => {
             init_atom_overflow::<P>(atom.item, atom.fail)?;
             let name = live.atom_names.get(atom.fail as usize - 1).copied().unwrap_or("?");
-            let mut status = json!({"status": "init_atom_error", "atom": name, "stopped_bfs": cutoff.stopped_bfs()});
+            let mut raised = None;
+            let mut first = None;
             if let crate::init_order::Item::Kept(i) = atom.item
                 && let Some(s) = P::init().get(i)
                 && let Some(k) = atom.fail.checked_sub(1)
                 && let Some(r) = raised_name(Fault::from_code(P::atom_fault(s, s, k)))
             {
-                status["raised"] = json!(r);
+                raised = Some(r);
             }
             let mut rendered = None;
             // TLC prints the atom's error once, then computes Init again with every check
@@ -1248,14 +1232,12 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                         // a false check TLC reports with its state, and then exits for the
                         // atom's error
                         (LiveFail::Check(Live::Safety(_)), Some(name)) => {
-                            status["kind"] = json!("invariant");
-                            status["property"] = json!(name);
+                            first = Some(wire::Initial::Invariant(name.to_owned().try_into().expect("invariant name")));
                             rendered = Some(trace::render_initial_invariant::<P>(name, r.item));
                         }
                         (LiveFail::Check(Live::Property(k)), _) => {
                             let property = live.init[k].0;
-                            status["kind"] = json!("initial");
-                            status["property"] = json!(property);
+                            first = Some(wire::Initial::Property(property.to_owned().try_into().expect("property name")));
                             rendered = Some(render_initial_property::<P>(property, crate::trace::Initial::of::<P>(r.item)));
                         }
                         // an error the second pass raised, TLC's error computing Init (exit 75)
@@ -1269,6 +1251,8 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                     }
                 }
             }
+            let mut status = PropertyStatus::InitAtomError { atom: name.into(), raised, replay: first }.record();
+            status["stopped_bfs"] = cutoff.stopped_bfs();
             let mut out = report(cutoff, status);
             if let Some(r) = rendered {
                 shown(text, &mut out, r);
@@ -1447,7 +1431,7 @@ fn search<P: Spec>(
     // the level `tot` says the search stopped after. The reduced search reports an initial
     // property's failure, so it writes that counterexample where the caller asked for one
     let reduced = explore::<P>(Nodes::Fingerprints, Checks::Safety, inline, threads, text.as_deref_mut(), deadlock, tot, mem)?;
-    if reduced["status"] != "ok" {
+    if !matches!(serde_json::from_value::<PropertyStatus>(reduced.clone())?, PropertyStatus::Ok) {
         return Ok(reduced);
     }
 
@@ -1463,7 +1447,7 @@ fn search<P: Spec>(
     let secs = reduced["seconds"].as_f64().unwrap_or(0.0) + full["seconds"].as_f64().unwrap_or(0.0);
     full["seconds"] = json!(secs);
     for (rate, k) in [("distinct_per_s", "distinct"), ("generated_per_s", "generated_all")] {
-        full[rate] = json!(full[k].as_f64().unwrap_or(0.0) / secs);
+        full[rate] = json!(full[k].as_f64().unwrap_or(0.0) / secs.max(1e-9));
     }
     full["extra"]["liveness"]["reduced_states"] = reduced["extra"]["liveness"]["states"].clone();
     full["extra"]["liveness"]["symmetry"] = json!(sym.name());
@@ -1903,8 +1887,8 @@ fn explore<P: Spec>(
         let report_safety_temporal = |prop: &'static str, trace_ids: Vec<u32>, reported: &Totals, stop_json: Option<Value>, g: Rec, text: Option<&mut Option<String>>| -> Result<Value> {
             let counts = (g.states(), g.edges());
             let g = g.finish(mem)?;
-            let v = Violation { status: "safety_temporal_violated", kind: "safety_temporal", property: prop, lasso: None };
-            let mut out = report::<P>(reported, counts, start, v.json(), None, mem);
+            let v = PropertyStatus::SafetyTemporalViolated { kind: wire::Property::SafetyTemporal, property: prop.into() };
+            let mut out = report::<P>(reported, counts, start, v.record(), None, mem);
             if let Some(at) = stop_json {
                 out["stopped_bfs"] = at;
             }
@@ -2130,10 +2114,10 @@ fn explore<P: Spec>(
                 let init_dropped = P::meta().init_generated > init_listed;
                 let next_dropped = tot.gen_all.saturating_sub(P::meta().init_generated) > tot.gen_in.saturating_sub(init_listed);
                 if init_dropped || next_dropped {
-                    bail!(
+                    return Err(crate::HostStop::unsupported(format!(
                         "liveness under the cfg's VIEW: {} is violated, but TLC's replay of its counterexample walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, through states they prune that the compiled model does not generate (--cpu-backend interp replays them)",
                         c.0
-                    );
+                    )).into());
                 }
                 let max_returns = (P::meta().live.fair.len() + c.2.iter().filter(|acc| acc.len() < c.1.len()).count()).max(1);
                 let stem_entries = check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
@@ -2159,19 +2143,17 @@ fn explore<P: Spec>(
             if P::meta().view
                 && let Some(Err(e)) = &rendered
             {
-                bail!("liveness under the cfg's VIEW: {} is violated, but TLC's concrete replay fails on its counterexample: {e}", c.0);
+                return Err(crate::HostStop::unsupported(format!("liveness under the cfg's VIEW: {} is violated, but TLC's concrete replay fails on its counterexample: {e}", c.0)).into());
             }
-            let v = Violation {
-                status: "liveness_violated",
-                kind: "temporal",
-                property: c.0,
-                lasso: Some((lasso.stem_steps(), lasso.cycle_steps())),
+            let v = PropertyStatus::LivenessViolated {
+                kind: wire::Temporal::Temporal, property: c.0.into(),
+                lasso: wire::Lasso { stem: lasso.stem_steps(), cycle: lasso.cycle_steps() },
             };
             let mut out = report::<P>(
                 tot,
                 counts,
                 start,
-                v.json(),
+                v.record(),
                 Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
                 mem,
             );
@@ -2195,7 +2177,7 @@ fn explore<P: Spec>(
         tot,
         counts,
         start,
-        json!({"status": "ok"}),
+        PropertyStatus::Ok.record(),
         Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
         mem,
     ))
@@ -2224,14 +2206,14 @@ fn check_view_component_replay<P: Spec>(
     }
     let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
     let trap = || {
-        eyre!(
+        color_eyre::Report::new(crate::HostStop::unsupported(format!(
             "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
-        )
+        )))
     };
     let bound_err = || {
-        eyre!(
+        color_eyre::Report::new(crate::HostStop::unsupported(format!(
             "liveness under the cfg's VIEW: {property} is violated in a component whose concrete replay explores over {MAX_VIEW_REPLAY_STATES} aliased states"
-        )
+        )))
     };
 
     // non-stuttering component neighbors of each view, and whether every recorded edge to `t`
@@ -2330,8 +2312,8 @@ fn check_view_stem_replay<P: Spec>(
     comp_states: &[u32],
     property: &str,
 ) -> Result<Vec<(u32, P::St)>> {
-    let trap = || eyre!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component");
-    let bound_err = || eyre!("liveness under the cfg's VIEW: {property} is violated, but shortest-stem concrete replay explores over {MAX_VIEW_REPLAY_STATES} states");
+    let trap = || color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component")));
+    let bound_err = || color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under the cfg's VIEW: {property} is violated, but shortest-stem concrete replay explores over {MAX_VIEW_REPLAY_STATES} states")));
     // the concrete states the replay can be at on each node, the node's state first
     let mut at: HashMap<u32, (u32, Vec<P::St>)> = HashMap::new();
     let mut work: Vec<(u32, P::St)> = Vec::new();

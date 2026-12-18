@@ -91,16 +91,21 @@ impl SetBuild {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
+    /// Keep the domain and its nested function obligations together across shared bounds
+    pub(super) fn carried_domain(&self, cx: &Cx, env: &Env<'a>, set: &'a Ast, v: V) -> Carried<V> {
+        Carried::new(v, self.materialization(Some(cx), env, set, MAX_HELD_DEPTH))
+    }
+
     /// How TLC holds `v`, as its value tells: a set the generator describes rather than lists
     pub(super) fn value_held(v: &V) -> Held {
         match v {
-            V::C(CV::Sym(s)) if matches!(**s, Sym::Interval(..)) => Held::Interval,
+            V::C(Value::Lazy(s)) if matches!(**s, Lazy::Interval(..)) => Held::Interval,
             // TLC's Permutations lists its functions into a SetEnumValue, as `SetRep::of` says
-            V::C(CV::Sym(s)) if matches!(**s, Sym::Perms(_)) => Held::Enum,
-            V::C(CV::Sym(_)) => Held::Lazy,
+            V::C(Value::Lazy(s)) if matches!(**s, Lazy::Perms(_)) => Held::Enum,
+            V::C(Value::Lazy(_)) => Held::Lazy,
             _ => Held::Unknown,
         }
     }

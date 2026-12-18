@@ -64,6 +64,124 @@ fn read(d: &Path, f: &str) -> String {
 const TIER0: &str = "tests/specs/tier0";
 
 #[test]
+fn json_and_line_reads_keep_gson_field_names_and_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("Lenient.tla"),
+        r#"---- MODULE Lenient ----
+EXTENDS Json
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
+       /\ ndJsonDeserialize("many") = <<[a |-> "x", b |-> 1], "a'\"b">>
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("Lenient.cfg"), "INIT Init NEXT Next INVARIANT Inv").unwrap();
+    std::fs::write(d.join("single"), "{a: 'x', b: 1}").unwrap();
+    std::fs::write(d.join("many"), "{a: 'x', b: 1}\r\n\r\n'a\\'\"b'\n").unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let out = check(d, "Lenient", &[], &["--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
+    }
+}
+
+#[test]
+fn formatting_must_succeed_before_writing_or_starting_a_process() {
+    // TLC raises an evaluation error from Init and an assumption error at startup
+    let cases = [
+        (
+            "CSV",
+            r#"Init == x = CSVWrite("%1$s", <<{1,"a"}>>, "out.csv")"#,
+            75,
+        ),
+        (
+            "CSV",
+            r#"Init == x = CSVWriteRecord([k |-> {1,"a"}], ",", TRUE, "out.csv")"#,
+            75,
+        ),
+        (
+            "CSV, TLC",
+            r#"Init == x = 1
+ASSUME CSVWrite("%1$s", <<({1,"a"} :> 0)>>, "out.csv")"#,
+            10,
+        ),
+        (
+            "IOUtils",
+            r#"Init == x = 1
+ASSUME IOEnvExec([K |-> {1,"a"}], <<"touch", "ran">>).exitValue = 0"#,
+            10,
+        ),
+        // a function key retains its original field order through deep normalization;
+        // the interpreter preserves TLC's written record order and writes TLC's exact line
+        (
+            "CSV, TLC",
+            r#"Init == x = 1
+ASSUME [aa_first |-> 0] = [aa_first |-> 0]
+ASSUME CSVWrite("%1$s", <<([zz_second |-> 1, aa_first |-> 2] :> 0)>>, "out.csv")"#,
+            0,
+        ),
+        (
+            "CSV, TLC",
+            r#"Init == x = 1
+ASSUME [aa_first |-> 0] = [aa_first |-> 0]
+ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FALSE, "out.csv")"#,
+            0,
+        ),
+    ];
+    for (modules, body, expected) in cases {
+        for backend in ["interp", "auto", "jit"] {
+            let d = tempfile::tempdir().unwrap();
+            let spec = format!(
+                "---- MODULE Main ----\nEXTENDS {modules}\nVARIABLE x\n{body}\nNext == x' = x\n====\n"
+            );
+            std::fs::write(d.path().join("Main.tla"), spec).unwrap();
+            std::fs::write(d.path().join("Main.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+            let out = check(d.path(), "Main", &[], &["--cpu-backend", backend, "--json"]);
+            let report = json(&out);
+            // compiled search refuses file writes and arguments it cannot stage
+            let code = if backend == "jit" && modules.contains("CSV") {
+                1
+            } else {
+                expected
+            };
+            assert_eq!(out.status.code(), Some(code), "{backend} {body}: {report}");
+            if code == 0 {
+                assert_eq!(
+                    std::fs::read_to_string(d.path().join("out.csv")).unwrap(),
+                    "([zz_second |-> 1, aa_first |-> 2] :> 0)\n",
+                    "{backend} {body}: {report}"
+                );
+                assert!(!d.path().join("ran").exists(), "{backend} {body}: ran");
+            } else {
+                if code == 1 {
+                    assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+                } else {
+                    assert_eq!(
+                        report["error"]["kind"],
+                        if code == 75 {
+                            "init_evaluation"
+                        } else {
+                            "assumption"
+                        },
+                        "{report}"
+                    );
+                }
+                for path in ["out.csv", "ran"] {
+                    assert!(!d.path().join(path).exists(), "{backend} {body}: {path}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cold_check_declines_writes_and_the_compiled_check_makes_each_once() {
     let d = workdir(TIER0, "IoWrites", |_| {});
     let out = check(d.path(), "IoWrites", &[], &["--json"]);
@@ -169,17 +287,17 @@ enum Interp {
 /// The fixtures of the generator's Java operators, each with TLC's exit code and what the
 /// interpreter gives
 const FIXTURES: &[(&str, &str, i32, Interp)] = &[
-    // Randomization draws at startup (cached as constant definitions, matching TLC)
-    ("tests/specs", "CommunityIO", 0, Interp::Exits(0)),
-    ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
-    ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
-    // attributes from @@, which TLC lists with the left side's first
+    // CSVRead of multiple rows whose columns are out of TLC's name order shares one mutable
+    // names array in TLC's Java, so normalizing one row swaps the other rows' fields
     (
         "tests/specs",
-        "CommunityIOEdges",
+        "CommunityIO",
         0,
-        Interp::Refuses("this spec has @@"),
+        Interp::Refuses("CSVRead of 3 lines whose columns are not in TLC's order of their names"),
     ),
+    ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
+    ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
+    ("tests/specs", "CommunityIOEdges", 0, Interp::Exits(0)),
     (
         "tests/specs/review",
         "AnyPrints",
@@ -202,25 +320,21 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
         0,
         Interp::Refuses("result record taken whole"),
     ),
+    // a record literal keeps its written order, so ToString prints it as TLC does
     (
         "tests/specs/review",
         "ExecShapeLiteral",
         10,
-        Interp::Refuses("ToString of a value holding a record of several fields"),
+        Interp::Exits(10),
     ),
     (
         "tests/specs/review",
         "CounterExampleLiteral",
         10,
-        Interp::Refuses("ToString of a value holding a record of several fields"),
+        Interp::Exits(10),
     ),
     // {1, "a"}, which TLC sorts only once SetToSeq compares its members
-    (
-        "tests/specs/review",
-        "SetToSeqMixed",
-        10,
-        Interp::Refuses("sorting a set"),
-    ),
+    ("tests/specs/review", "SetToSeqMixed", 10, Interp::Exits(10)),
     (
         "tests/specs/review",
         "SetToSeqInterned",

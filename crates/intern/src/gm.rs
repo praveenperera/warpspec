@@ -3,10 +3,11 @@
 //! A generated model keeps its own [`InternArena`] (`Model`), seeded at start-up with the
 //! constants the generator interned, in the generator's order, so the handle ids it wrote
 //! into the model as literals name the same values here. Every operation is total: it
-//! returns its value with whether it succeeded, and a failed one returns a placeholder
-//! (`FALSE`'s handle, 0 or an empty slice) that the generated code never uses where the
-//! failure is reported. The model evaluates branch-free and raises the error only where
-//! TLC's evaluation would reach it
+//! returns its value with whether it succeeded, and a failed one returns [`FAILED`] (an id no
+//! value has), 0 or an empty slice, which the generated code never uses where the failure is
+//! reported. An operation given [`FAILED`] fails in turn, so a failed result can never pass
+//! for FALSE or any other value. The model evaluates branch-free and raises the error only
+//! where TLC's evaluation would reach it
 //!
 //! Handles cross this boundary as raw `u32` ids, the form a state word holds them in
 
@@ -14,7 +15,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::arena::{InternArena, NameOrder};
-use crate::error::{Rt, RtError};
+use warpspec_value::canon::{OpFault, ResourceStop};
+
+use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::Snapshot;
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle, ModelId, StrId};
@@ -217,6 +220,12 @@ impl Model {
         })
     }
 
+    /// The first operation the model asked of its arena that got neither a value nor TLC's
+    /// error ([`InternArena::unanswered`]); none when the arena was never reached
+    pub fn unanswered(&self) -> Option<&Unanswered> {
+        self.cell.get()?.unanswered()
+    }
+
     /// The arena's contents, for a checkpoint
     pub fn export(&self, seed: impl FnOnce(&InternArena)) -> Vec<u8> {
         self.get(seed).export_arena().to_bytes()
@@ -242,26 +251,54 @@ pub fn expect(got: Rt<u32>, want: u32) {
     }
 }
 
-/// The value as a pair with success, the placeholder `fail` on an error
+/// The raw id of [`Handle::FAILED`], what a handle-valued operation gives when it fails
+pub const FAILED: u32 = Handle::FAILED.raw();
+
+/// The value as a pair with success, `fail` on an error. The pair cannot say whether the
+/// error is TLC's, so the arena keeps one that is not for the run to read
+/// ([`InternArena::unanswered`]). A failed handle-valued operation gives [`FAILED`], never a
+/// value, so the generated code cannot mistake it for FALSE: it raises the failure where TLC
+/// would meet it, and any operation it runs on the result first fails in turn ([`on`])
 #[inline]
-fn ok<T>(r: Rt<T>, fail: T) -> (T, bool) {
+fn ok<T>(a: &InternArena, r: Rt<T>, fail: T) -> (T, bool) {
     match r {
         Ok(v) => (v, true),
-        Err(_) => (fail, false),
+        Err(e) => {
+            a.note(&e);
+            (fail, false)
+        }
     }
+}
+
+/// `f` over the handles `xs` name, or `fail` when one of them is [`FAILED`]. An operation on
+/// a failed result fails too, noting nothing: the operation that failed noted its error,
+/// which the generated code raises first, as TLC meets it before this one
+#[inline]
+fn on<const N: usize, T>(
+    a: &InternArena,
+    xs: [u32; N],
+    fail: T,
+    f: impl FnOnce([Handle; N]) -> Rt<T>,
+) -> (T, bool) {
+    if xs.contains(&FAILED) {
+        return (fail, false);
+    }
+    ok(a, f(xs.map(h)), fail)
+}
+
+/// [`on`] for a handle-valued operation, which fails with [`FAILED`]
+#[inline]
+fn hon<const N: usize>(
+    a: &InternArena,
+    xs: [u32; N],
+    f: impl FnOnce([Handle; N]) -> Rt<Handle>,
+) -> (u32, bool) {
+    on(a, xs, FAILED, |xs| f(xs).map(Handle::raw))
 }
 
 #[inline]
 fn h(raw: u32) -> Handle {
     Handle::from_raw(raw)
-}
-
-#[inline]
-fn hok(a: &InternArena, r: Rt<Handle>) -> (u32, bool) {
-    match r {
-        Ok(x) => (x.raw(), true),
-        Err(_) => (a.consts.fls.raw(), false),
-    }
 }
 
 /// Handles as raw ids; `Handle` is a transparent `u32`
@@ -271,9 +308,12 @@ fn raws(xs: &[Handle]) -> &[u32] {
     unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u32>(), xs.len()) }
 }
 
+/// The handles of a literal's parts, or none when one is [`FAILED`]
 #[inline]
-fn handles(xs: &[u32]) -> Vec<Handle> {
-    xs.iter().map(|&x| h(x)).collect()
+fn handles(xs: impl IntoIterator<Item = u32>) -> Option<Vec<Handle>> {
+    xs.into_iter()
+        .map(|x| (x != FAILED).then(|| h(x)))
+        .collect()
 }
 
 /// The handle of a Boolean
@@ -285,7 +325,7 @@ pub fn boolean(a: &InternArena, b: bool) -> u32 {
 /// The handle of an integer, which must be one of TLC's 32-bit integers
 #[inline]
 pub fn int(a: &InternArena, i: i64) -> (u32, bool) {
-    hok(a, a.intern_int(i))
+    hon(a, [], |[]| a.intern_int(i))
 }
 
 /// The largest interval `interval` builds, as `MAX_SUBSET_BASE` bounds SUBSET
@@ -297,10 +337,11 @@ fn interval_rt(a: &InternArena, lo: i64, hi: i64) -> Rt<Handle> {
     }
     let span = hi.abs_diff(lo);
     if span >= MAX_INTERVAL as u64 {
-        return Err(RtError::TooLarge {
+        return Err(ResourceStop::TooLarge {
             what: "an interval",
-            size: span.saturating_add(1).min(usize::MAX as u64) as usize,
-        });
+            size: span.saturating_add(1),
+        }
+        .into());
     }
     let xs = (lo..=hi).map(|i| a.intern_int(i)).collect::<Rt<Vec<_>>>()?;
     a.intern_set(xs)
@@ -308,62 +349,75 @@ fn interval_rt(a: &InternArena, lo: i64, hi: i64) -> Rt<Handle> {
 
 /// `lo..hi`, empty when `hi < lo`
 pub fn interval(a: &InternArena, lo: i64, hi: i64) -> (u32, bool) {
-    hok(a, interval_rt(a, lo, hi))
+    hon(a, [], |[]| interval_rt(a, lo, hi))
 }
 
 /// The integer a handle holds
 #[inline]
 pub fn get_int(a: &InternArena, x: u32) -> (i64, bool) {
-    ok(a.rt_int(h(x)).map(i64::from), 0)
+    on(a, [x], 0, |[x]| a.rt_int(x).map(i64::from))
 }
 
 /// The Boolean a handle holds
 #[inline]
 pub fn get_bool(a: &InternArena, x: u32) -> (bool, bool) {
-    ok(a.rt_bool(h(x)), false)
+    on(a, [x], false, |[x]| a.rt_bool(x))
 }
 
-/// `x = y`, raising TLC's error on values it cannot compare
+/// `x = y`, raising TLC's error on values it cannot compare. Two failed results are not equal
+/// values: the comparison fails with them
 #[inline]
 pub fn eq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    if x == y {
-        return (true, true);
+    on(a, [x, y], false, |[x, y]| {
+        if x == y { Ok(true) } else { a.rt_eq(x, y) }
+    })
+}
+
+/// A literal built of `parts`, failing without noting when one of them is [`FAILED`]
+fn literal(
+    a: &InternArena,
+    parts: Option<Vec<Handle>>,
+    f: impl FnOnce(Vec<Handle>) -> Rt<Handle>,
+) -> (u32, bool) {
+    match parts {
+        Some(xs) => ok(a, f(xs).map(Handle::raw), FAILED),
+        None => (FAILED, false),
     }
-    ok(a.rt_eq(h(x), h(y)), false)
 }
 
 /// The set of `xs`, sorted and deduplicated
 pub fn set_of(a: &InternArena, xs: &[u32]) -> (u32, bool) {
-    hok(a, a.intern_set(handles(xs)))
+    literal(a, handles(xs.iter().copied()), |xs| a.intern_set(xs))
 }
 
 /// The sequence (tuple) of `xs`
 pub fn seq_of(a: &InternArena, xs: &[u32]) -> (u32, bool) {
-    hok(a, a.intern_seq(&handles(xs)))
+    literal(a, handles(xs.iter().copied()), |xs| a.intern_seq(&xs))
 }
 
 /// The record with fields named by seeded string ids
 pub fn rec_of(a: &InternArena, fs: &[(u32, u32)]) -> (u32, bool) {
-    let fs = fs
-        .iter()
-        .map(|&(n, x)| (StrId::from_raw(n), h(x)))
-        .collect();
-    hok(a, a.intern_record(fs))
+    literal(a, handles(fs.iter().map(|&(_, x)| x)), |xs| {
+        let fs = fs
+            .iter()
+            .zip(xs)
+            .map(|(&(n, _), x)| (StrId::from_raw(n), x));
+        a.intern_record(fs.collect())
+    })
 }
 
 /// The function with this graph
 pub fn fun_of(a: &InternArena, kv: &[(u32, u32)]) -> (u32, bool) {
-    let kv = kv.iter().map(|&(k, x)| (h(k), h(x))).collect();
-    hok(a, a.intern_func(kv))
+    literal(a, handles(kv.iter().flat_map(|&(k, x)| [k, x])), |xs| {
+        let kv = xs.as_chunks::<2>().0.iter().map(|&[k, x]| (k, x));
+        a.intern_func(kv.collect())
+    })
 }
 
 /// A set's members in TLC's order
 #[inline]
 pub fn members(a: &InternArena, s: u32) -> (&[u32], bool) {
-    match a.set_members(h(s), "\\in") {
-        Ok(xs) => (raws(xs), true),
-        Err(_) => (&[], false),
-    }
+    on(a, [s], &[], |[s]| a.set_members(s, "\\in").map(raws))
 }
 
 /// The members `ms` of a set in the order TLC walks an action-level `\\A` over it before
@@ -377,76 +431,78 @@ pub fn forall_walk(ms: &[u32]) -> impl Iterator<Item = &u32> {
 /// A sequence's elements, head first
 #[inline]
 pub fn elems(a: &InternArena, s: u32) -> (&[u32], bool) {
-    match a.seq_elems(h(s), "a sequence operator") {
-        Ok(xs) => (raws(xs), true),
-        Err(_) => (&[], false),
-    }
+    on(a, [s], &[], |[s]| {
+        a.seq_elems(s, "a sequence operator").map(raws)
+    })
 }
 
 /// `x \in s`
 #[inline]
 pub fn mem(a: &InternArena, x: u32, s: u32) -> (bool, bool) {
-    ok(a.rt_mem(h(x), h(s)), false)
+    on(a, [x, s], false, |[x, s]| a.rt_mem(x, s))
 }
 
 pub fn union(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hok(a, a.rt_union(h(x), h(y)))
+    hon(a, [x, y], |[x, y]| a.rt_union(x, y))
 }
 
 pub fn inter(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hok(a, a.rt_intersect(h(x), h(y)))
+    hon(a, [x, y], |[x, y]| a.rt_intersect(x, y))
 }
 
 pub fn diff(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hok(a, a.rt_diff(h(x), h(y)))
+    hon(a, [x, y], |[x, y]| a.rt_diff(x, y))
 }
 
 pub fn subseteq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    ok(a.rt_is_subseteq(h(x), h(y)), false)
+    on(a, [x, y], false, |[x, y]| a.rt_is_subseteq(x, y))
 }
 
 pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
-    ok(a.rt_cardinality(h(s)).map(|n| n as i64), 0)
+    on(a, [s], 0, |[s]| a.rt_cardinality(s).map(|n| n as i64))
 }
 
 /// `UNION s`
 pub fn big_union(a: &InternArena, s: u32) -> (u32, bool) {
-    hok(a, a.rt_big_union(h(s)))
+    hon(a, [s], |[s]| a.rt_big_union(s))
 }
 
 /// `SUBSET s`
 pub fn powerset(a: &InternArena, s: u32) -> (u32, bool) {
-    hok(a, a.rt_subset(h(s)))
+    hon(a, [s], |[s]| a.rt_subset(s))
 }
 
 pub fn len(a: &InternArena, s: u32) -> (i64, bool) {
-    ok(a.rt_len(h(s)).map(|n| n as i64), 0)
+    on(a, [s], 0, |[s]| a.rt_len(s).map(|n| n as i64))
 }
 
 pub fn head(a: &InternArena, s: u32) -> (u32, bool) {
-    hok(a, a.rt_head(h(s)))
+    hon(a, [s], |[s]| a.rt_head(s))
 }
 
 pub fn tail(a: &InternArena, s: u32) -> (u32, bool) {
-    hok(a, a.rt_tail(h(s)))
+    hon(a, [s], |[s]| a.rt_tail(s))
 }
 
 pub fn append(a: &InternArena, s: u32, x: u32) -> (u32, bool) {
-    hok(a, a.rt_append(h(s), h(x)))
+    hon(a, [s, x], |[s, x]| a.rt_append(s, x))
 }
 
 pub fn concat(a: &InternArena, s: u32, t: u32) -> (u32, bool) {
-    hok(a, a.rt_concat(h(s), h(t)))
+    hon(a, [s, t], |[s, t]| a.rt_concat(s, t))
 }
 
 pub fn subseq(a: &InternArena, s: u32, m: i64, n: i64) -> (u32, bool) {
-    hok(a, a.rt_subseq(h(s), m, n))
+    hon(a, [s], |[s]| a.rt_subseq(s, m, n))
 }
 
 /// Whether `x` is a tuple of exactly `n` elements, as a bound `<<a, b>> \in S` needs of
-/// each member of `S`
+/// each member of `S`; a failed result is none
 #[inline]
 pub fn is_tuple(a: &InternArena, x: u32, n: usize) -> bool {
+    if x == FAILED {
+        return false;
+    }
     match a.get(h(x)) {
         ArenaVal::Seq(xs) => xs.len() == n,
         // `<<>>` is the empty sequence, and a function on `1..n` is stored as a sequence
@@ -456,36 +512,36 @@ pub fn is_tuple(a: &InternArena, x: u32, n: usize) -> bool {
 
 /// `f[x]`, a sequence index included
 pub fn apply(a: &InternArena, f: u32, x: u32) -> (u32, bool) {
-    hok(a, a.rt_apply(h(f), h(x)))
+    hon(a, [f, x], |[f, x]| a.rt_apply(f, x))
 }
 
 /// `r.name`, the name a seeded string id
 pub fn field(a: &InternArena, r: u32, name: u32) -> (u32, bool) {
-    hok(a, a.rt_field(h(r), StrId::from_raw(name)))
+    hon(a, [r], |[r]| a.rt_field(r, StrId::from_raw(name)))
 }
 
 /// `[f EXCEPT ![x] = v]`
 pub fn except(a: &InternArena, f: u32, x: u32, v: u32) -> (u32, bool) {
-    hok(a, a.rt_except(h(f), h(x), h(v)))
+    hon(a, [f, x, v], |[f, x, v]| a.rt_except(f, x, v))
 }
 
 /// `Range(f)`: the values of a function, sequence or record
 pub fn range(a: &InternArena, f: u32) -> (u32, bool) {
-    hok(a, a.rt_range(h(f)))
+    hon(a, [f], |[f]| a.rt_range(f))
 }
 
 pub fn domain(a: &InternArena, f: u32) -> (u32, bool) {
-    hok(a, a.rt_domain(h(f)))
+    hon(a, [f], |[f]| a.rt_domain(f))
 }
 
 /// `f @@ g`
 pub fn func_merge(a: &InternArena, f: u32, g: u32) -> (u32, bool) {
-    hok(a, a.rt_func_merge(h(f), h(g)))
+    hon(a, [f, g], |[f, g]| a.rt_func_merge(f, g))
 }
 
 /// `x :> v`
 pub fn single(a: &InternArena, x: u32, v: u32) -> (u32, bool) {
-    hok(a, a.rt_override(h(x), h(v)))
+    hon(a, [x, v], |[x, v]| a.rt_override(x, v))
 }
 
 /// A set no generated model can list, tested for membership without enumerating it
@@ -518,11 +574,12 @@ impl Lazy {
     pub fn holds(&self, a: &InternArena, x: Handle) -> Rt<bool> {
         let other_kind = |what: &'static str| match a.get(x) {
             ArenaVal::Model(m) if a.model_type(*m).is_none() => Ok(false),
-            _ => Err(RtError::TypeMismatch {
+            _ => Err(OpFault::TypeMismatch {
                 op: "\\in",
                 expected: what,
                 got: a.rt_fmt_tlc(x),
-            }),
+            }
+            .into()),
         };
         let all = |s: &Lazy, xs: &[Handle]| -> Rt<bool> {
             for &m in xs {
@@ -550,11 +607,12 @@ impl Lazy {
             // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
             Lazy::Subset(s) => match a.get(x) {
                 ArenaVal::Set(xs) => all(s, xs),
-                _ => Err(RtError::TypeMismatch {
+                _ => Err(OpFault::TypeMismatch {
                     op: "\\in",
                     expected: "a set",
                     got: a.rt_fmt_tlc(x),
-                }),
+                }
+                .into()),
             },
             // a function over `1..n` is held as a sequence, so any other function is no tuple
             Lazy::Seq(s) => match a.get(x) {
@@ -636,10 +694,11 @@ impl Lazy {
             Listed::Set(s) if seq => a.rt_eq(dom, s),
             Listed::Set(s) => a.rt_eq(s, dom),
             Listed::Over => Ok(false),
-            Listed::Unlisted => Err(RtError::TooLarge {
+            Listed::Unlisted => Err(ResourceStop::TooLarge {
                 what: "the domain of a function set",
-                size: usize::MAX,
-            }),
+                size: u64::MAX,
+            }
+            .into()),
         }
     }
 
@@ -795,25 +854,39 @@ fn product(
 
 /// `x \in L` for a set no model can list
 pub fn mem_lazy(a: &InternArena, x: u32, l: &Lazy) -> (bool, bool) {
-    ok(l.holds(a, h(x)), false)
+    on(a, [x], false, |[x]| l.holds(a, x))
 }
 
 /// `s \subseteq l`: every member of the set `s` is in `l`
 pub fn subseteq_lazy(a: &InternArena, s: u32, l: &Lazy) -> (bool, bool) {
-    let r = (|| {
-        for &x in a.set_members(h(s), "\\subseteq")? {
+    on(a, [s], false, |[s]| {
+        for &x in a.set_members(s, "\\subseteq")? {
             if !l.holds(a, x)? {
                 return Ok(false);
             }
         }
         Ok(true)
-    })();
-    ok(r, false)
+    })
 }
 
-/// The interned value a handle names, for a counterexample trace
+/// The interned value a handle a state holds names, for a counterexample trace
+///
+/// # Panics
+///
+/// On [`FAILED`], which no state holds: the code that got it raised its failure instead of
+/// building the state
 pub fn get(a: &InternArena, x: u32) -> &ArenaVal {
-    a.get(h(x))
+    a.get(state_handle(x))
+}
+
+/// A handle read back from a state, which is never [`FAILED`]
+#[track_caller]
+fn state_handle(x: u32) -> Handle {
+    assert_ne!(
+        x, FAILED,
+        "a state holds a failed arena result, which its action should have raised"
+    );
+    h(x)
 }
 
 /// The text of a string id or a string value
@@ -859,25 +932,45 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
     }
 }
 
-/// Whether every pair of distinct images of this value compares in TLC, independent
-/// of the order in which TLC visits variables and group elements. The flags say
-/// whether comparisons succeeded and whether all required images could be built
+/// Whether every pair of distinct images of this value is proven comparable, independent of
+/// the order in which TLC visits variables and group elements. The flags say whether the
+/// images are proven comparable and whether all required images could be built. An image the
+/// value core declines, or two images it does not prove comparable, give neither: TLC may
+/// reject or accept them by which pairs it happens to compare, so the search must settle it
 pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
-    if !a.node(h(x)).has_model {
+    let x = state_handle(x);
+    if !a.node(x).has_model {
         return (true, true);
     }
-    let check_pairs = perms.len() <= 1 || !aligned(a, h(x), perms);
-    let mut images = vec![h(x)];
+    let check_pairs = perms.len() <= 1 || !aligned(a, x, perms);
+    let mut images = vec![x];
     for p in perms {
-        let img = match a.rt_permute_handle(h(x), p) {
+        let img = match a.rt_permute_handle(x, p) {
             Ok(img) => img,
-            // TLC can defer sorting a nested set until comparison reaches it
-            Err(RtError::Incomparable { .. }) => return (false, false),
-            Err(_) => return (true, false),
+            Err(e @ RtError::Decline(_)) => {
+                a.note(&e);
+                return (false, false);
+            }
+            Err(e @ RtError::Stop(_)) => {
+                a.note(&e);
+                return (true, false);
+            }
+            Err(RtError::Tlc(_) | RtError::Callback(_)) => return (true, false),
         };
         if check_pairs && !images.contains(&img) {
-            if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {
-                return (false, true);
+            for &v in &images {
+                match a.rt_cmp(img, v) {
+                    Ok(_) => {}
+                    // a two-element orbit compares its only pair in every visit order when
+                    // this handle is the sole state variable; callers with other state
+                    // variables map `(false, true)` to `UnknownError` since another variable
+                    // may break the tie first in TLC's variable order
+                    Err(RtError::Tlc(_)) if perms.len() == 1 => return (false, true),
+                    Err(e) => {
+                        a.note(&e);
+                        return (false, false);
+                    }
+                }
             }
             images.push(img);
         }
@@ -887,14 +980,14 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
 
 /// Structural order within an orbit already admitted by [`orbit_ok`]
 pub fn sym_less(a: &InternArena, x: u32, y: u32) -> bool {
-    a.rt_cmp(h(x), h(y))
+    a.rt_cmp(state_handle(x), state_handle(y))
         .expect("checked SYMMETRY orbit")
         .is_lt()
 }
 
 /// The image of handle `x` under `p` in an orbit admitted by [`orbit_ok`]
 pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
-    a.rt_permute_handle(h(x), p)
+    a.rt_permute_handle(state_handle(x), p)
         .unwrap_or_else(|e| panic!("permuting a state for SYMMETRY: {e}"))
         .raw()
 }
@@ -989,26 +1082,72 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    Err(RtError::TooLarge {
+                    Err(RtError::Stop(ResourceStop::TooLarge {
                         what: "an interval",
                         ..
-                    })
+                    }))
                 ),
-                "expected RtError::TooLarge for {lo}..{hi}, got {err:?}"
+                "expected a too-large stop for {lo}..{hi}, got {err:?}"
             );
-            assert_eq!(interval(&arena, lo, hi), (arena.consts.fls.raw(), false));
+            assert_eq!(interval(&arena, lo, hi), (FAILED, false));
         }
         assert!(matches!(
             interval_rt(&arena, i64::MIN, i64::MAX),
-            Err(RtError::TooLarge {
+            Err(RtError::Stop(ResourceStop::TooLarge {
                 what: "an interval",
-                size: usize::MAX,
-            })
+                size: u64::MAX,
+            }))
         ));
         // empty and small intervals remain representable
         assert_eq!(interval(&arena, 5, -5), (arena.empty_set().raw(), true));
         let (s, ok) = interval(&arena, -2, 2);
         assert!(ok);
         assert_eq!(card(&arena, s), (5, true));
+    }
+
+    #[test]
+    fn a_failed_operation_gives_the_failed_handle_never_false() {
+        let a = InternArena::new();
+        let fls = boolean(&a, false);
+        let one = int(&a, 1).0;
+        // `Head(<<>>)` is TLC's error, which leaves nothing unanswered
+        let empty = a.empty_seq().raw();
+        let (failed, okay) = head(&a, empty);
+        assert_eq!((failed, okay), (FAILED, false));
+        assert_ne!(failed, fls, "a failed result is no FALSE");
+        assert!(Handle::from_raw(failed).is_failed());
+        assert!(a.unanswered().is_none());
+
+        // every operation on it fails in turn, and none of them reads it as FALSE
+        assert_eq!(get_bool(&a, failed), (false, false));
+        assert_eq!(eq(&a, failed, fls), (false, false));
+        assert_eq!(eq(&a, fls, failed), (false, false));
+        assert_eq!(eq(&a, failed, failed), (false, false));
+        assert_eq!(mem(&a, fls, failed), (false, false));
+        assert_eq!(union(&a, failed, failed), (FAILED, false));
+        assert_eq!(apply(&a, failed, one), (FAILED, false));
+        assert_eq!(except(&a, empty, one, failed), (FAILED, false));
+        assert_eq!(members(&a, failed), (&[][..], false));
+        assert_eq!(card(&a, failed), (0, false));
+        assert!(!is_tuple(&a, failed, 0));
+        assert_eq!(mem_lazy(&a, failed, &Lazy::Any), (false, false));
+
+        // a literal holding it fails without the decline a FALSE beside integers would meet,
+        // so the failure stays TLC's error rather than leaving the run unsettled
+        assert_eq!(set_of(&a, &[failed, one]), (FAILED, false));
+        assert_eq!(seq_of(&a, &[one, failed]), (FAILED, false));
+        assert_eq!(fun_of(&a, &[(one, failed)]), (FAILED, false));
+        assert!(a.unanswered().is_none());
+
+        // the same operations on live values still answer
+        assert_eq!(eq(&a, fls, fls), (true, true));
+        assert!(set_of(&a, &[one]).1);
+    }
+
+    #[test]
+    #[should_panic(expected = "a state holds a failed arena result")]
+    fn a_state_never_holds_the_failed_handle() {
+        let a = InternArena::new();
+        get(&a, FAILED);
     }
 }

@@ -125,4 +125,79 @@ fn tlcget_stats_initial_counts_duplicate_init_emissions() {
         assert_eq!(v["stats"]["distinct"], 1, "{at}");
         assert_eq!(v["stats"]["generated"], 3, "{at}");
     }
+
+    // ToString sees the fresh unnormalized record on one line. PrintT sorts by first use of each
+    // name and wraps at TLC's 80-column Values.ppr width
+    for (prior, expected_lines) in [
+        (
+            "",
+            [
+                "[ worker |-> 0,",
+                "  duration |-> {},",
+                "  generated |-> 2,",
+                "  diameter |-> 1,",
+                "  distinct |-> 1,",
+                "  initial |-> 1,",
+                "  queue |-> 0 ]",
+            ],
+        ),
+        (
+            r#"Prior == <<"queue", "distinct">>"#,
+            [
+                "[ queue |-> 0,",
+                "  distinct |-> 1,",
+                "  worker |-> 0,",
+                "  duration |-> {},",
+                "  generated |-> 2,",
+                "  diameter |-> 1,",
+                "  initial |-> 1 ]",
+            ],
+        ),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            "WholeStats",
+            &format!(
+                r#"---- MODULE WholeStats ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 1
+Next == x' = x
+Post == PrintT(ToString(TLCGet("stats"))) /\ PrintT(TLCGet("stats"))
+{prior}
+====
+"#
+            ),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        );
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(0), "{prior} {backend}: {v}");
+            let prints = &v["postcondition"]["printed"];
+            let seconds = prints[0]
+                .as_str()
+                .unwrap()
+                .split_once("duration |-> ")
+                .unwrap()
+                .1
+                .split_once(',')
+                .unwrap()
+                .0
+                .parse::<u64>()
+                .unwrap();
+            let mut expected = vec![format!(
+                r#""[queue |-> 0, distinct |-> 1, initial |-> 1, generated |-> 2, diameter |-> 1, duration |-> {seconds}, worker |-> 0]""#
+            )];
+            expected.extend(
+                expected_lines
+                    .iter()
+                    .map(|line| line.replace("{}", &seconds.to_string())),
+            );
+            assert_eq!(
+                prints,
+                &serde_json::json!(expected),
+                "{prior} {backend}: {v}"
+            );
+        }
+    }
 }

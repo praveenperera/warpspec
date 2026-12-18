@@ -22,15 +22,17 @@ warpspec-syntax = { workspace = true }
 warpspec-sema = { workspace = true }
 # TLC's property and liveness front end, shared with tier 0
 warpspec-tableau = { workspace = true }
-# canonical TLC value representation, ordering, equality, membership, and lazy sets
+# the canonical value core: TLC's error taxonomy, integers and value-kind tables
 warpspec-value = { workspace = true }
+# TLC's object model: values, lazy sets, receiver-dependent order and the standard modules
+warpspec-tlc-value = { workspace = true }
 # the built-in modules, which the spec resolves through
 warpspec-modules = { workspace = true }
 color-eyre = "0.6"
 clap = { version = "4", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
-warpspec-lir = { workspace = true }
+warpspec-lir = { workspace = true, features = ["runner"] }
 # the state layout descriptor written beside the MSL lowering, which the Metal backend decodes
 # counterexample states with
 warpspec-trace = { workspace = true }
@@ -39,6 +41,8 @@ warpspec-trace = { workspace = true }
 warpspec-intern = { workspace = true }
 
 [dev-dependencies]
+# the reference machine runs startup for the pipeline's integration tests
+warpspec-interp = { workspace = true }
 warpspec-ptx = { workspace = true }
 warpspec-cranelift = { workspace = true }
 tempfile = "3"

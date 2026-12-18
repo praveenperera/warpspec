@@ -128,8 +128,13 @@ pub fn render(
 ) -> Result<Rendered, String> {
     let n = path.states.len();
     let mut site = None;
+    use warpspec_abi::ViolationKind;
     let (kind, name, head) = match failure {
-        Failure::Deadlock => ("deadlock", None, "Error: Deadlock reached.".to_string()),
+        Failure::Deadlock => (
+            ViolationKind::Deadlock.as_wire(),
+            None,
+            "Error: Deadlock reached.".to_string(),
+        ),
         Failure::Overflow => match path.end {
             End::Overflow(k, at) => {
                 site = at;
@@ -178,7 +183,7 @@ pub fn render(
             name,
             ..
         } => (
-            "invariant",
+            ViolationKind::Invariant.as_wire(),
             Some(name.as_str()),
             format!("Error: Invariant {name} is violated"),
         ),
@@ -187,7 +192,7 @@ pub fn render(
             name,
             ..
         } => (
-            "invariant evaluation error",
+            ViolationKind::InvariantEvaluation.as_wire(),
             Some(name.as_str()),
             format!("Error: Evaluating invariant {name} failed"),
         ),
@@ -196,7 +201,7 @@ pub fn render(
             name,
             ..
         } => (
-            "invariant encoding overflow",
+            ViolationKind::InvariantOverflow.as_wire(),
             Some(name.as_str()),
             format!("Error: Encoding overflow evaluating invariant {name}"),
         ),
@@ -326,7 +331,7 @@ pub(crate) fn fmt_vars(vars: &[(&str, Val)]) -> String {
     lines.join("\n")
 }
 
-/// One decoded state as JSON, `number` counting from 1 as TLC does, with its keys sorted
+/// One decoded state as JSON, `number` counting from 1 as TLC does, with stable metadata keys
 pub(crate) fn step_json(
     vars: &[(&str, Val)],
     number: usize,
@@ -348,6 +353,7 @@ pub(crate) fn step_json(
     if let Some(k) = slot {
         step.push(("slot".to_string(), json!(k)));
     }
+    step.sort_by(|a, b| a.0.cmp(&b.0));
     object(step)
 }
 

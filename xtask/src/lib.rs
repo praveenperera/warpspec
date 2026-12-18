@@ -1,6 +1,7 @@
 //! Repository automation for warpspec, run as `cargo xtask <task>` (see `cargo xtask --help`);
 //! the library half exists so the integration tests can drive the same code the binary runs
 
+pub mod arch;
 mod audit;
 mod audit_shards;
 pub mod bench;

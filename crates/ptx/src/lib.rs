@@ -2,7 +2,7 @@
 //!
 //! The CUDA backend's default compiler, which needs only the NVIDIA driver: this crate writes
 //! the kernels of the model's CUDA C++ lowering as PTX text from the model's
-//! [`warpspec_lir::ir::Module`], which the driver's own JIT compiles when it loads the module.
+//! verified [`warpspec_lir::GpuModule`], which the driver's own JIT compiles when it loads the module.
 //! NVRTC compiles the CUDA C++ for what this crate refuses.
 //! The kernels keep cu/bfs.cuh's names, parameters, counters and table layouts, so the host
 //! search runs them unchanged ([`kernels`] has the details), its counterexample kernels
@@ -36,7 +36,7 @@ use std::fmt;
 
 pub use kernels::abi;
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::ir::Module;
+use warpspec_lir::{GpuModule, Probe, Purpose, VerdictReady};
 
 /// The backend's name in blockers and notes
 pub const BACKEND: &str = "direct PTX";
@@ -117,20 +117,24 @@ impl fmt::Display for Target {
 /// the counterexample kernels `ws_tr_eval`, `ws_tr_count` and `ws_tr_emit`, or the blocker that
 /// keeps the model off this backend. The module goes through [`warpspec_lir::opt::optimize`]
 /// first, as for Cranelift, since the driver's JIT does less of that folding than NVVM.
-/// Liveness is not checked here, so `m.live` is ignored. A model that checks the states
-/// CONSTRAINT or ACTION_CONSTRAINT prunes (`Meta::pruned_checks`) must come lowered with those
-/// checks (`Meta::pruned_lowered`), and the
-/// kernels fold their failures into the error bits as a kept state's; lowered without them it
-/// is refused, as a search on the kernels would pass a violation only a pruned state shows
-pub fn emit(m: &Module, target: Target) -> Result<String, Blocker> {
-    refuse_dropped_checks(m)?;
-    emit_skipping_pruned_checks(m, target)
+/// Liveness is not checked here, so `m.live` is ignored. A verified model that checks the
+/// states CONSTRAINT or ACTION_CONSTRAINT prunes comes lowered with those checks, and the
+/// kernels fold their failures into the error bits as a kept state's
+pub fn emit(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
+    search_kernels(m, target)
 }
 
 /// [`emit`] for a model that may check pruned states, whether or not its lowering kept those
 /// checks: for a caller that only assembles or counts what the kernels keep, and never
 /// reports a verdict on a model lowered without them
-pub fn emit_skipping_pruned_checks(m: &Module, target: Target) -> Result<String, Blocker> {
+pub fn emit_skipping_pruned_checks(
+    m: &GpuModule<Probe>,
+    target: Target,
+) -> Result<String, Blocker> {
+    search_kernels(m, target)
+}
+
+fn search_kernels<P: Purpose>(m: &GpuModule<P>, target: Target) -> Result<String, Blocker> {
     let ptx = kernels::module(&warpspec_lir::opt::optimize(m), target, m.meta.symmetry)
         .map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
@@ -138,10 +142,9 @@ pub fn emit_skipping_pruned_checks(m: &Module, target: Target) -> Result<String,
 
 /// The simulation's PTX module of the model `m` for `target` (`--simulate`): cu/sim.cuh's
 /// kernels `ws_sim_start`, `ws_sim_walk`, `ws_sim_replay` and `ws_sim_init` (ptx/src/sim.rs has the
-/// details), or the blocker that keeps the model off this backend. A model that checks pruned
-/// states must come lowered with those checks, as for [`emit`]
-pub fn emit_simulation(m: &Module, target: Target) -> Result<String, Blocker> {
-    refuse_dropped_checks(m)?;
+/// details), or the blocker that keeps the model off this backend. A verified model that
+/// checks pruned states comes lowered with those checks, as for [`emit`]
+pub fn emit_simulation(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
     let ptx = sim::module(&warpspec_lir::opt::optimize(m), target)
         .map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
@@ -151,7 +154,7 @@ pub fn emit_simulation(m: &Module, target: Target) -> Result<String, Blocker> {
 /// record the state graph and check each of the cfg's temporal PROPERTIES on it, as Metal's
 /// liveness pass does. A model whose liveness atoms did not lower, that has a SYMMETRY, or
 /// that checks pruned states is refused, as is a tableau too large to unroll
-pub fn emit_live(m: &Module, target: Target) -> Result<String, Blocker> {
+pub fn emit_live(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
     if m.meta.pruned_checks {
         return Err(Blocker::pruned_checks_in_liveness(BACKEND));
     }
@@ -163,12 +166,4 @@ pub fn emit_live(m: &Module, target: Target) -> Result<String, Blocker> {
     }
     let ptx = live::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
-}
-
-/// Refuses a model whose lowering dropped the checks on pruned states it makes
-fn refuse_dropped_checks(m: &Module) -> Result<(), Blocker> {
-    if m.meta.pruned_checks && !m.meta.pruned_lowered {
-        return Err(Blocker::pruned_checks(BACKEND));
-    }
-    Ok(())
 }

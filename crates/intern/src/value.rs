@@ -14,9 +14,19 @@ use std::fmt;
 pub struct Handle(pub(crate) u32);
 
 impl Handle {
+    /// What an arena operation that failed gives in place of a value: an id no table hands
+    /// out (a shard holds one entry fewer than its ids can name), so a failed result is never
+    /// mistaken for FALSE or any other value, and an operation given it fails in turn
+    pub const FAILED: Handle = Handle(u32::MAX);
+
     /// The handle's id, to pack into a state word
-    pub fn raw(self) -> u32 {
+    pub const fn raw(self) -> u32 {
         self.0
+    }
+
+    /// Whether this is [`Handle::FAILED`] rather than an interned value
+    pub const fn is_failed(self) -> bool {
+        self.0 == Handle::FAILED.0
     }
 
     /// The handle with id `raw`, as read back from a state word. Using an id that no

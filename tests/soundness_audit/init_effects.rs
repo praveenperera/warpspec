@@ -641,7 +641,7 @@ PostFail == TLCGet(42) = {1}
 }
 
 /// A POSTCONDITION writes after the search, so its writes take precedence over the
-/// search snapshot. A read without a write still needs the actual final register
+/// search snapshot. An ASSUME supplies the final value only if the search cannot write it
 #[test]
 fn postcondition_reads_the_latest_numeric_register() {
     let dir = tempfile::tempdir().unwrap();
@@ -673,18 +673,6 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
                 &["--threads", "1"],
             );
             let at = format!("{tla} {b}: {v}");
-            if !write && matches!(b, "jit" | "rustc") {
-                assert_eq!(exit, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("registers as the run left them"),
-                    "{at}"
-                );
-                continue;
-            }
             assert_eq!(exit, Some(code), "{at}");
             assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
             assert_eq!(
@@ -695,6 +683,59 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
             if code == 10 {
                 assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
                 assert_eq!(v["violation"]["property"], "Post", "{at}");
+            }
+        }
+    }
+
+    // TLC prints 5 in each case. A backend without the final registers
+    // must refuse the read before it can print the startup value of 3
+    for (name, init, next, extra, cfg) in [
+        ("RegInit", r"x = 0 /\ Write", "UNCHANGED x", "", ""),
+        ("RegNext", "x = 0", r"Write /\ UNCHANGED x", "", ""),
+        (
+            "RegInv",
+            "x = 0",
+            "UNCHANGED x",
+            "Inv == Write",
+            "INVARIANT Inv",
+        ),
+        (
+            "RegConstraint",
+            "x = 0",
+            "UNCHANGED x",
+            "Good == Write",
+            "CONSTRAINT Good",
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS TLC, Naturals
+VARIABLE x
+ASSUME TLCSet(1, 3)
+Write == TLCSet(1, x + 5)
+Init == {init}
+Next == {next}
+{extra}
+Post == PrintT(TLCGet(1)) /\ TLCGet(1) = 5
+===="
+        );
+        let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nPOSTCONDITION Post\n");
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(dir.path(), name, &tla, &cfg, b, &["--threads", "1"]);
+            let at = format!("{name} {b}: {v}");
+            if matches!(b, "jit" | "rustc") && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert_eq!(
+                    v["postcondition"]["checked"][0]["outcome"], "refused",
+                    "{at}"
+                );
+                assert_eq!(v["postcondition"]["printed"], json!([]), "{at}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+            } else {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
+                assert_eq!(v["postcondition"]["printed"], json!(["5"]), "{at}");
             }
         }
     }
@@ -998,4 +1039,35 @@ Prop == []<>(x = 5)
     assert_eq!(v["lasso_trace"]["stem"][0]["vars"]["x"], 0);
     assert_eq!(v["lasso_trace"]["cycle"][0]["vars"]["x"], 1);
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Stuttering");
+}
+
+/// TLC (2026.11.28, `-workers 1`): 3 states generated, 2 distinct states, depth 2, and
+/// `"init_probe"` printed once. Legacy TypeOK non-tuple sequence probing runs `Init`
+/// speculatively and must not leak or duplicate `Init` effects into the checked run
+#[test]
+fn typeok_non_tuple_sequence_probe_keeps_init_prints_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE TypeOkInitProbeAudit ----\n\
+EXTENDS Integers, TLC\n\
+VARIABLES x, y\n\
+TypeOK == x \\in UNION {[1..n -> {1}] : n \\in 0..2} /\\ y \\in 0..1\n\
+Init == x = <<1>> /\\ y = 0 /\\ PrintT(\"init_probe\")\n\
+Next == y' = 1 - y /\\ UNCHANGED x\n\
+====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(
+            dir.path(),
+            "TypeOkInitProbeAudit",
+            tla,
+            cfg,
+            b,
+            &["--threads", "1"],
+        );
+        let at = format!("{b}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(crate::harness::counts(&v), (2, 3, 2), "{at}");
+        assert_eq!(prints(&v), ["\"init_probe\""], "{at}");
+    }
 }

@@ -6,6 +6,7 @@ use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
 use warpspec_cuda::{Model, ModelMeta, Program};
+use warpspec_lir::Dialect;
 
 /// Two counters that each step up to 3, the shape of the generator's CUDA output
 const TOY: &str = r#"
@@ -34,7 +35,9 @@ template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
         if (s[i] < 3) {
             State t = s;
             t[i] = ws_wadd(t[i], (ws_u64)1);
-            f.emit(i, t);
+            if (f.trace_kept(i, 1u, t)) {
+                return n + 1u;
+            }
         }
         n++;
     }
@@ -199,17 +202,17 @@ fn compiles_the_bfs_program_around_a_model() {
     Image::cubin(&sym_cubin).unwrap();
 }
 
-/// The generator's CUDA C++ for specs/regress/ViewRecord.tla, a model with a VIEW, whose
+/// The CUDA C++ lowered from specs/regress/ViewRecord.tla, a model with a VIEW, whose
 /// successors check `view_ok` and whose fingerprint hashes the view, compiles with every
 /// kernel inlined
 #[test]
 fn compiles_a_generated_model_with_a_view() {
-    let json = include_str!("fixtures/view_record.json");
-    let meta = ModelMeta::parse(serde_json::from_str(json).unwrap()).unwrap();
-    assert!(meta.view && !meta.view_init_error);
+    let low = warpspec_gen::fixtures::gpu("view_record", Dialect::Cuda)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(low.meta.view && !low.meta.view_init_error);
     let model = Model {
-        meta,
-        cu: include_str!("fixtures/view_record.cu").into(),
+        meta: low.meta,
+        cu: low.code,
     };
     assert!(model.cu.contains("m_view_ok(t)"));
     let src = model.source();
@@ -280,7 +283,9 @@ template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
         if (s[i] < 3) {
             State t = s;
             t[i] = ws_wadd(t[i], (ws_u64)1);
-            f.emit(i, t);
+            if (f.trace_kept(i, 1u, t)) {
+                return n + 1u;
+            }
         }
         n++;
     }
@@ -295,7 +300,9 @@ template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
         if (s[i] < 3) {
             State t = s;
             t[i] = ws_wadd(t[i], (ws_u64)1);
-            f.emit(i, t);
+            if (f.trace_kept(i, 1u, t)) {
+                return n + 1u;
+            }
         }
         n++;
     }

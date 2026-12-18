@@ -20,9 +20,13 @@
 //! checks them: the runner's labeled search writes what TLC evaluates them on, up to where
 //! one-worker TLC stops, to a witness log, and the generator counts each over it
 //! (gen/src/possible.rs). One that never held prints the counts and is TLC's error `The
-//! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else
+//! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else.
+//! Where the interpreter searched and finalizes itself, it checks them on its own machine in
+//! the same schedule as the POSTCONDITIONs, and [`apply_interpreted`] renders its outcomes
 
 use serde_json::{Value, json};
+use warpspec_abi::check_order::CheckMode;
+use warpspec_abi::finalization::{self, CheckEnd};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
@@ -433,33 +437,42 @@ impl AfterSearch {
 
 /// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`,
 /// after which `then_deadlocked` says TLC checked the state whose expansion raised for a
-/// deadlock too
+/// deadlock too. The rule is [`finalization::finalizers_follow`]'s; this only classifies the
+/// verdict
 pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bool {
-    match verdict {
+    let check_mode = match mode {
+        Mode::Exhaustive => CheckMode::Bfs,
+        Mode::Dfid => CheckMode::Dfid,
+        Mode::Simulate => CheckMode::Simulate,
+    };
+    let end = match verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
         | Verdict::Violated { .. }
         | Verdict::PropertyViolated { .. }
-        | Verdict::Deadlock => true,
+        | Verdict::Deadlock => CheckEnd::Answered,
         // TLC's -continue runs them after searching past its violations, or after the failure
-        // it stops at as it would without -continue: a deadlock, but no evaluation error
-        Verdict::Violations { found, .. } => found
-            .tlc_stop()
-            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false)),
-        // `Worker.run` checks a state whose expansion raised before Next generated any
-        // successor for a deadlock, and its `doPostCondition` runs them even though the
-        // search already stopped on the error. TLC also runs `doPostCondition` after an
-        // incomplete initial state (`apply_finalizers` refuses that case cleanly rather than
-        // diverging on TLC's partial-state / constant-postcondition behavior).
-        Verdict::Error(EvalError::InitIncomplete(_)) => mode == Mode::Exhaustive,
-        Verdict::Error(e) => {
-            then_deadlocked && mode == Mode::Exhaustive && e.raised_before_deadlock()
+        // it stops at as it would without -continue
+        Verdict::Violations { found, .. } => {
+            return found
+                .tlc_stop()
+                .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false));
         }
-        // the simulator checks them after each behavior's liveness, and the breadth-first
-        // search once its liveness check fails; TLC's depth-first one is not known to
-        Verdict::LivenessViolated { .. } => matches!(mode, Mode::Simulate | Mode::Exhaustive),
-        _ => false,
-    }
+        // `apply_finalizers` refuses this case cleanly rather than diverging on TLC's
+        // partial-state / constant-postcondition behavior
+        Verdict::Error(EvalError::InitIncomplete(_)) => CheckEnd::InitIncomplete,
+        Verdict::Error(e) => CheckEnd::Raised {
+            before_deadlock: e.raised_before_deadlock(),
+            then_deadlocked,
+        },
+        Verdict::LivenessViolated { .. } => CheckEnd::LivenessViolated,
+        Verdict::PostconditionFailed { .. }
+        | Verdict::EncodingLimit(_)
+        | Verdict::Stopped(_)
+        | Verdict::Built
+        | Verdict::Paused { .. } => CheckEnd::Unanswered,
+    };
+    finalization::finalizers_follow(check_mode, end)
 }
 
 /// Which search-time `_POSSIBLE` prefix TLC evaluated before `verdict`, when the cfg names
@@ -554,6 +567,15 @@ pub fn replay_witnesses(
     }
 }
 
+/// The stop for a check whose POSTCONDITIONs or `_POSSIBLE` checks TLC runs over an incomplete
+/// initial state: TLC invokes `doPostCondition` there, where constant postconditions exit 151,
+/// `_TLCTraceSilent` fails without `-continue`, and `CounterExample` references fail on the
+/// partial state (`y = null`), so the check stops rather than diverge from TLC
+fn over_incomplete_init() -> Stop {
+    Stop::unsupported("an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state")
+        .with_hint("fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg")
+}
+
 /// Replays search-time `_POSSIBLE` predicates (when configured) and, if clean, evaluates the
 /// post-search finalizers (`-postCondition`, `-dumpTrace`, `_Possible!_CheckName`, and cfg
 /// `POSTCONDITION`s) over the finished check, putting what they came to into `draft` and,
@@ -563,7 +585,7 @@ pub fn replay_witnesses(
 /// cfg's `_POSSIBLE` predicates are counted over, when it names any; a `_POSSIBLE` predicate
 /// that fails on an initial state is TLC's error before whatever the check found after them
 pub fn apply_finalizers(
-    post: &mut warpspec_abi::effect_gate::PostconditionRun,
+    post: &mut Option<warpspec_abi::effect_gate::PostconditionRun>,
     diagnostics: &crate::runner::Diagnostics,
     check: &AfterCheck,
     possible_log: Option<&std::path::Path>,
@@ -571,10 +593,6 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
-    // TLC invokes `doPostCondition` after an incomplete initial state, where constant
-    // postconditions exit 151, `_TLCTraceSilent` fails without `-continue`, and
-    // `CounterExample` references fail on the partial state (`y = null`), so stop cleanly
-    // rather than diverging from TLC
     if matches!(verdict, Verdict::Error(EvalError::InitIncomplete(_)))
         || matches!(
             verdict,
@@ -584,13 +602,7 @@ pub fn apply_finalizers(
                 })
         )
     {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state",
-        )
-        .with_hint(
-            "fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg",
-        ));
+        return Err(over_incomplete_init());
     }
     // TLC passes the trace to the deadlock its -continue stops at as CounterExample, which
     // an empty one would contradict
@@ -598,9 +610,7 @@ pub fn apply_finalizers(
         && matches!(verdict, Verdict::Deadlock)
         && draft.trace.is_none()
     {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "the continued search has no trace it could verify, within --trace-limit, to the deadlock its POSTCONDITION reads as CounterExample, so it stops without a verdict",
+        return Err(Stop::unsupported("the continued search has no trace it could verify, within --trace-limit, to the deadlock its POSTCONDITION reads as CounterExample, so it stops without a verdict",
         )
         .with_hint("raise --trace-limit, or run without --continue"));
     }
@@ -608,9 +618,7 @@ pub fn apply_finalizers(
     // deadlock checking on, passing the trace to that state as CounterExample (console |-> FALSE),
     // which an empty one would contradict
     if draft.then_deadlocked && matches!(verdict, Verdict::Error(_)) && draft.trace.is_none() {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample, so it stops without a verdict",
+        return Err(Stop::unsupported("the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample, so it stops without a verdict",
         )
         .with_hint("raise --trace-limit"));
     }
@@ -642,13 +650,8 @@ pub fn apply_finalizers(
             })
         })
         .collect();
-    let prior: Vec<_> = draft
-        .pending_writes
-        .entries()
-        .map(|(path, data, append)| warpspec_gen::PriorWrite { path, data, append })
-        .collect();
     let wrote_trace = draft.finalizer_writes.paths().next().is_some();
-    let phase = warpspec_gen::Finalizer::Post(post, &mut draft.finalizer_writes, &prior);
+    let phase = warpspec_gen::Finalizer::Post(post, &mut draft.finalizer_writes);
     let report = match evaluate(check, &req, After::Finalizer(phase)) {
         Ok((r, written)) => {
             // the evaluation wrote each dump it reached, among the POSTCONDITIONs, and TLC
@@ -711,7 +714,7 @@ pub fn apply_finalizers(
         // TLC would have stopped at that state, before whatever the search went on to find
         stop_before(why, dumps, draft, verdict);
     } else if wrote_trace && let Some(reason) = report.refusal() {
-        *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, reason));
+        *verdict = Verdict::Stopped(Stop::unsupported(reason));
     } else if let Some(c) = report.constant_error() {
         let msg = match &c.holds {
             Holds::Constant(m) => m.clone(),
@@ -744,9 +747,7 @@ pub fn apply_finalizers(
                 stats: verdict.stats().cloned().map(Box::new),
             };
         } else if let Some(r) = report.refusal() {
-            *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, r).with_hint(
-                "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from the cfg to check the model without it",
-            ));
+            *verdict = Verdict::Stopped(Stop::unsupported(r).with_hint(SEARCH_FOUND_NO_ERROR));
         }
     } else if let Verdict::Violations { found, after, .. } = verdict
         && found.tlc_stop().is_none()
@@ -769,17 +770,9 @@ pub fn apply_finalizers(
 /// later stop that TLC never reached (or may not have reached) because a `_POSSIBLE`
 /// predicate stopped earlier
 fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
-    draft.finalizer_writes = Default::default();
+    // retain the tickets until publication can cancel the complete batch
     draft.pending_writes = Default::default();
-    draft.trace = None;
-    draft.lasso_trace = None;
-    draft.trace_text = None;
-    draft.trace_bare_end = false;
-    draft.rebuild = None;
-    draft.view_error = None;
-    draft.alias = None;
-    draft.stopped_bfs = None;
-    draft.trace_dumps.clear();
+    draft.clear_verdict_outputs();
     dumps.clear();
 }
 
@@ -808,7 +801,7 @@ fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verd
 /// check stops with no verdict and none of the counterexamples it found
 fn stop_before(why: String, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
     *verdict = Verdict::Stopped(
-        Stop::new(StopKind::Generation, why)
+        Stop::unsupported(why)
             .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
     );
     draft.possible_stop = Some(PossibleStop::Unknown);
@@ -924,6 +917,9 @@ fn request(
         "possible_registers": possible_registers,
     })
 }
+
+/// The hint on a refused POSTCONDITION after a search that found no error
+const SEARCH_FOUND_NO_ERROR: &str = "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from the cfg to check the model without it";
 
 /// The fields of TLC's simulator's `TLCGet("stats")` that count what its walks did, which
 /// warpspec's walks do not reproduce, each with why. TLC picks an action, then a successor of
@@ -1158,17 +1154,142 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
             })
         })
         .collect::<Result<_, String>>()?;
+    // each print as TLC lays it out, which a value wider than TLC's line breaks over lines
     let printed = v["printed"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|l| l.as_str().map(str::to_string))
+        .filter_map(|p| p.as_str())
+        .flat_map(|p| p.split('\n'))
+        .map(str::to_string)
         .collect();
     Ok(PostconditionReport {
         checked,
         printed,
         error: None,
     })
+}
+
+/// The verdict once the interpreter could not evaluate a POSTCONDITION or `_POSSIBLE`
+/// predicate, for `why`: a stop, except for a `--continue` search whose violations stand and
+/// whose refusal is reported, as the compiled check reports it
+fn refuse(why: String, verdict: &mut Verdict) {
+    match verdict {
+        Verdict::Passed(_) | Verdict::Simulated => {
+            *verdict = Verdict::Stopped(Stop::unsupported(why).with_hint(SEARCH_FOUND_NO_ERROR));
+        }
+        Verdict::Violations { found, after, .. } if found.tlc_stop().is_none() => {
+            *after = AfterContinue::Refused;
+        }
+        // TLC prints what each POSTCONDITION came to after the failure, which is not known
+        Verdict::Violations { .. }
+        | Verdict::Violated { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::Deadlock
+        | Verdict::PostconditionFailed { .. }
+        | Verdict::Error(_)
+        | Verdict::EncodingLimit(_)
+        | Verdict::Built
+        | Verdict::Paused { .. } => *verdict = Verdict::Stopped(Stop::unsupported(why)),
+        // an earlier stop stands
+        Verdict::Stopped(_) => {}
+    }
+}
+
+/// The POSTCONDITIONs the interpreter ran itself, in TLC's schedule, into the report: what
+/// each came to, the lines they printed, and the verdict TLC gives a clean finish whose
+/// POSTCONDITION does not hold
+pub(crate) fn apply_interpreted(
+    post: &warpspec_interp::Postconditions,
+    printed: Vec<String>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> Result<(), Stop> {
+    use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
+    use warpspec_interp::{PostconditionHeld, Postconditions};
+    let checked: Vec<Checked> = match post {
+        // TLC ran none
+        Postconditions::None | Postconditions::NotRun => return Ok(()),
+        Postconditions::OverIncompleteInit => return Err(over_incomplete_init()),
+        Postconditions::Unresolved {
+            name,
+            failure,
+            disposition,
+        } => match disposition {
+            // the failing worker's handler catches the error and prints nothing
+            Disposition::Swallow => return Ok(()),
+            Disposition::Exit255 => {
+                let (before, after) = failure.message_parts(FinalizerField::Postcondition);
+                vec![Checked {
+                    kind: AfterKind::Postcondition,
+                    name: name.clone(),
+                    location: String::new(),
+                    holds: Holds::Constant(format!("{before}{name}{after}")),
+                }]
+            }
+            Disposition::Exit151 | Disposition::Exit1 => {
+                return Err(Stop::unsupported(format!(
+                    "a POSTCONDITION {name} TLC cannot resolve ({failure:?}), which ends TLC's \
+                     check as {disposition:?}"
+                )));
+            }
+        },
+        Postconditions::Ran { outcomes, .. } => outcomes
+            .iter()
+            .map(|o| Checked {
+                kind: match o.kind {
+                    CheckKind::Possible => AfterKind::Possible,
+                    CheckKind::Postcondition => AfterKind::Postcondition,
+                },
+                name: o.name.clone(),
+                location: o.at.clone(),
+                holds: match &o.held {
+                    PostconditionHeld::True => Holds::True,
+                    PostconditionHeld::False => Holds::False,
+                    PostconditionHeld::Failed { message, .. } => Holds::Failed(message.clone()),
+                    PostconditionHeld::Refused(why) => Holds::Refused(why.clone()),
+                },
+            })
+            .collect(),
+    };
+    let mut report = PostconditionReport {
+        checked,
+        printed,
+        error: None,
+    };
+    if let Some(why) = report.refusal() {
+        // a check with no answer publishes none of what the POSTCONDITIONs printed
+        report.printed.clear();
+        refuse(why, verdict);
+        draft.postcondition = Some(report);
+        return Ok(());
+    }
+    if matches!(verdict, Verdict::Passed(_)) {
+        let stats = verdict.stats().cloned().map(Box::new);
+        if let Some(c) = report.constant_error() {
+            let Holds::Constant(message) = &c.holds else {
+                unreachable!("constant_error finds a constant")
+            };
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: message.clone(),
+                constant: true,
+                stats,
+            };
+        } else if let Some(c) = report.failed() {
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: c.tlc_error().unwrap_or_default(),
+                constant: false,
+                stats,
+            };
+        }
+    }
+    draft.postcondition = Some(report);
+    Ok(())
 }
 
 #[cfg(test)]

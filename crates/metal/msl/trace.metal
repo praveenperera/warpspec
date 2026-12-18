@@ -3,11 +3,15 @@
 //
 //   template <typename F> uint traced_successors(thread const State& s, thread F& f);
 //
-// which calls f.emit(k, t) for each successor t that slot k builds and the CONSTRAINT keeps,
-// in the order `successors` emits them, f.overflow(k, site) for each build of slot k that
-// left the encoding with the overflow site its failed check left, and f.pruned(k, code, from) for each build of a pruned successor that fails a
-// check TLC still makes on it with `code`, the slot's cursor at `from`, and returns what
-// `successors` returns (0 is a deadlock). One thread expands one state; the host lays the
+// the model's trace walk, which warpspec-lir writes once for every backend. It calls
+// f.trace_kept(k, j, t) for each successor t that slot k builds and the CONSTRAINT keeps, with
+// the j copies of it `successors` emits, in the order it emits them,
+// f.trace_overflow(k, site, check, from) for each build of slot k that stops the search at
+// the overflow site `site` (`check` when a check failed there, else a count past MULT_MAX),
+// and f.trace_pruned(k, code, from) for each build
+// of a pruned successor that fails a check TLC still makes on it with `code`, the slot's
+// cursor at `from`; each returns whether to stop the walk, which these never do. It returns
+// what `successors` returns (0 is a deadlock). One thread expands one state; the host lays the
 // successors out by parent, so the order a level's states are found in is the CPU runner's,
 // whatever order threads run in
 
@@ -45,20 +49,21 @@ struct TrCount {
     uint trunc;
     uint pruned_n;
 
-    void emit(uint k, thread const State& t) {
-        if (kids != WS_TR_SATURATED) {
-            kids += 1;
-        }
+    bool trace_kept(uint k, uint j, thread const State& t) {
+        kids = j > WS_TR_SATURATED - kids ? WS_TR_SATURATED : kids + j;
+        return false;
     }
 
-    void overflow(uint k, ulong at) {
+    template <size_t N>
+    bool trace_overflow(uint k, ulong at, bool check, thread const array<ulong, N>& from) {
         if (over == WS_NO_SLOT && trunc == WS_NO_SLOT) {
             over = k;
             site = at;
         }
+        return false;
     }
 
-    template <size_t N> void pruned(uint k, uint code, thread const array<ulong, N>& from) {
+    template <size_t N> bool trace_pruned(uint k, uint code, thread const array<ulong, N>& from) {
         if (ws_tr_truncated(code)) {
             if (over == WS_NO_SLOT && trunc == WS_NO_SLOT) {
                 trunc = k;
@@ -66,6 +71,7 @@ struct TrCount {
         } else if (ws_tr_pruned_inv(code) && pruned_n != WS_TR_SATURATED) {
             pruned_n += 1;
         }
+        return false;
     }
 };
 
@@ -85,18 +91,26 @@ struct TrEmit {
     device ulong* pit;
     ulong pat;
 
-    void emit(uint k, thread const State& t) {
-        ws_store(out + at * WS_W, t);
-        fp[at] = fingerprint(t);
-        code[at] = invariants_hold(t);
-        slot[at] = k;
-        at += 1;
+    bool trace_kept(uint k, uint j, thread const State& t) {
+        ulong h = fingerprint(t);
+        uint c = invariants_hold(t);
+        for (uint i = 0; i < j; i++) {
+            ws_store(out + at * WS_W, t);
+            fp[at] = h;
+            code[at] = c;
+            slot[at] = k;
+            at += 1;
+        }
+        return false;
     }
 
-    void overflow(uint k, ulong at) {}
+    template <size_t N>
+    bool trace_overflow(uint k, ulong site, bool check, thread const array<ulong, N>& from) {
+        return false;
+    }
 
     // the cursor's N words per record: FAM for a model with families, else 1
-    template <size_t N> void pruned(uint k, uint c, thread const array<ulong, N>& from) {
+    template <size_t N> bool trace_pruned(uint k, uint c, thread const array<ulong, N>& from) {
         if (ws_tr_pruned_inv(c)) {
             pcode[pat] = c;
             pslot[pat] = k;
@@ -106,6 +120,7 @@ struct TrEmit {
             }
             pat += 1;
         }
+        return false;
     }
 };
 

@@ -14,10 +14,10 @@
 //! value, so each assignment becomes a test of `t`. `WF_v(A)` and `SF_v(A)` each take the state
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
-use crate::cv::{CV, R};
 use crate::stage::Raise;
 use crate::stage::Root;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
+use crate::univ::{R, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_lir::ir::BinOp;
@@ -37,7 +37,7 @@ pub use warpspec_tableau::tlc_schedule::{Fair, Solution};
 pub use warpspec_tableau::{Tableau, Tf};
 
 /// The error of a constant part that is the value `v`, no Boolean, written as `a`
-fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> TableauError {
+fn not_boolean(g: &Gen<'_>, a: &Ast, v: &Value) -> TableauError {
     TableauError::NotBoolean(match a {
         Ast::Num(n) => n.to_string(),
         _ => g.expr_loc(a).unwrap_or_else(|| v.to_string()),
@@ -45,10 +45,10 @@ fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> TableauError {
 }
 
 /// An evaluation error the generator raised, as TLC reports it building the tableau
-fn eval_error(m: crate::cv::Fault) -> TableauError {
+fn eval_error(m: crate::univ::Fault) -> TableauError {
     if matches!(
         m,
-        crate::cv::Fault::Arithmetic(ArithmeticFault::DivisionByZero, _)
+        crate::univ::Fault::Arithmetic(ArithmeticFault::DivisionByZero, _)
     ) {
         TableauError::DivisionByZero
     } else {
@@ -66,11 +66,11 @@ enum PureConst {
     /// Evaluated cleanly to a constant Boolean
     Bool(bool),
     /// Evaluated cleanly to a non-Boolean constant (TLC's `TLC_EXPECTED_VALUE`)
-    NotBool(CV),
+    NotBool(Value),
     /// Raised a TLC evaluation error (a fault or a constant-false error check)
     EvalError(TableauError),
     /// Reaches an effectful or TLC runtime operator (`reaches_rt_ops`, `pure_probe` runtime hit,
-    /// or `crate::cv::Fault::EffectRequired`)
+    /// or `crate::univ::Fault::EffectRequired`)
     Effect,
     /// Did not fold to a clean constant value (residual checks/stmts, runtime value, or other
     /// generator refusal)
@@ -85,7 +85,7 @@ fn eval_pure_const<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> PureConst {
     }
     let mut cx = Cx::default();
     let (v, runs) = g.pure_probe(|p| p.ev(&mut cx, env, a));
-    if runs || matches!(&v, Err(crate::cv::Fault::EffectRequired)) {
+    if runs || matches!(&v, Err(crate::univ::Fault::EffectRequired)) {
         return PureConst::Effect;
     }
     if let Err(m) = &v
@@ -100,7 +100,7 @@ fn eval_pure_const<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> PureConst {
     }
     let clean = cx.checks.is_empty() && cx.stmts.is_empty();
     match v {
-        Ok(V::C(CV::Bool(b))) if clean => PureConst::Bool(b),
+        Ok(V::C(Value::Bool(b))) if clean => PureConst::Bool(b),
         Ok(V::C(c)) if clean => PureConst::NotBool(c),
         other => PureConst::NonConstant(other),
     }
@@ -142,7 +142,7 @@ impl<'g, 'a> GenHost<'g, 'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GenArgKey {
     /// Argument evaluates cleanly on `TLCState.Empty` without reading state variables
-    Const(CV),
+    Const(Value),
     /// Argument reads a state variable on `TLCState.Empty`, indistinguishable across calls
     /// of the same TLC level bound
     State(warpspec_sema::level::Level),
@@ -206,7 +206,7 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     type Node = Ast;
     type Binds = [Bound];
     type Env = Env<'a>;
-    type Error = crate::cv::Fault;
+    type Error = crate::univ::Fault;
     type CallKey = GenCallKey;
 
     fn shape(&self, e: &'a Ast, env: &Env<'a>) -> Shape<'a, Ast, [Bound]> {
@@ -294,7 +294,7 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     }
 
     fn tableau_error(&self, name: &str, error: TableauError) -> Self::Error {
-        crate::cv::Fault::eval(format!("PROPERTY {name}: {error}"))
+        crate::univ::Fault::eval(format!("PROPERTY {name}: {error}"))
     }
 
     fn recursive_call_key(&self, e: &'a Ast, env: &Env<'a>) -> Option<GenCallKey> {
@@ -582,25 +582,25 @@ fn action<'a>(
                     Err(m) => return Err(m),
                 };
                 match same {
-                    None => V::C(CV::Bool(false)),
+                    None => V::C(Value::Bool(false)),
                     Some(sv) => {
                         let moved = g.not(&mut b, sv)?;
-                        if matches!(moved, V::C(CV::Bool(false))) {
-                            V::C(CV::Bool(false))
+                        if matches!(moved, V::C(Value::Bool(false))) {
+                            V::C(Value::Bool(false))
                         } else {
                             let av = match g.reached_with(&mut b, &moved, true, |b| {
                                 let av = g.ev(b, &at.env, at.ast)?;
                                 g.expect_bool(b, av)
                             }) {
                                 Ok(Some(av)) => av,
-                                Ok(None) => V::C(CV::Bool(false)),
+                                Ok(None) => V::C(Value::Bool(false)),
                                 Err(m) if m.is_tlc_error() => {
                                     g.check(
                                         &mut b,
                                         false.into(),
                                         crate::stage::eval_error_check_kind(&m),
                                     );
-                                    V::C(CV::Bool(false))
+                                    V::C(Value::Bool(false))
                                 }
                                 Err(m) => return Err(m),
                             };
@@ -626,20 +626,20 @@ fn action<'a>(
                     Err(m) => return Err(m),
                 };
                 match av {
-                    None => V::C(CV::Bool(false)),
-                    Some(av) if matches!(av, V::C(CV::Bool(true))) => av,
+                    None => V::C(Value::Bool(false)),
+                    Some(av) if matches!(av, V::C(Value::Bool(true))) => av,
                     Some(av) => {
                         let same =
                             match g.reached_with(&mut b, &av, false, |b| g.ev(b, &at.env, unch)) {
                                 Ok(Some(sv)) => sv,
-                                Ok(None) => V::C(CV::Bool(false)),
+                                Ok(None) => V::C(Value::Bool(false)),
                                 Err(m) if m.is_tlc_error() => {
                                     g.check(
                                         &mut b,
                                         false.into(),
                                         crate::stage::eval_error_check_kind(&m),
                                     );
-                                    V::C(CV::Bool(false))
+                                    V::C(Value::Bool(false))
                                 }
                                 Err(m) => return Err(m),
                             };
@@ -666,8 +666,8 @@ fn action<'a>(
             Err(m) => step_ev_err = Some(m),
         }
     }
-    let mut acc = V::C(CV::Bool(false));
-    let mut moved = V::C(CV::Bool(true));
+    let mut acc = V::C(Value::Bool(false));
+    let mut moved = V::C(Value::Bool(true));
     if form == Form::Angle {
         let mut b = base.clone();
         let same = g.ev(&mut b, &at.env, unch)?;
@@ -760,7 +760,7 @@ fn action<'a>(
             return Err("a liveness branch lost in grouping".into());
         };
         merge(out, seen, &b.stmts);
-        let mut gd = V::C(CV::Bool(true));
+        let mut gd = V::C(Value::Bool(true));
         for c in b.pre.iter().chain(&b.post) {
             gd = g.and(out, gd, V::B(c.clone()))?;
         }
@@ -1001,7 +1001,7 @@ impl TlcGuard {
         let read_state = g.state_reads.get() != reads;
         let clean = cx.checks.is_empty() && cx.stmts.is_empty();
         let picked = match r {
-            Ok(V::C(CV::Bool(b))) if clean => Some(b),
+            Ok(V::C(Value::Bool(b))) if clean => Some(b),
             _ => None,
         };
         // ENABLED's primed reads leave TLC's evaluation standing and its unprimed ones
@@ -1025,7 +1025,7 @@ fn stage_bool(v: &V) -> R<Root> {
 }
 fn code(v: V) -> R<Root> {
     match v {
-        V::C(CV::Bool(b)) => Ok(b.into()),
+        V::C(Value::Bool(b)) => Ok(b.into()),
         V::B(c) => Ok(c),
         v => Err(format!("not a boolean: {v:?}").into()),
     }
@@ -1150,7 +1150,7 @@ impl<'a> Live<'a> {
         let combos = g.bindings(&mut cx, env, bounds)?;
         let mut out = Vec::new();
         for (e, guard, _) in combos {
-            if !matches!(guard, V::C(CV::Bool(true)))
+            if !matches!(guard, V::C(Value::Bool(true)))
                 || !cx.stmts.is_empty()
                 || !cx.checks.is_empty()
             {
@@ -1293,7 +1293,7 @@ impl<'a> Live<'a> {
         g: &Gen<'a>,
         a: &'a Ast,
         env: &Env<'a>,
-        held: &dyn Fn(&str) -> Option<CV>,
+        held: &dyn Fn(&str) -> Option<Value>,
     ) -> Option<Refused> {
         Self::refused_in(g, a, env, held, PropertyScope::default(), 0).err()
     }
@@ -1302,7 +1302,7 @@ impl<'a> Live<'a> {
         g: &Gen<'a>,
         a: &'a Ast,
         env: &Env<'a>,
-        held: &dyn Fn(&str) -> Option<CV>,
+        held: &dyn Fn(&str) -> Option<Value>,
         scope: PropertyScope<'a>,
         depth: usize,
     ) -> Result<(), Refused> {
@@ -1310,16 +1310,16 @@ impl<'a> Live<'a> {
         if depth > 256 {
             return Ok(());
         }
-        let value = |n: &str, v: CV| match v {
-            CV::Bool(true) => Ok(()),
-            CV::Bool(false) => Err(Refused::False(n.to_string())),
+        let value = |n: &str, v: Value| match v {
+            Value::Bool(true) => Ok(()),
+            Value::Bool(false) => Err(Refused::False(n.to_string())),
             v => Err(Refused::Equals(n.to_string(), v.to_string())),
         };
         match a {
             Ast::And(xs) => xs
                 .iter()
                 .try_for_each(|x| Self::refused_in(g, x, env, held, scope, depth + 1)),
-            Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, CV::Bool(*b)),
+            Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, Value::Bool(*b)),
             Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
                 Ok(all) if all.is_empty() => Err(Refused::EmptyForall),
                 Ok(all) => all
@@ -1901,7 +1901,7 @@ impl<'a> Live<'a> {
                 if m.is_tlc_error() {
                     m
                 } else {
-                    crate::cv::Fault::unsupported(format!(
+                    crate::univ::Fault::unsupported(format!(
                         "unsupported fairness conjunct in SPECIFICATION: {}",
                         m.message()
                     ))
@@ -1993,7 +1993,7 @@ impl<'a> Live<'a> {
                     // an instance substitutes into the action before the ENABLED its code
                     // states sees it, primes excepted, as for `ENABLED` itself
                     base.fresh = g.inst_scope.get(&(act as *const Ast as usize)).cloned();
-                    base.enabled_at = crate::stage::frames_made();
+                    base.enabled_at = g.round.frames.frames_made();
                     for st in &cx.stmts {
                         seen.insert(st.clone());
                     }
@@ -2225,7 +2225,7 @@ fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
 /// still unknown is left to the formula
 fn raised(cx: &Cx) -> R<()> {
     if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
-        return Err(crate::cv::Fault::eval(
+        return Err(crate::univ::Fault::eval(
             "evaluating a constant part of the formula raises TLC's error",
         ));
     }

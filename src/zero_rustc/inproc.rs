@@ -32,6 +32,7 @@ pub const ENV_ISOLATE: &str = "WARPSPEC_ISOLATE_RUNNER";
 /// What the drivers printed, and whether the run passed, as a child's exit status says
 pub struct Captured {
     pub success: bool,
+    pub summary: Option<warpspec_abi::wire::RunnerSummary>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -82,8 +83,10 @@ pub fn run(
             })
     };
     let (stdout, stderr) = capture.finish()?;
+    let (success, summary) = ran?;
     Ok(Captured {
-        success: ran?,
+        success,
+        summary,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -121,7 +124,12 @@ pub fn own_stderr() -> Box<dyn Write> {
 
 /// Installs the model and runs the drivers, printing an error or a panic as the runner
 /// process does; whether the run passed
-fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool {
+fn drivers(
+    model: &ZeroModel,
+    cache: Option<&Path>,
+    args: Vec<OsString>,
+) -> (bool, Option<warpspec_abi::wire::RunnerSummary>) {
+    let mut summary = None;
     let (panic_hook, eyre_hook) = color_eyre::config::HookBuilder::default().into_hooks();
     // the first run installs it; it only formats reports, which nothing else in `warpspec`
     // prints with `{:?}`
@@ -140,11 +148,13 @@ fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool
             // and before the first progress line it writes; the drivers here count from now
             crate::progress::not_searching(installing.elapsed());
             let argv = std::iter::once(OsString::from("warpspec-runner")).chain(args);
-            warpspec_host::embedded::<super::NoModels, _, _>(argv)
+            warpspec_host::embedded_with_summary::<super::NoModels, _, _>(argv, |s| {
+                summary = Some(s)
+            })
         },
     ));
     std::panic::set_hook(ours);
-    match run {
+    let success = match run {
         Ok(Ok(code)) => code == 0,
         Ok(Err(e)) => {
             // as a `fn main() -> Result` runner prints its error
@@ -153,7 +163,8 @@ fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool
         }
         // the hook printed it
         Err(_) => false,
-    }
+    };
+    (success, summary)
 }
 
 #[cfg(unix)]

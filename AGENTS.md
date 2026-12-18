@@ -10,10 +10,10 @@ place left open somewhere else.
   each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
   runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
 - Anything that reads a value the generated model packs (`build`'s `(count << 2) | outcome`,
-  fault codes, invariant codes) has a reader in each of `crates/gen/src/emit.rs` (`successors`,
-  the inline ablation, the `trace` module), `crates/gen/src/direct_lir.rs` (slot builds, faults,
-  invariants and successors), `crates/cranelift/src/traced.rs`, `crates/lir/src/traced.rs`
-  and `crates/ptx/src/trace.rs`. Change all of them together, and add a fixture
+  fault codes, invariant codes) has a reader in each of `crates/gen/src/direct_lir.rs` (slot
+  builds, faults, invariants and successors) and `crates/lir/src/traced.rs` (the trace walk every backend
+  compiles; `crates/cranelift/src/traced.rs`, `crates/ptx/src/trace.rs` and the MSL and CUDA
+  trace functors only take its events). Change all of them together, and add a fixture
   (`crates/ptx/fixtures/`) so the trace-kernel parity test covers the new case.
 - `SYMMETRY` with an asymmetric invariant must agree under `--compact` and `--spill` too.
 
@@ -22,7 +22,8 @@ place left open somewhere else.
 - Never scan emitted Rust, MSL, CUDA or PTX text to find which helpers, features or names
   it uses. Record them in typed sets when the call is emitted (see
   `SparseHelpers` in `crates/gen/src/stage/sparse.rs`). Spec text reaches generated code only through
-  `crates/gen/src/text.rs`.
+  `crates/gen/src/text.rs` (doc comments) and `warpspec_lir::rust_emit` (`rust_str_lit` and header
+  sanitization).
 - Counters and packed fields saturate or have a sentinel: no silent `u32` wrap, no
   `as u32` of a product that can pass the field's width.
 
@@ -61,9 +62,13 @@ place left open somewhere else.
 - Assert exit codes, counts and traces, not just "no error".
 - Assert typed metadata (such as the generated `Model.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
-- Before pushing, run the full `--lib` suite of every crate the change touches (and
-  `actionlint` for a workflow change, whose jobs install every toolchain their steps call),
-  then review the whole diff afresh, without the reasoning that produced it.
+- Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
+  gates, `actionlint` for workflow changes, touched crate `--lib` suites, and affected
+  `soundness_audit` modules), then review the whole diff afresh, without the reasoning that
+  produced it.
+- Before implementing a TLC-semantics fix or changing a test expectation, run a minimal repro
+  through `cargo xtask tlc probe` against `tools/tla2tools.jar` so exit code, counts and
+  formatted output are confirmed first.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
   formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
@@ -104,3 +109,17 @@ place left open somewhere else.
   commit messages. Describe the behavior, regression, or invariant directly instead.
 - CI enforces this with `cargo xtask check-internal-ids` on tracked files and on pull request
   commits and titles.
+
+## Architecture rules
+
+- `cargo xtask check-arch` (required in CI) fails on a forbidden or missing crate edge, a
+  retired module, a compiled backend that walks slots or decodes `build`'s packed result
+  itself, a legacy staging mechanism in `crates/gen/src`, or a job done outside its single
+  owner (`SINGLE_OWNERS`: record normalization, settling kept states, the VIEW key, calling
+  and resolving the finalizers, splicing prints, and the interpreter's host access). The
+  typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
+  rule to make a change pass; move the code to its owner instead.
+- The `build` readers in `crates/cranelift/src/traced.rs` and `crates/ptx/src/trace.rs` named under Backend parity are legacy owners these rules retire.
+  While they exist, keep them in parity. Never add a new reader beside them; move their logic
+  to the traced successors `warpspec-lir` lowers, and drop them from the parity list when they
+  go.

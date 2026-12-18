@@ -1,9 +1,11 @@
-//! Spec-derived text in the generated Rust source
+//! Spec-derived comments in the generated Rust source
 //!
-//! Labels, notes, type descriptions, names, and string and model values all come from the
-//! spec or the cfg. They reach the generated file only through these helpers, so no spec can
-//! end a comment or a string literal and have the rest of its text compiled, and no
-//! text-direction control can reach rustc, which refuses them even inside comments
+//! Labels, notes, type descriptions and names all come from the spec or the cfg. Doc-header
+//! comments reach the generated file through [`comment`] (and `warpspec_lir::rust_emit`
+//! neutralizes non-ASCII and control characters on headers again), while string literals reach
+//! generated code through `warpspec_lir::rust_emit::rust_str_lit`, so no spec can end a comment
+//! or a string literal and have the rest of its text compiled, and no text-direction control can
+//! reach rustc, which refuses them even inside comments
 
 use std::fmt::Write;
 
@@ -33,54 +35,34 @@ pub fn comment(s: &str) -> String {
     out
 }
 
-/// `s` as a Rust string literal, quotes included: everything outside printable ASCII, and
-/// the quote and backslash, is escaped, so the value is exactly `s` and nothing in it can end
-/// the literal
-pub fn str_lit(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        if (' '..='~').contains(&c) && c != '"' && c != '\\' {
-            out.push(c);
-        } else {
-            escape(c, &mut out);
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// `template` with each `@KEY@` placeholder in `subs` replaced in a single pass over the
-/// template, so a placeholder that appears inside a substituted value (a spec string, say)
-/// stays as it is rather than being expanded into code
-pub fn fill(template: &str, subs: &[(&str, &str)]) -> String {
-    debug_assert!(
-        subs.iter()
-            .all(|(k, _)| k.len() > 2 && k.starts_with('@') && k.ends_with('@'))
-    );
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(i) = rest.find('@') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        match subs.iter().find(|(k, _)| rest.starts_with(k)) {
-            Some((k, v)) => {
-                out.push_str(v);
-                rest = &rest[k.len()..];
-            }
-            None => {
-                out.push('@');
-                rest = &rest[1..];
+/// Rust string literals for the tests that build generated text: the generator writes none,
+/// as `warpspec_lir::rust_emit` writes every literal of the model file
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// `s` as a Rust string literal, quotes included: everything outside printable ASCII, and
+    /// the quote and backslash, is escaped, so the value is exactly `s` and nothing in it can end
+    /// the literal
+    pub(crate) fn str_lit(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            if (' '..='~').contains(&c) && c != '"' && c != '\\' {
+                out.push(c);
+            } else {
+                super::escape(c, &mut out);
             }
         }
+        out.push('"');
+        out
     }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
+pub(crate) use test_support::str_lit;
+
+#[cfg(test)]
 mod tests {
-    use super::{comment, fill, str_lit};
+    use super::{comment, str_lit};
 
     #[test]
     fn comment_neutralizes_line_breaks_and_controls() {
@@ -108,12 +90,5 @@ mod tests {
             str_lit("a\"); evil(); (\"\\\n\u{e9}\u{202e}"),
             "\"a\\\"); evil(); (\\\"\\\\\\n\\u{e9}\\u{202e}\""
         );
-    }
-
-    #[test]
-    fn fill_never_expands_a_placeholder_inside_a_value() {
-        let t = "a(@X@) b(@Y@) c(@Z) @@";
-        let out = fill(t, &[("@X@", "\"@Y@\""), ("@Y@", "y")]);
-        assert_eq!(out, "a(\"@Y@\") b(y) c(@Z) @@");
     }
 }

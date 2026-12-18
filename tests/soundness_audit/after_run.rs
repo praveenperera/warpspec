@@ -66,7 +66,28 @@ Witness == IF x = 1 THEN Assert(FALSE, \"WITNESS ERROR\") ELSE TRUE
 #[test]
 fn a_possible_failure_on_an_initial_state_comes_first() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "Early",
+        r#"---- MODULE Early ----
+EXTENDS TLC, Integers
+ASSUME PrintT("startup")
+VARIABLE x
+Init == x = 0
+Next == PrintT(x) /\ x' = 1 - x
+P == (1 \div 0) = 0
+===="#,
+        "INIT Init NEXT Next _POSSIBLE P",
+    );
     for b in BACKENDS {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &["--coverage".into()]);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "possible_evaluation");
+        assert_eq!(v["compiled_bfs"]["generated"], 1);
+        assert_eq!(v["compiled_bfs"]["distinct"], 0);
+        assert_eq!(v["prints"], serde_json::json!(["\"startup\""]));
+        assert!(v.get("coverage").is_none() && v.get("coverage_constraint_pruned").is_none());
+        assert!(v["trace"].is_null());
         for (name, tla, cfg) in [
             (
                 "BeforeProperty",

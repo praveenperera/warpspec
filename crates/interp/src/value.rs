@@ -2,88 +2,156 @@
 //! re-exported from [`warpspec_value`] and [`warpspec_sema`].
 
 pub use warpspec_sema::{Atom, Interner};
-pub use warpspec_value::{
-    Budget, Cancel, Cutoff, Dom, Items, LIST_LIMIT, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp,
-    definitely_non_enumerable, eq, failed_filter_error, fingerprinted, finite, finite_val,
-    fun_sorted, holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
-    is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same,
-    set_enum_items, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
+pub use warpspec_tlc_value::{
+    Budget, Cancel, Cutoff, Dom, Items, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet, Listed,
+    Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
+    definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
+    holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted, lazy_len, materialize,
+    member, model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
     union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
+pub use warpspec_value::LIST_LIMIT;
 /// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
 /// matches wire encoding/decoding order, so coordinator and worker traversals assign
 /// identical indices to every nested `LazySet`.
 pub(crate) fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&LazySet)) {
+    visit_values(v, &mut |v| {
+        if let Value::Lazy(l) = v {
+            f(l);
+        }
+    });
+}
+
+/// Check the original fields before TLC's unquoted record syntax loses their boundaries
+pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
+    let mut result = Ok(());
+    visit_values(v, &mut |v| {
+        if let Value::Rec(fs, warpspec_tlc_value::RecordForm::Record) = v {
+            for (name, _) in fs.iter() {
+                let key = name.as_str();
+                if key.contains("|->") || key.contains([']', ',']) || key.trim() != key {
+                    result = Err(crate::error::Fault::unsupported(format!(
+                        "replaying the unquoted record field {key:?} in TLC text"
+                    )));
+                    break;
+                }
+            }
+        }
+    });
+    result
+}
+
+/// A fresh evaluation must own its listing, source and normalization cells.
+/// Cloning a container shares those cells even when they are nested
+pub(crate) fn can_reuse(v: &Value) -> bool {
+    let mut stable = true;
+    visit_values(v, &mut |x| {
+        stable &= !x.has_mutable_order() && !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
+    });
+    stable
+}
+
+/// Only reuse a completed walk with stable enumeration order and no lazy
+/// objects in its output. A union can lose duplicates when TLC lists it
+pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
+    let mut reusable = true;
+    visit_values(base, &mut |v| {
+        reusable &= !v.has_mutable_order()
+            && match v {
+                Value::LazyFun(_) => false,
+                Value::Lazy(l) => match &**l {
+                    // listing a singleton cannot change its walk. Larger literals
+                    // must have completed their comparisons before we reuse a walk
+                    Lazy::Unreduced(items, _, Origin::Enum) => {
+                        items.len() <= 1 || l.sorted_literal().is_some()
+                    }
+                    Lazy::Union(_)
+                    | Lazy::Perms(_)
+                    | Lazy::Cup(..)
+                    | Lazy::Filter(_)
+                    | Lazy::FailedFilter(..)
+                    | Lazy::Unreduced(..) => false,
+                    _ => true,
+                },
+                _ => true,
+            };
+    });
+    reusable && xs.iter().all(can_reuse)
+}
+
+fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
+    f(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
         Value::Set(xs) | Value::Seq(xs, _) => {
             for x in xs.iter() {
-                visit_lazy_values(x, f);
+                visit_values(x, f);
             }
         }
-        Value::Rec(fs) => {
+        Value::Rec(fs, _) => {
             for (_, x) in fs.iter() {
-                visit_lazy_values(x, f);
+                visit_values(x, f);
             }
         }
         Value::Fun(kv, _) => {
             for (k, x) in kv.iter() {
-                visit_lazy_values(k, f);
-                visit_lazy_values(x, f);
+                visit_values(k, f);
+                visit_values(x, f);
             }
         }
         Value::LazyFun(_) => {}
-        Value::Lazy(l) => {
-            f(l);
-            match &**l {
-                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => {}
-                Lazy::Held(xs, held) => {
-                    for x in xs.iter() {
-                        visit_lazy_values(x, f);
-                    }
-                    visit_lazy_values(held, f);
+        Value::Lazy(l) => match &**l {
+            Lazy::Any
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Filter(_) => {}
+            Lazy::Held(xs, held) => {
+                for x in xs.iter() {
+                    visit_values(x, f);
                 }
-                Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => visit_lazy_values(s, f),
-                Lazy::FailedFilter(s, passed, _) => {
-                    visit_lazy_values(s, f);
-                    for x in passed.iter() {
-                        visit_lazy_values(x, f);
-                    }
-                }
-                Lazy::FunSet(d, r) => {
-                    visit_lazy_values(d, f);
-                    visit_lazy_values(r, f);
-                }
-                Lazy::RecSet(fs) => {
-                    for (_, s) in fs {
-                        visit_lazy_values(s, f);
-                    }
-                }
-                Lazy::Product(ss) => {
-                    for s in ss {
-                        visit_lazy_values(s, f);
-                    }
-                }
-                Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                    visit_lazy_values(a, f);
-                    visit_lazy_values(b, f);
-                }
-                Lazy::Unreduced(xs, _, origin) => {
-                    for x in xs.iter() {
-                        visit_lazy_values(x, f);
-                    }
-                    match origin {
-                        Origin::Filter(s, _) => visit_lazy_values(s, f),
-                        Origin::Cap(a, b) | Origin::Diff(a, b) => {
-                            visit_lazy_values(a, f);
-                            visit_lazy_values(b, f);
-                        }
-                        Origin::Enum => {}
-                    }
+                visit_values(held, f);
+            }
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => visit_values(s, f),
+            Lazy::FailedFilter(s, passed, _) => {
+                visit_values(s, f);
+                for x in passed.iter() {
+                    visit_values(x, f);
                 }
             }
-        }
+            Lazy::FunSet(d, r) => {
+                visit_values(d, f);
+                visit_values(r, f);
+            }
+            Lazy::RecSet(fs) => {
+                for (_, s) in fs {
+                    visit_values(s, f);
+                }
+            }
+            Lazy::Product(ss) => {
+                for s in ss {
+                    visit_values(s, f);
+                }
+            }
+            Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                visit_values(a, f);
+                visit_values(b, f);
+            }
+            Lazy::Unreduced(xs, _, origin) => {
+                for x in xs.iter() {
+                    visit_values(x, f);
+                }
+                match origin {
+                    Origin::Filter(s, _) => visit_values(s, f),
+                    Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                        visit_values(a, f);
+                        visit_values(b, f);
+                    }
+                    Origin::Enum => {}
+                }
+            }
+        },
     }
 }
 
@@ -92,5 +160,140 @@ pub(crate) fn clear_inline_sources(v: &Value) {
     // the cached flag includes every lazy set except integer intervals
     if v.has_model() {
         visit_lazy_values(v, &mut LazySet::clear_source);
+    }
+}
+
+use crate::error::{R, TlcError};
+use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
+
+/// A lazy function and the work TLC postpones until it converts the whole function
+#[derive(Clone)]
+pub(crate) struct PendingFunction<T> {
+    site: Site,
+    entry: Carried<T>,
+}
+
+impl<T> PendingFunction<T> {
+    pub(crate) fn new(entry: T) -> Self {
+        let site = Site::new("lazy function materialization");
+        Self {
+            entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
+            site,
+        }
+    }
+
+    /// Selection can read one entry without forcing unrelated keys
+    pub(crate) fn entry(&self) -> &T {
+        self.entry.value()
+    }
+
+    pub(crate) fn update(self, f: impl FnOnce(&mut T)) -> Self {
+        Self {
+            site: self.site,
+            entry: self.entry.map(|mut entry| {
+                f(&mut entry);
+                entry
+            }),
+        }
+    }
+
+    pub(crate) fn materialize(self, build: impl FnOnce(T) -> R<Value>) -> R<Value> {
+        self.entry
+            .map(build)
+            .force(&self.site)?
+            .finish()
+            .map_err(Unmet::into_fault)?
+    }
+}
+
+/// The members a lazy filter yields before the first predicate error
+#[derive(Clone)]
+pub(crate) struct FilterPrefix {
+    site: Site,
+    passed: Carried<Items<Value>>,
+}
+
+impl FilterPrefix {
+    pub(crate) fn new(passed: Items<Value>, fault: TlcError) -> Self {
+        let site = Site::new("lazy filter predicate");
+        Self {
+            passed: Carried::pure(passed).with_obligation(Obligation::Deferred {
+                site: site.clone(),
+                fault,
+            }),
+            site,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.passed.value().len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> R<Value> {
+        if let Some(v) = self.passed.value().get(index) {
+            return Ok(v.clone());
+        }
+        Err(self
+            .passed
+            .obligations()
+            .clone()
+            .force(&self.site)
+            .expect_err("a filter prefix ends at its deferred fault"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filter_reuses_only_a_stable_literal_walk_and_concrete_output() {
+        let items = Items::small(vec![Value::Int(2), Value::Int(1)]);
+        let base = Value::unreduced_walk(items, false, Origin::Enum);
+        let passed = Items::small(vec![Value::Int(1)]);
+        assert!(!can_reuse_filter(&base, &passed));
+        let sorted = base.members(Budget::OUTSIDE_EVAL).unwrap();
+        assert_eq!(&*sorted, &[Value::Int(1), Value::Int(2)]);
+        assert!(can_reuse_filter(&base, &passed));
+        let singleton = Value::unreduced_walk(passed.clone(), false, Origin::Enum);
+        assert!(can_reuse_filter(&singleton, &passed));
+        assert!(!can_reuse_filter(&base, &Items::small(vec![singleton])));
+        let union = Value::Lazy(LazySet::new(Lazy::Union(base.clone())));
+        assert!(!can_reuse_filter(&union, &passed));
+        let f = Value::insertion_function(
+            vec![(Value::Int(2), Value::TRUE), (Value::Int(1), Value::TRUE)],
+            Budget::OUTSIDE_EVAL,
+        )
+        .unwrap();
+        let nested = Value::tuple(Items::small(vec![f.clone()]));
+        assert!(!can_reuse_filter(&nested, &passed));
+        assert!(!can_reuse_filter(
+            &base,
+            &Items::small(vec![nested.clone()])
+        ));
+        f.normalize_order().unwrap();
+        assert!(!can_reuse(&nested));
+    }
+
+    #[test]
+    fn forcing_a_copy_preserves_the_original_site_and_fault() {
+        let function = PendingFunction::new(41);
+        let updated = function.clone().update(|x| *x += 1);
+        assert!(matches!(
+            updated.materialize(|x| Ok(Value::Int(x))),
+            Ok(Value::Int(42))
+        ));
+        assert!(matches!(
+            function.materialize(|x| Ok(Value::Int(x))),
+            Ok(Value::Int(41))
+        ));
+
+        let fault = TlcError::Assert("reached the second member".into());
+        let prefix = FilterPrefix::new(Items::small(vec![Value::Int(7)]), fault.clone());
+        assert!(matches!(prefix.get(0), Ok(Value::Int(7))));
+        let Err(error) = prefix.clone().get(1) else {
+            panic!("predicate must fail")
+        };
+        assert_eq!(TlcError::of(&error), Some(fault));
     }
 }

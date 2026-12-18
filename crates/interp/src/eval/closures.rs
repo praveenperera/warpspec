@@ -1,6 +1,8 @@
 //! Trace values across evaluation boundaries, including cycles through LET memos
 
-use super::{Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt};
+use super::{
+    Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt, StateResult,
+};
 use crate::error::{Fault, R};
 use crate::live::ResolvedProps;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
@@ -143,7 +145,7 @@ impl Reachable<'_> {
                 }
                 Ok(())
             }
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 if self.first_items(fs)? {
                     self.values(fs.iter().map(|(_, v)| v))?;
                 }
@@ -176,8 +178,8 @@ impl Reachable<'_> {
                 self.mark(Handle::Filter(*id));
                 Ok(())
             }
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => self.value(s),
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => self.value(s),
             Lazy::Cup(a, b, _) | Lazy::FunSet(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 self.values([a, b])
             }
@@ -334,7 +336,7 @@ impl<'p> Machine<'p> {
         for (set, _) in self.shared_cups.borrow().iter() {
             live.set(set)?;
         }
-        for op in &self.prog.ops {
+        for op in &self.prog.caches {
             live.values(op.memo.borrow().iter())?;
             live.values(op.rec_dom.borrow().iter().flatten())?;
             if let Some(memo) = &op.subst {
@@ -346,10 +348,16 @@ impl<'p> Machine<'p> {
                 }
             }
             if let Some(memo) = &op.state_memo
-                && let Some((keys, v)) = memo.last.borrow().as_ref()
+                && let Some((key, v)) = memo.last.borrow().as_ref()
             {
-                live.values(keys)?;
-                live.value(v)?;
+                live.values(&key.vars)?;
+                match v {
+                    StateResult::Value(v) => live.value(v)?,
+                    StateResult::Filter(xs, _) => live.values(xs.iter())?,
+                    StateResult::Powerset { domain, passed } => {
+                        live.values(domain.iter().chain(passed.iter()))?
+                    }
+                }
             }
         }
         self.follow_closures(&mut live)?;
@@ -364,7 +372,7 @@ impl<'p> Machine<'p> {
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
-                    let f = &funs[id.0 as usize];
+                    let f = funs[id.0 as usize].entry();
                     live.values(&f.sets)?;
                     for update in &f.excepts {
                         live.values(&update.path)?;
@@ -404,7 +412,7 @@ mod tests {
             &path.with_extension("tla"),
             &path.with_extension("cfg"),
             &Options::default(),
-            LoadMode::Simulate,
+            LoadMode::Simulate { seed: None },
         )
         .unwrap()
     }
@@ -431,6 +439,7 @@ mod tests {
         let prog = sim_closures();
         let m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             stack_for(None),
@@ -465,7 +474,13 @@ mod tests {
             deadline: Cell::new(Some(Instant::now())),
             cancel: None,
         };
-        let m = Machine::with_limits(&prog, cutoff, Default::default(), stack_for(None));
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            cutoff,
+            Default::default(),
+            stack_for(None),
+        );
         let props = resolve_props(&m).unwrap_or_else(|_| panic!("SimClosures props resolve"));
         let state = [Value::Int(0)];
         let inv = &props.invariants[0];
@@ -487,6 +502,7 @@ mod tests {
         let prog = sim_closures();
         let mut m = Machine::with_limits(
             &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
             Default::default(),
             Default::default(),
             stack_for(None),

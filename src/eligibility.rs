@@ -143,7 +143,12 @@ pub fn refuse(opts: &CheckOptions, report: &mut Draft, gpu: Gpu, blockers: Vec<B
         outcome: Outcome::Refused,
         blockers,
     });
-    Stop::new(kind, message).with_hint(hint)
+    let stop = Stop::new(kind, message).with_hint(hint);
+    if matches!(kind, StopKind::Generation | StopKind::Usage) {
+        stop.classified(warpspec_abi::wire::StopDisposition::Unsupported)
+    } else {
+        stop
+    }
 }
 
 /// How to rerun a refused `--gpu` check on the CPU: clap refuses the flags only the GPU
@@ -328,7 +333,11 @@ pub fn view_mode(
     let why = features
         .into_iter()
         .find_map(|f| capability::support(gpu.engine(), mode, storage, f).refused())?;
-    Some(Stop::new(StopKind::Usage, why).with_hint(hint))
+    Some(
+        Stop::new(StopKind::Usage, why)
+            .classified(warpspec_abi::wire::StopDisposition::Unsupported)
+            .with_hint(hint),
+    )
 }
 
 #[cfg(test)]

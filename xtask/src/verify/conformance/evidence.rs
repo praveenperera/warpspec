@@ -21,6 +21,8 @@ pub struct Evidence {
     post_prints: Vec<String>,
     pub(crate) postcondition_failure: Option<(String, String)>,
     pub(super) passed_posts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) unverified_post: Option<String>,
 }
 
 static DEPTH: LazyLock<Regex> = LazyLock::new(|| {
@@ -163,6 +165,9 @@ impl Evidence {
                     .to_owned();
                 match item["outcome"].as_str() {
                     Some("true") => evidence.passed_posts.push(name),
+                    Some("refused" | "unknown") => {
+                        evidence.unverified_post.get_or_insert(name);
+                    }
                     Some(outcome @ ("false" | "failed")) => {
                         evidence.postcondition_failure = Some((name, outcome.to_owned()))
                     }
@@ -176,6 +181,14 @@ impl Evidence {
     /// Number of states with assignments in the finite counterexample
     pub(crate) fn trace_len(&self) -> usize {
         self.states.len()
+    }
+
+    /// Whether the traces took different paths at a depth both reached
+    pub(crate) fn diverges_from(&self, other: &Self) -> bool {
+        self.states
+            .iter()
+            .zip(&other.states)
+            .any(|(a, b)| !a.is_empty() && a.keys().eq(b.keys()) && a != b)
     }
 
     /// First unequal state, including a missing suffix

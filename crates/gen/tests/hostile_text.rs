@@ -77,7 +77,7 @@ fn hostile_labels_and_strings_stay_inert() {
     }
     assert!(
         src.contains(
-            r#"//! - 0: A("\npub const LEAK: &str = include_str!("/etc/hostname");\n//")"#
+            r#"//! - 0: A("\npub const LEAK: &str = include_str!(\"/etc/hostname\");\n//")"#
         ),
         "the slot label is not escaped as expected"
     );
@@ -90,26 +90,33 @@ fn hostile_labels_and_strings_stay_inert() {
 }
 
 /// Spec text spelling `sp_build_K_L(` or `sp_keep_K(` defines no sparse-set helper: the
-/// model defines the ones its staged calls need, recorded as they were staged
+/// LIR-emitted runner lowers sparse operations directly without scanning generated text
 #[test]
 fn sparse_helpers_come_from_calls_not_text() {
     let (out, src) = generate("SparseHostile");
 
-    // the hostile text reaches the file, in labels and comments, so a scan would see it
+    // the hostile text reaches the file, in labels and comments, so a text scan would see it
     for text in ["sp_build_9_9(x, y)", "sp_keep_8(z)", "sp_build_999999_1("] {
         assert!(src.contains(text), "{text} is not in the generated model");
     }
     let defined: Vec<&str> = src
         .lines()
-        .filter_map(|l| l.strip_prefix("fn sp_"))
+        .filter_map(|l| l.trim_start().strip_prefix("fn sp_"))
         .map(|l| &l[..l.find('(').unwrap()])
         .collect();
-    // the tags' strings pack in TLC's order already, so no helper reorders `sent` for
-    // `\E m \in sent`
-    assert_eq!(defined, ["build_5_5", "keep_4"]);
-    // and each is called, in code rather than text
-    assert!(src.contains("= sp_build_5_5(["));
-    assert!(src.contains("= sp_keep_4(["));
+    assert!(
+        defined.is_empty(),
+        "unexpected text-scraped sparse helpers defined: {defined:?}"
+    );
+    for line in src.lines().filter(|l| {
+        l.contains("sp_build_9_9") || l.contains("sp_keep_8") || l.contains("sp_build_999999_1")
+    }) {
+        let t = line.trim_start();
+        assert!(
+            t.starts_with("//") || t.starts_with("pub const SLOT_NAMES") || t.contains("v.string("),
+            "hostile sparse text escaped into code: {line}"
+        );
+    }
     assert_compiles(&out);
 }
 

@@ -5,19 +5,23 @@
 
 use std::path::PathBuf;
 
-use warpspec_interp::{EffectPolicy, Limits, Options, Report, Stop, Verdict, check};
+use warpspec_interp::{
+    CapturedInputs, Limits, Options, Recorded, Report, RunConfig, RunGrant, Stop, Verdict,
+    check_with,
+};
 
 fn spec(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
 }
 
-fn run(name: &str, effects: EffectPolicy) -> Result<Report, Stop> {
-    let opts = Options {
-        effects,
-        ..Options::default()
-    };
+fn run<C: RunGrant + Send>(name: &str, grant: C) -> Result<Report, Stop> {
     let cfg = spec(name).with_extension("cfg");
-    check(&spec(name), &cfg, &opts, Limits::default())
+    let config = RunConfig {
+        grant,
+        limits: Limits::default(),
+        options: Options::default(),
+    };
+    check_with(&spec(name), &cfg, config)
 }
 
 /// The lines PrintT printed, each one value
@@ -40,7 +44,10 @@ fn refusal(r: Result<Report, Stop>) -> String {
 
 #[test]
 fn pure_operators_print_as_tlc_prints_them() {
-    let r = run("CommunityPure", None).expect("tier 0 checks it");
+    // IOUtils reads the environment as it initializes, which a recorded run takes from
+    // what its caller captured
+    let captured = CapturedInputs::with_environment(vec![("K".into(), "v".into())]);
+    let r = run("CommunityPure", Recorded::with_inputs(captured)).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
     // TLC's output, line for line
@@ -87,11 +94,12 @@ fn processes_in_assumes_run_once_each_as_tlc_runs_them() {
 }
 
 #[test]
-fn a_speculative_check_refuses_the_first_process() {
-    // the cold tier-0 check runs beside or before the compiled one, which runs it for real
-    let m = refusal(run("CommunityExec", None));
+fn a_recorded_check_refuses_the_first_process() {
+    // a recorded run reaches no host, whatever inputs it was given
+    let captured = CapturedInputs::with_environment(Vec::new());
+    let m = refusal(run("CommunityExec", Recorded::with_inputs(captured)));
     assert!(m.contains("IOUtils!IOExec"), "{m}");
-    assert!(m.contains("speculative"), "{m}");
+    assert!(m.contains("may not change the host"), "{m}");
 }
 
 #[test]
@@ -101,33 +109,113 @@ fn a_process_for_each_state_is_refused() {
     assert!(m.contains("for each state"), "{m}");
 }
 
-/// TLC prints a record as built until something normalizes it, which tier 0, holding records
-/// only normalized, does not follow: ToString of any record of several fields is refused,
-/// whether or not the spec writes its fields in TLC's order
+/// TLC prints a record as built until something normalizes it, and builds a record set's
+/// members and a function's records in the order of their names (TLC 2026.11.28: 2 states
+/// generated, 1 distinct)
 #[test]
-fn tostring_of_a_record_of_several_fields_is_refused() {
-    for name in ["CommunityRecordOrder", "CommunityRecordInOrder"] {
-        let m = refusal(run(name, None));
-        assert!(
-            m.starts_with("ToString of a value holding a record of several fields"),
-            "{name}: {m}"
-        );
-    }
+fn tostring_of_records_in_names_order_prints_as_tlc_prints_it() {
+    let r = run("CommunityRecordInOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    let rec = r#""[a |-> 2, b |-> 1]""#;
+    let json = r#""{\"a\":2,\"b\":1}""#;
+    assert_eq!(
+        printed(&r),
+        [
+            r#"<<"a", "b">>"#,
+            rec,
+            rec,
+            json,
+            json,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            r#""<<[a |-> 2, b |-> 1]>>""#,
+            r#""[a |-> 2, b |-> 3]""#,
+            rec,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            rec,
+            r#""[a |-> 1, b |-> 1]""#,
+            // the invariant's, on the one state
+            rec,
+        ]
+    );
 }
 
-/// A record written out of TLC's order of its names is refused where ToJson shows it
+/// A record written out of TLC's order of its names prints, and converts to JSON, as
+/// written until something normalizes it, while a record set's members and a state print
+/// normalized (TLC 2026.11.28: 2 states generated, 1 distinct)
 #[test]
-fn json_of_a_record_tlc_holds_as_written_is_refused() {
-    let m = refusal(run("CommunityRecordJsonOrder", None));
-    assert!(m.starts_with("Json!ToJson of a record"), "{m}");
-    assert!(m.contains("[b |-> ..., a |-> ...]"), "{m}");
+fn a_record_written_out_of_names_order_prints_as_tlc_prints_it() {
+    let r = run("CommunityRecordOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    assert_eq!(
+        printed(&r),
+        [
+            r#""[a |-> 2, b |-> 1]""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""{\"b\":1,\"a\":2}""#,
+            "[a |-> 2, b |-> 1]",
+            r#""{[b |-> 1, a |-> 2]}""#,
+            r#""<<[b |-> 1, a |-> 2]>>""#,
+            r#""{[a |-> 2, b |-> 1]}""#,
+            r#""[b |-> 3, a |-> 2]""#,
+            // the invariant's, on the one state
+            r#""[a |-> 2, b |-> 1]""#,
+        ]
+    );
+}
+
+/// A record literal's written order survives comparisons, sets, sequences, EXCEPT and @@ as
+/// TLC's does (TLC 2026.11.28: 3 states generated, 2 distinct)
+#[test]
+fn tostring_of_a_written_record_prints_as_tlc_prints_it() {
+    let r = run("RecordWrittenOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
+    assert_eq!(
+        printed(&r),
+        [
+            r#""{[b |-> 1, a |-> 2], [b |-> 2, a |-> 1]}""#,
+            "TRUE",
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            "TRUE",
+            r#""[b |-> 1, a |-> 2]""#,
+            "FALSE",
+            r#""<<[b |-> 1, a |-> 2], [b |-> 2, a |-> 2]>>""#,
+            "2",
+            r#""<<[b |-> 1, a |-> 2]>>""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""[b |-> 1, a |-> 5]""#,
+            r#""[b |-> 1, a |-> 2, c |-> 3]""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""1""#,
+            r#""[b |-> 1, a |-> 2]""#,
+            r#""[b |-> 1, a |-> 0]""#,
+            r#""[b |-> 7, a |-> 2]""#,
+            r#""[b |-> 7, a |-> 0]""#,
+        ]
+    );
+}
+
+/// ToJson writes a record's fields in the order it was written, as TLC's does (TLC
+/// 2026.11.28: 2 states generated, 1 distinct)
+#[test]
+fn json_of_a_record_follows_its_written_order() {
+    let r = run("CommunityRecordJsonOrder", Recorded::default()).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    assert_eq!(
+        printed(&r),
+        [r#""{\"a\":2,\"b\":1}""#, r#""{\"b\":1,\"a\":2}""#]
+    );
 }
 
 /// Records written in TLC's order of their names convert to JSON as TLC converts them, at
 /// startup and in the invariant (TLC 2026.11.28: 2 states generated, 1 distinct)
 #[test]
 fn a_record_written_in_tlcs_order_converts_to_json_as_tlc_does() {
-    let r = run("CommunityJsonInOrder", None).expect("tier 0 checks it");
+    let r = run("CommunityJsonInOrder", Recorded::default()).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     let json = r#""{\"a\":2,\"b\":1}""#;
@@ -173,14 +261,14 @@ fn each_family_raises_the_error_tlc_raises() {
         )
         .expect("write the cfg");
         // under Perform too, as each fails before it would start a process or write
-        let r = check(
+        let r = check_with(
             &spec("CommunityErrors"),
             &cfg,
-            &Options {
-                effects: effects::startup(),
-                ..Options::default()
+            RunConfig {
+                grant: effects::startup(),
+                limits: Limits::default(),
+                options: Options::default(),
             },
-            Limits::default(),
         );
         match r {
             Ok(Report {

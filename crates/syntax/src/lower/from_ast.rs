@@ -3,7 +3,7 @@
 mod select;
 
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::{
     self, AssumeProveOrExpr, DefKind, ExceptComponent, ExprKind, GeneralId, LetItem, OpOrExpr,
@@ -152,6 +152,22 @@ pub fn locate(module: &ast::Module, def_name: &str, body: &Ast, target: &Ast) ->
     let path = ast_path(body, target)?;
     let range = expr_range(module, def_name, &path)?;
     Some(format!("{range} of module {}", module.name.name))
+}
+
+/// How TLC names the right-hand side of definition `def_name` of the parsed `module`
+/// (`SemanticNode.toString()`): numeral and decimal literals print their source image, and
+/// every other expression prints `line a, col b to line c, col d of module M` after
+/// unwrapping outer parentheses
+pub fn body_location(module: &ast::Module, def_name: &str) -> Option<String> {
+    let mut body = find_def_body(module, def_name)?;
+    while let ExprKind::Paren(inner) = &body.kind {
+        body = inner;
+    }
+    Some(match &body.kind {
+        ExprKind::Number(n) => n.to_string(),
+        ExprKind::Decimal(i, f) => format!("{i}.{f}"),
+        _ => format!("{} of module {}", body.range, module.name.name),
+    })
 }
 
 fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast::Expr> {
@@ -361,7 +377,7 @@ fn lower_in(
     out.defs = out
         .defs
         .iter()
-        .map(|d| Rc::new(resolve_def_symbols(d, &user)))
+        .map(|d| Arc::new(resolve_def_symbols(d, &user)))
         .collect();
     for a in &mut out.assumes {
         a.expr = resolve_symbols(&a.expr, &user);
@@ -473,7 +489,7 @@ impl Lowerer<'_> {
                 let e = self.expr(expr)?;
                 if let Some(n) = name {
                     out.decls.push(sym(n.name.to_string(), false, false));
-                    out.defs.push(Rc::new(Def {
+                    out.defs.push(Arc::new(Def {
                         name: n.name.to_string(),
                         params: vec![],
                         op_arity: vec![],
@@ -496,7 +512,7 @@ impl Lowerer<'_> {
                 // an ASSUME/PROVE statement is no expression, and proofs are for TLAPS
                 if let (Some(n), AssumeProveOrExpr::Expr(e)) = (&theorem.name, &theorem.body) {
                     let body = self.expr(e)?;
-                    out.defs.push(Rc::new(Def {
+                    out.defs.push(Arc::new(Def {
                         name: format!("{}{THEOREM_STATEMENT}", n.name),
                         params: vec![],
                         op_arity: vec![],
@@ -559,10 +575,10 @@ impl Lowerer<'_> {
     }
 
     /// An operator or function definition; a recursive function is two (see [`super::lower`])
-    fn def(&mut self, def: &ast::Def, in_recursive: bool) -> R<Vec<Rc<Def>>> {
+    fn def(&mut self, def: &ast::Def, in_recursive: bool) -> R<Vec<Arc<Def>>> {
         let def_name = name(&def.name.name);
         match &def.kind {
-            DefKind::Op { params, body } => Ok(vec![Rc::new(Def {
+            DefKind::Op { params, body } => Ok(vec![Arc::new(Def {
                 name: def_name,
                 params: params.iter().map(op_param_name).collect(),
                 op_arity: params.iter().map(|p| p.arity).collect(),
@@ -921,11 +937,11 @@ impl Lowerer<'_> {
     /// [`Ast::LetInstance`] so implicit and explicit substitutions see earlier bindings
     fn let_wrap(&mut self, items: &[LetItem], body: Ast) -> R<Ast> {
         enum Chunk {
-            Defs(Vec<Rc<Def>>),
+            Defs(Vec<Arc<Def>>),
             Inst(Instance),
         }
         let mut chunks: Vec<Chunk> = Vec::new();
-        let mut cur_defs: Vec<Rc<Def>> = Vec::new();
+        let mut cur_defs: Vec<Arc<Def>> = Vec::new();
         let mut let_recursive = HashSet::new();
         for item in items {
             match item {
@@ -978,7 +994,7 @@ impl Lowerer<'_> {
 }
 
 /// `f[x \in S, ...] == e`, as [`super::lower`] describes
-fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool) -> Vec<Rc<Def>> {
+fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool) -> Vec<Arc<Def>> {
     fn mentions(a: &Ast, n: &str) -> bool {
         match a {
             Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
@@ -1036,7 +1052,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
     for (j, b) in bounds.iter().enumerate() {
         if b.tuple {
             for (i, n) in b.names.iter().enumerate() {
-                lets.push(Rc::new(Def {
+                lets.push(Arc::new(Def {
                     name: n.clone(),
                     params: vec![],
                     op_arity: vec![],
@@ -1047,7 +1063,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                 }));
             }
         } else {
-            lets.push(Rc::new(Def {
+            lets.push(Arc::new(Def {
                 name: b.names[0].clone(),
                 params: vec![],
                 op_arity: vec![],
@@ -1073,7 +1089,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
     );
     let app_body = Ast::Case(vec![(in_domain, Ast::Let(lets, Box::new(body)))], None);
     vec![
-        Rc::new(Def {
+        Arc::new(Def {
             name: app,
             params: vec![FUNCTION_ARG.to_owned()],
             op_arity: vec![0],
@@ -1082,7 +1098,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             origin: None,
             instance: Default::default(),
         }),
-        Rc::new(Def {
+        Arc::new(Def {
             name,
             params: vec![],
             op_arity: vec![],

@@ -23,17 +23,22 @@ class WindowsShards(unittest.TestCase):
             {"name": "tlc", "part": "tlc", "save": False},
         ])
 
-    def test_linux_cli_keeps_the_full_tlc_suite(self):
+    def test_linux_cli_splits_tlc_widen_and_eight_check_shards(self):
         with redirect_stdout(io.StringIO()) as output:
             ci.main(["matrix"])
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "cli", "cache_eviction", "xtask", *["check"] * 4])
-        with patch.object(ci, "cli_suites", return_value=["check", "tlc"]), \
+                         ["crates", "cli", "cache_eviction", "widen", "xtask",
+                          *["check"] * 8, *["tlc"] * 3])
+        suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen"]
+        with patch.object(ci, "cli_suites", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
             ci.main(["run", "cli"])
-        cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
-                                      "--test", "tlc")
+            cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
+                                          "--test", "alias")
+            cargo.reset_mock()
+            ci.main(["run", "widen"])
+            cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--test", "widen")
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
         core, *jobs = self.matrix()
@@ -103,9 +108,67 @@ class WindowsSmoke(unittest.TestCase):
                 ci.main(["run", "windows-tlc-smoke", *args])
 
     def test_plan_and_shard_agree(self):
-        with patch.object(ci, "listed", return_value=list("abcdef")), \
+        with patch.object(ci, "listed", return_value=list("abcdefghij")), \
                 redirect_stdout(io.StringIO()) as plan, patch.object(ci, "run_exact") as run:
             ci.main(["plan", "check"])
-            ci.main(["run", "check", "2/4"])
-        self.assertIn("check 2/4: 2 tests\n  b\n  f\n", plan.getvalue())
-        run.assert_called_once_with("check", ["b", "f"], 6, ["--test-threads=1"])
+            ci.main(["run", "check", "2/8"])
+        self.assertIn("check 2/8: 2 tests\n  b\n  j\n", plan.getvalue())
+        run.assert_called_once_with("check", ["b", "j"], 10, ["--test-threads=1"])
+
+    def test_affected_audit_shards_and_skips_empty_shards(self):
+        import tempfile
+        from pathlib import Path
+
+        names = ["a::t1", "a::t2", "b::t1", "c::t1"]
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_file = Path(tmp) / "modules"
+            mod_file.write_text("a\nb\n")
+            with patch.object(ci, "listed", return_value=names), \
+                    patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
+                ci.main(["affected-audit", str(mod_file), "1/4"])
+                run.assert_called_once_with(
+                    "soundness_audit", ["a::t1"], 4, ["--test-threads=2"]
+                )
+                run.reset_mock()
+                ci.main(["affected-audit", str(mod_file), "4/4"])
+                run.assert_not_called()
+
+
+class TimingWeightedShards(unittest.TestCase):
+    def test_lpt_isolates_heavy_tests_and_covers_all_once(self):
+        names = ["a_heavy", "b_heavy", "c_med", "d_med", "e_fast", "f_fast", "g_new"]
+        timings = {
+            "a_heavy": 1000.0,
+            "b_heavy": 900.0,
+            "c_med": 400.0,
+            "d_med": 350.0,
+            "e_fast": 50.0,
+            "f_fast": 25.0,
+        }
+        split = ci.shards(names, 3, timings)
+        self.assertEqual(sorted(n for shard in split for n in shard), names)
+        # heaviest two tests land in separate shards; shard 0 stays just a_heavy
+        self.assertEqual(split[0], ["a_heavy"])
+        self.assertEqual(split[1], ["b_heavy", "e_fast", "f_fast"])
+        self.assertEqual(split[2], ["c_med", "d_med", "g_new"])
+
+    def test_checked_in_check_timings_are_valid_and_balanced(self):
+        timings = ci.load_timings("check")
+        self.assertGreaterEqual(len(timings), 200)
+        names = sorted(timings)
+        split = ci.shards(names, ci.SHARDED["check"], timings)
+        self.assertEqual(sorted(n for shard in split for n in shard), names)
+        loads = [sum(timings[n] for n in shard) for shard in split]
+        # no shard exceeds the single longest recorded test
+        self.assertLessEqual(max(loads), max(timings.values()) + 1.0)
+
+    def test_invalid_timing_entry_fails_fast(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({"check": {"t1": -5}}))
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                ci.load_timings("check", bad)
+        self.assertEqual(err.exception.code, 2)

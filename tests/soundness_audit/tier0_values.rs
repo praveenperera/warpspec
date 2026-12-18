@@ -500,6 +500,11 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
     // `{{}, Nat}`, across every CPU backend (`auto-cold`, `interp`, `jit`, `rustc`)
     for (name, inv_expr, want_exit) in [
         (
+            "UnionOfEmptyAndMixedDomains",
+            r"[UNION {1..0} -> Int] = {<<>>} /\ 1 \in UNION ({Int} \cup SUBSET {1})",
+            0,
+        ),
+        (
             "UnionFinSingletonNat",
             "x = 0 /\\ ~IsFiniteSet(UNION {Nat})",
             0,

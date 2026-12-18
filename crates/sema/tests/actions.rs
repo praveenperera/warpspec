@@ -9,16 +9,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use warpspec_sema::actions::{
     ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden, Refusal,
     SplitError, Step, Stop, Thrown, Written, split,
 };
+use warpspec_sema::binding::{
+    BindingPlan, OverrideEntry, OverrideKind, ResolvedOverride, SanyTables, SpecProcessor,
+};
 use warpspec_sema::cfg::{Value as CfgValue, from_config};
 use warpspec_sema::scopes::{Node, Scopes, SymKind};
 use warpspec_sema::shadow::is_standard_module;
-use warpspec_sema::spec_processor::{OverrideEntry, OverrideKind, ResolvedOverride, SpecProcessor};
 use warpspec_sema::{Level, MAX_SPLIT_DEPTH};
 use warpspec_syntax::lower::{self, Ast, Bound, Def, Module};
 use warpspec_syntax::{Library, cfg as syntax_cfg, check_file};
@@ -30,6 +33,7 @@ struct Spec {
     user: HashMap<String, Result<Module, String>>,
     std: HashMap<String, (Module, bool)>,
     cfg: warpspec_sema::cfg::Cfg,
+    sany: SanyTables,
 }
 
 fn load(root: &str, extra: &[(&'static str, &'static str)], cfg: &str) -> Spec {
@@ -47,6 +51,7 @@ fn load(root: &str, extra: &[(&'static str, &'static str)], cfg: &str) -> Spec {
     let checked = check_file(&path, &lib);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(checked.accepted(), "{:?}", checked.errors());
+    let sany = SanyTables::of(&checked.spec().unwrap());
     let user = checked
         .sources()
         .iter()
@@ -61,6 +66,7 @@ fn load(root: &str, extra: &[(&'static str, &'static str)], cfg: &str) -> Spec {
         user,
         std: HashMap::new(),
         cfg: from_config(parsed).unwrap(),
+        sany,
     }
 }
 
@@ -115,7 +121,7 @@ struct Frame<'a> {
 
 enum Binding<'a> {
     Value(&'a str, V),
-    Lets(&'a [Rc<Def>]),
+    Lets(&'a [Arc<Def>]),
 }
 
 enum Local<'a> {
@@ -182,7 +188,7 @@ enum Global<'a> {
 struct Host<'a> {
     spec: &'a Spec,
     scopes: &'a Scopes<'a>,
-    procs: &'a SpecProcessor<'a>,
+    plan: &'a BindingPlan,
     /// The constant definitions TLC computes at startup, which the split never unfolds
     held: HashSet<&'static str>,
     /// How many arguments the split evaluated
@@ -221,14 +227,14 @@ impl<'a> Host<'a> {
     }
 
     fn global(&self, m: &'a str, n: &'a str) -> Option<Global<'a>> {
-        let resolved = self.procs.resolve_in_name(m, n);
+        let resolved = self.plan.resolve(self.scopes, m, n);
         let over = Overridden::of(&resolved, |y| {
             let sym = self.scopes.resolve_symbol(self.root(), y)?;
             (sym.kind == SymKind::Definition
                 && !sym.standard
                 && !self.held.contains(y)
                 && !matches!(
-                    self.procs.resolve_in_name(self.root(), y),
+                    self.plan.resolve(self.scopes, self.root(), y),
                     ResolvedOverride::Cfg(OverrideEntry {
                         kind: OverrideKind::Value(_),
                         ..
@@ -588,7 +594,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
         bind_bound(env, bound, value)
     }
 
-    fn bind_let(&self, env: &Env<'a>, defs: &'a [Rc<Def>]) -> Env<'a> {
+    fn bind_let(&self, env: &Env<'a>, defs: &'a [Arc<Def>]) -> Env<'a> {
         env.with(Binding::Lets(defs))
     }
 
@@ -667,11 +673,12 @@ fn run_seed(
 ) -> Run {
     let spec = load(root, extra, &format!("INIT Init\nNEXT Next\n{cfg}"));
     let scopes = Scopes::new(&spec.user, &spec.std, "Root");
-    let procs = SpecProcessor::new(&scopes, &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
+    let plan =
+        SpecProcessor::plan(&scopes, &spec.sany, &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
     let mut host = Host {
         spec: &spec,
         scopes: &scopes,
-        procs: &procs,
+        plan: &plan,
         held: held.iter().copied().collect(),
         evals: Cell::new(0),
         prints: RefCell::default(),
@@ -1118,7 +1125,6 @@ fn override_resolution_maps_onto_lookup() {
             module: None,
             name: "X".into(),
             kind,
-            order: 0,
         })
     };
     let replaced = entry(OverrideKind::Replace("Y".into()));

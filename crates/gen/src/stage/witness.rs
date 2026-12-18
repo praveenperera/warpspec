@@ -48,7 +48,7 @@ pub fn witness_groups(brs: Vec<Cx>) -> Vec<Vec<Cx>> {
     out
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// A fresh name for the cursor array the loops of one witness search step
@@ -113,7 +113,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut codes = Codes::default();
         for b in group {
             let mut mine = Vec::new();
-            let mut guard = V::C(CV::Bool(true));
+            let mut guard = V::C(Value::Bool(true));
             for c in b.pre.iter().chain(&b.post) {
                 guard = self.and(&mut inner, guard, V::B(c.clone()))?;
             }
@@ -122,7 +122,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if ok.is_true() {
                     continue;
                 }
-                let mut pg = V::C(CV::Bool(true));
+                let mut pg = V::C(Value::Bool(true));
                 for c in b.pre[..*np].iter().chain(&b.post[..*nq]) {
                     pg = self.and(&mut inner, pg, V::B(c.clone()))?;
                 }
@@ -192,7 +192,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Root::from(&w).binary(BinOp::Eq, Root::from(&FOUND)),
             ))
         } else {
-            V::C(CV::Bool(false))
+            V::C(Value::Bool(false))
         };
         let oks = (codes.0.iter().enumerate())
             .map(|(i, &k)| (Root::from(&w).binary(BinOp::Ne, Root::from(&i + 2)), k))

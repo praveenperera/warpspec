@@ -21,8 +21,8 @@ mod sequencing;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use warpspec_lir::interp::{Interp, Sink, Value};
-use warpspec_lir::{Dialect, emit};
+use warpspec_lir::interp::{Error, Interp, Sink, Value};
+use warpspec_lir::{Dialect, GpuModule, emit, verify_probe};
 
 use backends::{c_family, c_head, device_source, interp, rust_emit, rustc, sanitized, scratch};
 use case::Case;
@@ -49,7 +49,7 @@ fn differ(cases: &[Case], tag: &str) -> Vec<String> {
     let src = device_source(cases);
     let dir = scratch(&format!("diff-{tag}"));
     std::fs::write(dir.join("device.rs"), &src).unwrap();
-    let m = case::module(cases);
+    let m = verify_probe(case::module(cases)).unwrap_or_else(|e| panic!("{tag}: verify: {e}"));
     let (want, emitted_rs, cuda, msl, it) = std::thread::scope(|s| {
         let want = s.spawn(|| rustc(cases, &dir));
         let emitted_rs = s.spawn(|| rust_emit(&m, cases, &dir));
@@ -163,7 +163,7 @@ use warpspec_gen::fixtures::probe as model;
 /// sanitizers with tests/host/bfs.h
 fn sanitized_search(name: &str, d: Dialect, dir: &Path) -> String {
     let m = model(name);
-    let code = emit(&m, d).expect("emits");
+    let code = emit(&GpuModule::try_from(m.clone()).expect("a GPU module"), d).expect("emits");
     let words = m.meta.words;
     let init: Vec<String> = m.meta.init.iter().map(|w| format!("{w}ull")).collect();
     let tu = format!(
@@ -401,7 +401,7 @@ fn interpreter_reports_panics_fuel_and_malformed_ir() {
     let it = Interp::new(&bad).unwrap();
     let e = it.call("div", &mut [i32_(1), i32_(1)], None).unwrap_err();
     assert!(e.to_string().contains("innermost"), "{e}");
-    let err = emit(&bad, Dialect::Cuda).unwrap_err().reason;
+    let err = verify_probe(bad).unwrap_err().to_string();
     assert!(err.contains("innermost"), "{err}");
 }
 
@@ -423,7 +423,7 @@ fn every_model_compiles_as_host_cpp() {
                     s.spawn(move || {
                         let m=model(name);
                         // MSL refuses a model that needs 128-bit integers
-                        let code = emit(&m, d).ok()?;
+                        let code = emit(&GpuModule::try_from(m.clone()).ok()?, d).ok()?;
                         let tu = format!(
                             "{}{code}\ntemplate <typename T> struct ws_probe_sink {{ void generated() {{}} void overflow() {{}} void emit(const T&) {{}} }};\nint main() {{ State s{{}}; ws_probe_sink<State> k; return (int)(successors(s, k) + invariants_hold(s) + fingerprint(s) + CHECK_DEADLOCK); }}\n",
                             c_head(d, m.meta.words)
@@ -506,6 +506,131 @@ fn interpreter_bounds_recursion_and_nested_blocks() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn deep_select_chain_uses_constant_stack() {
+    use warpspec_lir::ir::{
+        BinOp, Block, Expr, ExprKind, Func, Int::U64, Local, Module, Param, Pass, Stmt, Ty,
+    };
+
+    let mut expr = Expr {
+        ty: Ty::Int(U64),
+        kind: ExprKind::Int(999),
+    };
+    for i in (0u64..256).rev() {
+        let cond = Expr {
+            ty: Ty::Bool,
+            kind: ExprKind::Binary(
+                BinOp::Eq,
+                Box::new(Expr {
+                    ty: Ty::Int(U64),
+                    kind: ExprKind::Local(Local(0)),
+                }),
+                Box::new(Expr {
+                    ty: Ty::Int(U64),
+                    kind: ExprKind::Int(i as i128),
+                }),
+            ),
+        };
+        expr = Expr {
+            ty: Ty::Int(U64),
+            kind: ExprKind::Select(
+                Box::new(cond),
+                Box::new(Expr {
+                    ty: Ty::Int(U64),
+                    kind: ExprKind::Int(i as i128),
+                }),
+                Box::new(expr),
+            ),
+        };
+    }
+    let m = Module {
+        consts: vec![],
+        funcs: vec![Func {
+            name: "pick".into(),
+            params: vec![Param {
+                local: Local(0),
+                pass: Pass::Value,
+            }],
+            ret: Ty::Int(U64),
+            sink: false,
+            locals: vec![warpspec_lir::ir::LocalDecl {
+                name: "x".into(),
+                ty: Ty::Int(U64),
+            }],
+            labels: 0,
+            body: Block {
+                stmts: vec![Stmt::Return(Some(expr))],
+            },
+        }],
+        meta: Default::default(),
+        live: warpspec_lir::ir::Liveness::Off,
+        pruned_trace: None,
+        intern: None,
+    };
+    let it = Interp::new(&m).unwrap();
+    let res = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(512 << 10)
+            .spawn_scoped(s, || it.call("pick", &mut [Value::Int(U64, 500)], None))
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(res, Ok(Value::Int(U64, 999)));
+
+    // an intermediate Select whose type disagrees with the outer and leaf types is still
+    // rejected as malformed IR
+    let bad_mid = Expr {
+        ty: Ty::Int(U64),
+        kind: ExprKind::Select(
+            Box::new(Expr {
+                ty: Ty::Bool,
+                kind: ExprKind::Bool(false),
+            }),
+            Box::new(Expr {
+                ty: Ty::Int(U64),
+                kind: ExprKind::Int(1),
+            }),
+            Box::new(Expr {
+                ty: Ty::Bool,
+                kind: ExprKind::Select(
+                    Box::new(Expr {
+                        ty: Ty::Bool,
+                        kind: ExprKind::Bool(true),
+                    }),
+                    Box::new(Expr {
+                        ty: Ty::Int(U64),
+                        kind: ExprKind::Int(2),
+                    }),
+                    Box::new(Expr {
+                        ty: Ty::Int(U64),
+                        kind: ExprKind::Int(3),
+                    }),
+                ),
+            }),
+        ),
+    };
+    let bad_m = Module {
+        funcs: vec![Func {
+            name: "bad".into(),
+            params: vec![],
+            ret: Ty::Int(U64),
+            sink: false,
+            locals: vec![],
+            labels: 0,
+            body: Block {
+                stmts: vec![Stmt::Return(Some(bad_mid))],
+            },
+        }],
+        ..m
+    };
+    let bad_it = Interp::new(&bad_m).unwrap();
+    assert!(
+        matches!(bad_it.call("bad", &mut [], None), Err(Error::Malformed(_))),
+        "intermediate Select with mismatched type must fail as malformed"
+    );
 }
 
 #[test]

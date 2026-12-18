@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 warpspec-syntax = { workspace = true }
 warpspec-modules = { workspace = true }
+warpspec-value = { workspace = true }

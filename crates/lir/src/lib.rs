@@ -11,20 +11,30 @@ pub mod meta;
 pub mod opt;
 pub mod pruned;
 pub mod rust_emit;
-mod traced;
+pub mod traced;
+pub mod verify;
 pub mod wire;
 
 pub use c::{Dialect, emit};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
-pub use rust_emit::{EmittedFeatures, EmittedRust, RustOptions, emit_rust, emit_rust_with};
+pub use rust_emit::{
+    EmittedFeatures, EmittedRust, PrunedDecoders, RustOptions, emit_rust, emit_rust_with,
+};
+#[cfg(feature = "runner")]
+pub use rust_emit::{RunnerSource, emit_runner};
+pub use verify::{
+    GpuModule, Probe, ProbeModule, Purpose, VerdictReady, Verified, VerifiedModule, VerifyError,
+    verify, verify_probe,
+};
 
 /// A model lowered to a dialect, with the facts its host needs
 #[derive(Clone, Debug)]
 pub struct Lowered {
     pub code: String,
-    /// The module `code` was written from, which `wire` writes for the backends that load it
+    /// The module `code` was written from, before verification wrote its trace walks in,
+    /// which `wire` writes for the backends that load and verify it again
     pub module: ir::Module,
     pub meta: ModelMeta,
     /// Why the backend cannot run the liveness pass the cfg's PROPERTIES need, if it cannot
@@ -64,42 +74,56 @@ pub fn has_liveness_pass(dialect: Dialect) -> bool {
     matches!(dialect, Dialect::Msl | Dialect::Cuda)
 }
 
-/// Emit a model with all required checks and trace entry points
-pub fn lower_module(module: ir::Module, name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
-    if module.meta.pruned_checks {
-        if !module.meta.pruned_lowered {
-            return Err(Blocker::pruned_checks(dialect.backend()));
-        }
-        // the liveness kernels record the graph of the kept states only
-        if has_liveness_pass(dialect) && matches!(module.live, ir::Liveness::Lowered(_)) {
-            return Err(Blocker::pruned_checks_in_liveness(dialect.backend()));
-        }
+/// Emit a model with all required checks and trace entry points, for a run that reports a
+/// verdict
+pub fn lower_module(
+    module: VerifiedModule,
+    name: &str,
+    dialect: Dialect,
+) -> Result<Lowered, Blocker> {
+    // the liveness kernels record the graph of the kept states only
+    if module.meta.pruned_checks
+        && has_liveness_pass(dialect)
+        && matches!(module.live, ir::Liveness::Lowered(_))
+    {
+        return Err(Blocker::pruned_checks_in_liveness(dialect.backend()));
     }
-    lower_module_skipping_pruned_checks(module, name, dialect)
+    lower_gpu(GpuModule::try_from(module)?.into(), name, dialect)
 }
 
 /// Emit for non-verdict probes, even when pruned checks are absent
 pub fn lower_module_skipping_pruned_checks(
-    mut module: ir::Module,
+    module: ProbeModule,
     name: &str,
     dialect: Dialect,
 ) -> Result<Lowered, Blocker> {
+    lower_gpu(GpuModule::try_from(module)?, name, dialect)
+}
+
+fn lower_gpu(module: GpuModule<Probe>, name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
     let has_pass = has_liveness_pass(dialect);
-    let emit = |m: &ir::Module| emit(m, dialect);
+    let emit = |m: &GpuModule<Probe>| emit(m, dialect);
+    let mut module = module;
     if !has_pass && module.live != ir::Liveness::Off {
-        module.live = ir::Liveness::Unsupported(LiveOff::Backend.why(dialect));
+        module = module.without_liveness(LiveOff::Backend.why(dialect));
     }
-    let mut code = match emit(&module) {
+    // both GPU backends reconstruct counterexample traces on the GPU, from the slot that
+    // built each state, by the model's trace walk
+    if module.func(traced::TraceWalk::Full.name()).is_none() {
+        return Err(Blocker::new(
+            gpu::Kind::UnsupportedConstruct,
+            "the counterexample kernels cannot be lowered: the model has no slot functions to walk",
+            "none in the spec: report it with the spec",
+        ));
+    }
+    let code = match emit(&module) {
         // atoms the dialect cannot hold, such as a 128-bit value, cost the liveness pass only
         Err(b) if matches!(module.live, ir::Liveness::Lowered(_)) => {
-            module.live = ir::Liveness::Unsupported(b.reason);
+            module = module.without_liveness(b.reason);
             emit(&module)?
         }
         r => r?,
     };
-    // both GPU backends reconstruct counterexample traces on the GPU, from the slot that
-    // built each state
-    code += &traced::traced_successors(&module, dialect)?;
     let unsupported = |off: LiveOff| {
         let why = off.why(dialect);
         (Some(off), Some(meta::Liveness::Unsupported(why)))
@@ -117,10 +141,10 @@ pub fn lower_module_skipping_pruned_checks(
             Err(e) => unsupported(LiveOff::Atoms(e)),
         },
     };
-    let meta = ModelMeta::new(name, &module, liveness);
+    let meta = ModelMeta::new(name, &*module, liveness);
     Ok(Lowered {
         code,
-        module,
+        module: module.into_verified().into_module(),
         meta,
         live_off,
     })

@@ -20,19 +20,20 @@
 //! some other way, and the CLI then stops rather than print the state's variables
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{Value as JsonValue, json};
 use warpspec_syntax::lower::{Ast, Def};
 
 use crate::alias::{Aliased, FirstStop, const_bool, first_stop, fold, print};
 use crate::const_eval::to_tlc_string;
-use crate::cv::CV;
 use crate::stage::{Cx, Gen, Over, V};
+use crate::univ::Value;
 
 /// The cfg's VIEW, as `-view` prints a state through it
 pub struct View {
     name: String,
-    def: Rc<Def>,
+    def: Arc<Def>,
     /// The body's parameters as TLC orders them for the lines it prints: the variables in
     /// their order, after the other parameters, which share one place, which one of them
     /// takes when there are several being unknown (`Err` with them)
@@ -48,7 +49,7 @@ impl View {
 
     /// The VIEW `name`, whose definition as its module wrote it is `def`, with SANY's
     /// parameters of its body `all_params`; `vars` are the spec's variables in order
-    pub fn new(name: &str, def: Rc<Def>, all_params: &[String], vars: &[String]) -> Self {
+    pub fn new(name: &str, def: Arc<Def>, all_params: &[String], vars: &[String]) -> Self {
         // TLC sorts them in a set ordered by each name's variable index, which is -1 for any
         // other name, so the set keeps one of those, the first its hash set yields
         let mut ranked: Vec<(Option<usize>, &String)> = all_params
@@ -76,7 +77,7 @@ impl View {
     /// a state whose VIEW fails to evaluate, TLC's error (`kind` "eval_error"), where TLC
     /// stops printing the trace; and for a state it cannot print, why (`kind` "refused"),
     /// which then prints its variables
-    pub fn step(&self, g: &Gen, state: &[(String, CV)]) -> Value {
+    pub fn step(&self, g: &Gen, state: &[(String, Value)]) -> JsonValue {
         let raw = |m: &str| {
             let refused = Aliased::Refused(m.to_string());
             print(&refused, state)
@@ -92,7 +93,7 @@ impl View {
         }
     }
 
-    fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, Unprinted> {
+    fn text(&self, g: &Gen, state: &[(String, Value)]) -> Result<String, Unprinted> {
         // each variable read as the model read it, its sets held as TLC holds them; the VIEW
         // refuses where it reads one whose places the model's reps do not follow
         let over = Rc::new(g.read_printed_state(state.iter().map(|(k, v)| (k, v))));
@@ -107,9 +108,9 @@ impl View {
         };
         match &v {
             // a LET is no operator application, whose value TLC prints as itself; a function
-            // over `1..n` (normalized to CV::Tup) is a TLC function value rather than a
+            // over `1..n` (normalized to Value::Tup) is a TLC function value rather than a
             // TupleValue, so TLC prints it whole on one line too
-            CV::Tup(xs) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => {
+            Value::Seq(xs, _) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => {
                 match p.is_tuple(body, &[], 0) {
                     Some(true) => {
                         let lines = self.lines.as_ref().map_err(|others| {
@@ -140,7 +141,7 @@ impl View {
         }
     }
 
-    fn eval(&self, g: &Gen, over: &Rc<Over>) -> Result<CV, Unprinted> {
+    fn eval(&self, g: &Gen, over: &Rc<Over>) -> Result<Value, Unprinted> {
         let name = &self.name;
         let cannot =
             |why: &str| Unprinted::Refused(format!("-view: VIEW {name} cannot be printed: {why}"));
@@ -164,7 +165,7 @@ impl View {
             }
             None => {}
         }
-        let v = v.map_err(|m| match crate::cv::eval_message(&m) {
+        let v = v.map_err(|m| match crate::univ::eval_message(&m) {
             Some(m) => Unprinted::Fails(m.to_string()),
             None => cannot(m.message()),
         })?;
@@ -181,7 +182,8 @@ impl View {
             ));
         }
         // a set read from a variable is its members, as the trace prints it
-        fold(v).ok_or_else(|| cannot("its value depends on more than the state's variables"))
+        fold(&g.order, v)
+            .ok_or_else(|| cannot("its value depends on more than the state's variables"))
     }
 }
 
@@ -209,9 +211,9 @@ fn def_body<'a>(g: &Gen<'a>, name: &str) -> Option<&'a Ast> {
 /// in `scope`, and the definitions it sees: its parameters stand for the arguments, each
 /// read where the definitions before it are, as a LET's are. None for one that takes an
 /// operator, or where binding a parameter would capture a name a later argument reads
-fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Vec<Rc<Def>>)> {
+fn applied(g: &Gen, scope: &[Arc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Vec<Arc<Def>>)> {
     // a LET's own definitions shadow the module's, and see the LET's earlier ones
-    let (d, mut inner): (&Def, Vec<Rc<Def>>) = match scope.iter().rev().position(|d| d.name == n) {
+    let (d, mut inner): (&Def, Vec<Arc<Def>>) = match scope.iter().rev().position(|d| d.name == n) {
         Some(back) => {
             let at = scope.len() - 1 - back;
             (&scope[at], scope[..at].to_vec())
@@ -237,7 +239,7 @@ fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Ve
             [] => a.clone(),
             _ => Ast::Let(scope.to_vec(), Box::new(a.clone())),
         };
-        inner.push(Rc::new(Def {
+        inner.push(Arc::new(Def {
             name: p.clone(),
             params: Vec::new(),
             op_arity: Vec::new(),
@@ -252,20 +254,23 @@ fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Ve
 
 /// The definition `n` in `scope`, the innermost, with the definitions before it, which its
 /// body sees, as a LET's definition does not see itself or those after it
-fn before<'s>(scope: &'s [Rc<Def>], n: &str) -> Option<(&'s Def, &'s [Rc<Def>])> {
+fn before<'s>(scope: &'s [Arc<Def>], n: &str) -> Option<(&'s Def, &'s [Arc<Def>])> {
     let at = scope.iter().rposition(|d| d.name == n)?;
     Some((&scope[at], &scope[..at]))
 }
 
 /// `v` normalized, as TLC prints it whatever order it built it in: when no record in it has
 /// more than one field, whose order TLC prints as it built the record. None otherwise
-fn normalized(v: &CV) -> Option<String> {
-    fn ordered(v: &CV) -> bool {
+fn normalized(v: &Value) -> Option<String> {
+    fn ordered(v: &Value) -> bool {
         match v {
-            CV::Rec(fs) => fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x)),
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().any(ordered),
-            CV::Fun(kv) => kv.iter().any(|(k, x)| ordered(k) || ordered(x)),
-            CV::Sym(_) | CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Rec(fs, _) => fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x)),
+            Value::Seq(xs, _) | Value::Set(xs) => xs.iter().any(ordered),
+            Value::Fun(kv, _) => kv.iter().any(|(k, x)| ordered(k) || ordered(x)),
+            Value::Lazy(_) | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
+                false
+            }
         }
     }
     (!ordered(v)).then(|| to_tlc_string(v))
@@ -280,11 +285,11 @@ struct Printer<'g, 'a> {
 impl Printer<'_, '_> {
     /// The expression of element `i` of the tuple `body` builds, when it builds one, through
     /// the definitions, LETs and branches TLC evaluated, and the definitions it sees
-    fn element(&self, body: &Ast, i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+    fn element(&self, body: &Ast, i: usize) -> Option<(Ast, Vec<Arc<Def>>)> {
         self.element_in(body, &[], i)
     }
 
-    fn element_in(&self, body: &Ast, scope: &[Rc<Def>], i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+    fn element_in(&self, body: &Ast, scope: &[Arc<Def>], i: usize) -> Option<(Ast, Vec<Arc<Def>>)> {
         let (mut body, mut scope) = (body.clone(), scope.to_vec());
         for _ in 0..PRINT_DEPTH {
             (body, scope) = match &body {
@@ -324,11 +329,11 @@ impl Printer<'_, '_> {
     /// Whether `body` evaluates to a TLC `TupleValue` (as opposed to a function value whose
     /// domain happens to be `1..n`, which TLC prints whole rather than per-parameter under
     /// `-view`), through definitions, LETs and branches; `None` when indeterminate
-    fn is_tuple(&self, body: &Ast, scope: &[Rc<Def>], depth: usize) -> Option<bool> {
+    fn is_tuple(&self, body: &Ast, scope: &[Arc<Def>], depth: usize) -> Option<bool> {
         if depth > PRINT_DEPTH {
             return None;
         }
-        let next = |b: &Ast, sc: &[Rc<Def>]| self.is_tuple(b, sc, depth + 1);
+        let next = |b: &Ast, sc: &[Arc<Def>]| self.is_tuple(b, sc, depth + 1);
         match body {
             Ast::Tuple(_) | Ast::Bin("\\o" | "\\circ", ..) => Some(true),
             Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => Some(false),
@@ -364,7 +369,7 @@ impl Printer<'_, '_> {
                 },
             },
             Ast::Let(defs, b) => {
-                let inner: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
+                let inner: Vec<Arc<Def>> = scope.iter().chain(defs).cloned().collect();
                 next(b, &inner)
             }
             Ast::If(c, t, e) => match self.holds(scope, c)? {
@@ -390,7 +395,7 @@ impl Printer<'_, '_> {
 
     /// Whether every element of set expression `set` is a TLC `TupleValue` (`Some(true)`) or
     /// a non-tuple function value (`Some(false)`)
-    fn set_elements_are_tuples(&self, set: &Ast, scope: &[Rc<Def>], depth: usize) -> Option<bool> {
+    fn set_elements_are_tuples(&self, set: &Ast, scope: &[Arc<Def>], depth: usize) -> Option<bool> {
         if depth > PRINT_DEPTH {
             return None;
         }
@@ -426,11 +431,11 @@ impl Printer<'_, '_> {
     /// branches TLC evaluated, a state variable's value prints normalized, and anything else
     /// prints normalized when that is TLC's text whatever order TLC built it in. None where
     /// TLC's text is not known. `scope` holds the LET definitions `body` sees
-    fn printed(&self, body: &Ast, scope: &[Rc<Def>], v: &CV, depth: usize) -> Option<String> {
+    fn printed(&self, body: &Ast, scope: &[Arc<Def>], v: &Value, depth: usize) -> Option<String> {
         if depth > PRINT_DEPTH {
             return normalized(v);
         }
-        let next = |b: &Ast, v: &CV| self.printed(b, scope, v, depth + 1);
+        let next = |b: &Ast, v: &Value| self.printed(b, scope, v, depth + 1);
         match (body, v) {
             (Ast::Ident(n), _) => {
                 // a LET's own definitions shadow the module's, and are read where the
@@ -454,7 +459,7 @@ impl Printer<'_, '_> {
                 None => normalized(v),
             },
             (Ast::Let(defs, b), _) => {
-                let scope: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
+                let scope: Vec<Arc<Def>> = scope.iter().chain(defs).cloned().collect();
                 self.printed(b, &scope, v, depth + 1)
             }
             (Ast::If(c, t, e), _) => match self.holds(scope, c) {
@@ -476,7 +481,7 @@ impl Printer<'_, '_> {
                     None => normalized(v),
                 }
             }
-            (Ast::Record(fs), CV::Rec(vals)) if fs.len() == vals.len() => {
+            (Ast::Record(fs), Value::Rec(vals, _)) if fs.len() == vals.len() => {
                 let fields: Option<Vec<String>> = fs
                     .iter()
                     .map(|(n, e)| {
@@ -486,7 +491,7 @@ impl Printer<'_, '_> {
                     .collect();
                 Some(format!("[{}]", fields?.join(", ")))
             }
-            (Ast::Tuple(es), CV::Tup(xs)) if es.len() == xs.len() => {
+            (Ast::Tuple(es), Value::Seq(xs, _)) if es.len() == xs.len() => {
                 let xs: Option<Vec<String>> = es.iter().zip(xs).map(|(e, x)| next(e, x)).collect();
                 Some(format!("<<{}>>", xs?.join(", ")))
             }
@@ -496,7 +501,7 @@ impl Printer<'_, '_> {
 
     /// The value of the condition `c` over the state, which sees the LET definitions
     /// `scope`; None when it is not a Boolean the state gives
-    fn holds(&self, scope: &[Rc<Def>], c: &Ast) -> Option<bool> {
+    fn holds(&self, scope: &[Arc<Def>], c: &Ast) -> Option<bool> {
         let e = match scope {
             [] => c.clone(),
             _ => Ast::Let(scope.to_vec(), Box::new(c.clone())),
@@ -506,7 +511,7 @@ impl Printer<'_, '_> {
             ..Default::default()
         };
         match self.g.ev(&mut cx, &None, &e) {
-            Ok(V::C(CV::Bool(b)))
+            Ok(V::C(Value::Bool(b)))
                 if cx.failed.is_none()
                     && (cx.checks.iter())
                         .all(|(code, _)| const_bool(code.code()) == Some(true)) =>

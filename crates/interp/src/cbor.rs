@@ -1,20 +1,21 @@
 //! CBOR adapter for budgeted interpreter values
 use crate::error::R;
 use crate::value::{Budget, Value};
-pub(crate) use warpspec_value::cbor::decode_value as decode;
+pub(crate) use warpspec_tlc_value::cbor::decode_value as decode;
 /// The CBOR encoding of `v`, as `ToCBOR` gives it; `op` names the operator in error
 /// messages, such as `ToCBOR` or `CBORSerialize`
 pub(crate) fn encode(v: &Value, op: &str, budget: Budget<'_>) -> R<Vec<u8>> {
-    warpspec_value::cbor::encode(v, op, &budget)
+    warpspec_tlc_value::cbor::encode(v, op, &budget)
 }
 
 #[cfg(test)]
 mod tests {
-    use warpspec_value::LazySet;
+    use warpspec_tlc_value::LazySet;
 
     use super::*;
     use crate::value::Items;
-    use warpspec_value::{Atom, Dom, Fault, Interner, Lazy, cbor::MAX_DEPTH};
+    use warpspec_tlc_value::{Atom, Dom, Interner, Lazy, cbor::MAX_DEPTH};
+    use warpspec_value::Fault;
 
     fn lazy(l: Lazy) -> Value {
         Value::Lazy(LazySet::new(l))
@@ -282,7 +283,11 @@ mod tests {
     #[test]
     fn empty_record_and_function_encode_as_empty_tuple() {
         assert_eq!(
-            encode(&Value::Rec(Items::empty()), "ToCBOR", Budget::OUTSIDE_EVAL),
+            encode(
+                &Value::Rec(Items::empty(), warpspec_tlc_value::RecordForm::Record),
+                "ToCBOR",
+                Budget::OUTSIDE_EVAL
+            ),
             Ok(vec![128])
         );
         assert_eq!(
@@ -516,19 +521,24 @@ mod tests {
         assert_eq!(v.to_string(), "{\"z\", \"b\", \"a\"}");
     }
 
-    // TLC orders a tuple before a longer record, or a function before one, but the
-    // interpreter's canonical order does not compare the two forms, so it gives no answer
+    // the incoming tuple or function compares sizes before inspecting record keys
     #[test]
-    fn refuses_sets_mixing_function_forms() {
-        let cases: [&[u8]; 2] = [
-            &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 129, 1],
-            &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 161, 5, 7],
+    fn sorts_shorter_functions_before_records() {
+        let cases: [(&[u8], Value); 2] = [
+            (
+                &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 129, 1],
+                seq(&[i(1)]),
+            ),
+            (
+                &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 161, 5, 7],
+                fun(&[(i(5), i(7))]),
+            ),
         ];
-        for bytes in cases {
-            assert!(
-                matches!(T::new().dec(bytes), Err(Fault::Unsupported(_))),
-                "{bytes:?}"
-            );
+        for (bytes, first) in cases {
+            let t = T::new();
+            let decoded = t.dec(bytes).unwrap();
+            let record = t.rec(&[("a", i(1)), ("b", i(2))]);
+            assert_eq!(&**decoded.listed().unwrap(), &[first, record], "{bytes:?}");
         }
     }
 

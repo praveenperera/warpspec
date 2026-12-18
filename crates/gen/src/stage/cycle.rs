@@ -46,10 +46,10 @@ pub(super) struct Region {
     /// a path of calls ran past the bound
     exhausted: bool,
     /// the bounded calls that failed to stage, by key and depth left, with their error
-    failed: HashMap<String, crate::cv::Fault>,
+    failed: HashMap<String, crate::univ::Fault>,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Stages a call of recursive operator `op` that no loop computes: the root of a region
@@ -119,7 +119,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 "{:x}.{}.{}",
                 *body as *const Ast as usize,
                 op_scope_id(body, scope),
-                crate::cv::with_univ_digests(|| format!("{args:?}"))
+                crate::univ::DigestFmt(&args)
             ),
         );
         r.keys.insert(key.clone());
@@ -132,7 +132,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // a path this deep repeats a key, where TLC's evaluation never ends
             Some(b) if r.stack.len() >= b => {
                 r.exhausted = true;
-                return Err(crate::cv::eval_error(format!(
+                return Err(crate::univ::eval_error(format!(
                     "{RUNTIME_RECURSION} recurses without end"
                 )));
             }

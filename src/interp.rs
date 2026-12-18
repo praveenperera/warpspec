@@ -105,7 +105,11 @@ pub enum Met {
     /// TLC raises it where the interpreter met it, with this exit code, which the compiled
     /// pipeline's error must exit with too, and closes with these totals, which an error the
     /// compiled pipeline agrees with closes with too
-    Raised { exit: u8, totals: Option<BfsTotals> },
+    Raised {
+        exit: u8,
+        totals: Option<BfsTotals>,
+        startup: Vec<String>,
+    },
     /// TLC may raise it later or not at all (`Stop::MaybeEval`), so any error or stop of the
     /// compiled pipeline agrees with it
     Maybe,
@@ -192,6 +196,15 @@ impl Replays {
                 .as_ref()
                 .is_some_and(|c| c.alias.is_some() || (opts.trace_output.view && c.view.is_some())),
             finalizers: cfg.is_some_and(|c| !c.postconditions.is_empty() || !c.possible.is_empty()),
+        }
+    }
+
+    /// What is left once the check ran the ALIAS, the `_POSSIBLE` checks and the
+    /// POSTCONDITIONs itself, which it does only with no VIEW printed
+    fn interpreted(self) -> Self {
+        Self {
+            trace: false,
+            finalizers: false,
         }
     }
 
@@ -390,7 +403,7 @@ fn after_check(
     generator: &mut generator::CheckGenerator,
     inputs: &Inputs,
     replay: Replay,
-    draws: Result<warpspec_interp::DrawRecord, String>,
+    observations: Result<warpspec_interp::ReplayInputs, String>,
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     match replay {
@@ -413,7 +426,7 @@ fn after_check(
             .as_ref()
             .map(|(io, _)| io.clone())
             .or_else(|| generator.effects.lock().files.record()),
-        startup_draws: Some(draws.map_err(|m| Stop::new(StopKind::Generation, m))?),
+        interpreted: Some(observations.map_err(Stop::unsupported)?),
         stored_sets: None,
         regs,
     }))
@@ -439,6 +452,7 @@ pub(crate) fn before(
                 StopKind::Usage,
                 format!("--cpu-backend interp does not support {flag}"),
             )
+            .classified(warpspec_abi::wire::StopDisposition::Unsupported)
             .with_hint("use --cpu-backend auto or jit")),
             false => Ok(None),
         };
@@ -562,7 +576,7 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
         Verdict::Stopped(s) if s.kind == StopKind::Generation => {
             Some((refusal(&s.message), FallbackTrigger::GeneratorRefused))
         }
-        Verdict::Stopped(s) if s.kind == StopKind::Unsettled => Some((
+        Verdict::Stopped(s) if s.needs_interpreter() => Some((
             format!(
                 "the compiled pipeline could not settle TLC's answer ({})",
                 first_line(&s.message)
@@ -985,7 +999,9 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
         (Verdict::Stopped(_), _) => true,
         // a value the compiled encoding cannot hold is no answer of TLC's, and stops the check
         (Verdict::EncodingLimit(_), _) | (Verdict::Error(_), Met::Maybe) => true,
-        (Verdict::Error(_), Met::Raised { exit, totals }) if v.exit_code(report.mode) == *exit => {
+        (Verdict::Error(_), Met::Raised { exit, totals, .. })
+            if v.exit_code(report.mode) == *exit =>
+        {
             // tier 0 stopped where TLC stops, so its totals are TLC's closing ones, where the
             // compiled search's are a snapshot from before the failing level
             if let Some(t) = *totals {
@@ -995,6 +1011,18 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
         }
         _ => false,
     };
+    // a rejected run may have printed past the interpreter's startup failure
+    if (!agrees || matches!(v, Verdict::Stopped(_)))
+        && let Met::Raised { startup, .. } = &met.met
+    {
+        report.startup_prints = report
+            .prints
+            .iter()
+            .take(report.startup_prints)
+            .zip(startup)
+            .take_while(|(a, b)| a == b)
+            .count();
+    }
     if agrees {
         return Agreement::Agrees(v);
     }
@@ -1039,33 +1067,110 @@ fn refusal(message: &str) -> String {
     )
 }
 
-/// What a fallback's check found, in place of what the compiled pipeline left
+/// What a fallback's check found, in place of what the compiled pipeline left. Every field of
+/// the attempt is named, so a new one fails to compile until it says whose it is
 fn adopt(report: &mut Draft, tried: Draft) {
-    report.spec = tried.spec;
-    report.cfg = tried.cfg;
-    report.backend = tried.backend;
-    report.cpu_backend = tried.cpu_backend;
-    report.threads = tried.threads;
+    let Draft {
+        pending_writes,
+        // the check stages its own finalizer writes once the attempt it adopts returns
+        finalizer_writes: _,
+        diagnostic_prints,
+        finalized_output,
+        // the command line's, which no attempt changes
+        spec_arg: _,
+        spec,
+        cfg,
+        backend,
+        cpu_backend,
+        threads,
+        // the interpreter runs on no device
+        device: _,
+        // the command line's, which no attempt changes
+        mode: _,
+        simulation,
+        notes,
+        // the loader's, which no attempt changes
+        pcal_warnings: _,
+        prints,
+        startup_prints,
+        // the compiled pipeline's own account of why it ran where it did
+        gpu_ineligible: _,
+        // the compiled model's
+        model_summary: _,
+        // the compiled model's
+        cache: _,
+        timings,
+        // the compiled runner's
+        runner_log: _,
+        // the compiled runner's
+        runner: _,
+        trace,
+        // the compiled runner's private recovery path, which the fallback took already
+        verification_trace: _,
+        lasso_trace,
+        trace_text,
+        trace_bare_end,
+        view_error,
+        rebuild,
+        then_deadlocked,
+        // the command line's, which no attempt changes
+        continue_search: _,
+        // only a compiled `--dfid` search counts it
+        stopped_dfid: _,
+        stopped_bfs,
+        init_diagnostic,
+        diagnostics,
+        alias,
+        tier0,
+        // the check writes these after the attempt it adopts returns
+        trace_dumps: _,
+        postcondition,
+        interpreted_finalizers,
+        // the check replays `_POSSIBLE` after the attempt it adopts returns
+        possible_stop: _,
+        possible_registers,
+        symmetry_liveness,
+        // the compiled generation's, which the layout widens by
+        overflow_sites: _,
+        // the compiled search's, which the layout widens by
+        level_overflow: _,
+        // the compiled generation's
+        no_next_action: _,
+        // set once the check is done
+        auto_widen: _,
+    } = tried;
+    report.pending_writes = pending_writes;
+    report.diagnostic_prints = diagnostic_prints;
+    report.finalized_output = finalized_output;
+    report.spec = spec;
+    report.cfg = cfg;
+    report.backend = backend;
+    report.cpu_backend = cpu_backend;
+    report.threads = threads;
     report.device = None;
-    report.prints = tried.prints;
-    report.diagnostic_lines = tried.diagnostic_lines;
-    report.pending_writes = tried.pending_writes;
-    report.startup_prints = tried.startup_prints;
-    report.trace = tried.trace;
-    report.lasso_trace = tried.lasso_trace;
-    report.trace_text = tried.trace_text;
-    report.rebuild = tried.rebuild;
-    report.then_deadlocked = tried.then_deadlocked;
-    report.stopped_bfs = tried.stopped_bfs;
-    report.init_diagnostic = tried.init_diagnostic;
-    report.timings.run_s = tried.timings.run_s;
-    report.timings.search_s = tried.timings.search_s;
-    report.diagnostics = tried.diagnostics;
-    report.possible_registers = tried.possible_registers;
-    report.symmetry_liveness = tried.symmetry_liveness;
-    report.simulation = tried.simulation;
-    report.notes.extend(tried.notes);
-    report.tier0 = tried.tier0;
+    report.simulation = simulation;
+    report.notes.extend(notes);
+    report.prints = prints;
+    report.startup_prints = startup_prints;
+    // the compiled pipeline's generation and build still took their time
+    report.timings.run_s = timings.run_s;
+    report.timings.search_s = timings.search_s;
+    report.trace = trace;
+    report.lasso_trace = lasso_trace;
+    report.trace_text = trace_text;
+    report.trace_bare_end = trace_bare_end;
+    report.view_error = view_error;
+    report.rebuild = rebuild;
+    report.then_deadlocked = then_deadlocked;
+    report.stopped_bfs = stopped_bfs;
+    report.init_diagnostic = init_diagnostic;
+    report.diagnostics = diagnostics;
+    report.alias = alias;
+    report.tier0 = tier0;
+    report.postcondition = postcondition;
+    report.interpreted_finalizers = interpreted_finalizers;
+    report.possible_registers = possible_registers;
+    report.symmetry_liveness = symmetry_liveness;
 }
 
 /// What an interpreter attempt found that depends on its verdict. The report takes it only
@@ -1093,57 +1198,110 @@ struct PendingResult {
     then_deadlocked: bool,
 }
 
-/// A state dump an interpreter attempt writes to a staging file of its own beside `target`,
-/// which is removed unless [`StagedDump::commit`] renames it to `target`: the check's own
-/// stage where a `_POSSIBLE` predicate may still stop TLC before it wrote a state
-/// (`check::settle_dump`), else the dump's path. The staging file shares the target's
-/// directory, so the rename replaces the target at once, never leaving part of a dump there
-struct StagedDump {
-    file: std::path::PathBuf,
-    target: std::path::PathBuf,
-}
+/// The commit of a check's results, as a typestate: what an attempt found is staged in the
+/// report, its finalizers' output applied, and only then is its state dump renamed into
+/// place, so a finalizer that stops the check leaves no dump behind
+mod staging {
+    use super::{CheckOptions, Draft, Inputs, Stop, StopKind, Verdict};
 
-impl StagedDump {
-    fn new(opts: &CheckOptions, d: &crate::runner::StateDump) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let target = opts
-            .diagnostics
-            .dump_stage
-            .clone()
-            .unwrap_or_else(|| d.path.clone());
-        let name = target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "dump".into());
-        let file = target.with_file_name(format!(
-            ".{name}.warpspec-{}-{}.part",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        Self { file, target }
+    /// A state dump an interpreter attempt writes to a staging file of its own beside
+    /// `target`, which is removed unless a [`Committable`] renames it to `target`: the check's
+    /// own stage where a `_POSSIBLE` predicate may still stop TLC before it wrote a state
+    /// (`check::settle_dump`), else the dump's path. The staging file shares the target's
+    /// directory, so the rename replaces the target at once, never leaving part of a dump
+    /// there
+    pub(super) struct StagedDump {
+        pub(super) file: std::path::PathBuf,
+        target: std::path::PathBuf,
     }
 
-    /// Renames the dump into place, where the attempt wrote one
-    fn commit(self) -> Result<(), Stop> {
-        if self.file.exists() {
-            std::fs::rename(&self.file, &self.target).map_err(|e| {
-                Stop::new(
-                    StopKind::Runner,
-                    format!("write {}: {e}", self.target.display()),
-                )
-            })?;
+    impl StagedDump {
+        pub(super) fn new(opts: &CheckOptions, d: &crate::runner::StateDump) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let target = opts
+                .diagnostics
+                .dump_stage
+                .clone()
+                .unwrap_or_else(|| d.path.clone());
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "dump".into());
+            let file = target.with_file_name(format!(
+                ".{name}.warpspec-{}-{}.part",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self { file, target }
         }
-        Ok(())
+
+        /// Renames the dump into place, where the attempt wrote one. Only a [`Committable`]
+        /// reaches it
+        fn commit(self) -> Result<(), Stop> {
+            if self.file.exists() {
+                std::fs::rename(&self.file, &self.target).map_err(|e| {
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("write {}: {e}", self.target.display()),
+                    )
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for StagedDump {
+        /// A dump not committed goes, as does one whose rename failed
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
+    /// An attempt's results in the report, its finalizers' output not yet applied and its
+    /// dump not yet in place
+    pub(super) struct Staged {
+        dump: Option<StagedDump>,
+    }
+
+    impl Staged {
+        pub(super) fn new(dump: Option<StagedDump>) -> Self {
+            Self { dump }
+        }
+
+        /// Applies what the interpreter's finalizers did, if it ran them; a finalizer that
+        /// stops the check drops the dump with this value
+        pub(super) fn finalize(
+            self,
+            finalized: Option<warpspec_interp::Finalized>,
+            inputs: &Inputs,
+            report: &mut Draft,
+            v: &mut Verdict,
+        ) -> Result<Committable, Stop> {
+            if let Some(finalized) = finalized {
+                super::apply_finalized(finalized, inputs, report, v)?;
+            }
+            Ok(Committable { dump: self.dump })
+        }
+    }
+
+    /// Results nothing after the search can stop any more
+    pub(super) struct Committable {
+        dump: Option<StagedDump>,
+    }
+
+    impl Committable {
+        /// Puts the state dump where the check asked
+        pub(super) fn commit(self) -> Result<(), Stop> {
+            match self.dump {
+                Some(d) => d.commit(),
+                None => Ok(()),
+            }
+        }
     }
 }
 
-impl Drop for StagedDump {
-    /// A dump not committed goes, as does one whose rename failed
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
-    }
-}
+use staging::{Staged, StagedDump};
 
 impl PendingResult {
     fn new(tier0: Tier0, search_prints: Vec<String>) -> Self {
@@ -1165,16 +1323,13 @@ impl PendingResult {
         }
     }
 
-    /// Puts all of it in `report` at once, and its state dump where the check asked. A trace,
-    /// lasso or diagnostic the attempt has none of leaves the report's own in place
-    fn commit(self, report: &mut Draft, opts: &CheckOptions) -> Result<(), Stop> {
-        if let Some(d) = self.dump {
-            d.commit()?;
-        }
+    /// Puts all of it in `report` at once, its state dump staged until the finalizers are
+    /// applied. A trace, lasso or diagnostic the attempt has none of leaves the report's own
+    /// in place
+    fn stage(self, report: &mut Draft, opts: &CheckOptions) -> Staged {
         report.tier0 = Some(self.tier0);
-        report.prints.extend(self.search_prints);
-        report.diagnostic_lines = self.stack_prints.len();
-        report.prints.extend(self.stack_prints);
+        report.push_search_prints(self.search_prints);
+        report.diagnostic_prints = self.stack_prints;
         report.then_deadlocked = self.then_deadlocked;
         if self.trace.is_some() {
             report.trace = self.trace;
@@ -1205,7 +1360,7 @@ impl PendingResult {
             crate::check::note_to(report, opts, n);
         }
         crate::report::order_coverage(report);
-        Ok(())
+        Staged::new(self.dump)
     }
 }
 
@@ -1218,12 +1373,12 @@ fn startup_first(report: &mut Draft, prints: &[Vec<String>], startup: usize) -> 
     print_lines(search)
 }
 
+/// The lines TLC writes for `prints`, each print's values as TLC lays them out
 pub(crate) fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
     prints
         .iter()
         .flat_map(|p| {
-            let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
-            line.join("  ")
+            warpspec_interp::print_text(p)
                 .lines()
                 .map(str::to_string)
                 .collect::<Vec<_>>()
@@ -1296,15 +1451,20 @@ fn run(
         slots: opts.slots,
         after_assigned: opts.generator.after_assigned,
         counterexample: opts.diagnostics.counterexample,
+        // the check runs the ALIAS and POSTCONDITIONs itself, except where the trace dumps,
+        // differences or VIEW they order with are this command's to print
+        finalizers: if !opts.trace_output.no_dumps()
+            || opts.trace_output.diff
+            || opts.trace_output.view
+        {
+            warpspec_interp::FinalizerOwner::Caller
+        } else {
+            warpspec_interp::FinalizerOwner::Interpreter
+        },
         max_set_size: opts
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects: if matches!(attempt, Attempt::VerifyTrace) {
-            None
-        } else {
-            Some(generator.effects.clone())
-        },
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
             Some(SymmetryLiveness::Unreduced) | None => {
@@ -1323,6 +1483,13 @@ fn run(
             && !opts.continue_search
             && !warpspec_interp::is_te_spec_file(&opts.spec),
     };
+    // every attempt but a trace verification performs its effects through the check's gate
+    // owner, which runs the speculative ones without effects
+    let live = |options| warpspec_interp::RunConfig {
+        grant: warpspec_interp::LiveEffects::new(generator.effects.clone()),
+        limits: limits.clone(),
+        options,
+    };
     if allow_modes && let Some(sim_plan) = &opts.simulate {
         let sim_opts = warpspec_interp::SimOptions {
             traces: sim_plan.traces,
@@ -1335,7 +1502,7 @@ fn run(
             workers: sim_plan.workers,
             per_worker: sim_plan.num.map(|n| n.max(1).unsigned_abs()),
         };
-        let res = warpspec_interp::simulate(&inputs.spec, &inputs.cfg, &iopts, &sim_opts, limits);
+        let res = warpspec_interp::simulate(&inputs.spec, &inputs.cfg, &sim_opts, live(iopts));
         let seconds = start.elapsed().as_secs_f64();
         let tier0 = |outcome, reason: Option<String>| Tier0 {
             outcome,
@@ -1361,10 +1528,18 @@ fn run(
                 ));
             }
             (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
-                return Err(Stop::new(
-                    StopKind::Generation,
-                    format!("unsupported by the interpreter: {why}"),
+                return Err(Stop::unsupported(format!("unsupported by the interpreter: {why}"),
                 )
+                .with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ));
+            }
+            // the stop keeps what startup printed, as TLC printed it before any simulation
+            (Err(warpspec_interp::Stop::UnsupportedAfterStartup { why, startup }), Use::Only) => {
+                startup_first(report, &startup, startup.len());
+                return Err(Stop::unsupported(format!(
+                    "unsupported by the interpreter: {why}"
+                ))
                 .with_hint(
                     "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
                 ));
@@ -1443,17 +1618,33 @@ fn run(
                 None,
                 false,
             ),
-            r.startup_draws,
+            r.replay_inputs,
             None,
         )?;
-        pending.commit(report, opts)?;
+        let mut v = v;
+        pending
+            .stage(report, opts)
+            .finalize(None, inputs, report, &mut v)?
+            .commit()?;
         return Ok(Some(v));
     }
     let probing_init = matches!(attempt, Attempt::ProbeInit);
     let verifying = matches!(attempt, Attempt::VerifyTrace);
-    let res = if verifying || matches!(attempt, Attempt::ProbeInit | Attempt::Recheck) {
+    let res = if verifying {
         crate::progress::pause();
-        warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
+        // verifying a trace replays what the live run saw, so it reads the environment that
+        // run read and touches nothing else
+        let config = warpspec_interp::RunConfig {
+            grant: warpspec_interp::Recorded::with_inputs(
+                warpspec_interp::CapturedInputs::process_environment(),
+            ),
+            limits,
+            options: iopts,
+        };
+        warpspec_interp::check_with(&inputs.spec, &inputs.cfg, config)
+    } else if matches!(attempt, Attempt::ProbeInit | Attempt::Recheck) {
+        crate::progress::pause();
+        warpspec_interp::check_with(&inputs.spec, &inputs.cfg, live(iopts))
     } else if crate::progress::active() {
         let mut header = crate::progress::Header::of(report);
         header.backend = Some("cpu");
@@ -1468,8 +1659,7 @@ fn run(
         warpspec_interp::check_with_progress(
             &inputs.spec,
             &inputs.cfg,
-            &iopts,
-            limits,
+            live(iopts),
             move |prints, symmetry| {
                 header.symmetry_warning = symmetry.is_some_and(|s| s.tableau.is_empty())
                     && request.is_some_and(|r| r.mode == SymmetryLiveness::Orbits);
@@ -1482,7 +1672,7 @@ fn run(
             },
         )
     } else {
-        warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
+        warpspec_interp::check_with(&inputs.spec, &inputs.cfg, live(iopts))
     };
     if probing_init
         && !matches!(&res, Ok(r) if r.draws == Draws::None && r.init_diagnostic.is_some())
@@ -1492,12 +1682,16 @@ fn run(
     if verifying {
         let Ok(r) = res else { return Ok(None) };
         if r.draws != Draws::None
-            || !r.trace.as_ref().and_then(|t| t.recovery).is_some_and(|d| {
-                matches!(
-                    d.outcome(),
-                    warpspec_abi::trace_recovery::TraceRecoveryOutcome::Succeeded
-                )
-            })
+            || !r
+                .trace
+                .as_ref()
+                .and_then(|t| t.recovery.as_ref())
+                .is_some_and(|d| {
+                    matches!(
+                        d.decided.outcome(),
+                        warpspec_abi::trace_recovery::TraceRecoveryOutcome::Succeeded
+                    )
+                })
         {
             return Ok(None);
         }
@@ -1519,7 +1713,7 @@ fn run(
         report.tier0 = Some(tier0(outcome, Some(why)));
         Ok(None)
     };
-    let r = match (res, how) {
+    let mut r = match (res, how) {
         (Ok(r), _) => r,
         (Err(warpspec_interp::Stop::Limit(_)), Use::SpeculativeRace) => {
             return declined(
@@ -1562,7 +1756,7 @@ fn run(
         (Err(warpspec_interp::Stop::TableFull(printed)), _) => {
             report.tier0 = Some(tier0(Outcome::Checked, None));
             let search = startup_first(report, &printed.prints, printed.startup);
-            report.prints.extend(search);
+            report.push_search_prints(search);
             return Err(Stop::new(StopKind::Capacity, "table full")
                 .with_hint(crate::outcome::TABLE_FULL_HINT));
         }
@@ -1577,13 +1771,11 @@ fn run(
             return Err(Stop::new(StopKind::Config, m));
         }
         (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Only) => {
-            return Err(Stop::new(
-                StopKind::Generation,
-                format!("unsupported by the interpreter: {why}"),
-            )
-            .with_hint(
-                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
-            ));
+            return Err(
+                Stop::unsupported(format!("unsupported by the interpreter: {why}")).with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ),
+            );
         }
         (
             Err(warpspec_interp::Stop::MaybeEval(why)),
@@ -1599,16 +1791,33 @@ fn run(
             return Ok(None);
         }
         (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
-            return Err(Stop::new(
-                StopKind::Generation,
-                format!("unsupported by the interpreter: {why}"),
-            )
-            .with_hint(
-                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
-            ));
+            return Err(
+                Stop::unsupported(format!("unsupported by the interpreter: {why}")).with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ),
+            );
+        }
+        // the stop keeps what startup printed, as TLC printed it before any search
+        (Err(warpspec_interp::Stop::UnsupportedAfterStartup { why, startup }), Use::Only) => {
+            startup_first(report, &startup, startup.len());
+            return Err(
+                Stop::unsupported(format!("unsupported by the interpreter: {why}")).with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ),
+            );
         }
         (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
     };
+    // what the check's own ALIAS and POSTCONDITIONs did, which nothing after it runs again
+    let finalized = r.finalized.take();
+    // a speculative check leaves a POSTCONDITION it could not evaluate, such as one that
+    // starts a process it may not, to the compiled pipeline, which evaluates it
+    if let (Use::SpeculativeCold | Use::SpeculativeRace, Some(why)) = (
+        how,
+        finalized.as_ref().and_then(|f| f.postconditions.refusal()),
+    ) {
+        return declined(report, Outcome::Declined, why.to_string());
+    }
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
     // has it, except for a standard-module exception computing a successor (TLC's exit 255),
     // which the interpreter reports where it stops, an error a CONSTRAINT or
@@ -1668,7 +1877,11 @@ fn run(
         {
             t.handed = Some(Handed {
                 message: error_message(&r.verdict),
-                met: Met::Raised { exit, totals },
+                met: Met::Raised {
+                    exit,
+                    totals,
+                    startup: print_lines(&r.prints[..r.startup_prints.min(r.prints.len())]),
+                },
             });
         }
         return Ok(None);
@@ -1725,6 +1938,7 @@ fn run(
                         opts.trace_limit.unwrap_or_default()
                     ),
                 )
+                .classified(warpspec_abi::wire::StopDisposition::Unsettled)
                 .with_hint("raise --trace-limit, or pass --no-trace"));
             }
             Settled::Stopped(at) => {
@@ -1747,7 +1961,11 @@ fn run(
         || (!opts.no_trace && !past_limit && r.trace.is_some())
         || stop_trace.as_ref().is_some_and(Option::is_some)
         || found_traced;
-    let replay = replays.plan(opts, trace, &v, totals.as_ref(), then_deadlocked);
+    let replay = match finalized {
+        Some(_) => replays.interpreted(),
+        None => replays,
+    }
+    .plan(opts, trace, &v, totals.as_ref(), then_deadlocked);
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");
@@ -1780,9 +1998,9 @@ fn run(
         search_prints,
     );
     pending.then_deadlocked = then_deadlocked;
-    let recovery = r.trace.as_ref().and_then(|t| t.recovery);
+    let recovery = r.trace.as_ref().and_then(|t| t.recovery.clone());
     if let Some(warpspec_abi::trace_recovery::TraceRecoveryOutcome::FailedLikeTlc(failure)) =
-        recovery.map(|d| d.outcome())
+        recovery.as_ref().map(|d| d.decided.outcome())
     {
         use crate::outcome::TraceRebuild;
         use warpspec_abi::trace_recovery::RecoveryFailureKind;
@@ -1798,7 +2016,12 @@ fn run(
                 ));
             }
         };
-        report.rebuild = Some(crate::report::Rebuild::of(kind));
+        let mut rebuild = crate::report::Rebuild::of(kind);
+        // the interpreter raised TLC's own error rebuilding the step
+        if let Some(message) = recovery.as_ref().and_then(|d| d.rebuild_error.clone()) {
+            rebuild.message = message;
+        }
+        report.rebuild = Some(rebuild);
     }
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states
@@ -1887,14 +2110,18 @@ fn run(
     pending.dump = staged;
     // a verified recovery leaves the registers the worker passes to postconditions
     let regs = (matches!(v, Verdict::Passed(_)) || recovery.is_some()).then_some(r.regs);
-    *after = after_check(opts, generator, inputs, replay, r.startup_draws, regs)?;
+    *after = after_check(opts, generator, inputs, replay, r.replay_inputs, regs)?;
     report.pending_writes = r.pending_writes;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut pending.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
         *t = format!("{}\n{rest}", crate::report::describe(&v));
     }
-    pending.commit(report, opts)?;
+    let mut v = v;
+    pending
+        .stage(report, opts)
+        .finalize(finalized, inputs, report, &mut v)?
+        .commit()?;
     Ok(Some(v))
 }
 
@@ -1906,8 +2133,8 @@ fn emission(trace: &warpspec_interp::Trace, opts: &CheckOptions, distinct: u64) 
         _ => TraceDisplayPolicy::Full,
     };
     let past = opts.trace_limit.is_some_and(|limit| distinct > limit);
-    match trace.recovery {
-        Some(decided) => decided.emission_for(display, past),
+    match &trace.recovery {
+        Some(recovered) => recovered.decided.emission_for(display, past),
         None if opts.no_trace => TraceEmission::Suppressed,
         None if past => TraceEmission::LimitNotice,
         None => TraceEmission::Print {
@@ -2306,6 +2533,29 @@ pub(crate) fn json(t: &Tier0) -> Value {
     serde_json::to_value(t).unwrap_or(Value::Null)
 }
 
+/// The ALIAS rows and POSTCONDITIONs the interpreter ran itself, into the report: the rows
+/// replace the states of the trace it printed, and what the POSTCONDITIONs printed, the run's
+/// last prints, follows the check's output as TLC prints it
+fn apply_finalized(
+    finalized: warpspec_interp::Finalized,
+    inputs: &Inputs,
+    report: &mut Draft,
+    v: &mut Verdict,
+) -> Result<(), Stop> {
+    report.interpreted_finalizers = true;
+    if let Some(rows) = &finalized.alias
+        && (report.trace.is_some() || report.lasso_trace.is_some())
+    {
+        let name = crate::alias::configured(&inputs.cfg)
+            .ok_or_else(|| Stop::unsupported("ALIAS rows for a cfg that names no ALIAS"))?;
+        crate::alias::apply_interpreted(name, rows, report, v)?;
+    }
+    let mut output = crate::report::FinalOutput::of(&finalized.transcript);
+    let printed = std::mem::take(&mut output.checks);
+    report.finalized_output = output;
+    crate::postcondition::apply_interpreted(&finalized.postconditions, printed, report, v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2355,9 +2605,11 @@ mod tests {
                 met: Met::Raised {
                     exit: 75,
                     totals: None,
+                    startup: vec!["before".into()],
                 },
             }),
         });
+        draft.set_startup_prints(vec!["before".into(), "disputed".into()]);
         draft.trace = Some(serde_json::json!([{"state": 1, "vars": {"x": 0}}]));
         draft.lasso_trace = Some(serde_json::json!({"stem": [], "cycle": []}));
         draft.trace_text = Some("Error: Invariant Inv is violated.\nState 1:\nx = 0".into());
@@ -2382,6 +2634,7 @@ mod tests {
             verdict,
             Agreement::Disputed(Verdict::Stopped(ref s)) if s.kind == StopKind::Runner
         ));
+        assert_eq!(draft.prints, ["before"]);
         assert!(draft.trace.is_none());
         assert!(draft.lasso_trace.is_none());
         assert!(draft.trace_text.is_none());

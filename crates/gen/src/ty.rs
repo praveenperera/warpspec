@@ -13,7 +13,8 @@
 //! code as a u128 (two words) or a `[u64; n]` and stored as one leaf per word: every word
 //! but the last fills a word of the state, and the rest is placed like any leaf
 
-use crate::cv::{CV, IntRoom, R, Sym, Univ};
+use crate::univ::Staged;
+use crate::univ::{IntRoom, Lazy, R, Univ, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -21,19 +22,15 @@ use std::rc::Rc;
 /// How a generation types a leaf whose values are many records and untyped model values,
 /// such as `NULL`: as a variant record, which takes fewer of the operations an enum does but
 /// does not unroll them per value, or as that enum
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Nullable {
     /// A variant record where one fits, none typed yet
+    #[default]
     Variant,
     /// A variant record, at least one leaf typed so
     Used,
     /// An enum, as a generation with variant records failed
     Enum,
-}
-
-thread_local! {
-    /// How this generation types leaves of many records and untyped model values
-    pub static NULLABLE_RECORDS: Cell<Nullable> = const { Cell::new(Nullable::Variant) };
 }
 
 /// The most tuples of different lengths typed as an enum rather than packed sequences
@@ -47,8 +44,8 @@ enum MemberUse {
 
 /// Whether a shape of a `Ty::Var` is a model value the record may be instead, rather than a
 /// set of field names
-pub fn is_atom_shape(shape: &CV) -> bool {
-    !matches!(shape, CV::Set(_))
+pub fn is_atom_shape(shape: &Value) -> bool {
+    !matches!(shape, Value::Set(_))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +62,7 @@ pub enum Ty {
     Enum(Rc<Univ>),
     Rec(Vec<(String, Ty)>),
     /// a function with a constant domain, one type per argument so bounds can differ
-    Fun(Vec<(CV, Ty)>),
+    Fun(Vec<(Value, Ty)>),
     /// a subset of a finite universe, as a bitset
     Set(Rc<Univ>),
     /// a subset of a universe too wide for a bitset (over `MAX_SET_BITS` values, or infinite
@@ -115,7 +112,7 @@ pub enum Edge {
     Constraint,
     /// A bound taken from Init's values for a leaf no invariant types: crossing it stops the
     /// run as an overflow, as `Encoding` does, but a successor staged to store a value of
-    /// another kind files that value under `leaf` (`stage::WIDEN`), and the next round types
+    /// another kind files that value under `leaf` (`ctx::Feedback::widen`), and the next round types
     /// the leaf again from it (see `Ty::infer`). With `reopen`, which an explicit `--int-bits`
     /// sets, a value staged to fall below the lower bound is filed the same way; it is off by
     /// default because interval analysis cannot see guards such as `t & d = d` that keep a
@@ -203,10 +200,144 @@ impl Reach {
 
 /// The length of the first value when it is a nonempty tuple, else 0, so an empty tuple never
 /// counts as a fixed-length one
-fn first_len(vals: &[CV]) -> usize {
+fn first_len(vals: &[Value]) -> usize {
     match vals.first() {
-        Some(CV::Tup(x)) => x.len(),
+        Some(Value::Seq(x, _)) => x.len(),
         _ => 0,
+    }
+}
+
+/// Normalizes mixed-length interval-domain sequences inside a TypeOK set (such as
+/// `UNION {[1..n -> Vals] : n \in 0..k}` or records holding such a field) to tuple form,
+/// returning `(members, changed)` so `TypeOK` keeps its exact forms unless a spec stores
+/// runtime tuples (`<<>>`/`Append`/`SubSeq`) into that variable
+fn typeok_tuple_seqs(xs: Vec<Value>) -> (Vec<Value>, bool) {
+    let is_mixed_seq_slice = |vs: &[Value]| {
+        !vs.is_empty()
+            && vs.iter().all(|x| matches!(x, Value::Seq(_, _)))
+            && vs.iter().any(
+                |x| !matches!(x, Value::Seq(t, _) if !t.is_empty() && t.len() == first_len(vs)),
+            )
+    };
+    let is_non_tuple_seq = |v: &Value| {
+        matches!(
+            v,
+            Value::Seq(
+                _,
+                warpspec_tlc_value::Dom::Interval | warpspec_tlc_value::Dom::Listed
+            )
+        )
+    };
+    let to_tuple = |v: Value| match v {
+        Value::Seq(t, warpspec_tlc_value::Dom::Interval | warpspec_tlc_value::Dom::Listed) => {
+            Value::tuple_entries(t.to_vec())
+        }
+        other => other,
+    };
+    if is_mixed_seq_slice(&xs) {
+        let changed = xs.iter().any(is_non_tuple_seq);
+        return if changed {
+            (xs.into_iter().map(to_tuple).collect(), true)
+        } else {
+            (xs, false)
+        };
+    }
+    if let Some(Value::Rec(f0, warpspec_tlc_value::RecordForm::Record)) = xs.first() {
+        let names: Vec<_> = f0.iter().map(|(n, _)| n.clone()).collect();
+        let all_same_rec = xs.iter().all(|x| {
+            matches!(
+                x,
+                Value::Rec(f, warpspec_tlc_value::RecordForm::Record)
+                    if f.len() == names.len() && f.iter().zip(&names).all(|((a, _), b)| a == b)
+            )
+        });
+        if all_same_rec {
+            let mixed_fields: Vec<bool> = (0..names.len())
+                .map(|i| {
+                    let col: Vec<Value> = xs
+                        .iter()
+                        .map(|x| match x {
+                            Value::Rec(f, _) => f[i].1.clone(),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    is_mixed_seq_slice(&col) && col.iter().any(is_non_tuple_seq)
+                })
+                .collect();
+            if mixed_fields.iter().any(|&m| m) {
+                return (
+                    xs.into_iter()
+                        .map(|x| match x {
+                            Value::Rec(f, warpspec_tlc_value::RecordForm::Record) => {
+                                let fields = f
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (n, v))| {
+                                        let v = if mixed_fields[i] {
+                                            to_tuple(v.clone())
+                                        } else {
+                                            v.clone()
+                                        };
+                                        (n.clone(), v)
+                                    })
+                                    .collect();
+                                Value::record_entries(fields)
+                            }
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                    true,
+                );
+            }
+        }
+    }
+    (xs, false)
+}
+
+impl Ty {
+    /// Whether this TypeOK type holds a mixed-length sequence universe whose members have
+    /// non-tuple (`Interval` or `Listed`) domain forms
+    pub(crate) fn has_typeok_non_tuple_seqs(&self) -> bool {
+        match self {
+            Ty::Enum(u) | Ty::Set(u) => typeok_tuple_seqs(u.list.clone()).1,
+            Ty::Rec(fs) => fs.iter().any(|(_, t)| t.has_typeok_non_tuple_seqs()),
+            Ty::Fun(kv) => kv.iter().any(|(_, t)| t.has_typeok_non_tuple_seqs()),
+            Ty::Var { fields, .. } => fields.iter().any(|(_, t)| t.has_typeok_non_tuple_seqs()),
+            Ty::Sparse { elem, .. } | Ty::Seq { elem, .. } => elem.has_typeok_non_tuple_seqs(),
+            Ty::Map { val, .. } => val.has_typeok_non_tuple_seqs(),
+            Ty::Int { .. } | Ty::Bool | Ty::Dyn => false,
+        }
+    }
+
+    /// Normalizes mixed-length non-tuple sequence universes inside this TypeOK type to tuple
+    /// form while `Univ::code_of` still enforces `same_runtime_identity` on every stored value
+    pub(crate) fn normalize_typeok_tuple_seqs(&mut self) {
+        match self {
+            Ty::Enum(u) | Ty::Set(u) => {
+                let (xs, changed) = typeok_tuple_seqs(u.list.clone());
+                if changed {
+                    *u = Rc::new(Univ::new(xs));
+                }
+            }
+            Ty::Rec(fs) => {
+                for (_, t) in fs {
+                    t.normalize_typeok_tuple_seqs();
+                }
+            }
+            Ty::Fun(kv) => {
+                for (_, t) in kv {
+                    t.normalize_typeok_tuple_seqs();
+                }
+            }
+            Ty::Var { fields, .. } => {
+                for (_, t) in fields {
+                    t.normalize_typeok_tuple_seqs();
+                }
+            }
+            Ty::Sparse { elem, .. } | Ty::Seq { elem, .. } => elem.normalize_typeok_tuple_seqs(),
+            Ty::Map { val, .. } => val.normalize_typeok_tuple_seqs(),
+            Ty::Int { .. } | Ty::Bool | Ty::Dyn => {}
+        }
     }
 }
 
@@ -267,7 +398,7 @@ pub const DEFAULT_SET_CAP: usize = 16;
 pub const MAX_SET_CAP: usize = 65;
 
 /// The error for a type `bits` wide, past any layout
-fn too_wide(bits: u64) -> crate::cv::Fault {
+fn too_wide(bits: u64) -> crate::univ::Fault {
     if bits == u64::MAX {
         "a value needs more bits than any state layout holds".into()
     } else {
@@ -377,49 +508,55 @@ impl Ty {
     }
 
     /// The type of the elements of a constant set
-    pub fn of_set(s: &CV) -> R<Ty> {
-        if let CV::Sym(sym) = s {
+    pub fn of_set(order: &crate::stage::TlcOrder, s: &Value) -> R<Ty> {
+        if let Value::Lazy(sym) = s {
             return Ok(match &**sym {
-                Sym::Nat => Ty::Int {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Nat => Ty::Int {
                     lo: Some(0),
                     hi: None,
                     lo_e: Edge::Encoding,
                     hi_e: Edge::Encoding,
                 },
-                Sym::Int => Ty::Int {
+                Lazy::Int => Ty::Int {
                     lo: None,
                     hi: None,
                     lo_e: Edge::Encoding,
                     hi_e: Edge::Encoding,
                 },
-                Sym::Interval(lo, hi) => Ty::Int {
+                Lazy::Interval(lo, hi) => Ty::Int {
                     lo: Some(*lo),
                     hi: Some(*hi),
                     lo_e: Edge::Encoding,
                     hi_e: Edge::Encoding,
                 },
-                Sym::Str => return Err("STRING has no finite encoding".into()),
-                Sym::Seq(e) => Ty::Seq {
-                    elem: Box::new(Ty::of_set(e)?),
+                Lazy::Strings => return Err("STRING has no finite encoding".into()),
+                Lazy::Seq(e) => Ty::Seq {
+                    elem: Box::new(Ty::of_set(order, e)?),
                     cap: None,
                     cap_c: false,
                 },
-                Sym::FuncSet(d, c) => {
-                    let ct = Ty::of_set(c)?;
-                    Ty::Fun(d.elems()?.into_iter().map(|k| (k, ct.clone())).collect())
+                Lazy::FunSet(d, c) => {
+                    let ct = Ty::of_set(order, c)?;
+                    Ty::Fun(d.walk()?.into_iter().map(|k| (k, ct.clone())).collect())
                 }
                 // sets of sets too many for a bitset, as SUBSET of a described SUBSET, and
                 // bases too wide to list, as a record set whose fields multiply to millions:
                 // a sparse set typed from the base itself, never listing its members. Any
                 // other base is listed, and `sparsify` types a wide one from its members
-                Sym::Subset(b)
+                Lazy::Subset(b)
                     if b.count().is_some_and(|n| {
                         n > MAX_LISTED_BASE
                             || n > MAX_SET_BITS as u128
-                                && matches!(b, CV::Sym(x) if matches!(**x, Sym::Subset(_)))
+                                && matches!(b, Value::Lazy(x) if matches!(**x, Lazy::Subset(_)))
                     }) =>
                 {
-                    let elem = Ty::of_set(b).map_err(|m| {
+                    let elem = Ty::of_set(order, b).map_err(|m| {
                         format!("SUBSET {b} is too wide to list and its members have no packed type: {m}")
                     })?;
                     elem.key_segments()?;
@@ -432,23 +569,23 @@ impl Ty {
                 // `sv : Nat`, has no universe to list: a sparse set whose members' open
                 // integers `close` gives `--int-bits` bits, as it gives a scalar's, so a
                 // member past them stops the run as an overflow
-                Sym::Subset(b)
+                Lazy::Subset(b)
                     if b.is_finite_shape() == Some(false)
                         && b.infinite_in_ints()
-                        && let Ok(elem) = Ty::of_set(b) =>
+                        && let Ok(elem) = Ty::of_set(order, b) =>
                 {
                     Ty::Sparse {
                         elem: Box::new(elem),
                         cap: None,
                     }
                 }
-                Sym::Subset(b) => Ty::Set(Rc::new(Univ::new(b.elems()?))),
-                Sym::RecSet(fs) => {
+                Lazy::Subset(b) => Ty::Set(Rc::new(Univ::new(b.elems()?))),
+                Lazy::RecSet(fs) => {
                     let mut out = Vec::new();
                     for (n, s) in fs {
-                        out.push((n.clone(), Ty::of_set(s)?));
+                        out.push((n.to_string(), Ty::of_set(order, s)?));
                     }
-                    crate::cv::sort_fields(&mut out);
+                    order.sort_fields(&mut out);
                     Ty::Rec(out)
                 }
                 // a union of record sets, such as message kinds, holds records of each kind
@@ -456,13 +593,14 @@ impl Ty {
                 // the type from Init, as `{NULL} \cup Int` does, and so does one whose records
                 // hold a SUBSET infinite in its integers, which Init's values typed before
                 // such a SUBSET had a type
-                Sym::Unlisted(x) => return Ty::of_set(x),
-                Sym::Cup(ss) => {
-                    let joined = ss.iter().try_fold(None::<Ty>, |acc, x| {
-                        let t = Ty::of_set(x).ok()?;
+                Lazy::Held(_, x) => return Ty::of_set(order, x),
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let mut ss = crate::univ::union_parts(union);
+                    let joined = ss.try_fold(None::<Ty>, |acc, x| {
+                        let t = Ty::of_set(order, x).ok()?;
                         Some(Some(match acc {
                             None => t,
-                            Some(a) => a.union(&t)?,
+                            Some(a) => a.union(order, &t)?,
                         }))
                     });
                     match joined {
@@ -476,25 +614,25 @@ impl Ty {
                         }
                     }
                 }
-                Sym::Diff(..) => {
+                Lazy::Diff(..) => {
                     return Err(format!(
                         "{s} mixes an infinite set with other values and has no encoding of its own"
                     )
                     .into());
                 }
-                Sym::Product(ss) => {
+                Lazy::Product(ss) => {
                     let mut out = Vec::new();
                     for (i, s) in ss.iter().enumerate() {
-                        out.push((CV::Int(i as i64 + 1), Ty::of_set(s)?));
+                        out.push((Value::Int(i as i64 + 1), Ty::of_set(order, s)?));
                     }
                     Ty::Fun(out)
                 }
                 // a bijection on b is a function from b to b
-                Sym::Perms(b) => {
-                    let ct = Ty::of_set(b)?;
+                Lazy::Perms(b) => {
+                    let ct = Ty::of_set(order, b)?;
                     Ty::Fun(b.elems()?.into_iter().map(|k| (k, ct.clone())).collect())
                 }
-                Sym::Any => return Err("Any has no finite encoding".into()),
+                Lazy::Any => return Err("Any has no finite encoding".into()),
             });
         }
         // a listed SUBSET encodes as one, a bitset over its members
@@ -505,55 +643,56 @@ impl Ty {
         if xs.is_empty() {
             return Err("the empty set has no element type".into());
         }
-        if xs.iter().all(|x| matches!(x, CV::Int(_))) {
+        if xs.iter().all(|x| matches!(x, Value::Int(_))) {
             let lo = xs.iter().map(|x| x.as_int().unwrap()).min().unwrap();
             let hi = xs.iter().map(|x| x.as_int().unwrap()).max().unwrap();
             return Ok(Ty::int_range(lo, hi));
         }
-        if xs.iter().all(|x| matches!(x, CV::Bool(_))) {
+        if xs.iter().all(|x| matches!(x, Value::Bool(_))) {
             return Ok(Ty::Bool);
         }
         // every sequence up to some length over a set of elements, such as a cfg's bounded
         // Seq(S): sequences up to that length; tuples of different lengths that leave some
         // out, such as Edges \cup {<<>>}, stay an enum of just those values, unless there are
         // so many that an enum's operations, which unroll per value, would not fit the code
-        if xs.iter().all(|x| matches!(x, CV::Tup(_)))
-            && xs
-                .iter()
-                .any(|x| !matches!(x, CV::Tup(t) if !t.is_empty() && t.len() == first_len(&xs)))
+        if xs.iter().all(|x| matches!(x, Value::Seq(_, _)))
+            && xs.iter().any(
+                |x| !matches!(x, Value::Seq(t, _) if !t.is_empty() && t.len() == first_len(&xs)),
+            )
         {
             let mut cap = 0;
             let mut elems = Vec::new();
             for x in &xs {
-                if let CV::Tup(t) = x {
+                if let Value::Seq(t, _) = x {
                     cap = cap.max(t.len());
                     elems.extend(t.iter().cloned());
                 }
             }
-            let elems = CV::set(elems);
+            let elems = order.tracker.stage_set(elems);
             let e = elems.elems()?.len();
             let full =
                 (0..=cap as u32).try_fold(0usize, |acc, n| acc.checked_add(e.checked_pow(n)?));
             // {<<>>} has no element to type, so keep its exact tuple in the enum below
             if cap != 0 && (full == Some(xs.len()) || xs.len() > MAX_SEQ_ENUM) {
                 return Ok(Ty::Seq {
-                    elem: Box::new(Ty::of_set(&elems)?),
+                    elem: Box::new(Ty::of_set(order, &elems)?),
                     cap: Some(cap),
                     cap_c: false,
                 });
             }
+            return Ok(Ty::Enum(Rc::new(Univ::new(xs))));
         }
         // records with one field set: a record type whose fields range over the values seen
-        if let CV::Rec(f0) = &xs[0] {
-            let names: Vec<&String> = f0.iter().map(|(n, _)| n).collect();
-            let same = xs.iter().all(|x| matches!(x, CV::Rec(f) if f.iter().map(|(n, _)| n).collect::<Vec<_>>() == names));
+        if let Value::Rec(f0, _) = &xs[0] {
+            let names: Vec<&warpspec_tlc_value::Atom> = f0.iter().map(|(n, _)| n).collect();
+            let same = xs.iter().all(|x| matches!(x, Value::Rec(f, _) if f.iter().map(|(n, _)| n).collect::<Vec<_>>() == names));
             if same {
                 let mut out = Vec::new();
                 for (i, n) in names.iter().enumerate() {
-                    let vals = CV::set(
+                    let vals = order.tracker.stage_set(
                         xs.iter()
                             .map(|x| {
-                                if let CV::Rec(f) = x {
+                                if let Value::Rec(f, _) = x {
                                     f[i].1.clone()
                                 } else {
                                     unreachable!()
@@ -561,19 +700,26 @@ impl Ty {
                             })
                             .collect(),
                     );
-                    out.push(((*n).clone(), Ty::of_set(&vals)?));
+                    out.push((n.to_string(), Ty::of_set(order, &vals)?));
                 }
                 return Ok(Ty::Rec(out));
             }
         }
-        if xs.iter().all(|x| matches!(x, CV::Set(_))) {
-            let all = CV::set(xs.iter().flat_map(|x| x.elems().unwrap()).collect());
+        if xs.iter().all(|x| matches!(x, Value::Set(_))) {
+            let all = order
+                .tracker
+                .stage_set(xs.iter().flat_map(|x| x.elems().unwrap()).collect());
             return Ok(Ty::Set(Rc::new(Univ::new(all.elems()?))));
         }
-        if xs.iter().all(|x| matches!(x, CV::Fun(_))) {
-            let d0: Vec<CV> = xs[0].graph().unwrap().into_iter().map(|(k, _)| k).collect();
+        if xs.iter().all(|x| matches!(x, Value::Fun(_, _))) {
+            let d0: Vec<Value> = xs[0]
+                .stage_graph()
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
             if xs.iter().all(|x| {
-                x.graph()
+                x.stage_graph()
                     .unwrap()
                     .into_iter()
                     .map(|(k, _)| k)
@@ -582,28 +728,34 @@ impl Ty {
             }) {
                 let mut out = Vec::new();
                 for k in &d0 {
-                    let vals = CV::set(xs.iter().map(|x| x.apply(k).unwrap()).collect());
-                    out.push((k.clone(), Ty::of_set(&vals)?));
+                    let vals = order
+                        .tracker
+                        .stage_set(xs.iter().filter_map(|x| x.image_of(k)).collect());
+                    out.push((k.clone(), Ty::of_set(order, &vals)?));
                 }
                 return Ok(Ty::Fun(out));
             }
         }
         // functions whose domains differ, such as the zero-based sequences up to some length:
         // a map over every key any of them has, unless they are few enough for an enum
-        if xs.len() > MAX_SEQ_ENUM && xs.iter().all(|x| matches!(x, CV::Fun(_) | CV::Tup(_))) {
+        if xs.len() > MAX_SEQ_ENUM
+            && xs
+                .iter()
+                .all(|x| matches!(x, Value::Fun(_, _) | Value::Seq(_, _)))
+        {
             let (mut keys, mut vals) = (Vec::new(), Vec::new());
             for x in &xs {
-                for (k, v) in x.graph().unwrap() {
+                for (k, v) in x.stage_graph().unwrap() {
                     keys.push(k);
                     vals.push(v);
                 }
             }
-            if let CV::Set(keys) = CV::set(keys)
+            if let Value::Set(keys) = order.tracker.stage_set(keys)
                 && !keys.is_empty()
             {
                 return Ok(Ty::Map {
-                    keys: Rc::new(Univ::new(keys)),
-                    val: Box::new(Ty::of_set(&CV::set(vals))?),
+                    keys: Rc::new(Univ::new(keys.to_vec())),
+                    val: Box::new(Ty::of_set(order, &order.tracker.stage_set(vals))?),
                 });
             }
         }
@@ -614,25 +766,28 @@ impl Ty {
     /// A type holding the values of both, when they have a common encoding: integer bounds
     /// widen (an open side stays open), finite universes merge, and records with different
     /// fields become a variant record
-    pub fn union(&self, other: &Ty) -> Option<Ty> {
-        let names =
-            |fs: &[(String, Ty)]| CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+    pub fn union(&self, order: &crate::stage::TlcOrder, other: &Ty) -> Option<Ty> {
+        let names = |fs: &[(String, Ty)]| {
+            Value::stage_listed(fs.iter().map(|(n, _)| order.string(n.clone())).collect())
+        };
         let merge = |u: &Univ, w: &Univ| {
-            let CV::Set(list) = CV::listed(u.list.iter().chain(&w.list).cloned().collect()) else {
+            let Value::Set(list) =
+                Value::stage_listed(u.list.iter().chain(&w.list).cloned().collect())
+            else {
                 unreachable!()
             };
-            Rc::new(Univ::new(list))
+            Rc::new(Univ::new(list.to_vec()))
         };
         // every field of either side, each typed to hold both sides' values
         let fields = |a: &[(String, Ty)], b: &[(String, Ty)]| -> Option<Vec<(String, Ty)>> {
             let mut out: Vec<(String, Ty)> = a.to_vec();
             for (n, t) in b {
                 match out.iter_mut().find(|(m, _)| m == n) {
-                    Some((_, s)) => *s = s.union(t)?,
+                    Some((_, s)) => *s = s.union(order, t)?,
                     None => out.push((n.clone(), t.clone())),
                 }
             }
-            crate::cv::sort_fields(&mut out);
+            order.sort_fields(&mut out);
             Some(out)
         };
         let var = |shapes: Rc<Univ>, fields: Vec<(String, Ty)>| {
@@ -662,7 +817,7 @@ impl Ty {
                     elem: y, cap: d, ..
                 },
             ) => Ty::Sparse {
-                elem: Box::new(x.union(y)?),
+                elem: Box::new(x.union(order, y)?),
                 cap: c.zip(*d).map(|(c, d)| c.max(d)),
             },
             (Ty::Fun(x), Ty::Fun(y))
@@ -671,7 +826,7 @@ impl Ty {
                 Ty::Fun(
                     x.iter()
                         .zip(y)
-                        .map(|((k, s), (_, t))| Some((k.clone(), s.union(t)?)))
+                        .map(|((k, s), (_, t))| Some((k.clone(), s.union(order, t)?)))
                         .collect::<Option<_>>()?,
                 )
             }
@@ -683,7 +838,7 @@ impl Ty {
                     elem: y, cap: d, ..
                 },
             ) => Ty::Seq {
-                elem: Box::new(x.union(y)?),
+                elem: Box::new(x.union(order, y)?),
                 cap: c.zip(*d).map(|(c, d)| c.max(d)),
                 cap_c: false,
             },
@@ -758,9 +913,11 @@ impl Ty {
     /// gets `slack` bits of room below it as well. One Next also gives values of other kinds
     /// becomes an enum of all of them, unless `promote` keeps it an integer
     pub fn infer(
+        order: &crate::stage::TlcOrder,
+        nullable: &Cell<Nullable>,
         path: &str,
-        vals: &[CV],
-        extra: &BTreeMap<String, BTreeSet<CV>>,
+        vals: &[Value],
+        extra: &BTreeMap<String, BTreeSet<Value>>,
         slack: Option<u32>,
         promote: &mut Promotion,
     ) -> R<Ty> {
@@ -777,13 +934,13 @@ impl Ty {
         // range widens the universe past it, and a universe that creeps on past it from its
         // own members, as arithmetic such as a token's `q + counter` stored into a bag's keys
         // does each round the keys widen, is held to it, so it settles (see
-        // `stage::PAST_ROOM`)
+        // `ctx::Feedback::past_room`)
         let held = promote.held.clone();
-        let room = |t: &str, init: &[CV]| {
+        let room = |t: &str, init: &[Value]| {
             let span = (1i64 << slack.unwrap_or(crate::DEFAULT_INT_BITS)) - 1;
             let (lo, hi) = init
                 .iter()
-                .filter_map(CV::int_extent)
+                .filter_map(Value::int_extent)
                 .fold((0, 0), |(l, h), (m, k)| (l.min(m), h.max(k)));
             IntRoom {
                 span: (lo - span, hi + span),
@@ -791,16 +948,16 @@ impl Ty {
                 open: !held.contains(t),
             }
         };
-        let atoms = |t: &str, xs: Vec<CV>| {
+        let atoms = |t: &str, xs: Vec<Value>| {
             let r = room(t, &xs);
-            let mut all: Vec<CV> = xs.into_iter().chain(more(t)).collect();
+            let mut all: Vec<Value> = xs.into_iter().chain(more(t)).collect();
             all.sort();
             all.dedup();
             Ty::Enum(Rc::new(Univ::roomed(all, t.to_string(), r)))
         };
         // a tuple of another length or a record with other fields that Next stores types the
         // path as Init's values would if Init gave it too: a sequence or an enum of records
-        let shaped: Vec<CV>;
+        let shaped: Vec<Value>;
         let vals = match more(&crate::stage::shape_tag(path)) {
             stored if stored.is_empty() => vals,
             stored => {
@@ -814,16 +971,17 @@ impl Ty {
         let needs_map = extra.contains_key(&format!("{path}{MAP_TAG}"))
             && !promote.stay.contains(&Widening::Map(path.into()))
             && vals.iter().any(|v| match v {
-                CV::Tup(xs) => !xs.is_empty(),
-                CV::Fun(kv) => !kv.is_empty(),
+                Value::Seq(xs, _) => !xs.is_empty(),
+                Value::Fun(kv, _) => !kv.is_empty(),
+                Value::Rec(fs, _) => !fs.is_empty(),
                 _ => false,
             });
         let Some(first) = vals.first() else {
             return Err(format!("{path}: Init gives it no value").into());
         };
-        if matches!(first, CV::Fun(_) | CV::Tup(_))
+        if matches!(first, Value::Fun(_, _) | Value::Seq(_, _))
             && !promote.stay.contains(&Widening::Enum(path.into()))
-            && more(path).iter().any(|v| v.graph().is_none())
+            && more(path).iter().any(|v| v.stage_graph().is_none())
         {
             // Next stores a value that is no function, such as `NULL`, where Init gives
             // functions: an enum of every value, which widens like any other
@@ -831,9 +989,9 @@ impl Ty {
             return Ok(atoms(path, vals.to_vec()));
         }
         Ok(match first {
-            CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
+            Value::Int(_) if vals.iter().all(|v| matches!(v, Value::Int(_))) => {
                 let stored = more(path);
-                if !promote.stay.contains(&Widening::Enum(path.into())) && stored.iter().any(|v| !matches!(v, CV::Int(_))) {
+                if !promote.stay.contains(&Widening::Enum(path.into())) && stored.iter().any(|v| !matches!(v, Value::Int(_))) {
                     // Next stores values of other kinds too, such as a string standing for
                     // no value: an enum of every value, which widens like any other
                     promote.made.insert(Widening::Enum(path.into()));
@@ -855,25 +1013,25 @@ impl Ty {
                     Ty::Int { lo: Some(m), hi: None, lo_e: e.clone(), hi_e: e }
                 }
             }
-            CV::Bool(_) if vals.iter().all(|v| matches!(v, CV::Bool(_))) => Ty::Bool,
-            CV::Set(_) if vals.iter().all(|v| matches!(v, CV::Set(_))) => {
+            Value::Bool(_) if vals.iter().all(|v| matches!(v, Value::Bool(_))) => Ty::Bool,
+            Value::Set(_) if vals.iter().all(|v| matches!(v, Value::Set(_))) => {
                 let t = format!("{path}{{}}");
-                let init: Vec<CV> = vals.iter().flat_map(|v| v.elems().unwrap()).collect();
+                let init: Vec<Value> = vals.iter().flat_map(|v| v.elems().unwrap()).collect();
                 let r = room(&t, &init);
-                let mut all: Vec<CV> = init.into_iter().chain(more(&t)).collect();
+                let mut all: Vec<Value> = init.into_iter().chain(more(&t)).collect();
                 all.sort();
                 all.dedup();
                 Ty::Set(Rc::new(Univ::roomed(all, t, r)))
             }
             // records of one shape; a record of other fields Next stores, filed under the
             // record's path, makes it an enum of the records stored, as one Init gives does
-            CV::Rec(fs)
-                if vals.iter().chain(&more(path)).all(|v| matches!(v, CV::Rec(g) if g.iter().map(|x| &x.0).eq(fs.iter().map(|x| &x.0)))) =>
+            Value::Rec(fs, _)
+                if !needs_map && vals.iter().chain(&more(path)).all(|v| matches!(v, Value::Rec(g, _) if g.iter().map(|x| &x.0).eq(fs.iter().map(|x| &x.0)))) =>
             {
                 let mut out = Vec::new();
                 for (i, (n, _)) in fs.iter().enumerate() {
-                    let col: Vec<CV> = vals.iter().map(|v| if let CV::Rec(g) = v { g[i].1.clone() } else { unreachable!() }).collect();
-                    out.push((n.clone(), Ty::infer(&format!("{path}.{n}"), &col, extra, slack, promote)?));
+                    let col: Vec<Value> = vals.iter().map(|v| if let Value::Rec(g, _) = v { g[i].1.clone() } else { unreachable!() }).collect();
+                    out.push((n.to_string(), Ty::infer(order, nullable, &format!("{path}.{n}"), &col, extra, slack, promote)?));
                 }
                 Ty::Rec(out)
             }
@@ -881,13 +1039,13 @@ impl Ty {
             // which Next stores a sequence of a length known only at run time is a sequence;
             // its elements' type widens from what Next appends, and its length is bounded by
             // an invariant or CONSTRAINT, or else by what one word holds
-            CV::Tup(_)
-                if !needs_map && vals.iter().all(|v| matches!(v, CV::Tup(_)))
-                    && (vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals)))
+            Value::Seq(_, _)
+                if !needs_map && vals.iter().all(|v| matches!(v, Value::Seq(_, _)))
+                    && (vals.iter().any(|v| !matches!(v, Value::Seq(x, _) if !x.is_empty() && x.len() == first_len(vals)))
                         || !more(&format!("{path}{SEQ_TAG}")).is_empty()) =>
             {
                 let t = format!("{path}[_]");
-                let elems: Vec<CV> = vals.iter().flat_map(|v| if let CV::Tup(x) = v { x.clone() } else { unreachable!() }).collect();
+                let elems: Vec<Value> = vals.iter().flat_map(|v| if let Value::Seq(x, _) = v { x.clone() } else { unreachable!() }).collect();
                 // with no element in Init, the records Next stores type the elements, as a
                 // record in Init would; other values, sets included, widen an enum of exactly
                 // those values, so a constant set takes one member's bits rather than a bit
@@ -900,27 +1058,27 @@ impl Ty {
                     let mut keys = keys;
                     keys.sort();
                     keys.dedup();
-                    let val = Ty::infer(&t, &stored, extra, slack, promote)?;
+                    let val = Ty::infer(order, nullable, &t, &stored, extra, slack, promote)?;
                     let dom = format!("{path}[dom]");
                     let r = room(&dom, &[]);
                     return Ok(Ty::Map { keys: Rc::new(Univ::roomed(keys, dom, r)), val: Box::new(val) });
                 }
                 let elem = if !elems.is_empty() {
-                    Ty::infer(&t, &elems, extra, slack, promote)?
-                } else if stored.iter().any(|v| matches!(v, CV::Rec(_))) {
-                    Ty::infer(&t, &stored, extra, slack, promote)?
+                    Ty::infer(order, nullable, &t, &elems, extra, slack, promote)?
+                } else if stored.iter().any(|v| matches!(v, Value::Rec(_, _))) {
+                    Ty::infer(order, nullable, &t, &stored, extra, slack, promote)?
                 } else {
                     atoms(&t, vec![])
                 };
                 Ty::Seq { elem: Box::new(elem), cap: None, cap_c: false }
             }
-            CV::Fun(_) | CV::Tup(_) => {
+            Value::Fun(_, _) | Value::Seq(_, _) | Value::Rec(_, _) if needs_map || !matches!(first, Value::Rec(_, _)) => {
                 // a function (or 1..n tuple) with the same domain in every initial state; all
                 // its values share one inferred type, so a value any key gets widens them all
-                let graphs: Vec<Vec<(CV, CV)>> = vals.iter().map(|v| v.graph().ok_or_else(|| format!("{path}: mixed initial values").into())).collect::<R<_>>()?;
-                let dom: Vec<CV> = graphs[0].iter().map(|(k, _)| k.clone()).collect();
+                let graphs: Vec<Vec<(Value, Value)>> = vals.iter().map(|v| v.stage_graph().ok_or_else(|| format!("{path}: mixed initial values").into())).collect::<R<_>>()?;
+                let dom: Vec<Value> = graphs[0].iter().map(|(k, _)| k.clone()).collect();
                 let varying = graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter()));
-                if needs_map && (!varying || vals.iter().all(|v| matches!(v, CV::Tup(_)))) {
+                if needs_map && (!varying || vals.iter().all(|v| matches!(v, Value::Seq(_, _) | Value::Rec(_, _)))) {
                     promote.made.insert(Widening::Map(path.into()));
                 }
                 if needs_map || varying {
@@ -928,31 +1086,31 @@ impl Ty {
                     // sequence's do: a map over every key Init gives, widened by the keys Next
                     // stores, its values sharing one inferred type
                     let t = format!("{path}[dom]");
-                    let init: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(k, _)| k.clone())).collect();
+                    let init: Vec<Value> = graphs.iter().flat_map(|g| g.iter().map(|(k, _)| k.clone())).collect();
                     let r = room(&t, &init);
-                    let mut keys: Vec<CV> = init.into_iter().chain(more(&t)).collect();
+                    let mut keys: Vec<Value> = init.into_iter().chain(more(&t)).collect();
                     keys.sort();
                     keys.dedup();
-                    let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
+                    let col: Vec<Value> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
                     if col.is_empty() {
                         return Err(format!("{path}: Init gives only empty functions; give it a TypeOK conjunct").into());
                     }
-                    let val = Ty::infer(&format!("{path}[_]"), &col, extra, slack, promote)?;
+                    let val = Ty::infer(order, nullable, &format!("{path}[_]"), &col, extra, slack, promote)?;
                     return Ok(Ty::Map { keys: Rc::new(Univ::roomed(keys, t, r)), val: Box::new(val) });
                 }
                 if dom.is_empty() {
                     return Err(format!("{path}: Init gives an empty function or sequence; give it a TypeOK conjunct").into());
                 }
-                let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
-                let t = Ty::infer(&format!("{path}[_]"), &col, extra, slack, promote)?;
+                let col: Vec<Value> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
+                let t = Ty::infer(order, nullable, &format!("{path}[_]"), &col, extra, slack, promote)?;
                 Ty::Fun(dom.into_iter().map(|k| (k, t.clone())).collect())
             }
-            CV::Sym(_) => return Err(format!("{path}: Init gives it a set with no finite listing").into()),
-            _ if vals.iter().all(|v| !matches!(v, CV::Int(_) | CV::Bool(_) | CV::Set(_) | CV::Fun(_) | CV::Tup(_) | CV::Sym(_))) => {
-                let mut all: Vec<CV> = vals.iter().cloned().chain(more(path)).collect();
+            Value::Lazy(_) => return Err(format!("{path}: Init gives it a set with no finite listing").into()),
+            _ if vals.iter().all(|v| !matches!(v, Value::Int(_) | Value::Bool(_) | Value::Set(_) | Value::Fun(_, _) | Value::Seq(_, _) | Value::Lazy(_))) => {
+                let mut all: Vec<Value> = vals.iter().cloned().chain(more(path)).collect();
                 all.sort();
                 all.dedup();
-                match Ty::variant(path, &all, extra, slack, promote)? {
+                match Ty::variant(order, nullable, path, &all, extra, slack, promote)? {
                     Some(t) => t,
                     None => atoms(path, vals.to_vec()),
                 }
@@ -993,30 +1151,35 @@ impl Ty {
     /// the model values and the records' field sets, and each field is typed from the values
     /// the records give it, an integer with room past them as Init's values get. None for any
     /// other values, which stay an enum, as do these after a generation with variant records
-    /// failed ([`NULLABLE_RECORDS`])
+    /// failed ([`Nullable`])
     fn variant(
+        order: &crate::stage::TlcOrder,
+        nullable: &Cell<Nullable>,
         path: &str,
-        all: &[CV],
-        extra: &BTreeMap<String, BTreeSet<CV>>,
+        all: &[Value],
+        extra: &BTreeMap<String, BTreeSet<Value>>,
         slack: Option<u32>,
         promote: &mut Promotion,
     ) -> R<Option<Ty>> {
-        let untyped = |x: &CV| matches!(x, CV::Model(m) if crate::cv::model_type(m).is_none());
+        let untyped =
+            |x: &Value| matches!(x, Value::Model(m) if crate::univ::model_type(m).is_none());
         if all.len() <= MAX_SEQ_ENUM
-            || !all.iter().any(|x| matches!(x, CV::Rec(_)))
+            || !all.iter().any(|x| matches!(x, Value::Rec(_, _)))
             || !all.iter().any(untyped)
-            || !all.iter().all(|x| matches!(x, CV::Rec(_)) || untyped(x))
-            || NULLABLE_RECORDS.get() == Nullable::Enum
+            || !all
+                .iter()
+                .all(|x| matches!(x, Value::Rec(_, _)) || untyped(x))
+            || nullable.get() == Nullable::Enum
         {
             return Ok(None);
         }
         let mut shapes = Vec::new();
-        let mut names: Vec<&String> = Vec::new();
+        let mut names: Vec<&warpspec_tlc_value::Atom> = Vec::new();
         for x in all {
             match x {
-                CV::Rec(fs) => {
-                    shapes.push(CV::set(
-                        fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
+                Value::Rec(fs, _) => {
+                    shapes.push(Value::stage_listed(
+                        fs.iter().map(|(n, _)| Value::Str(n.clone())).collect(),
                     ));
                     names.extend(fs.iter().map(|(n, _)| n));
                 }
@@ -1024,24 +1187,24 @@ impl Ty {
             }
         }
         // the fields in the order every record keeps them
-        names.sort_by(|a, b| crate::cv::name_cmp(a, b));
+        names.sort_by(|a, b| order.cmp_names(a, b));
         names.dedup();
         shapes.sort();
         shapes.dedup();
         let bits = slack.unwrap_or(crate::DEFAULT_INT_BITS);
         let mut fields = Vec::new();
         for n in names {
-            let col: Vec<CV> = all
+            let col: Vec<Value> = all
                 .iter()
                 .filter_map(|x| match x {
-                    CV::Rec(fs) => fs.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone()),
+                    Value::Rec(fs, _) => fs.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone()),
                     _ => None,
                 })
                 .collect();
             let fpath = format!("{path}.{n}");
             // a field whose values have no one type, such as integers and Booleans, leaves
             // the records an enum
-            let Ok(mut t) = Ty::infer(&fpath, &col, extra, slack, promote) else {
+            let Ok(mut t) = Ty::infer(order, nullable, &fpath, &col, extra, slack, promote) else {
                 return Ok(None);
             };
             t.fit_init(
@@ -1050,9 +1213,9 @@ impl Ty {
                 &col.iter().collect::<Vec<_>>(),
                 &mut Vec::new(),
             );
-            fields.push((n.clone(), t));
+            fields.push((n.to_string(), t));
         }
-        NULLABLE_RECORDS.set(Nullable::Used);
+        nullable.set(Nullable::Used);
         Ok(Some(Ty::Var {
             shapes: Rc::new(Univ::tagged(shapes, path.to_string())),
             fields,
@@ -1196,7 +1359,7 @@ impl Ty {
     /// invariant, which TLC reports. An integer bound the type leaves open, which `close`
     /// would place a fixed span from the other bound or from zero, is moved past the extreme
     /// value Init gives that leaf when that value would not fit, keeping the same span beyond it
-    pub fn fit_init(&mut self, slack: u32, path: &str, vals: &[&CV], notes: &mut Vec<String>) {
+    pub fn fit_init(&mut self, slack: u32, path: &str, vals: &[&Value], notes: &mut Vec<String>) {
         if vals.is_empty() || !self.fits_from_init() {
             return;
         }
@@ -1253,18 +1416,19 @@ impl Ty {
             }
             Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
                 for (n, t) in fs {
-                    let sub: Vec<CV> = vals.iter().filter_map(|v| v.field(n).ok()).collect();
+                    let sub: Vec<Value> = vals.iter().filter_map(|v| v.field_of(n)).collect();
                     t.fit_init(slack, &format!("{path}.{n}"), &refs(&sub), notes);
                 }
             }
             Ty::Fun(kv) => {
                 for (k, t) in kv {
-                    let sub: Vec<CV> = vals.iter().filter_map(|v| v.apply(k).ok()).collect();
+                    let sub: Vec<Value> = vals.iter().filter_map(|v| v.image_of(k)).collect();
                     t.fit_init(slack, &format!("{path}[{k}]"), &refs(&sub), notes);
                 }
             }
             Ty::Seq { elem, cap, cap_c } => {
-                let graphs: Vec<Vec<(CV, CV)>> = vals.iter().filter_map(|v| v.graph()).collect();
+                let graphs: Vec<Vec<(Value, Value)>> =
+                    vals.iter().filter_map(|v| v.stage_graph()).collect();
                 // a length bound no CONSTRAINT gave is an invariant's or TypeOK's, so a longer
                 // initial sequence violates it
                 if let (Some(c), Some(n), false) = (*cap, graphs.iter().map(Vec::len).max(), *cap_c)
@@ -1273,13 +1437,13 @@ impl Ty {
                     notes.push(format!("{path}: an initial sequence of length {n} is past the invariant's length bound {c}; encoded up to it so the violation is checked"));
                     *cap = Some(n);
                 }
-                let sub: Vec<CV> = graphs.into_iter().flatten().map(|(_, x)| x).collect();
+                let sub: Vec<Value> = graphs.into_iter().flatten().map(|(_, x)| x).collect();
                 elem.fit_init(slack, &format!("{path}[_]"), &refs(&sub), notes);
             }
             Ty::Map { val, .. } => {
-                let sub: Vec<CV> = vals
+                let sub: Vec<Value> = vals
                     .iter()
-                    .filter_map(|v| v.graph())
+                    .filter_map(|v| v.stage_graph())
                     .flatten()
                     .map(|(_, x)| x)
                     .collect();
@@ -1288,25 +1452,25 @@ impl Ty {
             // an invariant's set of values, or of members, that leaves out an initial value:
             // the universe takes it in so the initial state is encoded and its violation checked
             Ty::Enum(u) => {
-                let out: Vec<CV> = vals
+                let out: Vec<Value> = vals
                     .iter()
-                    .filter(|v| !u.idx.contains_key(**v))
+                    .filter(|v| !u.lists(v))
                     .map(|v| (*v).clone())
                     .collect();
                 widen_univ(u, out, path, "value", notes);
             }
             Ty::Set(u) => {
-                let out: Vec<CV> = vals
+                let out: Vec<Value> = vals
                     .iter()
                     .filter_map(|v| v.elems().ok())
                     .flatten()
-                    .filter(|x| !u.idx.contains_key(x))
+                    .filter(|x| !u.lists(x))
                     .collect();
                 widen_univ(u, out, path, "member", notes);
             }
             // a member's open integer side, as a scalar's, moves out to Init's members
             Ty::Sparse { elem, .. } => {
-                let sub: Vec<CV> = vals
+                let sub: Vec<Value> = vals
                     .iter()
                     .filter_map(|v| v.elems().ok())
                     .flatten()
@@ -1546,10 +1710,10 @@ impl Ty {
 
     /// Turns every bitset over a universe wider than `MAX_SET_BITS` into a sparse set of its
     /// members, typed by `elem_of`
-    pub fn sparsify(&mut self, path: &str) -> R<()> {
+    pub fn sparsify(&mut self, order: &crate::stage::TlcOrder, path: &str) -> R<()> {
         match self {
             Ty::Set(u) if u.len() > MAX_SET_BITS => {
-                let elem = Ty::elem_of(&u.list).map_err(|m| {
+                let elem = Ty::elem_of(order, &u.list).map_err(|m| {
                     format!(
                         "{path}: a set over {} values is too wide for a bitset (limit {MAX_SET_BITS}), and its members have no packed type for a sparse set: {m}",
                         u.len()
@@ -1563,10 +1727,10 @@ impl Ty {
             }
             Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs
                 .iter_mut()
-                .try_for_each(|(n, t)| t.sparsify(&format!("{path}.{n}"))),
+                .try_for_each(|(n, t)| t.sparsify(order, &format!("{path}.{n}"))),
             Ty::Fun(kv) => kv
                 .iter_mut()
-                .try_for_each(|(k, t)| t.sparsify(&format!("{path}[{k}]"))),
+                .try_for_each(|(k, t)| t.sparsify(order, &format!("{path}[{k}]"))),
             _ => Ok(()),
         }
     }
@@ -1574,68 +1738,70 @@ impl Ty {
     /// A packed type holding every value of a universe, whose order keys follow value order:
     /// integers, Booleans and enums, records with one field set, and tuples of one length,
     /// each built from those
-    pub fn elem_of(list: &[CV]) -> R<Ty> {
-        Self::member_type(list, MemberUse::SparseKey)
+    pub fn elem_of(order: &crate::stage::TlcOrder, list: &[Value]) -> R<Ty> {
+        Self::member_type(order, list, MemberUse::SparseKey)
     }
 
     /// The type for decoding packed set members by position, including fixed-domain functions
-    pub(crate) fn quant_member_type(list: &[CV]) -> R<Ty> {
-        Self::member_type(list, MemberUse::Quantifier)
+    pub(crate) fn quant_member_type(order: &crate::stage::TlcOrder, list: &[Value]) -> R<Ty> {
+        Self::member_type(order, list, MemberUse::Quantifier)
     }
 
-    fn member_type(list: &[CV], usage: MemberUse) -> R<Ty> {
+    fn member_type(order: &crate::stage::TlcOrder, list: &[Value], usage: MemberUse) -> R<Ty> {
         let Some(first) = list.first() else {
             return Err("an empty universe".into());
         };
-        let column = |f: &dyn Fn(&CV) -> Option<CV>| -> R<Ty> {
-            let vals: Option<Vec<CV>> = list.iter().map(f).collect();
+        let column = |f: &dyn Fn(&Value) -> Option<Value>| -> R<Ty> {
+            let vals: Option<Vec<Value>> = list.iter().map(f).collect();
             let vals = vals.ok_or("members of different shapes")?;
-            let CV::Set(vals) = CV::listed(vals) else {
+            let Value::Set(vals) = Value::stage_listed(vals) else {
                 unreachable!()
             };
-            Self::member_type(&vals, usage)
+            Self::member_type(order, &vals, usage)
         };
         let t = match first {
-            CV::Int(_) if list.iter().all(|x| matches!(x, CV::Int(_))) => {
+            Value::Int(_) if list.iter().all(|x| matches!(x, Value::Int(_))) => {
                 let lo = list.iter().map(|x| x.as_int().unwrap()).min().unwrap();
                 let hi = list.iter().map(|x| x.as_int().unwrap()).max().unwrap();
                 Ty::int_range(lo, hi)
             }
-            CV::Bool(_) if list.iter().all(|x| matches!(x, CV::Bool(_))) => Ty::Bool,
-            CV::Rec(_) if list.iter().all(|x| matches!(x, CV::Rec(_))) => {
+            Value::Bool(_) if list.iter().all(|x| matches!(x, Value::Bool(_))) => Ty::Bool,
+            Value::Rec(_, _) if list.iter().all(|x| matches!(x, Value::Rec(_, _))) => {
                 // records of several field sets: each set's records typed alone, joined
-                let mut groups: Vec<(Vec<String>, Vec<CV>)> = Vec::new();
+                let mut groups: Vec<(Vec<String>, Vec<Value>)> = Vec::new();
                 for x in list {
-                    let CV::Rec(fs) = x else { unreachable!() };
-                    let names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+                    let Value::Rec(fs, _) = x else { unreachable!() };
+                    let names: Vec<String> = fs.iter().map(|(n, _)| n.to_string()).collect();
                     match groups.iter_mut().find(|(m, _)| *m == names) {
                         Some((_, xs)) => xs.push(x.clone()),
                         None => groups.push((names, vec![x.clone()])),
                     }
                 }
                 if groups.len() == 1 {
-                    Self::rec_of(list, usage)?
+                    Self::rec_of(order, list, usage)?
                 } else {
                     let mut acc: Option<Ty> = None;
                     for (_, xs) in groups {
-                        let CV::Set(xs) = CV::listed(xs) else {
+                        let Value::Set(xs) = Value::stage_listed(xs) else {
                             unreachable!()
                         };
-                        let t = Self::rec_of(&xs, usage)?;
+                        let t = Self::rec_of(order, &xs, usage)?;
                         acc = Some(match acc {
                             None => t,
-                            Some(a) => a.union(&t).ok_or("records whose fields' types differ")?,
+                            Some(a) => a
+                                .union(order, &t)
+                                .ok_or("records whose fields' types differ")?,
                         });
                     }
                     acc.unwrap()
                 }
             }
             // the cursor follows the universe in TLC order, independent of the function code
-            CV::Fun(first) if matches!(usage, MemberUse::Quantifier) && !first.is_empty() => {
+            Value::Fun(first, _) if matches!(usage, MemberUse::Quantifier) && !first.is_empty() => {
                 let mut out = Vec::new();
                 for (i, (key, _)) in first.iter().enumerate() {
                     let t = column(&|x| match x {
-                        CV::Fun(kv) if kv.len() == first.len() && kv[i].0 == *key => {
+                        Value::Fun(kv, _) if kv.len() == first.len() && kv[i].0 == *key => {
                             Some(kv[i].1.clone())
                         }
                         _ => None,
@@ -1644,32 +1810,34 @@ impl Ty {
                 }
                 Ty::Fun(out)
             }
-            CV::Tup(t0) if !t0.is_empty() => {
+            Value::Seq(t0, _) if !t0.is_empty() => {
                 let mut out = Vec::new();
                 for i in 0..t0.len() {
                     let t = column(&|x| match x {
-                        CV::Tup(t) if t.len() == t0.len() => Some(t[i].clone()),
+                        Value::Seq(t, _) if t.len() == t0.len() => Some(t[i].clone()),
                         _ => None,
                     })?;
-                    out.push((CV::Int(i as i64 + 1), t));
+                    out.push((Value::Int(i as i64 + 1), t));
                 }
                 Ty::Fun(out)
             }
-            CV::Str(_) | CV::Model(_)
-                if list.iter().all(|x| matches!(x, CV::Str(_) | CV::Model(_))) =>
+            Value::Str(_) | Value::Model(_)
+                if list
+                    .iter()
+                    .all(|x| matches!(x, Value::Str(_) | Value::Model(_))) =>
             {
                 Ty::Enum(Rc::new(Univ::new(list.to_vec())))
             }
             // sets as bitsets over every member any of them holds
-            CV::Set(_) if list.iter().all(|x| matches!(x, CV::Set(_))) => {
+            Value::Set(_) if list.iter().all(|x| matches!(x, Value::Set(_))) => {
                 let mut all = Vec::new();
                 for x in list {
                     all.extend(x.elems()?);
                 }
-                let CV::Set(all) = CV::listed(all) else {
+                let Value::Set(all) = Value::stage_listed(all) else {
                     unreachable!()
                 };
-                Ty::Set(Rc::new(Univ::new(all)))
+                Ty::Set(Rc::new(Univ::new(all.to_vec())))
             }
             _ => return Err(format!("{first} and its kind of members").into()),
         };
@@ -1678,29 +1846,29 @@ impl Ty {
     }
 
     /// The record type holding every record of `list`, which share one field set
-    fn rec_of(list: &[CV], usage: MemberUse) -> R<Ty> {
-        let Some(CV::Rec(f0)) = list.first() else {
+    fn rec_of(order: &crate::stage::TlcOrder, list: &[Value], usage: MemberUse) -> R<Ty> {
+        let Some(Value::Rec(f0, _)) = list.first() else {
             unreachable!()
         };
-        let column = |f: &dyn Fn(&CV) -> Option<CV>| -> R<Ty> {
-            let vals: Option<Vec<CV>> = list.iter().map(f).collect();
+        let column = |f: &dyn Fn(&Value) -> Option<Value>| -> R<Ty> {
+            let vals: Option<Vec<Value>> = list.iter().map(f).collect();
             let vals = vals.ok_or("members of different shapes")?;
-            let CV::Set(vals) = CV::listed(vals) else {
+            let Value::Set(vals) = Value::stage_listed(vals) else {
                 unreachable!()
             };
-            Self::member_type(&vals, usage)
+            Self::member_type(order, &vals, usage)
         };
         let mut out = Vec::new();
         for (n, _) in f0 {
             let t = column(&|x| match x {
-                CV::Rec(fs) if fs.len() == f0.len() => {
+                Value::Rec(fs, _) if fs.len() == f0.len() => {
                     fs.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone())
                 }
                 _ => None,
             })?;
-            out.push((n.clone(), t));
+            out.push((n.to_string(), t));
         }
-        crate::cv::sort_fields(&mut out);
+        order.sort_fields(&mut out);
         Ok(Ty::Rec(out))
     }
 
@@ -1728,9 +1896,9 @@ impl Ty {
                 }
                 Ty::Rec(_) | Ty::Fun(_) | Ty::Var { .. } => {
                     let mut off = base;
-                    let kids: Vec<(CV, &Ty)> = match t {
-                        Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
-                        Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
+                    let kids: Vec<(Option<&Value>, &Ty)> = match t {
+                        Ty::Rec(fs) => fs.iter().map(|(_, t)| (None, t)).collect(),
+                        Ty::Fun(kv) => kv.iter().map(|(k, t)| (Some(k), t)).collect(),
                         // the field set's index first, as records of fewer fields and then
                         // of lesser field names come first, then the fields; two records of
                         // one field set lack the same fields, which are zero in both
@@ -1740,10 +1908,7 @@ impl Ty {
                                 out.push(KeySeg::Bits { off, w });
                             }
                             off += w;
-                            fields
-                                .iter()
-                                .map(|(n, t)| (CV::Str(n.clone()), t))
-                                .collect()
+                            fields.iter().map(|(_, t)| (None, t)).collect()
                         }
                         _ => unreachable!(),
                     };
@@ -1824,7 +1989,7 @@ impl KeySeg {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    Key(CV),
+    Key(Value),
     Field(String),
 }
 
@@ -1850,7 +2015,7 @@ pub enum Lay {
     /// a sparse set (`Ty::Sparse`): its member count, then one leaf per member slot
     Sparse(Rc<Ty>, Pos, Vec<Pos>),
     Rec(Vec<(String, Lay)>),
-    Fun(Vec<(CV, Lay)>),
+    Fun(Vec<(Value, Lay)>),
     /// a map's domain as bitset chunks over `keys`, then each key's value in one leaf of
     /// type `val`, zero where the key is outside the domain
     Map {
@@ -2206,7 +2371,7 @@ pub struct Promotion {
     pub stay: BTreeSet<Widening>,
     /// Changes made in this pass
     pub made: BTreeSet<Widening>,
-    /// Inferred universes, by tag, held to the integer room Init gives them (see `cv::IntRoom`)
+    /// Inferred universes, by tag, held to the integer room Init gives them (see `univ::IntRoom`)
     pub held: BTreeSet<String>,
 }
 
@@ -2226,7 +2391,7 @@ fn tlc_side(far: i64, from: i64) -> i64 {
 /// Takes the initial `out` values (or set members, as `what` says) outside the declared
 /// universe `u` into it, so an initial state outside an invariant's set is encoded and the
 /// violation TLC reports is checked. An inferred universe holds Init's values already
-fn widen_univ(u: &mut Rc<Univ>, out: Vec<CV>, path: &str, what: &str, notes: &mut Vec<String>) {
+fn widen_univ(u: &mut Rc<Univ>, out: Vec<Value>, path: &str, what: &str, notes: &mut Vec<String>) {
     let Some(first) = out.first() else { return };
     if u.tag.is_some() {
         return;
@@ -2239,6 +2404,6 @@ fn widen_univ(u: &mut Rc<Univ>, out: Vec<CV>, path: &str, what: &str, notes: &mu
     *u = Rc::new(Univ::new(list));
 }
 
-fn refs(xs: &[CV]) -> Vec<&CV> {
+fn refs(xs: &[Value]) -> Vec<&Value> {
     xs.iter().collect()
 }

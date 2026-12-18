@@ -19,25 +19,28 @@
 //! [`InternArena::export_arena`] and [`InternArena::import_arena`] checkpoint an arena
 //! under the same handles
 //!
-//! The operators (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]), and have
+//! The arena stores the canonical values of `warpspec-value`, which owns TLC's order,
+//! equality, printing and operators for both its owned trees and this arena. The operators
+//! (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]), and have
 //! C counterparts in [`ffi`] for models compiled to C or by Cranelift. [`gm`] is the runtime
-//! that models `warpspec-gen` generates call for state variables holding interned values
+//! that models `warpspec-gen` generates call for state variables holding interned values, and
+//! [`compiled::CompiledArena`] the arena every compiled backend's arena calls reach
 
 mod arena;
+mod canon;
+pub mod compiled;
 mod error;
 pub mod ffi;
-mod fmt;
 pub mod gm;
-mod ops;
-mod order;
 mod snapshot;
 mod symmetry;
 mod table;
 mod value;
 
-pub use arena::{ArenaConfig, InternArena, MAX_SUBSET_BASE, NameOrder};
-pub use error::{Rt, RtError, RtStatus};
-pub use fmt::{is_name, str_lit, write_str_lit};
+pub use arena::{ArenaConfig, InternArena, NameOrder};
+pub use error::{Rt, RtError, RtStatus, Unanswered};
 pub use snapshot::{Name, Snapshot, SnapshotError};
 pub use symmetry::{Perm, Permuter};
 pub use value::{ArenaVal, DynVal, Handle, ModelId, StrId};
+pub use warpspec_value::canon::{Decline, OpFault, ResourceStop};
+pub use warpspec_value::{MAX_SUBSET_BASE, is_name, str_lit, write_str_lit};

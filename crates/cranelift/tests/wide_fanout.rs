@@ -7,12 +7,12 @@ use warpspec_cranelift::{CompiledModel, StateBuf};
 /// More than the 64 states a fresh buffer holds, so the code grows it twice
 const FANOUT: u64 = 200;
 
-fn fanout() -> warpspec_lir::ir::Module {
+fn fanout() -> warpspec_lir::VerifiedModule {
     use warpspec_lir::{
         build::{ModuleBuilder, StagedVal as V},
         ir::{Int, Pass, Ty},
     };
-    let mut m = warpspec_gen::fixtures::width(1);
+    let mut m = warpspec_gen::fixtures::width(1).into_module();
     let mut b = ModuleBuilder::new();
     b.set_init(1, vec![0], 1);
     b.func("successors", Ty::Int(Int::U32), true, |f| {
@@ -29,7 +29,7 @@ fn fanout() -> warpspec_lir::ir::Module {
     .unwrap();
     *m.funcs.iter_mut().find(|f| f.name == "successors").unwrap() =
         b.finish().unwrap().funcs.remove(0);
-    m
+    warpspec_lir::verify(m).expect("a well-formed module")
 }
 
 /// The states in `buf`, as their one word

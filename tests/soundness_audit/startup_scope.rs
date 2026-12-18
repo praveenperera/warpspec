@@ -969,3 +969,77 @@ Post == PrintT(<<P, Q, TLCGet("generated")>>)
         );
     }
 }
+
+/// Init interns z1 and Next interns a1. Neither rank was known at startup.
+/// TLC prints z1 first on both a complete search and a single simulated trace
+#[test]
+fn search_strings_do_not_acquire_startup_ranks_in_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "Order",
+        r#"---- MODULE Order ----
+EXTENDS Naturals, Sequences, SequencesExt, TLC
+VARIABLE x
+Init == x = "z" \o "1"
+Next == x' = "a" \o "1"
+Post == PrintT(<<TLCGet("diameter"), SetToSeq({"a" \o "1", "z" \o "1"})>>)
+====
+"#,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    );
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for simulate in [false, true] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "1",
+                "--json",
+            ];
+            if simulate {
+                args.extend([
+                    "--simulate",
+                    "--num-traces",
+                    "1",
+                    "--depth",
+                    "3",
+                    "--seed",
+                    "1",
+                ]);
+            }
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("{b} simulate={simulate}");
+            // On BFS, the interpreter and cold tier-0 run Post inside the search session that
+            // interned z1 during Init and a1 during Next, matching TLC's exact output. Compiled
+            // backends and simulation replay Post outside the search session and must refuse
+            // rather than invent startup ranks.
+            if !simulate && matches!(b, "interp" | AUTO_COLD) {
+                assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
+                assert_eq!(
+                    v["postcondition"]["printed"],
+                    serde_json::json!(["<<2, <<\"z1\", \"a1\">>>>"]),
+                    "{at}: {v}"
+                );
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(
+                    v["postcondition"]["printed"],
+                    serde_json::json!([]),
+                    "{at}: {v}"
+                );
+                for field in ["stats", "trace", "violation", "simulation"] {
+                    assert!(v[field].is_null(), "{field} on {at}: {v}");
+                }
+            }
+        }
+    }
+}

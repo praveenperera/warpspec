@@ -2,7 +2,8 @@
 //! plus pure-Rust RFC 1952 gzip (RFC 1951 deflate/inflate) for `IOUtils!IOSerialize` and
 //! `IOUtils!IODeserialize`.
 
-use warpspec_value::LazySet;
+use warpspec_tlc_value::order;
+use warpspec_tlc_value::{LazySet, RecordForm};
 
 use crate::error::{Fault, R};
 use crate::value::{Budget, Dom, Interner, Lazy, Value};
@@ -99,6 +100,18 @@ fn write_unique_string(out: &mut Vec<u8>, s: &str, rank: usize) -> R<()> {
     Ok(())
 }
 
+fn listed_header(out: &mut Vec<u8>, len: usize) -> R<()> {
+    if len > 1 {
+        return Err(Fault::unsupported(
+            "IOSerialize of a multi-key non-interval function, whose TLC domain normalization and key order are not tracked",
+        ));
+    }
+    out.push(FCN_RCD_VALUE);
+    write_nat(out, len)?;
+    out.push(1);
+    Ok(())
+}
+
 fn encode_val(
     v: &Value,
     model_index: &dyn Fn(&str) -> usize,
@@ -172,26 +185,33 @@ fn encode_val(
         // TLC tracks key construction order and normalization flag (`1` vs `2`) for multi-key
         // listed functions, which the interpreter's sorted function form does not preserve.
         Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => {
-            if xs.len() > 1 {
-                return Err(Fault::unsupported(
-                    "IOSerialize of a multi-key non-interval function, whose TLC domain normalization and key order are not tracked",
-                ));
-            }
-            out.push(FCN_RCD_VALUE);
-            write_nat(out, xs.len())?;
-            out.push(1);
+            listed_header(out, xs.len())?;
             for (idx, x) in xs.iter().enumerate() {
                 let k = Value::Int(idx as i64 + 1);
                 encode_val(&k, model_index, budget, depth + 1, out)?;
                 encode_val(x, model_index, budget, depth + 1, out)?;
             }
         }
-        Value::Rec(fs) => {
+        Value::Rec(fs, RecordForm::Function) => {
+            listed_header(out, fs.len())?;
+            for (key, val) in fs.iter() {
+                write_unique_string(out, key.as_str(), key.rank())?;
+                encode_val(val, model_index, budget, depth + 1, out)?;
+            }
+        }
+        Value::Rec(fs, RecordForm::Record) => {
             let len = i32::try_from(fs.len())
                 .map_err(|_| Fault::eval("IOSerialize: record size exceeds 32 bits"))?;
             out.push(RECORD_VALUE);
-            out.extend_from_slice(&(-len).to_be_bytes());
-            for (k, val) in fs.iter() {
+            // TLC writes the names in the order it holds them, the length negated unless it
+            // normalized the record
+            let len = if fs.order().is_normalized() {
+                len
+            } else {
+                -len
+            };
+            out.extend_from_slice(&len.to_be_bytes());
+            for (k, val) in order::fields_in_tlc_order(fs) {
                 write_unique_string(out, k.as_str(), k.rank())?;
                 encode_val(val, model_index, budget, depth + 1, out)?;
             }
@@ -211,14 +231,7 @@ fn encode_val(
                     encode_val(val, model_index, budget, depth + 1, out)?;
                 }
             } else {
-                if kv.len() > 1 {
-                    return Err(Fault::unsupported(
-                        "IOSerialize of a multi-key non-interval function, whose TLC domain normalization and key order are not tracked",
-                    ));
-                }
-                out.push(FCN_RCD_VALUE);
-                write_nat(out, kv.len())?;
-                out.push(1);
+                listed_header(out, kv.len())?;
                 for (k, val) in kv.iter() {
                     encode_val(k, model_index, budget, depth + 1, out)?;
                     encode_val(val, model_index, budget, depth + 1, out)?;
@@ -426,11 +439,21 @@ impl<'a> Decoder<'a> {
                             )));
                         }
                     };
-                    warpspec_value::external_field(atom.as_str())?;
                     let val = self.read_value(depth + 1)?;
                     fs.push((atom, val));
                 }
-                let val = Value::rec(fs, self.budget)?;
+                // TLC keeps the names in the order written; one marked normalized whose names
+                // are out of order here never sorts, unlike any record the interpreter holds
+                if raw_len >= 0 && !fs.is_sorted_by(|a, b| a.0 <= b.0) {
+                    return Err(Fault::unsupported(
+                        "IODeserialize of a record written as normalized whose names are not in TLC's order of them here",
+                    ));
+                }
+                let val = if fs.is_empty() {
+                    Value::empty_seq()
+                } else {
+                    Value::insertion_record(fs, self.budget)?
+                };
                 self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }
@@ -824,6 +847,27 @@ fn inflate(br: &mut BitReader<'_>, out: &mut Vec<u8>, budget: Budget<'_>) -> R<(
 mod tests {
     use super::*;
     use crate::value::{Interner, Items};
+
+    #[test]
+    fn equal_records_and_functions_keep_their_binary_and_printed_forms() {
+        let b = Budget::OUTSIDE_EVAL;
+        let interner = Interner::with_order(["0".to_owned()]);
+        let name = interner.atom("0");
+        let rec = Value::rec(vec![(name.clone(), Value::Int(1))], b).unwrap();
+        let fun = Value::fun(vec![(Value::Str(name), Value::Int(1))], Dom::Listed, b).unwrap();
+        assert_eq!(rec, fun);
+        assert!(!rec.identical(&fun));
+        for (v, tag, text) in [
+            (rec, RECORD_VALUE, "[0 |-> 1]"),
+            (fun, FCN_RCD_VALUE, r#"("0" :> 1)"#),
+        ] {
+            let bytes = encode(&v, &|_| unreachable!(), false, b).unwrap();
+            assert_eq!(bytes[0], tag);
+            let got = decode(&bytes, false, &interner, &[], b).unwrap();
+            assert!(got.identical(&v));
+            assert_eq!(got.to_string(), text);
+        }
+    }
 
     #[test]
     fn binary_values_preserve_tuple_and_interval_function_forms() {

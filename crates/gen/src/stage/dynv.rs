@@ -15,36 +15,11 @@
 
 use super::expr::Collection;
 use super::*;
-use warpspec_lir::ir::LazySet;
-
-fn lazy_code(s: &LazySet) -> String {
-    let boxed = |x| format!("Box::new({})", lazy_code(x));
-    let body = match s {
-        LazySet::Fin(h) => format!("Fin({h}u32)"),
-        LazySet::Int => "Int".into(),
-        LazySet::Nat => "Nat".into(),
-        LazySet::Str => "Str".into(),
-        LazySet::Any => "Any".into(),
-        LazySet::Subset(x) => format!("Subset({})", boxed(x)),
-        LazySet::Seq(x) => format!("Seq({})", boxed(x)),
-        LazySet::FuncSet(x, y) => format!("FuncSet({}, {})", boxed(x), boxed(y)),
-        LazySet::Cup(x, y) => format!("Cup({}, {})", boxed(x), boxed(y)),
-        LazySet::Product(xs) => format!(
-            "Product(vec![{}])",
-            xs.iter().map(lazy_code).collect::<Vec<_>>().join(", ")
-        ),
-        LazySet::RecSet(fs) => format!(
-            "RecSet(vec![{}])",
-            fs.iter()
-                .map(|(id, x)| format!("({id}u32, {})", lazy_code(x)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    format!("gm::Lazy::{body}")
-}
-use warpspec_intern::gm::{SeedOp, encode_seed, seed_op};
+use crate::univ::Staged;
+use warpspec_intern::gm::{SeedOp, seed_op};
 use warpspec_intern::{InternArena, NameOrder};
+use warpspec_lir::ir::LazySet;
+use warpspec_tlc_value::Items;
 
 /// The constants a model interns, in the order its seed replays them
 pub struct Seeds {
@@ -52,12 +27,12 @@ pub struct Seeds {
     /// The names in TLC's order, which the model's arena orders strings and model values by
     order: Vec<String>,
     pub ops: Vec<(SeedOp, u32)>,
-    vals: HashMap<CV, u32>,
+    vals: HashMap<Value, u32>,
     strs: HashMap<String, u32>,
     /// Each universe whose members a model looks up as handles, with its table's index
     pub tables: Vec<(Rc<Univ>, Vec<u32>)>,
     /// Each lazily tested constant set, with its index
-    pub lazies: Vec<(CV, LazySet)>,
+    pub lazies: Vec<(Value, LazySet)>,
 }
 
 impl Default for Seeds {
@@ -112,89 +87,20 @@ pub struct Prelude {
 }
 
 impl Seeds {
-    /// The seed and tables to emit
-    pub fn prelude(self) -> Prelude {
-        Prelude {
+    /// Export only an order the runner can reproduce without private names
+    pub fn prelude(self, order: &TlcOrder) -> R<Prelude> {
+        // a string built during search can match a name omitted from the seed
+        if !order.tracker.ranks.exportable_order() {
+            return Err(
+                "an interned model whose string order depends on the IOUtils environment".into(),
+            );
+        }
+        Ok(Prelude {
             order: self.order,
             ops: self.ops,
             tables: self.tables.into_iter().map(|(_, t)| t).collect(),
             lazies: self.lazies.into_iter().map(|(_, c)| c).collect(),
-        }
-    }
-
-    /// The model's arena, its seed and its lookup tables, as Rust
-    pub fn emit(p: &Prelude) -> String {
-        let mut o = String::from(
-            "
-#[allow(unused_imports)]
-use ::warpspec_intern::gm;
-#[allow(unused_imports)]
-use ::warpspec_intern::InternArena;
-
-/// The state holds handles into the model's interned arena, so a checkpoint saves the arena
-/// (its snapshot, and how to restore one) along with the states
-pub const INTERN_HOOKS: Option<(fn() -> Vec<u8>, fn(&[u8]) -> Result<(), String>)> =
-    Some((intern_export, intern_install));
-
-static ARENA: gm::Model = gm::Model::new(&ORDER);
-
-/// The model's interned values, seeded on first use
-#[inline]
-pub fn arena() -> &'static InternArena {
-    ARENA.get(seed)
-}
-
-/// The arena's contents, for a checkpoint
-pub fn intern_export() -> Vec<u8> {
-    ARENA.export(seed)
-}
-
-/// Restores a checkpoint's arena before the model first uses its own
-pub fn intern_install(bytes: &[u8]) -> Result<(), String> {
-    ARENA.install(bytes, seed)
-}
-
-/// Interns the constants the generator interned, in its order, so each gets the id the
-/// code below names it by
-fn seed(a: &InternArena) {
-    gm::seed_stream(a, &SEED, &SEED_STR);
-}
-",
-        );
-        let (stream, strs) = encode_seed(&p.ops);
-        let nums: Vec<String> = stream.iter().map(|x| x.to_string()).collect();
-        o.push_str(&format!(
-            "\n/// The seed's steps (`gm::encode_seed`)\nstatic SEED: [u32; {}] = [{}];\n",
-            nums.len(),
-            nums.join(", ")
-        ));
-        let names: Vec<String> = p.order.iter().map(|x| crate::text::str_lit(x)).collect();
-        o.push_str(&format!(
-            "/// The names TLC interns, in its order, which orders the arena's strings and model values\nstatic ORDER: [&str; {}] = [{}];\n",
-            names.len(),
-            names.join(", ")
-        ));
-        let lits: Vec<String> = strs.iter().map(|x| crate::text::str_lit(x)).collect();
-        o.push_str(&format!(
-            "/// The seed's strings\nstatic SEED_STR: [&str; {}] = [{}];\n",
-            lits.len(),
-            lits.join(", ")
-        ));
-        for (k, t) in p.tables.iter().enumerate() {
-            let xs: Vec<String> = t.iter().map(|x| x.to_string()).collect();
-            o.push_str(&format!(
-                "\n/// A universe's members as handles, by index\nstatic UH{k}: [u32; {}] = [{}];\n",
-                t.len(),
-                xs.join(", ")
-            ));
-        }
-        for (k, c) in p.lazies.iter().enumerate() {
-            let c = lazy_code(c);
-            o.push_str(&format!(
-                "\n/// A set tested for membership without listing it\nfn lazy{k}() -> &'static gm::Lazy {{\n    static L: std::sync::OnceLock<gm::Lazy> = std::sync::OnceLock::new();\n    L.get_or_init(|| {c})\n}}\n"
-            ));
-        }
-        o
+        })
     }
 
     fn run(&mut self, op: SeedOp) -> R<u32> {
@@ -245,7 +151,7 @@ pub enum Walk {
     FirstThenReverse,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Whether the model holds interned values at all, so no other model pays for the
@@ -323,46 +229,229 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// The handle literal of constant `c`, interned into the seed on first use
-    pub fn h_const(&self, c: &CV) -> R<Root> {
+    pub fn h_const(&self, c: &Value) -> R<Root> {
         Ok(Root::u32(self.h_seed(c)?))
     }
 
+    // the arena sorts eagerly, even if TLC never observes the order
+    fn arena_keeps_members(&self, xs: &Items<Value>) -> R<()> {
+        self.order
+            .tlc(|b| b.normalized_set(xs))
+            .map(|_| ())
+            .map_err(|e| {
+                Fault::unsupported(format!("interning a set the arena cannot safely sort: {e}"))
+            })
+    }
+
+    fn arena_keeps_graph<T>(&self, kv: &Items<(Value, T)>) -> R<()> {
+        match kv.domain_order() {
+            DomainOrder::Normalized | DomainOrder::Unchecked => {
+                let keys =
+                    Budget::OUTSIDE_EVAL.items(kv.iter().map(|(k, _)| k.clone()).collect())?;
+                self.arena_keeps_members(&keys)
+            }
+            DomainOrder::Insertion | DomainOrder::Failed => Err(Fault::unsupported(
+                "interning a function whose construction order the arena cannot keep",
+            )),
+        }
+    }
+
+    fn value_has_model(v: &Value) -> bool {
+        match v {
+            Value::Model(_) => true,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::LazyFun(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Self::value_has_model),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| Self::value_has_model(x)),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, x)| Self::value_has_model(k) || Self::value_has_model(x)),
+            Value::Lazy(_) => v
+                .elems()
+                .map_or(true, |xs| xs.iter().any(Self::value_has_model)),
+        }
+    }
+
+    pub(super) fn has_model_values(&self) -> bool {
+        self.consts.values().any(Self::value_has_model)
+    }
+
+    fn value_has_record(v: &Value) -> bool {
+        match v {
+            Value::Rec(_, RecordForm::Record) => true,
+            Value::Rec(fs, RecordForm::Function) => {
+                fs.iter().any(|(_, x)| Self::value_has_record(x))
+            }
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Model(_)
+            | Value::LazyFun(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Self::value_has_record),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, x)| Self::value_has_record(k) || Self::value_has_record(x)),
+            Value::Lazy(_) => v
+                .elems()
+                .map_or(true, |xs| xs.iter().any(Self::value_has_record)),
+        }
+    }
+
+    fn ast_has_record(ast: &Ast) -> bool {
+        match ast {
+            Ast::Record(_) | Ast::RecordSet(_) | Ast::Field(..) => true,
+            Ast::Ident(name) | Ast::Apply(name, _)
+                if matches!(
+                    name.rsplit('!').next().unwrap_or(name),
+                    "TLCGet"
+                        | "CounterExample"
+                        | "ToTrace"
+                        | "JsonDeserialize"
+                        | "ndJsonDeserialize"
+                        | "CSVRead"
+                        | "CSVRecords"
+                        | "IOExec"
+                        | "IOExecTemplate"
+                        | "IOEnv"
+                        | "SVGElem"
+                        | "Text"
+                        | "Line"
+                        | "Rect"
+                        | "Circle"
+                        | "Group"
+                        | "Image"
+                        | "PointOnLine"
+                        | "Eval"
+                ) =>
+            {
+                true
+            }
+            Ast::Let(defs, body) => {
+                defs.iter().any(|d| Self::ast_has_record(&d.body)) || Self::ast_has_record(body)
+            }
+            _ => warpspec_syntax::lower::children(ast)
+                .into_iter()
+                .any(Self::ast_has_record),
+        }
+    }
+
+    pub(super) fn spec_has_records(&self) -> bool {
+        self.consts.values().any(Self::value_has_record)
+            || self.defs.values().any(|d| Self::ast_has_record(&d.body))
+    }
+
+    fn arena_keeps_repr(&self, repr: &Repr, may_be_empty: bool) -> R<()> {
+        match repr.interval() {
+            Intv::No => Ok(()),
+            Intv::Yes | Intv::Cond(_) | Intv::Unknown => {
+                // TLC's interval-domain functions enforce integer-key checks against model
+                // values and fail RecordValue conversions when empty, unlike canonical graphs
+                if self.has_model_values() || (may_be_empty && self.spec_has_records()) {
+                    Err(Fault::unsupported(
+                        "interning a function that may have an interval domain",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn arena_keeps_value(&self, c: &Value) -> R<()> {
+        let lost = || {
+            Fault::unsupported(format!(
+                "interning {c}, whose function form the arena cannot keep"
+            ))
+        };
+        match c {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+            Value::Seq(_, Dom::Tuple) => Ok(()),
+            Value::Seq(xs, Dom::Interval) if !xs.is_empty() => Ok(()),
+            Value::Seq(_, Dom::Listed) if !self.has_model_values() => Ok(()),
+            Value::Seq(_, Dom::Interval | Dom::Listed | Dom::Unbuilt) => Err(lost()),
+            Value::Rec(fs, RecordForm::Record) => match fs.domain_order() {
+                DomainOrder::Normalized | DomainOrder::Unchecked
+                    if fs.iter().all(|(n, _)| crate::univ::Record::accepts(n)) =>
+                {
+                    Ok(())
+                }
+                DomainOrder::Normalized
+                | DomainOrder::Unchecked
+                | DomainOrder::Insertion
+                | DomainOrder::Failed => Err(lost()),
+            },
+            Value::Rec(_, RecordForm::Function) => Err(lost()),
+            Value::Fun(kv, Dom::Listed) => self.arena_keeps_graph(kv),
+            Value::Fun(kv, Dom::Interval) if !kv.is_empty() && !self.has_model_values() => {
+                self.arena_keeps_graph(kv)
+            }
+            Value::Fun(_, Dom::Interval | Dom::Tuple | Dom::Unbuilt) => Err(lost()),
+            Value::Set(xs) => self.arena_keeps_members(xs),
+            Value::Lazy(_) => {
+                let xs = c
+                    .elems()
+                    .map_err(|e| Fault::unsupported(format!("listing an interned set: {e}")))?;
+                if xs.len() > MAX_RANGE {
+                    return Err(Fault::unsupported(format!(
+                        "interning more than {MAX_RANGE} members"
+                    )));
+                }
+                self.arena_keeps_members(&Budget::OUTSIDE_EVAL.items(xs)?)
+            }
+            Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        }
+    }
+
+    fn arena_keeps_set(&self, cx: &mut Cx, v: &V) -> R<()> {
+        match self.sort_stop(cx, v) {
+            Ok(V::C(Value::Bool(false))) => Ok(()),
+            Err(e) if !e.is_tlc_error() => Err(e),
+            Ok(_) | Err(_) => Err(Fault::unsupported(
+                "interning a set whose eager sort may fail before TLC sorts it",
+            )),
+        }
+    }
+
     /// The id of constant `c` in the seed, its parts seeded first
-    pub(super) fn h_seed(&self, c: &CV) -> R<u32> {
-        if let Some(raw) = self.seeds.borrow().vals.get(c) {
+    pub(super) fn h_seed(&self, c: &Value) -> R<u32> {
+        self.arena_keeps_value(c)?;
+        // the seed finds a constant by value, so one equal to it that TLC holds apart takes
+        // its own handle nowhere and refuses instead
+        if let Some((held, raw)) = self.seeds.borrow().vals.get_key_value(c) {
+            if !held.same_runtime_identity(c) {
+                return Err(format!(
+                    "interning {c}, which equals {held} but is a value TLC holds apart from it"
+                )
+                .into());
+            }
             return Ok(*raw);
         }
-        let list = |xs: &[CV]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
+        let list = |xs: &[Value]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
         let op = match c {
-            CV::Bool(b) => SeedOp::Bool(*b),
-            CV::Int(i) => SeedOp::Int(
+            warpspec_tlc_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Bool(b) => SeedOp::Bool(*b),
+            Value::Int(i) => SeedOp::Int(
                 i32::try_from(*i).map_err(|_| format!("{i} is outside TLC's 32-bit integers"))?,
             ),
-            CV::Str(x) => SeedOp::Str(x.clone()),
-            CV::Model(m) => SeedOp::Model(m.clone()),
-            CV::Tup(xs) => SeedOp::Seq(list(xs)?),
-            CV::Rec(fs) => SeedOp::Rec(
+            Value::Str(x) => SeedOp::Str(x.to_string()),
+            Value::Model(m) => SeedOp::Model(m.to_string()),
+            Value::Seq(xs, Dom::Tuple | Dom::Interval | Dom::Listed) => SeedOp::Seq(list(xs)?),
+            Value::Seq(_, Dom::Unbuilt)
+            | Value::Rec(_, RecordForm::Function)
+            | Value::Fun(_, Dom::Tuple | Dom::Unbuilt) => {
+                unreachable!("arena eligibility")
+            }
+            Value::Rec(fs, RecordForm::Record) => SeedOp::Rec(
                 fs.iter()
                     .map(|(n, x)| Ok((self.h_str(n)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
-            CV::Fun(kv) => SeedOp::Func(
+            Value::Fun(kv, Dom::Listed | Dom::Interval) => SeedOp::Func(
                 kv.iter()
                     .map(|(k, x)| Ok((self.h_seed(k)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
-            CV::Set(xs) => SeedOp::Set(list(xs)?),
-            CV::Sym(_) => {
-                // a set with no finite listing has no handle
-                let xs = c.elems()?;
-                if xs.len() > MAX_RANGE {
-                    return Err(format!(
-                        "interning a constant set of {} members, over the {MAX_RANGE} the generator lists",
-                        xs.len()
-                    ).into());
-                }
-                SeedOp::Set(list(&xs)?)
-            }
+            Value::Set(xs) => SeedOp::Set(list(xs)?),
+            Value::Lazy(_) => SeedOp::Set(list(&c.elems()?)?),
         };
         let mut s = self.seeds.borrow_mut();
         let raw = s.run(op)?;
@@ -372,6 +461,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// The seeded string id of a record field name
     pub fn h_str(&self, n: &str) -> R<u32> {
+        crate::univ::Record::check_name(n)?;
         let mut s = self.seeds.borrow_mut();
         if let Some(raw) = s.strs.get(n) {
             return Ok(*raw);
@@ -501,8 +591,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::I(e) => self.h_call(cx, ArenaFn::Int, e),
             V::B(e) => {
                 let (t, f) = (
-                    self.h_const(&CV::Bool(true))?,
-                    self.h_const(&CV::Bool(false))?,
+                    self.h_const(&Value::Bool(true))?,
+                    self.h_const(&Value::Bool(false))?,
                 );
                 self.t(
                     cx,
@@ -542,6 +632,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::Record(parts))
             }
             V::Fun(kv) => {
+                self.arena_keeps_graph(kv)?;
                 let mut parts = Vec::new();
                 for (k, x) in kv {
                     parts.push((
@@ -551,14 +642,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 self.construct(cx, Collection::Function(parts))
             }
-            V::Seq(t, code, _) => {
+            V::Seq(t, code, repr) => {
+                self.arena_keeps_repr(repr, true)?;
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
                 let len = self.seq_len(cx, t, code);
                 let mut hs = Vec::new();
                 for k in 1..=cap.unwrap_or(0) {
-                    let x = self.seq_at(cx, t, code, &V::C(CV::Int(k as i64)))?;
+                    let x = self.seq_at(cx, t, code, &V::C(Value::Int(k as i64)))?;
                     hs.push(self.lift(cx, &x)?);
                 }
                 let n = iv(&len)?;
@@ -578,6 +670,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             V::Set(u, ws) => {
+                self.arena_keeps_set(cx, v)?;
                 let table = self.h_table(u)?;
                 let words = ws
                     .iter()
@@ -588,6 +681,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.construct(cx, Collection::PackedSet { table, words })
             }
             V::Elems(xs) => {
+                self.arena_keeps_set(cx, v)?;
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
                 self.construct(
                     cx,
@@ -595,6 +689,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             V::X(sx) if let SetX::Guarded(ms) = &**sx => {
+                self.arena_keeps_set(cx, v)?;
                 let V::H(h) = self.h_guarded(cx, ms.clone())? else {
                     unreachable!()
                 };
@@ -602,18 +697,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             // a sparse set's used slots are its members
             V::Sparse(..) => {
+                self.arena_keeps_set(cx, v)?;
                 let ms = self.sp_members(cx, v)?;
                 let V::H(h) = self.h_guarded(cx, ms)? else {
                     unreachable!()
                 };
                 h
             }
-            V::RtFun(_, es) => {
+            V::RtFun(f) => {
+                let (domain, entries) = f.listed()?;
+                self.arena_keeps_set(cx, domain)?;
                 let mut pushes = Vec::new();
-                for (k, held, x) in es {
+                for (k, held, x) in entries {
                     let gc = match held {
-                        V::C(CV::Bool(false)) => continue,
-                        V::C(CV::Bool(true)) => Root::from(true),
+                        V::C(Value::Bool(false)) => continue,
+                        V::C(Value::Bool(true)) => Root::from(true),
                         g => bv(g)?,
                     };
                     // a value outside the domain may be any bits, so it is lifted only there
@@ -636,8 +734,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.lift(cx, &m)?
             }
             V::Map {
-                keys, dom, vals, ..
+                keys,
+                dom,
+                vals,
+                repr,
             } => {
+                let non_empty = dom
+                    .iter()
+                    .any(|(code, _)| code.constant_word().is_some_and(|w| w != 0));
+                self.arena_keeps_repr(repr, !non_empty)?;
+                self.arena_keeps_set(cx, &V::Set(keys.clone(), dom.clone()))?;
                 let mut pushes = Vec::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
                     let (code, may) = &dom[i / 64];
@@ -666,7 +772,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let names = shape.elems()?;
                     let mut parts = Vec::new();
                     for (n, x) in fields {
-                        if !names.contains(&CV::Str(n.clone())) {
+                        if !names.contains(&self.order.string(n.clone())) {
                             continue;
                         }
                         let id = self.h_str(n)?;
@@ -699,7 +805,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         handle: StageExpr::from(h),
                     }),
                 );
-                let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
+                let k = self.round.sites.overflow(
+                    Why::EncodingLimit,
+                    "enum",
+                    "a value of its universe",
+                );
                 self.check(cx, at.binary(BinOp::Ne, Root::u64(u64::MAX)), k);
                 V::E(
                     u.clone(),
@@ -735,7 +845,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             word: c,
                         }),
                     );
-                    let k = overflow(Why::EncodingLimit, "set", "members of its universe");
+                    let k = self.round.sites.overflow(
+                        Why::EncodingLimit,
+                        "set",
+                        "members of its universe",
+                    );
                     self.check(cx, Root::from(&w).field(1), k);
                     ws.push((
                         self.t(cx, BindTy::U64, Root::from(&w).field(0)),
@@ -760,29 +874,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let x = self.h_call(cx, ArenaFn::Apply, [h.clone(), kh.clone()]);
                     out.push((k.clone(), self.unlift(cx, ft, &x)?));
                 }
-                V::Fun(out)
+                V::fun(out)
             }
             Ty::Seq { elem, cap, .. } => {
                 let cap = cap.unwrap_or(0);
                 let n = self.h_call(cx, ArenaFn::Len, h);
-                let k = overflow(Why::SeqLen, "sequence", format!("at most {cap} elements"));
+                let k = self.round.sites.overflow(
+                    Why::SeqLen,
+                    "sequence",
+                    format!("at most {cap} elements"),
+                );
                 self.check(cx, Root::from(&n).binary(BinOp::Le, Root::from(&cap)), k);
                 let es = self.bind_expr(
                     cx,
                     BindTy::Handles.checked(),
                     StageExpr::runtime(expr::RuntimeOp::Elements(h.into())),
                 );
-                let fls = self.h_const(&CV::Bool(false))?;
                 let mut xs = Vec::new();
                 for k in 0..cap {
                     let x = self.bind_expr(
                         cx,
                         BindTy::U32,
-                        StageExpr::runtime(expr::RuntimeOp::ElementAt(
-                            (&es).into(),
-                            k,
-                            (&fls).into(),
-                        )),
+                        StageExpr::runtime(expr::RuntimeOp::ElementAt((&es).into(), k)),
                     );
                     let inside = self.t(
                         cx,
@@ -812,7 +925,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             unreachable!()
         };
         let cap = cap.unwrap_or(0);
-        let w = Word::of(t);
+        let w = Word::of(&self.round.words, t);
         let lw = clog2(cap as u128 + 1);
         let ew = elem.width()?;
         let mut parts = vec![w.up(&Root::from(&iv(len)?).cast(Int::U64))];
@@ -873,7 +986,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// The interned set of the values `v` whose condition `g` holds, each lifted only where
     /// its condition holds
     pub fn h_guarded(&self, cx: &mut Cx, picked: Vec<(V, V)>) -> R<V> {
-        let mut acc = self.h_const(&CV::Set(Vec::new()))?;
+        let mut acc = self.h_const(&Value::set_entries(Vec::new()))?;
         for (v, g) in picked {
             let add = |cx: &mut Cx, acc: &Root| -> R<Root> {
                 let h = self.lift(cx, &v)?;
@@ -881,8 +994,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Ok(self.h_call(cx, ArenaFn::Union, [acc.clone(), one.clone()]))
             };
             acc = match &g {
-                V::C(CV::Bool(false)) => continue,
-                V::C(CV::Bool(true)) => add(cx, &acc)?,
+                V::C(Value::Bool(false)) => continue,
+                V::C(Value::Bool(true)) => add(cx, &acc)?,
                 g => {
                     let gc = bv(g)?;
                     let u = Self::under(cx, &gc, true, |cx| add(cx, &acc))?;
@@ -905,7 +1018,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
     pub fn h_mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
-        let is_rec_set = matches!(s, V::C(CV::Sym(sym)) if matches!(&**sym, Sym::RecSet(_)))
+        let is_rec_set = matches!(s, V::C(Value::Lazy(sym)) if matches!(&**sym, Lazy::RecSet(_)))
             || matches!(s, V::X(sx) if matches!(&**sx, SetX::RecSet(_)));
         if is_rec_set {
             match x {
@@ -920,7 +1033,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::H(h) => match self.fcn_repr(x).interval() {
                     Intv::No => {}
                     Intv::Yes => {
-                        let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
+                        let empty_h = self.lift(cx, &V::C(Value::tuple_entries(vec![])))?;
                         self.check(
                             cx,
                             Root::from(&h).binary(BinOp::Ne, Root::from(&empty_h)),
@@ -958,10 +1071,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// Whether membership in the constant set `c` is tested from its description rather than
     /// by listing it in the arena: a set with no finite listing, or a described one such as
     /// a set of records, whose listing may run to thousands of values
-    fn tests_lazily(&self, c: &CV) -> R<bool> {
+    fn tests_lazily(&self, c: &Value) -> R<bool> {
         match c {
             // listing a described set only to learn it is listable can exhaust memory
-            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..)) => {
+            Value::Lazy(s)
+                if !matches!(&**s, Lazy::Diff(..) | Lazy::Perms(_) | Lazy::Interval(..)) =>
+            {
                 Ok(true)
             }
             _ => Ok(c.elems().is_err() || c.is_finite_shape() != Some(true)),
@@ -990,7 +1105,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A constant set as the model's lazily tested set
-    pub(super) fn h_lazy(&self, c: &CV) -> R<StageExpr> {
+    pub(super) fn h_lazy(&self, c: &Value) -> R<StageExpr> {
         let index = self.seeds.borrow().lazies.iter().position(|(x, _)| x == c);
         let k = match index {
             Some(k) => k,
@@ -1006,38 +1121,45 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         )))
     }
 
-    fn lazy_set(&self, c: &CV) -> R<LazySet> {
+    fn lazy_set(&self, c: &Value) -> R<LazySet> {
         let b = |x| self.lazy_set(x).map(Box::new);
         Ok(match c {
-            CV::Sym(s) => match &**s {
-                Sym::Nat => LazySet::Nat,
-                Sym::Int => LazySet::Int,
-                Sym::Str => LazySet::Str,
-                Sym::Any => LazySet::Any,
-                Sym::Seq(x) => LazySet::Seq(b(x)?),
-                Sym::Subset(x) => LazySet::Subset(b(x)?),
-                Sym::FuncSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
-                Sym::Product(xs) => {
+            Value::Lazy(s) => match &**s {
+                warpspec_tlc_value::Lazy::Cap(..)
+                | warpspec_tlc_value::Lazy::Filter(_)
+                | warpspec_tlc_value::Lazy::FailedFilter(..)
+                | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Nat => LazySet::Nat,
+                Lazy::Int => LazySet::Int,
+                Lazy::Strings => LazySet::Str,
+                Lazy::Any => LazySet::Any,
+                Lazy::Seq(x) => LazySet::Seq(b(x)?),
+                Lazy::Subset(x) => LazySet::Subset(b(x)?),
+                Lazy::FunSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
+                Lazy::Product(xs) => {
                     LazySet::Product(xs.iter().map(|x| self.lazy_set(x)).collect::<R<_>>()?)
                 }
-                Sym::RecSet(fs) => {
+                Lazy::RecSet(fs) => {
                     let mut fs = fs.clone();
-                    crate::cv::sort_fields(&mut fs);
+                    fs.sort_by(|a, b| a.0.cmp(&b.0));
                     LazySet::RecSet(
                         fs.iter()
                             .map(|(n, x)| Ok((self.h_str(n)?, self.lazy_set(x)?)))
                             .collect::<R<_>>()?,
                     )
                 }
-                Sym::Cup(xs) => {
-                    let mut it = xs.iter().rev();
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let xs = crate::univ::union_parts(union);
+                    let mut it = xs.rev();
                     let mut acc = self.lazy_set(it.next().ok_or("an empty union")?)?;
                     for x in it {
                         acc = LazySet::Cup(b(x)?, Box::new(acc));
                     }
                     acc
                 }
-                Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) | Sym::Unlisted(_) => {
+                Lazy::Diff(..) | Lazy::Perms(_) | Lazy::Interval(..) | Lazy::Held(_, _) => {
                     return Err(format!(
                         "membership of an interned value in {c}, which the generator does not test lazily"
                     ).into());
@@ -1215,7 +1337,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// A non-handle loop body as an integer
     fn loop_int(&self, r: &V) -> R<Root> {
         match r {
-            V::C(CV::Int(i)) => Ok(Root::i64(i)),
+            V::C(Value::Int(i)) => Ok(Root::i64(i)),
             V::I(c) => Ok(c.clone()),
             _ => Err(format!("a fork count that is no integer: {r:?}").into()),
         }
@@ -1228,30 +1350,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 /// is always `Module`, while `Seq(S)` for a non-module `S` can raise either `Module` or `Core`
 /// and is therefore `Unknown`); composite sets wrap inner exceptions in `FingerprintException`
 /// (exit 75, `Core`)
-fn lazy_mem_raise(c: &CV) -> Raise {
+fn lazy_mem_raise(c: &Value) -> Raise {
     match c {
-        CV::Sym(s) => match &**s {
-            Sym::Nat | Sym::Int | Sym::Str => Raise::Module,
-            Sym::Seq(e) => match lazy_mem_raise(e) {
+        Value::Lazy(s) => match &**s {
+            warpspec_tlc_value::Lazy::Cap(..)
+            | warpspec_tlc_value::Lazy::Filter(_)
+            | warpspec_tlc_value::Lazy::FailedFilter(..)
+            | warpspec_tlc_value::Lazy::Unreduced(..) => {
+                unreachable!("not constructed during staging")
+            }
+            Lazy::Nat | Lazy::Int | Lazy::Strings => Raise::Module,
+            Lazy::Seq(e) => match lazy_mem_raise(e) {
                 Raise::Module => Raise::Module,
                 _ => Raise::Unknown,
             },
-            Sym::Unlisted(inner) => lazy_mem_raise(inner),
-            Sym::Subset(_)
-            | Sym::FuncSet(..)
-            | Sym::RecSet(_)
-            | Sym::Product(_)
-            | Sym::Cup(_)
-            | Sym::Diff(..)
-            | Sym::Interval(..)
-            | Sym::Perms(_)
-            | Sym::Any => Raise::Core,
+            Lazy::Held(_, inner) => lazy_mem_raise(inner),
+            Lazy::Subset(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cup(..)
+            | Lazy::Union(_)
+            | Lazy::Diff(..)
+            | Lazy::Interval(..)
+            | Lazy::Perms(_)
+            | Lazy::Any => Raise::Core,
         },
         _ => Raise::Core,
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// A quantifier, CHOOSE, set filter, set map or function constructor with a bound over
@@ -1484,7 +1613,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             start.used_prime = false;
             let brs = self.enumerate(body, &env2, start)?;
             let mut seen: HashSet<crate::stage::Stmt> = sub.stmts.iter().cloned().collect();
-            let mut acc = V::C(CV::Bool(false));
+            let mut acc = V::C(Value::Bool(false));
             for mut b in brs {
                 // an `ENABLED <<A>>_v` takes a witness of A only where its step changes v,
                 // and the loop's guard is all that leaves it, so v is compared here
@@ -1501,7 +1630,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         sub.stmts.push(st.clone());
                     }
                 }
-                let mut g = V::C(CV::Bool(true));
+                let mut g = V::C(Value::Bool(true));
                 for c in b.pre.iter().chain(&b.post) {
                     g = self.and(sub, g, V::B(c.clone()))?;
                 }
@@ -1516,7 +1645,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     g = self.and(sub, g, c)?;
                 }
                 acc = self.or(sub, acc, g)?;
-                if matches!(acc, V::C(CV::Bool(true))) {
+                if matches!(acc, V::C(Value::Bool(true))) {
                     break;
                 }
             }
@@ -1593,7 +1722,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let [n] = b.names.as_slice() else {
                 return Err("a bound naming several values without a tuple".into());
             };
-            return Ok(bind(env, n, Bind::Val(x.clone())));
+            return Ok(self.round.frames.bind(env, n, Bind::Val(x.clone())));
         }
         let V::H(h) = x else { unreachable!() };
         // TLC binds `<<a, b>>` only to a tuple of exactly as many elements
@@ -1606,9 +1735,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.check(cx, fits, Kind::Error(crate::stage::Raise::Core));
         let mut env2 = env.clone();
         for (i, n) in b.names.iter().enumerate() {
-            let k = self.h_const(&CV::Int(i as i64 + 1))?;
+            let k = self.h_const(&Value::Int(i as i64 + 1))?;
             let c = self.h_call(cx, ArenaFn::Apply, [h.clone(), k.clone()]);
-            env2 = bind(&env2, n, Bind::Val(V::H(c)));
+            env2 = self.round.frames.bind(&env2, n, Bind::Val(V::H(c)));
         }
         Ok(env2)
     }

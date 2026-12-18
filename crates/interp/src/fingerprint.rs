@@ -1,0 +1,221 @@
+//! The key the seen set tells a state apart by, and the state TLC keeps, as
+//! `TLCStateMut.fingerPrint()` makes them. The sequential search and every parallel worker
+//! read both here, and nothing else evaluates the VIEW for a key
+//!
+//! Without a VIEW, TLC fingerprints each variable, which normalizes it in place and lists
+//! the lazy sets it holds; under SYMMETRY it fingerprints the least permutation. With a
+//! VIEW it first runs `deepNormalize()` on every variable, then fingerprints the VIEW's
+//! value. Either way the state it keeps holds every record and function normalized for good
+//! ([`order::Settled`])
+
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use std::collections::HashMap;
+
+use warpspec_tlc_value::order::{self, Settled};
+
+use crate::action::Succ;
+use crate::check::{check_view_symmetry_order, min_orbit};
+use crate::error::R;
+use crate::eval::{Ctx, Machine, St};
+use crate::list::List;
+use crate::load::Program;
+use crate::value::{self, Atom, Budget, Items, Value};
+
+/// A state the search checks: one it built, or a successor where the enumeration holds it,
+/// which it builds only to keep it or show it in a trace
+#[derive(Clone, Copy)]
+pub(crate) enum State<'a> {
+    Built(&'a List<Value>),
+    Held(Succ<'a>),
+}
+
+impl<'a> State<'a> {
+    pub(crate) fn st(self) -> St<'a> {
+        match self {
+            State::Built(t) => St::Full(t),
+            State::Held(t) => t.st(),
+        }
+    }
+
+    /// The values, in variable order
+    pub(crate) fn values(self) -> impl Iterator<Item = &'a Value> {
+        let (built, held) = match self {
+            State::Built(t) => (Some(t.iter()), None),
+            State::Held(t) => (None, Some(t.iter())),
+        };
+        built
+            .into_iter()
+            .flatten()
+            .chain(held.into_iter().flatten())
+    }
+
+    /// The hash of the state as a sequence, which keys it without a VIEW or SYMMETRY
+    pub(crate) fn hash64(self) -> u64 {
+        match self {
+            State::Built(t) => Value::seq_hash(t.iter()),
+            State::Held(t) => t.hash64(),
+        }
+    }
+
+    pub(crate) fn same_as(self, u: &[Value]) -> bool {
+        match self {
+            State::Built(t) => t[..] == *u,
+            State::Held(t) => t.same_as(u),
+        }
+    }
+
+    pub(crate) fn to_list(self) -> List<Value> {
+        match self {
+            State::Built(t) => t.clone(),
+            State::Held(t) => t.to_list(),
+        }
+    }
+}
+
+/// What fingerprinting a state gave: the key it is told apart by where that is not the state
+/// itself (its VIEW, or under SYMMETRY the least of its permutations, one entry a variable),
+/// and the state TLC keeps where fingerprinting rebuilt it by listing lazy values. A state
+/// not rebuilt was settled in place
+pub(crate) struct StateKey {
+    pub(crate) key: Option<Settled>,
+    pub(crate) state: Option<List<Value>>,
+}
+
+impl StateKey {
+    /// The hash the seen set files state `t` under
+    pub(crate) fn hash(&self, t: State<'_>) -> u64 {
+        match (&self.key, &self.state) {
+            (Some(key), _) => key.hash64(),
+            (None, Some(state)) => Value::seq_hash(state.iter()),
+            (None, None) => t.hash64(),
+        }
+    }
+}
+
+/// Fingerprints state `t`, at TLC level `level`, as TLC does to a state it reaches: the key
+/// it is told apart by and the state TLC keeps, raising TLC's error where fingerprinting
+/// fails. `perms` are the SYMMETRY's permutations
+pub(crate) fn state_key<'p>(
+    m: &Machine<'p>,
+    prog: &'p Program,
+    perms: &[HashMap<Atom, Value>],
+    t: State<'_>,
+    level: u64,
+) -> R<StateKey> {
+    let budget = m.budget();
+    // `deepNormalize()` sorts every unsorted set enumeration a variable holds first, VIEW or
+    // not, which raises where its members do not compare
+    t.values().try_for_each(|v| unsorted(v, budget))?;
+    if let Some(view) = &prog.plan.view
+        && perms.is_empty()
+    {
+        for v in t.values() {
+            order::settle(v.clone(), budget)?;
+        }
+        m.level.set(level);
+        let key = m.eval(view, &None, &Ctx::succ(None, t.st()))?;
+        return Ok(StateKey {
+            key: Some(fingerprint(key, budget)?),
+            state: None,
+        });
+    }
+    t.values().try_for_each(|v| unfingerprintable(v, budget))?;
+    let rebuilt = if t.values().any(Value::needs_fingerprint_norm) {
+        let mut norm = Vec::with_capacity(prog.hir.vars.len());
+        for v in t.values() {
+            let nv = order::settle_listed(v.clone(), budget)?;
+            unfingerprintable(&nv, budget)?;
+            norm.push(nv.into_value());
+        }
+        Some(List::from(norm))
+    } else {
+        None
+    };
+    if perms.is_empty() {
+        // TLC fingerprints the state, which lists the filters and unions it holds
+        match &rebuilt {
+            Some(state) => state.iter().for_each(value::fingerprinted),
+            None => t.values().for_each(value::fingerprinted),
+        }
+        return Ok(StateKey {
+            key: None,
+            state: rebuilt,
+        });
+    }
+    let built = rebuilt.unwrap_or_else(|| t.to_list());
+    let orbit = min_orbit(&built, perms, budget)?;
+    if let Some(view) = &prog.plan.view {
+        check_view_symmetry_order(prog, &built, &orbit)?;
+        // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
+        // and `Trace`) and on `new TLCStateMut(minvals)` otherwise, whose `TLCState.level`
+        // is 1 and whose `TLCExt!Trace` is a singleton of `minvals`
+        m.level.set(if orbit.changed { 1 } else { level });
+        let saved_trace = if orbit.changed && prog.uses_trace {
+            let rec = m.state_record(&orbit.state)?;
+            Some(m.trace_prefix.replace(Some(vec![rec])))
+        } else {
+            None
+        };
+        let key = m
+            .eval(view, &None, &Ctx::succ(None, St::Full(&orbit.state)))
+            .and_then(|v| fingerprint(v, budget));
+        if let Some(prev) = saved_trace {
+            *m.trace_prefix.borrow_mut() = prev;
+        }
+        m.level.set(level);
+        return Ok(StateKey {
+            key: Some(key?),
+            state: Some(built),
+        });
+    }
+    // without a VIEW, TLC fingerprints every variable of `minvals`, listing the filters it holds
+    built.iter().for_each(value::fingerprinted);
+    let best = Value::tuple(Items::small_shared(orbit.state));
+    Ok(StateKey {
+        key: Some(order::settle_listed(best, budget)?),
+        state: Some(built),
+    })
+}
+
+/// The members of lazy set `v` as TLC lists them when it fingerprints a state holding it,
+/// which is the enumeration SYMMETRY permutes
+pub(crate) fn listed_members(v: &Value, budget: Budget<'_>) -> R<Items<Value>> {
+    let listed = order::settle_listed(v.clone(), budget)?;
+    Ok(listed
+        .listed()
+        .expect("a set kept in a state is listed")
+        .clone())
+}
+
+/// State `state` as one tuple, as TLC holds it once it fingerprinted it, so trace recovery
+/// compares a recovered successor by the equality `Tool.getState` uses
+pub(crate) fn kept_tuple(state: &List<Value>, budget: Budget<'_>) -> R<Value> {
+    order::settle_listed(Value::tuple(Items::small_shared(state.clone())), budget)
+        .map(Settled::into_value)
+}
+
+/// Deep-normalizes a reported non-empty `CounterExample` record as TLC's SpecTE does before
+/// POSTCONDITION runs, sorting its top-level fields by intern order and normalizing inner
+/// aliased records
+pub(crate) fn settle_counterexample(rec: Value, budget: Budget<'_>) -> R<Value> {
+    order::settle(rec, budget).map(Settled::into_value)
+}
+
+/// The VIEW's value as TLC fingerprints it
+fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
+    let key = order::settle_listed(v, budget)?;
+    unfingerprintable(&key, budget)?;
+    value::fingerprinted(&key);
+    Ok(key)
+}
+
+fn unsorted(v: &Value, budget: Budget<'_>) -> R<()> {
+    value::unsorted_error(v, budget).map_or(Ok(()), Err)
+}
+
+// a held filter whose predicate failed raises once TLC fingerprints it
+fn unfingerprintable(v: &Value, budget: Budget<'_>) -> R<()> {
+    unsorted(v, budget)?;
+    value::failed_filter_error(v).map_or(Ok(()), Err)
+}

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use warpspec_interp::{Limits, Options, PropertyKind, Stop, Verdict, check};
+use warpspec_interp::{Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,6 +22,15 @@ fn check_temp(
     opts: &Options,
     limits: Limits,
 ) -> Result<warpspec_interp::Report, Stop> {
+    check_temp_with(name, tla, cfg, RunConfig::recorded(opts.clone(), limits))
+}
+
+fn check_temp_with<C: warpspec_interp::RunGrant + Send>(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    config: RunConfig<C>,
+) -> Result<warpspec_interp::Report, Stop> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_interp_parity_{name}_{}_{:?}",
         std::process::id(),
@@ -33,7 +42,7 @@ fn check_temp(
     let cfg_path = dir.join(format!("{name}.cfg"));
     std::fs::write(&spec, tla).expect("write tla");
     std::fs::write(&cfg_path, cfg).expect("write cfg");
-    let res = check(&spec, &cfg_path, opts, limits);
+    let res = warpspec_interp::check_with(&spec, &cfg_path, config);
     let _ = std::fs::remove_dir_all(&dir);
     res
 }
@@ -48,7 +57,11 @@ fn mc_inner_serial_matches_tlc_counts_and_verdict() {
             workers: 4,
             ..Options::default()
         },
-        Limits::default(),
+        // fail here if each candidate order walks the entire powerset again
+        Limits {
+            max_elapsed: Some(Duration::from_secs(300)),
+            ..Limits::default()
+        },
     )
     .expect("MCInnerSerial checks");
     assert_eq!(r.verdict, Verdict::Passed);
@@ -413,15 +426,17 @@ Next == x' = x
     );
     let opts_io = Options {
         fp: Some(0),
-        effects: effects::startup(),
         ..Options::default()
     };
-    let r = check_temp(
+    let r = check_temp_with(
         "CommOverrides",
         &tla,
         "INIT Init\nNEXT Next\n",
-        &opts_io,
-        Limits::default(),
+        RunConfig {
+            grant: effects::startup(),
+            limits: Limits::default(),
+            options: opts_io,
+        },
     )
     .expect("CommOverrides checks");
     let _ = std::fs::remove_dir_all(&io_dir);
@@ -2417,9 +2432,8 @@ Next == x' = x
         ]
     );
 
-    // TLC's Java fails on a string and on values it cannot compare, in words and an order
-    // the interpreter does not reproduce
-    // TLC compares TRUE with 1 here before it meets the duplicate 1s (exit 10)
+    // TLC rejects the string argument and compares the function's images in
+    // creation order, reaching TRUE and 1 before the duplicate 1s (exit 10)
     for (name, arg) in [
         ("IsInjStr", "\"ab\""),
         ("IsInjMixed", "<<1, \"a\">>"),
@@ -2434,7 +2448,10 @@ Next == x' = x
             &Options::default(),
             Limits::default(),
         );
-        assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
+        assert!(
+            matches!(r, Ok(ref report) if matches!(report.verdict, Verdict::Assumption { .. })),
+            "{name}: {r:?}"
+        );
     }
 }
 
@@ -2520,8 +2537,12 @@ Inv == F(1 \div 0)[1] = 42 /\ F(PrintT("never"))[1] = 42
             nearest: 3,
             behavior: false,
         };
-        let out =
-            warpspec_interp::conform(&spec, &cfg_p, &Options::default(), &opts, Limits::default());
+        let out = warpspec_interp::conform(
+            &spec,
+            &cfg_p,
+            &opts,
+            RunConfig::recorded(Options::default(), Limits::default()),
+        );
         let _ = std::fs::remove_dir_all(&dir);
         out
     };
@@ -4842,7 +4863,12 @@ InvFilterSubsetFin == IsFiniteSet({y \in SUBSET F : TRUE})
 InvWalkDiff == ENABLED (x' \in (F \ {}))
 ====
 "#;
-    for inv in ["InvPass", "InvEnabledDirect", "InvUnionFin"] {
+    for inv in [
+        "InvPass",
+        "InvEnabledDirect",
+        "InvUnionFin",
+        "InvFilterSubsetFin",
+    ] {
         let r = check_temp(
             "FailedFilterPrefix",
             prefix_tla,
@@ -4852,6 +4878,16 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         )
         .expect("checked");
         assert_eq!(r.verdict, Verdict::Passed, "{inv}");
+        assert_eq!(
+            (
+                r.stats.distinct,
+                r.stats.generated,
+                r.stats.depth,
+                r.stats.queue
+            ),
+            (1, 2, 1, 0),
+            "{inv}"
+        );
     }
 
     let r = check_temp(
@@ -4910,7 +4946,6 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvEnabledFun",
         "InvCapRed",
         "InvUnionSubsetFin",
-        "InvFilterSubsetFin",
         "InvWalkDiff",
     ] {
         let err = check_temp(
@@ -5127,3 +5162,69 @@ Prop == [][Head(<<>>) = x']_x
 
 #[path = "support/effects.rs"]
 mod effects;
+
+#[test]
+fn a_time_limit_keeps_the_normalized_register_order() {
+    let spec = r#"---- MODULE Registers ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, (<<2>> :> 1) @@ (<<1>> :> 2))
+Init == x = 0 /\ DOMAIN TLCGet(1) = {<<1>>, <<2>>}
+Next == x' = x
+===="#;
+    for max_elapsed in [None, Some(Duration::from_secs(30))] {
+        let report = check_temp(
+            "Registers",
+            spec,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+            Limits {
+                max_elapsed,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.verdict, Verdict::Passed);
+        assert_eq!(
+            report.regs.get(&1).map(String::as_str),
+            Some("(<<1>> :> 2 @@ <<2>> :> 1)")
+        );
+    }
+}
+
+/// A VIEW reads `ToString(r)` of records the workers send over the wire: written in either
+/// order, each successor's record is normalized once it is a state, so both views agree and
+/// TLC finds 128 distinct states (TLC 2026.11.28: 256 generated, 128 distinct)
+#[test]
+fn a_view_of_records_from_parallel_workers_counts_as_tlc() {
+    let tla = r#"---- MODULE ViewRecPar ----
+EXTENDS TLC, Naturals
+Ord == [a |-> 0, b |-> 0]
+VARIABLES i, j, r
+Init == i \in 1..64 /\ j = 0 /\ r = [a |-> 0, b |-> 0]
+Next == \/ j = 0 /\ j' = 1 /\ i' = i /\ (r' = [b |-> 2, a |-> 1] \/ r' = [a |-> 1, b |-> 2])
+        \/ j = 1 /\ UNCHANGED <<i, j, r>>
+V == <<i, j, ToString(r)>>
+====
+"#;
+    for workers in [1, 4] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_temp(
+            "ViewRecPar",
+            tla,
+            "INIT Init\nNEXT Next\nVIEW V\n",
+            &opts,
+            Limits::default(),
+        )
+        .expect("ViewRecPar checks");
+        assert_eq!(r.verdict, Verdict::Passed, "workers {workers}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct),
+            (256, 128),
+            "workers {workers}"
+        );
+    }
+}

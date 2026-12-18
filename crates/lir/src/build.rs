@@ -138,6 +138,8 @@ pub enum BuildError {
     },
     /// A packed leaf or wide carrier whose bits do not fit where they are placed
     InvalidLayout(String),
+    /// A finished module the verifier refuses
+    Unverified(crate::verify::VerifyError),
 }
 
 impl fmt::Display for BuildError {
@@ -207,6 +209,7 @@ impl fmt::Display for BuildError {
             Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
             Self::UnsupportedExpression(msg) => write!(f, "unsupported staged scalar: {msg}"),
             Self::InvalidMeta(msg) => write!(f, "inconsistent module metadata: {msg}"),
+            Self::Unverified(e) => write!(f, "a module the verifier refuses: {e}"),
             Self::IndexOutOfBounds { index, len } => {
                 write!(f, "index {index} out of bounds for array of length {len}")
             }
@@ -2709,9 +2712,13 @@ impl ModuleBuilder {
         })
     }
 
-    /// Finishes the [`Module`] and builds its validated [`ModelMeta`] for `name`.
-    pub fn finish_with_meta(self, name: &str) -> BuildResult<(Module, ModelMeta)> {
-        let module = self.finish()?;
+    /// Finishes the [`Module`], verifies it for a verdict run, and builds its [`ModelMeta`] for
+    /// `name`
+    pub fn finish_with_meta(
+        self,
+        name: &str,
+    ) -> BuildResult<(crate::verify::VerifiedModule, ModelMeta)> {
+        let module = crate::verify::verify(self.finish()?).map_err(BuildError::Unverified)?;
         let liveness = match &module.live {
             Liveness::Off => None,
             Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
@@ -2918,16 +2925,15 @@ impl<'m> FnState<'m> {
                 }
                 Ok(())
             }
-            ExprKind::Int(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => Ok(()),
+            ExprKind::Int(_) | ExprKind::Bool(_) => Ok(()),
+            ExprKind::Sink(s) => s
+                .operands()
+                .into_iter()
+                .try_for_each(|x| self.check_expr_scopes(x, bound)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-                self.check_expr_scopes(x, bound)
-            }
+            | ExprKind::Fill(x) => self.check_expr_scopes(x, bound),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 self.check_expr_scopes(a, bound)?;
                 self.check_expr_scopes(b, bound)
@@ -3593,6 +3599,19 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             ty: Ty::Unit,
         }));
         Ok(())
+    }
+
+    /// Whether the sink checks pruned successors ([`SinkCall::ChecksPruned`]), a bool
+    pub fn sink_checks_pruned(&self) -> BuildResult<StagedVal> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.checks_pruned()".into(),
+            });
+        }
+        Ok(StagedVal::from_expr(Expr {
+            kind: ExprKind::Sink(SinkCall::ChecksPruned),
+            ty: Ty::Bool,
+        }))
     }
 
     /// Emits a checked runtime/visitor host call statement.
@@ -4593,16 +4612,12 @@ fn is_pure_path(e: &Expr) -> bool {
 fn expr_has_local(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Local(_) => true,
-        ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Const(_)
-        | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => false,
+        ExprKind::Sink(s) => s.operands().into_iter().any(expr_has_local),
         ExprKind::Block { body, .. } => block_has_local(body),
-        ExprKind::Unary(_, x)
-        | ExprKind::Cast(x)
-        | ExprKind::Field(x, _)
-        | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => expr_has_local(x),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            expr_has_local(x)
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_has_local(a) || expr_has_local(b),
         ExprKind::Select(c, a, b) => expr_has_local(c) || expr_has_local(a) || expr_has_local(b),
         ExprKind::Intrinsic(_, xs)
@@ -4654,11 +4669,11 @@ fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
                 in_expr(s, words)
             }
             ExprKind::Block { body, .. } => validate_sink_emit_width(body, words),
+            ExprKind::Sink(s) => s.operands().into_iter().try_for_each(|x| in_expr(x, words)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Pruned(x)) => in_expr(x, words),
+            | ExprKind::Fill(x) => in_expr(x, words),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 in_expr(a, words)?;
                 in_expr(b, words)

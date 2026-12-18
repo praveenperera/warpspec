@@ -23,7 +23,9 @@ impl Cx {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>> Gen<'a, B, C> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>> + Clone>
+    Gen<'a, B, C>
+{
     /// Try a quantifier without committing effects or bindings from a declined search
     pub(super) fn quant_sets(
         &self,
@@ -60,7 +62,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         bounds: &'a [Bound],
         body: &'a Ast,
     ) -> R<Option<V>> {
-        let mut sets: Vec<V> = Vec::new();
+        let mut sets: Vec<Carried<V>> = Vec::new();
         let mut cases = 1usize;
         for b in bounds {
             let set = if b.shares_set {
@@ -70,9 +72,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if !cx.fn_origins.is_empty() {
                     return Ok(None);
                 }
-                untagged(&v).clone()
+                self.carried_domain(cx, env, &b.set, untagged(&v).clone())
             };
-            let size = match &set {
+            let size = match set.value() {
                 V::Set(u, _) if self.in_tlc_order(&u.list) => u.len(),
                 V::Sparse(t, _, slots) if packs_in_tlc_order(t, &self.order) => slots.len(),
                 _ => return Ok(None),
@@ -89,7 +91,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Ok(None);
         }
         // unrolling a single comparison with a literal folds it into bit tests
-        if let ([bound], [V::Set(..)], Ast::Bin("=" | "#", a, b)) = (bounds, sets.as_slice(), body)
+        if let ([bound], [domain], Ast::Bin("=" | "#", a, b)) = (bounds, sets.as_slice(), body)
+            && matches!(domain.value(), V::Set(..))
             && !bound.tuple
             && let [name] = bound.names.as_slice()
             && [(a, b), (b, a)].iter().any(|(x, literal)| {
@@ -110,12 +113,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut cursors = Vec::new();
         for (b, set) in bounds.iter().zip(&sets) {
             let rep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
-            let owed = self.materialization(Some(cx), env, &b.set, 32);
+            let owed = set.obligations();
             for group in 0..if b.tuple { 1 } else { b.names.len() } {
                 let id = self.tmp.get();
                 self.tmp.set(id + 1);
                 let index = Temp(id);
-                let (end, present, value) = match set {
+                let (end, present, value) = match set.value() {
                     V::Set(u, ws) => {
                         let words = ws
                             .iter()
@@ -148,7 +151,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     _ => unreachable!(),
                 };
-                inner = Self::bind_member_with_origins(
+                inner = self.bind_member_with_origins(
                     &inner,
                     b,
                     group,
@@ -158,7 +161,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     None,
                     &OriginTree::default(),
                     rep,
-                    &owed,
+                    owed,
                 )?;
                 cursors.push(Cursor {
                     index,
@@ -186,7 +189,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .ev(&mut sub, &inner, body)
                 .and_then(|v| self.expect_bool(&mut sub, v))
             {
-                Ok(V::C(CV::Bool(b))) => {
+                Ok(V::C(Value::Bool(b))) => {
                     constant = Some(b);
                     Root::from(b)
                 }
@@ -225,12 +228,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && sub.checks.is_empty()
         {
             if b == forall {
-                return Ok(Some(V::C(CV::Bool(b))));
+                return Ok(Some(V::C(Value::Bool(b))));
             }
-            let mut any = V::C(CV::Bool(true));
+            let mut any = V::C(Value::Bool(true));
             for (bound, set) in bounds.iter().zip(&sets) {
                 if !bound.shares_set {
-                    let present = self.set_non_empty(cx, set)?;
+                    let present = self.set_non_empty(cx, set.value())?;
                     any = self.and(cx, any, present)?;
                 }
             }
@@ -287,15 +290,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Decode a universe position once per iteration, preserving tuple and record structure
-    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &Root, values: &[CV]) -> R<V> {
+    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &Root, values: &[Value]) -> R<V> {
         if values.len() == 1 {
             return Ok(V::C(values[0].clone()));
         }
-        if let CV::Int(lo) = values[0]
-            && values
-                .iter()
-                .enumerate()
-                .all(|(i, v)| lo.checked_add(i as i64).is_some_and(|x| *v == CV::Int(x)))
+        if let Value::Int(lo) = values[0]
+            && values.iter().enumerate().all(|(i, v)| {
+                lo.checked_add(i as i64)
+                    .is_some_and(|x| *v == Value::Int(x))
+            })
         {
             let hi = lo + (values.len() - 1) as i64;
             return Ok(self.ti(
@@ -307,7 +310,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ));
         }
         // keep the code table outside the search so each cursor needs only one load
-        let ty = Ty::quant_member_type(values)?;
+        let ty = Ty::quant_member_type(&self.order, values)?;
         if let Ty::Enum(u) = &ty {
             return Ok(V::E(u.clone(), index.into()));
         }

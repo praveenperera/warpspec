@@ -43,7 +43,7 @@ pub(crate) struct Raised {
     pub kind: Kind,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Registers each encoding check among `raised`, which the operator that staged `v`

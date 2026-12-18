@@ -98,9 +98,8 @@ fn substituted_write_spec(key: &str) -> String {
 
 /// TLC computes `D` at each use of `C` under `C <- D`, numeric and named key alike, so
 /// the second use writes again (exit 0, 5 distinct, 10 generated), where a named write in
-/// a plain definition folds at startup. The interpreter refuses the numeric substitution it
-/// cannot compute at startup and the compiled runs a named register or a register write
-/// under `--compact`; every run that answers gives TLC's counts
+/// a plain definition folds at startup. Compiled runs refuse a named register or a register
+/// write under `--compact`; every run that answers gives TLC's counts
 #[test]
 fn a_substituted_definition_writes_its_register_at_each_use() {
     for key in ["1", "\"s:d\""] {
@@ -111,9 +110,7 @@ fn a_substituted_definition_writes_its_register_at_each_use() {
         {
             let at = format!("{key} on {run:?}: {v}");
             let refused = match run {
-                Run::AutoCold | Run::AutoWarm => None,
-                Run::Interp if named => None,
-                Run::Interp => Some("generation"),
+                Run::AutoCold | Run::AutoWarm | Run::Interp => None,
                 _ if named => Some("generation"),
                 Run::JitCompact | Run::JitSpill => Some("runner"),
                 Run::Jit | Run::Rustc => None,
@@ -1145,6 +1142,51 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, TLCGet("stats").generated,
 ====
 "#;
 
+/// What TLC prints for `Post` under `RAISED_FIRST`, laid out by `Values.ppr` since the value
+/// is wider than its line (tla2tools.jar with CommunityModules-deps.jar,
+/// `java -cp tla2tools.jar:CommunityModules-deps.jar tlc2.TLC -workers 1 M`)
+const RAISED_FIRST_POST: &[&str] = &[
+    r#"<< "POST","#,
+    r#"   2,"#,
+    r#"   2,"#,
+    r#"   0,"#,
+    r#"   2,"#,
+    r#"   [ state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>},"#,
+    r#"     console |-> FALSE,"#,
+    r#"     action |->"#,
+    r#"         { << <<1, [x |-> 0]>>,"#,
+    r#"              [ name |-> "Next","#,
+    r#"                location |->"#,
+    r#"                    [ beginLine |-> 5,"#,
+    r#"                      beginColumn |-> 9,"#,
+    r#"                      endLine |-> 5,"#,
+    r#"                      endColumn |-> 27,"#,
+    r#"                      module |-> "M" ] ],"#,
+    r#"              <<2, [x |-> 1]>> >> } ] >>"#,
+];
+
+/// [`RAISED_FIRST_POST`] once an unused definition gave `location`, `beginColumn` and
+/// `endColumn` earlier ranks than RecordValue does (the same jar and command)
+const RAISED_FIRST_POST_REORDERED: &[&str] = &[
+    r#"<< "POST","#,
+    r#"   2,"#,
+    r#"   2,"#,
+    r#"   0,"#,
+    r#"   2,"#,
+    r#"   [ state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>},"#,
+    r#"     console |-> FALSE,"#,
+    r#"     action |->"#,
+    r#"         { << <<1, [x |-> 0]>>,"#,
+    r#"              [ location |->"#,
+    r#"                    [ beginColumn |-> 9,"#,
+    r#"                      endColumn |-> 27,"#,
+    r#"                      beginLine |-> 5,"#,
+    r#"                      endLine |-> 5,"#,
+    r#"                      module |-> "M" ],"#,
+    r#"                name |-> "Next" ],"#,
+    r#"              <<2, [x |-> 1]>> >> } ] >>"#,
+];
+
 /// Without `-continue`, TLC stops at the error at `x = 1` (exit 255; 2 generated, 2
 /// distinct, 0 left, trace 0, 1). With deadlock checking on and no successor generated from
 /// `x = 1`, its worker goes on to check the state for a deadlock, which prints nothing past
@@ -1154,15 +1196,32 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, TLCGet("stats").generated,
 /// runs
 #[test]
 fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
-    let post = "<<\"POST\", 2, 2, 0, 2, [state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, console |-> FALSE, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 5, endColumn |-> 27, endLine |-> 5, module |-> \"M\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>}]>>";
+    // even an unused definition can give these fields earlier ranks than RecordValue
+    let prior = RAISED_FIRST.replace(
+        "====",
+        "Prior == <<\"location\", \"beginColumn\", \"endColumn\">>\n====",
+    );
     let cases = [
-        ("Next", "", [2, 2, 0], Some(post)),
-        ("Next", "CHECK_DEADLOCK FALSE\n", [2, 2, 0], None),
-        ("Spread", "", [3, 4, 1], None),
+        (RAISED_FIRST, "Next", "", [2, 2, 0], Some(RAISED_FIRST_POST)),
+        (
+            &prior,
+            "Next",
+            "",
+            [2, 2, 0],
+            Some(RAISED_FIRST_POST_REORDERED),
+        ),
+        (
+            RAISED_FIRST,
+            "Next",
+            "CHECK_DEADLOCK FALSE\n",
+            [2, 2, 0],
+            None,
+        ),
+        (RAISED_FIRST, "Spread", "", [3, 4, 1], None),
     ];
-    for (next, extra, counts, printed) in cases {
+    for (spec, next, extra, counts, printed) in cases {
         let cfg = format!("INIT Init\nNEXT {next}\nPOSTCONDITION Post\n{extra}");
-        for (run, code, v) in check_every_run(RAISED_FIRST, &cfg, &[], &["--threads", "1"]) {
+        for (run, code, v) in check_every_run(spec, &cfg, &[], &["--threads", "1"]) {
             let at = format!("{next} {extra:?} on {run:?}: {v}");
             assert_eq!(code, Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
@@ -1173,7 +1232,7 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
                 "{at}"
             );
             match printed {
-                Some(p) => assert_eq!(v["postcondition"]["printed"], json!([p]), "{at}"),
+                Some(p) => assert_eq!(v["postcondition"]["printed"], json!(p), "{at}"),
                 None => assert!(v["postcondition"].is_null(), "{at}"),
             }
         }
@@ -1189,11 +1248,12 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         let (code, text) = tlc(dir.path(), backend, &["M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(255), "{at}");
+        let post = RAISED_FIRST_POST.join("\n");
         let mut from = 0;
         for line in [
             "Error: The behavior up to this point is:",
             "x = 1",
-            post,
+            &post,
             "2 states generated, 2 distinct states found, 0 states left on queue.",
         ] {
             let found = text[from..]
@@ -1214,13 +1274,18 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         assert_eq!(totals(&at, &v), [2, 2, 0], "{at}");
         assert_eq!(trace(&v), None, "{at}");
         assert!(v["runner"]["trace"].is_null(), "{at}");
-        assert_eq!(v["postcondition"]["printed"], json!([post]), "{at}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(RAISED_FIRST_POST),
+            "{at}"
+        );
     }
 
-    // With --trace-limit 1, neither the interpreter nor compiled backends can supply the
-    // CounterExample TLC passes to the POSTCONDITION when Next raises before any successor, so
-    // every backend must stop cleanly without a verdict; Spread and CHECK_DEADLOCK FALSE never
-    // run the POSTCONDITION and keep exit 255
+    // With --trace-limit 1, the interpreter still keeps the path it searched, so it hands the
+    // POSTCONDITION TLC's whole CounterExample and only the report leaves the trace out. The
+    // compiled backends keep no trace past the limit, so they cannot supply it and must stop
+    // without a verdict. Spread and CHECK_DEADLOCK FALSE never run the POSTCONDITION and keep
+    // exit 255
     for (run, code, v) in check_every_run(
         RAISED_FIRST,
         cfg,
@@ -1228,14 +1293,28 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         &["--threads", "1", "--trace-limit", "1"],
     ) {
         let at = format!("Next --trace-limit 1 on {run:?}: {v}");
-        assert_stop(
-            &at,
-            code,
-            &v,
-            "generation",
-            "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample",
-            false,
-        );
+        match run {
+            Run::Interp | Run::AutoCold => {
+                assert_eq!(code, Some(255), "{at}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                assert_eq!(totals(&at, &v), [2, 2, 0], "{at}");
+                assert_eq!(trace(&v), None, "{at}");
+                assert_eq!(
+                    v["postcondition"]["printed"],
+                    json!(RAISED_FIRST_POST),
+                    "{at}"
+                );
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{at}");
+            }
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc | Run::AutoWarm => assert_stop(
+                &at,
+                code,
+                &v,
+                "generation",
+                "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample",
+                false,
+            ),
+        }
     }
     for (next, extra, counts) in [
         ("Next", "CHECK_DEADLOCK FALSE\n", [2, 2, 0]),

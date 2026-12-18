@@ -1,14 +1,33 @@
 //! Typed modules emitted as Rust, compiled under strict warnings and compared to TLC and the interpreter
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use warpspec_gen::fixtures::{module, probe};
+use warpspec_gen::fixtures::{module, probe, rust_model};
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Pass, Ty};
-use warpspec_lir::{RustOptions, emit_rust, emit_rust_with};
+use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
+use warpspec_lir::traced::{Event, TraceWalk};
+use warpspec_lir::{ProbeModule, RustOptions, emit_rust, emit_rust_with, verify, verify_probe};
+
+/// `m` verified, as the emitter takes it
+fn verified(m: Module) -> ProbeModule {
+    verify_probe(m).unwrap_or_else(|e| panic!("verify: {e}"))
+}
+
+/// Whether the verifier or the emitter under `opts` refuses `m`
+fn refused_with(m: Module, opts: &RustOptions) -> bool {
+    verify_probe(m)
+        .ok()
+        .is_none_or(|v| emit_rust_with(&v, opts).is_err())
+}
+
+/// Whether the verifier or the emitter refuses `m`
+fn refused(m: Module) -> bool {
+    refused_with(m, &RustOptions::default())
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -86,14 +105,14 @@ fn every_checked_in_model_emits_warning_free_rust() {
                 s.spawn(move || -> Option<String> {
                     let mut m = probe(name);
                     if m.meta.pruned_checks {
-                        // Default emission must refuse skipped pruned-state checks so a pruned
+                        // A verdict module never skips pruned-state checks, so a pruned
                         // invariant failure can never silently become a pass.
-                        if emit_rust(&m).is_ok() {
+                        if verify(m.clone().into_module()).is_ok() {
                             return Some(format!(
-                                "{name}: emit_rust must refuse pruned_checks=true, pruned_lowered=false"
+                                "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
                             ));
                         }
-                        m=module(name);
+                        m = module(name).into();
                     }
                     let opts = RustOptions {
                         // Some checked-in pruned models have trace decoders outside the subset.
@@ -486,14 +505,14 @@ fn emitted_rust_host_arena_visitor_and_features() {
     let m = mb.finish().unwrap();
 
     // Without visit_module, visitor calls are cleanly rejected.
-    assert!(emit_rust(&m).is_err());
+    assert!(refused(m.clone()));
 
     let opts = RustOptions {
         crate_attrs: false,
         visit_module: Some("visit".into()),
         ..RustOptions::default()
     };
-    let emitted = emit_rust_with(&m, &opts).expect("emit with visit_module");
+    let emitted = emit_rust_with(&verified(m.clone()), &opts).expect("emit with visit_module");
     assert!(!emitted.features.uses_sink);
     assert!(!emitted.features.uses_live);
     assert_eq!(emitted.features.widest_int, 64);
@@ -614,7 +633,7 @@ fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
         m.meta.init_stop = Some(stop.clone());
         let it = Interp::new(&m).unwrap();
         let emitted = emit_rust_with(
-            &m,
+            &verified(m.clone()),
             &RustOptions {
                 crate_attrs: false,
                 ..RustOptions::default()
@@ -828,7 +847,7 @@ fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing_and_prun
     let m = mb.finish().unwrap();
     let it = Interp::new(&m).unwrap();
     let emitted = emit_rust_with(
-        &m,
+        &verified(m.clone()),
         &RustOptions {
             crate_attrs: false,
             ..RustOptions::default()
@@ -979,7 +998,7 @@ fn main() {{
         })
         .unwrap();
     let rt_src_mod = rt_mb.finish().unwrap();
-    let standalone = emit_rust(&rt_src_mod).expect("standalone emit");
+    let standalone = emit_rust(&verified(rt_src_mod.clone())).expect("standalone emit");
     let rt_live = warpspec_lir::wire::from_str(
         &warpspec_lir::wire::to_string(&rt_src_mod, &standalone).unwrap(),
         &standalone,
@@ -1027,31 +1046,28 @@ fn main() {{
     // while allowing disjoint tuple field mutable borrows (`f(&mut t.0, &mut t.1)`).
     let mut bad_meta = rt_src_mod.clone();
     bad_meta.meta.check_deadlock = true;
-    assert!(emit_rust(&bad_meta).is_err());
+    assert!(refused(bad_meta.clone()));
     let mut bad_ig = rt_src_mod.clone();
     bad_ig.consts.push(warpspec_lir::ir::Const {
         name: "INIT_GENERATED".into(),
         ty: Ty::Int(Int::U64),
         value: warpspec_lir::ir::ConstVal::Int(99),
     });
-    assert!(emit_rust(&bad_ig).is_err());
+    assert!(refused(bad_ig.clone()));
     // Disabling `emit_meta_consts` must still validate explicit constants against `Meta`.
-    assert!(
-        emit_rust_with(
-            &bad_ig,
-            &RustOptions {
-                emit_meta_consts: false,
-                ..RustOptions::default()
-            }
-        )
-        .is_err()
-    );
+    assert!(refused_with(
+        bad_ig.clone(),
+        &RustOptions {
+            emit_meta_consts: false,
+            ..RustOptions::default()
+        }
+    ));
     let mut with_intern = rt_src_mod.clone();
     with_intern.intern = Some(warpspec_lir::ir::Intern::default());
-    assert!(emit_rust(&with_intern).is_err());
+    assert!(refused(with_intern.clone()));
     assert!(
         emit_rust_with(
-            &with_intern,
+            &verified(with_intern.clone()),
             &RustOptions {
                 allow_omitted_intern: true,
                 ..RustOptions::default()
@@ -1135,7 +1151,7 @@ fn main() {{
             ],
         },
     });
-    assert!(emit_rust(&raw_borrow_mod).is_err());
+    assert!(refused(raw_borrow_mod.clone()));
 
     let mut mb_tup_split = ModuleBuilder::new();
     mb_tup_split
@@ -1166,7 +1182,8 @@ fn main() {{
             b.ret(tup.get().field(0)?)
         })
         .unwrap();
-    let tup_code = emit_rust(&mb_tup_split.finish().unwrap()).expect("disjoint tuple borrows emit");
+    let tup_code =
+        emit_rust(&verified(mb_tup_split.finish().unwrap())).expect("disjoint tuple borrows emit");
     let tup_rs = dir.join("tup_split.rs");
     let tup_rlib = dir.join("libtup_split.rlib");
     std::fs::write(&tup_rs, &tup_code).unwrap();
@@ -1212,8 +1229,8 @@ fn main() {{
             b.ret(arr.get().index(StagedVal::u64(0))?.field(0)?)
         })
         .unwrap();
-    let arr_tup_code =
-        emit_rust(&mb_arr_tup.finish().unwrap()).expect("dynamic array-of-tuple disjoint fields");
+    let arr_tup_code = emit_rust(&verified(mb_arr_tup.finish().unwrap()))
+        .expect("dynamic array-of-tuple disjoint fields");
     let arr_tup_rs = dir.join("arr_tup_split.rs");
     let arr_tup_rlib = dir.join("libarr_tup_split.rlib");
     std::fs::write(&arr_tup_rs, &arr_tup_code).unwrap();
@@ -1379,7 +1396,7 @@ fn main() {{
         .unwrap();
     let lp_mod = mb_live_param.finish().unwrap();
     let lp_code = emit_rust_with(
-        &lp_mod,
+        &verified(lp_mod.clone()),
         &RustOptions {
             emit_abi_helpers: true,
             ..RustOptions::default()
@@ -1400,7 +1417,7 @@ fn main() {{
         bare.name = "step_fault".into();
         live.funcs.push(bare);
     }
-    assert!(emit_rust(&raw_bare_live).is_err());
+    assert!(refused(raw_bare_live.clone()));
 
     // both the builder and emitter reserve these names for the model ABI
     let mut mb_slot = ModuleBuilder::new();
@@ -1429,7 +1446,7 @@ fn main() {{
             ))],
         },
     });
-    assert!(emit_rust(&raw_slot_mod).is_err());
+    assert!(refused(raw_slot_mod.clone()));
 
     // Alias parent borrow conflict: `let r = &mut x; swap2(&mut x.0, &mut r.1)` must be rejected.
     let mut mb_parent_alias = ModuleBuilder::new();
@@ -1498,7 +1515,7 @@ fn main() {{
             b.ret(x.get().field(0)?)
         })
         .unwrap();
-    let nr_code = emit_rust(&mb_nested_reborrow.finish().unwrap())
+    let nr_code = emit_rust(&verified(mb_nested_reborrow.finish().unwrap()))
         .expect("nested disjoint reborrow emits cleanly");
     let nr_rs = dir.join("nested_reborrow.rs");
     let nr_rlib = dir.join("libnested_reborrow.rlib");
@@ -1527,8 +1544,8 @@ fn main() {{
         strings: vec![],
         init: vec![],
     }));
-    let emitted_handle =
-        emit_rust_with(&with_handle, &RustOptions::default()).expect("emit handle");
+    let emitted_handle = emit_rust_with(&verified(with_handle.clone()), &RustOptions::default())
+        .expect("emit handle");
     assert!(emitted_handle.features.uses_pruned_trace);
     assert_eq!(emitted_handle.features.widest_int, 128);
     assert!(
@@ -1544,21 +1561,15 @@ fn main() {{
         "Visit::handle must not have a silent no-op default"
     );
 
-    // 3c. `pruned_checks=true, pruned_lowered=false` is refused by default, allowed with
-    //     `allow_skipped_pruned_checks: true`.
+    // 3c. `pruned_checks=true, pruned_lowered=false` never verifies as a verdict module, and
+    //     emits only as a probe
     let pruned_skipped = probe("trace_pruned");
     assert!(pruned_skipped.meta.pruned_checks && !pruned_skipped.meta.pruned_lowered);
-    assert!(emit_rust(&pruned_skipped).is_err());
-    assert!(
-        emit_rust_with(
-            &pruned_skipped,
-            &RustOptions {
-                allow_skipped_pruned_checks: true,
-                ..RustOptions::default()
-            }
-        )
-        .is_ok()
+    assert_eq!(
+        verify(pruned_skipped.clone().into_module()).unwrap_err(),
+        warpspec_lir::VerifyError::DroppedPrunedChecks
     );
+    assert!(emit_rust(&pruned_skipped).is_ok());
 
     // compare visitor output before and after serialization
     for name in ["trace_pruned", "trace_pruned_init"] {
@@ -1596,5 +1607,474 @@ fn main() {{
         }
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes each trace event a walk hands it as a line, and stops the walk at the first when
+/// `stop` is set
+struct TraceLines {
+    out: String,
+    stop: bool,
+    /// The kept successors, for a search that reaches the states to compare on
+    kept: Vec<Vec<u64>>,
+}
+
+fn hex_words(ws: &[u64]) -> String {
+    ws.iter().map(|w| format!(" {w:x}")).collect()
+}
+
+impl interp::Sink for TraceLines {
+    fn generated(&mut self) {}
+    fn overflow(&mut self) {}
+    fn emit(&mut self, _: Value) {}
+    fn pruned(&mut self, _: u32) {}
+
+    fn trace(&mut self, ev: Event<'_>) -> Result<bool, interp::Error> {
+        match ev {
+            Event::Kept {
+                slot,
+                copies,
+                state,
+            } => {
+                writeln!(self.out, "K {slot:x} {copies:x}{}", hex_words(state)).unwrap();
+                self.kept.push(state.to_vec());
+            }
+            Event::Overflow {
+                slot,
+                site,
+                check,
+                cursor,
+            } => writeln!(self.out, "O {slot:x} {site:x} {check}{}", hex_words(cursor)).unwrap(),
+            Event::Pruned { slot, code, cursor } => {
+                writeln!(self.out, "P {slot:x} {code:x}{}", hex_words(cursor)).unwrap()
+            }
+        }
+        Ok(self.stop)
+    }
+}
+
+/// The interpreter's run of `walk` from `s`: its events, its count, and the kept successors
+fn interp_walk(it: &Interp, walk: TraceWalk, s: &[u64], stop: bool) -> (String, Vec<Vec<u64>>) {
+    let mut sink = TraceLines {
+        out: String::new(),
+        stop,
+        kept: Vec::new(),
+    };
+    let state = Value::Array(
+        s.iter()
+            .map(|&w| Value::Int(Int::U64, i128::from(w)))
+            .collect(),
+    );
+    let n = it
+        .call(walk.name(), &mut [state], Some(&mut sink))
+        .unwrap_or_else(|e| panic!("{}: {e}", walk.name()))
+        .bits()
+        .expect("a u32 count");
+    writeln!(sink.out, "= {n:x}").unwrap();
+    (sink.out, sink.kept)
+}
+
+/// The trace walks warpspec-lir writes, emitted as Rust and compiled, hand their sink the
+/// interpreter's events on every state a short search reaches: kept successors with the
+/// copies TLC counts, a build that stops the search with its site, check and cursor, a pruned
+/// successor that fails a check with its code and cursor, and the walk's count, under both
+/// walks and with a sink that stops the walk at its first event. The models cover family
+/// cursors, pruned checks, every ABI fault, a fork past `MULT_MAX` and a count past a u32
+#[test]
+fn emitted_trace_walks_match_the_interpreter() {
+    let dir = scratch("trace-walks");
+    let driver = r#"
+mod model {
+@MODEL@
+}
+
+use std::fmt::Write as _;
+
+struct Lines {
+    out: String,
+    stop: bool,
+}
+
+fn hex_words(ws: &[u64]) -> String {
+    ws.iter().map(|w| format!(" {w:x}")).collect()
+}
+
+impl model::TraceSink for Lines {
+    fn trace_kept(&mut self, slot: u32, copies: u32, state: &model::State) -> bool {
+        writeln!(self.out, "K {slot:x} {copies:x}{}", hex_words(state)).unwrap();
+        self.stop
+    }
+    fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool {
+        writeln!(self.out, "O {slot:x} {site:x} {check}{}", hex_words(cursor)).unwrap();
+        self.stop
+    }
+    fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool {
+        writeln!(self.out, "P {slot:x} {code:x}{}", hex_words(cursor)).unwrap();
+        self.stop
+    }
+}
+
+const STATES: &[model::State] = &[@STATES@];
+
+fn main() {
+    let mut out = String::new();
+    for s in STATES {
+        for stop in [false, true] {
+            let mut sink = Lines { out: String::new(), stop };
+            let n = model::traced_successors(s, &mut sink);
+            writeln!(sink.out, "= {n:x}").unwrap();
+            out += &sink.out;
+            let mut sink = Lines { out: String::new(), stop };
+            let n = model::traced_builds(s, &mut sink);
+            writeln!(sink.out, "= {n:x}").unwrap();
+            out += &sink.out;
+        }
+    }
+    print!("{out}");
+}
+"#;
+    let (mut events, mut pruned) = (0, 0);
+    for name in [
+        "trace_pruned",
+        "pruned_family",
+        "abi_faults",
+        "wide_fork",
+        "fork_violation",
+        "sum_count",
+        "trace_hanoi",
+    ] {
+        let m = module(name);
+        let it = Interp::new(&m).expect("an interpreter");
+        let w = m.meta.words as usize;
+        // a short search over the walk's own kept successors, which stays small however many
+        // copies a build counts
+        let mut states: Vec<Vec<u64>> = m.meta.init.chunks(w).map(<[u64]>::to_vec).collect();
+        let mut seen: HashSet<Vec<u64>> = states.iter().cloned().collect();
+        let mut at = 0;
+        while at < states.len() && states.len() < 40 {
+            let (_, kept) = interp_walk(&it, TraceWalk::Builds, &states[at], false);
+            for t in kept {
+                if states.len() < 40 && seen.insert(t.clone()) {
+                    states.push(t);
+                }
+            }
+            at += 1;
+        }
+        let mut want = String::new();
+        for s in &states {
+            for stop in [false, true] {
+                for walk in [TraceWalk::Full, TraceWalk::Builds] {
+                    want += &interp_walk(&it, walk, s, stop).0;
+                }
+            }
+        }
+        events += want.lines().filter(|l| !l.starts_with('=')).count();
+        pruned += want.lines().filter(|l| l.starts_with('P')).count();
+
+        let emitted = emit_rust_with(
+            &m,
+            &RustOptions {
+                crate_attrs: false,
+                emit_pruned_trace: false,
+                ..RustOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(emitted.features.uses_trace_sink, "{name}");
+        let indented: String = emitted.code.lines().map(|l| format!("    {l}\n")).collect();
+        let literal: Vec<String> = states
+            .iter()
+            .map(|s| {
+                let ws: Vec<String> = s.iter().map(|w| format!("{w:#x}")).collect();
+                format!("[{}]", ws.join(", "))
+            })
+            .collect();
+        let src = format!(
+            "#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]\n{}",
+            driver
+                .replace("@MODEL@", &indented)
+                .replace("@STATES@", &literal.join(", "))
+        );
+        let rs_path = dir.join(format!("{name}.rs"));
+        std::fs::write(&rs_path, src).unwrap();
+        let got = compile_and_run_bin(
+            &rs_path,
+            &dir.join(name),
+            &["-C", "opt-level=1", "-C", "overflow-checks=on"],
+        );
+        assert_eq!(got, want, "{name}");
+    }
+    assert!(events >= 200, "only {events} events");
+    assert!(pruned >= 4, "only {pruned} pruned events");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model file `--out` writes and the rustc runner builds, compiled as the host includes
+/// it: a search through its host entry points reaches TLC's counts, and its `trace` module
+/// prints every reached state as the state layout every other backend decodes by prints it.
+/// The models cover records, functions, sets of strings, wide sequences, sparse sets and
+/// several variables of each
+#[test]
+fn runner_files_search_to_tlc_counts_and_print_states_as_the_layout_decodes() {
+    let dir = scratch("runner");
+    let driver = r#"#[path = "model.rs"]
+mod model;
+
+use std::collections::HashSet;
+
+struct Collect {
+    out: Vec<model::State>,
+    generated: u64,
+}
+
+impl model::Sink for Collect {
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
+    fn emit(&mut self, s: &model::State) {
+        self.out.push(*s);
+    }
+    fn overflow(&mut self) {}
+    fn pruned(&mut self, _code: u32) {}
+}
+
+fn main() {
+    let p = model::Params;
+    let mut seen = HashSet::new();
+    let mut order: Vec<model::State> = Vec::new();
+    for s in &model::INIT {
+        if seen.insert(model::fingerprint(s)) {
+            order.push(*s);
+        }
+    }
+    let mut generated = model::INIT_GENERATED;
+    let mut at = 0;
+    while at < order.len() && order.len() < 100_000 {
+        let s = order[at];
+        at += 1;
+        let mut k = Collect { out: Vec::new(), generated: 0 };
+        let _ = model::successors(&s, &p, &mut k);
+        generated += k.generated;
+        for t in k.out {
+            if seen.insert(model::fingerprint(&t)) {
+                order.push(t);
+            }
+        }
+    }
+    println!("{} {generated}", order.len());
+    for s in order.iter().take(20_000) {
+        let words: Vec<String> = s.iter().map(|w| format!("{w:x}")).collect();
+        let mut line = words.join(" ");
+        for i in 0..model::VAR_NAMES.len() {
+            line.push('\t');
+            model::trace::fmt_var(s, i, &mut line).unwrap();
+        }
+        println!("{line}");
+    }
+}
+"#;
+    let names = [
+        ("ewd998big_n2", Some("16354 83308")),
+        ("trace_rich", None),
+        ("trace_values", None),
+        ("trace_samelevel", None),
+        ("trace_missionaries", None),
+        ("trace_wideseq", None),
+        ("trace_familycut", None),
+        ("trace_pruned", None),
+        ("sym_sparse", None),
+        ("voting", None),
+    ];
+    let failures: Vec<String> = std::thread::scope(|sc| {
+        let runs: Vec<_> = names
+            .iter()
+            .map(|&(name, counts)| {
+                let dir = dir.join(name);
+                sc.spawn(move || -> Result<usize, String> {
+                    let rm = rust_model(name);
+                    let layout = rm.layout;
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("model.rs"), &rm.src).unwrap();
+                    std::fs::write(dir.join("main.rs"), driver).unwrap();
+                    let out = compile_and_run_bin(
+                        &dir.join("main.rs"),
+                        &dir.join(name),
+                        &["-C", "opt-level=1", "-C", "overflow-checks=on"],
+                    );
+                    let mut lines = out.lines();
+                    let first = lines.next().ok_or(format!("{name}: no output"))?;
+                    if let Some(want) = counts
+                        && first != want
+                    {
+                        return Err(format!("{name}: searched to {first}, TLC to {want}"));
+                    }
+                    let mut states = 0;
+                    for line in lines {
+                        let mut cols = line.split('\t');
+                        let words: Vec<u64> = cols
+                            .next()
+                            .unwrap()
+                            .split(' ')
+                            .map(|w| u64::from_str_radix(w, 16).unwrap())
+                            .collect();
+                        for (i, got) in cols.enumerate() {
+                            let want = layout
+                                .decode_var(&words, i)
+                                .ok_or(format!("{name}: no variable {i}"))?
+                                .to_tla();
+                            if got != want {
+                                return Err(format!(
+                                    "{name}: variable {i} of {words:x?} prints as {got}, the layout decodes {want}"
+                                ));
+                            }
+                        }
+                        states += 1;
+                    }
+                    Ok(states)
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|h| match h.join().unwrap() {
+                Ok(n) if n > 0 => None,
+                Ok(_) => Some("a model printed no state".into()),
+                Err(e) => Some(e),
+            })
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sink that skips pruned checks (`Sink::PRUNED` false, as cuda-oxide's kernels have without
+/// `warpspec_gpu_pruned_checks`) runs none of them, so a wide fork whose representative the
+/// CONSTRAINT prunes still stops the run as an overflow, while a sink that checks them gets the
+/// pruned state's failure in its place, as the interpreter does
+#[test]
+fn a_sink_without_pruned_checks_keeps_the_wide_fork_overflow() {
+    let dir = scratch("wide_fork_unpruned");
+    let m = module("wide_fork");
+    assert!(
+        m.meta.pruned_checks,
+        "WideFork checks the state Small prunes"
+    );
+    let it = Interp::new(&m).expect("interp");
+    let w = m.meta.words as usize;
+
+    #[derive(Default)]
+    struct Rec {
+        generated: u64,
+        emitted: Vec<Vec<u64>>,
+        overflows: u32,
+        pruned: Vec<u32>,
+    }
+    impl interp::Sink for Rec {
+        fn generated(&mut self) {
+            self.generated += 1;
+        }
+        fn overflow(&mut self) {
+            self.overflows += 1;
+        }
+        fn emit(&mut self, v: Value) {
+            let Value::Array(ws) = v else {
+                panic!("a state")
+            };
+            self.emitted.push(
+                ws.into_iter()
+                    .map(|x| match x {
+                        Value::Int(_, n) => u64::try_from(n).expect("a word"),
+                        _ => panic!("a word"),
+                    })
+                    .collect(),
+            );
+        }
+        fn pruned(&mut self, code: u32) {
+            self.pruned.push(code);
+        }
+    }
+    // the interpreter's search from Init, one line per state expanded
+    let mut want = String::new();
+    let mut states: Vec<Vec<u64>> = m.meta.init.chunks(w).map(<[u64]>::to_vec).collect();
+    let mut at = 0;
+    while at < states.len() {
+        let s = Value::Array(
+            states[at]
+                .iter()
+                .map(|&x| Value::Int(Int::U64, i128::from(x)))
+                .collect(),
+        );
+        let mut rec = Rec::default();
+        it.call("successors", &mut [s], Some(&mut rec)).unwrap();
+        writeln!(
+            want,
+            "{:?}: {} {} {:?}",
+            states[at], rec.generated, rec.overflows, rec.pruned
+        )
+        .unwrap();
+        for t in rec.emitted {
+            if !states.contains(&t) {
+                states.push(t);
+            }
+        }
+        at += 1;
+    }
+
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit_rust");
+    let rs = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+struct Rec<const P: bool> {{ generated: u64, emitted: Vec<m::State>, overflows: u32, pruned: Vec<u32> }}
+impl<const P: bool> m::Sink for Rec<P> {{
+    const PRUNED: bool = P;
+    fn generated(&mut self) {{ self.generated += 1; }}
+    fn emit(&mut self, s: &m::State) {{ self.emitted.push(*s); }}
+    fn overflow(&mut self) {{ self.overflows += 1; }}
+    fn pruned(&mut self, code: u32) {{ self.pruned.push(code); }}
+}}
+fn search<const P: bool>() -> String {{
+    let mut out = String::new();
+    let mut states: Vec<m::State> = m::INIT.to_vec();
+    let mut at = 0;
+    while at < states.len() {{
+        let mut rec = Rec::<P> {{ generated: 0, emitted: Vec::new(), overflows: 0, pruned: Vec::new() }};
+        let _ = m::successors(&states[at], &mut rec);
+        out += &format!("{{:?}}: {{}} {{}} {{:?}}\n", states[at].to_vec(), rec.generated, rec.overflows, rec.pruned);
+        for t in rec.emitted {{
+            if !states.contains(&t) {{
+                states.push(t);
+            }}
+        }}
+        at += 1;
+    }}
+    out
+}}
+fn main() {{
+    print!("{{}}--\n{{}}", search::<true>(), search::<false>());
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("wide_fork.rs");
+    let exe_path = dir.join("wide_fork");
+    std::fs::write(&rs_path, rs).unwrap();
+    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+    let (checked, skipped) = stdout.split_once("--\n").expect("both searches");
+    assert_eq!(
+        checked, want,
+        "a sink that checks pruned states, as the interpreter"
+    );
+    // from x = 2 the wide fork's representative x = 3 fails Inv: reported as that pruned
+    // failure in place of the overflow, or as the overflow by a sink that skips the check
+    assert_eq!(checked, "[0]: 1 1 []\n[1]: 1 0 []\n[2]: 1 0 [1]\n");
+    assert_eq!(skipped, "[0]: 1 1 []\n[1]: 1 0 []\n[2]: 1 1 []\n");
     let _ = std::fs::remove_dir_all(&dir);
 }

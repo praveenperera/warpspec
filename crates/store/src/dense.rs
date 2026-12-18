@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_BITS: u32 = 28;
 
 /// The seed the generated fingerprint of a one-word state mixes in: `fmix(FP_SEED ^ word)`
-/// (warpspec-gen's `emit.rs`)
+/// (`crates/gen/src/direct_lir/hashes.rs`)
 pub const FP_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 const MIX_1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -212,7 +212,7 @@ mod tests {
             assert_eq!(unmix(fmix(x)), x);
             assert_eq!(fmix(unmix(x)), x);
         }
-        // the generated fingerprint of word 5, as emit.rs writes it
+        // the generated fingerprint of word 5, matching direct_lir/hashes.rs
         let fp = fmix(FP_SEED ^ 5);
         assert_eq!(DenseKey::fingerprint(5), fp);
         assert_eq!(DenseKey::of_fingerprint(fp), 5);

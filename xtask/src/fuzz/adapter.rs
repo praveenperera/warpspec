@@ -213,36 +213,28 @@ impl Outcome {
                     message: message(),
                 },
             },
-            "stopped" => match error.kind.as_str() {
-                "encoding_overflow" => Self::EncodingStop { message: message() },
-                "spec" | "config" => Self::Rejected {
+            "stopped" => match error.stopped(i32::from(report.exit_code)) {
+                Stopped::Encoding | Stopped::InitEncoding => {
+                    Self::EncodingStop { message: message() }
+                }
+                Stopped::Rejected => Self::Rejected {
                     exit: report.exit_code,
                     message: message(),
                 },
-                // warpspec files every failed generator run as a generation stop, so a
-                // generator that panicked or died with nothing on stderr is a fault rather
-                // than a construct it declined
-                "generation" if generator_crashed(&message()) => Self::Fault {
-                    kind: "generator".into(),
-                    message: message(),
-                },
-                "generation" if init_outside_encoding(&message()) => {
-                    Self::EncodingStop { message: message() }
-                }
-                "generation" => Self::Refused {
+                Stopped::Unsupported | Stopped::Unsettled => Self::Refused {
                     reason: Refusal::Unsupported,
                     message: message(),
                 },
-                "capacity" => Self::Refused {
+                Stopped::Capacity => Self::Refused {
                     reason: Refusal::Capacity,
                     message: message(),
                 },
-                "runner" if sound_runner_refusal(&message()) => Self::Refused {
-                    reason: Refusal::Unsupported,
-                    message: message(),
-                },
-                kind => Self::Fault {
-                    kind: kind.to_string(),
+                Stopped::Fault => Self::Fault {
+                    kind: if error.kind == "generation" {
+                        "generator".into()
+                    } else {
+                        error.kind.clone()
+                    },
                     message: message(),
                 },
             },
@@ -541,10 +533,49 @@ struct ReportViolation {
 }
 
 #[derive(Default, Deserialize)]
-struct ReportError {
+pub(super) struct ReportError {
+    reason: Option<warpspec_abi::wire::StopDisposition>,
     #[serde(default)]
-    kind: String,
-    message: Option<String>,
+    pub(super) kind: String,
+    pub(super) message: Option<String>,
+}
+
+pub(super) enum Stopped {
+    Rejected,
+    Encoding,
+    InitEncoding,
+    Unsupported,
+    Unsettled,
+    Capacity,
+    Fault,
+}
+
+impl ReportError {
+    pub(super) fn stopped(&self, exit: i32) -> Stopped {
+        use warpspec_abi::{StopKind, wire::StopDisposition};
+        if self.kind == "encoding_overflow" {
+            return Stopped::Encoding;
+        }
+        match (StopKind::from_wire(&self.kind), self.reason) {
+            (Some(k @ (StopKind::Spec | StopKind::Config)), None)
+                if exit == i32::from(k.exit_code()) =>
+            {
+                Stopped::Rejected
+            }
+            (Some(StopKind::Generation), Some(StopDisposition::InitEncoding)) => {
+                Stopped::InitEncoding
+            }
+            (
+                Some(StopKind::Generation | StopKind::Runner | StopKind::Usage),
+                Some(StopDisposition::Unsupported),
+            ) => Stopped::Unsupported,
+            (Some(StopKind::Generation | StopKind::Runner), Some(StopDisposition::Unsettled)) => {
+                Stopped::Unsettled
+            }
+            (Some(StopKind::Capacity | StopKind::RecountLimit), None) => Stopped::Capacity,
+            _ => Stopped::Fault,
+        }
+    }
 }
 
 /// Whether a lowercased `warpspec tlc` exit-1 `Error:` line names an intentional refusal rather
@@ -1003,7 +1034,7 @@ mod tests {
     #[test]
     fn refusals_round_trip_through_the_tag_line() {
         let o = Outcome::from_report(
-            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported:\n  RandomElement","hint":null}}"#,
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","reason":"unsupported","message":"unsupported:\n  RandomElement","hint":null}}"#,
             Some(1),
         );
         assert_eq!(o.exit_code(), EXIT_REFUSED);
@@ -1044,7 +1075,7 @@ mod tests {
     #[test]
     fn a_mode_the_view_rules_out_is_a_refusal_and_other_runner_errors_are_faults() {
         let o = Outcome::from_report(
-            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not","hint":null}}"#,
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsupported","message":"--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not","hint":null}}"#,
             Some(1),
         );
         assert!(
@@ -1059,6 +1090,31 @@ mod tests {
             matches!(&crashed, Outcome::Fault { kind, .. } if kind == "runner"),
             "{crashed:?}"
         );
+    }
+
+    #[test]
+    fn json_diagnostics_do_not_select_the_outcome() {
+        let typed = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsettled","message":"panicked at example"}}"#,
+            Some(1),
+        );
+        assert!(matches!(
+            typed,
+            Outcome::Refused {
+                reason: Refusal::Unsupported,
+                ..
+            }
+        ));
+        let build = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"build","reason":"unsupported"}}"#,
+            Some(1),
+        );
+        assert!(matches!(build, Outcome::Fault {kind, ..} if kind == "build"));
+        let untyped = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"Invariant Quit reached an unsupported runtime effect. The search stopped without a verdict."}}"#,
+            Some(1),
+        );
+        assert!(matches!(untyped,Outcome::Fault{kind,..} if kind=="runner"));
     }
 
     #[test]
@@ -1098,7 +1154,7 @@ mod tests {
         );
         // the same stop in the first state, which warpspec reports as a generation stop
         let init = Outcome::from_report(
-            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported:\n  initial value 7 does not fit Int { lo: Some(0), hi: Some(1), lo_c: false, hi_c: false }","hint":null}}"#,
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","reason":"init_encoding","message":"unsupported:\n  initial value 7 does not fit Int { lo: Some(0), hi: Some(1), lo_c: false, hi_c: false }","hint":null}}"#,
             Some(1),
         );
         assert!(
@@ -1410,7 +1466,7 @@ mod tests {
             let report = serde_json::json!({
                 "result": "stopped",
                 "exit_code": 1,
-                "error": {"kind": "runner", "message": message, "hint": "check this spec with TLC"},
+                "error": {"kind": "runner", "reason":"unsettled", "message": message, "hint": "check this spec with TLC"},
             });
             assert!(matches!(
                 Outcome::from_report(&report.to_string(), Some(1)),

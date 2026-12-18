@@ -35,7 +35,6 @@ use crate::isa::{
     Space, Src, Sreg,
 };
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, fold_first_failure, translate};
-use crate::trace::Slots;
 
 pub(crate) const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
 pub(crate) const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
@@ -103,7 +102,6 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
     if w == 0 {
         return Err("a model of no words".into());
     }
-    let slots = Slots::of(m, &cx)?;
     let mut data = DataSet::default();
     let k = Kernels {
         cx: &cx,
@@ -122,8 +120,8 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         },
         k.expand(&mut data)?,
         k.tr_eval(),
-        k.tr_count(&slots, &mut data)?,
-        k.tr_emit(&slots, &mut data)?,
+        k.tr_count(&mut data)?,
+        k.tr_emit(&mut data)?,
         k.step(),
         k.rehash(),
         k.check(),

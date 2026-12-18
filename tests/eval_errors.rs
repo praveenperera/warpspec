@@ -480,6 +480,7 @@ Next ==
         ])
         .unwrap();
         let lir = warpspec_gen::direct_lir::lower(&model).unwrap();
+        let gpu = warpspec_lir::GpuModule::try_from(lir.clone()).expect("a GPU module");
         let lower = |dialect| warpspec_lir::lower_module(lir.clone(), name, dialect).unwrap();
         let cuda_lowered = lower(warpspec_lir::Dialect::Cuda);
         let msl = lower(warpspec_lir::Dialect::Msl);
@@ -488,7 +489,7 @@ Next ==
             meta: cuda_lowered.meta,
             cu: cuda_lowered.code,
         };
-        let kernels = warpspec_cuda::compile_direct(&cuda_model, &lir, "sm_89", None)
+        let kernels = warpspec_cuda::compile_direct(&cuda_model, &gpu, "sm_89", None)
             .unwrap_or_else(|e| panic!("{name}: direct PTX lowering failed: {e}"));
         assert!(kernels.ptx().is_some());
 

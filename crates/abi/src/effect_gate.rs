@@ -12,8 +12,8 @@
 //!   publishes exactly one run's, once, after a verdict ([`EffectGate::publish_output`]). A run
 //!   that is handed off, set aside or cancelled has its output dropped, so a print is never
 //!   shown twice and never shown for a run whose verdict does not stand
-//! - World effects ([`WorldEffect`]): file writes and processes. These happen when they are
-//!   evaluated, and only the authoritative run may cause them, each once. [`StartupPhase`]
+//! - World effects ([`WorldEffect`]): file writes and processes. Only the authoritative run
+//!   may cause them, each once. Replay and postcondition writes wait for publication. [`StartupPhase`]
 //!   commits startup's once; an owner that takes over after the commit is told so
 //!   ([`StartupDirective::AlreadyCommitted`]) and withholds them
 //!
@@ -56,8 +56,1102 @@
 //! ```
 
 use core::fmt;
+use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+impl PrintPermit<'_> {
+    /// Transfer one line to the running evaluator's private output
+    pub fn buffer<T>(self, output: &mut impl Extend<T>, line: T) {
+        output.extend(core::iter::once(line));
+    }
+}
+
+/// Permission for one file write by the running owner
+///
+/// ```compile_fail,E0423
+/// use warpspec_abi::effect_gate::*;
+/// let _ = WorldWritePermit(core::marker::PhantomData);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: WorldWritePermit<'_>) { let _ = p.clone(); }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: WorldWritePermit<'_>) { let _pair = (p, p); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn speculative(l: &mut SpeculativeLedger) { let _ = l.authorize_write(); }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use warpspec_abi::effect_gate::*;
+/// fn speculative(g: &mut EffectGate, l: &SpeculativeLedger) { let _ = g.authorize_write(l); }
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct WorldWritePermit<'a>(PhantomData<&'a mut EffectGate>);
+
+/// Permission for one process launch by the running owner
+///
+/// ```compile_fail,E0423
+/// use warpspec_abi::effect_gate::*;
+/// let _ = ProcessPermit(core::marker::PhantomData);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: ProcessPermit<'_>) { let _ = p.clone(); }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: ProcessPermit<'_>) { let _pair = (p, p); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn speculative(l: &mut SpeculativeLedger) { let _ = l.authorize_process(); }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use warpspec_abi::effect_gate::*;
+/// fn speculative(g: &mut EffectGate, l: &SpeculativeLedger) { let _ = g.authorize_process(l); }
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct ProcessPermit<'a>(PhantomData<&'a mut EffectGate>);
+
+/// Destination for prints that a handoff or a stopped check can still discard
+#[derive(Debug)]
+pub enum BufferedOutput {}
+
+/// Permission for one print, with its destination fixed by the issuer
+///
+/// ```compile_fail,E0423
+/// use warpspec_abi::effect_gate::*;
+/// let _: PrintPermit<'_> = PrintPermit(core::marker::PhantomData);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: PrintPermit<'_>) { let _ = p.clone(); }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: PrintPermit<'_>) { let _pair = (p, p); }
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct PrintPermit<'a, Destination = BufferedOutput>(PhantomData<&'a mut Destination>);
+
+/// Permission for one clock read already accounted for by the issuer
+///
+/// ```compile_fail,E0423
+/// use warpspec_abi::effect_gate::*;
+/// let _: ClockPermit<'_> = ClockPermit(core::marker::PhantomData);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: ClockPermit<'_>) { let _ = p.clone(); }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: ClockPermit<'_>) { let _pair = (p, p); }
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct ClockPermit<'a>(PhantomData<&'a mut ()>);
+
+/// The startup action selected by the gate for a live owner
+///
+/// A grant alone cannot issue a permit. Use [`EffectGate::begin_startup`] to receive
+/// the handle, then consume it to enter the search or return the owner for handoff
+///
+/// ```compile_fail,E0277
+/// use warpspec_abi::effect_gate::*;
+/// fn skip(gate: &mut EffectGate, grant: LiveGrant) {
+///     let _ = gate.authorize_write(&grant.authority);
+/// }
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartupHandle {
+    /// Evaluate startup for the first time
+    Perform(LiveStartup),
+    /// Rebuild private output while withholding committed world effects
+    AlreadyCommitted(StartupReplay),
+}
+
+/// A live owner evaluating startup before its commit
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn twice(startup: LiveStartup, gate: &mut EffectGate) {
+///     let _search = startup.report_startup(gate, &[]).unwrap();
+///     let _again = startup.commit_startup(gate);
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn abandoned(startup: LiveStartup, gate: &mut EffectGate) {
+///     let _owner = startup.into_authority();
+///     startup.register_write(gate).unwrap();
+/// }
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveStartup(LiveAuthority);
+
+/// A successor rebuilding startup output, with no authority to repeat world effects
+///
+/// ```compile_fail,E0277
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(gate: &mut EffectGate, replay: StartupReplay) {
+///     let _ = gate.authorize_write(&replay);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use warpspec_abi::effect_gate::*;
+/// fn repeat(gate: &mut EffectGate, replay: StartupReplay) {
+///     let _ = gate.authorize_process(&replay);
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn overlap(gate: &mut EffectGate, mut replay: StartupReplay) {
+///     let search = replay.finish_startup_replay(gate).unwrap();
+///     let _line = replay.authorize_print();
+///     let _write = gate.authorize_write(&search);
+/// }
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct StartupReplay(LiveAuthority);
+
+/// An owner that has completed startup or its replay
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct SearchAuthority(LiveAuthority);
+
+/// The current phase of a live evaluation, including a failed or interrupted startup
+#[derive(Debug)]
+pub enum RunHandle {
+    /// Performing or replaying startup
+    Startup(StartupHandle),
+    /// Ready to search
+    Search(SearchAuthority),
+    /// A startup that cannot enter search
+    Stopped(LiveAuthority),
+}
+
+impl RunHandle {
+    /// Enter the required startup phase of a new grant
+    pub fn begin(gate: &mut EffectGate, grant: LiveGrant) -> Result<Self, EffectGateError> {
+        gate.begin_startup(grant.authority)
+            .map(Self::Startup)
+            .map_err(|r| r.error)
+    }
+
+    /// Continue the startup and search already evaluated by the adopted run
+    pub fn adopted(gate: &mut EffectGate, grant: LiveGrant) -> Result<Self, EffectGateError> {
+        match gate.startup() {
+            StartupPhase::Committed(record) if record.status == StartupStatus::Failed => {
+                gate.running(&grant.authority)?;
+                gate.complete_adoption()?;
+                Ok(Self::Stopped(grant.authority))
+            }
+            _ => gate
+                .resume_adopted(grant.authority)
+                .map(Self::Search)
+                .map_err(|r| r.error),
+        }
+    }
+
+    fn authority(&self) -> &LiveAuthority {
+        match self {
+            Self::Startup(StartupHandle::Perform(s)) => &s.0,
+            Self::Startup(StartupHandle::AlreadyCommitted(s)) => &s.0,
+            Self::Search(s) => &s.0,
+            Self::Stopped(a) => a,
+        }
+    }
+
+    /// Check whether another owner may take over
+    pub fn can_hand_off(&self, gate: &EffectGate, to: Handoff) -> Result<(), EffectGateError> {
+        gate.can_hand_off(self.authority(), to)
+    }
+
+    /// Give the next owner its required startup action
+    pub fn hand_off(self, gate: &mut EffectGate, to: Handoff) -> Result<LiveGrant, Refused<Self>> {
+        match gate.handoff_target(self.authority(), to) {
+            Ok((owner, startup, epoch)) => Ok(gate.install(owner, epoch, startup, None)),
+            Err(error) => Err(Refused { kept: self, error }),
+        }
+    }
+
+    /// Replace this run only when the recheck can reproduce its startup
+    pub fn adopt_fallback(
+        self,
+        gate: &mut EffectGate,
+        proof: SpeculativeReuseProof,
+    ) -> Result<LiveGrant, Refused<Self>> {
+        match gate.fallback_target(self.authority(), &proof) {
+            Ok((startup, epoch)) => Ok(gate.install(
+                LiveOwner::InterpFallback,
+                epoch,
+                startup,
+                Some(proof.searched()),
+            )),
+            Err(error) => Err(Refused { kept: self, error }),
+        }
+    }
+
+    /// Complete the interpreter's startup before accepting any search effect
+    pub fn evaluated(
+        self,
+        gate: &mut EffectGate,
+        outcome: StartupOutcome,
+    ) -> Result<Self, EffectGateError> {
+        match self {
+            Self::Startup(StartupHandle::Perform(start)) => match outcome {
+                StartupOutcome::Evaluated => start
+                    .commit_startup(gate)
+                    .map(Self::Search)
+                    .map_err(|r| r.error),
+                StartupOutcome::Failed => {
+                    gate.commit_startup(&start.0, outcome)?;
+                    Ok(Self::Stopped(start.0))
+                }
+            },
+            Self::Startup(StartupHandle::AlreadyCommitted(replay))
+                if outcome == StartupOutcome::Evaluated =>
+            {
+                replay
+                    .finish_startup_replay(gate)
+                    .map(Self::Search)
+                    .map_err(|r| r.error)
+            }
+            Self::Search(_) if outcome == StartupOutcome::Evaluated => Ok(self),
+            _ => Err(EffectGateError::StartupAlreadyCommitted),
+        }
+    }
+
+    /// Finish a generator report or its required replay
+    pub fn reported(
+        self,
+        gate: &mut EffectGate,
+        events: &[EffectEvent],
+        status: StartupStatus,
+    ) -> Result<Self, EffectGateError> {
+        match self {
+            Self::Startup(StartupHandle::Perform(start)) => {
+                if status == StartupStatus::Evaluated {
+                    start
+                        .report_startup(gate, events)
+                        .map(Self::Search)
+                        .map_err(|r| r.error)
+                } else {
+                    gate.report_startup(&start.0, events, status)?;
+                    Ok(Self::Stopped(start.0))
+                }
+            }
+            Self::Startup(StartupHandle::AlreadyCommitted(_))
+                if status == StartupStatus::Evaluated =>
+            {
+                self.evaluated(gate, StartupOutcome::Evaluated)
+            }
+            Self::Startup(StartupHandle::AlreadyCommitted(_)) => Ok(self),
+            _ => Err(EffectGateError::StartupAlreadyCommitted),
+        }
+    }
+
+    /// End this run without letting a pending replay produce a verdict
+    pub fn end(self, gate: &mut EffectGate, ending: RunEnding) -> Result<(), EffectGateError> {
+        let (startup, live) = gate.ending_phases(self.authority(), ending)?;
+        gate.startup = startup;
+        gate.live = live;
+        Ok(())
+    }
+}
+
+impl LiveStartup {
+    /// Account for a read without surrendering the startup handle
+    pub fn observe(
+        &self,
+        gate: &mut EffectGate,
+        observation: Observation,
+    ) -> Result<(), EffectGateError> {
+        gate.record_startup(&self.0, EffectEvent::Observe(observation))?;
+        Ok(())
+    }
+
+    /// Account for a TLCSet during startup
+    pub fn register_write(&self, gate: &mut EffectGate) -> Result<(), EffectGateError> {
+        gate.record_startup(&self.0, EffectEvent::RegisterWrite)?;
+        Ok(())
+    }
+
+    /// Authorize a clock value that the engine saves for subsequent replay
+    pub fn authorize_recorded_clock<'a>(
+        &'a self,
+        gate: &'a mut EffectGate,
+    ) -> Result<ClockPermit<'a>, EffectGateError> {
+        self.observe(gate, Observation::Recorded)?;
+        Ok(ClockPermit(PhantomData))
+    }
+
+    /// Report a successfully evaluated startup as a batch and enter search directly
+    /// without re-evaluating the reported observations
+    pub fn report_startup(
+        self,
+        gate: &mut EffectGate,
+        events: &[EffectEvent],
+    ) -> Result<SearchAuthority, Refused<Self>> {
+        match gate.report_startup(&self.0, events, StartupStatus::Evaluated) {
+            Ok(_) => Ok(SearchAuthority(self.0)),
+            Err(error) => Err(Refused { kept: self, error }),
+        }
+    }
+
+    /// Commit successful startup once and transfer the running owner to the search
+    pub fn commit_startup(self, gate: &mut EffectGate) -> Result<SearchAuthority, Refused<Self>> {
+        match gate.commit_startup(&self.0, StartupOutcome::Evaluated) {
+            Ok(_) => Ok(SearchAuthority(self.0)),
+            Err(error) => Err(Refused { kept: self, error }),
+        }
+    }
+
+    /// Return the owner to report a failed or interrupted startup
+    pub fn into_authority(self) -> LiveAuthority {
+        self.0
+    }
+}
+
+impl StartupReplay {
+    /// Rebuild the successor's private output without counting another search print
+    pub fn authorize_print(&mut self) -> PrintPermit<'_> {
+        PrintPermit(PhantomData)
+    }
+
+    /// Transfer the owner to the search after replaying committed startup
+    pub fn finish_startup_replay(
+        self,
+        gate: &mut EffectGate,
+    ) -> Result<SearchAuthority, Refused<Self>> {
+        match gate.search_startup(&self.0) {
+            Ok(_) => {
+                gate.entry = EpochEntry::Complete;
+                Ok(SearchAuthority(self.0))
+            }
+            Err(error) => Err(Refused { kept: self, error }),
+        }
+    }
+
+    /// Return the owner to stop or hand off an interrupted replay
+    pub fn into_authority(self) -> LiveAuthority {
+        self.0
+    }
+}
+
+impl SearchAuthority {
+    /// Reserve one search write for publication under this check's final verdict
+    pub fn reserve_write(&self, gate: &mut EffectGate) -> Result<PendingWrite, EffectGateError> {
+        let reads = gate.replay_reads(&self.0)?;
+        gate.search.reserve(self.0.gate, self.0.epoch, reads)
+    }
+
+    /// Return the running owner for handoff or completion
+    pub fn into_authority(self) -> LiveAuthority {
+        self.0
+    }
+}
+
+mod sealed {
+    use super::{EffectGate, EffectGateError, ExternalEffect};
+
+    pub trait Account {
+        fn external(
+            &self,
+            gate: &mut EffectGate,
+            effect: ExternalEffect,
+        ) -> Result<(), EffectGateError>;
+        fn clock(&self, gate: &mut EffectGate) -> Result<(), EffectGateError>;
+    }
+}
+
+/// Only fresh startup and a search that completed startup can request live effects
+pub trait LiveEffects: sealed::Account {}
+
+impl LiveEffects for LiveStartup {}
+impl LiveEffects for SearchAuthority {}
+
+impl sealed::Account for LiveStartup {
+    fn external(
+        &self,
+        gate: &mut EffectGate,
+        effect: ExternalEffect,
+    ) -> Result<(), EffectGateError> {
+        gate.record_startup(&self.0, EffectEvent::External(effect))?;
+        Ok(())
+    }
+
+    fn clock(&self, gate: &mut EffectGate) -> Result<(), EffectGateError> {
+        self.observe(gate, Observation::Nondeterministic)
+    }
+}
+
+impl sealed::Account for SearchAuthority {
+    fn external(
+        &self,
+        gate: &mut EffectGate,
+        effect: ExternalEffect,
+    ) -> Result<(), EffectGateError> {
+        gate.emit(&self.0, effect)?;
+        Ok(())
+    }
+
+    fn clock(&self, gate: &mut EffectGate) -> Result<(), EffectGateError> {
+        gate.search_startup(&self.0)?;
+        gate.search.clock_reads = gate.search.clock_reads.incremented();
+        Ok(())
+    }
+}
+
+impl SpeculativeLedger {
+    /// Account for a private read
+    pub fn observe(&mut self, observation: Observation) {
+        self.record(EffectEvent::Observe(observation));
+    }
+
+    /// Account for a private TLCSet
+    pub fn register_write(&mut self) {
+        self.record(EffectEvent::RegisterWrite);
+    }
+
+    /// Authorize a clock value saved in the speculative run's replay record
+    pub fn authorize_recorded_clock(&mut self) -> ClockPermit<'_> {
+        self.clock(Observation::Recorded)
+    }
+
+    /// Record the observation before the caller can read the clock
+    pub fn authorize_clock(&mut self) -> ClockPermit<'_> {
+        self.clock(Observation::Nondeterministic)
+    }
+
+    fn clock(&mut self, observation: Observation) -> ClockPermit<'_> {
+        self.observe(observation);
+        if let LedgerStage::Search { clock_reads, .. } = &mut self.stage {
+            *clock_reads = clock_reads.incremented();
+        }
+        ClockPermit(PhantomData)
+    }
+}
+
+impl EffectGate {
+    /// Continue an adopted evaluation with its existing startup output and observations
+    ///
+    /// ```
+    /// use warpspec_abi::effect_gate::*;
+    /// warpspec_abi::effect_io!();
+    /// for after in [AfterSearch::Nothing, AfterSearch::ExplainOnError] {
+    ///     let mut gate = EffectGate::new(after).unwrap();
+    ///     let mut run = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Tier0));
+    ///     let _time = effect_io::now(run.authorize_clock());
+    ///     let (grant, _) = run.adopt(&mut gate, StartupOutcome::Evaluated).unwrap();
+    ///     let search = gate.resume_adopted(grant.authority).unwrap();
+    ///     let _print = gate.authorize_print(&search).unwrap();
+    ///     assert_eq!(gate.search().prints().get(), 1);
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use warpspec_abi::effect_gate::*;
+    /// warpspec_abi::effect_io!();
+    /// let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+    /// let mut run = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Generation));
+    /// run.print("startup".into());
+    /// let (grant, mut lines) = run.adopt(&mut gate, StartupOutcome::Evaluated).unwrap();
+    /// let refused = gate.begin_startup(grant.authority).unwrap_err();
+    /// assert_eq!(refused.error, EffectGateError::StartupAlreadyCommitted);
+    /// let search = gate.resume_adopted(refused.kept).unwrap();
+    /// lines.push(gate.authorize_print(&search).unwrap(), "search".into());
+    /// assert_eq!(lines.into_lines(), ["startup", "search"]);
+    /// ```
+    pub fn resume_adopted(
+        &mut self,
+        authority: LiveAuthority,
+    ) -> Result<SearchAuthority, Refused<LiveAuthority>> {
+        let checked = self
+            .search_startup(&authority)
+            .and_then(|_| self.complete_adoption());
+        if let Err(error) = checked {
+            return Err(Refused {
+                kept: authority,
+                error,
+            });
+        }
+        Ok(SearchAuthority(authority))
+    }
+
+    fn complete_adoption(&mut self) -> Result<(), EffectGateError> {
+        match self.entry {
+            EpochEntry::Adopted => {
+                self.entry = EpochEntry::Complete;
+                Ok(())
+            }
+            EpochEntry::Ready | EpochEntry::Entered => Err(EffectGateError::StartupInProgress),
+            EpochEntry::Complete => Err(EffectGateError::StartupAlreadyCommitted),
+        }
+    }
+
+    /// Move the live owner into the only startup action allowed by this gate
+    pub fn begin_startup(
+        &mut self,
+        authority: LiveAuthority,
+    ) -> Result<StartupHandle, Refused<LiveAuthority>> {
+        let entry = self.running(&authority).and_then(|()| match self.entry {
+            EpochEntry::Ready => self.directive().map(|(_, directive)| directive),
+            EpochEntry::Entered => Err(EffectGateError::StartupInProgress),
+            EpochEntry::Adopted | EpochEntry::Complete => {
+                Err(EffectGateError::StartupAlreadyCommitted)
+            }
+        });
+        let directive = match entry {
+            Ok(directive) => directive,
+            Err(error) => {
+                return Err(Refused {
+                    kept: authority,
+                    error,
+                });
+            }
+        };
+        self.entry = EpochEntry::Entered;
+        Ok(match directive {
+            StartupDirective::Perform(_) => StartupHandle::Perform(LiveStartup(authority)),
+            StartupDirective::AlreadyCommitted(_) => {
+                StartupHandle::AlreadyCommitted(StartupReplay(authority))
+            }
+        })
+    }
+
+    /// Account for one file write and borrow the owner until the write
+    pub fn authorize_write<'a>(
+        &'a mut self,
+        authority: &'a impl LiveEffects,
+    ) -> Result<WorldWritePermit<'a>, EffectGateError> {
+        authority.external(self, ExternalEffect::FILE_WRITE)?;
+        Ok(WorldWritePermit(PhantomData))
+    }
+
+    /// Account for one process and borrow the owner until launch
+    pub fn authorize_process<'a>(
+        &'a mut self,
+        authority: &'a impl LiveEffects,
+    ) -> Result<ProcessPermit<'a>, EffectGateError> {
+        authority.external(self, ExternalEffect::PROCESS_RUN)?;
+        Ok(ProcessPermit(PhantomData))
+    }
+
+    /// Account for one print to the running owner's output
+    pub fn authorize_print<'a>(
+        &'a mut self,
+        authority: &'a impl LiveEffects,
+    ) -> Result<PrintPermit<'a>, EffectGateError> {
+        authority.external(self, ExternalEffect::Print)?;
+        Ok(PrintPermit(PhantomData))
+    }
+
+    /// Record a nondeterministic observation before the caller can read the clock
+    pub fn authorize_clock<'a>(
+        &'a mut self,
+        authority: &'a impl LiveEffects,
+    ) -> Result<ClockPermit<'a>, EffectGateError> {
+        authority.clock(self)?;
+        Ok(ClockPermit(PhantomData))
+    }
+}
+
+/// Define the standard-library boundary in a consumer that links std
+///
+/// Each operation consumes its token. No file handle or command builder escapes
+///
+/// Only a published verdict can send lines to stdout. The runner form defines only
+/// the framed protocol for the parent process, which captures the runner's output
+///
+/// ```
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+/// let mut capture = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Tier0));
+/// capture.print("startup".into());
+/// capture.begin_search();
+/// let _clock = capture.authorize_clock();
+/// capture.print("search".into());
+/// let (_grant, output) = capture.adopt(&mut gate, StartupOutcome::Evaluated).unwrap();
+/// assert_eq!(output.into_lines(), ["startup", "search"]);
+/// assert_eq!(gate.search().prints().get(), 1);
+/// assert_eq!(gate.search().clock_reads().get(), 1);
+/// let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+/// let mut recheck = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Recheck));
+/// assert_eq!(recheck.withhold_committed(WorldEffect::FileWrite), SpeculativeEffect::Withheld(WorldEffect::FileWrite));
+/// assert!(!recheck.cannot_replay_reads());
+/// let mut tier = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Tier0));
+/// tier.print("discarded".into());
+/// let ledger = tier.into_ledger();
+/// assert_eq!(ledger.skipped_external_effects().get(), 1);
+/// let grant = gate.promote_tier0(ledger).unwrap();
+/// let StartupHandle::Perform(owner) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
+/// let path = std::env::temp_dir().join(format!("warpspec-output-{}", std::process::id()));
+/// effect_io::write(gate.authorize_write(&owner).unwrap(), &path, b"a").unwrap();
+/// effect_io::append(gate.authorize_write(&owner).unwrap(), &path, b"b").unwrap();
+/// let bytes = std::fs::read(&path).unwrap();
+/// std::fs::remove_file(&path).unwrap();
+/// assert_eq!(bytes, b"ab");
+/// let mut buffer = effect_io::Buffer::default();
+/// buffer.push(gate.authorize_print(&owner).unwrap(), "kept".into());
+/// assert_eq!(buffer.into_lines(), ["kept"]);
+/// let missing = path.join("missing-program");
+/// let command = effect_io::Process { program: missing.as_os_str(), args: &[], cwd: None, env: &[] };
+/// let result = effect_io::process(gate.authorize_process(&owner).unwrap(), command);
+/// assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+/// assert!(effect_io::now(gate.authorize_clock(&owner).unwrap()) > std::time::UNIX_EPOCH);
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn lost(ledger: &mut warpspec_abi::SpeculativeLedger) {
+///     let _permit = ledger.authorize_print();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn leak(gate: &mut EffectGate, owner: &SearchAuthority) {
+///     effect_io::print(gate.authorize_print(owner).unwrap(), b"line");
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn leak(stage: &mut OrderedReplay) {
+///     effect_io::print(stage.authorize_print(), b"line");
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn leak(stage: &mut PostconditionRun) {
+///     effect_io::print(stage.authorize_print(), b"line");
+/// }
+/// ```
+#[macro_export]
+macro_rules! effect_io {
+    (runner) => {
+        mod effect_io {
+            use ::std::io::{self, Write};
+
+            /// A single framed message to the parent, which decides whether to publish it
+            pub(super) struct RunnerPipe(::std::string::String);
+
+            impl RunnerPipe {
+                pub(super) fn frame(text: &str) -> Self {
+                    let mut message = ::std::string::String::new();
+                    for line in text.split('\n') {
+                        message.push_str("print: ");
+                        message.push_str(line);
+                        message.push('\n');
+                    }
+                    Self(message)
+                }
+
+                pub(super) fn as_bytes(&self) -> &[u8] {
+                    self.0.as_bytes()
+                }
+
+                pub(super) fn send(self) -> io::Result<()> {
+                    let mut pipe = io::stdout().lock();
+                    pipe.write_all(self.as_bytes())?;
+                    pipe.flush()
+                }
+            }
+        }
+    };
+    () => {
+        /// TLA+ operations authorized by the effect gate
+        // consumers use different subsets of the sealed operations
+        #[allow(dead_code)]
+        pub(crate) mod effect_io {
+            use ::std::ffi::{OsStr, OsString};
+            use ::std::io::{self, Write};
+            use ::std::path::Path;
+            use ::std::process::{Command, Output, Stdio};
+            use $crate::effect_gate::{ClockPermit, PrintPermit, ProcessPermit, WorldWritePermit};
+            use $crate::effect_gate::{
+                EffectGate, LiveAuthority, LiveGrant, Observation, SpeculativeLedger,
+                SpeculativeReuseProof, StartupOutcome, can_reuse_speculative,
+            };
+
+            /// Probe write access without creating, truncating or returning a file
+            pub fn probe_write(path: &Path) -> io::Result<()> {
+                ::std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .map(drop)
+            }
+
+            /// Replace the contents of a file
+            pub fn write(permit: WorldWritePermit<'_>, path: &Path, data: &[u8]) -> io::Result<()> {
+                write_with_options(permit, path, data, WriteMode::Replace, false)
+            }
+
+            /// Append to a file, creating it if needed
+            pub fn append(
+                permit: WorldWritePermit<'_>,
+                path: &Path,
+                data: &[u8],
+            ) -> io::Result<()> {
+                write_with_options(permit, path, data, WriteMode::Append, false)
+            }
+
+            /// Create missing directories only as part of an authorized file operation
+            pub fn write_with_options(
+                _: WorldWritePermit<'_>,
+                path: &Path,
+                data: &[u8],
+                mode: WriteMode,
+                create_parents: bool,
+            ) -> io::Result<()> {
+                if create_parents
+                    && let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    ::std::fs::create_dir_all(parent)?;
+                }
+                match mode {
+                    WriteMode::Replace => ::std::fs::write(path, data),
+                    WriteMode::Append => ::std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)?
+                        .write_all(data),
+                }
+            }
+
+            /// A pending file operation whose bytes and path travel with its single-use token
+            #[must_use]
+            pub struct DeferredWrite {
+                ticket: $crate::effect_gate::PendingWrite,
+                path: ::std::path::PathBuf,
+                bytes: ::std::vec::Vec<u8>,
+                mode: WriteMode,
+                create_parents: bool,
+            }
+
+            impl AsRef<$crate::effect_gate::PendingWrite> for DeferredWrite {
+                fn as_ref(&self) -> &$crate::effect_gate::PendingWrite {
+                    &self.ticket
+                }
+            }
+
+            /// How publication updates the file
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            pub enum WriteMode {
+                /// Replace the file contents
+                Replace,
+                /// Add bytes to the end of the file
+                Append,
+            }
+
+            impl DeferredWrite {
+                /// Keep this write in memory until the gate publishes its verdict
+                pub fn new(
+                    ticket: $crate::effect_gate::PendingWrite,
+                    path: ::std::path::PathBuf,
+                    bytes: ::std::vec::Vec<u8>,
+                    mode: WriteMode,
+                ) -> Self {
+                    Self {
+                        ticket,
+                        path,
+                        bytes,
+                        mode,
+                        create_parents: false,
+                    }
+                }
+
+                /// Request parent creation at publication, leaving the filesystem untouched until then
+                pub fn create_parents(mut self, enabled: bool) -> Self {
+                    self.create_parents = enabled;
+                    self
+                }
+
+                /// Verify every ticket before touching the filesystem and keep the batch on error
+                pub fn commit(
+                    gate: &mut EffectGate,
+                    writes: &[Self],
+                ) -> io::Result<$crate::effect_gate::PublishOutput> {
+                    gate.verify_writes(writes)
+                        .map_err(io::Error::other)?
+                        .commit(|permit, write| {
+                            write_with_options(
+                                permit,
+                                &write.path,
+                                &write.bytes,
+                                write.mode,
+                                write.create_parents,
+                            )
+                        })
+                }
+            }
+
+            /// Launch data for one TLC process with closed input and captured output
+            pub struct Process<'a> {
+                /// Program name or path
+                pub program: &'a OsStr,
+                /// Arguments after the program name
+                pub args: &'a [OsString],
+                /// Working directory, inherited when absent
+                pub cwd: Option<&'a Path>,
+                /// Environment overrides in order, removing keys with no value
+                pub env: &'a [(OsString, Option<OsString>)],
+            }
+
+            /// Build and run the command only after receiving its permit
+            pub fn process(permit: ProcessPermit<'_>, data: Process<'_>) -> io::Result<Output> {
+                process_with(permit, data, Command::output)
+            }
+
+            /// Keep process group tracking and Java's shell retry under one authorization
+            pub fn process_with(
+                _: ProcessPermit<'_>,
+                data: Process<'_>,
+                run: fn(&mut Command) -> io::Result<Output>,
+            ) -> io::Result<Output> {
+                let launch = |shell| {
+                    let mut command = if shell {
+                        let mut sh = Command::new("/bin/sh");
+                        sh.arg(data.program);
+                        sh
+                    } else {
+                        Command::new(data.program)
+                    };
+                    command.args(data.args).stdin(Stdio::null());
+                    if let Some(dir) = data.cwd {
+                        command.current_dir(dir);
+                    }
+                    for (key, value) in data.env {
+                        match value {
+                            Some(value) => command.env(key, value),
+                            None => command.env_remove(key),
+                        };
+                    }
+                    run(&mut command)
+                };
+                const ENOEXEC: i32 = 8;
+                match launch(false) {
+                    Err(e) if cfg!(unix) && e.raw_os_error() == Some(ENOEXEC) => launch(true),
+                    result => result,
+                }
+            }
+
+            /// Output owned by one revocable run, discarded with that run
+            #[derive(Debug, Default)]
+            pub struct Buffer(::std::vec::Vec<::std::string::String>);
+
+            impl Buffer {
+                /// Append a live print without publishing it
+                pub fn push(
+                    &mut self,
+                    _: PrintPermit<'_, $crate::effect_gate::BufferedOutput>,
+                    line: ::std::string::String,
+                ) {
+                    self.0.push(line);
+                }
+
+                /// Transfer the lines to the owner's private result
+                #[must_use]
+                pub fn into_lines(self) -> ::std::vec::Vec<::std::string::String> {
+                    self.0
+                }
+            }
+
+            /// Why a captured run could not become authoritative
+            #[derive(Debug, PartialEq, Eq)]
+            pub enum AdoptionError {
+                /// The evaluation skipped an effect or could read differently
+                Reuse($crate::effect_gate::ReuseBlockedReason),
+                /// The gate refused this owner or this transition
+                Gate($crate::effect_gate::EffectGateError),
+            }
+
+            impl ::std::fmt::Display for AdoptionError {
+                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    match self {
+                        Self::Reuse(error) => ::std::fmt::Display::fmt(error, f),
+                        Self::Gate(error) => ::std::fmt::Display::fmt(error, f),
+                    }
+                }
+            }
+
+            impl ::std::error::Error for AdoptionError {
+                fn source(&self) -> Option<&(dyn ::std::error::Error + 'static)> {
+                    match self {
+                        Self::Reuse(error) => Some(error),
+                        Self::Gate(error) => Some(error),
+                    }
+                }
+            }
+
+            /// A speculative run with private storage supplied by the std consumer
+            #[derive(Debug)]
+            pub struct Capture {
+                ledger: SpeculativeLedger,
+                lines: ::std::vec::Vec<::std::string::String>,
+            }
+
+            impl Capture {
+                /// Keep this ledger and its output together until completion
+                pub fn new(ledger: SpeculativeLedger) -> Self {
+                    Self {
+                        ledger,
+                        lines: ::std::vec::Vec::new(),
+                    }
+                }
+
+                /// Record a line in the private output only
+                pub fn print(&mut self, line: ::std::string::String) {
+                    self.ledger.buffer_print(&mut self.lines, line);
+                }
+
+                /// Record a read without extracting the private ledger
+                pub fn observe(&mut self, observation: Observation) {
+                    self.ledger.observe(observation);
+                }
+
+                /// Account for a private TLCSet
+                pub fn register_write(&mut self) {
+                    self.ledger.register_write();
+                }
+
+                /// Authorize a clock read saved in the private replay record
+                pub fn authorize_recorded_clock(&mut self) -> ClockPermit<'_> {
+                    self.ledger.authorize_recorded_clock()
+                }
+
+                /// Account for a speculative clock read before it happens
+                pub fn authorize_clock(&mut self) -> ClockPermit<'_> {
+                    self.ledger.authorize_clock()
+                }
+
+                /// Start counting search effects separately from startup
+                pub fn begin_search(&mut self) {
+                    self.ledger.begin_search();
+                }
+
+                /// Record an observation, a private register write or a skipped effect
+                pub fn record(
+                    &mut self,
+                    event: $crate::effect_gate::EffectEvent,
+                ) -> $crate::effect_gate::SpeculativeEffect {
+                    self.ledger.record(event)
+                }
+
+                /// Account for a world effect already performed by committed startup
+                pub fn withhold_committed(
+                    &mut self,
+                    effect: $crate::effect_gate::WorldEffect,
+                ) -> $crate::effect_gate::SpeculativeEffect {
+                    self.ledger.withhold_committed(effect)
+                }
+
+                /// Whether the reads already prevent reuse
+                pub fn cannot_replay_reads(&self) -> bool {
+                    self.ledger.cannot_replay_reads()
+                }
+
+                /// Discard the private lines for promotion and prevent reuse of a result missing them
+                #[must_use]
+                pub fn into_ledger(mut self) -> SpeculativeLedger {
+                    for _ in self.lines {
+                        self.ledger
+                            .record($crate::effect_gate::EffectEvent::External(
+                                $crate::effect_gate::ExternalEffect::Print,
+                            ));
+                    }
+                    self.ledger
+                }
+
+                fn prepare(
+                    self,
+                    outcome: StartupOutcome,
+                ) -> Result<(SpeculativeReuseProof, Buffer), AdoptionError> {
+                    let proof = can_reuse_speculative(self.ledger.complete(outcome))
+                        .map_err(AdoptionError::Reuse)?;
+                    Ok((proof, Buffer(self.lines)))
+                }
+
+                /// Transfer private output only with successful adoption
+                pub fn adopt(
+                    self,
+                    gate: &mut EffectGate,
+                    outcome: StartupOutcome,
+                ) -> Result<(LiveGrant, Buffer), AdoptionError> {
+                    let (proof, lines) = self.prepare(outcome)?;
+                    let grant = gate
+                        .adopt_speculative(proof)
+                        .map_err(|r| AdoptionError::Gate(r.error))?;
+                    Ok((grant, lines))
+                }
+
+                /// Adopt a recheck with its output, retaining the compiled owner on refusal
+                pub fn adopt_fallback(
+                    self,
+                    gate: &mut EffectGate,
+                    owner: LiveAuthority,
+                    outcome: StartupOutcome,
+                ) -> Result<(LiveGrant, Buffer), (LiveAuthority, AdoptionError)> {
+                    let (proof, lines) = match self.prepare(outcome) {
+                        Ok(done) => done,
+                        Err(error) => return Err((owner, error)),
+                    };
+                    let grant = gate
+                        .adopt_fallback(owner, proof)
+                        .map_err(|r| (r.kept.0, AdoptionError::Gate(r.error)))?;
+                    Ok((grant, lines))
+                }
+            }
+
+            /// Read the wall clock once
+            pub fn now(_: ClockPermit<'_>) -> ::std::time::SystemTime {
+                ::std::time::SystemTime::now()
+            }
+
+            /// Publish one print after the verdict stands
+            pub fn print(
+                _: PrintPermit<'_, $crate::effect_gate::PublishOutput>,
+                text: &[u8],
+            ) -> io::Result<()> {
+                let mut out = io::stdout().lock();
+                out.write_all(text)?;
+                out.flush()
+            }
+        }
+    };
+}
 
 /// A count of effects that saturates at `u32::MAX` rather than wrapping, so a run with more
 /// effects than the field holds never reads as one with none
@@ -517,6 +1611,11 @@ pub enum LiveExecutionPhase {
         /// The engine that reached the verdict
         owner: LiveOwner,
     },
+    /// Publication has started and still needs confirmation of all reserved writes
+    Publishing {
+        /// The engine releasing its writes
+        owner: LiveOwner,
+    },
     /// The owner's output was published, which ends the check
     Published {
         /// The engine whose output it was
@@ -527,11 +1626,77 @@ pub enum LiveExecutionPhase {
 /// What the authoritative run's search, and the evaluations after it, did after startup
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SearchEffects {
+    reserved: u32,
+    clock_reads: EffectCount,
     prints: EffectCount,
     world_effects: EffectCount,
 }
 
 impl SearchEffects {
+    fn reserve(
+        &mut self,
+        gate: GateId,
+        epoch: u32,
+        reads: EffectCount,
+    ) -> Result<PendingWrite, EffectGateError> {
+        let sequence = self
+            .reserved
+            .checked_add(1)
+            .ok_or(EffectGateError::WriteSequenceExhausted)?;
+        self.before_replay(ExternalEffect::FILE_WRITE, reads)?;
+        self.reserved = sequence;
+        Ok(PendingWrite {
+            gate,
+            epoch,
+            sequence,
+        })
+    }
+
+    fn immediate(
+        &mut self,
+        effect: ExternalEffect,
+        reads: EffectCount,
+    ) -> Result<Emission, EffectGateError> {
+        if self.reserved != 0 && matches!(effect, ExternalEffect::World(_)) {
+            return Err(EffectGateError::DeferredWritePending);
+        }
+        self.before_replay(effect, reads)
+    }
+
+    fn account(&mut self, effect: ExternalEffect) -> Emission {
+        match effect {
+            ExternalEffect::Print => {
+                self.prints = self.prints.incremented();
+                Emission::Buffered
+            }
+            ExternalEffect::World(effect) => {
+                self.world_effects = self.world_effects.incremented();
+                Emission::Emit(WorldEffectRecord {
+                    effect,
+                    sequence: self.world_effects,
+                })
+            }
+        }
+    }
+
+    fn before_replay(
+        &mut self,
+        effect: ExternalEffect,
+        world_reads: EffectCount,
+    ) -> Result<Emission, EffectGateError> {
+        if matches!(effect, ExternalEffect::World(_)) && !world_reads.is_zero() {
+            return Err(EffectGateError::ReevaluationWouldDiverge {
+                divergent_reads: world_reads,
+            });
+        }
+        Ok(self.account(effect))
+    }
+
+    /// Clock reads after startup, which do not affect startup replay
+    pub const fn clock_reads(&self) -> EffectCount {
+        self.clock_reads
+    }
+
     /// Lines in the owner's output
     pub const fn prints(&self) -> EffectCount {
         self.prints
@@ -633,9 +1798,6 @@ impl From<LiveGrant> for EffectPermission {
 pub enum SpeculativeEffect {
     /// The register write applied to the run's own registers only
     PrivateRegisterWrite,
-    /// The print went into the run's own output, which the check publishes if the run's
-    /// verdict stands and drops otherwise
-    CapturedPrint,
     /// The effect did not happen, and the ledger counts it as skipped
     Skipped(ExternalEffect),
     /// The world effect did not happen, as the committed startup caused it already
@@ -678,6 +1840,7 @@ enum LedgerStage {
     Startup,
     /// The search after startup, which never re-evaluates startup
     Search {
+        clock_reads: EffectCount,
         register_writes: EffectCount,
         prints: EffectCount,
     },
@@ -704,7 +1867,7 @@ impl SpeculativeLedger {
     }
 
     /// Accounts for `event`, never causing an effect: a print or world effect is skipped. A
-    /// run that keeps its prints in its own output uses [`SpeculativeLedger::capture_print`]
+    /// run that keeps prints in private output uses [`SpeculativeLedger::buffer_print`]
     /// instead, and a recheck that withholds startup's committed world effects uses
     /// [`SpeculativeLedger::withhold_committed`]. A read during the search counts for
     /// nothing, as no evaluation after the search re-evaluates the search
@@ -737,8 +1900,10 @@ impl SpeculativeLedger {
         }
     }
 
-    /// Accounts for a print the run keeps in its own output
-    pub fn capture_print(&mut self) -> SpeculativeEffect {
+    /// Store one structured line in the evaluator's private output and account for it
+    pub fn buffer_print<T>(&mut self, output: &mut impl Extend<T>, line: T) {
+        let permit = PrintPermit(PhantomData);
+        permit.buffer(output, line);
         match &mut self.stage {
             LedgerStage::Startup => {
                 self.summary = self
@@ -747,7 +1912,6 @@ impl SpeculativeLedger {
             }
             LedgerStage::Search { prints, .. } => *prints = prints.incremented(),
         }
-        SpeculativeEffect::CapturedPrint
     }
 
     /// Accounts for a startup world effect the run withholds because the check's committed
@@ -778,6 +1942,7 @@ impl SpeculativeLedger {
     pub fn begin_search(&mut self) {
         if let LedgerStage::Startup = self.stage {
             self.stage = LedgerStage::Search {
+                clock_reads: EffectCount::ZERO,
                 register_writes: EffectCount::ZERO,
                 prints: EffectCount::ZERO,
             };
@@ -803,25 +1968,30 @@ impl SpeculativeLedger {
     /// Ends the run with startup ending as `outcome`. A run that stops before it knows is
     /// dropped instead, as is a cancelled one: it caused nothing, so dropping it, output and
     /// all, loses no effect another run must make
-    pub fn complete(self, outcome: StartupOutcome) -> CompletedLedger {
-        let (search_register_writes, search_prints) = match self.stage {
-            LedgerStage::Startup => (EffectCount::ZERO, EffectCount::ZERO),
+    pub fn complete(self, outcome: StartupOutcome) -> Result<CompletedLedger, ReuseBlockedReason> {
+        if outcome == StartupOutcome::Failed && matches!(self.stage, LedgerStage::Search { .. }) {
+            return Err(ReuseBlockedReason::FailedAfterSearch);
+        }
+        let (search_register_writes, search_prints, search_clock_reads) = match self.stage {
+            LedgerStage::Startup => (EffectCount::ZERO, EffectCount::ZERO, EffectCount::ZERO),
             LedgerStage::Search {
                 register_writes,
                 prints,
-            } => (register_writes, prints),
+                clock_reads,
+            } => (register_writes, prints, clock_reads),
         };
-        CompletedLedger {
+        Ok(CompletedLedger {
             gate: self.gate,
             after: self.after,
             run: self.run,
             summary: self.summary,
             search_register_writes,
             search_prints,
+            search_clock_reads,
             skipped: self.skipped,
             withheld: self.withheld,
             outcome,
-        }
+        })
     }
 }
 
@@ -834,6 +2004,7 @@ pub struct CompletedLedger {
     summary: StartupEffectSummary,
     search_register_writes: EffectCount,
     search_prints: EffectCount,
+    search_clock_reads: EffectCount,
     skipped: EffectCount,
     withheld: WithheldEffects,
     outcome: StartupOutcome,
@@ -855,6 +2026,11 @@ impl CompletedLedger {
         self.summary
             .register_writes
             .saturating_add(self.search_register_writes)
+    }
+
+    /// Clock reads made during the search after startup
+    pub const fn search_clock_reads(&self) -> EffectCount {
+        self.search_clock_reads
     }
 
     /// Lines the run's search kept in its output
@@ -886,6 +2062,8 @@ impl CompletedLedger {
 /// Why a speculative run's outcome cannot stand for the authoritative run's
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReuseBlockedReason {
+    /// A run that entered search cannot report that startup failed
+    FailedAfterSearch,
     /// The run skipped effects the authoritative run must make
     SkippedExternalEffect {
         /// How many it skipped
@@ -903,6 +2081,7 @@ pub enum ReuseBlockedReason {
 impl fmt::Display for ReuseBlockedReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FailedAfterSearch => f.write_str("startup cannot fail after search began"),
             Self::SkippedExternalEffect { skipped } => {
                 write!(f, "the speculative run skipped {skipped} external effects")
             }
@@ -926,6 +2105,7 @@ pub struct SpeculativeReuseProof {
     run: SpeculativeRun,
     record: StartupRecord,
     search_prints: EffectCount,
+    search_clock_reads: EffectCount,
     withheld: WithheldEffects,
 }
 
@@ -939,6 +2119,8 @@ impl SpeculativeReuseProof {
     /// from; it skipped every world effect, so it caused none
     const fn searched(&self) -> SearchEffects {
         SearchEffects {
+            reserved: 0,
+            clock_reads: self.search_clock_reads,
             prints: self.search_prints,
             world_effects: EffectCount::ZERO,
         }
@@ -969,8 +2151,9 @@ fn blocking_reads(
 /// with no effect skipped. A completed tier-0 search can keep its own draws if no
 /// replay is required. Any later request to replay still checks the committed reads
 pub fn can_reuse_speculative(
-    ledger: CompletedLedger,
+    ledger: Result<CompletedLedger, ReuseBlockedReason>,
 ) -> Result<SpeculativeReuseProof, ReuseBlockedReason> {
+    let ledger = ledger?;
     if !ledger.skipped.is_zero() {
         return Err(ReuseBlockedReason::SkippedExternalEffect {
             skipped: ledger.skipped,
@@ -988,21 +2171,20 @@ pub fn can_reuse_speculative(
             summary: ledger.summary,
         },
         search_prints: ledger.search_prints,
+        search_clock_reads: ledger.search_clock_reads,
         withheld: ledger.withheld,
     })
 }
 
-/// The authoritative run's permission to cause one world effect now, numbered in the order
-/// the gate granted it. Only the gate makes one
-#[must_use = "the effect was accounted for and must now happen"]
+/// Accounting metadata for a world effect, never a capability to perform I/O
 #[derive(Debug, PartialEq, Eq)]
-pub struct EmitPermit {
+pub struct WorldEffectRecord {
     effect: WorldEffect,
     sequence: EffectCount,
 }
 
-impl EmitPermit {
-    /// The effect to cause
+impl WorldEffectRecord {
+    /// The effect recorded
     pub const fn effect(&self) -> WorldEffect {
         self.effect
     }
@@ -1021,7 +2203,7 @@ pub enum Emission {
     /// verdict
     Buffered,
     /// The world effect is to happen now
-    Emit(EmitPermit),
+    Emit(WorldEffectRecord),
 }
 
 /// How the authoritative run's startup handled one [`EffectEvent`]
@@ -1056,6 +2238,7 @@ impl StartupCommitted {
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrderedReplay {
     gate: GateId,
+    epoch: u32,
     startup: StartupRecord,
     effects: SearchEffects,
 }
@@ -1066,29 +2249,8 @@ impl OrderedReplay {
         self.startup
     }
 
-    /// Accounts for a print or world effect of the replay's own, numbered after the
-    /// search's. A world effect is refused when startup made an unrecorded world read, which
-    /// the postcondition would read past
-    pub fn emit(&mut self, effect: ExternalEffect) -> Result<Emission, EffectGateError> {
-        match effect {
-            ExternalEffect::Print => {
-                self.effects.prints = self.effects.prints.incremented();
-                Ok(Emission::Buffered)
-            }
-            ExternalEffect::World(world) => {
-                let world_reads = self.startup.summary.world_reads;
-                if !world_reads.is_zero() {
-                    return Err(EffectGateError::ReevaluationWouldDiverge {
-                        divergent_reads: world_reads,
-                    });
-                }
-                self.effects.world_effects = self.effects.world_effects.incremented();
-                Ok(Emission::Emit(EmitPermit {
-                    effect: world,
-                    sequence: self.effects.world_effects,
-                }))
-            }
-        }
+    fn replay_reads(&self) -> EffectCount {
+        self.startup.summary.world_reads
     }
 }
 
@@ -1101,50 +2263,266 @@ impl OrderedReplay {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PostconditionRun {
     gate: GateId,
+    epoch: u32,
     startup: StartupRecord,
     effects: SearchEffects,
 }
 
 impl PostconditionRun {
+    /// Account for a completed evaluation only if the whole batch is permitted
+    pub fn emit_all(
+        &mut self,
+        effects: impl IntoIterator<Item = ExternalEffect>,
+    ) -> Result<(), EffectGateError> {
+        let mut staged = self.effects;
+        for effect in effects {
+            staged.immediate(effect, self.replay_reads())?;
+        }
+        self.effects = staged;
+        Ok(())
+    }
+
     /// What startup did, which the postcondition reads from
     pub const fn startup(&self) -> StartupRecord {
         self.startup
     }
 
-    /// Accounts for a print or world effect of the postcondition's own, numbered after the
-    /// search's and the replay's; nothing evaluates the spec after it, so none is refused
-    pub fn emit(&mut self, effect: ExternalEffect) -> Emission {
-        match effect {
-            ExternalEffect::Print => {
-                self.effects.prints = self.effects.prints.incremented();
-                Emission::Buffered
-            }
-            ExternalEffect::World(world) => {
-                self.effects.world_effects = self.effects.world_effects.incremented();
-                Emission::Emit(EmitPermit {
-                    effect: world,
-                    sequence: self.effects.world_effects,
-                })
-            }
+    fn replay_reads(&self) -> EffectCount {
+        // nothing evaluates startup after the postcondition
+        EffectCount::ZERO
+    }
+}
+
+/// One deferred file operation, redeemable in order under the same gate and owner epoch
+///
+/// ```
+/// use warpspec_abi::effect_gate::*;
+/// use EffectGateError::DeferredWritePending;
+/// let mut gate = EffectGate::new(AfterSearch::Reevaluates).unwrap();
+/// let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
+/// let StartupHandle::Perform(start) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
+/// let search = start.commit_startup(&mut gate).unwrap();
+/// let first = search.reserve_write(&mut gate).unwrap();
+/// assert!(matches!(gate.authorize_write(&search), Err(DeferredWritePending)));
+/// assert!(matches!(gate.authorize_process(&search), Err(DeferredWritePending)));
+/// gate.finish(search.into_authority(), RunEnding::Verdict(Finalizers::Follow)).unwrap();
+/// let mut replay = gate.ordered_replay().unwrap();
+/// let second = replay.authorize_write().unwrap();
+/// assert!(matches!(replay.authorize_process(), Err(DeferredWritePending)));
+/// assert_eq!(replay.emit(ExternalEffect::FILE_WRITE), Err(DeferredWritePending));
+/// gate.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+/// let mut post = gate.run_postcondition().unwrap();
+/// let third = post.authorize_write().unwrap();
+/// assert!(matches!(post.authorize_process(), Err(DeferredWritePending)));
+/// assert_eq!(post.emit(ExternalEffect::FILE_WRITE), Err(DeferredWritePending));
+/// gate.finish_postcondition(post).unwrap();
+/// let tickets = [first, second, third];
+/// let mut released = 0;
+/// let output = gate.verify_writes(&tickets).unwrap().commit(|_permit, _| {
+///     released += 1;
+///     Ok::<_, ()>(())
+/// }).unwrap();
+/// assert_eq!(released, 3);
+/// assert_eq!(output.owner(), LiveOwner::Compiled);
+/// assert_eq!(gate.live(), LiveExecutionPhase::Published { owner: LiveOwner::Compiled });
+/// ```
+///
+/// ```
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// use effect_io::{DeferredWrite, WriteMode};
+/// fn stage() -> (EffectGate, PendingWrite) {
+///     let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+///     let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
+///     let StartupHandle::Perform(start) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
+///     let search = start.commit_startup(&mut gate).unwrap();
+///     let ticket = search.reserve_write(&mut gate).unwrap();
+///     gate.finish(search.into_authority(), RunEnding::Verdict(Finalizers::Skip)).unwrap();
+///     (gate, ticket)
+/// }
+/// let (mut revoked, old) = stage();
+/// revoked.revoke_verdict().unwrap();
+/// assert_eq!(revoked.publish_output(), Err(EffectGateError::RunStopped));
+/// let (mut gate, current) = stage();
+/// let (mut other, _) = stage();
+/// let dir = std::env::temp_dir().join(format!("warpspec-parents-{}", std::process::id()));
+/// let path = dir.join("trace");
+/// let write = |ticket| DeferredWrite::new(ticket, path.clone(), b"trace".to_vec(), WriteMode::Replace)
+///     .create_parents(true);
+/// assert!(DeferredWrite::commit(&mut other, &[write(old)]).is_err());
+/// assert!(!dir.exists());
+/// let output = DeferredWrite::commit(&mut gate, &[write(current)]).unwrap();
+/// assert_eq!(output.owner(), LiveOwner::Compiled);
+/// assert_eq!(std::fs::read(&path).unwrap(), b"trace");
+/// std::fs::remove_file(path).unwrap();
+/// std::fs::remove_dir(dir).unwrap();
+/// ```
+///
+/// ```compile_fail,E0308
+/// warpspec_abi::effect_io!();
+/// fn early(replay: &mut warpspec_abi::effect_gate::OrderedReplay, path: &std::path::Path) {
+///     effect_io::write(replay.authorize_write().unwrap(), path, b"early").unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// warpspec_abi::effect_io!();
+/// fn early(post: &mut warpspec_abi::effect_gate::PostconditionRun, path: &std::path::Path) {
+///     effect_io::append(post.authorize_write().unwrap(), path, b"early").unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn twice(pending: PendingWrite) {
+///     let _tickets = [pending, pending];
+/// }
+/// ```
+#[must_use = "keep this write with the result until publication"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingWrite {
+    gate: GateId,
+    epoch: u32,
+    sequence: u32,
+}
+
+impl AsRef<PendingWrite> for PendingWrite {
+    fn as_ref(&self) -> &PendingWrite {
+        self
+    }
+}
+
+/// The complete ordered batch, borrowed until every write has been applied
+#[must_use = "abandoning a verified batch stops the check"]
+#[derive(Debug)]
+pub struct VerifiedWrites<'a, T> {
+    phase: &'a mut LiveExecutionPhase,
+    owner: LiveOwner,
+    writes: &'a [T],
+}
+
+impl<T> VerifiedWrites<'_, T> {
+    /// Settle an earlier verdict that precedes every write in this verified batch
+    pub fn discard(self) -> PublishOutput {
+        *self.phase = LiveExecutionPhase::Published { owner: self.owner };
+        PublishOutput { owner: self.owner }
+    }
+
+    /// Issue one short-lived permit per write and release prints only after all succeed
+    pub fn commit<E>(
+        self,
+        mut apply: impl FnMut(WorldWritePermit<'_>, &T) -> Result<(), E>,
+    ) -> Result<PublishOutput, E> {
+        for write in self.writes {
+            apply(WorldWritePermit(PhantomData), write)?;
+        }
+        Ok(self.discard())
+    }
+}
+
+impl<T> Drop for VerifiedWrites<'_, T> {
+    fn drop(&mut self) {
+        if matches!(self.phase, LiveExecutionPhase::Publishing { .. }) {
+            *self.phase = LiveExecutionPhase::Stopped { owner: self.owner };
         }
     }
 }
 
 /// Permission to publish the output of the run whose verdict stands, once, which ends the
-/// check
+/// check. Publication cannot evaluate new processes or clock reads
+///
+/// ```
+/// use warpspec_abi::effect_gate::*;
+/// let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+/// let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
+/// let StartupHandle::Perform(start) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
+/// let search = start.commit_startup(&mut gate).unwrap();
+/// let first = search.reserve_write(&mut gate).unwrap();
+/// let _ = search.reserve_write(&mut gate).unwrap();
+/// gate.finish(search.into_authority(), RunEnding::Verdict(Finalizers::Skip)).unwrap();
+/// assert_eq!(gate.verify_writes(&[first]).unwrap_err(), EffectGateError::DeferredWritePending);
+/// assert_eq!(gate.live(), LiveExecutionPhase::Stopped { owner: LiveOwner::Compiled });
+/// ```
+///
+/// ```no_run
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn publish(output: &mut PublishOutput) -> std::io::Result<()> {
+///     effect_io::print(output.authorize_print(), b"line\n")
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn early(batch: &mut VerifiedWrites<'_, PendingWrite>) { batch.authorize_print(); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn run(output: &mut warpspec_abi::effect_gate::PublishOutput) { output.authorize_process(); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn read(output: &mut warpspec_abi::effect_gate::PublishOutput) { output.authorize_clock(); }
+/// ```
+#[must_use = "publish the final output of this check"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct PublishOutput {
     owner: LiveOwner,
 }
 
 impl PublishOutput {
+    /// Release one line from the final output
+    pub fn authorize_print(&mut self) -> PrintPermit<'_, Self> {
+        PrintPermit(PhantomData)
+    }
+
     /// The engine whose output to publish
     pub const fn owner(&self) -> LiveOwner {
         self.owner
     }
 }
 
-/// A transition the gate refused, leaving its state as it was
+// the stage owns its counters until it is consumed, and the permit borrows that stage
+macro_rules! post_search_permits {
+    ($owner:ty) => {
+        impl $owner {
+            /// Account for an immediate effect only if it cannot overtake a deferred write
+            /// or change an unrecorded read during a subsequent startup replay
+            pub fn emit(&mut self, effect: ExternalEffect) -> Result<Emission, EffectGateError> {
+                self.effects.immediate(effect, self.replay_reads())
+            }
+
+            /// Reserve one write for publication without touching the file
+            pub fn authorize_write(&mut self) -> Result<PendingWrite, EffectGateError> {
+                self.effects
+                    .reserve(self.gate, self.epoch, self.replay_reads())
+            }
+
+            /// Authorize a process belonging to this stage
+            pub fn authorize_process(&mut self) -> Result<ProcessPermit<'_>, EffectGateError> {
+                self.emit(ExternalEffect::PROCESS_RUN)?;
+                Ok(ProcessPermit(PhantomData))
+            }
+
+            /// Authorize a line of this stage's output
+            pub fn authorize_print(&mut self) -> PrintPermit<'_> {
+                self.effects.account(ExternalEffect::Print);
+                PrintPermit(PhantomData)
+            }
+
+            /// Count a clock read without changing the committed startup record
+            pub fn authorize_clock(&mut self) -> ClockPermit<'_> {
+                self.effects.clock_reads = self.effects.clock_reads.incremented();
+                ClockPermit(PhantomData)
+            }
+        }
+    };
+}
+
+post_search_permits!(OrderedReplay);
+post_search_permits!(PostconditionRun);
+
+/// Why the gate refused a transition or stopped publication of an invalid batch
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectGateError {
     /// Every gate id a `u32` holds was handed out in this process
@@ -1167,6 +2545,12 @@ pub enum EffectGateError {
     NoLiveOwner,
     /// The authority is not the one the gate issued to the current owner
     StaleAuthority,
+    /// An immediate world effect would run before an earlier deferred write
+    DeferredWritePending,
+    /// The ticket does not identify the next write to publish
+    WriteOutOfOrder,
+    /// No further write can be numbered without reusing a ticket
+    WriteSequenceExhausted,
     /// Startup's world effects were committed already, and never happen twice
     StartupAlreadyCommitted,
     /// Startup caused world effects that are not committed, which a handoff or adoption now
@@ -1246,6 +2630,13 @@ impl fmt::Display for EffectGateError {
             Self::RunAlreadyEnded => f.write_str("the authoritative run already ended"),
             Self::NoLiveOwner => f.write_str("no authoritative run owns the check"),
             Self::StaleAuthority => f.write_str("the authority is not the current owner's"),
+            Self::DeferredWritePending => {
+                f.write_str("a deferred write must be published before this effect")
+            }
+            Self::WriteOutOfOrder => {
+                f.write_str("deferred writes must be published in reservation order")
+            }
+            Self::WriteSequenceExhausted => f.write_str("the deferred write sequence is exhausted"),
             Self::StartupAlreadyCommitted => f.write_str("startup's effects were committed"),
             Self::StartupInProgress => f.write_str("startup evaluation is under way"),
             Self::StartupNotCommitted => f.write_str("startup has not been committed"),
@@ -1307,6 +2698,15 @@ pub struct Refused<T> {
     pub error: EffectGateError,
 }
 
+/// Startup belongs to the check, but each owner can enter its own evaluation or replay only once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpochEntry {
+    Ready,
+    Adopted,
+    Entered,
+    Complete,
+}
+
 /// The single writer of one check's external effects: what startup did, which engine owns
 /// the check, and what runs after the search. Neither `Clone` nor `Copy`, as a copy would be
 /// a second writer
@@ -1318,6 +2718,7 @@ pub struct EffectGate {
     live: LiveExecutionPhase,
     search: SearchEffects,
     last_epoch: u32,
+    entry: EpochEntry,
 }
 
 impl EffectGate {
@@ -1329,11 +2730,9 @@ impl EffectGate {
             after,
             startup: StartupPhase::Pending,
             live: LiveExecutionPhase::Unowned,
-            search: SearchEffects {
-                prints: EffectCount::ZERO,
-                world_effects: EffectCount::ZERO,
-            },
+            search: SearchEffects::default(),
             last_epoch: 0,
+            entry: EpochEntry::Ready,
         })
     }
 
@@ -1424,19 +2823,24 @@ impl EffectGate {
             .ok_or(EffectGateError::EpochExhausted)
     }
 
-    /// Makes `owner` the running owner under `epoch` with `search` done so far, and returns
-    /// its grant; the previous owner's output and search are dropped with it
+    /// An adopted owner keeps the evaluation's effects and output, while a new owner
+    /// must perform or replay startup before entering search
     fn install(
         &mut self,
         owner: LiveOwner,
         epoch: u32,
         (startup, directive): (StartupPhase, StartupDirective),
-        search: SearchEffects,
+        adopted: Option<SearchEffects>,
     ) -> LiveGrant {
         self.last_epoch = epoch;
+        self.entry = if adopted.is_some() {
+            EpochEntry::Adopted
+        } else {
+            EpochEntry::Ready
+        };
         self.startup = startup;
         self.live = LiveExecutionPhase::Running { owner, epoch };
-        self.search = search;
+        self.search = adopted.unwrap_or_default();
         LiveGrant {
             authority: LiveAuthority {
                 gate: self.id,
@@ -1457,6 +2861,7 @@ impl EffectGate {
             | LiveExecutionPhase::Stopped { .. }
             | LiveExecutionPhase::Finalizing { .. }
             | LiveExecutionPhase::Finalized { .. }
+            | LiveExecutionPhase::Publishing { .. }
             | LiveExecutionPhase::Published { .. } => Err(EffectGateError::RunAlreadyEnded),
         }
     }
@@ -1477,6 +2882,7 @@ impl EffectGate {
             | LiveExecutionPhase::Stopped { .. }
             | LiveExecutionPhase::Finalizing { .. }
             | LiveExecutionPhase::Finalized { .. }
+            | LiveExecutionPhase::Publishing { .. }
             | LiveExecutionPhase::Published { .. } => Err(EffectGateError::NoLiveOwner),
         }
     }
@@ -1486,7 +2892,7 @@ impl EffectGate {
         self.unowned()?;
         let startup = self.directive()?;
         let epoch = self.next_epoch()?;
-        Ok(self.install(owner.into(), epoch, startup, SearchEffects::default()))
+        Ok(self.install(owner.into(), epoch, startup, None))
     }
 
     /// Promotes tier 0: its speculative cold or racing check gave the spec up and is dropped,
@@ -1512,6 +2918,7 @@ impl EffectGate {
     /// Makes a completed tier-0 run or speculative generation the check's first
     /// authoritative owner, committing that run's startup: it skipped nothing, so nothing is
     /// left to cause, and its output, its search's prints included, is the owner's
+    /// Use [`Self::resume_adopted`] after successful evaluation to continue the search
     pub fn adopt_speculative(
         &mut self,
         proof: SpeculativeReuseProof,
@@ -1520,7 +2927,7 @@ impl EffectGate {
             Ok((owner, epoch)) => {
                 let committed = StartupPhase::Committed(proof.record);
                 let directive = StartupDirective::AlreadyCommitted(proof.record);
-                Ok(self.install(owner, epoch, (committed, directive), proof.searched()))
+                Ok(self.install(owner, epoch, (committed, directive), Some(proof.searched())))
             }
             Err(error) => Err(Refused { kept: proof, error }),
         }
@@ -1570,6 +2977,7 @@ impl EffectGate {
         if self.after == AfterSearch::Reevaluates && !divergent_reads.is_zero() {
             return Err(EffectGateError::ReevaluationWouldDiverge { divergent_reads });
         }
+        self.entry = EpochEntry::Entered;
         self.startup = StartupPhase::InProgress(summary);
         Ok(match event {
             EffectEvent::RegisterWrite => LiveStartupEffect::RegisterWrite,
@@ -1577,7 +2985,7 @@ impl EffectGate {
                 LiveStartupEffect::External(Emission::Buffered)
             }
             EffectEvent::External(ExternalEffect::World(effect)) => {
-                LiveStartupEffect::External(Emission::Emit(EmitPermit {
+                LiveStartupEffect::External(Emission::Emit(WorldEffectRecord {
                     effect,
                     sequence: summary.world_effects(),
                 }))
@@ -1603,6 +3011,7 @@ impl EffectGate {
             status: outcome.into(),
             summary,
         };
+        self.entry = EpochEntry::Complete;
         self.startup = StartupPhase::Committed(record);
         Ok(StartupCommitted { record })
     }
@@ -1634,18 +3043,14 @@ impl EffectGate {
             }
             StartupStatus::Unresolved => StartupPhase::InProgress(summary),
         };
+        self.entry = match status {
+            StartupStatus::Evaluated | StartupStatus::Failed => EpochEntry::Complete,
+            StartupStatus::Unresolved => EpochEntry::Entered,
+        };
         Ok(self.startup)
     }
 
-    /// Accounts for a print or world effect of the authoritative run's search, once startup
-    /// evaluated: a print goes into the owner's output, and a world effect may happen now.
-    /// Where something evaluates the spec after the search, a world effect is refused when
-    /// startup made an unrecorded world read, which the re-evaluation would read past
-    pub fn emit(
-        &mut self,
-        authority: &LiveAuthority,
-        effect: ExternalEffect,
-    ) -> Result<Emission, EffectGateError> {
+    fn search_startup(&self, authority: &LiveAuthority) -> Result<StartupRecord, EffectGateError> {
         self.running(authority)?;
         let record = match self.startup {
             StartupPhase::Pending | StartupPhase::InProgress(_) => {
@@ -1662,25 +3067,39 @@ impl EffectGate {
                 ..
             }) => return Err(EffectGateError::StartupDidNotEvaluate { status }),
         };
-        match effect {
-            ExternalEffect::Print => {
-                self.search.prints = self.search.prints.incremented();
-                Ok(Emission::Buffered)
-            }
-            ExternalEffect::World(world) => {
-                let world_reads = record.summary.world_reads;
-                if self.after == AfterSearch::Reevaluates && !world_reads.is_zero() {
-                    return Err(EffectGateError::ReevaluationWouldDiverge {
-                        divergent_reads: world_reads,
-                    });
-                }
-                self.search.world_effects = self.search.world_effects.incremented();
-                Ok(Emission::Emit(EmitPermit {
-                    effect: world,
-                    sequence: self.search.world_effects,
-                }))
-            }
+        Ok(record)
+    }
+
+    fn replay_reads(&self, authority: &LiveAuthority) -> Result<EffectCount, EffectGateError> {
+        let record = self.search_startup(authority)?;
+        Ok(match self.after {
+            AfterSearch::Reevaluates => record.summary.world_reads,
+            AfterSearch::Nothing | AfterSearch::ExplainOnError => EffectCount::ZERO,
+        })
+    }
+
+    fn startup_in_progress(&self) -> bool {
+        match self.entry {
+            EpochEntry::Ready => matches!(self.startup, StartupPhase::Committed(_)),
+            EpochEntry::Entered => true,
+            EpochEntry::Adopted | EpochEntry::Complete => false,
         }
+    }
+
+    /// Account for a search effect without overtaking pending writes or changing a replay read
+    pub fn emit(
+        &mut self,
+        authority: &LiveAuthority,
+        effect: ExternalEffect,
+    ) -> Result<Emission, EffectGateError> {
+        if self.startup_in_progress() {
+            self.running(authority)?;
+            return Err(EffectGateError::StartupInProgress);
+        }
+        let reads = self.replay_reads(authority)?;
+        let emission = self.search.immediate(effect, reads)?;
+        self.entry = EpochEntry::Complete;
+        Ok(emission)
     }
 
     /// Refuses a restart of the search under a successor of `authority`'s owner. Prints are
@@ -1706,9 +3125,7 @@ impl EffectGate {
         handoff: Handoff,
     ) -> Result<LiveGrant, Refused<LiveAuthority>> {
         match self.handoff_target(&authority, handoff) {
-            Ok((to, startup, epoch)) => {
-                Ok(self.install(to, epoch, startup, SearchEffects::default()))
-            }
+            Ok((to, startup, epoch)) => Ok(self.install(to, epoch, startup, None)),
             Err(error) => Err(Refused {
                 kept: authority,
                 error,
@@ -1746,7 +3163,7 @@ impl EffectGate {
     /// aside is dropped, and the compiled pipeline keeps the check. Refused as
     /// [`EffectGate::hand_off`] is, and where the recheck's startup ended otherwise than the
     /// committed one or withheld world effects it did not cause. A startup still pending is
-    /// committed from the recheck's
+    /// committed from the recheck's. Continue an evaluated recheck with [`Self::resume_adopted`]
     pub fn adopt_fallback(
         &mut self,
         compiled: LiveAuthority,
@@ -1757,7 +3174,7 @@ impl EffectGate {
                 LiveOwner::InterpFallback,
                 epoch,
                 startup,
-                recheck.searched(),
+                Some(recheck.searched()),
             )),
             Err(error) => Err(Refused {
                 kept: (compiled, recheck),
@@ -1856,6 +3273,9 @@ impl EffectGate {
                 Ok((startup, LiveExecutionPhase::Stopped { owner }))
             }
             RunEnding::Verdict(finalizers) => {
+                if self.startup_in_progress() {
+                    return Err(EffectGateError::StartupInProgress);
+                }
                 let status = match self.startup {
                     StartupPhase::Pending => return Err(EffectGateError::StartupNotCommitted),
                     StartupPhase::InProgress(_) => return Err(EffectGateError::StartupInProgress),
@@ -1925,7 +3345,9 @@ impl EffectGate {
             LiveExecutionPhase::Finalizing { .. } | LiveExecutionPhase::Finalized { .. } => {
                 Err(EffectGateError::ReplayAfterPostcondition)
             }
-            LiveExecutionPhase::Published { .. } => Err(EffectGateError::OutputPublished),
+            LiveExecutionPhase::Publishing { .. } | LiveExecutionPhase::Published { .. } => {
+                Err(EffectGateError::OutputPublished)
+            }
             LiveExecutionPhase::Finished {
                 replay: ReplayState::Ran,
                 ..
@@ -1939,6 +3361,7 @@ impl EffectGate {
                 self.live = LiveExecutionPhase::Replaying { owner, finalizers };
                 Ok(OrderedReplay {
                     gate: self.id,
+                    epoch: self.last_epoch,
                     startup,
                     effects: self.search,
                 })
@@ -1962,6 +3385,7 @@ impl EffectGate {
             | LiveExecutionPhase::Stopped { .. }
             | LiveExecutionPhase::Finalizing { .. }
             | LiveExecutionPhase::Finalized { .. }
+            | LiveExecutionPhase::Publishing { .. }
             | LiveExecutionPhase::Published { .. } => Err(EffectGateError::NoReplay),
         });
         let (owner, finalizers) = match replaying {
@@ -1999,7 +3423,9 @@ impl EffectGate {
             LiveExecutionPhase::Replaying { .. } => Err(EffectGateError::ReplayInProgress),
             LiveExecutionPhase::Finalizing { .. } => Err(EffectGateError::PostconditionInProgress),
             LiveExecutionPhase::Finalized { .. } => Err(EffectGateError::PostconditionAlreadyRun),
-            LiveExecutionPhase::Published { .. } => Err(EffectGateError::OutputPublished),
+            LiveExecutionPhase::Publishing { .. } | LiveExecutionPhase::Published { .. } => {
+                Err(EffectGateError::OutputPublished)
+            }
             LiveExecutionPhase::Finished {
                 finalizers: Finalizers::Skip,
                 ..
@@ -2013,6 +3439,7 @@ impl EffectGate {
                 self.live = LiveExecutionPhase::Finalizing { owner };
                 Ok(PostconditionRun {
                     gate: self.id,
+                    epoch: self.last_epoch,
                     startup,
                     effects: self.search,
                 })
@@ -2033,6 +3460,7 @@ impl EffectGate {
             | LiveExecutionPhase::Replaying { .. }
             | LiveExecutionPhase::Stopped { .. }
             | LiveExecutionPhase::Finalized { .. }
+            | LiveExecutionPhase::Publishing { .. }
             | LiveExecutionPhase::Published { .. } => Err(EffectGateError::NoPostcondition),
         });
         match finalizing {
@@ -2056,7 +3484,9 @@ impl EffectGate {
             LiveExecutionPhase::Stopped { .. } => Err(EffectGateError::RunStopped),
             LiveExecutionPhase::Replaying { .. } => Err(EffectGateError::ReplayInProgress),
             LiveExecutionPhase::Finalizing { .. } => Err(EffectGateError::PostconditionInProgress),
-            LiveExecutionPhase::Published { .. } => Err(EffectGateError::OutputPublished),
+            LiveExecutionPhase::Publishing { .. } | LiveExecutionPhase::Published { .. } => {
+                Err(EffectGateError::OutputPublished)
+            }
             LiveExecutionPhase::Finished { owner, .. }
             | LiveExecutionPhase::Finalized { owner } => Ok(owner),
         }
@@ -2071,12 +3501,41 @@ impl EffectGate {
         Ok(())
     }
 
-    /// Permits publishing the output of the run whose verdict stands, once, which ends the
-    /// check. A stopped run, or one whose verdict was revoked, publishes none
+    /// Publish a verdict with no deferred writes, stopping if any reservation is missing
     pub fn publish_output(&mut self) -> Result<PublishOutput, EffectGateError> {
+        self.verify_writes::<PendingWrite>(&[])?
+            .commit(|_, _| Ok(()))
+    }
+
+    /// Validate all reservations before issuing any publication permit
+    /// An incomplete or invalid batch stops the check and leaves the caller's writes intact
+    pub fn verify_writes<'a, T: AsRef<PendingWrite>>(
+        &'a mut self,
+        writes: &'a [T],
+    ) -> Result<VerifiedWrites<'a, T>, EffectGateError> {
         let owner = self.settled_verdict()?;
-        self.live = LiveExecutionPhase::Published { owner };
-        Ok(PublishOutput { owner })
+        self.live = LiveExecutionPhase::Publishing { owner };
+        let batch = VerifiedWrites {
+            phase: &mut self.live,
+            owner,
+            writes,
+        };
+        if u32::try_from(writes.len()) != Ok(self.search.reserved) {
+            return Err(EffectGateError::DeferredWritePending);
+        }
+        for (expected, write) in (1..=self.search.reserved).zip(writes) {
+            let ticket = write.as_ref();
+            if ticket.gate != self.id {
+                return Err(EffectGateError::ForeignGate);
+            }
+            if ticket.epoch != self.last_epoch {
+                return Err(EffectGateError::StaleAuthority);
+            }
+            if ticket.sequence != expected {
+                return Err(EffectGateError::WriteOutOfOrder);
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -2085,6 +3544,634 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+
+    crate::effect_io!();
+
+    fn fresh_startup(gate: &mut EffectGate) -> LiveStartup {
+        let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
+        let StartupHandle::Perform(startup) = gate.begin_startup(grant.authority).unwrap() else {
+            panic!("fresh owner must perform startup")
+        };
+        startup
+    }
+
+    #[test]
+    fn permits_borrow_the_owner_and_account_for_each_operation() {
+        assert_eq!(size_of::<WorldWritePermit<'_>>(), 0);
+        assert_eq!(size_of::<ProcessPermit<'_>>(), 0);
+        assert_eq!(size_of::<PrintPermit<'_>>(), 0);
+        assert_eq!(size_of::<ClockPermit<'_>>(), 0);
+        let mut live = gate(AfterSearch::Nothing);
+        let auth = fresh_startup(&mut live);
+        let mut other = gate(AfterSearch::Nothing);
+        assert_eq!(
+            other.authorize_write(&auth).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        assert_eq!(
+            other.authorize_process(&auth).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        assert_eq!(
+            other.authorize_print(&auth).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        assert_eq!(
+            other.authorize_clock(&auth).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        assert_eq!(other.startup(), StartupPhase::Pending);
+        let _write = live.authorize_write(&auth).unwrap();
+        let _process = live.authorize_process(&auth).unwrap();
+        let _print = live.authorize_print(&auth).unwrap();
+        let _clock = live.authorize_clock(&auth).unwrap();
+        let auth = auth.commit_startup(&mut live).unwrap();
+        let summary = committed_record(&live).summary;
+        assert_eq!(summary.file_writes().get(), 1);
+        assert_eq!(summary.process_runs().get(), 1);
+        assert_eq!(summary.prints().get(), 1);
+        assert_eq!(summary.nondeterministic_reads().get(), 1);
+        let _clock = live.authorize_clock(&auth).unwrap();
+        assert_eq!(live.search().clock_reads().get(), 1);
+        let _print = live.authorize_print(&auth).unwrap();
+        assert_eq!(live.search().prints().get(), 1);
+    }
+
+    #[test]
+    fn clock_refusal_precedes_the_read_and_speculative_output_stays_private() {
+        let mut live = gate(AfterSearch::Reevaluates);
+        let auth = fresh_startup(&mut live);
+        assert!(matches!(
+            live.authorize_clock(&auth),
+            Err(EffectGateError::ReevaluationWouldDiverge { .. })
+        ));
+        assert_eq!(live.startup(), StartupPhase::Pending);
+        let mut capture =
+            effect_io::Capture::new(live.speculative_ledger(SpeculativeRun::Generation));
+        capture.print("private".into());
+        let _clock = capture.authorize_clock();
+        assert!(matches!(
+            capture.adopt(&mut live, StartupOutcome::Evaluated),
+            Err(effect_io::AdoptionError::Reuse(
+                ReuseBlockedReason::ObservedNondeterminism {
+                    observations: EffectCount(1)
+                }
+            ))
+        ));
+        assert_eq!(live.startup(), StartupPhase::Pending);
+    }
+
+    #[test]
+    fn adoption_requires_preserving_the_private_prints() {
+        let mut live = gate(AfterSearch::Nothing);
+        let mut lost = effect_io::Capture::new(live.speculative_ledger(SpeculativeRun::Tier0));
+        lost.print("discarded".into());
+        assert_eq!(
+            can_reuse_speculative(lost.into_ledger().complete(StartupOutcome::Evaluated)),
+            Err(ReuseBlockedReason::SkippedExternalEffect {
+                skipped: EffectCount(1)
+            })
+        );
+
+        let mut kept = effect_io::Capture::new(live.speculative_ledger(SpeculativeRun::Tier0));
+        kept.print("startup".into());
+        kept.begin_search();
+        let _clock = kept.authorize_clock();
+        kept.print("search".into());
+        let (_grant, lines) = kept.adopt(&mut live, StartupOutcome::Evaluated).unwrap();
+        assert_eq!(lines.into_lines(), ["startup", "search"]);
+        assert_eq!(committed_record(&live).summary.prints().get(), 1);
+        assert_eq!(live.search().prints().get(), 1);
+        assert_eq!(live.search().clock_reads().get(), 1);
+    }
+
+    #[test]
+    fn fallback_cannot_repeat_committed_startup_as_search() {
+        let mut live = gate(AfterSearch::Nothing);
+        let startup = fresh_startup(&mut live);
+        let _write = live.authorize_write(&startup).unwrap();
+        let mut first = effect_io::Buffer::default();
+        first.push(live.authorize_print(&startup).unwrap(), "startup".into());
+        let search = startup.commit_startup(&mut live).unwrap();
+        let fallback = live
+            .hand_off(search.into_authority(), Handoff::FallbackToInterp)
+            .unwrap();
+        let StartupDirective::AlreadyCommitted(record) = fallback.startup else {
+            panic!("startup must stay committed")
+        };
+        assert_eq!(record.summary.file_writes().get(), 1);
+        assert_eq!(record.summary.prints().get(), 1);
+        let refused = live.resume_adopted(fallback.authority).unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupInProgress);
+        let StartupHandle::AlreadyCommitted(mut replay) = live.begin_startup(refused.kept).unwrap()
+        else {
+            panic!("fallback must replay committed startup")
+        };
+        let mut rebuilt = effect_io::Buffer::default();
+        rebuilt.push(replay.authorize_print(), "startup".into());
+        assert_eq!(rebuilt.into_lines(), first.into_lines());
+        assert_eq!(live.search(), SearchEffects::default());
+        assert_eq!(committed_record(&live), record);
+        let search = replay.finish_startup_replay(&mut live).unwrap();
+        let _write = live.authorize_write(&search).unwrap();
+        assert_eq!(live.search().world_effects().get(), 1);
+        assert_eq!(committed_record(&live), record);
+    }
+
+    #[test]
+    fn a_reported_nondeterministic_startup_enters_search_without_replay() {
+        let mut live = gate(AfterSearch::Nothing);
+        let startup = fresh_startup(&mut live);
+        let search = startup.report_startup(&mut live, &[RANDOM, PRINT]).unwrap();
+        let _line = live.authorize_print(&search).unwrap();
+        assert_eq!(live.search().prints().get(), 1);
+        let record = committed_record(&live);
+        assert_eq!(record.summary.nondeterministic_reads().get(), 1);
+        assert_eq!(record.summary.prints().get(), 1);
+        let refused = live.begin_startup(search.into_authority()).unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupAlreadyCommitted);
+        assert_eq!(committed_record(&live), record);
+    }
+
+    #[test]
+    fn startup_observations_and_registers_stay_with_the_same_owner_after_a_write() {
+        let mut live = gate(AfterSearch::Reevaluates);
+        let startup = fresh_startup(&mut live);
+        let _write = live.authorize_write(&startup).unwrap();
+        startup.register_write(&mut live).unwrap();
+        startup.observe(&mut live, Observation::World).unwrap();
+        startup
+            .observe(&mut live, Observation::RecordedDraw)
+            .unwrap();
+        let clock = startup.authorize_recorded_clock(&mut live).unwrap();
+        assert!(effect_io::now(clock) > std::time::UNIX_EPOCH);
+        let _search = startup.commit_startup(&mut live).unwrap();
+        let summary = committed_record(&live).summary;
+        assert_eq!(summary.file_writes().get(), 1);
+        assert_eq!(summary.register_writes().get(), 1);
+        assert_eq!(summary.world_reads().get(), 1);
+        assert_eq!(summary.recorded_draws().get(), 1);
+        assert_eq!(summary.recorded_reads().get(), 1);
+        assert_eq!(summary.nondeterministic_reads(), EffectCount::ZERO);
+
+        let mut other = gate(AfterSearch::Reevaluates);
+        let mut capture =
+            effect_io::Capture::new(other.speculative_ledger(SpeculativeRun::Generation));
+        capture.register_write();
+        capture.observe(Observation::World);
+        let _clock = capture.authorize_recorded_clock();
+        capture.begin_search();
+        let _clock = capture.authorize_recorded_clock();
+        let (_owner, lines) = capture
+            .adopt(&mut other, StartupOutcome::Evaluated)
+            .unwrap();
+        assert!(lines.into_lines().is_empty());
+        let summary = committed_record(&other).summary;
+        assert_eq!(summary.register_writes().get(), 1);
+        assert_eq!(summary.world_reads().get(), 1);
+        assert_eq!(summary.recorded_reads().get(), 1);
+        assert_eq!(other.search().clock_reads().get(), 1);
+    }
+
+    #[test]
+    fn an_abandoned_attempt_can_only_restart_under_a_new_owner() {
+        let mut live = gate(AfterSearch::Nothing);
+        let startup = fresh_startup(&mut live);
+        startup.observe(&mut live, Observation::Recorded).unwrap();
+        startup.register_write(&mut live).unwrap();
+        let _line = live.authorize_print(&startup).unwrap();
+        let before = live.startup();
+        let refused = live.begin_startup(startup.into_authority()).unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupInProgress);
+        assert_eq!(live.startup(), before);
+        let retry = live.hand_off(refused.kept, Handoff::Retry).unwrap();
+        let StartupHandle::Perform(fresh) = live.begin_startup(retry.authority).unwrap() else {
+            panic!("a fresh attempt must not inherit the abandoned attempt");
+        };
+        let _line = live.authorize_print(&fresh).unwrap();
+        let search = fresh.commit_startup(&mut live).unwrap();
+        assert_eq!(
+            committed_record(&live).summary,
+            StartupEffectSummary::EMPTY.counted(PRINT)
+        );
+        let refused = live.begin_startup(search.into_authority()).unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupAlreadyCommitted);
+        let retry = live.hand_off(refused.kept, Handoff::Retry).unwrap();
+        let StartupHandle::AlreadyCommitted(mut replay) =
+            live.begin_startup(retry.authority).unwrap()
+        else {
+            panic!("a committed attempt must replay");
+        };
+        let _line = replay.authorize_print();
+        let search = replay.finish_startup_replay(&mut live).unwrap();
+        assert_eq!(
+            live.begin_startup(search.into_authority())
+                .unwrap_err()
+                .error,
+            EffectGateError::StartupAlreadyCommitted
+        );
+        assert_eq!(live.search().prints(), EffectCount::ZERO);
+    }
+
+    #[test]
+    fn fallback_transfers_the_captured_lines_only_after_adoption() {
+        let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Nothing);
+        let mut rejected =
+            effect_io::Capture::new(live.speculative_ledger(SpeculativeRun::Recheck));
+        rejected.print("lost".into());
+        rejected.record(WRITE);
+        let Err((
+            owner,
+            effect_io::AdoptionError::Reuse(ReuseBlockedReason::SkippedExternalEffect {
+                skipped: EffectCount(1),
+            }),
+        )) = rejected.adopt_fallback(&mut live, owner, StartupOutcome::Evaluated)
+        else {
+            panic!("a recheck that skipped a write must return the original owner")
+        };
+        assert_eq!(owner.owner(), LiveOwner::Compiled);
+        let mut kept = effect_io::Capture::new(live.speculative_ledger(SpeculativeRun::Recheck));
+        kept.withhold_committed(WorldEffect::FileWrite);
+        kept.print("kept".into());
+        let (grant, lines) = kept
+            .adopt_fallback(&mut live, owner, StartupOutcome::Evaluated)
+            .unwrap();
+        assert_eq!(grant.authority.owner(), LiveOwner::InterpFallback);
+        assert_eq!(lines.into_lines(), ["kept"]);
+        let refused = live.begin_startup(grant.authority).unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupAlreadyCommitted);
+        let search = live.resume_adopted(refused.kept).unwrap();
+        assert_eq!(
+            live.resume_adopted(search.into_authority())
+                .unwrap_err()
+                .error,
+            EffectGateError::StartupAlreadyCommitted
+        );
+    }
+
+    #[test]
+    fn interrupted_startup_replay_can_only_stop_or_hand_off() {
+        let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Nothing);
+        let grant = live.hand_off(owner, Handoff::FallbackToInterp).unwrap();
+        let StartupHandle::AlreadyCommitted(replay) = live.begin_startup(grant.authority).unwrap()
+        else {
+            panic!("expected replay")
+        };
+        let owner = replay.into_authority();
+        assert_eq!(
+            live.emit(&owner, ExternalEffect::FILE_WRITE),
+            Err(EffectGateError::StartupInProgress)
+        );
+        assert_eq!(live.search(), SearchEffects::default());
+        let refused = live
+            .finish(owner, RunEnding::Verdict(Finalizers::Skip))
+            .unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupInProgress);
+        live.finish(refused.kept, RunEnding::Unresolved).unwrap();
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
+    }
+
+    #[test]
+    fn a_search_cannot_report_failed_startup() {
+        let live = gate(AfterSearch::Nothing);
+        let mut ledger = live.speculative_ledger(SpeculativeRun::Tier0);
+        ledger.begin_search();
+        assert_eq!(
+            ledger.complete(StartupOutcome::Failed),
+            Err(ReuseBlockedReason::FailedAfterSearch)
+        );
+    }
+
+    #[test]
+    fn invalid_batches_stop_before_any_print_or_file_write() {
+        use self::effect_io::{DeferredWrite, WriteMode};
+        use std::{env, process};
+
+        fn staged() -> (EffectGate, Vec<PendingWrite>) {
+            let mut live = gate(AfterSearch::Nothing);
+            let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+            let _line = live.authorize_print(&search).unwrap();
+            let tickets = (0..3)
+                .map(|_| search.reserve_write(&mut live).unwrap())
+                .collect();
+            live.finish(
+                search.into_authority(),
+                RunEnding::Verdict(Finalizers::Skip),
+            )
+            .unwrap();
+            (live, tickets)
+        }
+
+        let path = env::temp_dir().join(std::format!("warpspec-incomplete-{}", process::id()));
+        for expected in [
+            EffectGateError::DeferredWritePending,
+            EffectGateError::WriteOutOfOrder,
+            EffectGateError::ForeignGate,
+            EffectGateError::StaleAuthority,
+        ] {
+            let (mut live, mut tickets) = staged();
+            match expected {
+                EffectGateError::DeferredWritePending => {
+                    tickets.pop();
+                }
+                EffectGateError::WriteOutOfOrder => tickets.swap(1, 2),
+                EffectGateError::ForeignGate => tickets[2] = staged().1.pop().unwrap(),
+                EffectGateError::StaleAuthority => tickets[2].epoch = 0,
+                _ => unreachable!(),
+            }
+            let writes: Vec<_> = tickets
+                .into_iter()
+                .map(|ticket| {
+                    DeferredWrite::new(ticket, path.clone(), b"early".to_vec(), WriteMode::Append)
+                })
+                .collect();
+            let mut printed = Vec::new();
+            let result = DeferredWrite::commit(&mut live, &writes).map(|mut output| {
+                let _permit = output.authorize_print();
+                printed.push("search");
+            });
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.get_ref().unwrap().downcast_ref::<EffectGateError>(),
+                Some(&expected)
+            );
+            assert!(!path.exists());
+            assert!(printed.is_empty());
+            assert_eq!(
+                live.live(),
+                LiveExecutionPhase::Stopped {
+                    owner: LiveOwner::Compiled
+                }
+            );
+            assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
+        }
+
+        let (mut live, _) = staged();
+        assert_eq!(
+            live.publish_output(),
+            Err(EffectGateError::DeferredWritePending)
+        );
+        let (mut live, tickets) = staged();
+        drop(live.verify_writes(&tickets).unwrap());
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
+    }
+
+    #[test]
+    fn a_write_error_stops_the_batch_without_releasing_prints() {
+        let mut live = gate(AfterSearch::Nothing);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        let tickets = [
+            search.reserve_write(&mut live).unwrap(),
+            search.reserve_write(&mut live).unwrap(),
+        ];
+        live.finish(
+            search.into_authority(),
+            RunEnding::Verdict(Finalizers::Skip),
+        )
+        .unwrap();
+        let mut attempts = Vec::new();
+        let result = live.verify_writes(&tickets).unwrap().commit(|_, ticket| {
+            attempts.push(ticket.sequence);
+            Err("write failed")
+        });
+        assert_eq!(result, Err("write failed"));
+        assert_eq!(attempts, [1]);
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
+    }
+
+    #[test]
+    fn a_foreign_publisher_leaves_the_batch_with_its_owner() {
+        let stage = || {
+            let mut live = gate(AfterSearch::Nothing);
+            let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+            let ticket = search.reserve_write(&mut live).unwrap();
+            live.finish(
+                search.into_authority(),
+                RunEnding::Verdict(Finalizers::Skip),
+            )
+            .unwrap();
+            (live, [ticket])
+        };
+        let (mut live, tickets) = stage();
+        let (mut other, _) = stage();
+        assert_eq!(
+            other.verify_writes(&tickets).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        let output = live
+            .verify_writes(&tickets)
+            .unwrap()
+            .commit(|_, _| Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+    }
+
+    #[test]
+    fn an_earlier_failure_retires_all_later_writes_together() {
+        let mut live = gate(AfterSearch::Reevaluates);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        let first = search.reserve_write(&mut live).unwrap();
+        live.finish(
+            search.into_authority(),
+            RunEnding::Verdict(Finalizers::Follow),
+        )
+        .unwrap();
+        let mut replay = live.ordered_replay().unwrap();
+        let second = replay.authorize_write().unwrap();
+        live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+        let post = live.run_postcondition().unwrap();
+        live.finish_postcondition(post).unwrap();
+        let output = live.verify_writes(&[first, second]).unwrap().discard();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+        assert!(matches!(live.live(), LiveExecutionPhase::Published { .. }));
+        assert!(live.publish_output().is_err());
+    }
+
+    #[test]
+    fn pending_writes_follow_the_owner_and_stage_order() {
+        let mut live = gate(AfterSearch::Reevaluates);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        let first = search.reserve_write(&mut live).unwrap();
+        let before = live.search();
+        assert!(matches!(
+            live.authorize_process(&search),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        assert!(matches!(
+            live.authorize_write(&search),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        assert_eq!(live.search(), before);
+        live.finish(
+            search.into_authority(),
+            RunEnding::Verdict(Finalizers::Follow),
+        )
+        .unwrap();
+        let mut replay = live.ordered_replay().unwrap();
+        assert!(matches!(
+            replay.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        let second = replay.authorize_write().unwrap();
+        live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+        let mut post = live.run_postcondition().unwrap();
+        let third = post.authorize_write().unwrap();
+        assert!(matches!(
+            post.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        live.finish_postcondition(post).unwrap();
+        assert_eq!(live.search().world_effects().get(), 3);
+        let tickets = [first, second, third];
+        let mut released = Vec::new();
+        let output = live
+            .verify_writes(&tickets)
+            .unwrap()
+            .commit(|_, ticket| {
+                released.push(ticket.sequence);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(released, [1, 2, 3]);
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+        assert_eq!(
+            live.live(),
+            LiveExecutionPhase::Published {
+                owner: LiveOwner::Compiled
+            }
+        );
+    }
+
+    #[test]
+    fn a_postcondition_reservation_blocks_later_effects_before_directory_creation() {
+        use self::effect_io::{DeferredWrite, WriteMode};
+        use std::{env, process};
+
+        let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Reevaluates);
+        live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap();
+        let mut post = live.run_postcondition().unwrap();
+        let first = post.authorize_write().unwrap();
+        assert!(matches!(
+            post.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        assert_eq!(
+            post.emit(ExternalEffect::FILE_WRITE),
+            Err(EffectGateError::DeferredWritePending)
+        );
+        let dir = env::temp_dir().join(std::format!("warpspec-order-{}", process::id()));
+        let path = dir.join("output");
+        let later = DeferredWrite::new(
+            post.authorize_write().unwrap(),
+            path.clone(),
+            b"later".to_vec(),
+            WriteMode::Replace,
+        )
+        .create_parents(true);
+        live.finish_postcondition(post).unwrap();
+        let first = DeferredWrite::new(first, path, b"first".to_vec(), WriteMode::Replace)
+            .create_parents(true);
+        let writes = [later, first];
+        assert!(DeferredWrite::commit(&mut live, &writes).is_err());
+        assert!(!dir.exists());
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
+    }
+
+    #[test]
+    fn exhausting_write_numbers_does_not_record_an_unpublishable_write() {
+        let mut live = gate(AfterSearch::Nothing);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        live.search.reserved = u32::MAX;
+        let before = live.search();
+        assert_eq!(
+            search.reserve_write(&mut live),
+            Err(EffectGateError::WriteSequenceExhausted)
+        );
+        assert_eq!(live.search(), before);
+    }
+
+    #[test]
+    fn only_the_published_check_can_commit_its_deferred_files() {
+        use self::effect_io::{DeferredWrite, WriteMode};
+        use std::{env, fs, process};
+
+        let path = env::temp_dir().join(std::format!("warpspec-pending-{}", process::id()));
+        fs::write(&path, b"original").unwrap();
+        let stage = || {
+            let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Reevaluates);
+            live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+                .unwrap();
+            let mut replay = live.ordered_replay().unwrap();
+            let first = DeferredWrite::new(
+                replay.authorize_write().unwrap(),
+                path.clone(),
+                b"trace".to_vec(),
+                WriteMode::Replace,
+            );
+            live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+            let mut post = live.run_postcondition().unwrap();
+            let last = DeferredWrite::new(
+                post.authorize_write().unwrap(),
+                path.clone(),
+                b" post".to_vec(),
+                WriteMode::Append,
+            );
+            live.finish_postcondition(post).unwrap();
+            (live, first, last)
+        };
+        let (mut revoked, old_first, old_last) = stage();
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        revoked.revoke_verdict().unwrap();
+        assert_eq!(revoked.publish_output(), Err(EffectGateError::RunStopped));
+        let (mut live, first, last) = stage();
+        let (mut other, _, _) = stage();
+        assert!(DeferredWrite::commit(&mut other, &[old_first, old_last]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        let output = DeferredWrite::commit(&mut live, &[first, last]).unwrap();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+        assert_eq!(fs::read(&path).unwrap(), b"trace post");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn finalizers_and_publication_borrow_their_own_authority() {
+        let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Reevaluates);
+        live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap();
+        let mut replay = live.ordered_replay().unwrap();
+        let _process = replay.authorize_process().unwrap();
+        let pending = replay.authorize_write().unwrap();
+        assert!(matches!(
+            replay.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        let _clock = replay.authorize_clock();
+        live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+        let mut post = live.run_postcondition().unwrap();
+        assert!(matches!(
+            post.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        let _print = post.authorize_print();
+        live.finish_postcondition(post).unwrap();
+        assert_eq!(live.search().world_effects().get(), 2);
+        assert_eq!(live.search().prints().get(), 1);
+        assert_eq!(live.search().clock_reads().get(), 1);
+        let mut output = live
+            .verify_writes(&[pending])
+            .unwrap()
+            .commit(|_, _| Ok::<_, ()>(()))
+            .unwrap();
+        let _print: PrintPermit<'_, PublishOutput> = output.authorize_print();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+        assert_eq!(
+            live.live(),
+            LiveExecutionPhase::Published {
+                owner: LiveOwner::Compiled
+            }
+        );
+    }
 
     const PRINT: EffectEvent = EffectEvent::External(ExternalEffect::Print);
     const WRITE: EffectEvent = EffectEvent::External(ExternalEffect::FILE_WRITE);
@@ -2117,7 +4204,7 @@ mod tests {
     fn clean_proof(gate: &EffectGate, run: SpeculativeRun) -> SpeculativeReuseProof {
         let mut ledger = gate.speculative_ledger(run);
         ledger.record(EffectEvent::RegisterWrite);
-        ledger.capture_print();
+        ledger.buffer_print(&mut Vec::new(), "line");
         ledger.record(RECORDED);
         can_reuse_speculative(ledger.complete(StartupOutcome::Evaluated)).unwrap()
     }
@@ -2125,7 +4212,7 @@ mod tests {
     /// A recheck that withheld the startup [`committed`] commits
     fn recheck_of_committed(gate: &EffectGate) -> SpeculativeReuseProof {
         let mut ledger = gate.speculative_ledger(SpeculativeRun::Recheck);
-        ledger.capture_print();
+        ledger.buffer_print(&mut Vec::new(), "line");
         assert_eq!(
             ledger.withhold_committed(WorldEffect::FileWrite),
             SpeculativeEffect::Withheld(WorldEffect::FileWrite)
@@ -2140,7 +4227,7 @@ mod tests {
         }
     }
 
-    fn emitted(effect: LiveStartupEffect) -> EmitPermit {
+    fn emitted(effect: LiveStartupEffect) -> WorldEffectRecord {
         match effect {
             LiveStartupEffect::External(Emission::Emit(permit)) => permit,
             other => panic!("{other:?} is not a world effect"),
@@ -2159,7 +4246,7 @@ mod tests {
             ledger.record(EffectEvent::RegisterWrite),
             SpeculativeEffect::PrivateRegisterWrite
         );
-        assert_eq!(ledger.capture_print(), SpeculativeEffect::CapturedPrint);
+        ledger.buffer_print(&mut Vec::new(), "line");
         assert_eq!(
             ledger.record(PRINT),
             SpeculativeEffect::Skipped(ExternalEffect::Print)
@@ -2266,7 +4353,7 @@ mod tests {
         let mut random = gate.speculative_ledger(SpeculativeRun::Tier0);
         random.record(RANDOM);
         let random = random.complete(StartupOutcome::Evaluated);
-        assert_eq!(random.observed_nondeterminism().get(), 1);
+        assert_eq!(random.as_ref().unwrap().observed_nondeterminism().get(), 1);
         assert_eq!(
             can_reuse_speculative(random),
             Err(ReuseBlockedReason::ObservedNondeterminism {
@@ -2280,6 +4367,34 @@ mod tests {
         let proof = can_reuse_speculative(env.complete(StartupOutcome::Failed)).unwrap();
         assert_eq!(proof.record().status, StartupStatus::Failed);
         assert_eq!(proof.record().summary.world_reads().get(), 1);
+    }
+
+    #[test]
+    fn failed_startup_accepts_only_its_adopted_grant() {
+        let mut adopted = gate(AfterSearch::Nothing);
+        let ledger = adopted.speculative_ledger(SpeculativeRun::Tier0);
+        let proof = can_reuse_speculative(ledger.complete(StartupOutcome::Failed)).unwrap();
+        let grant = adopted.adopt_speculative(proof).unwrap();
+        let mut other = gate(AfterSearch::Nothing);
+        let foreign = other.grant_live(FirstOwner::Tier0).unwrap();
+        assert_eq!(
+            RunHandle::adopted(&mut adopted, foreign).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        assert!(matches!(
+            RunHandle::adopted(&mut adopted, grant),
+            Ok(RunHandle::Stopped(_))
+        ));
+        assert_eq!(adopted.entry, EpochEntry::Complete);
+
+        let mut live = gate(AfterSearch::Nothing);
+        let grant = live.grant_live(FirstOwner::Tier0).unwrap();
+        live.commit_startup(&grant.authority, StartupOutcome::Failed)
+            .unwrap();
+        assert_eq!(
+            RunHandle::adopted(&mut live, grant).unwrap_err(),
+            EffectGateError::StartupAlreadyCommitted
+        );
     }
 
     #[test]
@@ -2425,7 +4540,7 @@ mod tests {
         // the search causes nothing before startup commits
         assert_eq!(
             gate.emit(&auth, ExternalEffect::Print),
-            Err(EffectGateError::StartupNotCommitted)
+            Err(EffectGateError::StartupInProgress)
         );
         let committed = gate
             .commit_startup(&auth, StartupOutcome::Evaluated)
@@ -2485,14 +4600,14 @@ mod tests {
         assert_eq!(gate.ordered_replay(), Err(diverges));
         assert_eq!(gate.run_postcondition(), Err(diverges));
         // the verdict and its output stand
-        gate.publish_output().unwrap();
+        let _output = gate.publish_output().unwrap();
     }
 
     #[test]
     fn tier0_promotion_drops_its_ledger_and_the_compiled_pipeline_performs_startup() {
         let mut gate = gate(AfterSearch::Nothing);
         let mut tier0 = gate.speculative_ledger(SpeculativeRun::Tier0);
-        tier0.capture_print();
+        tier0.buffer_print(&mut Vec::new(), "line");
         tier0.record(WRITE);
         let grant = gate.promote_tier0(tier0).unwrap();
         assert_eq!(grant.authority.owner(), LiveOwner::Compiled);
@@ -2558,8 +4673,21 @@ mod tests {
         // shown twice
         let grant = gate.hand_off(auth, Handoff::FallbackToInterp).unwrap();
         assert_eq!(gate.search().prints(), EffectCount::ZERO);
-        let auth = grant.authority;
-        let _ = gate.emit(&auth, ExternalEffect::PROCESS_RUN).unwrap();
+        assert_eq!(
+            gate.emit(&grant.authority, ExternalEffect::PROCESS_RUN),
+            Err(EffectGateError::StartupInProgress)
+        );
+        let refused = gate
+            .finish(grant.authority, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap_err();
+        assert_eq!(refused.error, EffectGateError::StartupInProgress);
+        let StartupHandle::AlreadyCommitted(replay) = gate.begin_startup(refused.kept).unwrap()
+        else {
+            panic!("the fallback must replay startup");
+        };
+        let search = replay.finish_startup_replay(&mut gate).unwrap();
+        let _permit = gate.authorize_process(&search).unwrap();
+        let auth = search.into_authority();
         let refused = gate.hand_off(auth, Handoff::Retry).unwrap_err();
         assert_eq!(
             refused.error,
@@ -2833,8 +4961,8 @@ mod tests {
         let mut post = gate.run_postcondition().unwrap();
         let startup = post.startup();
         assert_eq!(startup, committed_record(&gate));
-        assert_eq!(post.emit(ExternalEffect::Print), Emission::Buffered);
-        let Emission::Emit(write) = post.emit(ExternalEffect::FILE_WRITE) else {
+        assert_eq!(post.emit(ExternalEffect::Print), Ok(Emission::Buffered));
+        let Ok(Emission::Emit(write)) = post.emit(ExternalEffect::FILE_WRITE) else {
             panic!("a postcondition write happens now");
         };
         // numbered after the replay's write
@@ -2916,7 +5044,7 @@ mod tests {
             gate.run_postcondition(),
             Err(EffectGateError::FinalizersSkipped)
         );
-        gate.publish_output().unwrap();
+        let _output = gate.publish_output().unwrap();
     }
 
     #[test]
@@ -2939,6 +5067,7 @@ mod tests {
         // the gate holds no replay now
         let stray = OrderedReplay {
             gate: gate.id,
+            epoch: gate.last_epoch,
             startup: committed_record(&gate),
             effects: SearchEffects::default(),
         };
@@ -2963,7 +5092,7 @@ mod tests {
             gate.run_postcondition(),
             Err(EffectGateError::NothingReevaluates)
         );
-        gate.publish_output().unwrap();
+        let _output = gate.publish_output().unwrap();
 
         // a failed ASSUME has no trace to replay
         let mut gate = self::gate(AfterSearch::Reevaluates);
@@ -2984,7 +5113,7 @@ mod tests {
         // only a speculative run: nothing authoritative finished
         let mut gate = gate(AfterSearch::Reevaluates);
         let mut ledger = gate.speculative_ledger(SpeculativeRun::Tier0);
-        ledger.capture_print();
+        ledger.buffer_print(&mut Vec::new(), "line");
         assert_eq!(gate.run_postcondition(), Err(EffectGateError::NotFinished));
         assert_eq!(gate.ordered_replay(), Err(EffectGateError::NotFinished));
         assert_eq!(gate.publish_output(), Err(EffectGateError::NotFinished));
@@ -3043,7 +5172,7 @@ mod tests {
             gate.run_postcondition(),
             Err(EffectGateError::FinalizersSkipped)
         );
-        gate.publish_output().unwrap();
+        let _output = gate.publish_output().unwrap();
     }
 
     #[test]
@@ -3160,6 +5289,7 @@ mod tests {
         other.finish_postcondition(refused.kept).unwrap();
         let stray = PostconditionRun {
             gate: gate.id,
+            epoch: gate.last_epoch,
             startup: committed_record(&gate),
             effects: SearchEffects::default(),
         };
@@ -3207,7 +5337,7 @@ mod tests {
         let (mut gate, auth) = committed(FirstOwner::Compiled, AfterSearch::Nothing);
         gate.finish(auth, RunEnding::Verdict(Finalizers::Skip))
             .unwrap();
-        gate.publish_output().unwrap();
+        let _output = gate.publish_output().unwrap();
         assert_eq!(gate.revoke_verdict(), Err(EffectGateError::OutputPublished));
     }
 
@@ -3246,25 +5376,25 @@ mod tests {
     fn a_speculative_search_keeps_its_prints_apart_from_startup_and_adds_no_read() {
         let mut gate = gate(AfterSearch::Reevaluates);
         let mut tier0 = gate.speculative_ledger(SpeculativeRun::Tier0);
-        tier0.capture_print();
+        tier0.buffer_print(&mut Vec::new(), "line");
         tier0.record(EffectEvent::RegisterWrite);
         tier0.begin_search();
         tier0.begin_search();
-        assert_eq!(tier0.capture_print(), SpeculativeEffect::CapturedPrint);
-        tier0.capture_print();
+        tier0.buffer_print(&mut Vec::new(), "line");
+        tier0.buffer_print(&mut Vec::new(), "line");
         tier0.record(EffectEvent::RegisterWrite);
         assert_eq!(
             tier0.record(WORLD_READ),
             SpeculativeEffect::Observed(Observation::World)
         );
         tier0.record(RANDOM);
-        let done = tier0.complete(StartupOutcome::Evaluated);
+        let done = tier0.complete(StartupOutcome::Evaluated).unwrap();
         assert_eq!(done.summary().prints(), EffectCount(1));
         assert_eq!(done.summary().world_reads(), EffectCount::ZERO);
         assert_eq!(done.search_prints(), EffectCount(2));
         assert_eq!(done.private_register_writes(), EffectCount(2));
         let grant = gate
-            .adopt_speculative(can_reuse_speculative(done).unwrap())
+            .adopt_speculative(can_reuse_speculative(Ok(done)).unwrap())
             .unwrap();
         // the search's lines are the owner's output, and it caused no world effect
         assert_eq!(gate.search().prints(), EffectCount(2));
@@ -3282,7 +5412,7 @@ mod tests {
             recheck.withhold_committed(WorldEffect::FileWrite),
             SpeculativeEffect::Skipped(ExternalEffect::FILE_WRITE)
         );
-        let done = recheck.complete(StartupOutcome::Evaluated);
+        let done = recheck.complete(StartupOutcome::Evaluated).unwrap();
         assert_eq!(done.withheld(), WithheldEffects::default());
         assert_eq!(done.skipped_external_effects(), EffectCount(1));
     }
@@ -3302,7 +5432,7 @@ mod tests {
         );
         assert_eq!(
             gate.emit(&auth, ExternalEffect::Print),
-            Err(EffectGateError::StartupNotCommitted)
+            Err(EffectGateError::StartupInProgress)
         );
         let refused = gate.hand_off(auth, Handoff::FallbackToInterp).unwrap_err();
         assert_eq!(refused.error, EffectGateError::StartupInProgress);
@@ -3341,7 +5471,7 @@ mod tests {
         let refused = gate.hand_off(refused.kept, Handoff::Retry).unwrap_err();
         assert_eq!(refused.error, failed);
         let mut recheck = gate.speculative_ledger(SpeculativeRun::Recheck);
-        recheck.capture_print();
+        recheck.buffer_print(&mut Vec::new(), "line");
         let proof = can_reuse_speculative(recheck.complete(StartupOutcome::Failed)).unwrap();
         let refused = gate.adopt_fallback(refused.kept, proof).unwrap_err();
         assert_eq!(refused.error, failed);
@@ -3429,8 +5559,9 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Op {
         Grant(FirstOwner),
-        Adopt(SpeculativeRun, StartupOutcome),
+        Adopt(SpeculativeRun, StartupOutcome, Option<Observation>),
         Promote,
+        BeginStartup,
         Startup(EffectEvent),
         Commit(StartupOutcome),
         Report(StartupStatus),
@@ -3449,13 +5580,19 @@ mod tests {
         Publish,
     }
 
-    const OPS: [Op; 36] = [
+    const OPS: [Op; 39] = [
         Op::Grant(FirstOwner::Tier0),
         Op::Grant(FirstOwner::Compiled),
-        Op::Adopt(SpeculativeRun::Tier0, StartupOutcome::Evaluated),
-        Op::Adopt(SpeculativeRun::Tier0, StartupOutcome::Failed),
-        Op::Adopt(SpeculativeRun::Generation, StartupOutcome::Evaluated),
+        Op::Adopt(SpeculativeRun::Tier0, StartupOutcome::Evaluated, None),
+        Op::Adopt(
+            SpeculativeRun::Tier0,
+            StartupOutcome::Evaluated,
+            Some(Observation::Nondeterministic),
+        ),
+        Op::Adopt(SpeculativeRun::Tier0, StartupOutcome::Failed, None),
+        Op::Adopt(SpeculativeRun::Generation, StartupOutcome::Evaluated, None),
         Op::Promote,
+        Op::BeginStartup,
         Op::Startup(EffectEvent::RegisterWrite),
         Op::Startup(PRINT),
         Op::Startup(WRITE),
@@ -3467,6 +5604,7 @@ mod tests {
         Op::Report(StartupStatus::Evaluated),
         Op::Report(StartupStatus::Unresolved),
         Op::Emit(ExternalEffect::Print),
+        Op::Emit(ExternalEffect::FILE_WRITE),
         Op::Emit(ExternalEffect::PROCESS_RUN),
         Op::HandOff(Handoff::Retry),
         Op::HandOff(Handoff::FallbackToInterp),
@@ -3491,10 +5629,28 @@ mod tests {
     /// What a reporting engine's startup did in the walk: a recorded read, a print and a write
     const REPORTED: [EffectEvent; 3] = [RECORDED, PRINT, WRITE];
 
+    enum DriverOwner {
+        Raw(LiveAuthority),
+        Startup(StartupHandle),
+        Search(SearchAuthority),
+    }
+
+    impl DriverOwner {
+        fn release(self) -> LiveAuthority {
+            match self {
+                Self::Raw(owner) => owner,
+                Self::Startup(StartupHandle::Perform(start)) => start.into_authority(),
+                Self::Startup(StartupHandle::AlreadyCommitted(replay)) => replay.into_authority(),
+                Self::Search(search) => search.into_authority(),
+            }
+        }
+    }
+
     /// What a driver holds and saw along one sequence, to check the gate's guarantees
     #[derive(Default)]
     struct Driver {
-        auth: Option<LiveAuthority>,
+        auth: Option<DriverOwner>,
+        pending: Vec<PendingWrite>,
         replay: Option<OrderedReplay>,
         post: Option<PostconditionRun>,
         startup_world_permits: u32,
@@ -3511,20 +5667,86 @@ mod tests {
         fn step(&mut self, gate: &mut EffectGate, op: Op) -> bool {
             match op {
                 Op::Grant(owner) => self.granted(gate.grant_live(owner).ok()),
-                Op::Adopt(run, outcome) => {
-                    let mut ledger = gate.speculative_ledger(run);
-                    ledger.capture_print();
-                    ledger.begin_search();
-                    ledger.capture_print();
-                    let proof = can_reuse_speculative(ledger.complete(outcome)).unwrap();
-                    self.granted(gate.adopt_speculative(proof).ok())
+                Op::Adopt(run, outcome, observation) => {
+                    let mut capture = effect_io::Capture::new(gate.speculative_ledger(run));
+                    match observation {
+                        Some(Observation::Nondeterministic) => {
+                            let _clock = capture.authorize_clock();
+                        }
+                        Some(read) => capture.observe(read),
+                        None => {}
+                    }
+                    capture.print("startup".into());
+                    if outcome == StartupOutcome::Evaluated {
+                        capture.begin_search();
+                        capture.print("search".into());
+                    }
+                    let Ok((grant, buffer)) = capture.adopt(gate, outcome) else {
+                        return false;
+                    };
+                    match outcome {
+                        StartupOutcome::Evaluated => {
+                            assert_eq!(buffer.into_lines(), ["startup", "search"])
+                        }
+                        StartupOutcome::Failed => assert_eq!(buffer.into_lines(), ["startup"]),
+                    }
+                    self.adopted(gate, grant, outcome)
                 }
                 Op::Promote => {
                     let ledger = gate.speculative_ledger(SpeculativeRun::Tier0);
                     self.granted(gate.promote_tier0(ledger).ok())
                 }
+                Op::BeginStartup => {
+                    let Some(owner) = self.auth.take() else {
+                        return false;
+                    };
+                    let before = gate.entry;
+                    match gate.begin_startup(owner.release()) {
+                        Ok(handle) => {
+                            assert_eq!(before, EpochEntry::Ready);
+                            self.auth = Some(DriverOwner::Startup(handle));
+                            true
+                        }
+                        Err(refused) => {
+                            self.auth = Some(DriverOwner::Raw(refused.kept));
+                            false
+                        }
+                    }
+                }
                 Op::Startup(event) => {
-                    let Some(a) = &self.auth else { return false };
+                    let a = match self.auth.as_mut() {
+                        Some(DriverOwner::Raw(a)) => a,
+                        Some(DriverOwner::Startup(StartupHandle::Perform(start))) => {
+                            return match event {
+                                EffectEvent::Observe(read) => start.observe(gate, read).is_ok(),
+                                EffectEvent::RegisterWrite => start.register_write(gate).is_ok(),
+                                EffectEvent::External(ExternalEffect::Print) => {
+                                    gate.authorize_print(start).is_ok()
+                                }
+                                EffectEvent::External(ExternalEffect::World(world)) => {
+                                    let issued = match world {
+                                        WorldEffect::FileWrite => {
+                                            gate.authorize_write(start).is_ok()
+                                        }
+                                        WorldEffect::ProcessRun => {
+                                            gate.authorize_process(start).is_ok()
+                                        }
+                                    };
+                                    self.startup_world_permits += u32::from(issued);
+                                    issued
+                                }
+                            };
+                        }
+                        Some(DriverOwner::Startup(StartupHandle::AlreadyCommitted(replay)))
+                            if event == PRINT =>
+                        {
+                            let before = gate.search();
+                            let _line = replay.authorize_print();
+                            assert_eq!(gate.search(), before);
+                            return true;
+                        }
+                        _ => return false,
+                    };
                     match gate.record_startup(a, event) {
                         Ok(LiveStartupEffect::External(Emission::Emit(_))) => {
                             assert!(self.committed.is_none(), "startup caused after its commit");
@@ -3536,43 +5758,101 @@ mod tests {
                     }
                 }
                 Op::Commit(outcome) => {
-                    let Some(a) = &self.auth else { return false };
-                    gate.commit_startup(a, outcome).is_ok()
+                    if let Some(DriverOwner::Raw(a)) = &self.auth {
+                        return gate.commit_startup(a, outcome).is_ok();
+                    }
+                    if outcome != StartupOutcome::Evaluated
+                        || !matches!(self.auth, Some(DriverOwner::Startup(_)))
+                    {
+                        return false;
+                    }
+                    let Some(DriverOwner::Startup(handle)) = self.auth.take() else {
+                        unreachable!()
+                    };
+                    let search = match handle {
+                        StartupHandle::Perform(start) => start.commit_startup(gate).unwrap(),
+                        StartupHandle::AlreadyCommitted(replay) => {
+                            replay.finish_startup_replay(gate).unwrap()
+                        }
+                    };
+                    self.auth = Some(DriverOwner::Search(search));
+                    true
                 }
                 Op::Report(status) => {
-                    let Some(a) = &self.auth else { return false };
-                    let ok = gate.report_startup(a, &REPORTED, status).is_ok();
-                    if ok {
-                        // the engine caused its write before reporting it
-                        self.startup_world_permits += 1;
-                    }
-                    ok
+                    let owner = match self.auth.take() {
+                        Some(DriverOwner::Startup(StartupHandle::Perform(start)))
+                            if status == StartupStatus::Evaluated =>
+                        {
+                            match start.report_startup(gate, &REPORTED) {
+                                Ok(search) => DriverOwner::Search(search),
+                                Err(refused) => {
+                                    self.auth = Some(DriverOwner::Startup(StartupHandle::Perform(
+                                        refused.kept,
+                                    )));
+                                    return false;
+                                }
+                            }
+                        }
+                        Some(DriverOwner::Raw(a))
+                            if gate.report_startup(&a, &REPORTED, status).is_ok() =>
+                        {
+                            DriverOwner::Raw(a)
+                        }
+                        other => {
+                            self.auth = other;
+                            return false;
+                        }
+                    };
+                    self.auth = Some(owner);
+                    self.startup_world_permits += 1;
+                    true
                 }
                 Op::Emit(effect) => {
-                    let Some(a) = &self.auth else { return false };
-                    let ok = gate.emit(a, effect).is_ok();
+                    let ok = match &self.auth {
+                        Some(DriverOwner::Startup(StartupHandle::AlreadyCommitted(replay))) => {
+                            assert_eq!(
+                                gate.emit(&replay.0, effect),
+                                Err(EffectGateError::StartupInProgress)
+                            );
+                            false
+                        }
+                        Some(DriverOwner::Raw(a)) => gate.emit(a, effect).is_ok(),
+                        Some(DriverOwner::Search(search)) => match effect {
+                            ExternalEffect::Print => gate.authorize_print(search).is_ok(),
+                            ExternalEffect::PROCESS_RUN => gate.authorize_process(search).is_ok(),
+                            ExternalEffect::FILE_WRITE => {
+                                let Ok(ticket) = search.reserve_write(gate) else {
+                                    return false;
+                                };
+                                self.pending.push(ticket);
+                                true
+                            }
+                        },
+                        _ => false,
+                    };
                     if ok {
                         assert_eq!(committed_record(gate).status, StartupStatus::Evaluated);
                     }
                     ok
                 }
                 Op::HandOff(handoff) => {
-                    let Some(a) = self.auth.take() else {
+                    let Some(a) = self.auth.take().map(DriverOwner::release) else {
                         return false;
                     };
                     match gate.hand_off(a, handoff) {
                         Ok(grant) => self.granted(Some(grant)),
                         Err(refused) => {
-                            self.auth = Some(refused.kept);
+                            self.auth = Some(DriverOwner::Raw(refused.kept));
                             false
                         }
                     }
                 }
                 Op::Fallback => {
-                    let Some(a) = self.auth.take() else {
+                    let Some(a) = self.auth.take().map(DriverOwner::release) else {
                         return false;
                     };
-                    let mut recheck = gate.speculative_ledger(SpeculativeRun::Recheck);
+                    let mut recheck =
+                        effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Recheck));
                     if let StartupPhase::Committed(record) = gate.startup() {
                         for _ in 0..record.summary.file_writes().get() {
                             recheck.withhold_committed(WorldEffect::FileWrite);
@@ -3581,12 +5861,13 @@ mod tests {
                             recheck.withhold_committed(WorldEffect::ProcessRun);
                         }
                     }
-                    let proof =
-                        can_reuse_speculative(recheck.complete(StartupOutcome::Evaluated)).unwrap();
-                    match gate.adopt_fallback(a, proof) {
-                        Ok(grant) => self.granted(Some(grant)),
-                        Err(refused) => {
-                            self.auth = Some(refused.kept.0);
+                    match recheck.adopt_fallback(gate, a, StartupOutcome::Evaluated) {
+                        Ok((grant, buffer)) => {
+                            assert!(buffer.into_lines().is_empty());
+                            self.adopted(gate, grant, StartupOutcome::Evaluated)
+                        }
+                        Err((owner, _)) => {
+                            self.auth = Some(DriverOwner::Raw(owner));
                             false
                         }
                     }
@@ -3602,17 +5883,25 @@ mod tests {
                     false
                 }
                 Op::Finish(ending) => {
-                    let Some(a) = self.auth.take() else {
+                    let Some(a) = self.auth.take().map(DriverOwner::release) else {
                         return false;
                     };
-                    match gate.finish(a, ending) {
+                    let result = gate.finish(a, ending);
+                    if gate.entry == EpochEntry::Entered && matches!(ending, RunEnding::Verdict(_))
+                    {
+                        assert_eq!(
+                            result.as_ref().unwrap_err().error,
+                            EffectGateError::StartupInProgress
+                        );
+                    }
+                    match result {
                         Ok(()) => {
                             self.follow = ending == RunEnding::Verdict(Finalizers::Follow);
                             self.verdict = ending != RunEnding::Unresolved;
                             true
                         }
                         Err(refused) => {
-                            self.auth = Some(refused.kept);
+                            self.auth = Some(DriverOwner::Raw(refused.kept));
                             false
                         }
                     }
@@ -3627,7 +5916,22 @@ mod tests {
                     Err(_) => false,
                 },
                 Op::ReplayEmit(effect) => {
-                    self.replay.as_mut().is_some_and(|r| r.emit(effect).is_ok())
+                    let Some(replay) = self.replay.as_mut() else {
+                        return false;
+                    };
+                    match effect {
+                        ExternalEffect::FILE_WRITE => {
+                            let Ok(ticket) = replay.authorize_write() else {
+                                return false;
+                            };
+                            self.pending.push(ticket);
+                        }
+                        ExternalEffect::Print => {
+                            let _line = replay.authorize_print();
+                        }
+                        ExternalEffect::PROCESS_RUN => return replay.authorize_process().is_ok(),
+                    }
+                    true
                 }
                 Op::FinishReplay(outcome) => {
                     let Some(replay) = self.replay.take() else {
@@ -3660,7 +5964,15 @@ mod tests {
                     let Some(post) = self.post.as_mut() else {
                         return false;
                     };
-                    let _ = post.emit(effect);
+                    match effect {
+                        ExternalEffect::FILE_WRITE => {
+                            self.pending.push(post.authorize_write().unwrap())
+                        }
+                        ExternalEffect::Print => {
+                            let _line = post.authorize_print();
+                        }
+                        ExternalEffect::PROCESS_RUN => return post.authorize_process().is_ok(),
+                    }
                     true
                 }
                 Op::FinishPost => {
@@ -3684,25 +5996,52 @@ mod tests {
                     ok
                 }
                 Op::Publish => {
-                    let ok = gate.publish_output().is_ok();
-                    if ok {
-                        assert!(self.verdict, "output published with no standing verdict");
-                        assert!(self.replay.is_none(), "output published during the replay");
-                        assert!(
-                            self.post.is_none(),
-                            "output published during the postcondition"
-                        );
-                        self.publications += 1;
-                    }
-                    ok
+                    let Ok(batch) = gate.verify_writes(&self.pending) else {
+                        return false;
+                    };
+                    let mut released = 0;
+                    let _output = batch
+                        .commit(|_, _| {
+                            released += 1;
+                            Ok::<_, ()>(())
+                        })
+                        .unwrap();
+                    assert_eq!(released, self.pending.len());
+                    self.pending.clear();
+                    assert!(matches!(gate.live(), LiveExecutionPhase::Published { .. }));
+                    assert!(self.verdict, "output published with no standing verdict");
+                    assert!(self.replay.is_none(), "output published during the replay");
+                    assert!(
+                        self.post.is_none(),
+                        "output published during the postcondition"
+                    );
+                    self.publications += 1;
+                    true
                 }
             }
+        }
+
+        fn adopted(
+            &mut self,
+            gate: &mut EffectGate,
+            grant: LiveGrant,
+            outcome: StartupOutcome,
+        ) -> bool {
+            assert!(self.auth.is_none());
+            assert_eq!(gate.entry, EpochEntry::Adopted);
+            self.auth = Some(match outcome {
+                StartupOutcome::Evaluated => {
+                    DriverOwner::Search(gate.resume_adopted(grant.authority).unwrap())
+                }
+                StartupOutcome::Failed => DriverOwner::Raw(grant.authority),
+            });
+            true
         }
 
         fn granted(&mut self, grant: Option<LiveGrant>) -> bool {
             let Some(grant) = grant else { return false };
             assert!(self.auth.is_none(), "a second owner was granted");
-            self.auth = Some(grant.authority);
+            self.auth = Some(DriverOwner::Raw(grant.authority));
             true
         }
 
@@ -3727,6 +6066,14 @@ mod tests {
                 self.replays <= 1 && self.postconditions <= 1 && self.publications <= 1,
                 "{ops:?}"
             );
+            match self.auth {
+                Some(DriverOwner::Startup(_)) => assert_eq!(gate.entry, EpochEntry::Entered),
+                Some(DriverOwner::Search(_)) => assert_eq!(gate.entry, EpochEntry::Complete),
+                Some(DriverOwner::Raw(_)) | None => {}
+            }
+            if self.publications > 0 {
+                assert!(self.pending.is_empty());
+            }
             // a committed startup never changes, and every startup world effect permitted
             // is in it
             match (gate.startup(), self.committed) {
@@ -3774,10 +6121,22 @@ mod tests {
         let mut driver = Driver::default();
         let mut accepted = true;
         for &op in ops {
-            let before = (gate.startup(), gate.live(), gate.search(), gate.last_epoch);
+            let before = (
+                gate.startup(),
+                gate.live(),
+                gate.search(),
+                gate.last_epoch,
+                gate.entry,
+            );
             accepted = driver.step(&mut gate, op);
             if !accepted {
-                let after = (gate.startup(), gate.live(), gate.search(), gate.last_epoch);
+                let after = (
+                    gate.startup(),
+                    gate.live(),
+                    gate.search(),
+                    gate.last_epoch,
+                    gate.entry,
+                );
                 assert_eq!(before, after, "a refused step changed the gate: {ops:?}");
             }
             driver.check(&gate, ops);
@@ -3799,7 +6158,11 @@ mod tests {
                 ops.pop();
             }
         }
-        for after in [AfterSearch::Nothing, AfterSearch::Reevaluates] {
+        for after in [
+            AfterSearch::Nothing,
+            AfterSearch::ExplainOnError,
+            AfterSearch::Reevaluates,
+        ] {
             let mut seen = 0;
             walk(after, &mut Vec::new(), 7, &mut seen);
             // seven steps reach a grant, startup's commit, the verdict, the postcondition and

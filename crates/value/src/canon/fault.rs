@@ -1,0 +1,245 @@
+//! Why an operation on canonical values gives no value: TLC's own error ([`OpFault`]), a
+//! comparison or construction this core has not proven to agree with TLC ([`Decline`]), or a
+//! store's limit ([`ResourceStop`])
+
+use std::fmt;
+
+use crate::error::{Failure, Fault, Refusal, ResourceStop, TlcError};
+
+/// An error TLC's evaluation raises too, from an operator on canonical values, whatever form
+/// TLC holds the operands in. It says what failed; which TLC exception it is, and so its exit
+/// code, is for the caller that compiled the operator to decide
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OpFault {
+    /// An integer outside TLC's 32-bit range
+    IntOverflow {
+        /// The operation, written out
+        expr: String,
+    },
+    /// A sequence indexed, or a `SubSeq` bound, outside `1..Len(s)`
+    IndexOutOfBounds { index: i64, len: usize },
+    /// `Head` or `Tail` of `<<>>`
+    EmptySeq { op: &'static str },
+    /// `CHOOSE x \in {} : ...`, or no member satisfying the predicate
+    ChooseEmpty,
+    /// A function applied outside its domain
+    NotInDomain {
+        /// The argument, as TLC prints it
+        arg: String,
+        /// The function, as TLC prints it
+        func: String,
+    },
+    /// An operator applied to a value of the wrong kind
+    TypeMismatch {
+        op: &'static str,
+        expected: &'static str,
+        got: String,
+    },
+    /// A record with a field twice, or a function graph with one key mapped to two values
+    DuplicateKey { key: String },
+    /// Two values of kinds TLC never compares, whichever is the receiver
+    /// ([`super::Sorts::clash`])
+    KindClash {
+        /// What compared them
+        op: &'static str,
+        /// The values, as TLC prints them
+        a: String,
+        b: String,
+    },
+}
+
+impl fmt::Display for OpFault {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OpFault::IntOverflow { expr } => {
+                write!(f, "overflow computing {expr}: TLC's integers are 32-bit")
+            }
+            OpFault::IndexOutOfBounds { index, len } => write!(
+                f,
+                "index {index} is out of the domain 1..{len} of a sequence of length {len}"
+            ),
+            OpFault::EmptySeq { op } => {
+                write!(f, "attempted to apply {op} to the empty sequence")
+            }
+            OpFault::ChooseEmpty => write!(
+                f,
+                "attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
+                 but no element of S satisfied P"
+            ),
+            OpFault::NotInDomain { arg, func } => write!(
+                f,
+                "attempted to apply function {func} to argument {arg}, which is not in its domain"
+            ),
+            OpFault::TypeMismatch { op, expected, got } => {
+                write!(f, "{op} expects {expected}, but got {got}")
+            }
+            OpFault::DuplicateKey { key } => write!(f, "{key} is given twice"),
+            OpFault::KindClash { op, a, b } => {
+                write!(f, "attempted to {op} {a} with {b}, a value of another kind")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OpFault {}
+
+/// Why this core gives no canonical value or comparison where TLC may still give an answer:
+/// never TLC's error, so no caller may catch it as one. The reference evaluator, which keeps
+/// what TLC's heap keeps, must answer instead
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Decline {
+    /// Two values whose sorts do not join: TLC's comparison of them may fail, or answer
+    /// differently by which one is the receiver (see [`super::sort`])
+    Incomparable {
+        /// What compared them
+        op: &'static str,
+        /// The values, as TLC prints them
+        a: String,
+        b: String,
+    },
+    /// Members of a set, or keys of a function, that are not all comparable, so whether TLC's
+    /// sort of them fails depends on which pairs it happens to compare
+    Mixed {
+        /// What was being built
+        what: &'static str,
+        /// The collection, as TLC would print it
+        value: String,
+    },
+    /// A value whose behavior depends on how TLC's heap holds it, not only on the value, such
+    /// as a lazy set, an order TLC has yet to normalize, or a Java class the canonical form
+    /// does not stand for
+    Identity(String),
+    /// A layout a canonical store never holds: members out of order or repeated, a function
+    /// in the form of a sequence or record, or a part of another store
+    Layout(String),
+    /// A name whose rank in TLC's order is unknown or contradicts the table's
+    NameOrder(String),
+    /// The evaluator reading the value refused to answer
+    Refused(Refusal),
+}
+
+impl fmt::Display for Decline {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Decline::Incomparable { op, a, b } => write!(
+                f,
+                "cannot {op} {a} with {b} as TLC does whichever is the receiver"
+            ),
+            Decline::Mixed { what, value } => write!(
+                f,
+                "cannot build {what} {value}: TLC's order cannot compare every pair of its members"
+            ),
+            Decline::Identity(why) => {
+                write!(f, "TLC holds this value in a form that matters: {why}")
+            }
+            Decline::Layout(why) => write!(f, "not a canonical layout: {why}"),
+            Decline::NameOrder(why) => write!(f, "TLC's order of names is not known here: {why}"),
+            Decline::Refused(r) => f.write_str(r.message()),
+        }
+    }
+}
+
+impl std::error::Error for Decline {}
+
+impl Decline {
+    /// The refusal a caller that speaks [`Fault`] reports, never a TLC error
+    pub fn into_refusal(self) -> Refusal {
+        match self {
+            Decline::Refused(r) => r,
+            other => Refusal::Unsupported(other.to_string()),
+        }
+    }
+}
+
+impl From<Decline> for Fault {
+    fn from(d: Decline) -> Self {
+        d.into_refusal().into_fault()
+    }
+}
+
+/// Why an operator on canonical values gave no value
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OpError {
+    /// TLC raises this error too
+    Tlc(OpFault),
+    /// TLC's answer is not proven here
+    Decline(Decline),
+    /// The store cannot hold the result
+    Stop(ResourceStop),
+}
+
+impl From<OpFault> for OpError {
+    fn from(f: OpFault) -> Self {
+        OpError::Tlc(f)
+    }
+}
+
+impl From<Decline> for OpError {
+    fn from(d: Decline) -> Self {
+        OpError::Decline(d)
+    }
+}
+
+impl From<ResourceStop> for OpError {
+    fn from(s: ResourceStop) -> Self {
+        OpError::Stop(s)
+    }
+}
+
+impl fmt::Display for OpError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OpError::Tlc(e) => e.fmt(f),
+            OpError::Decline(d) => d.fmt(f),
+            OpError::Stop(s) => s.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for OpError {}
+
+/// Why a value was not admitted as a canonical value: this core declines it, a limit stopped
+/// the walk, or reading it raised an error TLC raises too
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AdmissionError {
+    /// The value has no canonical form whose every operation is proven to agree with TLC
+    Decline(Decline),
+    /// A limit, such as the time limit or the memory gate, stopped the walk
+    Stop(ResourceStop),
+    /// Reading the value raised this error, which TLC raises too
+    Tlc(TlcError),
+}
+
+impl From<Decline> for AdmissionError {
+    fn from(d: Decline) -> Self {
+        AdmissionError::Decline(d)
+    }
+}
+
+impl From<ResourceStop> for AdmissionError {
+    fn from(s: ResourceStop) -> Self {
+        AdmissionError::Stop(s)
+    }
+}
+
+impl From<Fault> for AdmissionError {
+    fn from(f: Fault) -> Self {
+        match f.split() {
+            Failure::Tlc(e) => AdmissionError::Tlc(e),
+            Failure::Refusal(r) => AdmissionError::Decline(Decline::Refused(r)),
+            Failure::Stop(s) => AdmissionError::Stop(s),
+        }
+    }
+}
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            AdmissionError::Decline(d) => d.fmt(f),
+            AdmissionError::Stop(s) => s.fmt(f),
+            AdmissionError::Tlc(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionError {}

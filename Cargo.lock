@@ -1451,12 +1451,17 @@ dependencies = [
  "warpspec-syntax",
  "warpspec-tableau",
  "warpspec-trace",
+ "warpspec-value",
  "windows-sys",
 ]
 
 [[package]]
 name = "warpspec-abi"
 version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "warpspec-cachefile"
@@ -1513,12 +1518,14 @@ dependencies = [
  "warpspec-abi",
  "warpspec-cranelift",
  "warpspec-intern",
+ "warpspec-interp",
  "warpspec-lir",
  "warpspec-modules",
  "warpspec-ptx",
  "warpspec-sema",
  "warpspec-syntax",
  "warpspec-tableau",
+ "warpspec-tlc-value",
  "warpspec-trace",
  "warpspec-value",
 ]
@@ -1557,7 +1564,7 @@ dependencies = [
 name = "warpspec-intern"
 version = "0.5.0"
 dependencies = [
- "unicode-general-category",
+ "warpspec-value",
 ]
 
 [[package]]
@@ -1571,6 +1578,7 @@ dependencies = [
  "warpspec-sema",
  "warpspec-syntax",
  "warpspec-tableau",
+ "warpspec-tlc-value",
  "warpspec-value",
 ]
 
@@ -1583,6 +1591,7 @@ dependencies = [
  "sha2",
  "warpspec-abi",
  "warpspec-gen",
+ "warpspec-trace",
 ]
 
 [[package]]
@@ -1635,6 +1644,7 @@ version = "0.5.0"
 dependencies = [
  "warpspec-modules",
  "warpspec-syntax",
+ "warpspec-value",
 ]
 
 [[package]]
@@ -1657,6 +1667,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpspec-tlc-value"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "warpspec-intern",
+ "warpspec-modules",
+ "warpspec-sema",
+ "warpspec-value",
+]
+
+[[package]]
 name = "warpspec-trace"
 version = "0.5.0"
 dependencies = [
@@ -1668,13 +1692,6 @@ dependencies = [
 [[package]]
 name = "warpspec-value"
 version = "0.5.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "warpspec-intern",
- "warpspec-sema",
-]
 
 [[package]]
 name = "wasip2"

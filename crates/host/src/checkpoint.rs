@@ -137,303 +137,11 @@ fn canonical(v: &Value) -> String {
     }
 }
 
-/// The lines a model without a VIEW has that the generator emitted before VIEW support,
-/// which `source_hash` leaves out so that such a model's checkpoints still resume. The
-/// `INIT_EVAL_ERROR` line is hashed as any other: it came with the `fault` function, which
-/// changed every model's code, so no older model's checkpoint resumes past it either way
-const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub const VIEW: bool = false;"];
-
-/// The declaration of a model whose initial states and effects come in the order `INIT`
-/// lists them, which every model had before the generator recorded Init's order (`INIT_AT`).
-/// `source_hash` leaves it out, with the blank line the generator writes after it, so that
-/// such a model's checkpoints still resume; a model whose order differs hashes its places
-const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
-
-/// The declarations of whether `invariants_hold` fails with one code only, which the
-/// generator added after checkpoints were first saved. Each follows from the invariants' own
-/// code and only picks how a failure is settled after the search, never the states a run
-/// explores, so `source_hash` leaves them out, with the blank line after them, and a model's
-/// checkpoints from before them still resume
-const INV_ONE_CODE_LINES: [&[u8]; 2] = [b"pub const INV_ONE_CODE: bool = false;", b"pub const INV_ONE_CODE: bool = true;"];
-
-/// The start of the declaration of the used bits of a one-word model's own key, which the
-/// generator added after checkpoints were first saved. It says only which visited set a plain
-/// search may keep, never which states it explores, so `source_hash` leaves it out, with the
-/// blank line after it, and a model's checkpoints from before it still resume
-const DENSE_KEY_BITS_LINE: &[u8] = b"pub const DENSE_KEY_BITS: u32 = ";
-
-/// The `live` items a model checks nothing with that the generator emitted once it followed
-/// TLC's liveness solutions: an initial-predicate check and an atom fault that both give 0, and
-/// no solutions. `source_hash` leaves each out, with the blank line after it, so that a model
-/// whose items are these keeps the identity it had before them and its checkpoints still resume
-const EMPTY_LIVE_ITEMS: [&[&[u8]]; 4] = [
-    &[b"    pub fn init(s: &State, out: &mut [u64]) -> u32 {", b"        0", b"    }"],
-    &[b"    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {", b"        0", b"    }"],
-    &[b"    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[", b"    ];"],
-    &[b"    pub const SAFETY_SINKS: &[u32] = &[];"],
-];
-
-/// The first lines of the two functions the generator emitted once `--fp128` keyed a run on
-/// a second hash, each after `#[inline(always)]`. A 64-bit run never calls them, so
-/// `source_hash` leaves each out of its identity through its closing brace, with the blank
-/// line after it, and a model's checkpoints from before them still resume ([`SecondHash`])
-const SECOND_HASH_ITEMS: [&[u8]; 2] = [b"fn fmix_hi(mut x: u64) -> u64 {", b"pub fn fingerprint_hi(s: &State) -> u64 {"];
-
-/// Whether a model's identity hashes the functions of its second hash: a 64-bit run leaves them
-/// out, as it never calls them, so its checkpoints from before them still resume, and a 128-bit
-/// run keeps them, since its saved keys are only the keys of a run whose second hash is the same
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SecondHash {
-    Left,
-    Kept,
-}
-
-/// Lines of the second-hash function that starts at `rest[0]`'s attribute, through its
-/// closing brace; 0 when `rest` does not start one
-fn second_hash_item(rest: &[std::borrow::Cow<'_, [u8]>]) -> usize {
-    if rest.len() < 2 || rest[0].as_ref() != b"#[inline(always)]" || !SECOND_HASH_ITEMS.contains(&rest[1].as_ref()) {
-        return 0;
-    }
-    rest.iter().position(|l| l.as_ref() == b"}").map_or(0, |end| end + 1)
-}
-
-/// The fault-stage flags every model declares since the generator told a CONSTRAINT's or an
-/// ACTION_CONSTRAINT's error from Next's (generator contract 7), and the standard-module flag
-/// it declares since it told a module's error from its evaluator's (generator contract 9),
-/// which `source_hash` leaves out so that a model that raises none keeps the identity it had
-/// before them
-const FAULT_STAGE_LINES: [&[u8]; 6] = [
-    b"pub const FAULT_CONSTRAINT: u32 = 4;",
-    b"pub const FAULT_ACTION_CONSTRAINT: u32 = 8;",
-    b"pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;",
-    b"#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
-    b"#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;",
-    b"#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;",
-];
-
-/// The flags a `fault` code carries beside a standard module's, undefined-identifier, or
-/// unclassified evaluation error, which `source_hash` leaves out: they say how a fault is
-/// reported, never which states the search explores, and a search saves a checkpoint only at
-/// a level no fault stopped, so a model that differs from an older one only in them resumes
-/// that one's checkpoints
-const FAULT_EXTRA_FLAGS: [&[u8]; 3] =
-    [b" | FAULT_MODULE", b" | FAULT_UNDEFINED", b" | FAULT_UNKNOWN"];
-
-/// `line` without any [`FAULT_EXTRA_FLAGS`]
-fn without_module_flag(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !FAULT_EXTRA_FLAGS
-        .iter()
-        .any(|f| line.windows(f.len()).any(|w| w == *f))
-    {
-        return std::borrow::Cow::Borrowed(line);
-    }
-    let mut out = Vec::with_capacity(line.len());
-    let mut rest = line;
-    'outer: while !rest.is_empty() {
-        for f in FAULT_EXTRA_FLAGS {
-            if let Some(after) = rest.strip_prefix(f) {
-                rest = after;
-                continue 'outer;
-            }
-        }
-        out.push(rest[0]);
-        rest = &rest[1..];
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// The trace module's `overflows` lines that gained the cursor a slot started from (generator
-/// contract 7), each with the line the generator wrote before; `source_hash` hashes the older
-/// line in its place, as the cursor feeds only the trace's decoding of a pruned successor
-const OVERFLOW_CURSOR_LINES: [(&[u8], &[u8]); 5] = [
-    (
-        b"    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {",
-        b"    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {",
-    ),
-    (b"                    f(k, super::fault(s, &mut t, k), site, &[]);", b"                    f(k, super::fault(s, &mut t, k), site);"),
-    (b"                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);", b"                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);"),
-    (
-        b"                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);",
-        b"                        f(k, super::fault(s, &mut t, k, &mut at), site);",
-    ),
-    (b"                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);", b"                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);"),
-];
-
-/// The `INIT_AT` declaration `source_hash` leaves out of a model whose places `at` rise:
-/// its kept states, then its pruned failures, come in the order a model without places lists
-/// them, and the places count only the initial states Init generated between them that the
-/// CONSTRAINT pruned and that fail nothing. Those places matter only to a run inside Init,
-/// which a checkpoint, saved after Init, never resumes, so such a model's checkpoints from
-/// before `INIT_AT` still resume. None for places out of that order, which are hashed
-fn skipped_only_init_at(at: &[u32]) -> Option<String> {
-    at.is_sorted_by(|a, b| a < b).then(|| format!("pub const INIT_AT: &[u32] = &[{}];", at.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")))
-}
-
-/// The hash of a generated model's code, whose places in Init's order are `init_at`: its
-/// lines without comments, since the header names the spec and cfg by path, and the same
-/// files elsewhere give the same model
-fn source_hash(src: &[u8], init_at: &[u32], second: SecondHash) -> u64 {
-    let skipped = skipped_only_init_at(init_at);
-    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || l.starts_with(DENSE_KEY_BITS_LINE) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
-    let lines: Vec<std::borrow::Cow<'_, [u8]>> = src
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l) && !FAULT_STAGE_LINES.contains(l))
-        .map(|l| OVERFLOW_CURSOR_LINES.iter().find(|(new, _)| *new == l).map_or(l, |(_, old)| *old))
-        .map(without_module_flag)
-        .collect();
-    let mut code: Vec<&[u8]> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let rest = &lines[i..];
-        let skip = match EMPTY_LIVE_ITEMS.iter().find(|item| rest.len() >= item.len() && rest.iter().zip(item.iter()).all(|(a, b)| a.as_ref() == *b)) {
-            Some(item) => item.len(),
-            None => match (second, second_hash_item(rest)) {
-                (SecondHash::Left, n) if n > 0 => n,
-                _ => usize::from(legacy(lines[i].as_ref())),
-            },
-        };
-        if skip == 0 {
-            code.push(lines[i].as_ref());
-            i += 1;
-            continue;
-        }
-        i += skip;
-        if lines.get(i).is_some_and(|l| l.is_empty()) {
-            i += 1;
-        }
-    }
+/// The hash of a generated model's code: its lines without comments, since the header names
+/// the spec and cfg by path, and the same files elsewhere give the same model
+fn source_hash(src: &[u8]) -> u64 {
+    let code: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//")).collect();
     fnv(&code.join(&b'\n'))
-}
-
-/// Restore the former copy of a single invariant only for the exact forwarding body.
-/// Keep the original check in the hash too, including every binding and failure code
-fn inline_invariant(src: &str) -> Option<String> {
-    const HOLD: &str = "\npub fn invariants_hold(s: &State, p: &Params) -> u32 {\n";
-    const FAILED: &str = "\npub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {\n";
-    const CALL: &str = "    if k == 1 {\n        return invariants_hold(s, p);\n    }\n";
-    let (before, failed) = src.split_once(FAILED)?;
-    let after = failed.strip_prefix(CALL)?;
-    if !after.starts_with("    0\n}\n") { return None; }
-    let (_, hold) = before.split_once(HOLD)?;
-    let (body, tail) = hold.split_once("    0\n}")?;
-    if !tail.is_empty() && !tail.starts_with('\n') { return None; }
-    let mut old = String::from(before);
-    old.push_str(FAILED);
-    let mut lines = body.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next_if(|l| l.starts_with("    let ")) {
-        old.push_str(line);
-    }
-    if lines.peek().is_some() {
-        old.push_str("    if k == 1 {\n");
-        for line in lines {
-            old.push_str("    ");
-            old.push_str(line);
-        }
-        old.push_str("    }\n");
-    }
-    old.push_str(after);
-    Some(old)
-}
-
-/// Both comparisons must read the same temporary before eager and lazy bounds agree
-fn signed_bounds<'a>(expr: &'a str, join: &str) -> Option<(&'a str, bool)> {
-    let inner = expr.strip_prefix('(').and_then(|e| e.strip_suffix(')')).filter(|e| wrapped(e));
-    let (left, right) = inner.unwrap_or(expr).strip_prefix("((-2147483648i64) <= ")?
-        .strip_suffix(" <= 2147483647i64)")?.split_once(join)?;
-    let index = left.strip_prefix('v')?;
-    (left == right && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
-        .then_some((left, inner.is_some()))
-}
-
-/// Restore the signed bounds and the invariant copy before trying older generator formats
-fn prior_source(src: &str) -> String {
-    let expanded = inline_invariant(src);
-    let mut old = String::new();
-    for line in expanded.as_deref().unwrap_or(src).split_inclusive('\n') {
-        if let Some(check) = line.trim_start().strip_prefix("if !((")
-            && let Some((expr, _)) = check.split_once(")) { ")
-            && signed_bounds(expr, ") & (").is_some()
-        {
-            old.push_str(&line.replacen(") & (", ") && (", 1));
-        } else {
-            old.push_str(line);
-        }
-    }
-    old
-}
-
-/// The fork diagnostic and action indices describe a failure, past the last saved level
-fn legacy_source(src: &str) -> String {
-    let mut old = String::new();
-    for line in src.split_inclusive('\n') {
-        let body = line.trim_start_matches(' ');
-        let indent = &line[..line.len() - body.len()];
-        if body.starts_with("pub const TLC_ACTION_IDS: &[u32] = &[") { continue; }
-        let translated = match body {
-            "if wide && c != OVERFLOW {\n" => "if wide {\n",
-            "if r & 3 == super::OVERFLOW {\n" => "if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n",
-            "let site = t[0];\n" => "let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n",
-            "} else if r & 3 != super::DISABLED && r >> 2 == 0 {\n" |
-            "f(k, super::FAULT_OVERFLOW, super::FORK_SITE, &[]);\n" => continue,
-            _ => body,
-        };
-        old.push_str(indent);
-        if translated.starts_with("let v")
-            && let Some((binding, expr)) = translated.split_once(" = (")
-            && (binding.ends_with(": i64") || binding.ends_with(": bool"))
-            && let Some(expr) = expr.strip_suffix(");\n")
-            && wrapped(expr)
-        {
-            old.push_str(&format!("{binding} = {expr};\n"));
-        } else if let Some(check) = translated.strip_prefix("if !((")
-            && let Some((expr, rest)) = check.split_once(")) { ")
-            && wrapped(expr)
-        {
-            // signed arithmetic used one conjunction for the two TLC integer bounds
-            if let Some((v, nested)) = signed_bounds(expr, ") && (") {
-                let (open, close) = if nested { ("(", ")") } else { ("", "") };
-                old.push_str(&format!("if !(({open}-2147483648i64 <= {v} && {v} <= 2147483647i64{close})) {{ {rest}"));
-                continue;
-            }
-            if expr.starts_with('v') && (expr.contains(" >= ") || expr.contains(" <= ")) {
-                old.push_str(&format!("if !({expr}) {{ {rest}"));
-            } else {
-                old.push_str(translated);
-            }
-        } else {
-            old.push_str(translated);
-        }
-    }
-    old
-}
-
-/// Compare complete historical spellings only when the current hash did not match
-fn previous_hash_matches<P: Spec>(saved: &Value) -> bool {
-    let ModelCode::Generated(src) = P::meta().code else { return false };
-    let Ok(src) = std::str::from_utf8(src) else { return false };
-    let at = match P::meta().init_replay {
-        crate::generated::InitReplay::Indexed(at) => at,
-        crate::generated::InitReplay::AllBeforeFirstCheck => &[],
-    };
-    let second = if P::Fp::BITS == 64 { SecondHash::Left } else { SecondHash::Kept };
-    let matches = |s: &str| saved == &format!("{:016x}", source_hash(s.as_bytes(), at, second));
-    let prior = prior_source(src);
-    (prior != src && matches(&prior)) || (second == SecondHash::Left && matches(&legacy_source(&prior)))
-}
-
-/// Only strip the enclosing pair when the expression inside it balances independently
-fn wrapped(expr: &str) -> bool {
-    let mut open = 0usize;
-    for b in expr.bytes() {
-        match b {
-            b'(' => open += 1,
-            b')' if open == 0 => return false,
-            b')' => open -= 1,
-            b'"' | b'\\' => return false,
-            _ => {}
-        }
-    }
-    open == 0
 }
 
 /// What must match between the run that saved a checkpoint and the one that resumes it;
@@ -443,14 +151,7 @@ fn wrapped(expr: &str) -> bool {
 fn identity<P: Spec>(deadlock: bool) -> Value {
     let mut id = json!({
         "source_hash": format!("{:016x}", match P::meta().code {
-            ModelCode::Generated(src) => source_hash(
-                src,
-                match P::meta().init_replay {
-                    crate::generated::InitReplay::Indexed(at) => at,
-                    crate::generated::InitReplay::AllBeforeFirstCheck => &[],
-                },
-                if P::Fp::BITS == 64 { SecondHash::Left } else { SecondHash::Kept },
-            ),
+            ModelCode::Generated(src) => source_hash(src),
             // a library's bytes, whatever built them, are the model it runs
             ModelCode::Library(hash) => hash,
         }),
@@ -773,6 +474,7 @@ pub(crate) enum Step {
 /// A run's checkpointing: where it saves, when, and the checkpoint it resumed from
 pub(crate) struct Session {
     dir: PathBuf,
+    report_dir: NonEmpty,
     interval: Duration,
     last: Instant,
     started: Instant,
@@ -790,7 +492,7 @@ pub(crate) struct Session {
     intern: Option<InternHooks>,
     resume: Option<Loaded>,
     /// `--recover`'s directory and depth, for the report
-    resumed: Option<(PathBuf, u64)>,
+    resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
     /// The data directory `dir/manifest.json` names, which no save may touch
     committed: Option<String>,
@@ -966,10 +668,12 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
     }
 }
 
+use warpspec_abi::wire::{Arena, CheckpointManifest, CheckpointTotals, NonEmpty};
+
 /// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files.
 /// Returns whether `totals.init` was absent (a checkpoint written before `init` was recorded),
 /// so `Session::open` can recover it from the loaded model once its arena is restored
-fn load<P: Spec>(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
+fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     let bad = |why: &str| eyre!("--recover {}: {why}", dir.display());
     let text = match fs::read(dir.join(MANIFEST)) {
         Ok(t) => t,
@@ -996,8 +700,8 @@ fn load<P: Spec>(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     }
 
     let saved = m.get("identity").ok_or_else(|| bad(&format!("{MANIFEST} has no model identity")))?;
-    // the width before the model: a 128-bit identity hashes the second hash a 64-bit one
-    // leaves out, so a run at the other width would otherwise read as another model
+    // the width before the model, so a run at the other width is told how to resume rather
+    // than that it checks another model
     match (fingerprint_bits(saved), fingerprint_bits(id)) {
         (Some(n), Some(m)) if n == m => {}
         (Some(n), Some(m)) => {
@@ -1013,7 +717,6 @@ fn load<P: Spec>(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         for (k, want) in model.into_iter().chain(run) {
             let got = saved.get(k).unwrap_or(&Value::Null);
             if got != want {
-                if k == "source_hash" && previous_hash_matches::<P>(got) { continue; }
                 let why = match k.as_str() {
                     "source_hash" => "the checkpoint is of a different model: the spec, its cfg, a generator flag such as --int-bits or the --lib library differs from the run that saved it".to_string(),
                     "check_deadlock" => format!("the run that saved the checkpoint had deadlock checking {got}, and this one has it {want}; resume with --no-deadlock exactly when the saving run had it"),
@@ -1026,39 +729,36 @@ fn load<P: Spec>(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     }
 
     let parse = || -> Option<(Loaded, bool)> {
-        let t = m.get("totals")?;
-        let u = |k: &str| t.get(k).and_then(Value::as_u64);
-        let (init, init_missing) = match t.get("init") {
-            Some(v) => (v.as_u64()?, false),
-            None => (0, true),
-        };
-        let tot = Totals { init, gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
-        let data = m.get("data")?.as_str()?;
+        let body: CheckpointManifest = serde_json::from_value(body).ok()?;
+        let t = body.totals;
+        let init_missing = t.init.is_none();
+        let tot = Totals { init: t.init.unwrap_or_default(), gen_all: t.generated_all, gen_in: t.generated_in_model, distinct: t.distinct, depth: t.depth, widest: t.widest_level };
+        let data = body.data.as_str();
         if !ours(data) || data.ends_with(".tmp") {
             return None;
         }
 
-        let visited = m.get("visited")?.as_array()?.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
+        let visited = body.visited.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
         // the version says whether the keys are 128-bit, and so does every segment
         if version != Some(version_of(&visited)) {
             return None;
         }
-        let f = m.get("frontier")?;
+        let f = &body.frontier;
         Some((
             Loaded {
                 from: dir.to_path_buf(),
                 name: data.to_string(),
                 data: dir.join(data),
-                seq: m.get("seq")?.as_u64()?,
+                seq: body.seq,
                 tot,
                 visited,
                 frontier: Entry::parse(f)?,
                 states: f.get("states")?.as_u64()?,
                 words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
-                seconds: m.get("milliseconds").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0,
-                arena: match m.get("intern") {
+                seconds: body.milliseconds as f64 / 1000.0,
+                arena: match body.intern {
                     None => None,
-                    Some(a) => Some((a.get("bytes")?.as_u64()?, u64::from_str_radix(a.get("fnv")?.as_str()?, 16).ok()?)),
+                    Some(a) => Some((a.bytes, u64::from_str_radix(a.fnv.as_str(), 16).ok()?)),
                 },
             },
             init_missing,
@@ -1088,14 +788,17 @@ impl Session {
     /// run checks deadlock, which must match the run that saved the checkpoint
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, mode: Mode, deadlock: bool) -> Result<Option<Self>> {
         args.validate()?;
-        if !args.active() {
+        let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
-        }
+        };
+        // refuse unreportable paths before creating or locking either directory
+        let path = |d: &Path| NonEmpty::try_from(d.display().to_string()).map_err(|_| eyre!("checkpoint directory cannot be blank"));
+        let report_dir = path(&dir)?;
+        let recovered_from = args.recover.as_deref().map(path).transpose()?;
 
         // a signal from here on pauses at the first level boundary rather than ending the run
         install_handlers();
         let id = identity::<P>(deadlock);
-        let dir = args.checkpoint.clone().or_else(|| args.recover.clone()).expect("active");
         let flag = if args.checkpoint.is_some() { "--checkpoint" } else { "--recover" };
         // the locks come first, so no other run saves into a checkpoint while this one reads it
         let mut locks = vec![lock(&dir, flag)?];
@@ -1104,7 +807,7 @@ impl Session {
             locks.push(lock(r, "--recover")?);
         }
 
-        let mut resume = args.recover.as_deref().map(|d| load::<P>(d, &id)).transpose()?;
+        let mut resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
         let intern = P::meta().intern;
         if let Some((l, init_missing)) = &mut resume {
             restore_arena(l, intern)?;
@@ -1138,6 +841,7 @@ impl Session {
         };
         Ok(Some(Self {
             dir,
+            report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
             started: now,
@@ -1150,7 +854,7 @@ impl Session {
             identity: id,
             words: P::words(),
             intern,
-            resumed: resume.as_ref().map(|l| (l.from.clone(), l.tot.depth)),
+            resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
             committed,
@@ -1228,7 +932,7 @@ impl Session {
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
                 f.sync_all()?;
-                Some(json!({"name": ARENA, "bytes": bytes.len(), "fnv": format!("{:016x}", fnv(&bytes))}))
+                Some(Arena { name: ARENA.to_string().try_into().expect("arena file"), bytes: bytes.len() as u64, fnv: format!("{:016x}", fnv(&bytes)).try_into().expect("hex checksum") })
             }
             None => None,
         };
@@ -1236,22 +940,15 @@ impl Session {
         rename(&tmp, &data, &self.dir)?;
         let mut fr = frontier.to_json();
         fr["states"] = json!(states);
-        let mut manifest = json!({
-            "format": FORMAT,
-            "version": version_of(&st.visited),
-            "seq": self.seq,
-            "data": name,
-            "mode": self.mode.name(),
-            "identity": self.identity,
-            "totals": {"init": tot.init, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
-            "visited": st.visited.iter().map(Segment::to_json).collect::<Vec<_>>(),
-            "frontier": fr,
-            // a whole number, since a float may not parse back to the bits the checksum saw
-            "milliseconds": ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
-        });
-        if let Some(a) = arena {
-            manifest["intern"] = a;
-        }
+        let mut manifest = serde_json::to_value(CheckpointManifest {
+            format: FORMAT.into(), version: version_of(&st.visited), seq: self.seq,
+            data: name.clone().try_into().expect("checkpoint directory"), mode: Some(self.mode.name().into()),
+            identity: self.identity.clone(),
+            totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
+            visited: st.visited.iter().map(Segment::to_json).collect(),
+            frontier: fr, intern: arena,
+            milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
+        })?;
         manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
         let next = self.dir.join(format!("{MANIFEST}.tmp"));
         {
@@ -1278,19 +975,13 @@ impl Session {
     /// Adds the checkpointing report to a run's summary, marking it paused when it stopped at
     /// a boundary
     pub(crate) fn report(&self, mut out: Value, paused: bool) -> Value {
-        out["checkpoint"] = json!({
-            "dir": self.dir.display().to_string(),
-            "saves": self.saves,
-            "save_s": self.save_s,
-            "depth": self.saved_depth,
-            "mode": self.mode.name(),
-            "recovered_from": self.resumed.as_ref().map(|(d, _)| d.display().to_string()),
-            "recovered_depth": self.resumed.as_ref().map(|(_, d)| d),
-            "seconds_total": self.prior_s + self.started.elapsed().as_secs_f64(),
-        });
-        if paused {
-            out["status"] = json!("paused");
-        }
+        warpspec_abi::wire::CheckpointReport {
+            dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
+            depth: self.saved_depth, mode: Some(self.mode.name().into()),
+            recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
+            recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
+            seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
+        }.attach(&mut out, paused);
 
         out
     }
@@ -1524,201 +1215,17 @@ pub(crate) fn reported(ck: Option<Session>, out: Value, paused: bool) -> Value {
 mod tests {
     use super::*;
 
+    #[cfg(warpspec_repo_models)]
     #[test]
-    fn a_forwarded_invariant_preserves_the_whole_saved_check() {
-        let model = r#"
-pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v7: bool = (s[0] <= 20);
-    if !(v7) {
-        return 1;
-    }
-    0
-}
-pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    if k == 1 {
-        return invariants_hold(s, p);
-    }
-    0
-}
-"#;
-        let saved = model.replace("    if k == 1 {\n        return invariants_hold(s, p);", "    let v7: bool = (s[0] <= 20);\n    if k == 1 {\n        if !(v7) {\n            return 1;\n        }");
-        assert_eq!(prior_source(model), saved);
-        for second in [SecondHash::Left, SecondHash::Kept] {
-            let hash = |s: &str| source_hash(s.as_bytes(), &[], second);
-            for changed in [
-                model.replace("<= 20", "< 20"),
-                model.replace("return 1;", "return INV_EVAL_ERROR | 1;"),
-                model.replace("k == 1", "k == 2"),
-            ] {
-                assert_ne!(hash(&prior_source(&changed)), hash(&saved));
-                assert_ne!(hash(&legacy_source(&prior_source(&changed))), hash(&legacy_source(&saved)));
-            }
+    fn blank_checkpoint_paths_fail_before_locking() {
+        type P = crate::generated::trace_diehard::Params;
+        for args in [
+            CheckpointArgs { checkpoint: Some(PathBuf::new()), ..Default::default() },
+            CheckpointArgs { recover: Some(PathBuf::from("   ")), ..Default::default() },
+        ] {
+            let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("blank path");
+            assert_eq!(err.to_string(), "checkpoint directory cannot be blank");
         }
-    }
-
-    #[test]
-    fn only_matching_signed_bounds_recover_the_short_circuit_spelling() {
-        let guard = "    if !((((-2147483648i64) <= v69) & (v69 <= 2147483647i64))) { break 'b FAULT_EVAL; }\n";
-        assert_eq!(prior_source(guard), guard.replace(" & ", " && "));
-        for other in [guard.replace("(v69 <=", "(v70 <="), guard.replace(" & ", " | "), guard.replace("2147483647", "2147483646")] {
-            assert_eq!(prior_source(&other), other);
-        }
-    }
-
-    /// A model without a VIEW keeps the identity it had before VIEW support added its two
-    /// flags, so a checkpoint an older warpspec saved resumes, while a VIEW model's flags count
-    #[test]
-    fn a_model_without_a_view_hashes_as_before_view_support() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        // the two flags, which the generator emitted nothing in place of; their doc comments
-        // are left out of the hash as every comment is
-        let flag = |l: &&str| NO_VIEW_LINES.contains(&l.as_bytes());
-        assert_eq!(src.split('\n').filter(flag).count(), 2, "INIT_ERROR and VIEW, each unset");
-        let before = src.split('\n').filter(|l| !flag(l)).collect::<Vec<_>>().join("\n");
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        for flag in ["INIT_ERROR", "VIEW"] {
-            let set = src.replace(&format!("pub const {flag}: bool = false;"), &format!("pub const {flag}: bool = true;"));
-            assert_ne!(source_hash(set.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "{flag}");
-        }
-        let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
-        assert_ne!(source_hash(raised.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "INIT_EVAL_ERROR");
-    }
-
-    /// A model keeps the identity it had before generator contract 7 added the fault-stage flags
-    /// and the cursor `overflows` hands on, so a checkpoint an older warpspec saved resumes,
-    /// while another change to those lines counts
-    #[test]
-    fn a_model_hashes_as_before_fault_stages() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let mut before = src.split('\n').filter(|l| !FAULT_STAGE_LINES.contains(&l.as_bytes())).collect::<Vec<_>>().join("\n");
-        assert_eq!(src.len() - before.len(), FAULT_STAGE_LINES.iter().map(|l| l.len() + 1).sum::<usize>(), "every flag is declared once");
-        let mut mapped = 0;
-        for (new, old) in OVERFLOW_CURSOR_LINES {
-            let (new, old) = (std::str::from_utf8(new).unwrap(), std::str::from_utf8(old).unwrap());
-            mapped += before.matches(&format!("{new}\n")).count();
-            before = before.replace(&format!("{new}\n"), &format!("{old}\n"));
-        }
-        assert_eq!(mapped, 3, "the signature and a slot's two calls, as a model without families has them");
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        let other = src.replace("pub const FAULT_CONSTRAINT: u32 = 4;", "pub const FAULT_CONSTRAINT: u32 = 16;");
-        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-    }
-
-    /// A model keeps the identity it had before the generator emitted the second hash
-    /// `--fp128` pairs with its fingerprint, so a checkpoint an older warpspec saved resumes,
-    /// while a 128-bit run, whose keys hold the second hash, counts a change to it
-    #[test]
-    fn a_model_hashes_as_before_the_second_hash() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let start = src.find("/// MurmurHash3's 64-bit finalizer").expect("fmix_hi's doc comment");
-        let body = "    if h == 0 { 1 } else { h }\n}\n\n";
-        let end = src[start..].find(body).expect("fingerprint_hi's end") + start + body.len();
-        let before = format!("{}{}", &src[..start], &src[end..]);
-        assert!(!before.contains("fingerprint_hi") && before.contains("pub fn fingerprint(s: &State) -> u64 {"));
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        let other = src.replace("let mut h = 0x6a09_e667_f3bc_c909u64;", "let mut h = 0x6a09_e667_f3bc_c90bu64;");
-        assert_ne!(other, src);
-        assert_eq!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "a 64-bit run leaves the whole function out");
-        // a 128-bit run's keys hold the second hash, so another one is another model to it
-        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Kept), source_hash(src.as_bytes(), &[], SecondHash::Kept), "a 128-bit run hashes it");
-        assert_ne!(source_hash(src.as_bytes(), &[], SecondHash::Kept), source_hash(before.as_bytes(), &[], SecondHash::Kept));
-        // the fingerprint itself still counts
-        let moved = src.replace("fmix(0x9e37_79b9_7f4a_7c15 ^ s[0])", "fmix(0x9e37_79b9_7f4a_7c17 ^ s[0])");
-        assert_ne!(moved, src);
-        assert_ne!(source_hash(moved.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-    }
-
-    /// A model whose `live` items check nothing keeps the identity it had before the generator
-    /// emitted them, so a checkpoint an older warpspec saved resumes, while an item that checks
-    /// something counts
-    #[test]
-    fn a_model_without_live_items_hashes_as_before_them() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let lines: Vec<&str> = src.split('\n').filter(|l| !l.trim_start().starts_with("//")).collect();
-        let mut before = Vec::new();
-        let mut i = 0;
-        let mut found = 0;
-        while i < lines.len() {
-            match EMPTY_LIVE_ITEMS.iter().find(|item| lines[i..].iter().map(|l| l.as_bytes()).take(item.len()).eq(item.iter().copied())) {
-                Some(item) => {
-                    found += 1;
-                    i += item.len();
-                    if lines.get(i).is_some_and(|l| l.is_empty()) {
-                        i += 1;
-                    }
-                }
-                None => {
-                    before.push(lines[i]);
-                    i += 1;
-                }
-            }
-        }
-        assert_eq!(found, 4, "init, atom_fault, SOLUTIONS and SAFETY_SINKS, each empty");
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.join("\n").as_bytes(), &[], SecondHash::Left));
-        let checks = src.replacen("    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        0\n", "    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        1\n", 1);
-        assert_ne!(checks, src, "the empty init");
-        assert_ne!(source_hash(checks.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-    }
-
-    /// A model whose initial states come in `INIT`'s order keeps the identity it had before
-    /// the generator recorded Init's order, so a checkpoint an older warpspec saved resumes,
-    /// even when its places skip pruned states that fail nothing, while a model whose order
-    /// differs hashes its places
-    #[test]
-    fn a_model_in_inits_order_hashes_as_before_init_at() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let at = src.find("/// The place in Init's order").expect("INIT_AT's doc comment");
-        let end = src[at..].find("pub const INIT_AT: &[u32] = &[];\n\n").expect("an empty INIT_AT") + at;
-        let before = format!("{}{}", &src[..at], &src[end + "pub const INIT_AT: &[u32] = &[];\n\n".len()..]);
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        let placed = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];");
-        assert_ne!(source_hash(placed.as_bytes(), &[1, 0], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-        // places that rise count only pruned states that fail nothing, whose order a model
-        // without places has too, so its older checkpoints resume
-        let skipped = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 3];");
-        assert_eq!(source_hash(skipped.as_bytes(), &[1, 3], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-        // only the declaration of the model's own places is left out
-        assert_ne!(source_hash(skipped.as_bytes(), &[1, 2], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-        let tied = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 1];");
-        assert_ne!(source_hash(tied.as_bytes(), &[1, 1], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-        // a blank line is code to the hash anywhere but after the empty declaration
-        let spaced = src.replace("pub const INIT_PRUNED: &[u32] = &[];\n", "pub const INIT_PRUNED: &[u32] = &[];\n\n");
-        assert_ne!(source_hash(spaced.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
-    }
-
-    /// A model keeps the identity it had before the generator declared whether its
-    /// invariants fail with one code, whichever way it declares it, so a checkpoint an older
-    /// warpspec saved resumes
-    #[test]
-    fn a_model_hashes_as_before_inv_one_code() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let line = INV_ONE_CODE_LINES.iter().map(|l| std::str::from_utf8(l).expect("utf-8")).find(|l| src.contains(&format!("{l}\n\n"))).expect("an INV_ONE_CODE declaration");
-        let before = src.replace(&format!("{line}\n\n"), "");
-        assert_ne!(before, src);
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        for l in INV_ONE_CODE_LINES {
-            let set = src.replace(line, std::str::from_utf8(l).expect("utf-8"));
-            assert_eq!(source_hash(set.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        }
-        // any other change to the line is code to the hash
-        let other = src.replace(line, "pub const INV_ONE_CODE: bool = !false;");
-        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-    }
-
-    /// A one-word model keeps the identity it had before the generator declared the used bits
-    /// of its own key, so a checkpoint an older warpspec saved resumes, whatever the width
-    #[test]
-    fn a_model_hashes_as_before_dense_key_bits() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let start = src.find("pub const DENSE_KEY_BITS: u32 = ").expect("a DENSE_KEY_BITS declaration");
-        let end = start + src[start..].find(";\n\n").expect("the declaration's end") + 3;
-        let before = format!("{}{}", &src[..start], &src[end..]);
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        let wider = format!("{}pub const DENSE_KEY_BITS: u32 = 27;\n\n{}", &src[..start], &src[end..]);
-        assert_eq!(source_hash(wider.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        // the line's prefix alone marks it, so a different constant is code to the hash
-        let other = src.replace("pub const DENSE_KEY_BITS: u32 = ", "pub const DENSE_KEY_BYTES: u32 = ");
-        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
     }
 
     /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the
@@ -1831,36 +1338,94 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The standard-module flag, declared in every model since generator contract 9 and
-    /// raised beside an older code, leaves a model's identity as it was without it, while a
-    /// `fault` that raises where it raised nothing before is a model of its own
+    /// A generated model's identity is its code: comments, such as the header that names the
+    /// spec and cfg by path, leave it as it was, and any change to the code is another model
     #[test]
-    fn the_module_flag_leaves_the_identity_as_before_it() {
+    fn the_source_hash_is_the_models_code_without_comments() {
         let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let line = "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;";
-        assert_eq!(src.split('\n').filter(|l| *l == line).count(), 1, "FAULT_MODULE");
-        let before = src.split('\n').filter(|l| *l != line).collect::<Vec<_>>().join("\n");
-        assert_ne!(before, src);
-        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
-        let raise = |code: &str| src.replacen("        0 => 'b: {\n            0\n", &format!("        0 => 'b: {{\n            {code}\n"), 1);
-        let older = raise("FAULT_EVAL");
-        assert_ne!(older, src);
-        assert_ne!(source_hash(older.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "a new raise");
-        assert_eq!(source_hash(raise("FAULT_EVAL | FAULT_MODULE").as_bytes(), &[], SecondHash::Left), source_hash(older.as_bytes(), &[], SecondHash::Left));
-        assert_ne!(source_hash(raise("FAULT_ASSERT").as_bytes(), &[], SecondHash::Left), source_hash(older.as_bytes(), &[], SecondHash::Left));
+        let hash = |s: &str| source_hash(s.as_bytes());
+        let header = "//! Generated by warpspec-gen from DieHard.tla with DieHard.cfg; do not edit";
+        let moved = src.replacen(header, "//! Generated by warpspec-gen from /elsewhere/DieHard.tla with /elsewhere/DieHard.cfg; do not edit", 1);
+        let reworded = src.replacen("    // emitted from warpspec-lir\n", "    // emitted by the lowering\n", 1);
+        for same in [moved, reworded] {
+            assert_ne!(same, src);
+            assert_eq!(hash(&same), hash(src));
+        }
+        for (old, new) in [
+            ("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];"),
+            ("pub const TLC_ACTION_IDS: &[u32] = &[0, 1, 2, 3, 4, 5];", "pub const TLC_ACTION_IDS: &[u32] = &[0, 1, 2, 3, 5, 4];"),
+            ("        const PRUNED: bool = true;", "        const PRUNED: bool = false;"),
+            ("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";"),
+        ] {
+            let edited = src.replacen(old, new, 1);
+            assert_ne!(edited, src, "{old}");
+            assert_ne!(hash(&edited), hash(src), "{old}");
+        }
     }
 
-    /// The generator emits a CONSTRAINT's Init error only for a model that has one, so every
-    /// other model keeps the identity it had before it and its checkpoints resume, while a
-    /// model with one is a model of its own
+    /// A checkpoint whose identity is this model's resumes with its counts, while one saved
+    /// from other code, or at another fingerprint width, is refused with why
+    #[cfg(warpspec_repo_models)]
     #[test]
-    fn init_constraint_error_counts_only_where_emitted() {
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "INIT_CONSTRAINT_ERROR is left out where unset");
-        let anchor = "pub const VIEW: bool = false;";
-        let line = "pub const INIT_CONSTRAINT_ERROR: &str = \"boom\";";
-        let with = src.replacen(anchor, &format!("{line}\n{anchor}"), 1);
-        assert_ne!(with, src);
-        assert_ne!(source_hash(with.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
+    fn a_checkpoint_resumes_only_on_the_code_that_saved_it() {
+        type P = crate::generated::trace_diehard::Params;
+        let id = identity::<P>(true);
+        let ModelCode::Generated(src) = P::meta().code else { panic!("trace_diehard is generated") };
+        assert_eq!(src, include_str!("../../../model/gen/trace_diehard.rs").as_bytes());
+        assert_eq!(id["source_hash"], json!(format!("{:016x}", source_hash(src))));
+        assert!(id.get(FINGERPRINT_BITS).is_none(), "a 64-bit run names no width");
+
+        let dir = std::env::temp_dir().join(format!("warpspec-ck-code-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data_name = "ckpt-0";
+        let data = dir.join(data_name);
+        fs::create_dir_all(&data).expect("data dir");
+        let write_words = |path: &Path, words: &[u64]| -> String {
+            let mut sum = Sum::new();
+            sum.add(words);
+            fs::write(path, as_bytes(words)).expect("write words");
+            format!("{:016x}", sum.0)
+        };
+        let v_sum = write_words(&data.join("visited-0.bin"), &[0x1234_5678_9abc_def0]);
+        let f_sum = write_words(&data.join("frontier.bin"), &[0]);
+        let write_manifest = |identity: &Value| {
+            let mut m = json!({
+                "format": FORMAT,
+                "version": VERSION,
+                "seq": 0,
+                "mode": "plain",
+                "data": data_name,
+                "identity": identity,
+                "totals": {"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1},
+                "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
+                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1},
+                "milliseconds": 10,
+            });
+            m["checksum"] = Value::String(format!("{:016x}", fnv(canonical(&m).as_bytes())));
+            fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
+        };
+        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
+
+        write_manifest(&id);
+        let mut sess = Session::open::<P>(&args, Mode::Plain, true).expect("open checkpoint").expect("active");
+        let loaded = sess.take_resume().expect("resume");
+        assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 0));
+        drop(sess);
+
+        let edited = String::from_utf8(src.to_vec()).expect("utf-8").replacen("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];", 1);
+        let mut other = id.clone();
+        other["source_hash"] = json!(format!("{:016x}", source_hash(edited.as_bytes())));
+        assert_ne!(other, id);
+        write_manifest(&other);
+        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("other code is refused");
+        assert!(format!("{err:#}").contains("the checkpoint is of a different model"), "{err:#}");
+
+        let mut wide = id.clone();
+        wide[FINGERPRINT_BITS] = json!(128);
+        write_manifest(&wide);
+        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("another width is refused");
+        assert!(format!("{err:#}").contains("resume with --fp128"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

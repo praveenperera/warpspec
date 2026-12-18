@@ -25,6 +25,13 @@ fn unsupported(s: &str) -> BuildError {
     BuildError::UnsupportedExpression(format!("{s:.160}"))
 }
 
+/// The handle an arena operation that failed, or a guarded one that did not run, leaves in
+/// place of a value (`gm::FAILED`): an id no value has, which any operation on it fails, so it
+/// never passes for FALSE
+fn failed_handle() -> Val {
+    Val::u32(warpspec_intern::gm::FAILED)
+}
+
 impl Values {
     pub(super) fn shared(
         &mut self,
@@ -334,14 +341,16 @@ impl Values {
             RuntimeOp::Elements(h) => {
                 Val::arena(ArenaFn::Elems, vec![self.operand(h, super::U32)?])
             }
-            RuntimeOp::ElementAt(ms, k, fls) => {
+            // past the end no value is there: the failed handle, which no operation passes
+            // for a real one
+            RuntimeOp::ElementAt(ms, k) => {
                 let slice = self.operand(ms, ArenaFn::Elems.sig().1)?.field(0)?;
                 let at = Val::u64(*k as u64);
                 b.if_val(
                     super::U32,
                     at.clone().lt(slice.clone().field(1)?)?,
                     |_| Val::arena(ArenaFn::At, vec![slice.field(0)?, at]),
-                    |_| self.operand(fls, super::U32),
+                    |_| Ok(failed_handle()),
                 )
             }
             RuntimeOp::Members(h) => {
@@ -358,7 +367,7 @@ impl Values {
                     super::U32,
                     at.clone().lt(slice.clone().field(1)?)?,
                     |_| Val::arena(ArenaFn::At, vec![slice.field(0)?, at]),
-                    |_| Ok(Val::u32(0)),
+                    |_| Ok(failed_handle()),
                 )
             }
             RuntimeOp::Gcd(x, y) => {
@@ -520,9 +529,7 @@ impl Values {
                 let unused = match output.tuple().and_then(|xs| xs.first()) {
                     Some(Ty::Bool) => Val::bool(false),
                     Some(Ty::Int(Int::I64)) => Val::i64(0),
-                    Some(Ty::Int(Int::U32)) => {
-                        Val::arena(ArenaFn::Boolean, vec![Val::bool(false)])?
-                    }
+                    Some(Ty::Int(Int::U32)) => failed_handle(),
                     _ => return Err(unsupported("arena guard result")),
                 };
                 b.if_val(
@@ -785,26 +792,16 @@ mod tests {
         let zero = Root::u64(0).fill(3);
         let divisor = Temp(0);
         let fault = Root::u64(1).binary(BinOp::Div, Root::from(divisor)).fill(3);
-        let wide = fault.wide(3, Wide::Not, None);
+        let helpers = crate::stage::WordHelpers::default();
+        let wide = fault.wide(&helpers, 3, Wide::Not, None);
         let guarded = Root::from(false).select(&wide, &zero);
-        assert_eq!(
-            crate::stage::temp::spell(guarded.as_str()),
-            "(if false { w3_not([(1u64 / v0); 3]) } else { [0u64; 3] })"
-        );
         let mut values = Values::default();
-        let cast = Root::from(3_000_000_000i64).cast(Int::U64);
-        let mut rust = crate::stage::word_helpers();
-        rust.push_str(&format!(
-            "fn main() {{ let v0=std::hint::black_box(0u64);assert_eq!({cast},3000000000u64);"
-        ));
         let rhs = wide.index(0).binary(BinOp::Eq, Root::u64(0));
-        for (name, expr, expected) in [
-            ("select", guarded.index(0).binary(BinOp::Ne, 0), false),
-            ("and", Root::from(false).binary(BinOp::And, &rhs), false),
-            ("or", Root::from(true).binary(BinOp::Or, rhs), true),
+        for (name, expr) in [
+            ("select", guarded.index(0).binary(BinOp::Ne, 0)),
+            ("and", Root::from(false).binary(BinOp::And, &rhs)),
+            ("or", Root::from(true).binary(BinOp::Or, rhs)),
         ] {
-            let code = crate::stage::temp::spell(expr.as_str());
-            rust.push_str(&format!("assert_eq!({code},{expected});"));
             module
                 .func(name, Ty::Bool, false, |f| {
                     let arg =
@@ -816,23 +813,6 @@ mod tests {
                 })
                 .unwrap();
         }
-        rust.push('}');
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("guards.rs");
-        let bin = dir.path().join("guards");
-        std::fs::write(&src, rust).unwrap();
-        let compiled = std::process::Command::new("rustc")
-            .arg(src)
-            .arg("-o")
-            .arg(&bin)
-            .output()
-            .unwrap();
-        assert!(
-            compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
-        assert!(std::process::Command::new(bin).status().unwrap().success());
         let module = module.finish().unwrap();
         let interp = Interp::new(&module).unwrap();
         for (name, expected) in [("select", false), ("and", false), ("or", true)] {
@@ -843,5 +823,94 @@ mod tests {
                 Value::Bool(expected)
             );
         }
+    }
+
+    /// A member or element read past the end of its slice, such as the first member of an
+    /// empty set a `\E` ranges over, is the failed handle, never a value the arena holds
+    #[test]
+    fn reads_past_a_slice_give_the_failed_handle() {
+        use crate::stage::expr::RuntimeOp;
+        use warpspec_lir::{
+            build::ModuleBuilder,
+            interp::{self, Interp, Value},
+            ir::{ArenaFn, Pass},
+        };
+        // an arena whose handle `n` is a collection of `n` values, member `i` of which is
+        // handle 100 + i
+        struct Arena;
+        impl interp::Sink for Arena {
+            fn generated(&mut self) {}
+            fn overflow(&mut self) {}
+            fn emit(&mut self, _: Value) {}
+            fn pruned(&mut self, _: u32) {}
+            fn arena(&mut self, f: ArenaFn, args: &[Value]) -> Result<Value, interp::Error> {
+                let int = |v: &Value| match v {
+                    Value::Int(_, n) => *n,
+                    _ => panic!("an integer argument"),
+                };
+                Ok(match f {
+                    ArenaFn::Members | ArenaFn::Elems => Value::Tuple(vec![
+                        Value::Tuple(vec![
+                            Value::int(Int::U32, int(&args[0])),
+                            Value::int(Int::U64, int(&args[0])),
+                        ]),
+                        Value::Bool(true),
+                    ]),
+                    ArenaFn::At => Value::int(Int::U32, 100 + int(&args[1])),
+                    _ => panic!("gm::{} is not read here", f.name()),
+                })
+            }
+        }
+        let (slice, at) = (Temp(0), Temp(1));
+        let mut module = ModuleBuilder::new();
+        for (name, of, op) in [
+            (
+                "member_at",
+                ArenaFn::Members,
+                RuntimeOp::MemberAt(Root::from(slice).into(), Root::from(at).into()),
+            ),
+            (
+                "element_0",
+                ArenaFn::Elems,
+                RuntimeOp::ElementAt(Root::from(slice).into(), 0),
+            ),
+        ] {
+            let mut values = Values::default();
+            module
+                .func(name, Ty::Int(Int::U32), true, |f| {
+                    let h = f.param("h", Ty::Int(Int::U32), Pass::Value)?;
+                    let i = f.param("i", Ty::Int(Int::U64), Pass::Value)?;
+                    let mut b = f.body();
+                    let s = b.let_val("s", Val::arena(of, vec![h.get()])?)?;
+                    values.temps.insert(slice, s.get());
+                    values.temps.insert(at, i.get());
+                    let v = values.runtime(&mut b, &op, Val::u64(0), None)?;
+                    b.ret(v)
+                })
+                .unwrap();
+        }
+        let module = module.finish().unwrap();
+        let interp = Interp::new(&module).unwrap();
+        let call = |name: &str, h: u32, i: u64| {
+            let mut args = [
+                Value::int(Int::U32, i128::from(h)),
+                Value::int(Int::U64, i128::from(i)),
+            ];
+            interp.call(name, &mut args, Some(&mut Arena)).unwrap()
+        };
+        let failed = Value::int(Int::U32, i128::from(warpspec_intern::gm::FAILED));
+        assert_eq!(
+            call("member_at", 0, 0),
+            failed,
+            "the empty set's first member"
+        );
+        assert_eq!(call("member_at", 2, 1), Value::int(Int::U32, 101));
+        assert_eq!(call("member_at", 2, 2), failed, "past the last member");
+        assert_eq!(
+            call("element_0", 0, 0),
+            failed,
+            "the empty sequence's first element"
+        );
+        assert_eq!(call("element_0", 1, 0), Value::int(Int::U32, 100));
     }
 }

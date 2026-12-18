@@ -1,20 +1,23 @@
 //! Startup pass: `.cfg` validation, constant-level evaluation, `ASSUME`s, and `Gen` setup.
 
 use crate::frontend::{OptionScope, Sources, Uses, has_module};
+use crate::univ::Staged;
 use crate::{Args, INIT_EVAL_ERROR, Rejected, config_error};
-use crate::{act, alias, bundled, cfg, const_eval, cv, fp64, level, liveness, meta, stage};
+use crate::{act, alias, bundled, cfg, const_eval, fp64, level, liveness, meta, stage, univ};
 use act::SpecTemporal;
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::CV;
 use stage::{Bind, Cx, Gen, V};
 use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use univ::Value;
 use warpspec_sema::STANDARD_OPS;
 use warpspec_sema::evaluation::{DefinitionSlot, Startup as Retention};
 use warpspec_sema::liveness::{Setup, setup};
 use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
+use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
@@ -22,10 +25,10 @@ use warpspec_syntax::resolved::Level;
 /// module-scoped override replaced it (`cfg_written`), else `g.cfg_def(n)`
 pub(crate) fn cfg_def_written<'a>(
     g: &Gen<'a>,
-    cfg_written: &'a HashMap<String, Rc<Def>>,
+    cfg_written: &'a HashMap<String, Arc<Def>>,
     n: &str,
 ) -> Option<&'a Def> {
-    cfg_written.get(n).map(Rc::as_ref).or_else(|| g.cfg_def(n))
+    cfg_written.get(n).map(Arc::as_ref).or_else(|| g.cfg_def(n))
 }
 
 /// Checks the cfg's INVARIANTs as TLC does first of all the cfg's names
@@ -36,7 +39,7 @@ pub(crate) fn cfg_def_written<'a>(
 pub(crate) fn check_invariants(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     levels: &HashMap<String, Level>,
     startup: &StartupScope<'_>,
     held: &HashMap<String, cfg::Value>,
@@ -59,7 +62,7 @@ pub(crate) fn check_invariants(
             act::CfgBinding::Undefined => {
                 return Err(undefined_in_cfg("INVARIANT", n));
             }
-            act::CfgBinding::Def(d) => cfg_written.get(n).map(Rc::as_ref).unwrap_or(d),
+            act::CfgBinding::Def(d) => cfg_written.get(n).map(Arc::as_ref).unwrap_or(d),
         };
         if !d.params.is_empty() {
             return Err(config_error(format!(
@@ -88,7 +91,7 @@ pub(crate) fn check_invariants(
 pub(crate) fn check_init_next(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup: &StartupScope<'_>,
 ) -> Result<()> {
     for (what, kind, n) in [
@@ -202,7 +205,7 @@ pub(crate) fn missing_next(cfg: &cfg::Base) -> color_eyre::Report {
 pub(crate) fn check_constraints(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup: &StartupScope<'_>,
 ) -> Result<()> {
     let value = |n: &str| cfg.constants.iter().find(|(c, _)| c == n).map(|(_, v)| v);
@@ -221,7 +224,7 @@ pub(crate) fn check_constraints(
                 act::CfgBinding::Skipped(m) => {
                     bail!("{what} {n}: defined in module {m}, which the generator skips");
                 }
-                act::CfgBinding::Def(d) => Some(cfg_written.get(n).map(Rc::as_ref).unwrap_or(d)),
+                act::CfgBinding::Def(d) => Some(cfg_written.get(n).map(Arc::as_ref).unwrap_or(d)),
                 act::CfgBinding::Undefined => None,
             };
             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
@@ -237,7 +240,7 @@ pub(crate) fn check_constraints(
                 )));
             }
             if let Some(Startup::Value(c)) = startup.binding(g, n).value(g)
-                && c != CV::Bool(true)
+                && c != Value::Bool(true)
             {
                 return Err(has(&c));
             }
@@ -253,7 +256,7 @@ pub(crate) fn check_constraints(
 pub(crate) fn check_tableau(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup_true: &HashSet<&str>,
     spec_temporal: &[SpecTemporal],
     skip_liveness: bool,
@@ -278,7 +281,7 @@ pub(crate) fn check_tableau(
 fn tableau(
     g: &Gen,
     cfg: &cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup_true: &HashSet<&str>,
     spec_temporal: &[SpecTemporal],
     skip_liveness: bool,
@@ -360,7 +363,7 @@ fn tableau(
 pub(crate) fn temporal_properties<'a>(
     g: &Gen<'a>,
     cfg: &'a cfg::Base,
-    cfg_written: &'a HashMap<String, Rc<Def>>,
+    cfg_written: &'a HashMap<String, Arc<Def>>,
     startup_true: &HashSet<&str>,
 ) -> Vec<(&'a String, &'a Def)> {
     cfg.properties
@@ -559,7 +562,7 @@ pub(crate) fn checked_names(cfg: &cfg::Base) -> HashMap<String, Ast> {
 /// state, else its body; none for an undefined one
 pub(crate) fn checked<'a>(
     g: &Gen<'a>,
-    cfg_written: &'a HashMap<String, Rc<Def>>,
+    cfg_written: &'a HashMap<String, Arc<Def>>,
     named: &'a HashMap<String, Ast>,
     n: &str,
 ) -> Option<&'a Ast> {
@@ -607,8 +610,8 @@ pub(crate) fn spec_inits<'a>(
                 },
             };
             match value {
-                Some(CV::Bool(true)) => continue,
-                Some(CV::Bool(false)) => {
+                Some(Value::Bool(true)) => continue,
+                Some(Value::Bool(false)) => {
                     return Err(config_error(format!(
                         "The spec is trivially false because {n} is false."
                     )));
@@ -623,12 +626,15 @@ pub(crate) fn spec_inits<'a>(
         }
         kept.push((a, env));
     }
-    Ok(conjoin_inits(kept))
+    Ok(conjoin_inits(&g.round.frames, kept))
 }
 
 /// The conjunction TLC builds from a SPECIFICATION's state predicates as its Init, or None
 /// when it has none
-pub(crate) fn conjoin_inits(mut kept: Vec<act::Scoped<'_>>) -> Option<act::Scoped<'_>> {
+pub(crate) fn conjoin_inits<'a>(
+    frames: &stage::Frames,
+    mut kept: Vec<act::Scoped<'a>>,
+) -> Option<act::Scoped<'a>> {
     match kept.len() {
         0 => None,
         1 => kept.pop(),
@@ -645,7 +651,7 @@ pub(crate) fn conjoin_inits(mut kept: Vec<act::Scoped<'_>>) -> Option<act::Scope
             for (k, (a, e)) in kept.into_iter().enumerate() {
                 // no TLA+ source can write the name, so it shadows nothing
                 let n = format!("(SPECIFICATION conjunct {k})");
-                env = stage::bind(&env, &n, Bind::Lazy(a, e, stage::LazyFrom::Action));
+                env = frames.bind(&env, &n, Bind::Lazy(a, e, stage::LazyFrom::Action));
                 names.push(Ast::Ident(n));
             }
             Some((Box::leak(Box::new(Ast::And(names))), env))
@@ -656,7 +662,7 @@ pub(crate) fn conjoin_inits(mut kept: Vec<act::Scoped<'_>>) -> Option<act::Scope
 /// What evaluating a constant-level definition once, as TLC does at startup, gives
 pub(crate) enum Startup {
     /// Its value
-    Value(CV),
+    Value(Value),
     /// TLC's error evaluating it, as a suffix for the message that reports it
     Error(String),
     /// A value the generator does not hold as a constant, left to the search
@@ -788,7 +794,7 @@ impl StartupScope<'_> {
 pub(crate) fn check_properties<'c>(
     g: &Gen,
     cfg: &'c cfg::Base,
-    cfg_written: &HashMap<String, Rc<Def>>,
+    cfg_written: &HashMap<String, Arc<Def>>,
     startup: &StartupScope<'_>,
     held: &HashMap<String, cfg::Value>,
     skip_liveness: bool,
@@ -832,12 +838,12 @@ pub(crate) fn check_properties<'c>(
         // zero-argument conjunct it holds as a value other than TRUE
         let value = |m: &str| {
             if let Some(v) = held.get(m) {
-                return Some(cfg_cv(v));
+                return Some(cfg_cv(&g.order, v));
             }
             if g.java_methods.contains_key(m)
                 && let Some((_, v)) = cfg.constants.iter().find(|(c, _)| c == m)
             {
-                return Some(cfg_cv(v));
+                return Some(cfg_cv(&g.order, v));
             }
             // TLC computes each constant-level definition with no `<-` once, at startup, a
             // numeral or string too, and the walk reads that value
@@ -888,7 +894,7 @@ pub(crate) fn check_properties<'c>(
 /// where it is TRUE
 fn constant_value(what: &str, n: &str, value: Startup) -> Result<bool> {
     match value {
-        Startup::Value(CV::Bool(true)) => Ok(true),
+        Startup::Value(Value::Bool(true)) => Ok(true),
         // TLC holds any constant value in place of the definition and refuses one that is not
         // TRUE, a value that is no Boolean too
         Startup::Value(c) => Err(config_error(format!("The {what} of {n} is equal to {c}"))),
@@ -950,6 +956,9 @@ pub(crate) fn run_startup<'a>(
         if matches!(step, StartupStep::Define { compute: false, .. }) {
             return Ok(());
         }
+        if g.defs.get(n).is_some_and(|d| g.io_env_body(&d.body)) {
+            return g.builtins.load_environment().map_err(|m| eyre!(m));
+        }
         g.builtins.set_startup(true);
         g.builtins
             .set_substituting(matches!(step, StartupStep::Substitute { .. }));
@@ -971,7 +980,7 @@ pub(crate) fn run_startup<'a>(
         };
         g.builtins.set_substituting(false);
         g.builtins.set_startup(false);
-        check_startup_writes(g, n, evaluated)
+        check_startup_inputs(g, n, evaluated)
     };
     ext.into_iter().try_for_each(evaluate)?;
     if !option_scopes.is_empty() {
@@ -986,7 +995,8 @@ pub(crate) fn run_startup<'a>(
 /// A pure definition that fails can wait for its first use. If evaluation
 /// might have missed a file write, even an unused definition can change
 /// the outcome of a later assumption. Never retry a partially executed body
-fn check_startup_writes(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+fn check_startup_inputs(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+    g.builtins.check_startup_records().map_err(|m| eyre!(m))?;
     if !evaluated && reaches_act(name, g, &mut HashMap::new(), may_write) {
         bail!("cannot establish the file writes of startup definition {name}");
     }
@@ -1166,7 +1176,25 @@ fn startup_plan<'g>(
                     ));
                 }
             }
-            let compute = !state && (effects || makes_strings(name, g, &mut strings));
+            // the same holds for a body a module-scoped `<-` binds to another definition
+            if let Some(by) = g.scoped_replaced.get(&d.name)
+                && name == d.name
+                && !state
+                && reaches_act(by, g, &mut io, repeated_io)
+            {
+                let used = used.get_or_insert_with(|| names_read(g, modules));
+                if used.contains(d.name.as_str()) {
+                    return Err(format!(
+                        "the cfg replaces {} by {by} in a module, which prints, writes a file or reads one the spec may change, and TLC computes {by} anew at each use of {} while it keeps {by}'s first value",
+                        d.name, d.name
+                    ));
+                }
+            }
+            // installing the override does not invoke it. A user definition that
+            // reads IOEnv, including a bare alias, does initialize the Java class
+            let installing_env = g.java_defs.contains(name) && g.io_env_body(&d.body);
+            let compute =
+                !state && !installing_env && (effects || makes_strings(name, g, &mut strings));
             steps.push(StartupStep::Define {
                 name,
                 compute,
@@ -1273,15 +1301,13 @@ fn local_effect<'a>(
             }
             return false;
         }
-        Ast::Apply(op, args)
-            if matches!(
-                op.as_str(),
-                bundled::JAVA_OVERRIDE
-                    | bundled::MODIFIED_JAVA
-                    | bundled::QUALIFIED_NATIVE
-                    | bundled::LET_CFG_OVERRIDE
-            ) =>
-        {
+        Ast::Intrinsic(
+            Intrinsic::JavaOverride
+            | Intrinsic::ModifiedJava
+            | Intrinsic::QualifiedNative
+            | Intrinsic::LetCfgOverride,
+            args,
+        ) => {
             if let Some(Ast::Str(origin)) = args.first()
                 && act(origin)
             {
@@ -1334,7 +1360,19 @@ fn reaches_act(
 /// Whether a substitution must run its body instead of reading the original folded value
 pub(crate) fn accesses_register(n: &str, g: &stage::GenCore) -> bool {
     reaches_act(n, g, &mut HashMap::new(), |a| {
-        standard_override(a).is_some_and(|id| id.operator().effect == OverrideEffect::Registers)
+        standard_override(a).is_some_and(|id| {
+            id.operator().effect == OverrideEffect::Registers || id.may_write_registers()
+        })
+    })
+}
+
+/// Whether search or trace evaluation can change the registers the ASSUMEs left
+pub(crate) fn search_writes_registers(g: &Gen, cfg: &cfg::Base) -> bool {
+    let mut seen = HashMap::new();
+    cfg.search_roots().chain(cfg.alias.as_deref()).any(|n| {
+        reaches_act(n, g, &mut seen, |op| {
+            standard_override(op).is_some_and(Id::may_write_registers)
+        })
     })
 }
 
@@ -1384,9 +1422,11 @@ fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_onl
         let made = match a {
             Ast::Bin("\\o", ..) => !unknown_only,
             Ast::Ident(x) | Ast::Apply(x, _) if x == "ToString" => !unknown_only,
-            Ast::Apply(x, args) if x == bundled::JAVA_OVERRIDE => {
+            Ast::Intrinsic(Intrinsic::JavaOverride, args) => {
                 matches!(args.first(), Some(Ast::Str(op)) if const_eval::JavaStrings::of(op)
-                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder))
+                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder)
+                    || (!unknown_only && warpspec_sema::overrides::JavaOverride::qualified(op)
+                        .is_some_and(|id| id.environment_init().is_some())))
             }
             _ => false,
         };
@@ -1407,7 +1447,7 @@ fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_onl
 /// The original action scope for replaying startup draws before the ASSUMEs
 pub(crate) struct ReplayActions<'a> {
     pub(crate) cfg: &'a cfg::Base,
-    pub(crate) written: &'a HashMap<String, Rc<Def>>,
+    pub(crate) written: &'a HashMap<String, Arc<Def>>,
     pub(crate) root_overridden: &'a HashSet<String>,
     pub(crate) builtin_substs: &'a HashSet<String>,
 }
@@ -1481,12 +1521,12 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
                 Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".into(),
-                Ok(V::C(CV::Bool(true))) => {
+                Ok(V::C(Value::Bool(true))) => {
                     g.promote_unconditional_fn_norms(&cx);
                     continue;
                 }
                 // TLC's words
-                Ok(V::C(CV::Bool(false))) => {
+                Ok(V::C(Value::Bool(false))) => {
                     return Err(Rejected::Assumption(format!("Assumption {at} is false")).into());
                 }
                 // a constant TLC evaluates and finds no Boolean
@@ -1634,7 +1674,10 @@ pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
     modules
         .iter()
         .flat_map(|m| &m.defs)
-        .filter(|d| d.params.is_empty() && !d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX))
+        .filter(|d| {
+            d.params.is_empty() && d.instance != warpspec_syntax::lower::InstanceRole::BuiltinCopy
+        })
+        .filter(|d| !g.io_env_body(&d.body))
         // a definition a later module overrides is not the one TLC computes under its name
         .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
         .filter(|d| reach_effects(&d.name, g, &mut seen) && !each_use.is(&d.name))
@@ -1677,8 +1720,8 @@ pub(crate) fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
 /// which skips the prints and writes: a caller that ran this generation to see the model
 /// learns it cannot stand for one that performs them. A run that stops before naming them
 /// leaves them unknown in the `--meta-out` record
-pub(crate) fn report_effects(io: Option<&const_eval::Io>) {
-    meta::effects(io.map_or(&[], |io| io.effects.as_slice()));
+pub(crate) fn report_effects(meta: &meta::MetaSink, io: Option<&const_eval::Io>) {
+    meta.effects(io.map_or(&[], |io| io.effects.as_slice()));
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -1733,15 +1776,15 @@ pub(crate) fn check_constants(modules: &[Module], cfg: &cfg::Base) -> Result<()>
 /// every cfg value before it evaluates anything, so it stops there, used or not, while the
 /// search would go on from values TLC never reaches
 pub(crate) fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()> {
-    fn stops(c: &CV, ord: &stage::TlcOrder) -> bool {
+    fn stops(c: &Value, ord: &stage::TlcOrder) -> bool {
         match c {
-            CV::Set(xs) => xs.iter().any(|x| stops(x, ord)) || stage::sort_stops(xs, ord),
-            CV::Tup(xs) => xs.iter().any(|x| stops(x, ord)),
+            Value::Set(xs) => xs.iter().any(|x| stops(x, ord)) || stage::sort_may_stop(xs, ord),
+            Value::Seq(xs, _) => xs.iter().any(|x| stops(x, ord)),
             _ => false,
         }
     }
     for (n, v) in &cfg.constants {
-        if stops(&cfg_cv(v), &g.order) {
+        if stops(&cfg_cv(&g.order, v), &g.order) {
             bail!(
                 "the cfg's value of {n}, {v}, holds a set TLC cannot sort, which stops TLC at startup"
             );
@@ -1750,14 +1793,18 @@ pub(crate) fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn cfg_cv(v: &cfg::Value) -> CV {
+pub(crate) fn cfg_cv(order: &stage::TlcOrder, v: &cfg::Value) -> Value {
     match v {
-        cfg::Value::Int(i) => CV::Int(i64::from(*i)),
-        cfg::Value::Str(s) => CV::Str(s.clone()),
-        cfg::Value::Bool(b) => CV::Bool(*b),
-        cfg::Value::Model(s) => CV::Model(s.clone()),
-        cfg::Value::Set(xs) => CV::set(xs.iter().map(cfg_cv).collect()),
-        cfg::Value::Tuple(xs) => CV::Tup(xs.iter().map(cfg_cv).collect()),
+        cfg::Value::Int(i) => Value::Int(i64::from(*i)),
+        cfg::Value::Str(s) => order.string(s.clone()),
+        cfg::Value::Bool(b) => Value::Bool(*b),
+        cfg::Value::Model(s) => order.model(s.clone()),
+        cfg::Value::Set(xs) => order
+            .tracker
+            .stage_set(xs.iter().map(|v| cfg_cv(order, v)).collect()),
+        cfg::Value::Tuple(xs) => {
+            Value::tuple_entries(xs.iter().map(|v| cfg_cv(order, v)).collect())
+        }
     }
 }
 
@@ -1864,7 +1911,7 @@ pub(crate) struct CfgValues<'c> {
     /// `X = [M]v`, a value for module M's definition X
     pub(crate) scoped: &'c [cfg::ScopedValue],
     /// The constant function each table `F(a, b) = v` became, by its constant's name
-    pub(crate) tables: &'c [(String, CV)],
+    pub(crate) tables: &'c [(String, Value)],
     /// Names that hold a standard Java method in TLC's top-level cfg `defns` table
     pub(crate) java_methods: HashMap<String, String>,
     /// Definitions in the root scope written in an unlowered non-Java module
@@ -1988,6 +2035,7 @@ pub(crate) fn new_gen<'a>(
     let substituted_copies = substituted_copies(modules, uses);
     Gen::new(
         stage::GenCore {
+            round: Default::default(),
             defs,
             action_unroll: stage::FAMILY_ELEMS,
             unrolled_members: std::cell::Cell::new(false),
@@ -1995,7 +2043,7 @@ pub(crate) fn new_gen<'a>(
             branch_cap: std::cell::Cell::new(usize::MAX),
             branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
             branch_work: std::cell::Cell::new(0),
-            branch_memory: warpspec_value::Gate::new(warpspec_value::MemoryLimit::process()),
+            branch_memory: warpspec_tlc_value::Gate::new(warpspec_tlc_value::MemoryLimit::process()),
             over_cap: std::cell::Cell::new(false),
             unroll_sites: Default::default(),
             in_family_trial: std::cell::Cell::new(false),
@@ -2005,15 +2053,17 @@ pub(crate) fn new_gen<'a>(
             consts: cfg
                 .constants
                 .iter()
-                .map(|(n, v)| (n.clone(), cfg_cv(v)))
-                .chain(
-                    scoped_values
-                        .iter()
-                        .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
-                )
+                .map(|(n, v)| (n.clone(), cfg_cv(&order, v)))
+                .chain(scoped_values.iter().map(|s| {
+                    (
+                        cfg::value_name(&s.module, &s.name),
+                        cfg_cv(&order, &s.value),
+                    )
+                }))
                 .chain(tables.iter().cloned())
                 .collect(),
             subst: cfg.substitutions.iter().cloned().collect(),
+            scoped_replaced: std::mem::take(&mut uses.scoped_replaced),
             cfg_named: cfg.named().map(String::from).collect(),
             java_methods,
             skipped_defs,
@@ -2148,16 +2198,21 @@ pub(crate) fn new_option_gen<'a>(
             defs.insert(d.name.clone(), &**d);
         }
     }
-    let consts: HashMap<String, CV> = cfg
+    let consts: HashMap<String, Value> = cfg
         .constants
         .iter()
         .filter(|(n, _)| shared_consts.contains(n.as_str()))
-        .map(|(n, v)| (n.clone(), cfg_cv(v)))
+        .map(|(n, v)| (n.clone(), cfg_cv(&order, v)))
         .chain(
             scoped_values
                 .iter()
                 .filter(|s| has_module(&opt.modules, &s.module))
-                .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
+                .map(|s| {
+                    (
+                        cfg::value_name(&s.module, &s.name),
+                        cfg_cv(&order, &s.value),
+                    )
+                }),
         )
         .chain(
             tables
@@ -2240,6 +2295,7 @@ pub(crate) fn new_option_gen<'a>(
     let substituted_copies = substituted_copies(&opt.modules, &opt.uses);
     Gen::new(
         stage::GenCore {
+            round: Default::default(),
             defs,
             action_unroll: stage::FAMILY_ELEMS,
             unrolled_members: std::cell::Cell::new(false),
@@ -2247,7 +2303,7 @@ pub(crate) fn new_option_gen<'a>(
             branch_cap: std::cell::Cell::new(usize::MAX),
             branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
             branch_work: std::cell::Cell::new(0),
-            branch_memory: warpspec_value::Gate::new(warpspec_value::MemoryLimit::process()),
+            branch_memory: warpspec_tlc_value::Gate::new(warpspec_tlc_value::MemoryLimit::process()),
             over_cap: std::cell::Cell::new(false),
             unroll_sites: Default::default(),
             in_family_trial: std::cell::Cell::new(false),
@@ -2256,6 +2312,7 @@ pub(crate) fn new_option_gen<'a>(
             vars,
             consts,
             subst,
+            scoped_replaced: opt.uses.scoped_replaced.clone(),
             cfg_named: cfg.named().map(String::from).collect(),
             abstract_vars: opt.uses.abstract_vars.clone(),
             substituted_copies,
@@ -2369,7 +2426,7 @@ pub(crate) fn run_option_startup<'a>(
         for n in &g.startup {
             let mut cx = Cx::default();
             let value = g.ev(&mut cx, &None, &Ast::Ident(n.clone()));
-            check_startup_writes(g, n, value.is_ok() && cx.checks.is_empty())?;
+            check_startup_inputs(g, n, value.is_ok() && cx.checks.is_empty())?;
         }
         g.builtins.set_startup(false);
     }
@@ -2431,7 +2488,7 @@ pub(crate) fn check_substitutes(
         // `Assert(FALSE, msg)`'s in the branch an `IF TRUE` takes, is one TLC raises
         let result = match result {
             Ok(_) if cx.always_raises().is_some() => {
-                Err(cv::eval_error(format!("evaluating {y} raises an error")))
+                Err(univ::eval_error(format!("evaluating {y} raises an error")))
             }
             r => r,
         };

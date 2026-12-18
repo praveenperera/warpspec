@@ -2290,6 +2290,373 @@ fn possible_reads_as_tlcs() {
     );
 }
 
+/// `_Possible!_Counts` never drops non-integer or interval-backed entries in `"s:_possible"`
+/// (TLC exits 10) and sums main-thread finalizer writes across all workers (TLC prints `10`,
+/// exit 0 with `-workers 2`), failing closed on compiled backends rather than answering wrongly
+#[test]
+fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run_check = |backend: &str, threads: &str, tla: &Path, cfg: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                threads,
+                "--no-cache",
+                "--json",
+                tla.to_str().unwrap(),
+                cfg.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run warpspec check");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("check json");
+        (out, v)
+    };
+
+    // TLC (tools/tla2tools.jar): exit 10 (BoolValue cannot be cast to IntValue)
+    let bad_tla = dir.path().join("BadCounts.tla");
+    let bad_cfg = dir.path().join("BadCounts.cfg");
+    std::fs::write(
+        &bad_tla,
+        "---- MODULE BadCounts ----\n\
+         EXTENDS TLC, _Possible\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 0\n\
+         Post == TLCSet(\"s:_possible\", \"P\" :> (TLCGet(\"distinct\") = 1)) /\\ DOMAIN _Counts = {}\n\
+         ====\n",
+    )
+    .expect("write BadCounts.tla");
+    std::fs::write(&bad_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
+        .expect("write BadCounts.cfg");
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let (out, v) = run_check(backend, "1", &bad_tla, &bad_cfg);
+        assert_eq!(out.status.code(), Some(1), "BadCounts {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "BadCounts {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "BadCounts {backend}: {v}"
+        );
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "refused",
+            "BadCounts {backend}: {v}"
+        );
+    }
+
+    // TLC (tools/tla2tools.jar): exit 10 (rec.domain is null for interval-backed FcnRcdValue)
+    let iv_tla = dir.path().join("IntervalCounts.tla");
+    let iv_cfg = dir.path().join("IntervalCounts.cfg");
+    std::fs::write(
+        &iv_tla,
+        "---- MODULE IntervalCounts ----\n\
+         EXTENDS Integers, TLC, _Possible\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 0\n\
+         Post == TLCSet(\"s:_possible\", [i \\in 2..3 |-> 1]) /\\ PrintT(_Counts)\n\
+         ====\n",
+    )
+    .expect("write IntervalCounts.tla");
+    std::fs::write(&iv_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
+        .expect("write IntervalCounts.cfg");
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let (out, v) = run_check(backend, "1", &iv_tla, &iv_cfg);
+        assert_eq!(out.status.code(), Some(1), "IntervalCounts {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "IntervalCounts {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "IntervalCounts {backend}: {v}"
+        );
+    }
+
+    // TLC (tools/tla2tools.jar, -workers 2): prints 10, exit 0, 2 generated / 1 distinct
+    let two_tla = dir.path().join("TwoWorkersCounts.tla");
+    let two_cfg = dir.path().join("TwoWorkersCounts.cfg");
+    std::fs::write(
+        &two_tla,
+        "---- MODULE TwoWorkersCounts ----\n\
+         EXTENDS Naturals, TLC, _Possible\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 0\n\
+         Post == TLCSet(\"s:_possible\", \"P\" :> 5) /\\ PrintT(_Counts[\"P\"]) /\\ _Counts[\"P\"] = 10\n\
+         ====\n",
+    )
+    .expect("write TwoWorkersCounts.tla");
+    std::fs::write(&two_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
+        .expect("write TwoWorkersCounts.cfg");
+    for backend in ["interp", "auto"] {
+        let (out, v) = run_check(backend, "2", &two_tla, &two_cfg);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "TwoWorkersCounts {backend}: {v}"
+        );
+        assert_eq!(v["result"], "ok", "TwoWorkersCounts {backend}: {v}");
+        assert_eq!(
+            v["stats"]["generated"], 2,
+            "TwoWorkersCounts {backend}: {v}"
+        );
+        assert_eq!(v["stats"]["distinct"], 1, "TwoWorkersCounts {backend}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            serde_json::json!(["10"]),
+            "TwoWorkersCounts {backend}: {v}"
+        );
+    }
+    for backend in ["jit", "rustc"] {
+        let (out, v) = run_check(backend, "2", &two_tla, &two_cfg);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "TwoWorkersCounts {backend}: {v}"
+        );
+        assert_eq!(v["result"], "stopped", "TwoWorkersCounts {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "TwoWorkersCounts {backend}: {v}"
+        );
+    }
+}
+
+/// `DOMAIN` of a tuple or interval function keeps TLC's interval representation when printed
+/// or formatted with `ToString` (TLC prints `1..2`, `"1..3"`, and `{1, 2, 7}`, never `{1, 2}`);
+/// compiled backends must either print TLC's exact form or refuse cleanly so `auto` falls back
+/// to the interpreter
+#[test]
+fn domain_of_tuple_prints_as_interval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tla = dir.path().join("DomTuplePrint.tla");
+    let cfg = dir.path().join("DomTuplePrint.cfg");
+    std::fs::write(
+        &tla,
+        "---- MODULE DomTuplePrint ----\n\
+         EXTENDS Integers, TLC\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(DOMAIN [i \\in 1..2 |-> x]) /\\ PrintT((DOMAIN <<x, 2>>) \\cup {7}) /\\ PrintT(ToString(DOMAIN <<x, 2, 3>>))\n\
+         ====\n",
+    )
+    .expect("write DomTuplePrint.tla");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrint.cfg");
+    let expected = serde_json::json!([
+        "1..2",
+        "1..2",
+        "{1, 2, 7}",
+        "\"1..3\"",
+        "1..2",
+        "1..2",
+        "{1, 2, 7}",
+        "\"1..3\""
+    ]);
+    let backends = [
+        ("interp", false, true),
+        ("auto", false, true),
+        ("auto", true, false),
+        ("jit", true, false),
+        ("rustc", true, false),
+    ];
+    for (backend, tier0_off, must_answer) in backends {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            tla.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run DomTuplePrint");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrint json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(v["result"], "ok", "{backend}: {v}");
+            assert_eq!(v["prints"], expected, "{backend}: {v}");
+        } else if v["result"] == "ok" {
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(v["prints"], expected, "{backend}: {v}");
+        } else {
+            assert_refused_generation(&out, &v, backend);
+        }
+    }
+    // plain PrintT of DOMAIN <<x, 2>> without ToString must also never print {1, 2} on jit/rustc
+    let plain_tla = dir.path().join("DomTuplePrintPlain.tla");
+    let plain_cfg = dir.path().join("DomTuplePrintPlain.cfg");
+    std::fs::write(
+        &plain_tla,
+        "---- MODULE DomTuplePrintPlain ----\n\
+         EXTENDS Integers, TLC\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(DOMAIN [i \\in 1..2 |-> x]) /\\ PrintT((DOMAIN <<x, 2>>) \\cup {7})\n\
+         ====\n",
+    )
+    .expect("write DomTuplePrintPlain.tla");
+    std::fs::write(&plain_cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrintPlain.cfg");
+    let plain_expected =
+        serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
+    for (backend, tier0_off, must_answer) in backends {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            plain_tla.to_str().unwrap(),
+            plain_cfg.to_str().unwrap(),
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run DomTuplePrintPlain");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrintPlain json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
+            assert_eq!(v["result"], "ok", "plain {backend}: {v}");
+            assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
+        } else if v["result"] == "ok" {
+            assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
+            assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
+        } else {
+            assert_refused_generation(&out, &v, &format!("plain {backend}"));
+        }
+    }
+    // a locally defined operator named `TLCEval` returning an interval must not be treated
+    // as TLC's builtin `TLCEval` (which materializes intervals to listed sets)
+    let shadow_tla = dir.path().join("LocalTlcEvalShadow.tla");
+    let shadow_cfg = dir.path().join("LocalTlcEvalShadow.cfg");
+    std::fs::write(
+        &shadow_tla,
+        "---- MODULE LocalTlcEvalShadow ----\n\
+         EXTENDS Integers\n\
+         T == INSTANCE TLC\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == LET TLCEval(a) == 1..2\n\
+                 IN x' = 1 - x /\\ T!PrintT(TLCEval(x)) /\\ T!ToString(TLCEval(x)) = \"1..2\"\n\
+         ====\n",
+    )
+    .expect("write LocalTlcEvalShadow.tla");
+    std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\n").expect("write LocalTlcEvalShadow.cfg");
+    let shadow_expected = serde_json::json!(["1..2", "1..2"]);
+    for (backend, tier0_off, must_answer) in backends {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            shadow_tla.to_str().unwrap(),
+            shadow_cfg.to_str().unwrap(),
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run LocalTlcEvalShadow");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("LocalTlcEvalShadow json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
+            assert_eq!(v["result"], "ok", "shadow {backend}: {v}");
+            assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
+        } else if v["result"] == "ok" {
+            assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
+            assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
+        } else {
+            assert_refused_generation(&out, &v, &format!("shadow {backend}"));
+        }
+    }
+}
+
+/// Asserts that a compiled backend refused cleanly with a typed unsupported generation stop
+fn assert_refused_generation(out: &std::process::Output, v: &Value, ctx: &str) {
+    assert_eq!(out.status.code(), Some(1), "{ctx}: {v}");
+    assert_eq!(v["result"], "stopped", "{ctx}: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "{ctx}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{ctx}: {v}");
+    assert!(v["stats"].is_null(), "{ctx}: {v}");
+    assert_eq!(v["prints"], serde_json::json!([]), "{ctx}: {v}");
+}
+
+/// TLC's `RandomElement` on a `SetOfFcnsValue` lists its domain keys before building
+/// `FcnRcdValue` (so `ToString(DOMAIN RandomElement([1..2 -> {0}])) = "{1, 2}"`, including
+/// inside recursive record/tuple/function sets), whereas `RandomElement` over a set union or
+/// filter enumerates the set and preserves interval domains (`"1..2"`)
+#[test]
+fn random_element_function_domain_is_listed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tla = dir.path().join("RandFunDom.tla");
+    let cfg = dir.path().join("RandFunDom.cfg");
+    std::fs::write(
+        &tla,
+        "---- MODULE RandFunDom ----\n\
+         EXTENDS Integers, TLC\n\
+         ASSUME\n\
+           /\\ ToString(DOMAIN RandomElement([1..2 -> {0}])) = \"{1, 2}\"\n\
+           /\\ ToString(DOMAIN RandomElement([1..0 -> {0}])) = \"{}\"\n\
+           /\\ ToString(DOMAIN (RandomElement([1..2 -> [1..2 -> {0}]]))[1]) = \"{1, 2}\"\n\
+           /\\ ToString(DOMAIN (RandomElement([a: [1..2 -> {0}]])).a) = \"{1, 2}\"\n\
+           /\\ ToString(DOMAIN (RandomElement([1..2 -> {0}] \\X {1}))[1]) = \"{1, 2}\"\n\
+           /\\ ToString(RandomElement([b: {1}, a: {2}])) = \"[a |-> 2, b |-> 1]\"\n\
+           /\\ ToString(DOMAIN RandomElement({0} \\X {1})) = \"1..2\"\n\
+           /\\ ToString(DOMAIN RandomElement([1..2 -> {0}] \\cup [1..2 -> {1}])) = \"1..2\"\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         ====\n",
+    )
+    .expect("write RandFunDom.tla");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write RandFunDom.cfg");
+    for (backend, tier0_off, must_answer) in [
+        ("interp", false, true),
+        ("auto", false, true),
+        ("jit", true, false),
+        ("rustc", true, false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            tla.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run RandFunDom");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("RandFunDom json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(v["result"], "ok", "{backend}: {v}");
+        } else {
+            assert_refused_generation(&out, &v, backend);
+        }
+    }
+}
+
 /// `-tool` frames the unwitnessed predicate, an undefined name and a name given twice under
 /// TLC's codes, with TLC's text
 #[test]

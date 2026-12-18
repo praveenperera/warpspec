@@ -93,7 +93,7 @@ pub fn liveness_refusal(opts: &CheckOptions, meta: &ModelMeta) -> Result<Option<
             )
             .refused()
             .expect("compact refuses liveness");
-            Err(Stop::new(StopKind::Usage, why).with_hint(
+            Err(Stop::new(StopKind::Usage, why).classified(warpspec_abi::wire::StopDisposition::Unsupported).with_hint(
                 "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
             ))
         }
@@ -270,23 +270,19 @@ pub fn run(
     }
 
     let t = out.totals;
-    let secs = out.seconds.max(1e-9);
-    let summary = json!({
-        "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": t.init,
-        "init_generated": model.meta.init_generated, "distinct": t.distinct,
-        "generated_all": t.gen_all, "generated_in_model": t.gen_in,
-        "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
-        "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
-        "extra": {
+    let summary = t.wire(model.meta.init_generated, out.seconds).record(
+        &model.meta.name,
+        "metal",
+        model.meta.words * 8,
+        json!({
             "device": out.device, "slots": 1u64 << out.slots_log2, "frontier": cap,
             // the bitmap takes the table's buffer, whose smallest size may pass the key's bits
             "dense": out.dense.map(|k| json!({"bits": k.bits(), "bytes": 8u64 << out.slots_log2})),
             "table_grows": out.grows,
             "compile_s": out.compile_s, "setup_s": out.setup_s, "gpu_s": out.gpu_s,
             "levels": out.per_level,
-        },
-    });
+        }),
+    );
     ran.success = true;
     ran.stdout = summary.to_string();
     Ok(Searched::Ran(ran))
@@ -523,15 +519,11 @@ fn live(
     let meta = model.live_meta().expect("a lowered liveness pass");
     let tot = out.totals;
     let secs = pre.seconds + out.search_s + out.check_s;
-    let per_s = secs.max(1e-9);
-    let mut summary = json!({
-        "spec": model.meta.name, "mode": "metal-liveness", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": tot.init,
-        "init_generated": model.meta.init_generated,
-        "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
-        "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
-        "distinct_per_s": tot.distinct as f64 / per_s, "generated_per_s": tot.gen_all as f64 / per_s,
-        "extra": {
+    let mut summary = tot.wire(model.meta.init_generated, secs).record(
+        &model.meta.name,
+        "metal-liveness",
+        model.meta.words * 8,
+        json!({
             "device": out.device, "compile_s": ran.compile_s, "setup_s": out.setup_s,
             "gpu_s": pre.gpu_s + out.gpu_s,
             "safety_search": {"seconds": pre.seconds, "slots": 1u64 << pre.slots_log2},
@@ -541,11 +533,11 @@ fn live(
                 "check_s": out.check_s, "product_nodes": out.product_nodes,
                 "dispatches": out.dispatches,
             },
-        },
-    });
+        }),
+    );
     match out.verdict {
         live::Verdict::Holds => {
-            summary["status"] = json!("ok");
+            warpspec_abi::wire::PropertyStatus::Ok.attach(&mut summary);
             ran.success = true;
             ran.stdout = summary.to_string();
         }
@@ -587,9 +579,12 @@ fn live(
             }
         }
         live::Verdict::InitialViolated { property, at } => {
-            summary["status"] = json!("property_violated");
-            summary["kind"] = json!("initial");
-            summary["property"] = json!(property);
+            use warpspec_abi::wire::{Property, PropertyStatus};
+            PropertyStatus::PropertyViolated {
+                kind: Property::Initial,
+                property,
+            }
+            .attach(&mut summary);
             ran.stdout = summary.to_string();
             ran.initial_violation = Some(at);
         }
@@ -598,11 +593,17 @@ fn live(
             check,
             lasso,
         } => {
-            summary["status"] = json!("liveness_violated");
-            summary["kind"] = json!("temporal");
-            summary["property"] = json!(property);
+            use warpspec_abi::wire::{Lasso, PropertyStatus, Temporal};
+            PropertyStatus::LivenessViolated {
+                kind: Temporal::Temporal,
+                property,
+                lasso: Lasso {
+                    stem: lasso.stem_steps(),
+                    cycle: lasso.cycle_steps(),
+                },
+            }
+            .attach(&mut summary);
             summary["check"] = json!(check);
-            summary["lasso"] = json!({"stem": lasso.stem_steps(), "cycle": lasso.cycle_steps()});
             ran.stdout = summary.to_string();
             ran.lasso = Some(lasso);
         }
@@ -832,25 +833,22 @@ pub fn run_compact(
 
     let t = out.totals;
     let g = out.geo;
-    let secs = out.seconds.max(1e-9);
-    let summary = json!({
-        "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": t.init,
-        "init_generated": model.meta.init_generated, "distinct": t.distinct,
-        "generated_all": t.gen_all, "generated_in_model": t.gen_in,
-        "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
-        "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
-        "extra": {
+    let summary = t.wire(model.meta.init_generated, out.seconds).record(
+        &model.meta.name,
+        "metal",
+        model.meta.words * 8,
+        json!({
             "device": out.device, "level_slots": 1u64 << opts.level_slots_log2, "chunk": opts.chunk,
             "candidates": cands, "compile_s": out.compile_s, "setup_s": out.setup_s,
             "gpu_s": out.gpu_s, "levels": out.per_level,
-            "compact": {
-                "buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(),
-                "bytes_per_state": g.bytes() as f64 / t.distinct.max(1) as f64,
+            "compact": warpspec_abi::wire::CompactStats {
+                buckets: g.nb, entry_bits: g.wbits.into(), per_bucket: g.per.into(), bytes: g.bytes(),
+                bytes_per_state: Some(g.bytes() as f64 / t.distinct.max(1) as f64),
+                load: None,
             },
             "spill": out.spill,
-        },
-    });
+        }),
+    );
     Ok(Compacted::Ran(Ran {
         success: true,
         stdout: summary.to_string(),

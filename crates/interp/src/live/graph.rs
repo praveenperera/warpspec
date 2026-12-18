@@ -26,10 +26,10 @@ use std::rc::Rc;
 use crate::action::{Label, witnesses_changed};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Deferral, Effects, Env, Frame, Machine, Memo, St};
-use crate::ir::Expr;
 use crate::list::List;
 use crate::memory::BudgetedVec;
 use crate::value::{self, Value};
+use warpspec_sema::hir::Expr;
 
 use warpspec_tableau::SafetyTracker;
 

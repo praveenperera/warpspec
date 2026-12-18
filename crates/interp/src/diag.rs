@@ -7,11 +7,14 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::check::{Trace, show_state};
+use crate::capability::Authority;
+use crate::check::Trace;
 use crate::error::{Fault, R};
-use crate::fp64::ValueFp64;
+use crate::host::OutputPermit;
 use crate::load::Program;
+use crate::render::show_state;
 use crate::value::{Budget, Value};
+use warpspec_tlc_value::tlc_ext::ValueFp64;
 
 /// How `--dump-dot` / `--dump-states` writes explored states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,9 +139,9 @@ fn base_action(name: &str) -> &str {
 
 /// Computes a 64-bit TLC-style fingerprint for a state (used as DOT node IDs).
 pub(crate) fn state_fp(prog: &Program, state: &[Value], budget: Budget<'_>) -> R<i64> {
-    let fp64 = ValueFp64::new(usize::from(prog.fp.unwrap_or(0)));
+    let fp64 = ValueFp64::new(usize::from(prog.fp.unwrap_or(0)))?;
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
-    for (name, val) in prog.vars.iter().zip(state.iter()) {
+    for (name, val) in prog.hir.vars.iter().zip(state.iter()) {
         let vfp = match fp64.fingerprint(val, budget) {
             Ok(x) => x as u64,
             Err(_) => {
@@ -203,8 +206,9 @@ pub(crate) struct DumpWriter {
 }
 
 impl DumpWriter {
-    pub(crate) fn create(opt: &DumpOption) -> R<Self> {
-        let file = File::create(&opt.path).map_err(|e| {
+    /// Creates the dump `opt` names, with the live gate owner's permit for it
+    pub(crate) fn create(opt: &DumpOption, permit: OutputPermit<'_>) -> R<Self> {
+        let file = permit.create().map_err(|e| {
             Fault::unsupported(format!("create dump file {}: {e}", opt.path.display()))
         })?;
         let mut w = Self {
@@ -368,8 +372,17 @@ impl DumpWriter {
 }
 
 /// Writes an empty dump when a search stops before admitting any state.
-pub(crate) fn empty_dump(opt: &DumpOption) -> R<DumpReport> {
-    DumpWriter::create(opt)?.finish()
+pub(crate) fn empty_dump(opt: &DumpOption, permit: OutputPermit<'_>) -> R<DumpReport> {
+    DumpWriter::create(opt, permit)?.finish()
+}
+
+/// The dump `opt` names, created with the permit `authority` grants for it: a run that may
+/// not create host files stops instead, even where the dump would hold no state
+pub(crate) fn dump_writer(opt: &DumpOption, authority: &Authority<'_>) -> R<DumpWriter> {
+    let permit = authority
+        .output_file(&opt.path)
+        .map_err(Fault::unsupported)?;
+    DumpWriter::create(opt, permit)
 }
 
 /// Kind of failure recorded by `--continue` on tier 0.
@@ -509,18 +522,12 @@ pub(crate) fn write_sim_behavior_file(
     worker: u64,
     local_id: u64,
     prog: &Program,
+    authority: &Authority<'_>,
     states: &[(Vec<Value>, Option<String>)],
 ) -> R<()> {
     let mut os = prefix.as_os_str().to_os_string();
     os.push(format!("_{worker}_{local_id}"));
     let path = PathBuf::from(os);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            Fault::unsupported(format!("create directory {}: {e}", parent.display()))
-        })?;
-    }
     let mod_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -545,6 +552,8 @@ pub(crate) fn write_sim_behavior_file(
         out.push_str("\n\n\n");
     }
     out.push_str("=================================================\n");
-    std::fs::write(&path, out)
+    let permit = authority.output_file(&path).map_err(Fault::unsupported)?;
+    permit
+        .write_creating_parents(out.as_bytes())
         .map_err(|e| Fault::unsupported(format!("write simulated trace {}: {e}", path.display())))
 }

@@ -46,6 +46,8 @@ FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv
 xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
+For JSON checks, the adapter uses `result`, `error.kind` and the optional `error.reason`. An unsupported backend or an unsettled search gives no answer. An initial encoding failure is an encoding stop. An unclassified runner failure is a fault. Diagnostic text does not select the result.
+
 The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --tlc-ints --threads 1 --json --no-trace --no-cache --slots 2^24` using the pinned `--warpspec` binary (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |
@@ -203,10 +205,10 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
 | `community` | Sequence folds over valid and invalid index domains and ALIAS traces with nested SVG elements. This opt-in template needs `CommunityModules-deps.jar` beside the TLC jar. The differential runner checks verdicts and trace length; the ALIAS regression tests also compare the text. |
 | `tlcget-key` | `TLCGet` of an argument that is no string or nonnegative integer, a constant (`TRUE`, `<<1>>`, `-1`, `{}`) or a value drawn from the state (`x = 1`, `{x}`, `[a \|-> x]`), read in an invariant on a kept or a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on with its core error |
-| `runtime-class-set` | a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW`. Other cases test cached filters over powersets and products, unions with an empty set on either side, and successful and failed membership tests through bindings and projections |
+| `runtime-class-set` | tuple and record membership in newly built sets, and a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW`. Other cases test cached filters over powersets and products, unions with an empty set on either side, and successful and failed membership tests through bindings and projections |
 | `continued-deadlock` | A bounded counter violates an invariant before or at a deadlock. Both continuation checks must find both failures |
 | `mixed-failures` | A failing invariant and a deadlock compete with division by zero, integer overflow, an action property, or `_POSSIBLE` and `POSTCONDITION` |
-| `community-io` | `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, `CBORSerialize`, `FromCBOR` with mixed sets and nested function domains, IOUtils text output and `IOExec` |
+| `community-io` | `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, `CBORSerialize`, `FromCBOR` with mixed sets and nested function domains, CSV keys with record fields in their original order, IOUtils text output, `IOExec` and `IOEnvExec` with values that fail to print |
 | `statement-cache` | A definition writes a CSV row at startup. Repeated reads in `ASSUME`, `Init` and `Next` test memoization and write order |
 | `simulation-order` | Ordered successors, seeded `RandomElement`, bounded walks, finite traces and a deadlock with a liveness property |
 
@@ -233,6 +235,10 @@ Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `s
 Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If replay cannot run, the comparison still reports any difference in verdicts, states or counts. Otherwise it counts as unanswered.
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
+
+TLC selects initial states and successors at random in depth-first search. If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
+
+When the checker cannot determine which error TLC encounters first, it stops with exit 1 and sets `error.reason` to `unsettled` in the JSON report. This stop and a refused postcondition count as refusals. Neither counts as agreement.
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 

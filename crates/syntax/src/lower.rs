@@ -46,14 +46,14 @@ mod rename;
 mod symbols;
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast;
 use crate::diag::{Diagnostic, Range};
 
 pub use from_ast::{
-    AstStep, Selections, Step, ast_path, canonical_name, expr_range, locate, selection_name,
-    spelling,
+    AstStep, Selections, Step, ast_path, body_location, canonical_name, expr_range, locate,
+    selection_name, spelling,
 };
 pub use instance::{
     Expanded, alpha_rename_let_instance_shadows, alpha_rename_let_instance_shadows_ast,
@@ -81,6 +81,29 @@ pub const FUNCTION_APP: &str = "!app";
 /// definition `T!:` of `e`
 pub const THEOREM_STATEMENT: &str = "!:";
 
+/// A call introduced by semantic lowering, outside the user name space
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intrinsic {
+    /// Invoke a string override with a source fallback
+    StringCallback,
+    /// Evaluate the Java bag contract before the source body
+    BagMethod,
+    /// Evaluate a bundled Java override
+    JavaOverride,
+    /// Convert a bag multiplicity
+    BagCount,
+    /// Check operands before running a bag operation
+    CheckBags,
+    /// Check sequence arguments before a fold
+    CheckFold,
+    /// Reject a modified module with Java overrides
+    ModifiedJava,
+    /// Reject an inaccessible native operator
+    QualifiedNative,
+    /// Reject a configuration override inside a local instance
+    LetCfgOverride,
+}
+
 /// A lowered expression
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ast {
@@ -94,6 +117,8 @@ pub enum Ast {
     Ident(String),
     /// A name applied to arguments, possibly qualified (`I!Op(a)`)
     Apply(String, Vec<Ast>),
+    /// A semantic operation with its operands
+    Intrinsic(Intrinsic, Vec<Ast>),
     /// `@` in an EXCEPT
     At,
     /// `L :: e`, preserved so `SpecProcessor.processConfigProps` does not hoist labeled `[]P`
@@ -122,7 +147,7 @@ pub enum Ast {
     /// `CASE p -> a [] ... [] OTHER -> o`
     Case(Vec<(Ast, Ast)>, Option<Box<Ast>>),
     /// `LET defs IN e`
-    Let(Vec<Rc<Def>>, Box<Ast>),
+    Let(Vec<Arc<Def>>, Box<Ast>),
     /// `LET I(p) == INSTANCE M WITH ... IN e`, expanded into a local [`Ast::Let`] when `M` loads
     LetInstance(Box<Instance>, Box<Ast>),
     /// `\A` (true) or `\E` (false) over the bounds
@@ -195,6 +220,8 @@ pub enum InstanceRole {
     Substitution,
     /// A definition wrapped in a SubstInNode, which TLC treats as one action
     SubstitutedCopy,
+    /// A private helper of a Java override, independent of configuration replacements
+    BuiltinCopy,
 }
 
 /// An operator definition
@@ -298,7 +325,7 @@ pub struct Module {
     /// The declared variables, in order
     pub variables: Vec<String>,
     /// The definitions, in order; a recursive function definition is two (see [`lower`])
-    pub defs: Vec<Rc<Def>>,
+    pub defs: Vec<Arc<Def>>,
     /// Source positions of appended INSTANCE copies, indexed by definition
     pub instance_order: Vec<Option<(usize, usize)>>,
     /// A parameter-free instance whose independent startup pass can draw before this module
@@ -442,6 +469,7 @@ pub fn children(a: &Ast) -> Vec<&Ast> {
         Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Ident(_) | Ast::At => vec![],
         Ast::Lambda(_, x) => vec![x],
         Ast::Apply(_, v)
+        | Ast::Intrinsic(_, v)
         | Ast::And(v)
         | Ast::Or(v)
         | Ast::Product(v)
@@ -529,6 +557,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
         Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Ident(_) | Ast::At => a.clone(),
         Ast::Lambda(ps, x) => Ast::Lambda(ps.clone(), b(f(x))),
         Ast::Apply(n, v) => Ast::Apply(n.clone(), all(v, f)),
+        Ast::Intrinsic(op, v) => Ast::Intrinsic(*op, all(v, f)),
         Ast::And(v) => Ast::And(all(v, f)),
         Ast::Or(v) => Ast::Or(all(v, f)),
         Ast::Product(v) => Ast::Product(all(v, f)),
@@ -573,7 +602,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
             let defs = defs
                 .iter()
                 .map(|d| {
-                    Rc::new(Def {
+                    Arc::new(Def {
                         name: d.name.clone(),
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
@@ -650,7 +679,7 @@ impl Module {
         &mut self,
         instance: usize,
         group: &[Module],
-        copies: &[Rc<Def>],
+        copies: &[Arc<Def>],
         prefix: &str,
     ) {
         // ModuleNode.processConstantDefns also processes parameter-free modules in
@@ -725,7 +754,7 @@ impl Module {
     }
 
     /// Operator definitions in TLC's startup evaluation order
-    pub fn startup_defs(&self) -> Vec<&Rc<Def>> {
+    pub fn startup_defs(&self) -> Vec<&Arc<Def>> {
         let mut defs: Vec<_> = self.defs.iter().enumerate().collect();
         if !self.instance_order.is_empty() {
             defs.retain(|(i, _)| !matches!(self.instance_order.get(*i), Some(None)));

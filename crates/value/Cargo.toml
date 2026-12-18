@@ -1,16 +1,13 @@
 [package]
 name = "warpspec-value"
-description = "Canonical TLC TLA+ value representation, ordering, equality, membership, lazy sets, and budgeted value construction"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-
-[dependencies]
-serde = { version = "1", features = ["derive", "rc"] }
-warpspec-sema = { workspace = true }
-warpspec-intern = { workspace = true }
-serde_json = { version = "1", features = ["preserve_order"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+description = "Canonical TLA+ values: checked construction, TLC's order on proven-comparable operands, operators and printing, with no dependencies"
+# spelled out rather than inherited from the workspace: `warpspec check` builds this crate
+# outside the workspace, under each runner's tree, from this very manifest
+version = "0.5.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/praveenperera/warpspec"
+# build.rs reports this package's source directory, from which the warpspec CLI's build script
+# embeds the canonical core that warpspec-intern, and so every runner, builds against
+links = "warpspec_value"
+build = "build.rs"

@@ -17,11 +17,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use color_eyre::eyre::{Result, bail, eyre};
-use serde_json::{Value, json};
+use serde_json::{Value as JsonValue, json};
 
 use crate::alias::{FirstStop, const_bool, first_stop, model_values, parse_value};
-use crate::cv::{CV, EvalErrorKind};
 use crate::stage::{Cx, Gen, Kind, Over, Raise, V};
+use crate::univ::{EvalErrorKind, Value};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 use warpspec_trace::gen_meta::IntError;
@@ -55,7 +55,7 @@ enum Site {
 /// `input`, where `level` is the state's level in the behavior (1 for an initial state, or the
 /// source state's level for `action_constraint`), and writes
 /// `{"error": message | null, "refused": reason | null}` to `args.out`
-pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
+pub fn explain_error(session: &crate::ctx::GenSession, args: &Args, input: &Path) -> Result<()> {
     let Front {
         modules,
         option_scopes,
@@ -70,12 +70,12 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         tables,
         java_methods,
         skipped_defs,
-        name_order: _name_order,
         ..
-    } = front(args)?;
-    let builtins = const_eval::EffectBuiltins::new(
+    } = front(session, args)?;
+    let builtins = const_eval::EffectBuiltins::for_session(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
+        session,
     );
     let mut g = new_gen(
         &modules,
@@ -114,7 +114,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             og
         })
         .collect();
-    let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    let req: JsonValue = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // TLC's error comes after its startup: a definition keeps the value it had then, and the
     // registers hold what the ASSUMEs set, replayed from the run's I/O record
     // (`req["assumed_io"]`), which performs nothing again
@@ -183,7 +183,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 .ok_or_else(|| eyre!("{v} is not given as TLA+ text or null"))?;
             cvs.insert(
                 v.clone(),
-                parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
+                parse_value(&g.order, text, &models).map_err(|m| eyre!("{v}: {m}"))?,
             );
         }
         let mut over = g.read_printed_state(&cvs);
@@ -296,7 +296,7 @@ fn from_err(m: Fault) -> Found {
     {
         return Found::Integer(error);
     }
-    match crate::cv::eval_message(&m) {
+    match crate::univ::eval_message(&m) {
         Some(msg) => Found::Error {
             message: msg.to_string(),
             kind: m.class().eval_error_kind().expect("TLC fault"),
@@ -529,8 +529,8 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
         // TLC expects a Boolean, and a value that is none is its error
         match g.expect_bool(cx, v).map_err(from_err)? {
             // TLC evaluates the next only where this one holds
-            V::C(CV::Bool(true)) => {}
-            V::C(CV::Bool(false)) => return Ok(false),
+            V::C(Value::Bool(true)) => {}
+            V::C(Value::Bool(false)) => return Ok(false),
             v => {
                 return Err(Found::Refused(format!(
                     "{what} is not a constant boolean here: {v:?}"

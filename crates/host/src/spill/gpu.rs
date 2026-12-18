@@ -178,7 +178,7 @@ impl<P: Spec<Fp = u64>> Engine for Gpu<P> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run<P: Spec<Fp = u64>>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, cands: u64, levels: bool, nb: u64, cfg: &Config, deadlock: bool) -> Result<Value> {
     if P::meta().symmetry {
-        bail!("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend");
+        return Err(crate::HostStop::unsupported("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend").into());
     }
     let w = P::W;
     let t_setup = Instant::now();

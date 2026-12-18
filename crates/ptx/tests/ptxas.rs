@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use warpspec_lir::{GpuModule, VerifiedModule, verify};
 use warpspec_ptx::{Target, emit, emit_simulation};
 
 fn root() -> PathBuf {
@@ -44,12 +45,8 @@ const SIMULATION: [&str; 4] = [
 
 /// Assembles the search's and the simulation's modules of the model `src` for every arch in
 /// [`ARCHS`], giving ptxas's errors
-fn assemble(
-    ptxas: &Path,
-    dir: &Path,
-    name: &str,
-    m: &warpspec_lir::ir::Module,
-) -> Result<(), String> {
+fn assemble(ptxas: &Path, dir: &Path, name: &str, m: &VerifiedModule) -> Result<(), String> {
+    let m = &GpuModule::try_from(m.clone()).map_err(|b| b.to_string())?;
     for arch in ARCHS {
         let target = Target::parse(arch).expect("a known arch");
         let search = emit(m, target).map_err(|b| format!("{arch}: {b}"))?;
@@ -157,7 +154,7 @@ fn every_width_assembles() {
 fn width_fixtures_emit_without_an_assembler() {
     let target = Target::new(89).unwrap();
     for words in [1, 12, 18, 64] {
-        let m = wide_model(words);
+        let m = GpuModule::try_from(wide_model(words)).expect("a GPU module");
         assert_eq!(m.meta.words, words);
         assert!(!emit(&m, target).unwrap().is_empty());
         assert!(!emit_simulation(&m, target).unwrap().is_empty());
@@ -177,7 +174,7 @@ fn kernels_with_recursive_calls_and_large_locals_assemble() {
     };
     let Some(ptxas) = ptxas() else { return };
     let dir = scratch("ptxas-calls");
-    let mut model = wide_model(1);
+    let mut model = wide_model(1).into_module();
     let mut m = ModuleBuilder::new();
     outlined::build(&mut m).unwrap();
     spill::build(&mut m).unwrap();
@@ -194,6 +191,7 @@ fn kernels_with_recursive_calls_and_large_locals_assemble() {
     .unwrap();
     model.funcs.retain(|f| f.name != "fingerprint");
     model.funcs.extend(m.finish().unwrap().funcs);
+    let model = verify(model).expect("a verdict module");
     assemble(&ptxas, &dir, "calls", &model)
         .expect("assemble recursive device calls and local stores");
     std::fs::remove_dir_all(dir).unwrap();

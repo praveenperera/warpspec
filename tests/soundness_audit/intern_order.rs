@@ -277,13 +277,20 @@ Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
 ",
     );
     check_all_modes(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            msg.contains("[\"alpha\", \"zeta\"]") && msg.contains("cannot tell which TLC prints"),
-            "{at}: {v}"
-        );
+        if at.contains(AUTO_COLD) {
+            // tier-0 interpreter preserves TLC's written record order and matches TLC directly
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        } else {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("[\"alpha\", \"zeta\"]")
+                    && msg.contains("cannot tell which TLC prints"),
+                "{at}: {v}"
+            );
+        }
     });
 }
 
@@ -618,31 +625,48 @@ fn svg_records_held_either_way_stop_the_check() {
                 "\"<g><a></a><z></z></g>\"",
             ),
         ),
-        (
-            "CsvSvgLetNested",
+        ("CsvSvgLetNested", {
+            let csv = dir.path().join("nested.csv");
+            let csv = csv.display().to_string().replace('\\', "/");
             format!(
-                "ASSUME LET a == {attrs} IN CSVWrite(\"%s\", <<SVGElemToString({})>>, \"nested.csv\")\n{}",
+                "ASSUME LET a == {attrs} IN CSVWrite(\"%s\", <<SVGElemToString({})>>, \"{csv}\")\n{}",
                 svg_elem("g", "a", "<<>>"),
                 state(
-                    "CSVRead(<<\"value\">>, \"#\", \"nested.csv\")[1].value",
+                    &format!("CSVRead(<<\"value\">>, \"#\", \"{csv}\")[1].value"),
                     "\"\\\"<g alpha='1' zeta='2'></g>\\\"\"",
                 )
-            ),
-        ),
+            )
+        }),
     ];
     for (name, body) in &cases {
         let tla = format!("---- MODULE {name} ----\n{SVG_HEAD}{body}====\n");
         check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(1), "{name} {at}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                msg.contains("SVGElemToString")
-                    && msg.contains("[\"alpha\", \"zeta\"]")
-                    && msg.contains("cannot tell which TLC prints"),
-                "{name} {at}: {v}"
-            );
+            if at.contains(AUTO_COLD) {
+                // tier-0 interpreter preserves TLC's record order and matches TLC directly
+                if *name == "SvgFalsePass" {
+                    assert_eq!(code, Some(12), "{name} {at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
+                    assert_eq!(
+                        trace_of(v, "x"),
+                        ["\"<g alpha='1' zeta='2'></g>\""],
+                        "{name} {at}: {v}"
+                    );
+                } else {
+                    assert_eq!(code, Some(0), "{name} {at}: {v}");
+                    assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+                }
+            } else {
+                assert_eq!(code, Some(1), "{name} {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
+                let msg = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains("SVGElemToString")
+                        && msg.contains("[\"alpha\", \"zeta\"]")
+                        && msg.contains("cannot tell which TLC prints"),
+                    "{name} {at}: {v}"
+                );
+            }
         });
     }
     // the Java's `toRcd` normalizes a function before it lists its attributes, also one an
@@ -746,16 +770,27 @@ Inv == x = \"<g zeta='2' alpha='1'></g>\"
     for (name, before, init) in &refused {
         let tla = spec(name, before, init);
         check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(1), "{name} {at}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                msg.contains("SVGElemToString")
-                    && msg.contains("[\"alpha\", \"zeta\"]")
-                    && msg.contains("cannot tell which TLC prints"),
-                "{name} {at}: {v}"
-            );
+            if at.contains(AUTO_COLD) {
+                // tier-0 interpreter preserves TLC's record order and matches TLC directly
+                assert_eq!(code, Some(12), "{name} {at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
+                assert_eq!(
+                    trace_of(v, "x"),
+                    ["\"<g alpha='1' zeta='2'></g>\""],
+                    "{name} {at}: {v}"
+                );
+            } else {
+                assert_eq!(code, Some(1), "{name} {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
+                let msg = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains("SVGElemToString")
+                        && msg.contains("[\"alpha\", \"zeta\"]")
+                        && msg.contains("cannot tell which TLC prints"),
+                    "{name} {at}: {v}"
+                );
+            }
         });
     }
     let name = "SvgIfTrueShadow";
@@ -802,7 +837,7 @@ const CFG_STARTUP: [(&str, &str, &str, &str); 6] = [
         "CONSTANT ZZ = 0\n",
         "{AA, YY}",
     ),
-    // Init makes `"zz"` itself, which the compiled pipeline does not rank
+    // Init makes `"zz"` after startup has already ranked `"aa"`
     (
         "DefReplace",
         "ZZ == \"z\" \\o \"z\"\nAA == \"a\" \\o \"a\"\n",
@@ -819,30 +854,21 @@ const CFG_STARTUP: [(&str, &str, &str, &str); 6] = [
 
 /// Each of `CFG_STARTUP` holds TLC 2026.11.28's answer (`-workers 1`): `Inv == x # AA` is
 /// violated by the initial state `x = "aa"`, and `Inv == x = AA` holds (2 generated, 1
-/// distinct, depth 1). Startup made the definition the cfg overrides first, or the
-/// substitution last, and interned `"zz"` first. The compiled pipeline refuses a set holding
-/// a string Init makes, whose rank it does not know
+/// distinct, depth 1). Even when Init makes `"zz"`, the one new string follows
+/// every string startup already interned
 #[test]
 fn cfg_overrides_take_their_place_in_startup_order() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let cfg =
         |over: &str| format!("{over}INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
     for (name, defs, over, set) in CFG_STARTUP {
-        let runtime = set.contains("\\o");
         for (miss, inv) in [(true, "x # AA"), (false, "x = AA")] {
             let name = format!("{name}{}", if miss { "Miss" } else { "" });
             let tla = format!(
                 "---- MODULE {name} ----\nEXTENDS Sequences, TLC\n{defs}VARIABLE x\nInit == x = CHOOSE s \\in {set} : TRUE\nNext == UNCHANGED x\nInv == {inv}\n====\n"
             );
             check_all_modes(dir.path(), &name, &tla, &cfg(over), |at, code, v| {
-                if runtime && !at.contains(AUTO_COLD) {
-                    assert_eq!(code, Some(1), "{at}: {v}");
-                    let why = v["error"]["message"].as_str().unwrap_or_default();
-                    assert!(
-                        why.contains("depends on when TLC interned them"),
-                        "{at}: {v}"
-                    );
-                } else if miss {
+                if miss {
                     assert_eq!(code, Some(12), "{at}: {v}");
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                     assert_eq!(trace_of(v, "x"), ["\"aa\""], "{at}: {v}");

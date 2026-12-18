@@ -498,6 +498,14 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
         distinct: stats["distinct"].as_u64(),
         generated: stats["generated"].as_u64(),
         result: match kind {
+            Some("runner")
+                if v["error"]["reason"]
+                    .as_str()
+                    .and_then(warpspec_abi::StopReason::from_wire)
+                    == Some(warpspec_abi::StopReason::Unsettled) =>
+            {
+                format!("{result}:unsettled")
+            }
             Some(k) => format!("{result}:{k}"),
             None => result.to_string(),
         },
@@ -564,6 +572,12 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
     };
 
     if te == we {
+        if let Some(name) = &actual.unverified_post {
+            return (
+                Status::Refused,
+                format!("postcondition {name} was not evaluated"),
+            );
+        }
         if let Some(detail) = expected.difference(actual, *te) {
             return (Status::Mismatch, detail);
         }
@@ -636,7 +650,7 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             && !init_outside_encoding(werr))
             || matches!(
                 wres.as_str(),
-                "stopped:encoding_overflow" | "stopped:capacity"
+                "stopped:encoding_overflow" | "stopped:capacity" | "stopped:unsettled"
             ));
     if refused {
         return (Status::Refused, format!("{wres}: {werr}"));

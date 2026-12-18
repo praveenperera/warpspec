@@ -1,11 +1,18 @@
 //! Compare typed integer probes with native Rust on boundary and random operands
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use warpspec_cranelift::compile_functions;
+use warpspec_cranelift::{CompiledFunctions, compile_functions};
 use warpspec_lir::{
     build::{ModuleBuilder, StagedArg as A, StagedVal as V},
     ir::{Int::*, Intrinsic, Module, Pass, Ty},
+    verify_probe,
 };
 const U: Ty = Ty::Int(U64);
+
+/// `names` of `m` compiled, or why the verifier or Cranelift refuses them
+fn compiled(m: Module, names: &[&str]) -> Result<CompiledFunctions, String> {
+    let m = verify_probe(m).map_err(|e| e.to_string())?;
+    compile_functions(&m, names).map_err(|e| e.to_string())
+}
 
 macro_rules! probes {
     ($($name:ident: $t:ident, $native:ident, $op:ident);*;) => {
@@ -80,8 +87,7 @@ fn operands() -> Vec<u64> {
 
 #[test]
 fn probes_match_rustc_bit_for_bit() {
-    let m = probes();
-    let jit = compile_functions(&m, NAMES).unwrap_or_else(|e| panic!("{e}"));
+    let jit = compiled(probes(), NAMES).unwrap_or_else(|e| panic!("{e}"));
     let ops = operands();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -150,22 +156,18 @@ fn errors_name_the_item_and_the_reason() {
         .unwrap();
     }
     let m = b.finish().unwrap();
-    let e = compile_functions(&m, &["p_rec"])
+    let e = compiled(m.clone(), &["p_rec"])
         .err()
         .expect("recursion fails");
-    assert_eq!(
-        e.to_string(),
-        "p_rec: down: a recursive reference call of down"
-    );
+    assert_eq!(e, "p_rec: down: a recursive reference call of down");
 
-    let e = compile_functions(&m, &["p_missing"])
-        .err()
-        .expect("no such function");
-    assert_eq!(e.to_string(), "p_missing: the model has no such function");
+    let e = compiled(m, &["p_missing"]).err().expect("no such function");
+    assert_eq!(e, "p_missing: the model has no such function");
 
     // a model must export its three entry points with the host's signatures
-    let mut m = warpspec_gen::fixtures::probe("ewd998_n3");
+    let mut m = warpspec_gen::fixtures::probe("ewd998_n3").into_module();
     m.funcs.retain(|f| f.name != "fingerprint");
+    let m = verify_probe(m).expect("a well-formed module");
     // ewd998_n3 checks pruned states, which compile alone refuses before the entry points
     let e = warpspec_cranelift::CompiledModel::compile_skipping_pruned_checks(&m)
         .err()
@@ -217,21 +219,19 @@ fn malformed_ir_is_refused() {
             .unwrap()
             .params[0]
             .pass = Pass::Ref;
-        let e = compile_functions(&invalid, &[&format!("p_{name}")])
+        let e = compiled(invalid, &[&format!("p_{name}")])
             .err()
             .expect("write through shared reference");
         assert_eq!(
-            e.to_string(),
+            e,
             format!("p_{name}: {name}: a write through the shared reference x")
         );
     }
     m.meta.words = 1;
-    let e = compile_functions(&m, &["p_emit"])
-        .err()
-        .expect("a wide emit");
+    let e = compiled(m, &["p_emit"]).err().expect("a wide emit");
     assert_eq!(
-        e.to_string(),
-        "p_emit: an emitted state of 2 words in a model of 1"
+        e,
+        "p_emit: an emitted state of type Array(Int(U64), 2), not Array(Int(U64), 1)"
     );
 }
 
@@ -263,7 +263,7 @@ fn wide_index() -> warpspec_cranelift::CompiledFunctions {
         unreachable!()
     };
     **idx = (**inner).clone();
-    compile_functions(&m, &["p_idx"]).unwrap_or_else(|e| panic!("{e}"))
+    compiled(m, &["p_idx"]).unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn child_call() {
     let [a, b] =
         [it.next(), it.next()].map(|x| x.expect("an operand").parse::<u64>().expect("u64"));
     let m = probes();
-    let jit = compile_functions(&m, &[name]).unwrap_or_else(|e| panic!("{e}"));
+    let jit = compiled(m, &[name]).unwrap_or_else(|e| panic!("{e}"));
     // SAFETY: every probe takes two u64s and returns one, and `jit` outlives the call
     let f = unsafe {
         std::mem::transmute::<*const u8, extern "C" fn(u64, u64) -> u64>(
@@ -401,7 +401,7 @@ fn recursive_calls_keep_large_shared_rows_at_their_offsets() {
         b.ret(b.call("down", vec![A::place(place), A::value(V::u64(3))])?)
     })
     .unwrap();
-    let jit = compile_functions(&m.finish().unwrap(), &["row_sum"]).unwrap();
+    let jit = compiled(m.finish().unwrap(), &["row_sum"]).unwrap();
     let ptr = jit.ptr("row_sum").unwrap();
     type Grid = [[[u64; 600]; 2]; 2];
     // safety: the grid and index match the exported signature and the image stays live

@@ -157,8 +157,8 @@ pub enum Liveness {
     Unsupported(String),
 }
 
-/// The `live` module's tables (gen/src/emit.rs `live`), as the liveness kernels read them;
-/// [`crate::ir::Live`] serializes as this
+/// The `live` module's tables (`crates/lir/src/rust_emit/runner.rs` `live`), as the liveness
+/// kernels read them; [`crate::ir::Live`] serializes as this
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveMeta {
     /// Atoms over one state, then atoms over a step `s -> t`
@@ -552,8 +552,12 @@ pub type InvFailure = warpspec_abi::InvFailure<String>;
 
 impl ModelMeta {
     /// The metadata of the lowered module `module`, named `name` in reports, whose PROPERTIES
-    /// need `liveness`
-    pub fn new(name: &str, module: &crate::ir::Module, liveness: Option<Liveness>) -> Self {
+    /// need `liveness`; a verified module, whose slot shape gives its pruned cursor's width
+    pub fn new<P: crate::verify::Purpose>(
+        name: &str,
+        module: &crate::verify::Verified<P>,
+        liveness: Option<Liveness>,
+    ) -> Self {
         let m = &module.meta;
         Self {
             name: name.to_string(),
@@ -584,7 +588,7 @@ impl ModelMeta {
                     init: m.init_pruned.clone(),
                     property: m.pruned_property,
                     truncated: m.pruned_truncated,
-                    cursor_words: crate::traced::cursor_words(module),
+                    cursor_words: module.shape().map_or(1, |s| s.famw as usize),
                 }),
             },
             init_at: m.init_at.clone(),

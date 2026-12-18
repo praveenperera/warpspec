@@ -43,6 +43,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
+| `cargo xtask check-arch` | Check the compiler's layering: forbidden and required crate dependencies, retired modules, compiled backends that walk slots themselves, and legacy staging mechanisms in `crates/gen/src`. The rules live in `xtask/src/arch.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
@@ -345,11 +346,20 @@ python3 scripts/ci_tests.py affected-audit modules.txt
 With `--run-parity`, changes to Rust emission, symmetry or direct lowering also run
 the Cranelift differential and direct lowering parity suites.
 The selector compares the base commit with HEAD, including both paths of renames.
-Deleted source files still select their mapped tests. Deleted audit modules and
-removed paths outside the current layout have no tests to select.
-It prints sorted, distinct module names. It checks every mapping against the Rust
-declarations in `tests/soundness_audit.rs`. An unknown current source path or module stops
-the command. Documentation and automation changes can give an empty selection.
+Each changed or deleted source file selects the tests from all matching path
+rules. Changes to value evaluation, formatting and staging share a set of tests
+for membership, stored sets, domain order, quantifiers, text and traces.
+Shared harness changes select tests for fixture loading, storage and the filter
+guard. A change to one audit module selects only that module. For example,
+editing `membership.rs` selects `membership` alone.
+Removed modules add no tests. Documentation and automation can select no tests.
+
+The selector reads module names and paths from `tests/soundness_audit.rs` and
+prints each selected name once in sorted order. Every declared test module must
+have a rule, and every rule must name existing modules. It stops on an unknown source
+path, an undeclared audit file, a missing module, or a missing fixture named by
+an include macro or a literal spec path. Fixture paths also have selection
+rules for tests that construct file names at run time.
 Run the affected tests only after the selector succeeds. CI always runs the fast
 checks for evaluation errors, trace values, state counts and repeated effects.
 The nightly workflow runs all 18 shards and the TLC differential campaigns.
@@ -363,6 +373,11 @@ At those times the label also selects the full soundness audit. Changing labels
 alone does not start or cancel checks. To run now, use a manual run.
 Standard builds use 16 cores.
 Host tests, cache eviction and individual audit shards use 8 cores.
+
+The macOS test jobs use GitHub's `macos-15` runners by default. To use a
+self-hosted Apple silicon runner, set the repository variable
+`MACOS_SELF_HOSTED_CI` to `true` and select the owner-only runner option above.
+The runner must have the labels `self-hosted`, `macOS` and `ARM64`.
 
 To enforce CI before merging, add `ci-required` as a required status check in
 the GitHub ruleset for `master`. Enable the merge queue in the ruleset to run
@@ -448,8 +463,8 @@ set -e
 inputs=_scratch/release-inputs
 mkdir -p "$inputs/fuzz"
 cargo xtask release-evidence "$inputs" --run tlc-suite
-for family in random override symmetry hostile-text multiplicity runtime-set-tuple \
-  lazy-function infinite-compare subseq temporal tlcget-key runtime-class-set \
+for family in random override module-overrides symmetry hostile-text multiplicity runtime-set-tuple \
+  lazy-function infinite-compare subseq temporal tlcget-key set-quantifier runtime-class-set \
   continued-deadlock community-io statement-cache mixed-failures simulation-order
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
@@ -468,6 +483,12 @@ cargo xtask verify release-record generate --version 0.5.0 --commit "$(git rev-p
 cargo xtask verify release-record verify release-record.json --version 0.5.0 \
   --commit "$(git rev-parse HEAD)" --previous-commit "$previous_sha" --archives-dir dist
 ```
+
+To repeat a fuzz campaign, add `--seed` to its capture command, for example
+`cargo xtask release-evidence "$inputs/fuzz" --run temporal --seed 1797294272814469051`.
+Use a fresh output directory. Only fuzz templates accept a seed. Without it,
+`fuzz diff` chooses a seed as usual. The saved campaign includes the seed in both cases.
+The collector also accepts older campaigns that have no seed.
 
 The collector checks the exact test list of each audit shard. It builds the previous
 stable release and candidate from Git archives and runs every exhaustive Examples model

@@ -8,7 +8,11 @@
 //!
 //! The front end is `warpspec-syntax`, which parses and checks the spec as SANY does and
 //! lowers each module to the expression tree evaluated here. See `stage.rs` for values, `act.rs` for successor enumeration,
-//! `ty.rs` for types and layout, `plan.rs` for shared planning, and `emit.rs` for generated Rust
+//! `ty.rs` for types and layout, `plan.rs` for shared planning, and `direct_lir.rs` for the lowering
+//! to `warpspec-lir`, whose `rust_emit` writes the generated Rust
+
+// normalization flags and cached hashes never change structural equality, ordering or hashing
+#![allow(clippy::mutable_key_type)]
 
 mod act;
 mod alias;
@@ -21,9 +25,8 @@ mod cfg;
 mod compile;
 mod const_eval;
 pub use const_eval::{FinalizerWrites, StartupFiles};
-mod cv;
+mod ctx;
 pub mod direct_lir;
-mod emit;
 mod explain;
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
@@ -36,6 +39,7 @@ mod liveness;
 mod locate;
 mod meta;
 mod model;
+pub mod pipeline;
 mod plan;
 mod possible;
 mod postcondition;
@@ -49,6 +53,7 @@ mod sym;
 mod tests;
 mod text;
 mod ty;
+mod univ;
 mod view;
 
 pub(crate) use frontend::{Front, OptionScope, front, postcondition_scope, spec_library};
@@ -67,11 +72,11 @@ use startup::{JvmProfileArg, parse_workers};
 
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::CV;
 use stage::{Cx, Env, Gen, V};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use ty::Layout;
+use univ::Value;
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::pinst;
@@ -164,7 +169,7 @@ pub(crate) struct Args {
     #[arg(long = "max-temps", value_name = "N", default_value_t)]
     pub(crate) limits: stage::StageLimits,
     /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
-    #[arg(long, default_value_t = cv::DEFAULT_MAX_SET_SIZE, value_name = "N")]
+    #[arg(long, default_value_t = univ::DEFAULT_MAX_SET_SIZE, value_name = "N")]
     pub(crate) max_set_size: u64,
     /// Keep every state Init emits, in Init's order: a state two branches emit twice, and each
     /// state of a VIEW, as TLC's simulator checks each emission's invariants and picks a
@@ -286,8 +291,8 @@ pub(crate) struct Args {
     /// over the size limit (see `run`)
     #[arg(skip)]
     pub(crate) member_loops: bool,
-    /// Inferred universes, by tag, held to the integer room Init gives them (see `cv::IntRoom`
-    /// and `stage::PAST_ROOM`); set by `generate_rounds`
+    /// Inferred universes, by tag, held to the integer room Init gives them (see `univ::IntRoom`
+    /// and `ctx::Feedback::past_room`); set by `generate_rounds`
     #[arg(skip)]
     pub(crate) held_rooms: BTreeSet<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
@@ -583,13 +588,13 @@ pub(crate) fn too_big(m: &Module) -> Option<i64> {
 
 /// The error enumerating Init gave: TLC's evaluation error when it is one TLC raises too,
 /// otherwise what the generator could not lower, under `context`
-pub(crate) fn init_failed(context: &str, m: cv::Fault) -> color_eyre::Report {
+pub(crate) fn init_failed(context: &str, m: univ::Fault) -> color_eyre::Report {
     if stage::is_int_error(&m)
         && let Some(error) = IntError::parse(m.message())
     {
         return Rejected::InitInteger(error).into();
     }
-    match crate::cv::eval_message(&m) {
+    match crate::univ::eval_message(&m) {
         Some(why) => init_eval_error(why),
         None => eyre!("{context}{m}"),
     }
@@ -641,7 +646,7 @@ pub(crate) fn init_invariants_may_fail(
             ..Default::default()
         };
         let (held, used) = g.pure_probe(|g| g.ev(&mut cx, env, p));
-        used || !cx.checks.is_empty() || !matches!(held, Ok(V::C(CV::Bool(true))))
+        used || !cx.checks.is_empty() || !matches!(held, Ok(V::C(Value::Bool(true))))
     })
 }
 
@@ -671,6 +676,7 @@ pub fn config_error(message: impl Into<String>) -> color_eyre::Report {
 /// `--eval-alias`: each step of the trace states in `input` printed through the cfg's ALIAS,
 /// written to `args.out`
 fn eval_alias(
+    session: &crate::ctx::GenSession,
     args: &Args,
     input: &Path,
     replay: Option<(
@@ -695,12 +701,12 @@ fn eval_alias(
         tables,
         java_methods,
         skipped_defs,
-        name_order: _name_order,
         ..
-    } = front(args)?;
-    let builtins = const_eval::EffectBuiltins::new(
+    } = front(session, args)?;
+    let builtins = const_eval::EffectBuiltins::for_session(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
+        session,
     );
     let mut g = new_gen(
         &modules,
@@ -753,6 +759,12 @@ fn eval_alias(
         &req,
         const_eval::ReplayPurpose::Evaluate,
     )?;
+    let mut io = g.builtins.take_io();
+    if let Some((_, pending)) = &replay {
+        pending.overlay(&mut io);
+    }
+    let prior = io.writes.len();
+    g.builtins.replace_io(io);
     // the states list every set, so the ALIAS reads each variable as the model read it
     alias::hold_stored_sets(&g, &req)?;
     // TLC's -view prints each state through the cfg's VIEW instead
@@ -795,12 +807,12 @@ fn eval_alias(
                 .ok_or(eyre!("{v} is not given as TLA+ text"))?;
             vals.push((
                 v.clone(),
-                alias::parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
+                alias::parse_value(&g.order, text, &models).map_err(|m| eyre!("{v}: {m}"))?,
             ));
         }
         states.push(vals);
     }
-    let map = |i: usize| -> Result<BTreeMap<String, CV>> {
+    let map = |i: usize| -> Result<BTreeMap<String, Value>> {
         Ok(states
             .get(i)
             .ok_or(eyre!("no state {i}"))?
@@ -809,7 +821,10 @@ fn eval_alias(
             .collect())
     };
     // each state as Trace holds it, made once for every step that reads it
-    let records: std::rc::Rc<[CV]> = states.iter().map(|s| CV::rec(s.clone())).collect();
+    let records: std::rc::Rc<[Value]> = states
+        .iter()
+        .map(|s| g.order.try_record(s.clone()).map_err(|m| eyre!(m)))
+        .collect::<Result<_>>()?;
     let purpose = match through {
         Through::View(_) => const_eval::TracePurpose::View,
         Through::Alias(_) => const_eval::TracePurpose::Alias {
@@ -854,15 +869,12 @@ fn eval_alias(
     }
     let io = g.builtins.take_io();
     if let Some((replay, pending)) = replay {
-        for _ in &io.writes {
-            let _ = replay
-                .emit(warpspec_abi::effect_gate::ExternalEffect::FILE_WRITE)
-                .map_err(|e| {
-                    crate::meta::withheld();
-                    eyre!(e)
-                })?;
+        for write in io.writes.into_iter().skip(prior) {
+            let ticket = replay
+                .authorize_write()
+                .inspect_err(|_| session.meta.withheld())?;
+            pending.push(ticket, write);
         }
-        pending.0.extend(io.writes);
     }
     std::fs::write(
         &args.out,
@@ -1103,8 +1115,22 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
+#[derive(Debug)]
+struct InitEncoding(String);
+
+impl std::fmt::Display for InitEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InitEncoding {}
+
 /// Converts a generator error into the typed failure and optional hint written into `GenMeta`
 fn to_failure(e: &color_eyre::Report) -> (GenFailure, Option<GenHint>) {
+    if let Some(init) = e.downcast_ref::<InitEncoding>() {
+        return (GenFailure::InitEncoding(init.0.clone()), None);
+    }
     if e.downcast_ref::<postcondition::DrawReplayError>().is_some() {
         return (GenFailure::DrawReplay(format!("{e:#}")), None);
     }
@@ -1138,21 +1164,9 @@ pub enum Finalizer<'a> {
     ),
     /// Evaluation after the search and trace
     Post(
-        &'a mut warpspec_abi::effect_gate::PostconditionRun,
+        &'a mut Option<warpspec_abi::effect_gate::PostconditionRun>,
         &'a mut FinalizerWrites,
-        &'a [PriorWrite<'a>],
     ),
-}
-
-/// A state write visible to postconditions before publication
-#[derive(Debug)]
-pub struct PriorWrite<'a> {
-    /// Resolved destination
-    pub path: &'a Path,
-    /// Bytes in evaluation order
-    pub data: &'a [u8],
-    /// CSV appends while JSON and CBOR replace the file
-    pub append: bool,
 }
 
 /// Runs a finalizer under the gate that owns this check
@@ -1176,7 +1190,7 @@ where
             return RunOutput {
                 exit_code: if e.use_stderr() { Some(1) } else { None },
                 meta: warpspec_trace::gen_meta::GenMeta {
-                    finished: true,
+                    finished: false,
                     failure: e.use_stderr().then(|| GenFailure::Other(msg.clone())),
                     generator_id: meta::identity(),
                     ..warpspec_trace::gen_meta::GenMeta::started()
@@ -1190,8 +1204,11 @@ where
             .name("warpspec-gen".into())
             .stack_size(GEN_STACK)
             .spawn_scoped(scope, move || {
-                meta::enter_in_process();
-                let out = dispatch_on_worker(args, post);
+                let session = ctx::GenSession {
+                    meta: std::rc::Rc::new(meta::MetaSink::in_process()),
+                    ..Default::default()
+                };
+                let out = dispatch_on_worker(&session, args, post);
                 let (exit_code, failure, err_line) = match &out {
                     Ok(()) => (None, None, None),
                     Err(e) => {
@@ -1203,7 +1220,7 @@ where
                         )
                     }
                 };
-                let (meta, mut stderr) = meta::leave_in_process(failure);
+                let (meta, mut stderr) = session.meta.finish(failure);
                 if let Some(line) = err_line {
                     stderr.push_str(&line);
                 }
@@ -1239,7 +1256,7 @@ where
                 RunOutput {
                     exit_code: Some(1),
                     meta: warpspec_trace::gen_meta::GenMeta {
-                        finished: true,
+                        finished: false,
                         failure: Some(GenFailure::Other(msg.clone())),
                         generator_id: meta::identity(),
                         ..warpspec_trace::gen_meta::GenMeta::started()
@@ -1281,10 +1298,12 @@ where
         .name("warpspec-gen".into())
         .stack_size(GEN_STACK)
         .spawn(move || {
-            meta::enter_cli(meta_out);
-            let out = dispatch_on_worker(args, None);
+            let session = ctx::GenSession::default();
+            let out = dispatch_on_worker(&session, args, None);
             let failure = out.as_ref().err().map(to_failure);
-            let finish = meta::leave_cli(failure);
+            let finish = meta_out.map_or(Ok(()), |path| {
+                meta::write(&path, &session.meta.finish(failure).0)
+            });
             (out, finish)
         }) {
         Ok(w) => w,
@@ -1314,7 +1333,11 @@ where
 }
 
 /// Checks the command line's outputs, then dispatches on the current `GEN_STACK` worker thread
-fn dispatch_on_worker(mut args: Args, post: Option<Finalizer<'_>>) -> Result<()> {
+fn dispatch_on_worker(
+    session: &crate::ctx::GenSession,
+    mut args: Args,
+    post: Option<Finalizer<'_>>,
+) -> Result<()> {
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
@@ -1322,16 +1345,19 @@ fn dispatch_on_worker(mut args: Args, post: Option<Finalizer<'_>>) -> Result<()>
     // the same check for a generation and each evaluation after the check, so none of them
     // writes over what it reads, its --io-replay record or imported modules included
     refuse_shared_outputs(&args)?;
+    session.generation.replace(const_eval::Generation::new(
+        args.no_effects || post.is_some(),
+    ));
     if let Some(input) = &args.explain_error {
-        return explain::explain_error(&args, input);
+        return explain::explain_error(session, &args, input);
     }
     if let Some(input) = &args.eval_postcondition {
         let post = match post {
-            Some(Finalizer::Post(run, writes, prior)) => Some((run, writes, prior)),
+            Some(Finalizer::Post(run, writes)) => Some((run, writes)),
             None => None,
             _ => bail!("expected postcondition authority"),
         };
-        return postcondition::evaluate(&args, input, post);
+        return postcondition::evaluate(session, &args, input, post);
     }
     if let Some(input) = &args.eval_alias {
         let replay = match post {
@@ -1339,7 +1365,7 @@ fn dispatch_on_worker(mut args: Args, post: Option<Finalizer<'_>>) -> Result<()>
             None => None,
             _ => bail!("expected replay authority"),
         };
-        return eval_alias(&args, input, replay);
+        return eval_alias(session, &args, input, replay);
     }
     let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused
@@ -1348,7 +1374,7 @@ fn dispatch_on_worker(mut args: Args, post: Option<Finalizer<'_>>) -> Result<()>
             "--gpu-eligibility lists one backend's blockers; pass one of --emit-msl, --emit-cuda and --emit-lir"
         );
     }
-    run(&args)
+    run(session, &args)
 }
 
 /// Parses `--emit-lir`'s path, which must end in .lir: the JIT finds the IR by swapping the
@@ -1394,35 +1420,35 @@ fn lowerings(args: &Args) -> Vec<(Target, &PathBuf)> {
 
 /// A dry run must disclose skipped effects even on refusal. A real run only
 /// commits effects already flushed before the failure
-fn report_unsettled(args: &Args, io: &const_eval::Io) {
+fn report_unsettled(session: &ctx::GenSession, args: &Args, io: &const_eval::Io) {
     if args.no_effects {
-        report_effects(Some(io));
+        report_effects(&session.meta, Some(io));
     } else {
-        meta::effects(&io.applied_effects());
+        session.meta.effects(&io.applied_effects());
     }
 }
 
-fn run(args: &Args) -> Result<()> {
+fn run(session: &ctx::GenSession, args: &Args) -> Result<()> {
     let lowerings = lowerings(args);
-    let (model, report, src) = generate_nullable(args).map_err(|e| {
+    let (model, report, src) = generate_nullable(session, args).map_err(|e| {
         // TLC printed and wrote what the constants did before the ASSUME that failed
-        let io = const_eval::failed_io();
+        let io = session.failed_io.take();
         // an unsupported generation can still hand off to the interpreter
         let settled = e.downcast_ref::<Rejected>().is_some();
         if settled && let Some(io) = &io {
             if !args.no_effects {
                 for line in &io.printed {
-                    meta::print(line);
+                    session.meta.print(line);
                 }
             }
             if let Err(w) = perform_effects(args, io) {
-                meta::note(format!("{w}"));
+                session.meta.note(format!("{w}"));
             }
         }
         if !settled && let Some(io) = &io {
-            report_unsettled(args, io);
+            report_unsettled(session, args, io);
         } else {
-            report_effects(io.as_ref());
+            report_effects(&session.meta, io.as_ref());
         }
         // a refusal of an operator TLC evaluates for each state says where the spec calls it;
         // preserve typed error wrappers such as `OverLimit`
@@ -1443,7 +1469,7 @@ fn run(args: &Args) -> Result<()> {
         e
     })?;
     // only a process can have published anything if a lowering fails
-    report_unsettled(args, &report.io);
+    report_unsettled(session, args, &report.io);
     let limits = args.code_limits();
     if limits.classify(src.len()) == CodeSize::TooLarge
         && let Some(limit) = limits.hard
@@ -1457,8 +1483,8 @@ fn run(args: &Args) -> Result<()> {
     std::fs::write(&args.out, &src)?;
     // how the written model reads its variables' sets, which the evaluations after the check
     // read a printed state through
-    meta::stored_sets(&model.stored_sets);
-    meta::runner(&model);
+    session.meta.stored_sets(&model.stored_sets);
+    session.meta.runner(&model);
     let spec_src = locate::Source::read(&args.spec);
     let name = args
         .out
@@ -1553,7 +1579,7 @@ fn run(args: &Args) -> Result<()> {
         None => {
             for (target, bs) in &refused {
                 for b in bs {
-                    meta::note(format!(
+                    session.meta.note(format!(
                         "the {} backend cannot check this model: {b}; {}",
                         target.backend(),
                         b.hint
@@ -1564,7 +1590,7 @@ fn run(args: &Args) -> Result<()> {
     }
     // each overflow site a slot's `build` may leave in t[0], which a run that stops on an
     // overflow reports and `warpspec check` reads to widen the encoding
-    meta::sites(
+    session.meta.sites(
         model
             .sites
             .iter()
@@ -1577,7 +1603,7 @@ fn run(args: &Args) -> Result<()> {
             })
             .collect(),
     );
-    meta::summary(
+    session.meta.summary(
         &args.out,
         Summary {
             words: model.layout.words as u64,
@@ -1588,25 +1614,25 @@ fn run(args: &Args) -> Result<()> {
         },
     );
     if model.no_next_action {
-        meta::no_next_action();
+        session.meta.no_next_action();
     }
     for n in &report.notes {
-        meta::note(n.clone());
+        session.meta.note(n.clone());
     }
     if let Some(u) = &model.live.under_symmetry {
-        meta::symmetry_liveness(u);
+        session.meta.symmetry_liveness(u);
     }
     // report even a partial write as irreversible if applying startup fails
     if !args.no_effects {
-        report_effects(Some(&report.io));
+        report_effects(&session.meta, Some(&report.io));
     }
     perform_effects(args, &report.io)?;
     if !args.no_effects {
         for line in &report.io.printed {
-            meta::print(line);
+            session.meta.print(line);
         }
     }
-    meta::actions(&report.actions);
+    session.meta.actions(&report.actions);
     Ok(())
 }
 

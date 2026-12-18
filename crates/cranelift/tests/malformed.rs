@@ -2,17 +2,21 @@
 //! code that reads or writes the wrong memory, or a panic in the compiler: references whose
 //! type differs from the parameter or local they bind, a value for a `&mut` parameter, a
 //! bare `return` from a function with a value, undeclared parameter locals and slot functions
-//! of the wrong signature
+//! of the wrong signature. The verifier refuses what it can tell is malformed before Cranelift
+//! sees it, and Cranelift what it alone knows, such as its entry points' signatures
 
-use warpspec_cranelift::{CompiledModel, Error, TracedModel, compile_functions};
+use std::fmt;
+
+use warpspec_cranelift::{CompiledModel, TracedModel, compile_functions};
 use warpspec_lir::ir::{Arg, Expr, ExprKind, Func, Int, Local, Module, Stmt, Ty};
+use warpspec_lir::{VerifiedModule, VerifyError, verify, verify_probe};
 
 use warpspec_lir::{
     build::{ModuleBuilder, StagedArg as A, StagedVal as V},
     ir::Pass,
 };
 fn with_hash(width: u64) -> Module {
-    let mut m = warpspec_gen::fixtures::width(1);
+    let mut m = warpspec_gen::fixtures::width(1).into_module();
     let mut b = ModuleBuilder::new();
     let u = Ty::Int(Int::U64);
     b.func("fingerprint_hi", u.clone(), false, |f| {
@@ -71,17 +75,46 @@ fn u64_array(n: u64) -> Ty {
     Ty::Array(Box::new(Ty::Int(Int::U64)), n)
 }
 
-/// The error compiling `m`'s test functions, which must fail
-fn refused(m: &Module) -> Error {
-    match compile_functions(m, &NAMES) {
-        Ok(_) => panic!("compiled malformed IR"),
-        Err(e) => e,
+/// Why a malformed module never runs, and which item of it is at fault
+#[derive(Debug)]
+struct Refusal {
+    item: String,
+    reason: String,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.item, self.reason)
     }
+}
+
+/// The verifier's refusal of `m`, or, for a module that verifies, Cranelift's of `compile`
+fn refusal<T>(
+    m: Module,
+    compile: impl FnOnce(&VerifiedModule) -> Result<T, warpspec_cranelift::Error>,
+) -> Refusal {
+    match verify(m) {
+        Err(VerifyError::Malformed { item, reason }) => Refusal { item, reason },
+        Err(e) => panic!("refused as no malformed module: {e}"),
+        Ok(v) => match compile(&v) {
+            Ok(_) => panic!("compiled malformed IR"),
+            Err(e) => Refusal {
+                item: e.item,
+                reason: e.reason,
+            },
+        },
+    }
+}
+
+/// Why `m`'s test functions never compile
+fn refused(m: &Module) -> Refusal {
+    refusal(m.clone(), |v| compile_functions(v, &NAMES))
 }
 
 #[test]
 fn well_formed_functions_compile_and_run() {
-    let jit = compile_functions(&model(), &NAMES).unwrap_or_else(|e| panic!("{e}"));
+    let m = verify_probe(model()).expect("a well-formed module");
+    let jit = compile_functions(&m, &NAMES).unwrap_or_else(|e| panic!("{e}"));
     let call = |name| {
         let ptr = jit.ptr(name).expect("compiled");
         // SAFETY: each takes one u64 and returns one, and `jit` outlives the call
@@ -95,12 +128,20 @@ fn well_formed_functions_compile_and_run() {
 
 #[test]
 fn reference_argument_of_another_type_is_refused() {
+    // g reads its parameter as a 4-word array while call_ref passes a 2-word one, which the
+    // builder never writes, so the 4-word g comes from a builder of its own
+    let mut b = ModuleBuilder::new();
+    b.func("g", Ty::Int(Int::U64), false, |f| {
+        let a = f.param("a", u64_array(4), Pass::Ref)?;
+        f.body().ret(a.get().index(V::u64(0))?)
+    })
+    .unwrap();
+    let wide = b.finish().unwrap().funcs.remove(0);
     let mut m = model();
-    // g reads its parameter as a 4-word array while call_ref passes a 2-word one
-    func_mut(&mut m, "g").locals[0].ty = u64_array(4);
+    *func_mut(&mut m, "g") = wide;
     let e = refused(&m);
     assert_eq!(e.item, "call_ref");
-    assert!(e.reason.contains("a reference to a"), "{e}");
+    assert!(e.reason.contains("an argument of g"), "{e}");
 }
 
 #[test]
@@ -139,7 +180,7 @@ fn let_ref_of_another_type_is_refused() {
     f.locals[2].ty = u64_array(3);
     let e = refused(&m);
     assert_eq!(e.item, "let_ref");
-    assert!(e.reason.contains("a reference r"), "{e}");
+    assert!(e.reason.contains("a reference's place"), "{e}");
 }
 
 #[test]
@@ -152,17 +193,14 @@ fn bare_return_from_a_valued_function_is_refused() {
     *v = None;
     let e = refused(&m);
     assert_eq!(e.item, "ret");
-    assert!(e.reason.contains("a return without"), "{e}");
+    assert!(e.reason.contains("a bare return"), "{e}");
 }
 
 #[test]
 fn undeclared_entry_point_parameter_is_refused() {
     let mut m = model();
     func_mut(&mut m, "fingerprint").params[0].local = Local(99);
-    let e = match CompiledModel::compile(&m) {
-        Ok(_) => panic!("compiled malformed IR"),
-        Err(e) => e,
-    };
+    let e = refusal(m, CompiledModel::compile);
     assert_eq!(e.item, "fingerprint");
 }
 
@@ -171,32 +209,28 @@ fn undeclared_entry_point_parameter_is_refused() {
 #[test]
 fn second_hash_of_another_state_width_is_refused() {
     let wide = with_hash(2);
-    let e = match CompiledModel::compile(&wide) {
-        Ok(_) => panic!("compiled a fingerprint_hi that reads past the state"),
-        Err(e) => e,
-    };
+    let e = refusal(wide, CompiledModel::compile);
     assert_eq!(e.item, "fingerprint_hi");
     assert!(e.reason.contains("fn(&State) -> U64"), "{e}");
 
-    let jit = CompiledModel::compile(&with_hash(1)).unwrap_or_else(|e| panic!("{e}"));
+    let one = verify(with_hash(1)).expect("a well-formed module");
+    let jit = CompiledModel::compile(&one).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.fingerprint_hi(&[5]), Some(12));
 }
 
 fn traced_model() -> Module {
-    warpspec_gen::fixtures::module("trace_hanoi")
+    warpspec_gen::fixtures::module("trace_hanoi").into_module()
 }
 
-fn traced_refused(m: &Module) -> Error {
-    match TracedModel::compile(m) {
-        Ok(_) => panic!("compiled malformed IR"),
-        Err(e) => e,
-    }
+fn traced_refused(m: &Module) -> Refusal {
+    refusal(m.clone(), TracedModel::compile)
 }
 
 #[test]
 fn enabled_of_another_state_width_is_refused() {
     let m = traced_model();
-    TracedModel::compile(&m).unwrap_or_else(|e| panic!("{e}"));
+    TracedModel::compile(&verify(m.clone()).expect("a well-formed module"))
+        .unwrap_or_else(|e| panic!("{e}"));
     let mut wide = m.clone();
     let words = wide.meta.words;
     let f = func_mut(&mut wide, "enabled");

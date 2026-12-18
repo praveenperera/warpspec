@@ -9,7 +9,12 @@ use std::process::Command;
 use warpspec_gen::fixtures::{gpu, gpu_probe, module, probe};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::Pruned;
-use warpspec_lir::{Dialect, emit};
+use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
+
+/// `m` as the GPU emitters take it
+fn on_gpu<P: Purpose>(m: &Verified<P>) -> Result<GpuModule<P>, String> {
+    GpuModule::try_from(m.clone()).map_err(|b| b.to_string())
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -29,7 +34,7 @@ fn every_model_lowers_to_both_dialects() {
     assert!(names.len() >= 30, "{names:?}");
     let mut failed = Vec::new();
     for name in &names {
-        let res = Ok::<_, String>(probe(name)).and_then(|m| {
+        let res = on_gpu(&probe(name)).and_then(|m| {
             for d in [Dialect::Msl, Dialect::Cuda] {
                 let code = emit(&m, d).map_err(|b| b.to_string())?;
                 if !code.contains("fingerprint(") {
@@ -69,7 +74,7 @@ fn gpu_kernels_leave_out_the_high_fingerprint_hash() {
     let m = probe("ewd998_n3");
     assert!(m.func("fingerprint_hi").is_some());
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let code = emit(&m, d).expect("emits");
+        let code = emit(&on_gpu(&m).unwrap(), d).expect("emits");
         assert!(code.contains("fingerprint("), "{d:?}: no fingerprint");
         assert!(
             !code.contains("fingerprint_hi"),
@@ -128,7 +133,7 @@ fn pruned_state_checks_lower_for_the_gpu() {
 #[cfg(unix)]
 fn host_search(name: &str) -> String {
     let m = probe(name);
-    let msl = emit(&m, Dialect::Msl).expect("emits MSL");
+    let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("emits MSL");
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let words = m.meta.words;
     let init: Vec<String> = m.meta.init.iter().map(|w| format!("{w}ull")).collect();
@@ -210,14 +215,21 @@ fn every_model_round_trips_through_the_wire_format() {
         .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
         .collect();
     names.sort();
-    let (mut read, mut live, mut pruned) = (0, 0, 0);
+    let (mut read, mut live, mut pruned, mut refused) = (0, 0, 0, 0);
     let mut failed = Vec::new();
     for name in &names {
         let src = model(name);
-        for m in [probe(name), module(name)] {
+        for m in [probe(name), module(name).into()] {
             let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
+            // a reader takes a verdict module, so a probe that left out its pruned checks
+            // never reads back
+            let dropped = m.meta.pruned_checks && !m.meta.pruned_lowered;
             match warpspec_lir::wire::from_str(&text, &src) {
-                Ok(back) if back == m => {
+                Err(_) if dropped => refused += 1,
+                Ok(_) if dropped => {
+                    failed.push(format!("{name}: reads back without its pruned checks"))
+                }
+                Ok(back) if back.module() == m.module() => {
                     read += 1;
                     live += usize::from(matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_)));
                     pruned += usize::from(matches!(m.pruned_trace, Some(Ok(_))));
@@ -229,6 +241,7 @@ fn every_model_round_trips_through_the_wire_format() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(read >= 40, "only {read} lowerings");
+    assert!(refused >= 1, "no probe left out its pruned checks");
     assert!(live >= 10, "only {live} lowerings with liveness atoms");
     assert!(
         pruned >= 4,
@@ -251,8 +264,8 @@ fn every_model_round_trips_through_the_wire_format() {
 #[test]
 fn membership_guards_lower_to_cuda_and_msl_and_interp_matches_tlc() {
     let m = module("membership_guards");
-    let cuda = emit(&m, Dialect::Cuda).expect("membership_guards emits CUDA");
-    let msl = emit(&m, Dialect::Msl).expect("membership_guards emits MSL");
+    let cuda = emit(&on_gpu(&m).unwrap(), Dialect::Cuda).expect("membership_guards emits CUDA");
+    let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("membership_guards emits MSL");
     assert!(cuda.contains("invariants_hold"), "{cuda}");
     assert!(msl.contains("invariants_hold"), "{msl}");
 
@@ -280,8 +293,8 @@ fn membership_guards_lower_to_cuda_and_msl_and_interp_matches_tlc() {
 #[test]
 fn normalized_fn_lowers_to_cuda_and_msl_and_interp_matches_tlc() {
     let m = module("normalized_fn");
-    let cuda = emit(&m, Dialect::Cuda).expect("normalized_fn emits CUDA");
-    let msl = emit(&m, Dialect::Msl).expect("normalized_fn emits MSL");
+    let cuda = emit(&on_gpu(&m).unwrap(), Dialect::Cuda).expect("normalized_fn emits CUDA");
+    let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("normalized_fn emits MSL");
     assert!(cuda.contains("invariants_hold"), "{cuda}");
     assert!(msl.contains("invariants_hold"), "{msl}");
 

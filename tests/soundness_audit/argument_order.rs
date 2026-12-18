@@ -12,20 +12,22 @@ use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
 #[test]
 fn every_eager_operand_is_evaluated_before_tlc_checks_its_kind() {
     let init = [json!({"x": 0})];
-    // the compiled tiers refuse each of these, which tier 0 then checks on every run
+    // the compiled sequence operators evaluate the later Assert before the type check
+    let assert = Tlc::Successor(14, "assert", &init);
+    for spec in ["ArgOrderAppend", "ArgOrderSubSeq"] {
+        assert_every_run(spec, &[], &Expect::everywhere(assert));
+        assert_promoted(spec, &assert);
+    }
     let tier0 = |want| Expect {
         tier0: want,
         compiled: Tlc::Refused,
         compact: Tlc::Refused,
     };
-    let assert = Tlc::Successor(14, "assert", &init);
     let raised = Tlc::Successor(75, "next_evaluation", &init);
     let module = Tlc::Successor(255, "next_evaluation", &init);
     for (spec, want) in [
         ("ArgOrderPlus", assert),
         ("ArgOrderMinus", assert),
-        ("ArgOrderAppend", assert),
-        ("ArgOrderSubSeq", assert),
         ("ArgOrderEquiv", assert),
         ("ArgOrderCastPlus", raised),
         ("ArgOrderCastLt", module),

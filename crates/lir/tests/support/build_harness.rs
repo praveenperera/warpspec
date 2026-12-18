@@ -6,7 +6,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use warpspec_lir::{Dialect, emit};
+use warpspec_lir::ir::Module;
+use warpspec_lir::{Dialect, GpuModule, Probe, ProbeModule, emit, verify_probe};
+
+/// `m` verified as a probe, which every emitter takes
+pub fn probe(m: &Module) -> ProbeModule {
+    verify_probe(m.clone()).expect("a well-typed module")
+}
+
+/// `m` verified for the C-family emitters
+pub fn gpu(m: &Module) -> GpuModule<Probe> {
+    GpuModule::try_from(probe(m)).expect("a module the GPU runs")
+}
 
 pub fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("build-api-{name}"));
@@ -55,8 +66,8 @@ pub fn compile_and_run_rust(src_path: &Path, exe_path: &Path) -> String {
 
 #[cfg(unix)]
 /// Emits a model with the host definitions for its target dialect
-pub fn host_source(m: &warpspec_lir::ir::Module, d: Dialect) -> String {
-    let code = emit(m, d).expect("emit C-family");
+pub fn host_source(m: &Module, d: Dialect) -> String {
+    let code = emit(&gpu(m), d).expect("emit C-family");
     let lir_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let host_dir = lir_dir.join("tests/host");
     let head = match d {

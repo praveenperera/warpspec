@@ -684,10 +684,35 @@ fn a_prime_in_init_fails_where_tlc_reaches_it() {
 fn tlcget_action_at_startup_is_the_unnamed_action() {
     let tla = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nCONSTANT C\nR == TLCGet(\"action\")\nASSUME TLCGet(\"action\") = [name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]]\nInit == x = 0\nNext == x' = x\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCONSTANT C <- R\n";
+    let printed = r#"---- MODULE M ----
+EXTENDS TLC
+VARIABLE x
+Prior == <<"location", "beginColumn", "endColumn">>
+ASSUME PrintT(ToString(TLCGet("action"))) /\ PrintT(TLCGet("action"))
+Init == x = 1
+Next == x' = x
+===="#;
     for b in BACKENDS {
         for (at, r) in check_modes(tla, cfg, &[], b) {
             assert_ok(r, 1, 2, &at);
         }
+        let (code, v) = check(printed, "INIT Init\nNEXT Next\n", None, b);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!([
+                r#""[name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]]""#,
+                "[ location |->",
+                "      [ beginColumn |-> 0,",
+                "        endColumn |-> 0,",
+                "        beginLine |-> 0,",
+                "        endLine |-> 0,",
+                "        module |-> \"--TLA+ BUILTINS--\" ],",
+                "  name |-> \"UnnamedAction\" ]",
+            ]),
+            "{b}: {v}"
+        );
     }
 }
 

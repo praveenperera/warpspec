@@ -6,11 +6,13 @@
 
 - More models run on the Cranelift JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`. The JIT can compile large helpers as separate functions instead of copying them into each caller.
 - Compiled checks can loop over packed functions with fixed domains and reduce more states under `SYMMETRY` when values are interned. Liveness checks on the JIT and GPU can search large integer ranges with variable bounds and stop at the first decisive result or error.
-- The generator now lowers staged expressions directly to typed LIR. It no longer parses generated Rust or scalar expression text. The `.wscode` cache uses stable numeric IDs for imported symbols and checks the symbol table before loading code.
+- The generator now lowers staged expressions directly to typed LIR and emits the rustc runner from the same verified LIR module (sharing the 512-word state limit). It no longer parses generated Rust or scalar expression text. Checkpoints saved by earlier pre-LIR emitters are refused cleanly rather than resumed across different model identities. The `.wscode` cache uses stable numeric IDs for imported symbols and checks the symbol table before loading code.
 - GPU checks reject incomplete initial state records and invalid failure codes. Older models can still omit the order table.
 
 ### Checks and counterexamples
 
+- JSON reports include `error.reason` to identify why a check stopped. JSON trace dumps preserve TLC's field order, including fields from `ALIAS`.
+- Checks detect conflicting output paths, including aliases through symbolic links. A failed check of the output paths prevents pending writes and process launches.
 - Rust and LIR now use the same model plan. All engines apply the same TLC liveness product rules and decode RFC 8949 CBOR in Java order for nested functions and large sets and maps. Checks distinguish quantifier errors, refused probes and stops during initialization from valid results.
 
 - Long interpreter searches now show progress, even with multiple threads or redirected output. On Unix, SIGTERM reports partial counts when possible and exits without a verdict.
@@ -19,12 +21,14 @@
 - CPU, JIT, PTX and Metal checks now use the same rules to recover counterexamples. If a check cannot confirm TLC's trace, it stops without a verdict. A stopped JSON report no longer presents a partial search as a result.
 - With `--continue`, checks now report invariant violations in discovery order and stop at the first deadlock or error in TLC's order. Counts, `ALIAS` traces and `POSTCONDITION` values reflect that point. The JSON field `invariants_before_stop` lists earlier violations.
 - The interpreter replaces a state dump only after a successful write. Simulation checks assumptions and generates traces even when a temporal property simplifies to true.
+- `CounterExample` in a `POSTCONDITION` now includes each action's name and location, and `console |-> FALSE` after an evaluation error, as in TLC. A `POSTCONDITION` after an incomplete `Init` stops the check without a verdict. When the interpreter cannot evaluate a `POSTCONDITION`, it keeps the lines startup printed and reports that postcondition as refused.
+- File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories. Long `Print` and `PrintT` lines wrap at 80 columns in postconditions and at startup on compiled backends, as TLC wraps them.
 
 ### Other fixes and tools
 
 - The generator handles empty sequences and scales its staging limits with the model. Compiled checks now preserve lazy evaluation of functions and filters, handle bags with symmetric keys and report bag arithmetic overflow with TLC's exit code 255.
 - `cargo xtask audit-shards` lets idle workers take tests from busy workers. Release records use schema 2. Differential fuzzing now compares more CPU modes, state counts and counterexamples against TLC.
-
+- The IR optimizer's truth-table pass, which the generator runs on the IR it writes for the Cranelift JIT, no longer clears a memo the size of the function for each table or searches the atom list of each merge it makes one atom at a time, so optimizing a large liveness model takes about 30% fewer CPU cycles.
 ## [0.4.0] - 2026-12-11
 
 warpspec is now in beta. This release supports more TLA+ specs, reduces memory use on large searches, and lets you check GPU compatibility on a machine without a GPU.

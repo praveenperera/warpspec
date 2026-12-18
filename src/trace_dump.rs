@@ -284,7 +284,22 @@ fn counterexample(draft: &Draft, verdict: &Verdict) -> Option<Trace> {
         Verdict::Violated { .. } | Verdict::Deadlock | Verdict::PropertyViolated { .. } => {
             match &draft.lasso_trace {
                 Some(l) => Trace::lasso(l),
-                None => draft.trace.as_ref().and_then(Trace::safety),
+                None => {
+                    let trace = draft.trace.as_ref()?;
+                    // DoInitFunctor prints evalAlias(state) but saves the
+                    // original errState for the counterexample
+                    if draft.simulation.is_none()
+                        && !matches!(verdict, Verdict::Deadlock)
+                        && let [step] = trace.as_array()?.as_slice()
+                        && let Some(raw) = step.get("unaliased")
+                    {
+                        return Some(Trace {
+                            states: vec![state_fields(step, raw)?],
+                            steps: Vec::new(),
+                        });
+                    }
+                    Trace::safety(trace)
+                }
             }
         }
         _ => None,
@@ -297,6 +312,8 @@ fn counterexample(draft: &Draft, verdict: &Verdict) -> Option<Trace> {
 struct State {
     n: u64,
     vars: Vec<(String, String)>,
+    // TLC prints record keys unquoted. Only the structured state preserves their boundaries
+    values: Option<Map<String, Value>>,
 }
 
 /// One step of a trace, between two of its states by index
@@ -467,19 +484,23 @@ impl Trace {
 
 /// A trace state's number, variables and the action that reached it
 fn state(v: &Value) -> Option<(State, StepAction)> {
-    let vars = v
+    let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
+    let call = v.get("call").and_then(Value::as_str);
+    Some((state_fields(v, v)?, StepAction::named(action, call)))
+}
+
+fn state_fields(step: &Value, fields: &Value) -> Option<State> {
+    let vars = fields
         .get("tla")?
         .as_object()?
         .iter()
         .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
         .collect::<Option<_>>()?;
-    let s = State {
-        n: v.get("state")?.as_u64()?,
+    Some(State {
+        n: step.get("state")?.as_u64()?,
         vars,
-    };
-    let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
-    let call = v.get("call").and_then(Value::as_str);
-    Some((s, StepAction::named(action, call)))
+        values: fields.get("vars").and_then(Value::as_object).cloned(),
+    })
 }
 
 /// Where the spec defines an action: its body, as TLC locates a step's action
@@ -740,11 +761,83 @@ pub fn write_all(dumps: &[&Rendered]) -> Vec<Written> {
         .collect()
 }
 
+// only functions on composite or mixed keys need the printed graph. The report
+// represents them as pairs, but TLC uses each key's TLA+ text as a JSON property
+fn contains_pairs(v: &Value) -> bool {
+    match v {
+        Value::Array(xs) => {
+            (!xs.is_empty()
+                && xs
+                    .iter()
+                    .all(|x| x.as_array().is_some_and(|a| a.len() == 2)))
+                || xs.iter().any(contains_pairs)
+        }
+        Value::Object(fs) => fs.values().any(contains_pairs),
+        _ => false,
+    }
+}
+
+// the report can use a string for a set that it could not list. Only a
+// quoted TLA+ string or a model value can be copied as a JSON string
+fn needs_listing(v: &Value) -> bool {
+    match v {
+        Value::Array(xs) => xs.iter().any(needs_listing),
+        Value::Object(fs) => fs.values().any(needs_listing),
+        Value::String(s) => {
+            matches!(s.as_str(), "Nat" | "Int" | "STRING")
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        _ => false,
+    }
+}
+
+fn state_value(text: &str, value: Option<&Value>) -> Result<Value, String> {
+    let Some(value) = value else {
+        if text.contains('[') {
+            return Err("a record in a trace without structured values".into());
+        }
+        return parse_value(text).map(|v| tlc_json(&v));
+    };
+    if !text.contains(":>") || !contains_pairs(value) {
+        if needs_listing(value) {
+            // the report quotes neither model values nor set descriptions in
+            // its string payload. Verify each one against the original value
+            let parsed = parse_with_fields(text, Some(value))?;
+            if tlc_json(&parsed) != *value {
+                return Err("a trace value whose JSON shape differs from its printed value".into());
+            }
+        }
+        return Ok(value.clone());
+    }
+    // a field name can itself contain function or record syntax. Never take
+    // record boundaries from text when the original keys can change its parse
+    fn unquoted_key(v: &Value) -> bool {
+        match v {
+            Value::Array(xs) => xs.iter().any(unquoted_key),
+            Value::Object(fs) => fs
+                .iter()
+                .any(|(k, x)| !warpspec_intern::is_name(k) || unquoted_key(x)),
+            _ => false,
+        }
+    }
+    if unquoted_key(value) {
+        // a quoted string can contain :> inside an ordinary sequence of
+        // pairs. Only use the original object if the entire shape agrees
+        let parsed = parse_with_fields(text, Some(value))?;
+        if tlc_json(&parsed) == *value {
+            return Ok(value.clone());
+        }
+        return Err("a trace value that needs parsing and contains non-identifier keys".into());
+    }
+    parse_value(text).map(|v| tlc_json(&v))
+}
+
 fn to_json(trace: &Trace, info: &SpecInfo) -> Result<Value, String> {
     let record = |s: &State| -> Result<Value, String> {
         let mut out = Map::new();
         for (name, text) in &s.vars {
-            out.insert(name.clone(), tlc_json(&parse_value(text)?));
+            let value = s.values.as_ref().and_then(|vs| vs.get(name));
+            out.insert(name.clone(), state_value(text, value)?);
         }
         Ok(Value::Object(out))
     };
@@ -907,12 +1000,16 @@ fn tlc_json(v: &Tv) -> Value {
 
 /// Reads `text`, a value as TLC prints it
 fn parse_value(text: &str) -> Result<Tv, String> {
+    parse_with_fields(text, None)
+}
+
+fn parse_with_fields(text: &str, known: Option<&Value>) -> Result<Tv, String> {
     let mut p = ValueParser {
         s: text.as_bytes(),
         text,
         i: 0,
     };
-    let v = p.value()?;
+    let v = p.value(known)?;
     p.ws();
     match p.i == p.s.len() {
         true => Ok(v),
@@ -959,13 +1056,13 @@ impl ValueParser<'_> {
     }
 
     /// Values separated by commas up to `close`
-    fn list(&mut self, close: &str) -> Result<Vec<Tv>, String> {
+    fn list(&mut self, close: &str, known: Option<&Value>) -> Result<Vec<Tv>, String> {
         let mut out = Vec::new();
         if self.eat(close) {
             return Ok(out);
         }
         loop {
-            out.push(self.value()?);
+            out.push(self.value(known.and_then(|a| a.get(out.len())))?);
             if self.eat(close) {
                 return Ok(out);
             }
@@ -993,31 +1090,52 @@ impl ValueParser<'_> {
         Ok(if neg { -n } else { n })
     }
 
-    fn value(&mut self) -> Result<Tv, String> {
+    fn value(&mut self, known: Option<&Value>) -> Result<Tv, String> {
         self.ws();
         let Some(&c) = self.s.get(self.i) else {
             return Err(self.fail("a value"));
         };
         if self.eat("<<") {
-            return self.list(">>").map(Tv::Seq);
+            return self.list(">>", known).map(Tv::Seq);
         }
         if self.eat("{") {
-            return self.list("}").map(Tv::Set);
+            return self.list("}", known).map(Tv::Set);
         }
         if self.eat("[") {
             let mut fields = Vec::new();
             loop {
-                self.ws();
-                let name = self.word().to_string();
-                if name.is_empty() {
-                    return Err(self.fail("a field name"));
-                }
+                let name = if let Some(fs) = known.and_then(Value::as_object) {
+                    // a JSON key can itself contain separators, brackets or
+                    // arrows. Advance only over a complete, known field name
+                    let rest = &self.text[self.i..];
+                    let name = fs
+                        .keys()
+                        .filter(|n| {
+                            rest.strip_prefix(n.as_str())
+                                .is_some_and(|s| s.starts_with(" |->"))
+                        })
+                        .max_by_key(|n| n.len())
+                        .ok_or_else(|| self.fail("a known field name"))?;
+                    self.i += name.len();
+                    name.clone()
+                } else {
+                    self.ws();
+                    let name = self.word().to_string();
+                    if name.is_empty() {
+                        return Err(self.fail("a field name"));
+                    }
+                    name
+                };
                 self.expect("|->")?;
-                fields.push((name, self.value()?));
+                let v = self.value(known.and_then(|fs| fs.get(&name)))?;
+                fields.push((name, v));
                 if self.eat("]") {
                     return Ok(Tv::Rec(fields));
                 }
                 self.expect(",")?;
+                if known.is_some() && self.s.get(self.i) == Some(&b' ') {
+                    self.i += 1;
+                }
             }
         }
         if self.eat("(") {
@@ -1025,10 +1143,18 @@ impl ValueParser<'_> {
             loop {
                 self.ws();
                 let start = self.i;
-                let k = self.value()?;
+                let k = self.value(None)?;
                 let text = one_line(&self.text[start..self.i]);
                 self.expect(":>")?;
-                pairs.push((text, k, self.value()?));
+                let range = known.and_then(|v| match v {
+                    Value::Object(fs) => fs.get(match &k {
+                        Tv::Str(s) => s,
+                        _ => &text,
+                    }),
+                    Value::Array(xs) => xs.get(pairs.len())?.get(1),
+                    _ => None,
+                });
+                pairs.push((text, k, self.value(range)?));
                 if self.eat(")") {
                     return Ok(Tv::Fun(pairs));
                 }
@@ -1079,6 +1205,7 @@ impl ValueParser<'_> {
             "" => Err(self.fail("a value")),
             "TRUE" => Ok(Tv::Bool(true)),
             "FALSE" => Ok(Tv::Bool(false)),
+            "Nat" | "Int" | "STRING" => Err(self.fail("a finite set")),
             _ => Ok(Tv::Model(w)),
         }
     }
@@ -1182,6 +1309,51 @@ fn var_name(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_quoted_descriptions_are_strings() {
+        let rec = json!({"a |-> 1, b":"Nat", "":"a b"});
+        assert_eq!(
+            state_value(r#"[a |-> 1, b |-> "Nat",  |-> "a b"]"#, Some(&rec)),
+            Ok(rec)
+        );
+        for s in ["Nat", "Int", "STRING", "Seq({1})", "SUBSET (1..13)"] {
+            let value = json!([s]);
+            assert!(state_value(&format!("<<{s}>>"), Some(&value)).is_err());
+            assert_eq!(state_value(&format!("<<{s:?}>>"), Some(&value)), Ok(value));
+        }
+    }
+
+    #[test]
+    fn function_ranges_and_quoted_arrows_keep_structured_fields() {
+        let function = json!({"0":{"a b":"hello world"}});
+        assert_eq!(
+            state_value(r#"("0" :> [a b |-> "hello world"])"#, Some(&function)),
+            Ok(function)
+        );
+        let record = json!({"a b":[["x :> y",1]]});
+        assert_eq!(
+            state_value(r#"[a b |-> <<<<"x :> y", 1>>>>]"#, Some(&record)),
+            Ok(record)
+        );
+    }
+
+    #[test]
+    fn only_a_function_graph_needs_printed_pair_keys() {
+        let pairs = json!([[[1, 2], -1]]);
+        assert_eq!(
+            state_value("(<<1, 2>> :> -1)", Some(&pairs)),
+            Ok(json!({"<<1, 2>>": -1}))
+        );
+        assert_eq!(
+            state_value("<<<<<<1, 2>>, -1>>>>", Some(&pairs)),
+            Ok(pairs.clone())
+        );
+        let text = "[a |-> 1, b |-> (<<1, 2>> :> -1)]";
+        let ambiguous = json!({"a |-> 1, b": pairs});
+        assert!(state_value(text, Some(&ambiguous)).is_err());
+        assert!(state_value(text, None).is_err());
+    }
 
     #[test]
     fn reads_values_as_tlc_prints_them_into_tlcs_json() {

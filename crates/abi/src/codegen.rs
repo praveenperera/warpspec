@@ -23,10 +23,7 @@ fn rust_site_expr(site: u64) -> (&'static str, u64) {
 }
 
 /// Emits the slot-outcome, overflow-site sentinel, and `FAULT_*` constants for a generated
-/// Rust model (`gen/src/emit.rs`).
-///
-/// The four fault-stage/module lines match the exact layout `host/src/checkpoint.rs` recognizes
-/// for backward-compatible checkpoint `source_hash` stability.
+/// Rust model (`crates/lir/src/rust_emit.rs`)
 pub fn emit_rust_model_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(out, "const BUILT: u32 = {BUILT};")?;
     writeln!(out, "const CONSTRAINED: u32 = {CONSTRAINED};")?;

@@ -2230,12 +2230,24 @@ fn generator_parity_fixtures_match_tlc() {
             models.push((path.clone(), model.clone()));
         }
     }
-    // each check spends most of its time starting up, so they run side by side
+    // bound concurrent subprocesses so wide hosts do not spike memory spawning all 70 at once
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(4)
+        .min(models.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let failures: Vec<String> = std::thread::scope(|scope| {
-        let runs: Vec<_> = models
-            .iter()
-            .map(|(spec, model)| {
-                scope.spawn(move || {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let models = &models;
+            let next = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((spec, model)) = models.get(i) else {
+                        break;
+                    };
                     let cfg = model["path"].as_str().expect("cfg");
                     let out = run(&["check", spec, cfg, "--cpu", "--json"]);
                     let v = json(&out);
@@ -2258,12 +2270,16 @@ fn generator_parity_fixtures_match_tlc() {
                             code == Some(12) && v["violation"]["property"] == inv
                         }
                     };
-                    (!fine).then(|| format!("{cfg}: TLC {result}, warpspec {code:?} {v}"))
-                })
-            })
-            .collect();
-        runs.into_iter()
-            .filter_map(|r| r.join().expect("a check"))
+                    if !fine {
+                        local.push(format!("{cfg}: TLC {result}, warpspec {code:?} {v}"));
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a check"))
             .collect()
     });
     assert!(failures.is_empty(), "{failures:#?}");
@@ -4547,19 +4563,23 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // a layout the trace decoder refuses costs only the GPU trace, so Metal still searches
+    // a layout the single trace decoder refuses stops generation instead of emitting an
+    // untraceable model
     let specs = tempfile::tempdir().expect("temp dir");
     let long = long_seq_spec(specs.path());
     let long = long.to_str().expect("utf-8 temp dir");
-    let v = generate(long, &long.replace(".tla", ".cfg"), &["--emit-msl", msl]);
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-    let m: Value =
-        serde_json::from_str(&std::fs::read_to_string(&meta).expect("metadata")).expect("JSON");
-    assert!(Path::new(msl).exists() && m["layout"].is_null(), "{m}");
-    assert_eq!(
-        m["layout_error"],
-        "variable x: a sequence of up to 65538 elements, past the 65536 a state can hold",
-        "{m}"
+    let out = gen_cmd()
+        .arg(long)
+        .arg(long.replace(".tla", ".cfg"))
+        .arg(dir.path().join("model.rs"))
+        .args(["--emit-msl", msl])
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("a sequence of up to 65538 elements, past the 65536 a state can hold"),
+        "{err}"
     );
 
     // the CUDA lowering holds 128 bits too, so nothing keeps it off cuda-oxide either
@@ -10081,6 +10101,253 @@ fn a_changed_environment_variable_reaches_ioenv_on_the_next_check() {
 }
 
 #[test]
+fn startup_prints_preserve_bag_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("BagPrints.tla");
+    std::fs::write(dir.path().join("BagPrints.cfg"), "INIT Init NEXT Next").unwrap();
+    let compiled_prints = r#"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
+ASSUME PrintT(<<1, 2>> (-) <<1, 1>>)
+ASSUME PrintT([k \in {"b", "a"} |-> 2] (-) [k \in {"a"} |-> 1])
+ASSUME PrintT(<<(1 :> 2) (-) (2 :> 3)>>)
+ASSUME PrintT(BagCardinality((1 :> 2) (-) (1 :> 1)))
+ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
+    let prints = r#"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
+ASSUME PrintT(<<1, 2>> (-) <<1, 1>>)
+ASSUME PrintT([k \in {"b", "a"} |-> 2] (-) [k \in {"a"} |-> 1])
+ASSUME PrintT(DOMAIN ((1 :> 2) (-) (2 :> 3)))
+ASSUME PrintT(<<(1 :> 2) (-) (2 :> 3)>>)
+ASSUME PrintT(BagCardinality((1 :> 2) (-) (1 :> 1)))
+ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
+    let clash = r#"ASSUME PrintT((1 :> 2) (-) ("a" :> 1))"#;
+    for (assumptions, exit, lines, refuses_explicit_compiled) in [
+        (
+            compiled_prints,
+            0,
+            serde_json::json!([
+                "<<2>>",
+                "(2 :> 1)",
+                "[a |-> 1, b |-> 2]",
+                "<<<<2>>>>",
+                "1",
+                "{2}"
+            ]),
+            false,
+        ),
+        (
+            prints,
+            0,
+            serde_json::json!([
+                "<<2>>",
+                "(2 :> 1)",
+                "[a |-> 1, b |-> 2]",
+                "{1}",
+                "<<<<2>>>>",
+                "1",
+                "{2}"
+            ]),
+            // legacy staging cannot prove whether a contiguous integer set from DOMAIN was built
+            // as an interval or a listed set, so the cold default answers via tier 0 while
+            // explicit compiled backends refuse cleanly
+            true,
+        ),
+        (clash, 10, serde_json::json!([]), false),
+    ] {
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE BagPrints ----\nEXTENDS Integers, TLC, Bags, Functions\nVARIABLE x\n\
+             {assumptions}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .unwrap();
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                spec.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            if refuses_explicit_compiled && matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
+            assert_eq!(v["prints"], lines, "{backend}: {v}");
+            if exit == 0 {
+                assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_evaluations_do_not_share_normalization() {
+    let helper = r"---- MODULE Sub ----
+EXTENDS TLC, Integers, FiniteSets, Functions
+CONSTANT P
+Norm == Cardinality({P, (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)}) = 2
+Check == ~IsInjective(P)
+Sort == Cardinality(P) = 2
+Absent == [a |-> 1] \notin P
+====";
+    for (name, body) in [
+        (
+            "FilterOrder",
+            r"VARIABLES x, y
+F == {g \in [{1} -> {(20 :> x @@ 30 :> 1 @@ 10 :> TRUE)}] : TRUE}
+Init == x = 1 /\ y = 0
+Next == /\ \E g \in F : Cardinality({g[1], (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)}) = 2
+        /\ \E h \in F : ~IsInjective(h[1])
+        /\ UNCHANGED <<x, y>>",
+        ),
+        (
+            "SubOrder",
+            r"VARIABLE x
+S == INSTANCE Sub WITH P <- (20 :> x @@ 30 :> 1 @@ 10 :> TRUE)
+Init == x = 1
+Next == S!Norm /\ S!Check /\ UNCHANGED x",
+        ),
+        (
+            "SubMembers",
+            r"VARIABLE x
+S == INSTANCE Sub WITH P <- {<<x, 2>>, <<2, 3>>}
+Init == x = 1
+Next == S!Sort /\ S!Absent /\ UNCHANGED x",
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS TLC, Integers, FiniteSets, Functions\n{body}\n====\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.tla"));
+        std::fs::write(dir.path().join("Sub.tla"), helper).unwrap();
+        std::fs::write(&path, spec).unwrap();
+        std::fs::write(path.with_extension("cfg"), "INIT Init NEXT Next").unwrap();
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                path.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            // a compiled graph can lose the order Java uses for IsInjective
+            if matches!(backend, "jit" | "rustc")
+                && name != "SubMembers"
+                && out.status.code() == Some(1)
+            {
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["reason"], "unsupported");
+                assert!(v["stats"].is_null() && v["trace"].is_null());
+            } else {
+                assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prints_require_all_values_to_format_before_emitting_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Output.tla");
+    std::fs::write(dir.path().join("Output.cfg"), "INIT Init NEXT Next").unwrap();
+    for call in [r#"PrintT({1, "a"})"#, r#"IsFiniteSet(Print(1, {1, "a"}))"#] {
+        for (assume, next, exit) in [
+            (format!("ASSUME {call}"), "TRUE", 10),
+            (String::new(), call, 75),
+        ] {
+            std::fs::write(
+                &spec,
+                format!(
+                    "---- MODULE Output ----\nEXTENDS TLC, FiniteSets\nVARIABLE x\n\
+                    {assume}\nInit == x = 0\nNext == {next} /\\ x' = x\n====\n"
+                ),
+            )
+            .unwrap();
+            for args in [
+                &["--no-cache"][..],
+                &["--cpu-backend", "interp"],
+                &["--cpu-backend", "jit"],
+                &["--cpu-backend", "jit", "--compact", "64"],
+                &["--cpu-backend", "rustc"],
+            ] {
+                let out = run(&[
+                    &[
+                        "check",
+                        spec.to_str().unwrap(),
+                        "--cpu",
+                        "--threads",
+                        "1",
+                        "--json",
+                    ][..],
+                    args,
+                ]
+                .concat());
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(exit), "{args:?} {call}: {v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{args:?} {call}: {v}");
+                if exit == 75 {
+                    assert_eq!(v["error"]["kind"], "next_evaluation");
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0);
+                } else {
+                    assert_eq!(v["error"]["kind"], "assumption");
+                    assert!(v["trace"].is_null());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unprintable_assumption_cannot_pass_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Output.tla");
+    std::fs::write(dir.path().join("Output.cfg"), "INIT Init NEXT Next").unwrap();
+    for call in ["PrintT(UNION 1)", "Print(UNION 1, TRUE)"] {
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE Output ----\nEXTENDS TLC\nVARIABLE x\nASSUME {call}\n\
+                 Init == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .unwrap();
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                spec.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            // TLC raises an assumption error while formatting the union
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["reason"], "unsupported");
+            } else {
+                assert_eq!(out.status.code(), Some(10), "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "assumption");
+            }
+            assert_eq!(v["prints"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
 fn prints_before_a_false_assumption_are_kept() {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
@@ -12027,25 +12294,26 @@ fn checks_run_without_cargo_on_path() {
     assert_eq!(v["violation"]["property"], "StaysLow", "{v}");
     assert!(v["lasso_trace"]["cycle"].is_array(), "{v}");
 
-    // auto never reaches for rustc: with tier 0 off, a model only the rustc runner runs
-    // stops with why and how to ask for it
+    // both compiled CPU backends share the 512-word packed LIR state ABI, so a wider model
+    // stops cleanly during generation when tier 0 is off
     let out = check(&WIDTH);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(
-        msg.contains("past the 512"),
-        "says why the JIT refused it: {v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("--cpu-backend rustc")),
-        "{v}"
+        msg.contains("512"),
+        "says why the compiled layout refused it: {v}"
     );
     // asked for, the rustc runner needs cargo
-    let out = check(&[&WIDTH[..], &["--cpu-backend", "rustc"]].concat());
+    let out = check(&[
+        "check",
+        "specs/regress/ChooseOrderVar.tla",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+    ]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
@@ -12145,10 +12413,9 @@ fn simulation_replays_without_cargo_on_path() {
     assert_eq!(v["trace"], run["trace"], "{v}");
 }
 
-/// `auto` hands a model the zero-rustc backend cannot lower to the tier-0 interpreter, and
-/// with tier 0 off stops with why and a hint naming `--cpu-backend rustc`, the only choice
-/// that compiles with rustc; an explicit `jit` refuses it with what to change; a bad variable
-/// or the removed `c` backend is a usage error
+/// `auto` hands a model the CPU LIR lowering cannot encode to the tier-0 interpreter, and
+/// with tier 0 off stops with the lowering refusal (shared with `jit` and `rustc`); a bad
+/// variable or the removed `c` backend is a usage error
 #[test]
 fn cpu_backend_choice_falls_back_or_refuses() {
     // a liveness check is the JIT's under auto, with no note
@@ -12164,35 +12431,23 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
 
     let wide = WIDTH;
-    let out = run(&wide);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert!(
-        v["error"]["message"].to_string().contains("zero-rustc"),
-        "{v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .to_string()
-            .contains("--cpu-backend rustc"),
-        "{v}"
-    );
+    // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
+    // model stops cleanly with tier 0 off and falls back to the interpreter with tier 0 on
+    for extra in [
+        &[][..],
+        &["--cpu-backend", "rustc"],
+        &["--cpu-backend", "jit"],
+    ] {
+        let out = run(&[&wide[..], extra].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {v}");
+        assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{extra:?}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
+    }
     let v = json(&tier0(&wide).output().expect("run warpspec"));
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["result"], "ok", "{v}");
-    let v = json(&run(&[&wide[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
-
-    let out = run(&[&wide[..], &["--cpu-backend", "jit"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "usage", "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(msg.contains("--cpu-backend jit"), "{v}");
-    let hint = v["error"]["hint"].as_str().expect("a hint");
-    assert!(hint.contains("--int-bits"), "{v}");
 
     // the C model library backend is gone: the flag names the backends left, and so does
     // the variable
@@ -12570,9 +12825,9 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     }
 }
 
-/// A model wider than the 512 words the model ABI's drivers take goes to the tier-0
-/// interpreter under `auto`, never to rustc, which only `--cpu-backend rustc` runs; an
-/// explicit `--cpu-backend jit` refuses it before compiling anything
+/// A model wider than the 512 words the single LIR ABI takes goes to the tier-0
+/// interpreter under `auto`; explicit `--cpu-backend jit` and `--cpu-backend rustc`
+/// both refuse it before compiling anything
 #[test]
 fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     let args = WIDTH;
@@ -12585,19 +12840,14 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
-    assert!(v["notes"].to_string().contains("past the 512"), "{v}");
-    let v = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("past the 512")),
-        "{v}"
-    );
+    for backend in ["jit", "rustc"] {
+        let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+    }
 }
 
 /// The cache regenerates corrupt files, but a runner takes only the exact typed module
@@ -12711,30 +12961,23 @@ fn copy_checkpoint(from: &Path, to: &Path) {
     }
 }
 
-/// Checkpoints saved by master (6c8d40c5) before Init's order was recorded (`INIT_AT`) and
-/// before the manifest counted the initial states resume here to TLC's counts, under each CPU
-/// backend. `RecoverLine`'s model gained only an empty `INIT_AT`, and `GapLine`'s only places
-/// that skip the initial state its CONSTRAINT prunes, which fails nothing: its identity leaves
-/// out both
+/// Checkpoints saved by the retired pre-LIR emitter (master 6c8d40c5) are refused cleanly
+/// as a model identity mismatch instead of corruptly resumed; current checkpoints resume
+/// across every CPU backend (`checkpoints_resume_under_every_cpu_backend`)
 #[test]
-fn a_checkpoint_master_saved_resumes() {
+fn a_checkpoint_master_saved_is_refused() {
     let dir = fresh_dir("checkpoint-master");
     std::fs::create_dir_all(&dir).expect("dir");
-    // the spec, the saved source hash, and TLC's (distinct, generated, depth)
     let cases = [
-        ("RecoverLine", "c48517939f1742c6", (21, 22, 21)),
-        ("GapLine", "b7f478664f091d22", (20, 22, 20)),
+        ("RecoverLine", "c48517939f1742c6"),
+        ("GapLine", "b7f478664f091d22"),
     ];
-    for (name, hash, want) in cases {
+    for (name, hash) in cases {
         let saved = repo().join("tests/specs/master-checkpoint").join(name);
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
                 .expect("manifest json");
         assert_eq!(manifest["identity"]["source_hash"], hash, "{name}");
-        assert!(
-            manifest["totals"].get("init").is_none(),
-            "{name}: {manifest}"
-        );
         let (spec, cfg) = (
             format!("tests/specs/{name}.tla"),
             format!("tests/specs/{name}.cfg"),
@@ -12758,12 +13001,16 @@ fn a_checkpoint_master_saved_resumes() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
-            assert_eq!(counts(&v), want, "{name} {backend}: {v}");
-            assert_eq!(
-                v["checkpoint"]["recovered_depth"], 5,
+            assert_eq!(out.status.code(), Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "runner", "{name} {backend}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("different model")),
                 "{name} {backend}: {v}"
             );
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
         }
     }
 }
@@ -12838,11 +13085,10 @@ fn checkpoints_resume_under_every_cpu_backend() {
     }
 }
 
-/// A checkpoint the previous generator saved (origin/master at 3b56af78, generator contract 7,
-/// before the standard-module flag of the `fault` code) resumes under this one, whose model
-/// differs from it only in that flag, to the uninterrupted run's counts on every CPU backend
+/// A checkpoint saved by the retired pre-LIR emitter (3b56af78) is refused cleanly as a
+/// model identity mismatch on every CPU backend
 #[test]
-fn a_checkpoint_from_before_the_fault_flags_resumes() {
+fn a_checkpoint_from_before_the_fault_flags_is_refused() {
     let dir = fresh_dir("checkpoint-v021");
     std::fs::create_dir_all(&dir).expect("dir");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/CheckpointV021");
@@ -12866,9 +13112,16 @@ fn a_checkpoint_from_before_the_fault_flags_resumes() {
         .output()
         .expect("run warpspec");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (27, 55, 7), "{backend}: {v}");
-        assert_eq!(v["checkpoint"]["recovered_depth"], 3, "{backend}: {v}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("different model")),
+            "{backend}: {v}"
+        );
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
     }
 }
 
@@ -14237,17 +14490,34 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(p[0], "<<\"bfs\", 2, FALSE>>", "{v}");
 
-    // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
+    // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering,
+    // pretty-printed across lines as TLC's PrintT prints it
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];
     let (code, p, v) = printed("PostLasso", "PostLasso", &sim);
     assert_eq!(code, Some(13), "{v}");
-    let next = "[location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"]";
     assert_eq!(
         p,
         serde_json::json!([
-            format!(
-                "[state |-> {{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}}, action |-> {{<<<<1, [x |-> 0]>>, {next}, <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, {next}, <<1, [x |-> 0]>>>>}}]"
-            ),
+            "[ state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>},",
+            "  action |->",
+            "      { << <<1, [x |-> 0]>>,",
+            "           [ name |-> \"Next\",",
+            "             location |->",
+            "                 [ beginLine |-> 8,",
+            "                   beginColumn |-> 9,",
+            "                   endLine |-> 8,",
+            "                   endColumn |-> 18,",
+            "                   module |-> \"PostLasso\" ] ],",
+            "           <<2, [x |-> 1]>> >>,",
+            "        << <<2, [x |-> 1]>>,",
+            "           [ name |-> \"Next\",",
+            "             location |->",
+            "                 [ beginLine |-> 8,",
+            "                   beginColumn |-> 9,",
+            "                   endLine |-> 8,",
+            "                   endColumn |-> 18,",
+            "                   module |-> \"PostLasso\" ] ],",
+            "           <<1, [x |-> 0]>> >> } ]",
             "<<[x |-> 0], [x |-> 1]>>",
         ]),
         "{v}"
@@ -14255,8 +14525,21 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     let (code, p, v) = printed("PostLasso", "PostLassoUnfair", &sim);
     assert_eq!(code, Some(13), "{v}");
     assert_eq!(
-        p[0],
-        "[state |-> {<<1, [x |-> 0]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 0, beginLine |-> 0, endColumn |-> 0, endLine |-> 0, module |-> \"--TLA+ BUILTINS--\"], name |-> \"UnnamedAction\"], <<1, [x |-> 0]>>>>}]",
+        p,
+        serde_json::json!([
+            "[ state |-> {<<1, [x |-> 0]>>},",
+            "  action |->",
+            "      { << <<1, [x |-> 0]>>,",
+            "           [ name |-> \"UnnamedAction\",",
+            "             location |->",
+            "                 [ beginLine |-> 0,",
+            "                   beginColumn |-> 0,",
+            "                   endLine |-> 0,",
+            "                   endColumn |-> 0,",
+            "                   module |-> \"--TLA+ BUILTINS--\" ] ],",
+            "           <<1, [x |-> 0]>> >> } ]",
+            "<<[x |-> 0]>>",
+        ]),
         "{v}"
     );
 
@@ -14512,7 +14795,7 @@ fn community_io_and_visualization_match_tlc() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(
         stdout(&out).contains(
-            "IOUtils!IOExec is implemented by TLC in Java, and runs a process, which the generator does only in an ASSUME, on constant arguments"
+            "IOUtils!IOExec is implemented by TLC in Java, and runs a process, which requires an ASSUME or a live POSTCONDITION with constant arguments"
         ),
         "{}",
         stdout(&out)

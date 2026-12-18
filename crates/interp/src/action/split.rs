@@ -5,17 +5,18 @@ use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Env, LetFrom, Machine, Members, bind_slots, let_frame, lookup, push,
 };
-use crate::ir::{Bind, Expr, LetDef, LetGroup};
 use crate::level::{Outer, expr_level};
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_sema::actions::{self, ActionHost, Body, Callee, HostError, Lookup, Written};
-use warpspec_sema::level::{JavaOp, Level, LevelSemantics};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup};
+use warpspec_sema::level::{Level, LevelSemantics};
 use warpspec_syntax::lower::{Ast, Bound, Def, strip_hygiene_suffix};
 
 pub(crate) struct Source {
-    pub(crate) defs: Vec<Rc<Def>>,
+    pub(crate) defs: Vec<Arc<Def>>,
     pub(crate) spec: Option<Ast>,
     pub(crate) declared: HashSet<String>,
     pub(crate) substituted: HashSet<String>,
@@ -44,40 +45,40 @@ pub(crate) struct Planned<'p> {
 struct Sites<'p> {
     expr: HashMap<*const Ast, &'p Expr>,
     bounds: HashMap<*const Bound, &'p Bind>,
-    groups: HashMap<*const Rc<Def>, &'p LetGroup>,
-    locals: HashMap<*const LetDef, &'p Def>,
+    groups: HashMap<*const Arc<Def>, &'p LetGroup>,
+    locals: HashMap<ExprId, &'p Def>,
 }
 
 impl<'p> Sites<'p> {
     fn index(&mut self, a: &'p Ast, e: &'p Expr) {
         self.expr.insert(a, e);
-        match (a, e) {
-            (Ast::Label(x), Expr::Label(y)) => self.index(x, y),
-            (Ast::Let(ds, x), Expr::Let(g, y)) => {
+        match (a, &e.kind) {
+            (Ast::Label(x), ExprKind::Label(y)) => self.index(x, y),
+            (Ast::Let(ds, x), ExprKind::Let(g, y)) => {
                 self.groups.insert(ds.as_ptr(), g);
                 for (d, l) in ds.iter().zip(&g.defs) {
-                    self.locals.insert(l, d);
+                    self.locals.insert(l.body.id(), d);
                     self.index(&d.body, &l.body);
                 }
                 self.index(x, y);
             }
-            (Ast::Quant(false, bs, x), Expr::Quant(false, binds, y)) => {
+            (Ast::Quant(false, bs, x), ExprKind::Quant(false, binds, y)) => {
                 for (b, v) in bs.iter().zip(binds) {
                     self.bounds.insert(b, v);
                 }
                 self.index(x, y);
             }
-            (Ast::Or(xs), Expr::Or(ys)) => {
+            (Ast::Or(xs), ExprKind::Or(ys)) => {
                 for (x, y) in xs.iter().zip(ys) {
                     self.index(x, y);
                 }
             }
-            (Ast::Apply(_, xs), Expr::Call(_, ys) | Expr::CallLocal(_, ys)) => {
+            (Ast::Apply(_, xs), ExprKind::Call(_, ys) | ExprKind::CallLocal(_, ys)) => {
                 for (x, y) in xs.iter().zip(ys) {
                     self.expr.insert(x, y);
                 }
             }
-            (Ast::Bin(_, x, y), Expr::Call(_, args) | Expr::CallLocal(_, args))
+            (Ast::Bin(_, x, y), ExprKind::Call(_, args) | ExprKind::CallLocal(_, args))
                 if args.len() == 2 =>
             {
                 self.expr.insert(&**x, &args[0]);
@@ -132,17 +133,16 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
         } else {
             Written::Definition(name.clone())
         };
-        match self.sites.get(site) {
-            Some(Expr::Call(id, _)) => {
-                let op = &self.m.prog.ops[*id as usize];
-                let Some(d) = src.defs.get(*id as usize) else {
+        match self.sites.get(site).map(|e| &e.kind) {
+            Some(ExprKind::Call(id, _)) => {
+                let op = &self.m.prog.hir.ops[*id];
+                let Some(d) = src.defs.get(id.index()) else {
                     return Lookup::Opaque(written);
                 };
                 // startup defers pure definitions until first use, so an empty memo does not mean TLC unfolds the call
-                if self.m.kept(*id)
-                    && op.params.is_empty()
+                if op.params.is_empty()
                     && !src.replacements.contains_key(n)
-                    && self.m.call_global(*id, &[], &None, &Ctx::CONSTANT).is_ok()
+                    && matches!(self.m.constant_value(*id), Ok(Some(_)))
                 {
                     return Lookup::Opaque(written);
                 }
@@ -155,12 +155,12 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     env: None,
                 })
             }
-            Some(Expr::Local(s) | Expr::CallLocal(s, _)) => {
+            Some(ExprKind::Local(s) | ExprKind::CallLocal(s, _)) => {
                 let (b, frame) = lookup(env, *s);
                 let Binding::Let(l, ..) = b else {
                     return Lookup::Opaque(Written::NotDefinition);
                 };
-                let d = self.sites.locals[&std::ptr::from_ref(*l)];
+                let d = self.sites.locals[&l.body.id()];
                 Lookup::Def(Callee {
                     written: Written::Definition(name.clone()),
                     def: name,
@@ -172,22 +172,26 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     env: Some(frame.clone()),
                 })
             }
-            Some(Expr::Var(_) | Expr::Fresh(_)) => Lookup::Opaque(Written::NotDefinition),
-            Some(Expr::Builtin(..))
-                if matches!(site, Ast::Bin(..)) && JavaOp::named(n).is_none() =>
+            Some(ExprKind::Var(_) | ExprKind::Fresh(_)) => Lookup::Opaque(Written::NotDefinition),
+            Some(ExprKind::Builtin(..))
+                if matches!(site, Ast::Bin(..))
+                    && warpspec_sema::level::JavaOp::named(n).is_none() =>
             {
                 Lookup::BuiltIn
             }
-            Some(Expr::Builtin(..) | Expr::Lit(_) | Expr::Unsupported(_)) => {
-                Lookup::Opaque(written)
-            }
+            Some(
+                ExprKind::Builtin(..)
+                | ExprKind::Lit(_)
+                | ExprKind::Const(_)
+                | ExprKind::Unsupported(_),
+            ) => Lookup::Opaque(written),
             _ => Lookup::BuiltIn,
         }
     }
     fn level(&self, a: &'p Ast, env: &Env<'p>) -> Level {
         self.sites.get(a).map_or(Level::Constant, |e| {
             expr_level(
-                &self.m.prog.ops,
+                self.m.prog.hir.ops.defs(),
                 e,
                 env,
                 LevelSemantics::SanyLexical,
@@ -199,10 +203,10 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
         let e = self.sites.get(a).ok_or_else(|| {
             HostError::Refuses(Fault::unsupported("an unresolved action argument"))
         })?;
-        match e {
-            Expr::OpRef(id) => return Ok(Arg::Op(Closure::Global(*id))),
-            Expr::Lambda(l) => return Ok(Arg::Op(Closure::Lambda(l, env.clone()))),
-            Expr::Local(s) => {
+        match &e.kind {
+            ExprKind::OpRef(id) => return Ok(Arg::Op(Closure::Global(*id))),
+            ExprKind::Lambda(l) => return Ok(Arg::Op(Closure::Lambda(l, env.clone()))),
+            ExprKind::Local(s) => {
                 let (b, f) = lookup(env, *s);
                 match b {
                     Binding::Op(c) => return Ok(Arg::Op(c.clone())),
@@ -259,7 +263,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
             bind_slots(self.sites.bounds[&std::ptr::from_ref(b)], &v).map_err(fault)?,
         ))
     }
-    fn bind_let(&self, env: &Env<'p>, ds: &'p [Rc<Def>]) -> Env<'p> {
+    fn bind_let(&self, env: &Env<'p>, ds: &'p [Arc<Def>]) -> Env<'p> {
         let_frame(self.sites.groups[&ds.as_ptr()], env, LetFrom::Action)
     }
     fn bind_args(&self, c: &Callee<'p, Env<'p>, String>, args: &[Arg<'p>]) -> Env<'p> {
@@ -285,7 +289,7 @@ pub(crate) enum SplitFailure {
 
 impl<'p> Machine<'p> {
     pub(crate) fn next_actions(&self) -> std::result::Result<&[Planned<'p>], SplitFailure> {
-        if self.prog.vars.is_empty() {
+        if self.prog.hir.vars.is_empty() {
             return Ok(self.actions.get_or_init(Vec::new));
         }
         if let Some(actions) = self.actions.get() {
@@ -293,16 +297,16 @@ impl<'p> Machine<'p> {
         }
         let src = &self.prog.action_source;
         let mut sites = Sites::default();
-        for (d, op) in src.defs.iter().zip(&self.prog.ops) {
+        for (d, op) in src.defs.iter().zip(self.prog.hir.ops.defs()) {
             sites.index(&d.body, &op.body);
         }
-        let (root, name) = match (&src.spec, &self.prog.next) {
-            (Some(a), e) => {
-                sites.index(a, e);
+        let (root, name) = match (&src.spec, &self.prog.plan.next.kind) {
+            (Some(a), _) => {
+                sites.index(a, &self.prog.plan.next);
                 (Body::Plain(a), None)
             }
-            (None, Expr::Call(id, _)) => {
-                let d = &src.defs[*id as usize];
+            (None, ExprKind::Call(id, _)) => {
+                let d = &src.defs[id.index()];
                 let n = src.replacements.get(&d.name).unwrap_or(&d.name);
                 (body(d, src.substituted.contains(n)), Some(src.display(n)))
             }
@@ -325,7 +329,14 @@ impl<'p> Machine<'p> {
             .into_iter()
             .enumerate()
             .map(|(i, a)| {
-                let args = a.name_args().filter(|xs| !xs.is_empty()).map(|xs| {
+                // a trace dump reads the arguments back from the action label
+                let args = a.name_args().filter(|xs| !xs.is_empty());
+                for arg in args.into_iter().flatten() {
+                    if let Arg::Val(v) = arg {
+                        crate::value::check_replay_text(v)?;
+                    }
+                }
+                let args = args.map(|xs| {
                     let values = xs
                         .iter()
                         .map(|v| match v {
@@ -342,7 +353,7 @@ impl<'p> Machine<'p> {
                             let name = match v {
                                 Arg::Val(v) => return v.to_string(),
                                 Arg::Op(Closure::Global(id)) => {
-                                    src.display(&self.prog.ops[*id as usize].name)
+                                    src.display(&self.prog.hir.ops[*id].name)
                                 }
                                 Arg::Op(Closure::Lambda(..)) => "LAMBDA".into(),
                                 Arg::Op(Closure::Let(d, _)) => src.display(&d.name),

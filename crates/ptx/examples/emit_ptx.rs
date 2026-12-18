@@ -15,7 +15,9 @@ fn main() {
         eprintln!("{model}: {e}");
         std::process::exit(2);
     });
-    match warpspec_ptx::emit(&src, target) {
+    let emitted =
+        warpspec_lir::GpuModule::try_from(src).and_then(|m| warpspec_ptx::emit(&m, target));
+    match emitted {
         Ok(ptx) => print!("{ptx}"),
         Err(b) => {
             eprintln!("{}: {b}", b.kind_name());

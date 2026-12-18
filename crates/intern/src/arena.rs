@@ -1,9 +1,12 @@
 //! The intern arena: canonical construction, resolution and content hashes
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::error::{Rt, RtError};
+use warpspec_value::canon::{Build, ResourceStop, SortId, Sorts, model_type, ops};
+
+use crate::error::{Rt, RtError, Unanswered};
 use crate::table::{Full, Table};
 use crate::value::{ArenaVal, DynVal, Handle, Key, ModelId, StrId};
 
@@ -69,9 +72,20 @@ pub(crate) struct Named {
 /// A stored value with what is known about it without walking it
 pub(crate) struct Node {
     pub(crate) val: ArenaVal,
+    /// The value's sort in the arena's [`Sorts`], which proves two values comparable
+    pub(crate) sort: SortId,
     /// Whether a model value occurs anywhere inside, so a symmetry permutation can skip
     /// values without one
     pub(crate) has_model: bool,
+}
+
+/// A value with no parts, whose sort the arena knows without a checked collection
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Scalar {
+    Bool(bool),
+    Int(i32),
+    Str(StrId),
+    Model(ModelId),
 }
 
 /// Handles of values every arena holds from the start
@@ -97,6 +111,11 @@ pub struct InternArena {
     /// The rank the next name the order does not know gets; strings and model values share
     /// it, as they share TLC's table of names
     pub(crate) next_rank: AtomicU32,
+    /// The sorts of the values held, each kept on its node
+    pub(crate) sorts: Sorts,
+    /// The first operation a generated model asked for that got neither a value nor TLC's
+    /// error, which leaves the run that asked with no verdict
+    unanswered: OnceLock<Unanswered>,
 }
 
 const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -156,11 +175,8 @@ pub(crate) mod tag {
     pub(crate) const FUNC: u64 = 8;
 }
 
-/// The most members a set may have for `SUBSET` of it to be built
-pub const MAX_SUBSET_BASE: usize = 20;
-
-fn full(table: &'static str) -> impl Fn(Full) -> RtError {
-    move |_| RtError::Capacity { table }
+fn full(table: &'static str) -> impl Fn(Full) -> ResourceStop {
+    move |_| ResourceStop::Capacity { table }
 }
 
 impl Default for InternArena {
@@ -197,13 +213,21 @@ impl InternArena {
     /// values every arena holds
     pub fn with_config(config: ArenaConfig) -> Self {
         let mut a = InternArena::empty(config);
-        a.consts = Consts {
-            fls: a.intern_key(Key::Bool(false)).expect("room for FALSE"),
-            tru: a.intern_key(Key::Bool(true)).expect("room for TRUE"),
-            empty_seq: a.intern_key(Key::Seq(&[])).expect("room for <<>>"),
-            empty_set: a.intern_key(Key::Set(&[])).expect("room for {}"),
-        };
+        a.consts = a
+            .store_consts()
+            .expect("room for the four values every arena holds");
         a
+    }
+
+    /// Stores the four values every arena holds
+    pub(crate) fn store_consts(&self) -> Result<Consts, ResourceStop> {
+        Ok(Consts {
+            fls: self.store_atom(Scalar::Bool(false))?,
+            tru: self.store_atom(Scalar::Bool(true))?,
+            // the empty function and the empty set have no parts to check
+            empty_seq: self.store_key(Key::Seq(&[]), SortId::EMPTY_FCN)?,
+            empty_set: self.store_key(Key::Set(&[]), SortId::EMPTY_SET)?,
+        })
     }
 
     /// An arena holding nothing, whose constants are filled in by the caller
@@ -214,12 +238,33 @@ impl InternArena {
             models: Table::new(0, u32::MAX),
             order: NameOrder::default(),
             next_rank: AtomicU32::new(0),
+            sorts: Sorts::new(),
+            unanswered: OnceLock::new(),
             consts: Consts {
                 fls: Handle(0),
                 tru: Handle(0),
                 empty_seq: Handle(0),
                 empty_set: Handle(0),
             },
+        }
+    }
+
+    /// The first operation asked of this arena through the generated models' boundary
+    /// ([`crate::gm`]) that got neither a value nor TLC's error. That boundary reports only
+    /// whether an operation succeeded, so the run reads this once it ends: a run that met one
+    /// has no verdict
+    pub fn unanswered(&self) -> Option<&Unanswered> {
+        self.unanswered.get()
+    }
+
+    /// Keeps `e` as [`InternArena::unanswered`] when it is the first error that leaves an
+    /// operation unanswered
+    pub(crate) fn note(&self, e: &RtError) {
+        if self.unanswered.get().is_none()
+            && let Some(why) = e.unanswered()
+        {
+            // a later one adds nothing: one is enough to withhold the verdict
+            let _ = self.unanswered.set(why);
         }
     }
 
@@ -308,13 +353,17 @@ impl InternArena {
     pub(crate) fn model_rank(&self, m: ModelId) -> u32 {
         self.models.get(m.0).value.rank
     }
-
     /// The id of a string, interning it
     pub fn str_id(&self, s: &str) -> Rt<StrId> {
+        Ok(self.store_str(s)?)
+    }
+
+    /// [`InternArena::str_id`], stopping when the strings table is full
+    pub(crate) fn store_str(&self, s: &str) -> Result<StrId, ResourceStop> {
         let (id, _) = self
             .strs
             .intern(hash_str(s), s, |a, b| &*a.text == b, || self.named(s))
-            .map_err(full("string"))?;
+            .map_err(full("intern arena's string"))?;
         Ok(StrId(id))
     }
 
@@ -334,7 +383,7 @@ impl InternArena {
                 |a, b| &*a.text == b,
                 || self.named(name),
             )
-            .map_err(full("model value"))?;
+            .map_err(full("intern arena's model value"))?;
         Ok(ModelId(id))
     }
 
@@ -343,7 +392,25 @@ impl InternArena {
         self.models.try_get(m.0).map(|e| &*e.value.text)
     }
 
-    pub(crate) fn intern_key(&self, key: Key<'_>) -> Rt<Handle> {
+    /// The handle of a value with no parts, interning it; stops when the values table is full.
+    /// A compound value is stored only from a checked collection ([`Build`])
+    pub(crate) fn store_atom(&self, atom: Scalar) -> Result<Handle, ResourceStop> {
+        let (key, sort) = match atom {
+            Scalar::Bool(b) => (Key::Bool(b), SortId::BOOL),
+            Scalar::Int(i) => (Key::Int(i), SortId::INT),
+            Scalar::Str(s) => (Key::Str(s), SortId::STR),
+            Scalar::Model(m) => (
+                Key::Model(m),
+                self.sorts.model(model_type(self.model_name(m))),
+            ),
+        };
+        self.store_key(key, sort)
+    }
+
+    /// The handle of the value `key` describes, of `sort`, interning it; stops when the values
+    /// table is full. A compound key comes only from a checked collection, which computed its
+    /// sort
+    pub(crate) fn store_key(&self, key: Key<'_>, sort: SortId) -> Result<Handle, ResourceStop> {
         let (hash, has_model) = self.hash_key(key);
         let (id, _) = self
             .vals
@@ -353,11 +420,15 @@ impl InternArena {
                 |n, k| n.val.key() == *k,
                 || Node {
                     val: key.to_val(),
+                    sort,
                     has_model,
                 },
             )
-            .map_err(full("value"))?;
-        Ok(Handle(id))
+            .map_err(full("intern arena's value"))?;
+        let h = Handle(id);
+        // a sort is a function of the value, so a value met again has the sort it was stored with
+        debug_assert_eq!(self.node(h).sort, sort);
+        Ok(h)
     }
 
     /// A value's content hash, from its children's, and whether it holds a model value
@@ -445,26 +516,22 @@ impl InternArena {
 
     /// An integer, refused outside TLC's 32-bit range
     pub fn intern_int(&self, i: i64) -> Rt<Handle> {
-        let i = i32::try_from(i).map_err(|_| RtError::IntOverflow {
-            expr: i.to_string(),
-        })?;
-        self.intern_key(Key::Int(i))
+        ops::int(self, i)
     }
 
     /// A string value
     pub fn intern_str(&self, s: &str) -> Rt<Handle> {
-        let id = self.str_id(s)?;
-        self.intern_key(Key::Str(id))
+        Ok(self.make_str(s)?)
     }
 
     /// The string value of an interned string
     pub fn intern_str_id(&self, s: StrId) -> Rt<Handle> {
-        self.intern_key(Key::Str(s))
+        Ok(self.store_atom(Scalar::Str(s))?)
     }
 
     /// A model value
     pub fn intern_model(&self, m: ModelId) -> Rt<Handle> {
-        self.intern_key(Key::Model(m))
+        Ok(self.store_atom(Scalar::Model(m))?)
     }
 
     /// The model value named `name`, numbering it when it is new
@@ -483,37 +550,21 @@ impl InternArena {
         self.consts.empty_set
     }
 
-    /// The set of `xs`, sorted in TLC's order and deduplicated; fails as TLC does when two
-    /// members cannot be compared
-    pub fn intern_set(&self, mut xs: Vec<Handle>) -> Rt<Handle> {
-        self.sort_set(&mut xs)?;
-        self.intern_key(Key::Set(&xs))
-    }
-
-    /// The set of `xs`, which must already be sorted in TLC's order without duplicates
-    pub(crate) fn intern_sorted_set(&self, xs: &[Handle]) -> Rt<Handle> {
-        debug_assert!(self.in_stored_order(xs.iter().copied()));
-        self.intern_key(Key::Set(xs))
+    /// The set of `xs`, sorted in TLC's order and deduplicated; declined when two members are
+    /// not proven comparable
+    pub fn intern_set(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        ops::set(self, xs)
     }
 
     /// The sequence (or tuple) `<<xs[0], xs[1], ...>>`
     pub fn intern_seq(&self, xs: &[Handle]) -> Rt<Handle> {
-        self.intern_key(Key::Seq(xs))
+        ops::seq(self, xs.to_vec())
     }
 
     /// The record with these fields, sorted by name; `[]` with no fields is the function on
     /// the empty set, `<<>>`
-    pub fn intern_record(&self, mut fs: Vec<(StrId, Handle)>) -> Rt<Handle> {
-        fs.sort_by(|a, b| self.str_cmp(a.0, b.0));
-        if let Some(w) = fs.windows(2).find(|w| w[0].0 == w[1].0) {
-            return Err(RtError::DuplicateKey {
-                key: format!("field {}", self.str(w[0].0)),
-            });
-        }
-        if fs.is_empty() {
-            return Ok(self.consts.empty_seq);
-        }
-        self.intern_key(Key::Record(&fs))
+    pub fn intern_record(&self, fs: Vec<(StrId, Handle)>) -> Rt<Handle> {
+        ops::record(self, fs)
     }
 
     /// The record with these named fields
@@ -527,53 +578,17 @@ impl InternArena {
 
     /// The function with this graph, in canonical form: on `1..n` or the empty set a
     /// sequence, on a nonempty set of strings a record, otherwise sorted by key in TLC's
-    /// order. A key given twice with one value counts once; with two it is refused
-    pub fn intern_func(&self, mut kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
-        self.sort_by_key(&mut kv)?;
-        let mut out: Vec<(Handle, Handle)> = Vec::with_capacity(kv.len());
-        for (k, v) in kv {
-            match out.last() {
-                Some(&(pk, pv)) if pk == k => {
-                    if pv != v {
-                        return Err(RtError::DuplicateKey {
-                            key: format!("function key {}", self.rt_fmt_tlc(k)),
-                        });
-                    }
-                }
-                _ => out.push((k, v)),
-            }
-        }
-        self.intern_sorted_graph(&out)
-    }
-
-    /// The function with this graph, sorted by key without duplicates, in canonical form
-    pub(crate) fn intern_sorted_graph(&self, kv: &[(Handle, Handle)]) -> Rt<Handle> {
-        let is_seq = kv.iter().enumerate().all(
-            |(i, &(k, _))| matches!(self.get(k), ArenaVal::Int(n) if i64::from(*n) == i as i64 + 1),
-        );
-        if is_seq {
-            let xs: Vec<Handle> = kv.iter().map(|&(_, v)| v).collect();
-            return self.intern_seq(&xs);
-        }
-        let names: Option<Vec<(StrId, Handle)>> = kv
-            .iter()
-            .map(|&(k, v)| match self.get(k) {
-                ArenaVal::Str(s) => Some((*s, v)),
-                _ => None,
-            })
-            .collect();
-        if let Some(fs) = names {
-            // strings sort in the arena's order, as record fields do
-            return self.intern_key(Key::Record(&fs));
-        }
-        self.intern_key(Key::Func(kv))
+    /// order. A key given twice with one value counts once; with two it is TLC's error.
+    /// Declined when two keys are not proven comparable
+    pub fn intern_func(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
+        ops::function(self, kv)
     }
 
     /// Interns an owned value and everything inside it
     pub fn intern(&self, v: &DynVal) -> Rt<Handle> {
         match v {
             DynVal::Bool(b) => Ok(self.intern_bool(*b)),
-            DynVal::Int(i) => self.intern_key(Key::Int(*i)),
+            DynVal::Int(i) => Ok(self.make_int(*i)?),
             DynVal::Str(s) => self.intern_str(s),
             DynVal::Model(m) => self.intern_model_named(m),
             DynVal::Set(xs) => {

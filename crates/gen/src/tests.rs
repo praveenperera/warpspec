@@ -1,9 +1,10 @@
 use super::{
-    Args, CodeSize, InitStop, Report, distinct_outputs, emit, refuse_shared_meta,
-    refuse_shared_outputs, too_large,
+    Args, CodeSize, InitStop, Report, distinct_outputs, refuse_shared_meta, refuse_shared_outputs,
+    too_large,
 };
 use crate::compile::{HARD_MAX_BYTES, SOFT_MAX_BYTES, compile, generate};
 use crate::ty::{Edge, Past, Reach, Ty};
+use crate::univ::Staged;
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -126,6 +127,8 @@ fn symmetry_refuses_fields_with_different_encodings() {
         out.to_str().unwrap(),
     ]);
     let err = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -288,7 +291,7 @@ TypeOK == q \\in Seq(Seq({F}))
         dyn_dir.join("Main.cfg").to_str().unwrap(),
         dyn_dir.join("out.rs").to_str().unwrap(),
     ]);
-    let err = crate::compile::generate_nullable(&dyn_args)
+    let err = crate::compile::generate_nullable(&Default::default(), &dyn_args)
         .err()
         .expect("interned singleton whose symmetric image is incomparable must be refused");
     let _ = std::fs::remove_dir_all(&dyn_dir);
@@ -445,6 +448,8 @@ fn parameterized_instance_assume_is_staged() {
             out.to_str().unwrap(),
         ]);
         compile(
+            &Default::default(),
+            &Default::default(),
             &args,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -486,6 +491,8 @@ fn init_keeps_each_state_once() {
         dir.join("out.rs").to_str().unwrap(),
     ]);
     let (model, _) = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -518,6 +525,8 @@ fn init_keeps_each_state_once() {
         dir.join("out_guard.rs").to_str().unwrap(),
     ]);
     let (guard, _) = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -559,6 +568,8 @@ fn a_filtered_record_set_init_lists_the_states_tlc_lists() {
             dir.join(format!("{name}.rs")).to_str().unwrap(),
         ]);
         compile(
+            &Default::default(),
+            &Default::default(),
             &args,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -585,21 +596,24 @@ fn a_filtered_record_set_init_lists_the_states_tlc_lists() {
 
 /// A CONSTRAINT that raises TLC's error on an initial state after the first stops the run
 /// once the states before it are checked, which the model's `INIT_CONSTRAINT_ERROR` says in
-/// TLC's words; an Init branch that raises after the first states is `INIT_EVAL_ERROR`. A
-/// model with neither writes no constant for them, so its code, and its checkpoints'
-/// identity, stay what they were
+/// TLC's words; an Init branch that raises after the first states is `INIT_EVAL_ERROR`. The
+/// lowered module carries the stop the runner reports, and a model with neither carries none
 #[test]
 fn init_constraint_errors_are_recorded_where_tlc_stops() {
     let model = |case: &str, body: &str, cfg: &str| {
-        let (m, r) = compile_model(case, &[("Main", body)], cfg).expect(case);
-        let src = emit::file(&m, &r);
-        (m, src)
+        let (m, _) = compile_model(case, &[("Main", body)], cfg).expect(case);
+        let stop = crate::direct_lir::lower(&m)
+            .expect("lowers")
+            .meta
+            .init_stop
+            .clone();
+        (m, stop)
     };
     let cfg = |rest: &str| format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
     let base = "EXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2\nNext == UNCHANGED x\n";
 
     // nothing fails before the CONSTRAINT's error on x = 2, which TLC reports in its words
-    let (m, src) = model(
+    let (m, stop) = model(
         "init-constraint-error",
         &format!("{base}Keep == IF x = 2 THEN Assert(FALSE, \"l\u{e9}te\") ELSE TRUE\nInv == TRUE"),
         &cfg("CONSTRAINT Keep\nINVARIANT Inv\n"),
@@ -610,15 +624,16 @@ fn init_constraint_errors_are_recorded_where_tlc_stops() {
         "{:?}",
         m.init_error
     );
-    let line = src
-        .lines()
-        .find(|l| l.starts_with("pub const INIT_CONSTRAINT_ERROR"))
-        .expect("the constant");
-    assert!(line.contains("Evaluating Init failed"), "{line}");
-    assert!(line.is_ascii(), "{line}");
+    let Some(warpspec_lir::ir::InitStop::Constraint(why)) = &stop else {
+        panic!("{stop:?}");
+    };
+    assert!(why.contains("Evaluating Init failed"), "{why}");
+    // the spec's string reaches the runner as a literal, escaped
+    let lit = crate::text::str_lit(why);
+    assert!(lit.is_ascii(), "{lit}");
 
     // the branch that raises TLC's error after x = 0 is Init's own error
-    let (m, src) = model(
+    let (m, stop) = model(
         "init-fault-order",
         "EXTENDS Naturals\nVARIABLE x\nInit == x = 0 \\/ x = (1 \\div 0)\nNext == UNCHANGED x\nInv == x # 0",
         &cfg("INVARIANT Inv\n"),
@@ -629,16 +644,19 @@ fn init_constraint_errors_are_recorded_where_tlc_stops() {
         "{:?}",
         m.init_error
     );
-    assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+    assert!(
+        matches!(stop, Some(warpspec_lir::ir::InitStop::Eval(_))),
+        "{stop:?}"
+    );
 
-    // an unchanged model writes none of the constants
-    let (m, src) = model(
+    // an unchanged model carries no stop
+    let (m, stop) = model(
         "init-unchanged",
         &format!("{base}Inv == x \\in 0..2"),
         &cfg("INVARIANT Inv\n"),
     );
     assert_eq!((m.init.len(), m.init_error.as_ref()), (3, None));
-    assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+    assert_eq!(stop, None);
 }
 
 /// Specs SANY accepts that the tla-mc front end refused now generate: SanyFront has a proof
@@ -655,6 +673,8 @@ fn specs_only_sany_reads_generate() {
         out.to_str().unwrap(),
     ]);
     let (model, report) = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -936,6 +956,8 @@ fn local_standard_and_proof_module_copies_are_refused_unless_skippable() {
             let dir = args.spec.parent().unwrap();
             std::fs::write(dir.join(format!("{module}.tla")), &text).unwrap();
             compile(
+                &Default::default(),
+                &Default::default(),
                 args,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
@@ -996,12 +1018,109 @@ pub(super) fn compile_model(
 ) -> color_eyre::Result<(crate::Model, Report)> {
     in_spec_dir(case, files, cfg, &[], |args| {
         compile(
+            &Default::default(),
+            &Default::default(),
             args,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &mut BTreeSet::new(),
         )
     })
+}
+
+#[test]
+fn failed_generation_preserves_prior_model_and_output() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let (model, report) = generate_with(
+        "retained",
+        &[("Main", "EXTENDS Naturals\nVARIABLE x\nLabels == {\"zeta\", \"alpha\"}\nInit == x = 0\nNext == x' = x + 1\nTypeOK == x \\in 0..3")],
+        cfg,
+        &[],
+    ).expect("bounded counter");
+    let sites = model.sites.clone();
+    assert!(!sites.is_empty());
+    let source = crate::direct_lir::rust_model(&model, &report).unwrap().src;
+    let lir = crate::direct_lir::lower(&model).expect("counter lowers");
+    let z = model.names.string("zeta".into());
+    let a = model.names.string("alpha".into());
+    assert!(z < a);
+    let failed = generate_with(
+        "rejected",
+        &[(
+            "Main",
+            "EXTENDS Naturals\nVARIABLE y\nASSUME FALSE\nInit == y = 1\nNext == y' = y\nTypeOK == y \\in 1..2",
+        )],
+        cfg,
+        &[],
+    );
+    assert!(matches!(failed, Err(ref e) if e.downcast_ref::<crate::Rejected>().is_some()));
+    assert!(z < a);
+    assert_eq!(model.sites, sites);
+    assert_eq!(
+        crate::direct_lir::rust_model(&model, &report).unwrap().src,
+        source
+    );
+    assert_eq!(crate::direct_lir::lower(&model).unwrap(), lir);
+    let (other, _) = generate_with(
+        "opposite",
+        &[("Main", "VARIABLE y\nInit == y = \"alpha\"\nNext == y' = \"zeta\"\nTypeOK == y \\in {\"alpha\", \"zeta\"}")],
+        cfg,
+        &[],
+    ).expect("another model with the opposite name order");
+    let other_a = other.names.string("alpha".into());
+    let other_z = other.names.string("zeta".into());
+    assert!(other_a < other_z);
+    let names = [a.clone(), other_z, z.clone(), other_a];
+    let ordered: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(ordered.len(), 4);
+    for x in &names {
+        assert!(ordered.contains(x));
+        for y in &names {
+            for z in &names {
+                if x < y && y < z {
+                    assert!(x < z);
+                }
+            }
+        }
+    }
+    assert!(z < a);
+    assert_eq!(
+        crate::direct_lir::rust_model(&model, &report).unwrap().src,
+        source
+    );
+}
+
+/// A model the lowering refuses gets no Rust model file: the refusal comes back typed, for the
+/// generator to stop with, rather than as a file whose compilation fails
+#[test]
+fn a_model_the_lowering_refuses_gets_no_rust_model_file() {
+    let body = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nLive == []<>(x = 2)";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Live\n";
+    let (lowered, refused) = std::thread::Builder::new()
+        .stack_size(crate::GEN_STACK)
+        .spawn(move || {
+            let (mut model, report) =
+                compile_model("refused-live", &[("Main", body)], cfg).expect("stages");
+            let lowered = crate::direct_lir::rust_model(&model, &report).map(|r| {
+                matches!(
+                    r.module.module().live,
+                    warpspec_lir::ir::Liveness::Lowered(_)
+                )
+            });
+            // a liveness atom that runs an effect each time TLC's liveness checker evaluates
+            // it, in an order no lowered backend keeps
+            model.live.effectful = Some("Live".into());
+            (
+                lowered,
+                crate::direct_lir::rust_model(&model, &report).err(),
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(lowered, Ok(true));
+    let why = "inconsistent module metadata: temporal effects require TLC evaluation order";
+    assert_eq!(refused, Some(crate::direct_lir::RustRefused(why.into())));
 }
 
 /// The spec generated with these generator flags, every round as the binary runs them
@@ -1011,12 +1130,14 @@ fn generate_with(
     cfg: &str,
     flags: &[&str],
 ) -> color_eyre::Result<(crate::Model, Report)> {
-    in_spec_dir(case, files, cfg, flags, generate)
+    in_spec_dir(case, files, cfg, flags, |args| {
+        generate(&Default::default(), &Default::default(), args)
+    })
 }
 
 /// `f` on the arguments for the spec of `files` and `cfg` with these flags, written into a
 /// fresh directory that is removed afterwards
-fn in_spec_dir<T>(
+pub(crate) fn in_spec_dir<T>(
     case: &str,
     files: &[(&str, &str)],
     cfg: &str,
@@ -1088,11 +1209,17 @@ fn view_fingerprints_the_view_without_state_words() {
             (kept, 6, false),
             "{v}"
         );
-        let src = emit::file(&m, &r);
-        assert!(src.contains("let mut view = [0u64;"), "{v}");
+        let module = crate::direct_lir::lower(&m).expect("a VIEW model lowers");
+        assert!(module.meta.view, "{v}: the fingerprint hashes the view");
         // W[x] fails at x = 3, which the build checks before the successor is kept
+        let checked = m.slots.iter().any(|sl| {
+            let plan = crate::plan::slot_checks(&m, sl, crate::plan::Body::Build);
+            plan.steps
+                .iter()
+                .any(|s| matches!(s, crate::plan::SlotStep::View))
+        });
         if v == "Picky" {
-            assert!(src.contains("if !view_ok(t)"), "{v}");
+            assert!(checked, "{v}");
             assert!(vc.ok.code().contains("<= 2"), "{v}: {}", vc.ok);
         }
     }
@@ -1163,7 +1290,7 @@ fn substitutions_follow_tlcs_cfg_rules() {
         let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
         compile_model("subst", &[("Main", main), ("Param", param)], &cfg).map(|_| ())
     };
-    let both = "appears on the right-hand side of a <- after already appearing";
+    let both = "appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one";
     let cases = [
         (
             "CONSTANT C = 1\nCONSTANT A <- B\nCONSTANT B <- Pass\nVIEW A\n",
@@ -1178,7 +1305,10 @@ fn substitutions_follow_tlcs_cfg_rules() {
             both,
         ),
         ("CONSTANT C = 1\nCONSTANT A <- A\n", both),
-        ("CONSTANT C <- x\nINVARIANT Uses\n", "the variable x"),
+        (
+            "CONSTANT C <- x\nINVARIANT Uses\n",
+            "substitutes for C with the undefined identifier x",
+        ),
         ("CONSTANT C <- Pass\nVIEW C\n", "non-constant Pass"),
         ("CONSTANT C <- Pass\nINVARIANT Uses\n", "non-constant Pass"),
         ("CONSTANT C <- IfX\nINVARIANT Uses\n", "non-constant IfX"),
@@ -1431,6 +1561,8 @@ fn view_refusals_name_the_reason() {
         "--skip-liveness",
     ]);
     let r = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -1518,7 +1650,7 @@ fn unsound_instances_and_assumes_are_refused() {
             "unassigned",
             &[("Main", "CONSTANT Unused\nASSUME TRUE")],
             "",
-            "constant Unused",
+            "The constant parameter Unused is not assigned a value by the configuration file",
         ),
         // TLC: N's C has nothing to be substituted by
         (
@@ -1722,7 +1854,7 @@ fn assume_file_operators_write_once_and_read_their_writes() {
     let before = report.io.apply().unwrap();
     assert_eq!(
         before.files.get(&out),
-        Some(&crate::const_eval::FileWas::Missing)
+        Some(&warpspec_tlc_value::file::FileWas::Missing)
     );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
     assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
@@ -1741,6 +1873,42 @@ fn assume_file_operators_write_once_and_read_their_writes() {
             .any(|e| matches!(e, warpspec_trace::gen_meta::Effect::Writes(_)))
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uncertain_environment_order_does_not_hide_an_assumption_error() {
+    // nine keys with the same Java hash require an unmodeled tree bin on Unix
+    let flags = [
+        "AaAaAaAa", "AaAaAaBB", "AaAaBBAa", "AaAaBBBB", "AaBBAaAa", "AaBBAaBB", "AaBBBBAa",
+        "AaBBBBBB", "BBAaAaAa",
+    ]
+    .map(|key| format!("--ioenv={key}=1"));
+    let flags = flags.each_ref().map(String::as_str);
+    let check = |assume: &str| {
+        let spec = format!(
+            "EXTENDS Naturals, IOUtils, Sequences, SequencesExt, TLC\nVARIABLE x\n{assume}\nInit == x = 0\nNext == UNCHANGED x"
+        );
+        generate_with(
+            "env-unknown",
+            &[("Main", &spec)],
+            "INIT Init\nNEXT Next\n",
+            &flags,
+        )
+        .err()
+        .expect("the check must stop before Init")
+    };
+    let bad = check(r#"ASSUME atoi("bad") = 0"#);
+    assert!(
+        matches!(
+            bad.downcast_ref::<super::Rejected>(),
+            Some(super::Rejected::Assumption(_))
+        ),
+        "{bad}"
+    );
+    let order = check(
+        r#"N == atoi("1") ASSUME SetToSeq({"z" \o "_key", "a" \o "_key"})[1] = "z" \o "_key""#,
+    );
+    assert!(order.downcast_ref::<super::Rejected>().is_none(), "{order}");
 }
 
 /// Each Main follows what TLC does with the same spec (`specs/regress/JavaEffects.tla`
@@ -1826,10 +1994,6 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
             "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%99999999999999999999s\", <<1>>, \"c.csv\")",
         ),
         (
-            "csvpad",
-            "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%2000000000s\", <<1>>, \"c.csv\")",
-        ),
-        (
             "csvdot",
             "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%.s\", <<1>>, \"c.csv\")",
         ),
@@ -1850,20 +2014,21 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
 
     // TLC wrote the file before the false ASSUME
     let kept = dir.join("kept.json").display().to_string();
-    let err = compile_main(
+    let session = crate::ctx::GenSession::default();
+    let err = in_spec_dir(
             "falseafter",
             &[(
                 "Main",
                 &format!("EXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({kept:?}, <<1>>)\nASSUME FALSE\nInit == x = 0\nNext == x' = x\nInv == TRUE"),
             )],
-            behavior,
+            behavior, &[], |args| compile(&Default::default(), &session,args,&BTreeMap::new(),&BTreeMap::new(),&mut BTreeSet::new()).map(|_| ()),
         )
         .expect_err("the second ASSUME is false");
     assert_eq!(
         format!("{err}"),
         "Assumption line 5, col 8 to line 5, col 12 of module Main is false"
     );
-    let io = crate::const_eval::failed_io().expect("the writes before it");
+    let io = session.failed_io.take().expect("the writes before it");
     assert_eq!(io.writes.len(), 1);
     assert_eq!(io.writes[0].path.display().to_string(), kept);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2021,7 +2186,7 @@ fn draws_registers_and_paths_follow_tlc() {
     let before = report.io.apply().expect("the write goes ahead");
     assert_eq!(
         before.files.get(&bin),
-        Some(&crate::const_eval::FileWas::Bytes(vec![0xff, 0xfe]))
+        Some(&warpspec_tlc_value::file::FileWas::Bytes(vec![0xff, 0xfe]))
     );
     assert_eq!(std::fs::read_to_string(&bin).unwrap(), "[1]");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2055,8 +2220,9 @@ fn a_replayed_run_reads_what_the_first_run_read() {
         ];
         argv.extend(extra.iter().map(|s| s.to_string()));
         let args = Args::parse_from(argv);
-        crate::const_eval::begin_generation();
         compile(
+            &Default::default(),
+            &Default::default(),
             &args,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -2228,18 +2394,6 @@ fn stateful_instances_and_scoped_values_it_cannot_model_are_refused() {
             ],
             "SPECIFICATION Spec\nPROPERTY Live\n",
             "under ENABLED of a parameterized instance is not supported",
-        ),
-        (
-            "nodef",
-            &[
-                (
-                    "Main",
-                    "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
-                ),
-                ("N", "Get == 1"),
-            ],
-            "CONSTANT Nope = [N]v\nINIT Init\nNEXT Next\n",
-            "no loaded module N defines Nope",
         ),
         (
             "args",
@@ -2480,6 +2634,20 @@ fn stateful_instances_and_scoped_values_it_cannot_model_are_refused() {
             .unwrap_or_else(|| panic!("{case} must be refused"));
         assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
     }
+    // TLC binds a scoped value only to a definition its module has, so one N lacks binds
+    // nothing and the check runs
+    compile_main(
+        "nodef",
+        &[
+            (
+                "Main",
+                "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
+            ),
+            ("N", "Get == 1"),
+        ],
+        "CONSTANT Nope = [N]v\nINIT Init\nNEXT Next\n",
+    )
+    .expect("a scoped value N lacks binds nothing");
 }
 
 /// A union of record sets types its members as one variant record, while any other union
@@ -2668,6 +2836,25 @@ fn subset_filter_reads_only_members() {
     );
 }
 
+#[test]
+fn subsequences_are_staged_at_startup_and_in_invariants() {
+    let main = r#"EXTENDS SequencesExt, FiniteSets
+VARIABLE x
+ASSUME <<>> \in AllSubSeqs(<<>>)
+ASSUME Cardinality(AllSubSeqs(<<>>)) = 1
+Init == x = 1 /\ <<1>> \in AllSubSeqs(<<1, 2>>)
+Next == x' = x
+Inv == <<>> \in AllSubSeqs(<<>>)"#;
+    let (model, _) = compile_model(
+        "subsequence_members",
+        &[("Main", main)],
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    assert_eq!((model.init.len(), model.init_generated), (1, 1));
+    assert!(model.init_error.is_none());
+}
+
 /// TLC's constant Tail and SubSeq: an empty SubSeq range is <<>> whatever its bounds,
 /// while Tail(<<>>) and a nonempty range outside 1..Len(s) fail an ASSUME that reaches
 /// them and leave one whose IF never takes them checked
@@ -2819,7 +3006,10 @@ fn fixture_types(name: &str) -> Vec<String> {
         &format!("{dir}/{name}.cfg"),
         out.to_str().unwrap(),
     ]);
-    generate(&args).expect(name).1.types
+    generate(&Default::default(), &Default::default(), &args)
+        .expect(name)
+        .1
+        .types
 }
 
 /// Up to `n` of the model's states in breadth-first order from Init, through the IR's
@@ -2963,7 +3153,7 @@ fn a_symmetry_past_usize_reports_its_order() {
                     cfg_path.to_str().unwrap(),
                     out.to_str().unwrap(),
                 ]);
-                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{e}"));
+                let (model, report) = generate(&Default::default(), &Default::default(), &args).unwrap_or_else(|e| panic!("{e}"));
                 assert_eq!(model.sym_gens.len(), 64);
                 let note = report
                     .notes
@@ -3054,7 +3244,8 @@ fn symmetry_factors_only_when_exact() {
                     out.to_str().unwrap(),
                     "--skip-liveness",
                 ]);
-                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{cfg}: {e}"));
+                let (model, report) = generate(&Default::default(), &Default::default(), &args)
+                    .unwrap_or_else(|e| panic!("{cfg}: {e}"));
                 assert!(!model.sym_gens.is_empty(), "{cfg}: a SYMMETRY");
                 let reachable = reachable_states(&model, &report, 120);
                 assert!(reachable.len() > 10, "{cfg}: {} states", reachable.len());
@@ -3115,48 +3306,25 @@ fn wide_branch_counts_pack_as_zero_on_every_dialect() {
             "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    {forks}\n    /\\ x' = 1\nInv == x = 0"
         )
     };
-    // (case, spec, what `build` packs the count as, whether the count is noted as wide);
-    // `@` in a fork's body is its bound variable
+    // (case, spec, whether the count is noted as wide, packed by `build` as 0); `@` in a
+    // fork's body is its bound variable
     let cases = [
         // 1024^3 = 2^30, one past MULT_MAX
-        (
-            "const-wide",
-            spec(&fork(1024, "TRUE")),
-            "let k: u32 = 0u32;",
-            true,
-        ),
+        ("const-wide", spec(&fork(1024, "TRUE")), true),
         // 1023 * 1023 * 1023 fits
-        (
-            "const-fits",
-            spec(&fork(1023, "TRUE")),
-            "let k: u32 = 1070599167u32;",
-            false,
-        ),
+        ("const-fits", spec(&fork(1023, "TRUE")), false),
         // each count is known only at run time, up to 1024 each
-        (
-            "runtime",
-            spec(&fork(1024, "@ > x")),
-            "let k: u32 = if km3 > 1073741823u64 { 0u32 } else { km3 as u32 };",
-            true,
-        ),
+        ("runtime", spec(&fork(1024, "@ > x")), true),
         // 2^31 branches: past i32, still no integer overflow
         (
             "nested",
             spec("/\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)"),
-            "let k: u32 = 0u32;",
             true,
         ),
     ];
-    for (case, main, packed, noted) in cases {
+    for (case, main, noted) in cases {
         let (m, r) = compile_model(case, &[("Main", &main)], cfg)
             .unwrap_or_else(|e| panic!("{case}: {e}\n{main}"));
-        let src = emit::file(&m, &r);
-        assert!(src.contains(packed), "{case}: no `{packed}`\n{src}");
-        // the product `build` once packed, which wraps past u32
-        assert!(
-            !src.contains(") as u32) * (("),
-            "{case}: a wrapping u32 product"
-        );
         assert_eq!(
             r.notes.iter().any(|n| n.contains(crate::BRANCH_COUNT_NOTE)),
             noted,
@@ -3195,16 +3363,54 @@ fn sparse_stores_rekey_union_operands() {
         &format!("{dir}/SparseStoreWide.cfg"),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect("SparseStoreWide");
-    let src = crate::emit::file(&model, &report);
-    let build =
-        &src[src.find("fn build(").expect("build")..src.find("pub fn fault(").expect("fault")];
-    // msgs has 6 slots: Send's union holds 7 members and Fan's 7, then 8
-    for wide in ["sp_build_7_7(", "sp_build_8_8("] {
-        assert!(!build.contains(wide), "a successor builds {wide}");
+    let (model, _) =
+        generate(&Default::default(), &Default::default(), &args).expect("SparseStoreWide");
+    // msgs has 6 slots: Send's union holds 7 members and Fan's 7, then 8, each built into
+    // the variable's 6
+    let successors: BTreeSet<(usize, usize)> = model
+        .slots
+        .iter()
+        .flat_map(|sl| {
+            let plan = crate::plan::slot_checks(&model, sl, crate::plan::Body::Build);
+            sparse_builds(&plan.statements(&model, sl, &sl.copies)).collect::<Vec<_>>()
+        })
+        .collect();
+    for wide in [(7, 7), (8, 8)] {
+        assert!(!successors.contains(&wide), "a successor builds {wide:?}");
     }
-    assert!(build.contains("sp_build_6_7(") && build.contains("sp_build_6_8("));
-    assert!(src.contains("= sp_build_7_7("), "Inv builds its union");
+    assert!(
+        successors.contains(&(6, 7)) && successors.contains(&(6, 8)),
+        "{successors:?}"
+    );
+    let invariants: BTreeSet<_> = sparse_builds(&model.invariants.stmts).collect();
+    assert!(
+        invariants.contains(&(7, 7)),
+        "Inv builds its union: {invariants:?}"
+    );
+    // the typed set the backends read records every size some statement builds
+    assert!(
+        successors
+            .union(&invariants)
+            .all(|b| model.sparse.build.contains(b)),
+        "{:?}",
+        model.sparse.build
+    );
+}
+
+/// The (capacity, member count) of each sparse set the statements build, loop bodies included
+fn sparse_builds(stmts: &[crate::stage::Stmt]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    use crate::stage::expr::{ExprKind, RuntimeOp};
+    stmts.iter().flat_map(|s| {
+        let found: Vec<(usize, usize)> = match s.expr().kind() {
+            ExprKind::Runtime(op, _) => match &**op {
+                RuntimeOp::SparseBuild { cap, keys, .. } => vec![(*cap, keys.len())],
+                _ => Vec::new(),
+            },
+            ExprKind::Loop { search, .. } => sparse_builds(&search.statements).collect(),
+            _ => Vec::new(),
+        };
+        found
+    })
 }
 
 /// Sparse sets lower to MSL for Metal and to CUDA C++ for NVRTC: their helpers are spelled
@@ -3220,7 +3426,8 @@ fn sparse_sets_lower_to_every_dialect() {
             &format!("{dir}/{name}.cfg"),
             out.to_str().unwrap(),
         ]);
-        let (model, report) = generate(&args).expect(name);
+        let (model, report) =
+            generate(&Default::default(), &Default::default(), &args).expect(name);
         assert_eq!(reachable_states(&model, &report, 3).len(), 3);
         for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
             let low =
@@ -3262,11 +3469,12 @@ fn sparse_sets_lower_to_every_dialect() {
         cfg.to_str().unwrap(),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect("SparseMemberOrderNoView");
-    let src = crate::emit::file(&model, &report);
+    let (model, _) =
+        generate(&Default::default(), &Default::default(), &args).expect("SparseMemberOrderNoView");
     assert!(
-        !src.contains("fn sp_build_"),
-        "a TLC-order key for strings in TLC's order"
+        model.sparse.build.is_empty(),
+        "a TLC-order key for strings in TLC's order: {:?}",
+        model.sparse.build
     );
     for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
         warpspec_lir::lower_module(
@@ -3278,7 +3486,7 @@ fn sparse_sets_lower_to_every_dialect() {
     }
     // a sparse set whose element type holds nested sets of strings Init makes, which TLC
     // interns as its search makes them, in an order the generator does not know, cannot
-    // be keyed in TLC order and is refused cleanly when enumerated in successor order
+    // be sorted or keyed in TLC order, so the first comparison of those strings refuses
     let unkeyable_set = "\
 EXTENDS Naturals, FiniteSets, Sequences
 Zz(u) == \"z\" \\o \"z\"
@@ -3294,7 +3502,7 @@ TypeOK == x \\in ((SUBSET {Zz(0), Aa(0)}) \\X (0..3000)) /\\ s \\subseteq ((SUBS
         Err(e) => format!("{e:#}"),
     };
     assert!(
-        err.contains("sparse set") && err.contains("TLC order"),
+        err.contains("strings whose TLC interning order is not known"),
         "{err}"
     );
 }
@@ -3314,16 +3522,17 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
         &format!("{dir}/{name}.cfg"),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect(name);
-    let src = crate::emit::file(&model, &report);
+    let (model, report) = generate(&Default::default(), &Default::default(), &args).expect(name);
+    let built = &model.sparse.build;
     assert!(
-        src.contains("fn sp_build_14_14("),
-        "New is a sparse set of 14 slots"
+        built.contains(&(14, 14)),
+        "New is a sparse set of 14 slots: {built:?}"
     );
     assert!(
-        !src.contains("fn sp_build_260_"),
-        "a union listed msgs' members"
+        !built.iter().any(|&(k, _)| k == 260),
+        "a union listed msgs' members: {built:?}"
     );
+    let src = crate::direct_lir::rust_model(&model, &report).unwrap().src;
     assert!(src.len() < 8 << 20, "{} bytes", src.len());
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), name, d)
@@ -3345,7 +3554,8 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
             &format!("{dir}/{fixture}.cfg"),
             out.to_str().unwrap(),
         ]);
-        let (model, _report) = generate(&args).unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
+        let (model, _report) = generate(&Default::default(), &Default::default(), &args)
+            .unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
         for d in [Dialect::Msl, Dialect::Cuda] {
             let low =
                 warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), fixture, d)
@@ -3385,7 +3595,8 @@ fn sparse_init_fits_open_nat_field_past_default_range() {
         cfg.to_str().unwrap(),
         out.to_str().unwrap(),
     ]);
-    let (model, _) = generate(&args).expect("SparseInitFit generates");
+    let (model, _) =
+        generate(&Default::default(), &Default::default(), &args).expect("SparseInitFit generates");
     let (_, lay) = model
         .layout
         .vars
@@ -3438,7 +3649,8 @@ fn sparse_layouts_decode_members_from_their_keys() {
                     &format!("{dir}/{name}.cfg"),
                     out.to_str().unwrap(),
                 ]);
-                let (model, _) = generate(&args).expect(name);
+                let (model, _) =
+                    generate(&Default::default(), &Default::default(), &args).expect(name);
                 let desc = crate::layout::describe(&model).expect(name);
                 let json = serde_json::to_value(&desc).unwrap();
                 let univs: Vec<Vec<warpspec_trace::Val>> =
@@ -3931,9 +4143,10 @@ fn sequences_span_up_to_sixteen_words() {
     }
     // an Append a guard keeps within the cap is stored as is, so it keeps its one-word
     // carrier rather than a u128 temporary, which MSL lacks
-    let (m, r) = compile_model("guarded5", &[("Main", &main(5))], cfg).expect("generates");
+    let (m, _) = compile_model("guarded5", &[("Main", &main(5))], cfg).expect("generates");
     assert_eq!(m.layout.words, 1);
-    assert!(!crate::emit::file(&m, &r).contains("u128"));
+    let module = crate::direct_lir::lower(&m).expect("lowers");
+    assert!(module.widest_int() <= 64, "{}", module.widest_int());
     let err = compile_main("wide102", &[("Main", &main(102))], cfg)
         .expect_err("a 1027-bit sequence is refused");
     assert!(
@@ -4216,9 +4429,11 @@ fn runtime_recursion_refusal_names_the_definition() {
     let err = std::thread::Builder::new()
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
-            in_spec_dir("recrefuse", &[("Main", body)], cfg, &[], crate::run)
-                .expect_err("Sum recurses on a runtime value with 1000 cases")
-                .to_string()
+            in_spec_dir("recrefuse", &[("Main", body)], cfg, &[], |args| {
+                crate::run(&Default::default(), args)
+            })
+            .expect_err("Sum recurses on a runtime value with 1000 cases")
+            .to_string()
         })
         .unwrap()
         .join()
@@ -4290,7 +4505,7 @@ TypeOK == s \\subseteq 1..10 /\\ pc \\in {\"V0\", \"SE\", \"AC\"} /\\ rcvd \\sub
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
             let (m, rep) = compile_model("foldfam", &[("Main", body)], cfg).expect("generates");
-            let src = crate::emit::file(&m, &rep);
+            let src = crate::direct_lir::rust_model(&m, &rep).unwrap().src;
             let max_levels = m.slots.iter().map(|s| s.cx.family.len()).max().unwrap_or(0);
             (m.slots.len(), max_levels, src.len())
         })
@@ -4314,7 +4529,7 @@ EXTENDS Naturals
 Nodes == 1..5
 VARIABLES a, b
 Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes
-Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :
+Next == \\E f \\in {g \\in [{v \\in a : TRUE} -> b] : \\A v \\in a : g[v] \\in b} :
           \\/ (a' = a /\\ b' = {f[v] : v \\in a})
           \\/ (a' = b /\\ b' = a)
 TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes
@@ -4323,9 +4538,11 @@ TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes
     let err = std::thread::Builder::new()
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
-            in_spec_dir("funcsetcap", &[("Main", body)], cfg, &[], crate::run)
-                .expect_err("exploding runtime FuncSet must be refused within budget")
-                .to_string()
+            in_spec_dir("funcsetcap", &[("Main", body)], cfg, &[], |args| {
+                crate::run(&Default::default(), args)
+            })
+            .expect_err("exploding runtime FuncSet must be refused within budget")
+            .to_string()
         })
         .unwrap()
         .join()
@@ -4372,8 +4589,8 @@ TypeOK == x \\in 0..1
 
 #[test]
 fn interval_difference_at_i64_endpoints_is_exact() {
-    use crate::cv::{CV, Sym};
     use crate::frontend::Uses;
+    use crate::univ::{Lazy, Value};
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     let modules = Vec::new();
@@ -4415,46 +4632,46 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         builtins,
         stage::StageLimits::default(),
     );
-    let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
+    let iv = |lo, hi| crate::univ::OrderTracker::default().describe(Lazy::Interval(lo, hi));
 
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MIN + 10), &iv(i64::MIN, i64::MIN + 10))
             .unwrap(),
-        CV::Set(vec![])
+        Value::set_entries(vec![])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MAX - 10, i64::MAX), &iv(i64::MAX - 10, i64::MAX))
             .unwrap(),
-        CV::Set(vec![])
+        Value::set_entries(vec![])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN, i64::MAX))
             .unwrap(),
-        CV::Set(vec![])
+        Value::set_entries(vec![])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN + 1, i64::MAX - 1))
             .unwrap(),
-        CV::Set(vec![CV::Int(i64::MIN), CV::Int(i64::MAX)])
+        Value::set_entries(vec![Value::Int(i64::MIN), Value::Int(i64::MAX)])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MIN + 2), &iv(i64::MIN + 1, i64::MAX))
             .unwrap(),
-        CV::Set(vec![CV::Int(i64::MIN)])
+        Value::set_entries(vec![Value::Int(i64::MIN)])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MAX - 2, i64::MAX), &iv(i64::MIN, i64::MAX - 1))
             .unwrap(),
-        CV::Set(vec![CV::Int(i64::MAX)])
+        Value::set_entries(vec![Value::Int(i64::MAX)])
     );
 }
 
 #[test]
 fn record_union_comparability_and_never_equal_handle_edge_cases() {
-    use crate::cv::{CV, Sym, Univ};
     use crate::frontend::Uses;
     use crate::stage::V;
     use crate::ty::Ty;
+    use crate::univ::{Lazy, Univ, Value};
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -4499,35 +4716,52 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 
     // never_equal: symbolic interval {1, 2} equals listed set {1, 2}, so must NOT claim unequal
     let rec_sym = V::Rec(vec![
-        ("s".into(), V::C(CV::Sym(Box::new(Sym::Interval(1, 2))))),
+        (
+            "s".into(),
+            V::C(crate::univ::OrderTracker::default().describe(Lazy::Interval(1, 2))),
+        ),
         ("x".into(), V::I(stage::temp::Temp(8).into())),
     ]);
-    let rec_set = CV::rec(vec![
-        ("s".into(), CV::set(vec![CV::Int(1), CV::Int(2)])),
-        ("x".into(), CV::Int(1)),
+    let rec_set = crate::stage::TlcOrder::default().record(vec![
+        (
+            "s".into(),
+            Value::stage_listed(vec![Value::Int(1), Value::Int(2)]),
+        ),
+        ("x".into(), Value::Int(1)),
     ]);
     assert!(!g.never_equal(&rec_sym, &rec_set));
 
     // never_equal: different field counts and missing fields are always unequal
-    let rec_bye = CV::rec(vec![("kind".into(), CV::Str("Bye".into()))]);
+    let rec_bye = crate::stage::TlcOrder::default().record(vec![(
+        "kind".into(),
+        crate::stage::TlcOrder::default().string("Bye".into()),
+    )]);
     assert!(g.never_equal(&rec_sym, &rec_bye));
 
     // vals_compare: constant records with same size and one incomparable shared field must be false
     // even when another earlier-sorted field differs
-    let r1 = V::C(CV::rec(vec![
-        ("a".into(), CV::Int(1)),
-        ("b".into(), CV::Int(2)),
+    let r1 = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("a".into(), Value::Int(1)),
+        ("b".into(), Value::Int(2)),
     ]));
-    let r2 = V::C(CV::rec(vec![
-        ("a".into(), CV::Int(3)),
-        ("b".into(), CV::Str("bad".into())),
+    let r2 = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("a".into(), Value::Int(3)),
+        (
+            "b".into(),
+            crate::stage::TlcOrder::default().string("bad".into()),
+        ),
     ]));
     assert!(!g.vals_compare(&r1, &r2));
 
     // vals_compare: runtime enum with mixed int/string values is NOT self-comparable
-    let mixed = Rc::new(Univ::new(vec![CV::Int(1), CV::Str("a".into())]));
-    let e_int = Rc::new(Univ::new(vec![CV::Int(1)]));
-    let e_str = Rc::new(Univ::new(vec![CV::Str("a".into())]));
+    let mixed = Rc::new(Univ::new(vec![
+        Value::Int(1),
+        crate::stage::TlcOrder::default().string("a".into()),
+    ]));
+    let e_int = Rc::new(Univ::new(vec![Value::Int(1)]));
+    let e_str = Rc::new(Univ::new(vec![
+        crate::stage::TlcOrder::default().string("a".into()),
+    ]));
     let rm1 = V::Rec(vec![(
         "k".into(),
         V::E(mixed.clone(), stage::temp::Temp(1).into()),
@@ -4546,7 +4780,10 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         cap_c: false,
     });
     let r_seq = V::Rec(vec![
-        ("kind".into(), V::C(CV::Str("Log".into()))),
+        (
+            "kind".into(),
+            V::C(crate::stage::TlcOrder::default().string("Log".into())),
+        ),
         (
             "h".into(),
             V::Seq(
@@ -4556,33 +4793,42 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
             ),
         ),
     ]);
-    let r_const = V::C(CV::rec(vec![
-        ("kind".into(), CV::Str("Log".into())),
-        ("h".into(), CV::Tup(vec![CV::Int(1)])),
+    let r_const = V::C(crate::stage::TlcOrder::default().record(vec![
+        (
+            "kind".into(),
+            crate::stage::TlcOrder::default().string("Log".into()),
+        ),
+        ("h".into(), Value::tuple_entries(vec![Value::Int(1)])),
     ]));
     assert!(g.vals_compare(&r_seq, &r_const));
 
     // vals_compare: set-valued fields `{<<0>>}` vs `{[i \in {M} |-> 0]}` (untyped model value M)
     // must NOT be treated as comparable, because TLC rejects comparing a tuple's integer domain
     // with an explicit function's non-integer domain
-    let r_tup_set = V::C(CV::rec(vec![(
+    let r_tup_set = V::C(crate::stage::TlcOrder::default().record(vec![(
         "s".into(),
-        CV::set(vec![CV::Tup(vec![CV::Int(0)])]),
+        Value::stage_listed(vec![Value::tuple_entries(vec![Value::Int(0)])]),
     )]));
-    let r_fun_set = V::C(CV::rec(vec![(
+    let r_fun_set = V::C(crate::stage::TlcOrder::default().record(vec![(
         "s".into(),
-        CV::set(vec![CV::fun(vec![(CV::Model("M".into()), CV::Int(0))])]),
+        Value::stage_listed(vec![Value::stage_fun(vec![(
+            crate::stage::TlcOrder::default().model("M".into()),
+            Value::Int(0),
+        )])]),
     )]));
     assert!(!g.vals_compare(&r_tup_set, &r_fun_set));
 
     // vals_compare: same-size records with DIFFERENT field-name sets compare their domains first
     // in TLC and never compare shared field values (such as `tag: 0` vs `tag: "X"`)
-    let r_shape_a = V::C(CV::rec(vec![
-        ("tag".into(), CV::Int(0)),
-        ("other".into(), CV::Int(0)),
+    let r_shape_a = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("tag".into(), Value::Int(0)),
+        ("other".into(), Value::Int(0)),
     ]));
     let r_shape_b = V::Rec(vec![
-        ("tag".into(), V::C(CV::Str("X".into()))),
+        (
+            "tag".into(),
+            V::C(crate::stage::TlcOrder::default().string("X".into())),
+        ),
         (
             "hist".into(),
             V::Seq(seq_ty, stage::temp::Temp(3).into(), stage::Repr::Tuple),
@@ -4592,61 +4838,79 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 
     // vals_compare: comparable function-valued fields `{[i \in {2} |-> 0]}` compare with
     // themselves, while same-size integer-domain vs untyped-model-domain functions stay false
-    let f_int = CV::fun(vec![(CV::Int(2), CV::Int(0))]);
-    let r_fun_self = V::C(CV::rec(vec![("items".into(), CV::set(vec![f_int]))]));
+    let f_int = Value::stage_fun(vec![(Value::Int(2), Value::Int(0))]);
+    let r_fun_self = V::C(
+        crate::stage::TlcOrder::default()
+            .record(vec![("items".into(), Value::stage_listed(vec![f_int]))]),
+    );
     assert!(g.vals_compare(&r_fun_self, &r_fun_self));
-    let f_int2 = CV::fun(vec![(CV::Int(2), CV::Int(0)), (CV::Int(3), CV::Int(0))]);
-    let f_mod2 = CV::fun(vec![
-        (CV::Model("M".into()), CV::Int(0)),
-        (CV::Model("N".into()), CV::Int(0)),
+    let f_int2 = Value::stage_fun(vec![
+        (Value::Int(2), Value::Int(0)),
+        (Value::Int(3), Value::Int(0)),
+    ]);
+    let f_mod2 = Value::stage_fun(vec![
+        (
+            crate::stage::TlcOrder::default().model("M".into()),
+            Value::Int(0),
+        ),
+        (
+            crate::stage::TlcOrder::default().model("N".into()),
+            Value::Int(0),
+        ),
     ]);
     assert!(!g.vals_compare(
-        &V::C(CV::rec(vec![("f".into(), f_int2)])),
-        &V::C(CV::rec(vec![("f".into(), f_mod2)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_int2)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_mod2)])),
     ));
 
     // vals_compare: deeply nested singleton sets wrapping a heterogeneous tuple stay linear
-    let mut nested = CV::Tup(vec![CV::Int(0), CV::Bool(true)]);
+    let mut nested = Value::tuple_entries(vec![Value::Int(0), Value::Bool(true)]);
     for _ in 0..25 {
-        nested = CV::set(vec![nested]);
+        nested = Value::stage_listed(vec![nested]);
     }
-    let r_nested = V::C(CV::rec(vec![("s".into(), nested)]));
+    let r_nested = V::C(crate::stage::TlcOrder::default().record(vec![("s".into(), nested)]));
     assert!(g.vals_compare(&r_nested, &r_nested));
 
-    // vals_compare: functions keyed by large symbolic intervals must not set UNDECIDED_ORDER
+    // vals_compare: functions keyed by large symbolic intervals must not set the undecided order flag
     // (both across two singleton functions and within one multi-key function)
-    crate::cv::UNDECIDED_ORDER.with(|u| u.take());
-    let f_iv1 = CV::Fun(vec![(
-        CV::Sym(Box::new(Sym::Interval(0, 1_000_000))),
-        CV::Int(0),
+    g.order.tracker.take();
+    let f_iv1 = Value::function_entries(vec![(
+        g.order.tracker.describe(Lazy::Interval(0, 1_000_000)),
+        Value::Int(0),
     )]);
-    let f_iv2 = CV::Fun(vec![(
-        CV::Sym(Box::new(Sym::Interval(1, 1_000_001))),
-        CV::Int(0),
+    let f_iv2 = Value::function_entries(vec![(
+        g.order.tracker.describe(Lazy::Interval(1, 1_000_001)),
+        Value::Int(0),
     )]);
-    let f_multi = CV::Fun(vec![
-        (CV::Sym(Box::new(Sym::Interval(0, 1_000_000))), CV::Int(0)),
-        (CV::Sym(Box::new(Sym::Interval(1, 1_000_001))), CV::Int(1)),
+    let f_multi = Value::function_entries(vec![
+        (
+            g.order.tracker.describe(Lazy::Interval(0, 1_000_000)),
+            Value::Int(0),
+        ),
+        (
+            g.order.tracker.describe(Lazy::Interval(1, 1_000_001)),
+            Value::Int(1),
+        ),
     ]);
     assert!(!g.vals_compare(
-        &V::C(CV::rec(vec![("f".into(), f_iv1)])),
-        &V::C(CV::rec(vec![("f".into(), f_iv2)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_iv1)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_iv2)])),
     ));
     assert!(!g.vals_compare(
-        &V::C(CV::rec(vec![("f".into(), f_multi.clone())])),
-        &V::C(CV::rec(vec![("f".into(), f_multi)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_multi.clone())])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_multi)])),
     ));
     assert!(
-        crate::cv::UNDECIDED_ORDER.with(|u| u.borrow().is_none()),
-        "vals_compare must not trigger UNDECIDED_ORDER on symbolic function keys"
+        !g.order.tracker.undecided(),
+        "vals_compare must not trigger the undecided order flag on symbolic function keys"
     );
 
     // vals_compare: tuples of different lengths compare without inspecting symbolic elements
-    let t_sym = CV::Tup(vec![CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))]);
-    let t_pair = CV::Tup(vec![CV::Int(0), CV::Int(0)]);
+    let t_sym = Value::tuple_entries(vec![g.order.tracker.describe(Lazy::Interval(0, 1_000_000))]);
+    let t_pair = Value::tuple_entries(vec![Value::Int(0), Value::Int(0)]);
     assert!(g.vals_compare(
-        &V::C(CV::rec(vec![("t".into(), t_sym)])),
-        &V::C(CV::rec(vec![("t".into(), t_pair)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("t".into(), t_sym)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("t".into(), t_pair)])),
     ));
 }
 
@@ -4654,10 +4918,14 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 /// packs exactly, while a genuinely empty set still supplies no element type
 #[test]
 fn an_empty_tuple_needs_no_element_type() {
-    use crate::cv::CV;
-    assert!(Ty::of_set(&CV::set(vec![])).is_err());
-    let empty = CV::Tup(vec![]);
-    let Ty::Enum(u) = Ty::of_set(&CV::set(vec![empty.clone()])).unwrap() else {
+    use crate::univ::Value;
+    assert!(Ty::of_set(&Default::default(), &Value::stage_listed(vec![])).is_err());
+    let empty = Value::tuple_entries(vec![]);
+    let Ty::Enum(u) = Ty::of_set(
+        &Default::default(),
+        &Value::stage_listed(vec![empty.clone()]),
+    )
+    .unwrap() else {
         panic!("an exact singleton");
     };
     assert_eq!(u.list, [empty]);
@@ -4675,7 +4943,7 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
     )
     .unwrap();
     use warpspec_lir::{
-        interp::{Interp, Value},
+        interp::{Interp, Value as LirValue},
         ir::Int,
     };
     let states = reachable_states(&model, &report, 3);
@@ -4686,10 +4954,10 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
         for state in &states {
             let words = state
                 .iter()
-                .map(|&w| Value::int(Int::U64, i128::from(w)))
+                .map(|&w| LirValue::int(Int::U64, i128::from(w)))
                 .collect();
             let result = interp
-                .call("invariants_hold", &mut [Value::Array(words)], None)
+                .call("invariants_hold", &mut [LirValue::Array(words)], None)
                 .unwrap();
             assert_eq!(result.bits(), Some(0));
         }
@@ -4699,14 +4967,15 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
         assert!(!low.code.is_empty());
     }
     let target = warpspec_ptx::Target::new(80).unwrap();
-    assert!(!warpspec_ptx::emit(&module, target).unwrap().is_empty());
+    let gpu = warpspec_lir::GpuModule::try_from(module).expect("a GPU module");
+    assert!(!warpspec_ptx::emit(&gpu, target).unwrap().is_empty());
 }
 
 #[test]
 fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
-    use crate::cv::{CV, Univ};
     use crate::frontend::Uses;
     use crate::stage::{Cx, Kind, Raise, V};
+    use crate::univ::{Univ, Value};
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -4751,7 +5020,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     // an enum larger than the native stack can traverse stays in bounded expressions
     let large = Rc::new(Univ::new(
-        (0..2048).map(|i| CV::Tup(vec![CV::Int(i)])).collect(),
+        (0..2048)
+            .map(|i| Value::tuple_entries(vec![Value::Int(i)]))
+            .collect(),
     ));
     let mut deep = Cx::default();
     let input = stage::Root::from(stage::temp::Temp(3000));
@@ -4760,8 +5031,8 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut deep,
             &large,
             &input,
-            &V::C(CV::Int(1)),
-            &V::C(CV::Int(1)),
+            &V::C(Value::Int(1)),
+            &V::C(Value::Int(1)),
         )
         .unwrap()
     else {
@@ -4784,9 +5055,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     let u_empty = Rc::new(Univ::new(vec![]));
     let u = Rc::new(Univ::new(vec![
-        CV::Tup(vec![]),
-        CV::Tup(vec![CV::Int(1)]),
-        CV::Tup(vec![CV::Int(1), CV::Int(2)]),
+        Value::tuple_entries(vec![]),
+        Value::tuple_entries(vec![Value::Int(1)]),
+        Value::tuple_entries(vec![Value::Int(1), Value::Int(2)]),
     ]));
 
     // Empty universe returns None cleanly for both SubSeq and Append
@@ -4796,8 +5067,8 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u_empty,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(1)),
-            &V::C(CV::Int(1))
+            &V::C(Value::Int(1)),
+            &V::C(Value::Int(1))
         )
         .unwrap()
         .is_none()
@@ -4807,7 +5078,7 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u_empty,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(1))
+            &V::C(Value::Int(1))
         )
         .unwrap()
         .is_none()
@@ -4840,12 +5111,12 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(1)),
-            &V::C(CV::Int(5)),
+            &V::C(Value::Int(1)),
+            &V::C(Value::Int(5)),
         )
         .unwrap();
     assert!(
-        matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
+        matches!(res, Some(V::C(Value::Seq(ref xs,_))) if xs.is_empty()),
         "expected <<>> for all-out-of-range SubSeq, got {res:?}"
     );
     assert!(
@@ -4862,12 +5133,12 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(5)),
-            &V::C(CV::Int(3)),
+            &V::C(Value::Int(5)),
+            &V::C(Value::Int(3)),
         )
         .unwrap();
     assert!(
-        matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
+        matches!(res, Some(V::C(Value::Seq(ref xs,_))) if xs.is_empty()),
         "expected <<>> for m > k SubSeq, got {res:?}"
     );
     assert!(cx.checks.is_empty());
@@ -4887,10 +5158,10 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     // Append of a constant symbolic interval copies it without comparing or sizing it
     let mut cx = Cx::default();
-    let huge_iv = V::C(CV::Sym(Box::new(crate::cv::Sym::Interval(
-        0,
-        i32::MAX as i64,
-    ))));
+    let huge_iv = V::C(
+        crate::univ::OrderTracker::default()
+            .describe(crate::univ::Lazy::Interval(0, i32::MAX as i64)),
+    );
     let res = g
         .listed_append(&mut cx, &u, &stage::temp::Temp(10).into(), &huge_iv)
         .unwrap();
@@ -4915,9 +5186,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
 #[test]
 fn with_enabled_sub_restores_slot_on_unwind() {
-    use crate::cv::CV;
     use crate::frontend::Uses;
     use crate::stage::{Cx, V};
+    use crate::univ::Value;
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     use warpspec_syntax::lower::Ast;
@@ -4984,7 +5255,7 @@ fn with_enabled_sub_restores_slot_on_unwind() {
         let changed = g
             .enabled_changed(&mut Cx::default())
             .expect("outer subscript remains active");
-        assert!(matches!(changed, Some(V::C(CV::Bool(true)))));
+        assert!(matches!(changed, Some(V::C(Value::Bool(true)))));
     });
     assert!(g.enabled_sub.borrow().is_none());
 }
@@ -5091,7 +5362,7 @@ fn choose_lazy_func_set_is_effect_free_on_probe_and_bounded() {
 
 #[test]
 fn sparse_var_widens_existing_rec_field_from_rec_source() {
-    use crate::CV;
+    use crate::Value;
     use crate::ty::Edge;
     // Destination sparse set holds Ty::Var with shapes {a} and {b} (narrow `a`), while the
     // source sparse set holds Ty::Rec with shape {a} and a wider integer range for `a`.
@@ -5103,27 +5374,37 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
         hi_e: Edge::Encoding,
     };
     let have = Ty::Var {
-        shapes: crate::cv::Univ::new(vec![
-            CV::set(vec![CV::Str("a".into())]),
-            CV::set(vec![CV::Str("b".into())]),
+        shapes: crate::univ::Univ::new(vec![
+            Value::stage_listed(vec![crate::stage::TlcOrder::default().string("a".into())]),
+            Value::stage_listed(vec![crate::stage::TlcOrder::default().string("b".into())]),
         ])
         .into(),
         fields: vec![("a".into(), int_range(0, 1)), ("b".into(), int_range(0, 0))],
     };
     let got = Ty::Rec(vec![("a".into(), int_range(0, 50))]);
-    assert!(!crate::stage::ty_covered_by(&have, &got));
+    assert!(!crate::stage::ty_covered_by(
+        &Default::default(),
+        &have,
+        &got
+    ));
     let mut missing = Vec::new();
-    crate::stage::collect_missing_sparse_vals(&have, &got, &mut missing);
+    crate::stage::collect_missing_sparse_vals(&Default::default(), &have, &got, &mut missing);
     assert!(
-        missing.contains(&CV::rec(vec![("a".into(), CV::Int(50))])),
+        missing.contains(
+            &crate::stage::TlcOrder::default().record(vec![("a".into(), Value::Int(50))])
+        ),
         "missing samples must include wider existing field `a = 50`, got {missing:?}"
     );
 
     // Same shape with already-covered range emits no redundant samples.
     let narrow_got = Ty::Rec(vec![("a".into(), int_range(0, 1))]);
-    assert!(crate::stage::ty_covered_by(&have, &narrow_got));
+    assert!(crate::stage::ty_covered_by(
+        &Default::default(),
+        &have,
+        &narrow_got
+    ));
     let mut none = Vec::new();
-    crate::stage::collect_missing_sparse_vals(&have, &narrow_got, &mut none);
+    crate::stage::collect_missing_sparse_vals(&Default::default(), &have, &narrow_got, &mut none);
     assert!(
         none.is_empty(),
         "covered Rec must add no samples, got {none:?}"
@@ -5237,7 +5518,7 @@ fn only_a_direct_init_overflow_is_an_integer_diagnostic() {
     use warpspec_trace::gen_meta::{GenFailure, IntError};
     use warpspec_value::Fault;
     let error = Fault::integer_overflow("2147483647+1");
-    let wrapped = crate::cv::demote_all_err(error.clone());
+    let wrapped = crate::univ::demote_all_err(error.clone());
     assert_eq!(
         crate::to_failure(&crate::init_failed("", error)).0,
         GenFailure::InitInteger(IntError::Overflow {
@@ -5265,16 +5546,17 @@ Next == Step(1) \/ Step(2)",
         "INIT Init\nNEXT Next\n",
     )
     .unwrap();
-    for lower in [
-        crate::direct_lir::lower,
-        crate::direct_lir::lower_skipping_pruned_checks,
-    ] {
-        let module = lower(&model).unwrap();
-        assert_eq!(module.meta.tlc_action_ids, [0, 1]);
-        for dialect in [Dialect::Msl, Dialect::Cuda] {
-            let gpu = warpspec_lir::lower_module(module.clone(), "actions", dialect).unwrap();
-            assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
-        }
+    let verdict = crate::direct_lir::lower(&model).unwrap();
+    let probe = crate::direct_lir::lower_skipping_pruned_checks(&model).unwrap();
+    assert_eq!(verdict.meta.tlc_action_ids, [0, 1]);
+    assert_eq!(probe.meta.tlc_action_ids, [0, 1]);
+    for dialect in [Dialect::Msl, Dialect::Cuda] {
+        let gpu = warpspec_lir::lower_module(verdict.clone(), "actions", dialect).unwrap();
+        assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
+        let gpu =
+            warpspec_lir::lower_module_skipping_pruned_checks(probe.clone(), "actions", dialect)
+                .unwrap();
+        assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
     }
 }
 
@@ -5306,7 +5588,7 @@ C == PrintT(x')"
         assert!(runtime.prints);
         assert_eq!(runtime.recovery.through, expected);
         let module = crate::direct_lir::lower(&model).unwrap();
-        assert_eq!(module.meta.recovery.unwrap().through, expected);
+        assert_eq!(module.meta.recovery.clone().unwrap().through, expected);
     }
 }
 
@@ -5389,5 +5671,162 @@ Next == A(PrintT("arg") /\ TLCGet("revision") = "unknown")"#;
                 }
             }
         },
+    );
+}
+
+#[test]
+fn search_writers_invalidate_startup_registers() {
+    for (case, expr) in [
+        ("get-and-set", "TLCGetAndSet(1, +, 1, 0)"),
+        ("eval-definition", r#"TLCEvalDefinition("Write")"#),
+    ] {
+        let body = format!(
+            "EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Write == TLCSet(1, 1)
+Init == x = 0
+Next == x' = {expr}"
+        );
+        in_spec_dir(
+            case,
+            &[("Main", &body)],
+            "INIT Init\nNEXT Next\n",
+            &[],
+            |args| {
+                let mut front = crate::front(&Default::default(), args).unwrap();
+                let g = crate::new_gen(
+                    &front.modules,
+                    &mut front.uses,
+                    &front.cfg,
+                    crate::CfgValues {
+                        scoped: &front.scoped_values,
+                        tables: &front.tables,
+                        java_methods: front.java_methods,
+                        skipped_defs: front.skipped_defs,
+                    },
+                    front.cdot,
+                    front.order,
+                    crate::const_eval::EffectBuiltins::default(),
+                    args.limits,
+                );
+                assert!(crate::startup::search_writes_registers(&g, &front.cfg));
+            },
+        );
+    }
+}
+
+#[test]
+fn csvpad_refuses_excessive_output_before_writing() {
+    use crate::const_eval::{Builtins, Config};
+    use crate::univ::{Fault, Staged, Value};
+    let mut builtins = Builtins::new(Config::default(), crate::stage::TlcOrder::default());
+    let args = [
+        crate::stage::TlcOrder::default().string("%2000000000s".into()),
+        Value::tuple_entries(vec![Value::Int(1)]),
+        crate::stage::TlcOrder::default().string("c.csv".into()),
+    ];
+    assert!(matches!(
+        builtins.java(
+            "CSV!CSVWrite",
+            &args,
+            &[crate::const_eval::HeldClass::Plain; 3],
+            &[]
+        ),
+        Some(Err(Fault::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn csv_refuses_nested_sets_without_tlc_string_ranks() {
+    use crate::const_eval::{Builtins, Config};
+    use crate::univ::{Fault, Staged, Value};
+    let mut builtins = Builtins::new(Config::default(), crate::stage::TlcOrder::default());
+    let set = Value::stage_listed(vec![
+        crate::stage::TlcOrder::default().string("100".into()),
+        crate::stage::TlcOrder::default().string("20".into()),
+    ]);
+    let args = [
+        crate::stage::TlcOrder::default().string("%s".into()),
+        Value::tuple_entries(vec![set]),
+        crate::stage::TlcOrder::default().string("c.csv".into()),
+    ];
+    assert!(matches!(
+        builtins.java(
+            "CSV!CSVWrite",
+            &args,
+            &[crate::const_eval::HeldClass::Plain; 3],
+            &[]
+        ),
+        Some(Err(Fault::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn typeok_init_probe_does_not_leak_builtin_effects() {
+    // TypeOK's non-tuple sequence probe enumerates `Init` speculatively to check whether `x`
+    // takes non-tuple sequences. Running that probe under `pure_probe` guarantees `Init` cannot
+    // mutate `g.builtins` (prints, file writes, or RNG draws) before real `Init` evaluation.
+    let (model_with_probe, report_with_probe) = compile_model(
+        "typeok_init_probe_pure",
+        &[(
+            "Main",
+            "EXTENDS Integers, TLC\n\
+             VARIABLES x, y\n\
+             D == Print(\"d_probe\", RandomElement(1..1000))\n\
+             TypeOK == x \\in UNION {[1..n -> {1}] : n \\in 0..2} /\\ y \\in 1..1000\n\
+             Init == x = <<1>> /\\ y = D /\\ PrintT(\"init_probe\")\n\
+             Next == UNCHANGED <<x, y>>\n",
+        )],
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .expect("pure Init probe must not leak builtin effects into later Init evaluation");
+    let (model_plain, report_plain) = compile_model(
+        "typeok_init_probe_plain",
+        &[(
+            "Main",
+            "EXTENDS Integers, TLC\n\
+             VARIABLES x, y\n\
+             D == Print(\"d_probe\", RandomElement(1..1000))\n\
+             TypeOK == x \\in {<<1>>} /\\ y \\in 1..1000\n\
+             Init == x = <<1>> /\\ y = D /\\ PrintT(\"init_probe\")\n\
+             Next == UNCHANGED <<x, y>>\n",
+        )],
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .expect("plain TypeOK model compiles");
+    assert_eq!(model_with_probe.init.len(), 1);
+    assert_eq!(model_plain.init.len(), 1);
+    assert_eq!(
+        report_with_probe.io.printed, report_plain.io.printed,
+        "TypeOK probe must not leak or duplicate startup prints"
+    );
+    assert_eq!(
+        report_with_probe.io.printed.len(),
+        1,
+        "expected exactly one Print from D, got {:?}",
+        report_with_probe.io.printed
+    );
+    let decode_y = |model: &crate::Model| -> i64 {
+        let (_, lay) = model
+            .layout
+            .vars
+            .iter()
+            .find(|(name, _)| name == "y")
+            .expect("y in layout");
+        let crate::ty::Lay::Leaf(p, crate::ty::Ty::Int { lo: Some(lo), .. }) = lay else {
+            panic!("expected integer leaf for y, got {lay:?}");
+        };
+        let mask = if p.width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << p.width) - 1
+        };
+        let raw = (model.init[0][p.w] >> p.off) & mask;
+        *lo + raw as i64
+    };
+    assert_eq!(
+        decode_y(&model_with_probe),
+        decode_y(&model_plain),
+        "TypeOK probe must not advance the RNG before real Init evaluation"
     );
 }

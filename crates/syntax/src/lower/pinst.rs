@@ -16,7 +16,7 @@ use super::{
     operator_substitute, rename,
 };
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Every name `a` binds: quantified, CHOOSE, set and function variables, LAMBDA parameters, and
 /// LET definitions with their parameters
@@ -218,7 +218,7 @@ pub fn parameterize(inst: &Instance, group: &[Module], x: Expanded) -> Result<Ex
             }
         }
         let body = thread(&body, &qs, &arity);
-        defs.push(Rc::new(Def {
+        defs.push(Arc::new(Def {
             name: d.name.clone(),
             params: qs.iter().cloned().chain(d.params.iter().cloned()).collect(),
             op_arity: inst
@@ -235,12 +235,12 @@ pub fn parameterize(inst: &Instance, group: &[Module], x: Expanded) -> Result<Ex
     }
     // `P(x)!Thm` for a theorem `Thm == e` of M is e; the front end names the statement `Thm!:`
     let names: HashSet<String> = defs.iter().map(|d| d.name.clone()).collect();
-    let thms: Vec<Rc<Def>> = defs
+    let thms: Vec<Arc<Def>> = defs
         .iter()
         .filter_map(|d| {
             let base = d.name.strip_suffix("!:")?;
             (!names.contains(base)).then(|| {
-                Rc::new(Def {
+                Arc::new(Def {
                     name: base.to_string(),
                     params: d.params.clone(),
                     op_arity: d.op_arity.clone(),

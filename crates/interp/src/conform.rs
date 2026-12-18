@@ -10,13 +10,15 @@ use std::time::Instant;
 use serde_json::{Map, Value as Json, json};
 
 use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
-use crate::check::{Limits, Prepared, StartupFail, Stop, check_assumptions, prepare, show_state};
+use crate::check::{Limits, Stop};
 use crate::diag::next_action_names;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
+use crate::render::show_state;
+use crate::startup::{Prepared, StartupFail, check_assumptions, prepare};
 use crate::value::{Budget, Value};
 
 fn hash_state(vals: &[Value]) -> u64 {
@@ -95,8 +97,9 @@ impl FrontierEntry {
 }
 
 /// Runs tier-0 trace conformance on `prog`, returning the JSON representation of `Run`.
-pub(crate) fn run(
-    prog: &Program,
+pub(crate) fn run<'p>(
+    prog: &'p Program,
+    authority: crate::capability::Authority<'p>,
     opts: &ConformOptions,
     limits: Limits,
     stack: usize,
@@ -111,7 +114,7 @@ pub(crate) fn run(
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
         cancel: limits.cancel.clone(),
     };
-    let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
+    let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, opts, start);
     if let Some(why) = m.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));
@@ -167,7 +170,7 @@ fn run_inner<'a>(
         ))));
     }
     let known_actions = next_action_names(m);
-    let steps = parse_and_resolve(&opts.log_text, &prog.vars, &known_actions)?;
+    let steps = parse_and_resolve(&opts.log_text, &prog.hir.vars, &known_actions)?;
     let observations = steps.len() as u64;
 
     let checked_invs: Vec<String> = if opts.invariants {
@@ -214,7 +217,7 @@ fn run_inner<'a>(
     let mut frontier: BudgetedVec<FrontierEntry> = BudgetedVec::new();
     let mut init_count: u64 = 0;
     let mut limit_stop: Option<String> = None;
-    let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
+    let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
@@ -1086,7 +1089,7 @@ fn state_kept<'a>(
     let prev = m.level.get();
     let out = (|| -> Result<bool, Fault> {
         m.level.set(level);
-        for c in &prog.constraints {
+        for c in &prog.plan.constraints {
             match m.eval(c, &None, &Ctx::succ(None, St::Full(next)))? {
                 Value::Bool(true) => {}
                 Value::Bool(false) => return Ok(false),
@@ -1100,7 +1103,7 @@ fn state_kept<'a>(
         if let Some(cur) = cur {
             m.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(cur), St::Full(next));
-            for c in &prog.action_constraints {
+            for c in &prog.plan.action_constraints {
                 match m.eval(c, &None, &cx)? {
                     Value::Bool(true) => {}
                     Value::Bool(false) => return Ok(false),
@@ -1156,6 +1159,7 @@ fn check_init_state<'p>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1177,6 +1181,7 @@ fn check_init_state<'p>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1229,6 +1234,7 @@ fn check_step_and_state<'a>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1250,6 +1256,7 @@ fn check_step_and_state<'a>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1397,7 +1404,7 @@ fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) ->
     let mut diffs = Vec::new();
     for (idx, expected) in &obs.vars {
         if !value_matches_json(&st[*idx], expected, budget) {
-            let name = &prog.vars[*idx];
+            let name = &prog.hir.vars[*idx];
             diffs.push(json!({
                 "var": name,
                 "expected": expected,
@@ -1549,7 +1556,7 @@ fn value_matches_json(val: &Value, expected: &Json, budget: Budget<'_>) -> bool 
                 }
             }
             match val {
-                Value::Rec(fs) => {
+                Value::Rec(fs, _) => {
                     fs.len() == obj.len()
                         && fs.iter().all(|(k, v)| {
                             obj.get(k.as_str())

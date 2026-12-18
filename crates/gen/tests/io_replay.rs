@@ -103,6 +103,7 @@ fn replay_sees_what_the_recorded_run_saw() {
 /// Reads a file before any process runs, through a directory and a link that the last
 /// process removes, then runs one that rewrites it and writes another, and one that replaces
 /// that other with a directory; TLC passes every ASSUME
+#[cfg(unix)]
 const ORDER_SPEC: &str = r#"---- MODULE Rp ----
 EXTENDS TLC, IOUtils
 VARIABLE x
@@ -265,8 +266,8 @@ fn a_run_without_effects_says_when_it_needed_one() {
 #[test]
 fn startup_draws_require_the_same_calls_in_order() {
     use serde_json::{Value, json};
-    use warpspec_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
-    use warpspec_value::{Budget, Lazy, Value as Tla};
+    use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
+    use warpspec_tlc_value::{Budget, Lazy, Value as Tla};
 
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -377,4 +378,63 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
             assert!(!dir.join("out.json").exists());
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_can_remove_a_directory_created_by_an_earlier_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let spec = r#"---- MODULE Rp ----
+EXTENDS TLC, IOUtils, Json, CSV
+VARIABLE x
+ASSUME JsonSerialize("sub/a.json", <<0>>)
+ASSUME IOExec(<<"sh", "-c", "rm sub/a.json && rmdir sub">>).exitValue = 0
+ASSUME CSVRecords("sub") = 0
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    std::fs::write(dir.join("Rp.tla"), spec).unwrap();
+    std::fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    for args in [
+        &["--io-record", "rec.json"][..],
+        &["--no-effects", "--io-replay", "rec.json"],
+    ] {
+        let out = generate(dir, args);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!dir.join("sub").exists());
+        let record: serde_json::Value = serde_json::from_str(&read(dir, "rec.json")).unwrap();
+        assert_eq!(record["ran"].as_object().unwrap().len(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_keeps_the_file_identity_seen_before_a_link_was_replaced() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let spec = r#"---- MODULE Rp ----
+EXTENDS TLC, Json
+VARIABLE x
+ASSUME JsonSerialize("state.json", <<1>>)
+ASSUME JsonDeserialize("link.json") = <<1>>
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    fs::write(dir.join("Rp.tla"), spec).unwrap();
+    fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    fs::write(dir.join("state.json"), "[0]").unwrap();
+    fs::hard_link(dir.join("state.json"), dir.join("link.json")).unwrap();
+    let out = generate(dir, &["--io-record", "rec.json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(read(dir, "link.json"), "[1]");
+    fs::remove_file(dir.join("link.json")).unwrap();
+    fs::write(dir.join("link.json"), "[2]").unwrap();
+    let out = generate(dir, &["--no-effects", "--io-replay", "rec.json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(read(dir, "link.json"), "[2]");
 }

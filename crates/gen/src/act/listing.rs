@@ -12,12 +12,13 @@
 //! unreachable arms of constant conditions.
 
 use super::{Cont, Cx, Env, Gen, V, Walk, has_conj};
-use crate::cv::{CV, CapSide, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side};
 use crate::stage::{
     AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, OriginTree, SetX, SharedBuilt, SharedSet,
-    ViewNorm, bind, is_const, lookup, norm, op_scope_id, sort_stops,
+    ViewNorm, is_const, lookup, op_scope_id, sort_stops,
 };
 use crate::stage::{PredRaise, Raise};
+use crate::univ::Staged;
+use crate::univ::{CapSide, Lazy, R, TlcEnumerableClass, Value, cap_enumerated_side};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -440,8 +441,11 @@ struct ElemForm {
 /// the set ended the branch at TLC's error
 type Walked<'a> = (Cx, Option<Held<'a>>);
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
-    Gen<'a, B, C>
+impl<
+    'a,
+    B: crate::const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
+> Gen<'a, B, C>
 {
     /// Records which unprimed state variables' `VIEW` flatness assumptions `v`'s assigned set
     /// relied on, both on the branch (for same-step `v'` reads) and in `Gen::view_flat_flow`
@@ -505,8 +509,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let ty = self.var_ty(v);
                 let mark = (b.checks.len(), b.err_at.len());
                 let rt_before = self.rt.mark();
-                let staged =
-                    crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs))?;
+                let staged = self.assigning(ty.as_ref()).ev_branch(&mut b, env, rhs)?;
                 // staging evaluates a filter eagerly, as TLC does only where its base is
                 // Reducible: one whose base's class only the run decides agrees with TLC's
                 // lazy SetPredValue only where nothing it ran raised an error or an effect
@@ -556,7 +559,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let ty = self.var_ty(v);
-        let (mut b, held) = crate::stage::assigning(ty.as_ref(), || self.held_built(br, env, rhs))?;
+        let (mut b, held) = self.assigning(ty.as_ref()).held_built(br, env, rhs)?;
         let Some(h) = held else {
             return Ok(vec![b].into());
         };
@@ -565,7 +568,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             other => {
                 other.touch_all();
                 let mark = (b.checks.len(), b.err_at.len());
-                match crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &other)) {
+                match self.assigning(ty.as_ref()).held_value(&mut b, &other) {
                     Ok(val) => (
                         val,
                         AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown)),
@@ -609,8 +612,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let ty = self.var_ty(v);
         let mut out = Vec::new();
         let mut walk_deps = BTreeSet::new();
-        let walked =
-            crate::stage::assigning(ty.as_ref(), || self.held(br, env, rhs, &mut walk_deps))?;
+        let walked = self
+            .assigning(ty.as_ref())
+            .held(br, env, rhs, &mut walk_deps)?;
         let n = walked.len();
         for (i, (mut b, held)) in walked.into_iter().enumerate() {
             let Some(h) = held else {
@@ -619,7 +623,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             };
             let mark = (b.checks.len(), b.err_at.len());
             let rt_before = self.rt.mark();
-            let val = crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &h));
+            let val = self.assigning(ty.as_ref()).held_value(&mut b, &h);
             if h.has_filter()
                 && (val.is_err()
                     || b.checks.len() != mark.0
@@ -753,8 +757,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 produced.extend(res);
                 // as for an \E, an empty set keeps any errors or effects raised computing it
                 if !any_member && produced.is_empty() {
-                    let dead: Vec<Cx> =
-                        self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
+                    let dead: Vec<Cx> = self
+                        .guard(b0, V::C(Value::Bool(false)))?
+                        .into_iter()
+                        .collect();
                     return self.run_cont_all(dead, cont);
                 }
                 Ok(produced.into())
@@ -821,7 +827,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // TLC walks a lazy set an `x' \in` ranges over with no `ValueVec`, so one past
         // -maxSetSize is walked as it would be listed
         let unlisted = |v: &V| match v {
-            V::C(CV::Sym(sym)) if let Sym::Unlisted(inner) = &**sym => Some(inner.clone()),
+            V::C(Value::Lazy(sym)) if let Lazy::Held(_, inner) = &**sym => Some(inner.clone()),
             _ => None,
         };
         let s = match s {
@@ -844,7 +850,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     && !self.cont.get()
                     && !has_conj(cont)
                     && let SetX::Filter(_, kept) = &*sx
-                    && matches!(&**kept, V::C(CV::Set(xs)) if xs.len() > 1) =>
+                    && matches!(&**kept, V::C(Value::Set(xs)) if xs.len() > 1) =>
             {
                 let SetX::Filter(_, kept) = *sx else {
                     unreachable!()
@@ -856,11 +862,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // a listed set's members are taken as they are, not copied, unless TLC lists them in
         // another order (compact huge-Init representation)
         let s = match s {
-            V::C(CV::Set(xs)) if b0.init && !self.cont.get() && !has_conj(cont) && xs.len() > 1 => {
+            V::C(Value::Set(xs))
+                if b0.init && !self.cont.get() && !has_conj(cont) && xs.len() > 1 =>
+            {
                 let xs = if self.in_tlc_order(xs.iter()) {
-                    xs
+                    xs.to_vec()
                 } else {
-                    let keys: Vec<&CV> = xs.iter().collect();
+                    let keys: Vec<&Value> = xs.iter().collect();
                     let order = self.order.members(&keys).ok_or_else(|| {
                         "ranging over a set holding strings or model values in an order that depends on when TLC interned them, which is not known".to_string()
                     })?;
@@ -883,7 +891,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         };
         let dom = self.tlc_sorted(dom)?;
         if dom.is_empty() {
-            let dead: Vec<Cx> = self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
+            let dead: Vec<Cx> = self
+                .guard(b0, V::C(Value::Bool(false)))?
+                .into_iter()
+                .collect();
             return self.run_cont_all(dead, cont);
         }
         let empty = self.empty_member_repr(&s);
@@ -894,9 +905,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             && !self.cont.get()
             && !has_conj(cont)
             && dom.len() > 1
-            && dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
+            && dom
+                .iter()
+                .all(|(_, g)| matches!(g, V::C(Value::Bool(true))))
         {
-            let members: Vec<CV> = dom.into_iter().map(|(x, _)| x).collect();
+            let members: Vec<Value> = dom.into_iter().map(|(x, _)| x).collect();
             if !matches!(elem.form, AssignedSet::Opaque) || b0.assigned_sets.contains_key(v) {
                 b0.assigned_sets.insert(v.to_string(), elem.form.clone());
             }
@@ -912,12 +925,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         self.branch_memory.admit_value_growth(branch_bytes, || {
             format!("staging {} branches for {v}", dom.len())
         })?;
-        let members: Vec<Option<CV>> = dom.iter().map(|(x, _)| Some(x.clone())).collect();
+        let members: Vec<Option<Value>> = dom.iter().map(|(x, _)| Some(x.clone())).collect();
         let held = self.member_fn_origins(&b0, env, rhs, &s_orig, &members);
         // TLC sorts the set as it ranges over it, before any member's state exists
         self.record_fn_norm(&mut b0, &held.sorted)?;
         self.record_fn_norm(&mut b0, &held.maybe)?;
-        let mut out = warpspec_value::BudgetedVec::new();
+        let mut out = warpspec_tlc_value::BudgetedVec::new();
         let staging = || format!("staging assignments to {v}");
         let n = dom.len();
         for (i, ((x, g), origins)) in dom.into_iter().zip(held.per).enumerate() {
@@ -935,7 +948,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 b.assigned_sets.insert(v.to_string(), elem.form.clone());
             }
             let val = match &empty {
-                Some(r) if matches!(&x, CV::Tup(xs) if xs.is_empty()) => {
+                Some(r) if matches!(&x, Value::Seq(xs, _) if xs.is_empty()) => {
                     crate::stage::empty_fcn(r.clone())
                 }
                 _ => self.stored_member(v, env, rhs, V::C(x)),
@@ -965,7 +978,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         &self,
         mut b0: Cx,
         h: &Held<'a>,
-        on_member: &mut dyn FnMut(Cx, CV) -> R<Vec<Cx>>,
+        on_member: &mut dyn FnMut(Cx, Value) -> R<Vec<Cx>>,
     ) -> R<Vec<Cx>> {
         match h {
             Held::Built(v, sb) => {
@@ -1060,8 +1073,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     b.used_prime |= outer;
                     return Ok(vec![b]);
                 };
-                if !matches!(p, V::C(CV::Bool(_)) | V::B(_)) {
-                    let err = crate::cv::eval_error(format!(
+                if !matches!(p, V::C(Value::Bool(_)) | V::B(_)) {
+                    let err = crate::univ::eval_error(format!(
                         "Evaluating predicate of set filter yielded non-Boolean value: {p:?}"
                     ));
                     self.fail_branch(&mut b, mark, err)?;
@@ -1091,7 +1104,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.walk_held(b0, listed, &mut |mut b, m| {
                     let mark = (b.checks.len(), b.err_at.len());
                     let outer = std::mem::replace(&mut b.used_prime, false);
-                    let hit = match self.held_member(&mut b, &m, &V::C(CV::Bool(true)), tested) {
+                    let hit = match self.held_member(&mut b, &m, &V::C(Value::Bool(true)), tested) {
                         Ok(v) => v,
                         Err(err) => {
                             self.fail_branch(&mut b, mark, err)?;
@@ -1113,7 +1126,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let mark = (b.checks.len(), b.err_at.len());
                 let outer = std::mem::replace(&mut b.used_prime, false);
                 let miss = match self
-                    .held_member(&mut b, &m, &V::C(CV::Bool(true)), b_set)
+                    .held_member(&mut b, &m, &V::C(Value::Bool(true)), b_set)
                     .and_then(|hit| self.not(&mut b, hit))
                 {
                     Ok(v) => v,
@@ -1154,11 +1167,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         &self,
         b0: Cx,
         ps: &[Held<'a>],
-        acc: &mut Vec<CV>,
-        on_member: &mut dyn FnMut(Cx, CV) -> R<Vec<Cx>>,
+        acc: &mut Vec<Value>,
+        on_member: &mut dyn FnMut(Cx, Value) -> R<Vec<Cx>>,
     ) -> R<Vec<Cx>> {
         let Some((first, rest)) = ps.split_first() else {
-            return on_member(b0, CV::Tup(acc.clone()));
+            return on_member(b0, Value::tuple_entries(acc.clone()));
         };
         self.walk_held(b0, first, &mut |b, m| {
             acc.push(m);
@@ -1171,9 +1184,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// Tests `m \in h` lazily under reachability condition `reach`, matching TLC's short-circuit
     /// `member()` methods (`SetCupValue`, `SetCapValue`, `SetDiffValue`, `SetPredValue`,
     /// `SetOfTuplesValue`) so a lazy filter predicate runs only when `m` is in its base set
-    fn held_member(&self, cx: &mut Cx, m: &CV, reach: &V, h: &Held<'a>) -> R<V> {
-        if matches!(reach, V::C(CV::Bool(false))) {
-            return Ok(V::C(CV::Bool(false)));
+    fn held_member(&self, cx: &mut Cx, m: &Value, reach: &V, h: &Held<'a>) -> R<V> {
+        if matches!(reach, V::C(Value::Bool(false))) {
+            return Ok(V::C(Value::Bool(false)));
         }
         match h {
             Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) | Held::Undecided(v) => {
@@ -1183,8 +1196,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Held::Shared(set) => self.held_member(cx, m, reach, &Held::from_assigned(&set.tree)),
             Held::Cup(a, b) => {
                 let in_a = self.held_member(cx, m, reach, a)?;
-                if matches!(in_a, V::C(CV::Bool(true))) {
-                    return Ok(V::C(CV::Bool(true)));
+                if matches!(in_a, V::C(Value::Bool(true))) {
+                    return Ok(V::C(Value::Bool(true)));
                 }
                 let not_a = self.not(cx, in_a.clone())?;
                 let reach_b = self.and(cx, reach.clone(), not_a)?;
@@ -1193,8 +1206,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             Held::Cap(a, b) => {
                 let in_a = self.held_member(cx, m, reach, a)?;
-                if matches!(in_a, V::C(CV::Bool(false))) {
-                    return Ok(V::C(CV::Bool(false)));
+                if matches!(in_a, V::C(Value::Bool(false))) {
+                    return Ok(V::C(Value::Bool(false)));
                 }
                 let reach_b = self.and(cx, reach.clone(), in_a.clone())?;
                 let in_b = self.held_member(cx, m, &reach_b, b)?;
@@ -1202,8 +1215,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             Held::Diff(a, b) => {
                 let in_a = self.held_member(cx, m, reach, a)?;
-                if matches!(in_a, V::C(CV::Bool(false))) {
-                    return Ok(V::C(CV::Bool(false)));
+                if matches!(in_a, V::C(Value::Bool(false))) {
+                    return Ok(V::C(Value::Bool(false)));
                 }
                 let reach_b = self.and(cx, reach.clone(), in_a.clone())?;
                 let in_b = self.held_member(cx, m, &reach_b, b)?;
@@ -1221,8 +1234,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let in_base = self
                     .held_member(cx, m, reach, base)
                     .map_err(crate::stage::as_core_error)?;
-                if matches!(in_base, V::C(CV::Bool(false))) {
-                    return Ok(V::C(CV::Bool(false)));
+                if matches!(in_base, V::C(Value::Bool(false))) {
+                    return Ok(V::C(Value::Bool(false)));
                 }
                 let reach_p = self.and(cx, reach.clone(), in_base.clone())?;
                 let env2 = match self.bound_to(env, bound, m) {
@@ -1231,28 +1244,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 };
                 let Some(p) = self.filter_pred_ev(cx, &env2, &reach_p, pred, PredRaise::Member)?
                 else {
-                    return Ok(V::C(CV::Bool(false)));
+                    return Ok(V::C(Value::Bool(false)));
                 };
                 self.and(cx, in_base, p)
             }),
             Held::Product(ps) => {
                 // TLC's SetOfTuplesValue.member: a non-tuple is outside or TLC's error
-                let CV::Tup(xs) = m else {
+                let Value::Seq(xs, _) = m else {
                     return match m.outside_product() {
-                        Ok(hit) => Ok(V::C(CV::Bool(hit))),
+                        Ok(hit) => Ok(V::C(Value::Bool(hit))),
                         Err(err) => self.raise_under(cx, reach, err),
                     };
                 };
                 if xs.len() != ps.len() {
-                    return Ok(V::C(CV::Bool(false)));
+                    return Ok(V::C(Value::Bool(false)));
                 }
-                let mut acc = V::C(CV::Bool(true));
+                let mut acc = V::C(Value::Bool(true));
                 for (x, p) in xs.iter().zip(ps) {
                     let cur_reach = self.and(cx, reach.clone(), acc.clone())?;
                     let hit = self.held_member(cx, x, &cur_reach, p)?;
                     acc = self.and(cx, acc, hit)?;
-                    if matches!(acc, V::C(CV::Bool(false))) {
-                        return Ok(V::C(CV::Bool(false)));
+                    if matches!(acc, V::C(Value::Bool(false))) {
+                        return Ok(V::C(Value::Bool(false)));
                     }
                 }
                 Ok(acc)
@@ -1262,26 +1275,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// TLC's evaluation error `err`, raised where reachability condition `reach` holds, as a
     /// membership test that stopped there; any other error stays fatal
-    fn raise_under(&self, cx: &mut Cx, reach: &V, err: crate::cv::Fault) -> R<V> {
+    fn raise_under(&self, cx: &mut Cx, reach: &V, err: crate::univ::Fault) -> R<V> {
         if !err.is_tlc_error() {
             return Err(err);
         }
         match reach {
-            V::C(CV::Bool(false)) => Ok(V::C(CV::Bool(false))),
+            V::C(Value::Bool(false)) => Ok(V::C(Value::Bool(false))),
             V::B(c) => {
                 let ok = self.not(cx, V::B(c.clone()))?;
                 let V::B(ok_c) = ok else { unreachable!() };
                 self.check(cx, ok_c, Kind::Error(Raise::Core));
-                Ok(V::C(CV::Bool(false)))
+                Ok(V::C(Value::Bool(false)))
             }
             _ => Err(err),
         }
     }
 
     /// Tests `m \in v` under reachability condition `reach`
-    fn mem_under(&self, cx: &mut Cx, reach: &V, m: &CV, v: &V) -> R<V> {
+    fn mem_under(&self, cx: &mut Cx, reach: &V, m: &Value, v: &V) -> R<V> {
         match reach {
-            V::C(CV::Bool(false)) => Ok(V::C(CV::Bool(false))),
+            V::C(Value::Bool(false)) => Ok(V::C(Value::Bool(false))),
             V::B(c) => Self::under(cx, c, true, |cx| self.mem(cx, &V::C(m.clone()), v)),
             _ => self.mem(cx, &V::C(m.clone()), v),
         }
@@ -1375,6 +1388,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Ast::If(c, a, b) => self.held_if(br, env, c, a, b, view_deps),
             Ast::Case(arms, other) => self.held_case(br, env, arms, other, view_deps),
             Ast::Let(defs, body) => self.held(br, &self.bind_let(env, defs), body, view_deps),
+            Ast::Intrinsic(..) => {
+                let (result, _) = self.pure_probe(|g| g.ev(&mut br.clone(), env, s));
+                if let Err(e) = result
+                    && !e.is_tlc_error()
+                    && !matches!(e, crate::univ::Fault::EffectRequired)
+                {
+                    return Err(e);
+                }
+                Err("cannot prove the enumeration order of the standard operator result".into())
+            }
             Ast::Apply(n, args) => {
                 let Some((body, e2)) = self.called(env, n, args) else {
                     // preserve specific generation errors (such as Java overrides) before
@@ -1385,7 +1408,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     });
                     if let Err(m) = ev_res
                         && !m.is_tlc_error()
-                        && !matches!(m, crate::cv::Fault::EffectRequired)
+                        && !matches!(m, crate::univ::Fault::EffectRequired)
                     {
                         return Err(m);
                     }
@@ -1477,7 +1500,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     ) -> R<Vec<Walked<'a>>> {
         if !br.assigns.contains_key(v) {
             if br.witness {
-                return Err(crate::cv::Fault::eval(format!(
+                return Err(crate::univ::Fault::eval(format!(
                     "{v} read before it is assigned"
                 )));
             }
@@ -1509,7 +1532,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Some(AssignedSet::Opaque) | None => {
                 // a non-set constant still raises TLC's evaluation error rather than refusing
                 if let Some(val) = br.assigns.get(v).cloned()
-                    && matches!(&val, V::C(c) if !matches!(c, CV::Set(_) | CV::Sym(_)))
+                    && matches!(&val, V::C(c) if !matches!(c, Value::Set(_) | Value::Lazy(_)))
                 {
                     br.used_prime |= !br.init;
                     return Ok(vec![(
@@ -1678,7 +1701,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             };
         }
         if vals.iter().all(|v| matches!(v, V::C(_))) {
-            let cs: Vec<CV> = vals
+            let cs: Vec<Value> = vals
                 .into_iter()
                 .map(|v| match v {
                     V::C(c) => c,
@@ -1688,12 +1711,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let exact = cs
                 .iter()
                 .cloned()
-                .map(|c| (c, V::C(CV::Bool(true))))
+                .map(|c| (c, V::C(Value::Bool(true))))
                 .collect();
             return Ok((
                 br,
                 Some(Held::Built(
-                    V::C(CV::set(cs)),
+                    V::C(self.order.tracker.stage_set(cs)),
                     SharedBuilt::new(BuiltOrder::Exact(exact)),
                 )),
             ));
@@ -1701,7 +1724,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         Ok((
             br,
             Some(Held::Built(
-                norm(V::Elems(vals)),
+                crate::stage::norm_elems(&self.order.tracker, vals),
                 SharedBuilt::new(BuiltOrder::Unknown),
             )),
         ))
@@ -1734,23 +1757,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let sb = self.set_shape(&br, env, b);
         // operands of `\cap` or `\` may hold members outside the assigned variable's universe
         // that the intersection or difference drops before storing
-        crate::stage::without_store_univ(|| {
-            let (br, x) = self.held_whole(br, env, a, sa)?;
+        {
+            let g = self.without_store_univ();
+            let (br, x) = g.held_whole(br, env, a, sa)?;
             let Some(x) = x else {
                 return Ok((br, None));
             };
-            let (mut br, y) = self.held_whole(br, env, b, sb)?;
+            let (mut br, y) = g.held_whole(br, env, b, sb)?;
             let Some(y) = y else {
                 return Ok((br, None));
             };
             let mark = (br.checks.len(), br.err_at.len());
             let r = if op == "\\cap" {
-                self.held_cap(&mut br, x, y)
+                g.held_cap(&mut br, x, y)
             } else {
-                self.held_diff(&mut br, x, y)
+                g.held_diff(&mut br, x, y)
             };
-            self.settle(br, mark, r)
-        })
+            g.settle(br, mark, r)
+        }
     }
 
     /// IF `c` THEN `a` ELSE `b` as a set: evaluates `c` once, then walks the arm(s) taken
@@ -1766,7 +1790,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let mut b0 = br;
         let outer = std::mem::replace(&mut b0.used_prime, false);
         let cut_from = b0.cut.len();
-        let (cv, seen) = crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
+        let (cv, seen) = self.without_store_univ().ev_watching(&mut b0, env, c)?;
         let Some(cv) = cv else {
             b0.used_prime |= outer;
             return Ok(vec![(b0, None)]);
@@ -1775,15 +1799,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             b0.used_prime |= outer;
             return Ok(vec![(b0, None)]);
         };
-        if let V::C(CV::Bool(_)) = cv {
+        if let V::C(Value::Bool(_)) = cv {
             self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }
         match cv {
-            V::C(CV::Bool(true)) => {
+            V::C(Value::Bool(true)) => {
                 b0.used_prime |= outer;
                 self.held(b0, env, a, view_deps)
             }
-            V::C(CV::Bool(false)) => {
+            V::C(Value::Bool(false)) => {
                 b0.used_prime |= outer;
                 self.held(b0, env, b, view_deps)
             }
@@ -1821,8 +1845,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let Some(mut b0) = rest.take() else { break };
             let outer = std::mem::replace(&mut b0.used_prime, false);
             let cut_from = b0.cut.len();
-            let (cv, seen) =
-                crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
+            let (cv, seen) = self.without_store_univ().ev_watching(&mut b0, env, c)?;
             let Some(cv) = cv else {
                 b0.used_prime |= outer;
                 out.push((b0, None));
@@ -1833,7 +1856,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 out.push((b0, None));
                 return Ok(out);
             };
-            if let V::C(CV::Bool(_)) = cv {
+            if let V::C(Value::Bool(_)) = cv {
                 self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
             }
             let used = b0.used_prime;
@@ -1857,7 +1880,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.fail_branch(
                     &mut b,
                     mark,
-                    crate::cv::eval_error("CASE had no true arm".into()),
+                    crate::univ::eval_error("CASE had no true arm".into()),
                 )?;
                 out.push((b, None));
             }
@@ -1888,25 +1911,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
                 self.set_op(cx, "\\cup", va, vb)
             }
-            Held::Cap(a, b) => crate::stage::without_store_univ(|| {
-                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+            Held::Cap(a, b) => {
+                let g = self.without_store_univ();
+                let (va, vb) = (g.held_value(cx, a)?, g.held_value(cx, b)?);
                 Ok(V::X(Box::new(SetX::Cap(Box::new(va), Box::new(vb)))))
-            }),
-            Held::Diff(a, b) => crate::stage::without_store_univ(|| {
-                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+            }
+            Held::Diff(a, b) => {
+                let g = self.without_store_univ();
+                let (va, vb) = (g.held_value(cx, a)?, g.held_value(cx, b)?);
                 Ok(V::X(Box::new(SetX::Diff(Box::new(va), Box::new(vb)))))
-            }),
+            }
             Held::Product(ps) => {
                 let mut vs = Vec::with_capacity(ps.len());
                 for p in ps {
                     vs.push(self.held_value(cx, p)?);
                 }
                 if vs.iter().all(is_const) {
-                    Ok(V::C(CV::Sym(Box::new(Sym::Product(
-                        vs.into_iter()
-                            .map(|v| if let V::C(c) = v { c } else { unreachable!() })
-                            .collect(),
-                    )))))
+                    Ok(V::C(
+                        self.order.tracker.describe(Lazy::Product(
+                            vs.into_iter()
+                                .map(|v| if let V::C(c) = v { c } else { unreachable!() })
+                                .collect(),
+                        )),
+                    ))
                 } else {
                     Ok(V::X(Box::new(SetX::Product(vs))))
                 }
@@ -1926,7 +1953,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         continue;
                     };
                     let g = self.and(cx, g, p)?;
-                    if !matches!(g, V::C(CV::Bool(false))) {
+                    if !matches!(g, V::C(Value::Bool(false))) {
                         kept.push((m, g));
                     }
                 }
@@ -1936,14 +1963,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// The set of members `ms`, each in it where its condition holds
-    fn members_set(&self, cx: &mut Cx, ms: Vec<(CV, V)>) -> R<V> {
-        if ms.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(_)))) {
-            return Ok(V::C(CV::set(
-                ms.into_iter()
-                    .filter(|(_, g)| matches!(g, V::C(CV::Bool(true))))
-                    .map(|(x, _)| x)
-                    .collect(),
-            )));
+    fn members_set(&self, cx: &mut Cx, ms: Vec<(Value, V)>) -> R<V> {
+        if ms.iter().all(|(_, g)| matches!(g, V::C(Value::Bool(_)))) {
+            return Ok(V::C(
+                self.order.tracker.stage_set(
+                    ms.into_iter()
+                        .filter(|(_, g)| matches!(g, V::C(Value::Bool(true))))
+                        .map(|(x, _)| x)
+                        .collect(),
+                ),
+            ));
         }
         self.dom_to_set(cx, ms)
     }
@@ -1963,20 +1992,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 // object identity without normalizing) when `a` is empty; otherwise it copies
                 // `a.elems` in stored order and calls `b.elements()`, which normalizes `b` in
                 // place, and returns a new SetEnumValue
-                if matches!(&a, V::C(CV::Set(xs)) if xs.is_empty()) {
+                if matches!(&a, V::C(Value::Set(xs)) if xs.is_empty()) {
                     return Ok(Built(b, sb));
                 }
                 sb.touch();
                 let order = if let (V::C(ca), V::C(_)) = (&a, &b) {
                     let a_elems = match sa.order() {
                         BuiltOrder::Exact(xs)
-                            if xs.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true)))) =>
+                            if xs.iter().all(|(_, g)| matches!(g, V::C(Value::Bool(true)))) =>
                         {
                             Some(xs)
                         }
                         BuiltOrder::Normalized => {
                             let dom = self.tlc_sorted(self.domain_of(cx, &a)?)?;
-                            if dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true)))) {
+                            if dom.iter().all(|(_, g)| matches!(g, V::C(Value::Bool(true)))) {
                                 Some(dom)
                             } else {
                                 None
@@ -1988,7 +2017,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         let b_elems = self.tlc_sorted(self.domain_of(cx, &b)?)?;
                         if b_elems
                             .iter()
-                            .all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
+                            .all(|(_, g)| matches!(g, V::C(Value::Bool(true))))
                         {
                             for (e, g) in b_elems {
                                 if !e.member(ca, &self.order)? {
@@ -2013,7 +2042,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             // TLC's Tool.java calls `reducible.cup(other)`, which returns `other` directly when
             // `reducible` is empty (`{} \cup s'` and `s' \cup {}` both alias `s'`)
             (Built(a, _), b) | (b, Built(a, _))
-                if matches!(&a, V::C(CV::Set(xs)) if xs.is_empty()) =>
+                if matches!(&a, V::C(Value::Set(xs)) if xs.is_empty()) =>
             {
                 Ok(b)
             }
@@ -2051,7 +2080,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         sa: &Rc<SharedBuilt>,
         other: &Held<'a>,
     ) -> R<Held<'a>> {
-        if matches!(&a, V::C(CV::Set(xs)) if xs.is_empty()) {
+        if matches!(&a, V::C(Value::Set(xs)) if xs.is_empty()) {
             return Ok(Held::Built(
                 a,
                 SharedBuilt::new(BuiltOrder::Exact(Vec::new())),
@@ -2104,7 +2133,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             let cond = if keep_in { hit } else { self.not(cx, hit)? };
             let ok = self.and(cx, g, cond)?;
-            if !matches!(ok, V::C(CV::Bool(false))) {
+            if !matches!(ok, V::C(Value::Bool(false))) {
                 kept.push((m, ok));
             }
         }
@@ -2127,7 +2156,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 );
             }
         }
-        let all_const_true = kept.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))));
+        let all_const_true = kept
+            .iter()
+            .all(|(_, g)| matches!(g, V::C(Value::Bool(true))));
         let out_order = if was_exact && all_const_true {
             BuiltOrder::Exact(kept.clone())
         } else if was_normalized {
@@ -2140,7 +2171,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let unique = if all_const_true {
             kept
         } else {
-            let mut dedup: Vec<(CV, V)> = Vec::with_capacity(kept.len());
+            let mut dedup: Vec<(Value, V)> = Vec::with_capacity(kept.len());
             for (m, g) in kept {
                 if let Some((_, prev)) = dedup.iter_mut().find(|(k, _)| *k == m) {
                     *prev = self.or(cx, prev.clone(), g)?;
@@ -2278,7 +2309,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         continue;
                     };
                     let g = self.and(cx, g, p)?;
-                    if !matches!(g, V::C(CV::Bool(false))) {
+                    if !matches!(g, V::C(Value::Bool(false))) {
                         kept.push((m, g));
                     }
                 }
@@ -2354,7 +2385,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let out_v = if matches!(v, V::Sparse(..) | V::H(..)) {
             self.ev(cx, env, whole).map_err(|e| {
                 if e.is_tlc_error() {
-                    crate::cv::Fault::maybe_eval(MAY_RAISE)
+                    crate::univ::Fault::maybe_eval(MAY_RAISE)
                 } else {
                     e
                 }
@@ -2366,14 +2397,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let env2 = self.bound_to(env, bound, &m)?;
                 let p = match self.member_bool(cx, &env2, &g, pred) {
                     Ok(Some(p)) => p,
-                    Ok(None) => return Err(crate::cv::Fault::maybe_eval(MAY_RAISE)),
+                    Ok(None) => return Err(crate::univ::Fault::maybe_eval(MAY_RAISE)),
                     Err(e) if e.is_tlc_error() => {
-                        return Err(crate::cv::Fault::maybe_eval(MAY_RAISE));
+                        return Err(crate::univ::Fault::maybe_eval(MAY_RAISE));
                     }
                     Err(e) => return Err(e),
                 };
                 let g = self.and(cx, g, p)?;
-                if !matches!(g, V::C(CV::Bool(false))) {
+                if !matches!(g, V::C(Value::Bool(false))) {
                     kept.push((m, g));
                 }
             }
@@ -2399,19 +2430,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// `env` with the names of `bound` bound to the member `m`, taken apart for a tuple
-    fn bound_to(&self, env: &Env<'a>, bound: &'a Bound, m: &CV) -> R<Env<'a>> {
+    fn bound_to(&self, env: &Env<'a>, bound: &'a Bound, m: &Value) -> R<Env<'a>> {
         if !bound.tuple {
-            return Ok(bind(env, &bound.names[0], Bind::Val(V::C(m.clone()))));
+            return Ok(self
+                .round
+                .frames
+                .bind(env, &bound.names[0], Bind::Val(V::C(m.clone()))));
         }
         match m {
-            CV::Tup(xs) if xs.len() == bound.names.len() => {
+            Value::Seq(xs, _) if xs.len() == bound.names.len() => {
                 let mut e2 = env.clone();
                 for (n, x) in bound.names.iter().zip(xs) {
-                    e2 = bind(&e2, n, Bind::Val(V::C(x.clone())));
+                    e2 = self.round.frames.bind(&e2, n, Bind::Val(V::C(x.clone())));
                 }
                 Ok(e2)
             }
-            _ => Err(crate::cv::eval_error(format!(
+            _ => Err(crate::univ::eval_error(format!(
                 "Attempted to check if the value:\n{m}\nis an element of a set of {}-tuples.",
                 bound.names.len()
             ))),
@@ -2493,13 +2527,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 Some(ArgVal::Bool(b)) => Some(b),
                 Some(_) => None,
                 None => match lookup(env, n) {
-                    Some(Bind::Val(V::C(CV::Bool(b)))) => Some(*b),
+                    Some(Bind::Val(V::C(Value::Bool(b)))) => Some(*b),
                     Some(Bind::Lazy(a, e2, _)) => self.const_bool_at(e2, &None, a, depth),
                     Some(Bind::Op([], _, body, e2)) => self.const_bool_at(e2, &None, body, depth),
                     Some(_) => None,
                     None if self.is_var(n) => None,
                     None => match self.consts.get(n.as_str()) {
-                        Some(CV::Bool(b)) => Some(*b),
+                        Some(Value::Bool(b)) => Some(*b),
                         Some(_) => None,
                         None => {
                             let def = self.spec_def(n)?;
@@ -2899,7 +2933,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 match lookup(env, n) {
                     Some(Bind::Lazy(a, e2, _)) => self.shape_at(ctx, e2, &None, a, d),
                     Some(Bind::Val(v)) => {
-                        if matches!(v, V::C(c) if !matches!(c, CV::Set(_) | CV::Sym(_))) {
+                        if matches!(v, V::C(c) if !matches!(c, Value::Set(_) | Value::Lazy(_))) {
                             NotSet
                         } else {
                             Opaque
@@ -2924,7 +2958,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         self.def_shape(ctx, n, d)
                     }
                     None if matches!(n.as_str(), "Nat" | "Int" | "Real" | "STRING") => LazyFlat,
-                    None if matches!(self.consts.get(n), Some(CV::Set(_))) => BuiltFlat,
+                    None if matches!(self.consts.get(n), Some(Value::Set(_))) => BuiltFlat,
                     None if self.consts.contains_key(n) => NotSet,
                     None => self.def_shape(ctx, n, d),
                 }
@@ -3008,7 +3042,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Some(AssignedSet::Normalized) => SetShape::Normalized,
             Some(AssignedSet::Held(_)) => SetShape::LazyWalk,
             Some(AssignedSet::Opaque) | None => {
-                if matches!(ctx.br.assigns.get(v), Some(V::C(c)) if !matches!(c, CV::Set(_) | CV::Sym(_)))
+                if matches!(ctx.br.assigns.get(v), Some(V::C(c)) if !matches!(c, Value::Set(_) | Value::Lazy(_)))
                 {
                     SetShape::NotSet
                 } else {
@@ -3279,7 +3313,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Some(Bind::Lazy(a, e2, _)) => self.is_built_set_enum(ctx, e2, &None, a, d),
                     Some(_) => false,
                     None if n == "BOOLEAN" => true,
-                    None if matches!(self.consts.get(n), Some(CV::Set(_))) => true,
+                    None if matches!(self.consts.get(n), Some(Value::Set(_))) => true,
                     None => self
                         .spec_def(n)
                         .is_some_and(|def| self.is_built_set_enum(ctx, &None, &None, &def.body, d)),
@@ -3579,7 +3613,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 };
                 let mut any = false;
                 for m in set.elems().ok()? {
-                    let env2 = bind(env, name, Bind::Val(V::C(m)));
+                    let env2 = self.round.frames.bind(env, name, Bind::Val(V::C(m)));
                     any |= self.union_elem_class(ctx, &env2, body, 0)? == UnionElem::NonSetEnum;
                 }
                 Some(any)
@@ -3589,8 +3623,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.union_class(ctx, &env2, body)
             }
             Ast::If(c, a, b) => match self.probe_const(ctx.br, env, c)? {
-                V::C(CV::Bool(true)) => self.union_class(ctx, env, a),
-                V::C(CV::Bool(false)) => self.union_class(ctx, env, b),
+                V::C(Value::Bool(true)) => self.union_class(ctx, env, a),
+                V::C(Value::Bool(false)) => self.union_class(ctx, env, b),
                 _ => None,
             },
             Ast::Ident(n) => match lookup(env, n) {
@@ -3619,8 +3653,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let d = depth + 1;
         let e = match s {
             Ast::If(c, a, b) => match self.probe_const(ctx.br, env, c)? {
-                V::C(CV::Bool(true)) => self.union_elem_class(ctx, env, a, d)?,
-                V::C(CV::Bool(false)) => self.union_elem_class(ctx, env, b, d)?,
+                V::C(Value::Bool(true)) => self.union_elem_class(ctx, env, a, d)?,
+                V::C(Value::Bool(false)) => self.union_elem_class(ctx, env, b, d)?,
                 _ => return None,
             },
             Ast::Let(defs, body) => {
@@ -3643,19 +3677,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `e` evaluated at generation time in a probe of branch `br`: none where it reads the run,
     /// raises, adds checks, or leaves TLC's order of two values undecided
     fn probe_const(&self, br: &Cx, env: &Env<'a>, e: &'a Ast) -> Option<V> {
-        let saved_undecided = UNDECIDED_ORDER.with(|u| u.borrow().clone());
+        let saved_undecided = self.order.tracker.undecided();
         let mut probe = br.clone();
         let mark = (probe.checks.len(), probe.err_at.len());
         let (ev_res, used_rt) = self.pure_probe(|g| g.ev(&mut probe, env, e));
-        let probe_undecided = UNDECIDED_ORDER.with(|u| {
-            let now = u.borrow().clone();
-            if saved_undecided.is_none() && now.is_some() {
-                *u.borrow_mut() = None;
-                true
-            } else {
-                false
-            }
-        });
+        let probe_undecided = !saved_undecided && self.order.tracker.take().is_some();
         if used_rt
             || probe_undecided
             || probe.checks.len() != mark.0
@@ -3671,8 +3697,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// distinct components have distinct sizes, and TLC's order of the components (member count,
     /// then members) puts smaller sizes first, since `FcnRcdValue.compareTo` and
     /// `TupleValue.compareTo` compare domain sizes before anything else
-    fn separated_by_domain_size(parts: &[CV]) -> bool {
-        let mut comps: Vec<(usize, u128, &CV)> = Vec::with_capacity(parts.len());
+    fn separated_by_domain_size(parts: &[Value]) -> bool {
+        let mut comps: Vec<(usize, u128, &Value)> = Vec::with_capacity(parts.len());
         for p in parts {
             let Some(n) = p.count() else {
                 return false;
@@ -3695,18 +3721,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// The one domain size of every function in the non-empty set `p`, if it has one
-    fn domain_size(p: &CV) -> Option<usize> {
+    fn domain_size(p: &Value) -> Option<usize> {
         match p {
-            CV::Sym(s) => match &**s {
-                Sym::FuncSet(dom, _) => usize::try_from(dom.count()?).ok(),
+            Value::Lazy(s) => match &**s {
+                Lazy::FunSet(dom, _) => usize::try_from(dom.count()?).ok(),
                 _ => None,
             },
-            CV::Set(xs) => {
+            Value::Set(xs) => {
                 let mut size = None;
                 for x in xs {
                     let k = match x {
-                        CV::Tup(v) => v.len(),
-                        CV::Fun(f) => f.len(),
+                        Value::Seq(v, _) => v.len(),
+                        Value::Fun(f, _) => f.len(),
                         _ => return None,
                     };
                     if size.is_some_and(|s| s != k) {
@@ -3761,8 +3787,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 return None;
             }
         }
-        let mut groups: Vec<Vec<CV>> = Vec::with_capacity(parts.len());
-        let mut all_elems: Vec<CV> = Vec::with_capacity(total as usize);
+        let mut groups: Vec<Vec<Value>> = Vec::with_capacity(parts.len());
+        let mut all_elems: Vec<Value> = Vec::with_capacity(total as usize);
         for p in &parts {
             let es = p.elems().ok()?;
             if es.is_empty() {

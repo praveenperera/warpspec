@@ -1790,10 +1790,8 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         );
     // ASSUME output precedes the announcement, but Init's own output follows it.
     // The diagnostic replay is printed separately, immediately before its call stack
-    let (before_replay, diagnostic) = draft
-        .prints
-        .split_at(draft.prints.len() - draft.diagnostic_lines);
-    let mut diagnostic = diagnostic.iter().cloned().map(Line::Output);
+    let before_replay = draft.prints.as_slice();
+    let mut diagnostic = draft.diagnostic_prints.iter().cloned().map(Line::Output);
     let announce = searched
         && draft.mode == Mode::Exhaustive
         && matches!(live, Live::Pending | Live::AwaitingPrints);
@@ -1913,6 +1911,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     view_error: draft.view_error.as_ref(),
                     rebuild: None,
                     error_state_only: false,
+                    finalized: None,
                 },
                 draft.mode,
                 report.overflow_cause(),
@@ -2067,13 +2066,22 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     .simulation
                     .as_ref()
                     .is_some_and(|s| s.plan.unbounded_depth),
+                finalized: Some(&draft.finalized_output),
             },
             draft.mode,
             report.overflow_cause(),
             &draft.notes,
         ),
     }
-    out.0.extend(diagnostic);
+    // the worker's walk of the counterexample, after the trace
+    out.0.extend(
+        draft
+            .finalized_output
+            .walk
+            .iter()
+            .cloned()
+            .map(Line::Output),
+    );
     // TLC prints its own PrintT line for each counterexample file it wrote, which the
     // POSTCONDITIONs' output holds for those written among them
     for w in draft.trace_dumps.iter().filter(|w| !w.announced) {
@@ -2092,6 +2100,8 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     if !post_first && !matches!(verdict, Verdict::Stopped(_)) {
         postcondition(out, draft, verdict);
     }
+    // TLC replays the failing step for its call stack once its checks are done
+    out.0.extend(diagnostic);
     coverage(out, draft, clock);
     if let Some(sim) = &draft.simulation
         && let Some(run) = &sim.run
@@ -2427,6 +2437,7 @@ fn found_failure(
             view_error: None,
             rebuild: None,
             error_state_only: false,
+            finalized: None,
         },
         mode,
         cause,
@@ -2456,6 +2467,9 @@ struct Trace<'a> {
     rebuild: Option<&'a crate::report::Rebuild>,
     /// Under `-simulate -depth -1`, TLC emits code 2120 and only the final error state (code 2216)
     error_state_only: bool,
+    /// What the interpreter's finalizers printed before each state and before the printer's
+    /// error
+    finalized: Option<&'a crate::report::FinalOutput>,
 }
 
 /// TLC's messages for one failure: what failed, with the layout overflow `cause` behind it,
@@ -2478,7 +2492,23 @@ fn failure(
         view_error,
         rebuild,
         error_state_only,
+        finalized,
     } = trace;
+    // what the finalizers printed before TLC's error header
+    if let Some(f) = finalized {
+        out.0
+            .extend(f.before_header.iter().cloned().map(Line::Output));
+    }
+    // what the finalizers printed before each state the printer showed, in its order
+    let mut before_rows = finalized
+        .map(|f| f.rows.as_slice())
+        .unwrap_or_default()
+        .iter();
+    let mut printed_before_row = |out: &mut Lines| {
+        if let Some(lines) = before_rows.next() {
+            out.0.extend(lines.iter().cloned().map(Line::Output));
+        }
+    };
     let mut steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
     // the newline that ends a violating initial state's text, unless it prints bare
     let end = if bare_end { "" } else { "\n" };
@@ -2488,7 +2518,18 @@ fn failure(
         .map(|(_, vars)| vars.trim_end());
     let error = |code: u16, text: String| Msg::new(code, Class::Error, text);
     let behavior = || error(2121, "The behavior up to this point is:".into());
+    let emit_before_behavior = |out: &mut Lines| {
+        if let Some(f) = finalized {
+            out.0
+                .extend(f.before_behavior.iter().cloned().map(Line::Output));
+        }
+    };
+    let emit_behavior = |out: &mut Lines| {
+        emit_before_behavior(out);
+        out.push(behavior());
+    };
     let emit_error_state = |out: &mut Lines, steps: &[Step]| {
+        emit_before_behavior(out);
         out.push(Msg::new(2120, Class::Info, "The error state is:\n"));
         if let Some(Step::State { vars, .. }) =
             steps.iter().rev().find(|s| matches!(s, Step::State { .. }))
@@ -2505,10 +2546,12 @@ fn failure(
             [Step::State { vars, .. }] => Some(vars.as_str()),
             _ => None,
         }) {
-            Some(vars) => out.push(error(
-                2107,
-                format!("Invariant {property} is violated by the initial state:\n{vars}{end}"),
-            )),
+            Some(vars) => {
+                out.push(error(
+                    2107,
+                    format!("Invariant {property} is violated by the initial state:\n{vars}{end}"),
+                ));
+            }
             _ => {
                 out.push(error(2110, format!("Invariant {property} is violated.")));
                 if !steps.is_empty() {
@@ -2516,7 +2559,7 @@ fn failure(
                         emit_error_state(out, &steps);
                         return;
                     }
-                    out.push(behavior());
+                    emit_behavior(out);
                 }
             }
         },
@@ -2527,18 +2570,20 @@ fn failure(
                     emit_error_state(out, &steps);
                     return;
                 }
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
-        Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => out.push(error(
-            2108,
-            match initial {
-                Some(vars) => {
-                    format!("Property {property} is violated by the initial state:\n{vars}{end}")
-                }
-                None => format!("Property {property} is violated by the initial state."),
-            },
-        )),
+        Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => {
+            out.push(error(
+                2108,
+                match initial {
+                    Some(vars) => format!(
+                        "Property {property} is violated by the initial state:\n{vars}{end}"
+                    ),
+                    None => format!("Property {property} is violated by the initial state."),
+                },
+            ));
+        }
         Verdict::PropertyViolated { kind, property, .. } if kind == "safety_temporal" => {
             out.push(error(
                 2116,
@@ -2553,7 +2598,7 @@ fn failure(
                     2264,
                     "The following behavior constitutes a counter-example:\n".into(),
                 ));
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         Verdict::PropertyViolated { property, .. } => {
@@ -2566,7 +2611,7 @@ fn failure(
                     emit_error_state(out, &steps);
                     return;
                 }
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         Verdict::LivenessViolated { property, .. } => {
@@ -2853,7 +2898,7 @@ fn failure(
                     emit_error_state(out, &steps);
                     return;
                 }
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         // warpspec's own limit, which TLC has no message or code for: its general error,
@@ -2871,7 +2916,7 @@ fn failure(
             }
             out.push(error(CODE_GENERAL, text));
             if !steps.is_empty() {
-                out.push(behavior());
+                emit_behavior(out);
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),
@@ -2916,6 +2961,9 @@ fn failure(
         }
     };
     for step in steps {
+        if matches!(step, Step::State { .. }) {
+            printed_before_row(out);
+        }
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
             Step::State {
@@ -2964,6 +3012,11 @@ fn failure(
     let thrown = view_error
         .map(|e| ("tlc2.tool.EvalException", e.message.as_str()))
         .or(rebuild.map(|r| (r.exception, r.message.as_str())));
+    // what the printer's failed step printed, before its error
+    if let Some(f) = finalized {
+        out.0
+            .extend(f.interrupted.iter().cloned().map(Line::Output));
+    }
     if let Some((exception, message)) = thrown {
         out.push(Msg::new(
             CODE_GENERAL,

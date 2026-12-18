@@ -201,9 +201,9 @@ mod walk;
 
 use std::{fs, path::Path, process::Command};
 use warpspec_cranelift::{FirstFailure, Hosts, LiveModel, TracedModel};
-use warpspec_lir::ir::Module;
+use warpspec_lir::{VerifiedModule, verify_probe};
 
-fn jit_graph(module: &Module) -> String {
+fn jit_graph(module: &VerifiedModule) -> String {
     let hosts = Hosts::new(module, None);
     let jit = CompiledModel::compile_in(module, &hosts).unwrap();
     let trace = TracedModel::compile_with(module, &hosts).unwrap();
@@ -279,10 +279,20 @@ fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
     };
     let mut build = rustc();
     if module.intern.is_some() {
+        // the arena's crate and the value core it builds on, as the runner's tree holds them
+        run(rustc()
+            .args(["--crate-type=rlib", "--crate-name=warpspec_value"])
+            .arg(root.join("crates/value/src/lib.rs")));
         run(rustc()
             .args(["--crate-type=rlib", "--crate-name=warpspec_intern"])
+            .args(["--extern", "warpspec_value=libwarpspec_value.rlib"])
             .arg(root.join("crates/intern/src/lib.rs")));
-        build.args(["--extern", "warpspec_intern=libwarpspec_intern.rlib"]);
+        build.args([
+            "--extern",
+            "warpspec_intern=libwarpspec_intern.rlib",
+            "-L",
+            ".",
+        ]);
     }
     assert!(handles.is_empty() || module.intern.is_some());
     fs::write(dir.path().join("model.rs"), rust).unwrap();
@@ -355,8 +365,11 @@ fn liveness_atoms() {
 fn outlined_helpers() {
     let mut builder = warpspec_lir::build::ModuleBuilder::new();
     outlined::build(&mut builder).unwrap();
-    let code =
-        warpspec_cranelift::compile_functions(&builder.finish().unwrap(), &["outlined"]).unwrap();
+    let code = warpspec_cranelift::compile_functions(
+        &verify_probe(builder.finish().unwrap()).unwrap(),
+        &["outlined"],
+    )
+    .unwrap();
     // safety: outlined takes and returns a u64, and code owns its address until the last call
     let call = unsafe {
         std::mem::transmute::<*const u8, extern "C" fn(u64) -> u64>(code.ptr("outlined").unwrap())

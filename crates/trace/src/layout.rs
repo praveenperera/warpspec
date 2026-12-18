@@ -2,8 +2,8 @@
 //! they decode into TLA+ values, so a backend can print a state without compiling decoder
 //! code for its spec
 //!
-//! The generator writes one beside its MSL lowering (`gen/src/layout.rs`), mirroring the
-//! decoders it emits into the generated Rust (`gen/src/emit.rs`, `trace_module`), so a state
+//! The generator writes one beside its lowering (`gen/src/layout.rs`), mirroring the
+//! decoders emitted into the generated Rust (`crates/lir/src/rust_emit/decode.rs`), so a state
 //! decodes and prints here exactly as the CPU runner prints it
 
 use serde::{Deserialize, Serialize};
@@ -576,7 +576,7 @@ impl Layout {
     }
 
     /// The function with domain `{k \in univ : has(k)}` and values `val(k)`, keyed as the
-    /// generated decoder keys it (`gen/src/emit.rs`, `map_calls`)
+    /// generated decoder keys it (`crates/lir/src/rust_emit/decode.rs`)
     fn dom(
         &self,
         univ: usize,

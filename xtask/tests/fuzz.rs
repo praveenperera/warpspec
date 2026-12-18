@@ -65,6 +65,82 @@ fn check_cfg(dir: &str, name: &str, cfg: &str, archive: Option<&Path>) -> Outcom
 }
 
 #[test]
+fn both_adapters_classify_real_backend_and_finalizer_refusals() {
+    use xtask::fuzz::oracle::{self, CpuBackend, Unanswered};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Refusal.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Refusal ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+View == x
+Seen == x = 1
+Post == TLCGet("config").seed >= 0
+Draw == x < RandomElement(3..5) /\ x' = x + 1
+====
+"#,
+    )
+    .unwrap();
+    for (next, option, flags, backend) in [
+        ("Next", "VIEW View", &["--continue"][..], CpuBackend::Jit),
+        ("Next", "VIEW View", &["--dfid", "2"], CpuBackend::Jit),
+        ("Next", "VIEW View", &["--simulate"], CpuBackend::Jit),
+        ("Next", "POSTCONDITION Post", &[], CpuBackend::Jit),
+        (
+            "Next",
+            "_POSSIBLE Seen",
+            &["--slots", "16"],
+            CpuBackend::Jit,
+        ),
+        ("Next", "_POSSIBLE Seen", &["--dfid", "2"], CpuBackend::Jit),
+        ("Next", "", &["--compact", "16"], CpuBackend::Interp),
+        ("Draw", "", &[], CpuBackend::Interp),
+    ] {
+        std::fs::write(
+            &cfg,
+            format!("INIT Init\nNEXT {next}\n{option}\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .unwrap();
+        let out = Command::new(warpspec())
+            .arg("check")
+            .arg(&spec)
+            .arg(&cfg)
+            .args(["--cpu", "--cpu-backend", backend.name(), "--json"])
+            .args(flags)
+            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .unwrap();
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{flags:?}: {report} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            matches!(
+                Outcome::from_report(&report, Some(1)),
+                Outcome::Refused {
+                    reason: Refusal::Unsupported,
+                    ..
+                }
+            ),
+            "{flags:?}: {report}"
+        );
+        assert_eq!(
+            oracle::parse_warpspec(&report, Some(1), backend).outcome,
+            oracle::Outcome::Unanswered(Unanswered::Backend),
+            "{flags:?}: {report}"
+        );
+    }
+}
+
+#[test]
 fn adapter_gives_tlc_verdicts() {
     // TLC (tools/tla2tools.jar, -deadlock): 4 generated, 4 distinct
     let pass = check("specs", "Counter");

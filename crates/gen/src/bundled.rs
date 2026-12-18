@@ -2,7 +2,7 @@
 //! a meaning their TLA+ definitions do not have
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use warpspec_modules::source;
 use warpspec_sema::overrides::{
@@ -12,31 +12,7 @@ use warpspec_syntax::lower::{Ast, Decl, Def, Module};
 
 use crate::frontend::Uses;
 
-/// The name a refused operator's body is rewritten to call; it is not an identifier, so no
-/// module can define or write it
-pub const JAVA_OVERRIDE: &str = "!java-override";
-
-/// Integer conversion for the selected multiplicity of `BagIn` and `CopiesIn`
-pub const BAG_COUNT: &str = "!bag-count";
-
-/// Validate every input bag before evaluating `BagCardinality` or `(+)`
-pub const CHECK_BAGS: &str = "!check-bags";
-
-/// A sequence fold whose Java override requires a tuple before it calls the operator
-pub const CHECK_FOLD: &str = "!check-sequence-fold";
-
-/// The name a natively computed operator's body is rewritten to call where a named instance
-/// reads it, which the evaluator's native operators do not reach
-pub const QUALIFIED_NATIVE: &str = "!qualified-native";
-
-/// The name a `LET`-instantiated operator's body is rewritten to call when a cfg entry
-/// overrides its origin declaration, which the generator does not apply inside `LET INSTANCE`
-pub const LET_CFG_OVERRIDE: &str = "!let-cfg-override";
-
-/// Prefix for pristine, un-overridden copies of bundled definitions referenced inside the TLA+
-/// bodies of Java-overridden operators, so `.cfg` overrides on other operators never bleed into
-/// a Java-overridden operator's evaluation
-pub const JAVA_BUILTIN_PREFIX: &str = "!jb!";
+use warpspec_syntax::lower::Intrinsic;
 
 /// Operators lowered to the constant evaluator or refused at the call site
 const EVALUATED: &[Id] = &[
@@ -90,6 +66,13 @@ const EVALUATED: &[Id] = &[
     Id::Host,
     Id::Clock,
     Id::SetToSeq,
+    Id::AllSubSeqs,
+    Id::AntiFunction,
+    Id::SetToSeqs,
+    Id::Contains,
+    Id::RemoveFirst,
+    Id::Suffixes,
+    Id::IsPrefix,
     Id::KSubset,
 ];
 
@@ -267,12 +250,12 @@ pub fn java_differs_in(
 pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
     for d in &mut m.defs {
         if differs.contains(&d.name.as_str()) {
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
-                body: Ast::Apply(
-                    MODIFIED_JAVA.into(),
+                body: Ast::Intrinsic(
+                    Intrinsic::ModifiedJava,
                     vec![Ast::Str(format!("{}!{}", m.name, d.name))],
                 ),
                 in_recursive: d.in_recursive,
@@ -282,10 +265,6 @@ pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
         }
     }
 }
-
-/// The name a copy's operator that TLC replaces with Java is rewritten to call; not an
-/// identifier, so no module can define or write it
-pub const MODIFIED_JAVA: &str = "!modified-java";
 
 const MODIFIED_ERROR: &str = "is implemented by TLC in Java, which TLC runs in place of the definition in the local copy of its module; that copy is not the built-in text the generator evaluates";
 
@@ -309,6 +288,8 @@ const NATIVE: &[Id] = &[
     Id::DyadicReduce,
     Id::IsABag,
     Id::FoldBag,
+    Id::SelectInSubSeq,
+    Id::SelectLastInSubSeq,
     Id::Quantify,
 ];
 
@@ -327,6 +308,7 @@ const BUILTIN: &[Id] = &[
     Id::PrintT,
     Id::Assert,
     Id::Range,
+    Id::IsInjective,
     Id::FoldFunctionOnSet,
     Id::FoldSet,
 ];
@@ -493,7 +475,7 @@ fn refusal_reason(op: &str) -> &'static str {
         | "IOUtils!IOEnvExec"
         | "IOUtils!IOExecTemplate"
         | "IOUtils!IOEnvExecTemplate" => {
-            "and runs a process, which the generator does only in an ASSUME, on constant arguments"
+            "and runs a process, which requires an ASSUME or a live POSTCONDITION with constant arguments"
         }
         "IOUtils!Serialize" | "IOUtils!Deserialize" => {
             "and the generator computes it only in the TXT format with a string payload, a UTF-8 or ASCII charset and a file that encodes in it, on constant arguments"
@@ -547,9 +529,9 @@ fn bag_body(def: &Def) -> Option<Ast> {
             let bag = Ast::Ident(bag.clone());
             let domain = Ast::Prefix("DOMAIN", Box::new(bag.clone()));
             let present = Ast::Bin("\\in", Box::new(key.clone()), Box::new(domain));
-            let value = Ast::App(Box::new(bag), vec![key]);
-            let count = Ast::Apply(BAG_COUNT.into(), vec![value]);
-            let copies = Ast::If(Box::new(present), Box::new(count), Box::new(Ast::Num(0)));
+            let value = Ast::App(Box::new(bag.clone()), vec![key.clone()]);
+            let selected = Ast::If(Box::new(present), Box::new(value), Box::new(Ast::Num(0)));
+            let copies = Ast::Intrinsic(Intrinsic::BagCount, vec![key, bag, selected]);
             Some(if def.name == "BagIn" {
                 Ast::Bin(">", Box::new(copies), Box::new(Ast::Num(0)))
             } else {
@@ -559,13 +541,13 @@ fn bag_body(def: &Def) -> Option<Ast> {
         ("BagCardinality", [_]) | ("\\oplus", [_, _]) => {
             let mut args: Vec<_> = def.params.iter().cloned().map(Ast::Ident).collect();
             args.push(def.body.clone());
-            Some(Ast::Apply(CHECK_BAGS.into(), args))
+            Some(Ast::Intrinsic(Intrinsic::CheckBags, args))
         }
         _ => None,
     }
 }
 
-/// Lowers bag count checks and rewrites each refused operator to call `JAVA_OVERRIDE` with its name
+/// Lowers bag count checks and rewrites each refused operator to call `Intrinsic::JavaOverride` with its name
 /// and its value parameters, so the generator computes the Java's result on constant
 /// arguments where `const_eval` can, and otherwise refuses a model that evaluates it; one
 /// that never does still generates
@@ -584,8 +566,8 @@ pub fn lower_overrides(m: &mut Module) {
             && let [_, first, second] = d.params.as_slice()
         {
             // pass both arguments in evaluation order, then identify the sequence
-            Ast::Apply(
-                CHECK_FOLD.into(),
+            Ast::Intrinsic(
+                Intrinsic::CheckFold,
                 vec![
                     Ast::Ident(first.clone()),
                     Ast::Ident(second.clone()),
@@ -610,11 +592,11 @@ pub fn lower_overrides(m: &mut Module) {
             if passed {
                 args.extend(d.params.iter().map(|p| Ast::Ident(p.clone())));
             }
-            Ast::Apply(JAVA_OVERRIDE.into(), args)
+            Ast::Intrinsic(Intrinsic::JavaOverride, args)
         } else {
             continue;
         };
-        *d = Rc::new(Def {
+        *d = Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -641,15 +623,18 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
             .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
         let java = uses.java_modules.contains(&om)
             && Id::lookup(&om, &on).is_some_and(|id| {
-                NATIVE.contains(&id) && (id.direct() || uses.builtin_text.contains(&om))
+                // the source quantifier for IsInjective compares in domain
+                // order, while Java walks the function in snapshot order
+                (NATIVE.contains(&id) || id == Id::IsInjective)
+                    && (id.direct() || uses.builtin_text.contains(&om))
             });
         if java {
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
-                body: Ast::Apply(
-                    QUALIFIED_NATIVE.into(),
+                body: Ast::Intrinsic(
+                    Intrinsic::QualifiedNative,
                     vec![Ast::Str(format!("{om}!{on}"))],
                 ),
                 in_recursive: d.in_recursive,
@@ -661,7 +646,7 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
 }
 
 /// Binds FoldLeft without its module helpers and rewrites any 0-arity
-/// `JAVA_OVERRIDE` body in `m` to `QUALIFIED_NATIVE` for a `LET`-scoped
+/// `Intrinsic::JavaOverride` body in `m` to `Intrinsic::QualifiedNative` for a `LET`-scoped
 /// `INSTANCE`: TLC's `LetInKind` binds 0-arity `LET` definitions to their pure TLA+ bodies
 /// rather than dispatching through Java overrides (e.g. `IOUtils!IOEnv` evaluates its
 /// unenumerable `CHOOSE` instead of reading the host environment), so the generator must
@@ -677,21 +662,20 @@ pub(crate) fn lower_let_overrides(m: &mut Module, uses: &Uses) {
         let body = if module == "SequencesExt"
             && name == "FoldLeft"
             && uses.java_modules.contains(module)
-            && !matches!(&d.body, Ast::Apply(op, _) if op == MODIFIED_JAVA)
+            && !matches!(&d.body, Ast::Intrinsic(Intrinsic::ModifiedJava, _))
         {
             let mut args = vec![Ast::Str("SequencesExt!FoldLeft".into())];
             args.extend(d.params.iter().cloned().map(Ast::Ident));
-            Ast::Apply(JAVA_OVERRIDE.into(), args)
+            Ast::Intrinsic(Intrinsic::JavaOverride, args)
         } else if d.params.is_empty()
-            && let Ast::Apply(op, args) = &d.body
-            && op == JAVA_OVERRIDE
+            && let Ast::Intrinsic(Intrinsic::JavaOverride, args) = &d.body
             && let Some(Ast::Str(name)) = args.first()
         {
-            Ast::Apply(QUALIFIED_NATIVE.into(), vec![Ast::Str(name.clone())])
+            Ast::Intrinsic(Intrinsic::QualifiedNative, vec![Ast::Str(name.clone())])
         } else {
             continue;
         };
-        *d = Rc::new(Def {
+        *d = Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),

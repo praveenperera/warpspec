@@ -91,7 +91,6 @@ mod tests {
         assert_eq!(rt, Cond::Rt(value));
         assert!(!rt.is_true() && !rt.is_false());
         assert_eq!(format!("!{}", Cond::Const(false)), "!false");
-        assert_eq!(crate::stage::temp::spell(rt.code()), "(v1 & v2)");
         assert!(Cond::Const(false) == *"false" && rt != *"true");
     }
 }

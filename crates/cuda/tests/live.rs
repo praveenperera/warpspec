@@ -80,11 +80,17 @@ unsafe impl Device for Sim<'_> {
     }
 }
 
-use warpspec_gen::fixtures::module as source;
 use warpspec_lir::ir::Module;
+use warpspec_lir::{GpuModule, VerdictReady};
 
-fn lowered(name: &str, src: &Module) -> Model {
-    let low = warpspec_lir::lower_module(src.clone(), name, Dialect::Cuda)
+/// A checked-in fixture as the CUDA backend takes it
+fn source(name: &str) -> GpuModule<VerdictReady> {
+    GpuModule::try_from(warpspec_gen::fixtures::module(name))
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn lowered(name: &str, src: &GpuModule<VerdictReady>) -> Model {
+    let low = warpspec_lir::lower_module(src.clone().into_verified(), name, Dialect::Cuda)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(low.live_off, None, "{name}");
     assert!(
@@ -529,7 +535,7 @@ fn launch_parameter_counts_are_the_kernels() {
 /// `live_step` of `name` through the LIR interpreter, on the step `s -> t` Next generated:
 /// its code and its atom bits
 fn interp_step(name: &str, s: u64, t: u64) -> (Value, Vec<Value>) {
-    let m = source(name);
+    let m = warpspec_gen::fixtures::module(name).into_module();
     let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
         panic!("{name}: no lowered liveness pass");
     };

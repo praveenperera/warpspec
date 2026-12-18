@@ -72,7 +72,7 @@ fn function_module() -> BuildResult<ModuleBuilder> {
 
 fn rust_source(m: &Module) -> String {
     emit_rust_with(
-        m,
+        &harness::probe(m),
         &RustOptions {
             crate_attrs: false,
             emit_abi_helpers: true,
@@ -442,7 +442,7 @@ fn wide_carrier_ops_match_a_native_reference_across_backends() {
 
     #[cfg(unix)]
     {
-        let code = emit(&m, Dialect::Cuda).expect("emit CUDA C++");
+        let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
             "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
@@ -1268,7 +1268,7 @@ fn main() {{
 
     #[cfg(unix)]
     {
-        let code = emit(&m, Dialect::Cuda).expect("emit CUDA C++");
+        let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
             "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
@@ -1583,7 +1583,7 @@ fn main() {{
 
     #[cfg(unix)]
     {
-        let code = emit(&m, Dialect::Cuda).expect("emit CUDA C++");
+        let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
             "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",

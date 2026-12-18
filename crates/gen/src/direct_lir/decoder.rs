@@ -1,11 +1,12 @@
 //! Visitor calls for a discarded successor, before packing loses out-of-range values
 use super::{ModuleBuilder, Pass, R, U32, U64, Val, Values, array, pruned::visit, stage};
+use crate::univ::Staged;
 use crate::{
     Model,
-    cv::CV,
     plan::{self, Shape},
     stage::{Cx, Gen, Root, V},
     ty::Ty,
+    univ::Value,
 };
 use warpspec_abi as abi;
 use warpspec_lir::ir::BinOp;
@@ -20,13 +21,13 @@ pub(crate) enum Call {
     When(Root, Vec<Call>),
 }
 
-fn constant(c: &CV, out: &mut Vec<Call>) {
+fn constant(c: &Value, out: &mut Vec<Call>) {
     let mut ops = vec![];
     visit(c, &mut ops);
     out.extend(ops.into_iter().map(Call::Literal));
 }
 
-pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::cv::R<()> {
+pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::univ::R<()> {
     use Call::{Literal, Scalar, When};
     let open = |k| Literal(Op::Open(k));
     match v {
@@ -64,7 +65,7 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
                 u32::try_from(cap.unwrap_or(0)).map_err(|_| "sequence capacity exceeds u32")?;
             let lw = crate::ty::clog2(u128::from(cap) + 1);
             let ew = elem.width()?;
-            let word = stage::Word::of(t);
+            let word = stage::Word::of(&g.round.words, t);
             let packed = s.clone();
             let len = word.low(&packed, lw);
             out.push(open(abi::KIND_SEQ));
@@ -89,7 +90,7 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
                 } else {
                     body.push(open(abi::KIND_REC));
                     for (name, x) in fields {
-                        if CV::Str(name.clone()).member(shape, &stage::TlcOrder::default())? {
+                        if shape.has_field_name(name) {
                             body.push(Literal(Op::Field(name.clone())));
                             stage(g, cx, x, &mut body)?;
                         }
@@ -127,7 +128,9 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
             for (k, x) in kv {
                 match (shape, k) {
                     (Shape::Seq, _) => {}
-                    (Shape::Rec, CV::Str(name)) => out.push(Literal(Op::Field(name.clone()))),
+                    (Shape::Rec, Value::Str(name)) => {
+                        out.push(Literal(Op::Field(name.to_string())))
+                    }
                     _ => constant(k, out),
                 }
                 stage(g, cx, x, out)?;

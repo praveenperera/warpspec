@@ -487,8 +487,9 @@ impl HostFn {
 /// A call into the model's interned-value arena (`warpspec_intern::gm`), which a model whose
 /// values have no packed shape makes (`gm::name(arena(), ..)` in the generated model); only
 /// the CPU JIT provides it. Every operation is total: one that can fail gives its value with
-/// whether it succeeded, a placeholder value on failure, and the model raises TLC's error
-/// where its evaluation reaches the failure. A handle is a `u32`
+/// whether it succeeded, on failure `gm::FAILED` (no value's handle), 0 or false, and the
+/// model raises TLC's error where its evaluation reaches the failure. An operation given
+/// `gm::FAILED` fails in turn. A handle is a `u32`
 ///
 /// Compiled code calls each through one native signature,
 /// `extern "C" fn(ctx: *const c_void, a: u64, b: u64, c: u64) -> u64`, its arguments in
@@ -557,7 +558,7 @@ pub enum ArenaFn {
     /// `elems(s: u32) -> ((u32, u64), bool)`: a sequence's elements as a slice
     Elems,
     /// `at(s: u32, i: u64) -> u32`: element `i` of a set's members or a sequence's elements
-    /// in a slice `Members` or `Elems` gave, 0 past its end
+    /// in a slice `Members` or `Elems` gave, `gm::FAILED` past its end
     At,
     /// `vec_new() -> u64`: a new buffer of handles, named by a token the calling thread
     /// owns until one of the `*_of_vec` calls consumes it
@@ -749,6 +750,145 @@ pub enum SinkCall {
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes
     /// on it, with this `u32` code; once per generated copy
     Pruned(Box<Expr>),
+    /// A bool: whether the sink checks the successors the CONSTRAINT or ACTION_CONSTRAINT
+    /// prunes, which guards the whole check so a sink that skips them neither runs it nor lets
+    /// it hide a wide fork. Every backend's sink checks them but a Rust runner's with
+    /// `Sink::PRUNED` false, as cuda-oxide's kernels have without `warpspec_gpu_pruned_checks`
+    ChecksPruned,
+    /// An event of a trace walk ([`crate::traced`]), whose sink is the trace's rather than the
+    /// search's: a bool, true when the sink stops the walk
+    Trace(TraceEvent),
+}
+
+impl SinkCall {
+    /// The expressions it passes the sink, in evaluation order
+    pub fn operands(&self) -> Vec<&Expr> {
+        match self {
+            SinkCall::Generated | SinkCall::Overflow | SinkCall::ChecksPruned => Vec::new(),
+            SinkCall::Emit(x) | SinkCall::Pruned(x) => vec![x],
+            SinkCall::Trace(e) => e.operands(),
+        }
+    }
+
+    /// [`Self::operands`], mutably
+    pub fn operands_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            SinkCall::Generated | SinkCall::Overflow | SinkCall::ChecksPruned => Vec::new(),
+            SinkCall::Emit(x) | SinkCall::Pruned(x) => vec![x],
+            SinkCall::Trace(e) => e.operands_mut(),
+        }
+    }
+
+    /// The sink protocol it belongs to
+    pub fn protocol(&self) -> SinkProtocol {
+        match self {
+            SinkCall::Generated
+            | SinkCall::Overflow
+            | SinkCall::Emit(_)
+            | SinkCall::Pruned(_)
+            | SinkCall::ChecksPruned => SinkProtocol::Search,
+            SinkCall::Trace(_) => SinkProtocol::Trace,
+        }
+    }
+}
+
+/// Which sink a function takes: the search's, which `successors` reports to, or a trace
+/// walk's ([`crate::traced`]); a function never calls both
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SinkProtocol {
+    Search,
+    Trace,
+}
+
+/// What a trace walk reports of one build of a state's successors, in the order `successors`
+/// makes the builds ([`crate::traced`]). Each operand is evaluated in field order
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TraceEvent {
+    /// `trace_kept(slot: u32, copies: u32, state: &State)`: a successor slot `slot` built and
+    /// the CONSTRAINT keeps, with the copies of it TLC counts, each of which `successors` emits
+    Kept {
+        slot: Box<Expr>,
+        copies: Box<Expr>,
+        state: Box<Expr>,
+    },
+    /// `trace_overflow(slot: u32, site: u64, check: bool, cursor: &[u64; FAMW])`: a build of
+    /// slot `slot` that stops the search, from the cursor `cursor`: a failed check (`check`),
+    /// whose overflow site the successor's first word holds, or a count past `MULT_MAX`, whose
+    /// site is `FORK_SITE`
+    Overflow {
+        slot: Box<Expr>,
+        site: Box<Expr>,
+        check: Box<Expr>,
+        cursor: Box<Expr>,
+    },
+    /// `trace_pruned(slot: u32, code: u32, cursor: &[u64; FAMW])`: a build of slot `slot`, from
+    /// the cursor `cursor`, of a successor the CONSTRAINT or ACTION_CONSTRAINT pruned that
+    /// fails a check TLC still makes on it, with the nonzero code `pruned` gives
+    Pruned {
+        slot: Box<Expr>,
+        code: Box<Expr>,
+        cursor: Box<Expr>,
+    },
+}
+
+impl TraceEvent {
+    /// Its name as a sink method
+    pub const fn name(&self) -> &'static str {
+        match self {
+            TraceEvent::Kept { .. } => "trace_kept",
+            TraceEvent::Overflow { .. } => "trace_overflow",
+            TraceEvent::Pruned { .. } => "trace_pruned",
+        }
+    }
+
+    /// The expressions it passes, in evaluation order
+    pub fn operands(&self) -> Vec<&Expr> {
+        match self {
+            TraceEvent::Kept {
+                slot,
+                copies,
+                state,
+            } => vec![slot, copies, state],
+            TraceEvent::Overflow {
+                slot,
+                site,
+                check,
+                cursor,
+            } => vec![slot, site, check, cursor],
+            TraceEvent::Pruned { slot, code, cursor } => vec![slot, code, cursor],
+        }
+    }
+
+    /// [`Self::operands`], mutably
+    pub fn operands_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            TraceEvent::Kept {
+                slot,
+                copies,
+                state,
+            } => vec![slot, copies, state],
+            TraceEvent::Overflow {
+                slot,
+                site,
+                check,
+                cursor,
+            } => vec![slot, site, check, cursor],
+            TraceEvent::Pruned { slot, code, cursor } => vec![slot, code, cursor],
+        }
+    }
+
+    /// The types its operands must have, in a model of `words` state words whose cursors have
+    /// `famw` words
+    pub fn operand_types(&self, words: u64, famw: u64) -> Vec<Ty> {
+        let (u32_, u64_) = (Ty::Int(Int::U32), Ty::Int(Int::U64));
+        let state = Ty::Array(Box::new(u64_.clone()), words);
+        let cursor = Ty::Array(Box::new(u64_.clone()), famw);
+        match self {
+            TraceEvent::Kept { .. } => vec![u32_.clone(), u32_, state],
+            TraceEvent::Overflow { .. } => vec![u32_, u64_, Ty::Bool, cursor],
+            TraceEvent::Pruned { .. } => vec![u32_.clone(), u32_, cursor],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -830,13 +970,12 @@ impl Expr {
             | ExprKind::Bool(_)
             | ExprKind::Local(_)
             | ExprKind::Const(_)
-            | ExprKind::Block { .. }
-            | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => false,
+            | ExprKind::Block { .. } => false,
+            ExprKind::Sink(s) => s.operands().into_iter().any(|x| x.any(f)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => x.any(f),
+            | ExprKind::Fill(x) => x.any(f),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => a.any(f) || b.any(f),
             ExprKind::Select(c, a, b) => c.any(f) || a.any(f) || b.any(f),
             ExprKind::Intrinsic(_, xs)
@@ -1316,8 +1455,7 @@ impl Widest {
                 Arg::Value(x) => self.expr(x),
                 Arg::Place(p) => self.place(p),
             }),
-            ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => self.expr(x),
-            ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => {}
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| self.expr(x)),
             ExprKind::Select(c, a, b) => {
                 self.expr(c);
                 self.expr(a);

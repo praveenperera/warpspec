@@ -17,8 +17,9 @@ use std::collections::HashMap;
 
 use crate::ir::{
     ArenaFn, Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
-    Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
+    Module, Pass, Place, SinkCall, Stmt, TraceEvent, Ty, UnOp,
 };
+use crate::traced::Event;
 
 /// A value of the IR
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +149,11 @@ pub trait Sink {
     /// decodes nothing refuses it
     fn visit(&mut self, f: HostFn, _args: &[Value]) -> R<()> {
         malformed(format!("{}: the sink decodes no value", f.name()))
+    }
+    /// A trace walk's event ([`crate::traced`]); true stops the walk. A sink of the search's
+    /// protocol refuses it
+    fn trace(&mut self, ev: Event<'_>) -> R<bool> {
+        malformed(format!("{ev:?}: the sink takes no trace events"))
     }
     /// A call into the model's interned-value arena ([`ArenaFn`]) with its arguments, its
     /// value of the type [`ArenaFn::sig`] gives; a sink that keeps no arena refuses it
@@ -711,13 +717,54 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         Ok(v)
     }
 
-    fn expr(&mut self, fr: &mut Frame<'m>, e: &'m Expr) -> R<Value> {
+    /// Whether two types have the exact same [`Value::has_shape`] predicate
+    fn same_shape(a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Bool, Ty::Bool) | (Ty::Unit, Ty::Unit) => true,
+            (Ty::Int(i), Ty::Int(j)) => i == j,
+            (Ty::Array(_, m), Ty::Array(_, n)) => m == n,
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len(),
+            _ => false,
+        }
+    }
+
+    fn is_unit_compat(t: &Ty) -> bool {
+        matches!(t, Ty::Unit) || matches!(t, Ty::Tuple(ts) if ts.is_empty())
+    }
+
+    fn expr(&mut self, fr: &mut Frame<'m>, mut e: &'m Expr) -> R<Value> {
         // between two calls the nested expressions take stack too, which an unoptimized
         // build spends freely
         self.stack_room()?;
+        let outer_ty = &e.ty;
+        // unwind Select chains iteratively so deep decision trees use constant stack while
+        // preserving shape validation at every traversed Select node
+        let mut mismatch_ty: Option<&'m Ty> = None;
+        let mut saw_unit = false;
+        while let ExprKind::Select(c, x, y) = &e.kind {
+            if !Self::same_shape(&e.ty, outer_ty) {
+                if Self::is_unit_compat(&e.ty) && Self::is_unit_compat(outer_ty) {
+                    saw_unit = true;
+                } else {
+                    mismatch_ty.get_or_insert(&e.ty);
+                }
+            }
+            e = if self.cond(fr, c)? { x } else { y };
+        }
         let v = self.eval(fr, e)?;
         if !v.has_shape(&e.ty) {
             return malformed(format!("{v:?} for an expression of type {:?}", e.ty));
+        }
+        if !v.has_shape(outer_ty) {
+            return malformed(format!("{v:?} for an expression of type {:?}", outer_ty));
+        }
+        if saw_unit && !v.has_shape(&Ty::Unit) {
+            return malformed(format!("{v:?} for an expression of type {:?}", Ty::Unit));
+        }
+        if let Some(ty) = mismatch_ty
+            && !v.has_shape(ty)
+        {
+            return malformed(format!("{v:?} for an expression of type {ty:?}"));
         }
         Ok(v)
     }
@@ -807,6 +854,27 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                 })?;
                 sink.arena(*f, &vs)?
             }
+            // the interpreter checks every pruned successor a module reports
+            ExprKind::Sink(SinkCall::ChecksPruned) => {
+                if !fr.f.sink {
+                    return malformed(format!("{}: a sink call without a sink", fr.f.name));
+                }
+                Value::Bool(true)
+            }
+            ExprKind::Sink(SinkCall::Trace(ev)) => {
+                let mut vs = Vec::new();
+                for x in ev.operands() {
+                    vs.push(self.expr(fr, x)?);
+                }
+                if !fr.f.sink {
+                    return malformed(format!("{}: a sink call without a sink", fr.f.name));
+                }
+                let sink = self
+                    .sink
+                    .as_deref_mut()
+                    .ok_or_else(|| Error::Malformed("a sink call without a sink".into()))?;
+                Value::Bool(trace(sink, ev, &vs)?)
+            }
             ExprKind::Sink(s) => {
                 let v = match s {
                     SinkCall::Emit(x) | SinkCall::Pruned(x) => Some(self.expr(fr, x)?),
@@ -837,16 +905,14 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                     (SinkCall::Emit(_) | SinkCall::Pruned(_), None) => {
                         unreachable!("evaluated above")
                     }
+                    (SinkCall::Trace(_) | SinkCall::ChecksPruned, _) => {
+                        unreachable!("matched above")
+                    }
                 }
                 Value::Unit
             }
-            ExprKind::Select(c, x, y) => {
-                // only the branch taken is evaluated, in Rust and C alike
-                if self.cond(fr, c)? {
-                    self.expr(fr, x)?
-                } else {
-                    self.expr(fr, y)?
-                }
+            ExprKind::Select(..) => {
+                unreachable!("ExprKind::Select chains are unwound iteratively in expr")
             }
             ExprKind::Array(parts) => {
                 let mut vs = Vec::with_capacity(parts.len());
@@ -989,6 +1055,58 @@ pub(crate) fn unary(op: UnOp, x: Value) -> R<Value> {
         (UnOp::Neg, Value::Int(i, v)) => Value::int(i, v.wrapping_neg()),
         (op, v) => return malformed(format!("{op:?} of {v:?}")),
     })
+}
+
+/// Hands `sink` the trace event `ev` of the operand values `vs`, whether it stops the walk
+fn trace(sink: &mut dyn Sink, ev: &TraceEvent, vs: &[Value]) -> R<bool> {
+    let bad = || Error::Malformed(format!("{}: operands of the wrong kinds", ev.name()));
+    let int = |k: usize| match vs.get(k) {
+        Some(Value::Int(_, v)) => Ok(*v),
+        _ => Err(bad()),
+    };
+    let slot = || u32::try_from(int(0)?).map_err(|_| bad());
+    let words = |k: usize| -> R<Vec<u64>> {
+        match vs.get(k) {
+            Some(Value::Array(xs)) => xs
+                .iter()
+                .map(|x| match x {
+                    Value::Int(Int::U64, w) => Ok(*w as u64),
+                    _ => Err(bad()),
+                })
+                .collect(),
+            _ => Err(bad()),
+        }
+    };
+    match ev {
+        TraceEvent::Kept { .. } => {
+            let state = words(2)?;
+            sink.trace(Event::Kept {
+                slot: slot()?,
+                copies: u32::try_from(int(1)?).map_err(|_| bad())?,
+                state: &state,
+            })
+        }
+        TraceEvent::Overflow { .. } => {
+            let cursor = words(3)?;
+            let Some(Value::Bool(check)) = vs.get(2) else {
+                return Err(bad());
+            };
+            sink.trace(Event::Overflow {
+                slot: slot()?,
+                site: int(1)? as u64,
+                check: *check,
+                cursor: &cursor,
+            })
+        }
+        TraceEvent::Pruned { .. } => {
+            let cursor = words(2)?;
+            sink.trace(Event::Pruned {
+                slot: slot()?,
+                code: u32::try_from(int(1)?).map_err(|_| bad())?,
+                cursor: &cursor,
+            })
+        }
+    }
 }
 
 /// `x as to`, as a run computes it

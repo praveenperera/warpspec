@@ -902,7 +902,8 @@ fn confirmed_refusal(
     exit: Option<i32>,
     cancel: Option<&crate::proc::Cancel>,
 ) -> Option<String> {
-    let GenFailure::Other(message) = meta.failure.as_ref()? else {
+    let (GenFailure::Other(message) | GenFailure::InitEncoding(message)) = meta.failure.as_ref()?
+    else {
         return None;
     };
     (matches!(verdict, Verdict::Stopped(stop) if stop.kind == StopKind::Generation)
@@ -1100,8 +1101,7 @@ fn run(
 
     // a generator that wrote its model names how the model reads the variables' sets
     let stored_sets = meta.stored_sets.ok_or_else(|| {
-        Stop::new(
-            StopKind::Generation,
+        Stop::generation_fault(
             "the generator wrote a model without how it holds the variables' sets",
         )
     })?;
@@ -1109,22 +1109,18 @@ fn run(
     let gpu_blockers = gpu.map(eligibility::read).transpose()?;
     let lowered = match lowering {
         // a successful lowering always has both files
-        Some((Lowering::Lir, lir)) if lir.with_extension("json").is_file() => Some(
-            lowering_hash(&lir.with_extension("json"), lir)
-                .map_err(|e| Stop::new(StopKind::Generation, e))?,
-        ),
+        Some((Lowering::Lir, lir)) if lir.with_extension("json").is_file() => {
+            Some(lowering_hash(&lir.with_extension("json"), lir).map_err(Stop::generation_fault)?)
+        }
         _ => None,
     };
     let source = std::fs::read(out).map_err(|e| {
-        Stop::new(
-            StopKind::Generation,
-            format!("read the generated model {}: {e}", out.display()),
-        )
+        Stop::generation_fault(format!("read the generated model {}: {e}", out.display()))
     })?;
     Ok(Generated {
         runner: meta
             .runner
-            .ok_or_else(|| Stop::new(StopKind::Generation, "missing model runner metadata"))?,
+            .ok_or_else(|| Stop::generation_fault("missing model runner metadata"))?,
         digest: hex(&Sha256::digest(&source)),
         notes: meta.notes,
         summary,
@@ -1185,34 +1181,25 @@ impl MetaFile {
                 .map(serde_json::from_value::<GenMeta>)
                 .and_then(Result::ok)
                 .ok_or_else(|| {
-                    Stop::new(
-                        StopKind::Generation,
-                        format!(
-                            "{} __gen wrote a --meta-out record that does not parse",
-                            bin.display()
-                        ),
-                    )
+                    Stop::generation_fault(format!(
+                        "{} __gen wrote a --meta-out record that does not parse",
+                        bin.display()
+                    ))
                 })?;
             if meta.abi_hash != warpspec_abi::ABI_SCHEMA_HASH {
-                return Err(Stop::new(
-                    StopKind::Generation,
-                    format!(
-                        "{} __gen wrote ABI schema hash {:#x}, expected {:#x}",
-                        bin.display(),
-                        meta.abi_hash,
-                        warpspec_abi::ABI_SCHEMA_HASH
-                    ),
-                ));
+                return Err(Stop::generation_fault(format!(
+                    "{} __gen wrote ABI schema hash {:#x}, expected {:#x}",
+                    bin.display(),
+                    meta.abi_hash,
+                    warpspec_abi::ABI_SCHEMA_HASH
+                )));
             }
             return Ok(meta);
         }
-        Err(Stop::new(
-            StopKind::Generation,
-            format!(
-                "{} __gen exited without a valid contract {want} --meta-out record",
-                bin.display()
-            ),
-        ))
+        Err(Stop::generation_fault(format!(
+            "{} __gen exited without a valid contract {want} --meta-out record",
+            bin.display()
+        )))
     }
 }
 
@@ -1254,8 +1241,8 @@ pub struct AfterCheck {
     /// processes the POSTCONDITIONs' replay of the ASSUMEs reads instead of running again,
     /// parsed once as the check reads it
     pub assumed_io: Option<serde_json::Value>,
-    /// A completed interpreter startup, including an empty sequence if it drew nothing
-    pub startup_draws: Option<warpspec_interp::DrawRecord>,
+    /// The completed interpreter run supplies both startup draws and field order
+    pub interpreted: Option<warpspec_interp::ReplayInputs>,
     /// How the model the check ran holds the sets its variables store, which the evaluations
     /// read a printed state through; None where no generation settled them, as for tier 0
     pub stored_sets: Option<StoredSets>,
@@ -1287,8 +1274,9 @@ impl AfterCheck {
         if let Some(record) = &self.assumed_io {
             request["assumed_io"] = record.clone();
         }
-        if let Some(draws) = &self.startup_draws {
-            request["startup_draws"] = serde_json::json!(draws);
+        if let Some(run) = &self.interpreted {
+            request["startup_draws"] = serde_json::json!(run.draws);
+            request["replay_names"] = serde_json::json!(run.names);
         }
     }
 
@@ -1362,8 +1350,7 @@ impl AfterCheck {
             }
         };
         if res.meta.withheld {
-            return Err(EvalFailure::Generator(Stop::new(
-                StopKind::Generation,
+            return Err(EvalFailure::Generator(Stop::unsupported(
                 match res.meta.failure {
                     Some(GenFailure::Other(reason) | GenFailure::DrawReplay(reason)) => reason,
                     _ => "cannot reproduce external effects during trace evaluation".into(),
@@ -1374,10 +1361,7 @@ impl AfterCheck {
             return Ok(());
         }
         if let Some(GenFailure::DrawReplay(reason)) = res.meta.failure {
-            return Err(EvalFailure::Generator(Stop::new(
-                StopKind::Generation,
-                reason,
-            )));
+            return Err(EvalFailure::Generator(Stop::unsupported(reason)));
         }
         Err(EvalFailure::Failed(
             match generator_failure(&res.meta, res.stderr.as_bytes(), res.exit_code) {

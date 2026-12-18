@@ -17,9 +17,6 @@ pub enum Wide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binding {
     Family,
-    TraceWord(usize),
-    TraceIndex(usize),
-    TraceKey(usize),
     Witness(usize),
     Scratch(usize),
 }
@@ -28,9 +25,6 @@ impl Binding {
     pub(super) fn name(self) -> String {
         match self {
             Self::Family => "it".into(),
-            Self::TraceWord(i) => format!("r{i}"),
-            Self::TraceIndex(i) => format!("i{i}"),
-            Self::TraceKey(i) => format!("k{i}"),
             Self::Witness(id) => format!("lc{id}"),
             Self::Scratch(id) => format!("rl{id}"),
         }
@@ -174,8 +168,14 @@ impl Root {
     pub(crate) fn fill(&self, n: u32) -> Self {
         Self::new(Op::Fill(n.into()), [self.clone()], format!("[{self}; {n}]"))
     }
-    pub(crate) fn wide(&self, n: u32, op: Wide, rhs: Option<&Self>) -> Self {
-        let name = super::words::Word::helper(n, op);
+    pub(crate) fn wide(
+        &self,
+        helpers: &super::WordHelpers,
+        n: u32,
+        op: Wide,
+        rhs: Option<&Self>,
+    ) -> Self {
+        let name = super::words::Word::helper(helpers, n, op);
         let args = std::iter::once(self)
             .chain(rhs)
             .cloned()

@@ -121,7 +121,7 @@ pub fn shared_host_dir(cache: &Cache) -> PathBuf {
 /// Which tree warpspec writes under a cache directory with a `warpspec-tree-v1` manifest
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeKind {
-    /// `runtime/<hash>/`: embedded host, intern, store, tableau and bundled module sources
+    /// `runtime/<hash>/`: embedded host, intern, value, store, tableau and bundled module sources
     Runtime,
     /// `bundled/<hash>/`: the generator's bundled `.tla` modules alone
     Bundled,
@@ -225,7 +225,7 @@ fn runtime_manifest_rel_ok(rel: &str) -> bool {
                 || ((rest.starts_with("src/") || rest.starts_with("benches/"))
                     && rest.ends_with(".rs"))
         }
-        "store" | "tableau" => matches!(rest, "Cargo.toml" | "build.rs") || source(rest),
+        "store" | "tableau" | "value" => matches!(rest, "Cargo.toml" | "build.rs") || source(rest),
         // the shared model files trees before warpspec-store held at the root
         "model" => rest.ends_with(".rs"),
         "gen" => rest
@@ -1248,6 +1248,36 @@ mod tests {
         render_tree_manifest, shared, shared_file, write_files, write_gpu_src_manifest, write_into,
     };
     use crate::cache::{Cache, Provenance};
+
+    #[test]
+    fn runners_embed_the_value_core_alone_with_its_own_manifest() {
+        let embedded = |rel: &str| FILES.iter().find_map(|(r, c)| (*r == rel).then_some(*c));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let on_disk =
+            |rel: &str| std::fs::read_to_string(root.join(rel)).expect("a repository file");
+        // the manifest and build script as written, not one made up for the runner
+        assert_eq!(
+            embedded("value/Cargo.toml"),
+            Some(on_disk("crates/value/Cargo.toml").as_str())
+        );
+        assert_eq!(
+            embedded("value/build.rs"),
+            Some(on_disk("crates/value/build.rs").as_str())
+        );
+        assert!(embedded("value/src/canon.rs").is_some());
+        // the TLC object model is no part of any runner
+        let model: Vec<&str> = FILES
+            .iter()
+            .map(|(rel, _)| *rel)
+            .filter(|rel| rel.starts_with("tlc-value/") || rel.contains("tlc_value"))
+            .collect();
+        assert_eq!(model, Vec::<&str>::new());
+        assert!(
+            FILES.iter().all(
+                |(_, c)| !c.contains("warpspec_tlc_value") && !c.contains("warpspec-tlc-value")
+            )
+        );
+    }
 
     #[test]
     fn the_bundled_run_is_exactly_the_bundled_files() {

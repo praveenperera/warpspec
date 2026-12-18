@@ -1,12 +1,13 @@
 //! Resolve TLC actions before staging any successor branches
 
-use crate::cv::{CV, Fault, R};
 use crate::level::{DeclaredLevels, Level, Levels};
-use crate::stage::{Act, ActionMember, Bind, Cx, Env, Gen, V, bind, lookup_scoped};
+use crate::stage::{Act, ActionMember, Bind, Cx, Env, Gen, V, lookup_scoped};
 use crate::startup::{StartupBinding, StartupScope};
+use crate::univ::{Fault, R, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use warpspec_sema::actions::{self, ActionHost, Body, Callee, HostError, Lookup, Written};
 use warpspec_syntax::lower::{Ast, Bound, Def, strip_hygiene_suffix};
 
@@ -19,7 +20,7 @@ struct Host<'g, 'a> {
 
 #[derive(Clone)]
 enum Argument<'a> {
-    Value(CV),
+    Value(Value),
     Member(Rc<[ActionMember]>, usize),
     Operator(Bind<'a>, String),
 }
@@ -87,7 +88,7 @@ impl<'a> Host<'_, 'a> {
         g.promote_unconditional_fn_norms(&cx);
         Ok(value)
     }
-    fn value(&self, a: &'a Ast, env: &Env<'a>) -> Result<CV> {
+    fn value(&self, a: &'a Ast, env: &Env<'a>) -> Result<Value> {
         self.evaluate(|p, cx| {
             let v = p.ev(cx, env, a)?;
             p.const_cv(&v)
@@ -160,19 +161,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
             // pure values; TLC unfolds definitions whose startup evaluation threw
             let opaque = match self.startup.binding(g, n) {
                 StartupBinding::Builtin(_) => true,
-                StartupBinding::ConstantDef(_) => {
-                    let cached = g.memo.borrow().contains_key(target);
-                    cached
-                        || !g.startup_done.borrow().contains_key(target)
-                            && g.pure_probe(|p| {
-                                let mut cx = Cx::default();
-                                p.ev(&mut cx, &None, &d.body).is_ok_and(|v| {
-                                    cx.checks.is_empty()
-                                        && cx.effects.run().is_empty()
-                                        && p.const_cv(&v).is_some()
-                                })
-                            }) == (true, false)
-                }
+                StartupBinding::ConstantDef(d) => g.folded_action(d),
                 StartupBinding::SubstitutedDef | StartupBinding::StateDef => false,
             };
             if opaque {
@@ -242,12 +231,12 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
             .bind_action_member(env, b, xs[i].clone())
             .map_err(fault)
     }
-    fn bind_let(&self, env: &Env<'a>, ds: &'a [Rc<Def>]) -> Env<'a> {
+    fn bind_let(&self, env: &Env<'a>, ds: &'a [Arc<Def>]) -> Env<'a> {
         self.g.bind_action_let(env, ds)
     }
     fn bind_args(&self, c: &Callee<'a, Env<'a>, String>, args: &[Self::Value]) -> Env<'a> {
         c.params.iter().zip(args).fold(c.env.clone(), |e, (n, x)| {
-            let next = bind(&e, n, x.binding());
+            let next = self.g.round.frames.bind(&e, n, x.binding());
             if matches!(x, Argument::Operator(..)) {
                 self.operator_params
                     .borrow_mut()

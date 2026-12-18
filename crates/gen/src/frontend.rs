@@ -1,15 +1,21 @@
 //! Frontend pass: SANY module loading, local clash renaming, and `.cfg` override resolution.
 
 use crate::startup::{cfg_cv, tlc_order};
+use crate::univ::Staged;
 use crate::{Args, NotLowered, Rejected, config_error, hinted, too_big};
-use crate::{act, bundled, cfg, cv, meta, shadow, stage, subst};
+use crate::{act, bundled, cfg, meta, shadow, stage, subst, univ};
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::CV;
 use shadow::Loaded;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use univ::Value;
 use warpspec_modules::Standard;
-use warpspec_sema::{JAVA_STANDARD, OverrideEntry, OverrideKind, STANDARD, SpecProcessor};
+use warpspec_sema::{
+    BindingPlan, JAVA_STANDARD, OverrideEntry, OverrideKind, PlanError, STANDARD, SanyTables,
+    SpecProcessor,
+};
+use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module, pinst, rename};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -18,6 +24,10 @@ use warpspec_trace::gen_meta::GenHint;
 /// What loading the modules learned about them, beyond their definitions
 #[derive(Default)]
 pub(crate) struct Uses {
+    meta: Rc<meta::MetaSink>,
+    /// The root definitions whose body a module-scoped `<-` binds to another definition, by
+    /// that definition's name: TLC keeps the replacement's value on it alone
+    pub(crate) scoped_replaced: HashMap<String, String>,
     let_overrides: warpspec_sema::let_instance::LetOverrides,
     /// the definition `I!__sub_x` of each variable x an INSTANCE substitutes
     pub(crate) abstract_vars: HashSet<String>,
@@ -128,6 +138,8 @@ pub(crate) struct Sources {
     /// The parsed syntax trees of the loaded non-standard modules (and nested inner modules),
     /// kept so tableau diagnostics can report SANY's exact source spans on demand
     pub(crate) parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// SANY's module table, in its order, which the cfg is bound against
+    pub(crate) sany: SanyTables,
 }
 
 /// Inserts `m` and any nested `Unit::Module`s into `out` by module name
@@ -293,7 +305,7 @@ pub fn postcondition_def<'m>(
     modules: &'m [Module],
     module: &str,
     op: &str,
-) -> Option<(&'m Module, &'m Rc<Def>)> {
+) -> Option<(&'m Module, &'m Arc<Def>)> {
     let find = |name: &str| modules.iter().find(|m| m.name == name);
     let root = find(module)?;
     // a LOCAL one that clashes with another module's goes by the name its rename gave it
@@ -402,6 +414,10 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         all_params,
         standard: HashMap::new(),
         parsed: HashMap::new(),
+        sany: checked
+            .spec()
+            .map(|s| SanyTables::of(&s))
+            .unwrap_or_default(),
     };
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
@@ -572,7 +588,7 @@ fn load(
         }
     }
     // `THEOREM T == e` is the definition `T!:`; TLA+ also lets `T` name e, as `ASSUME T` does
-    let (statements, theorems): (Vec<usize>, Vec<Rc<Def>>) = m
+    let (statements, theorems): (Vec<usize>, Vec<Arc<Def>>) = m
         .defs
         .iter()
         .enumerate()
@@ -581,7 +597,7 @@ fn load(
                 .name
                 .strip_suffix(warpspec_syntax::lower::THEOREM_STATEMENT)?;
             (!m.defs.iter().any(|x| x.name == name)).then(|| {
-                let alias = Rc::new(Def {
+                let alias = Arc::new(Def {
                     name: name.to_string(),
                     params: vec![],
                     op_arity: vec![],
@@ -619,7 +635,8 @@ fn load(
             if e.downcast_ref::<NotLowered>().is_none() {
                 return Err(e);
             }
-            meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
+            uses.meta
+                .note(format!("INSTANCE {} not loaded: {e}", inst.module));
             skipped.push(inst.module.clone());
             continue;
         }
@@ -649,7 +666,8 @@ fn load(
             match pinst::variable_params(&inst, &group) {
                 Ok(with_vars) => inst = with_vars,
                 Err(e) => {
-                    meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                    uses.meta
+                        .note(format!("INSTANCE {} not expanded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     continue;
                 }
@@ -875,7 +893,8 @@ fn load(
                 m.origins.extend(x.origins);
             }
             Err(e) => {
-                meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                uses.meta
+                    .note(format!("INSTANCE {} not expanded: {e}", inst.module));
                 skipped.push(inst.module.clone());
             }
         }
@@ -892,7 +911,7 @@ fn load(
         .enumerate()
         .map(|(k, d)| match copied(k) {
             true => d.clone(),
-            false => Rc::new(warpspec_syntax::lower::resolve_def_symbols(d, &user)),
+            false => Arc::new(warpspec_syntax::lower::resolve_def_symbols(d, &user)),
         })
         .collect();
     for a in &mut m.assumes {
@@ -926,7 +945,7 @@ fn load(
 ///
 /// Module loading appends nested instances after their users. The interpreter binds
 /// the whole group at once, but staged LET closures capture only earlier bindings
-fn let_bindings(defs: Vec<Rc<Def>>, refs: &[InternalRef]) -> Vec<Rc<Def>> {
+fn let_bindings(defs: Vec<Arc<Def>>, refs: &[InternalRef]) -> Vec<Arc<Def>> {
     let mut dependencies = vec![Vec::new(); defs.len()];
     let mut index = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
@@ -1029,7 +1048,8 @@ fn expand_let_instances(
                     if e.downcast_ref::<NotLowered>().is_none() {
                         return Err(e);
                     }
-                    meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
+                    uses.meta
+                        .note(format!("INSTANCE {} not loaded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     return Ok(Ast::Let(Vec::new(), Box::new(body)));
                 }
@@ -1061,7 +1081,8 @@ fn expand_let_instances(
                         ))
                     }
                     Err(e) => {
-                        meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                        uses.meta
+                            .note(format!("INSTANCE {} not expanded: {e}", inst.module));
                         skipped.push(inst.module.clone());
                         Ok(Ast::Let(Vec::new(), Box::new(body)))
                     }
@@ -1114,7 +1135,7 @@ fn expand_let_instances(
         )?;
         let renamed =
             warpspec_syntax::lower::alpha_rename_let_instance_shadows(d, &shadows, &inst_declared);
-        defs.push(Rc::new(Def {
+        defs.push(Arc::new(Def {
             name: renamed.name,
             params: renamed.params,
             op_arity: renamed.op_arity,
@@ -1263,7 +1284,7 @@ fn standard_reached<'s>(sources: &'s Sources, module: &str) -> Vec<(&'s String, 
 /// operator by their symbols, which name only the evaluator's operators, and any other by its
 /// name under `stage::STANDARD`, which no definition, operator parameter or cfg substitution of
 /// the name replaces, as TLC's `I!Op` is the standard module's whatever the spec defines
-fn standard_alias(name: String, d: &Def) -> Rc<Def> {
+fn standard_alias(name: String, d: &Def) -> Arc<Def> {
     let params: Vec<String> = (1..=d.params.len()).map(|i| format!("${i}")).collect();
     let mut args: Vec<Ast> = params.iter().cloned().map(Ast::Ident).collect();
     let symbol = warpspec_syntax::lower::spelling(&d.name).filter(|_| {
@@ -1280,7 +1301,7 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         }
         _ => Ast::Apply(native, args),
     };
-    Rc::new(Def {
+    Arc::new(Def {
         name,
         params,
         op_arity: d.op_arity.clone(),
@@ -1473,7 +1494,7 @@ fn rename_local_clashes(
                 .find(|g| g.range.contains(&k))
                 .is_none_or(|g| g.range.contains(&j)),
         };
-        let renamed: std::result::Result<Vec<Rc<Def>>, String> = m.defs[range.clone()]
+        let renamed: std::result::Result<Vec<Arc<Def>>, String> = m.defs[range.clone()]
             .iter()
             .zip(range.clone())
             .map(|(d, k)| {
@@ -1483,7 +1504,7 @@ fn rename_local_clashes(
                 if d.params.iter().any(|p| *p == x || *p == y) {
                     return Err(format!("{} binds {x}", d.name));
                 }
-                Ok(Rc::new(Def {
+                Ok(Arc::new(Def {
                     name: if d.name == x {
                         y.clone()
                     } else {
@@ -1690,22 +1711,20 @@ pub(crate) struct Front {
     pub(crate) all_params: HashMap<String, Vec<String>>,
     /// The definition the cfg's VIEW names (through a `<-`) as its module wrote it: TLC
     /// takes the view's body from there, past the cfg's module-scoped overrides
-    pub(crate) view_written: Option<Rc<Def>>,
+    pub(crate) view_written: Option<Arc<Def>>,
     /// The definition each `-postCondition` names as its module wrote it, past the cfg's
     /// module-scoped override of that definition, in the command line's order
-    pub(crate) postconditions_written: Vec<Option<Rc<Def>>>,
+    pub(crate) postconditions_written: Vec<Option<Arc<Def>>>,
     /// The definitions of the cfg's INIT, NEXT, INVARIANT, PROPERTY and CONSTRAINT as their
     /// module wrote them, where a module-scoped override replaces the body every use reads
     /// but not the one TLC checks the cfg entry from
-    pub(crate) cfg_written: HashMap<String, Rc<Def>>,
+    pub(crate) cfg_written: HashMap<String, Arc<Def>>,
     /// Parsed AST modules for on-demand source span resolution of tableau errors
     pub(crate) parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
     /// The order TLC sorts strings and model values in
     pub(crate) order: stage::TlcOrder,
-    /// Orders every value made on this thread by `order` until the generation drops it
-    pub(crate) name_order: cv::NameOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
-    pub(crate) tables: Vec<(String, CV)>,
+    pub(crate) tables: Vec<(String, Value)>,
     /// The cfg's value TLC holds for each declared constant or definition, through `<-`,
     /// which it reads in place of the name: one other than TRUE for an INVARIANT or PROPERTY
     /// is refused where TLC reaches the name, as is a conjunct of a PROPERTY not TRUE
@@ -1724,17 +1743,21 @@ pub(crate) struct Front {
 
 /// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
 /// support in either
-pub(crate) fn front(args: &Args) -> Result<Front> {
+pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Front> {
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
     let mut modules = Vec::new();
-    let mut uses = Uses::default();
+    let mut uses = Uses {
+        meta: session.meta.clone(),
+        ..Default::default()
+    };
     let mut skipped = Vec::new();
     // TLC reads the cfg before it parses the spec, so a malformed cfg is reported first
     let parsed = cfg::parse(&args.cfg, args.tlc_ints)?;
     let mut sources = check_spec(args, &mut uses)?;
     // every value made from here on, the cfg's included, takes TLC's order of the names
-    let order = tlc_order(args, &sources);
-    let name_order = order.install();
+    let mut order = tlc_order(args, &sources);
+    order.tracker.domain = Some(session.name_domain.clone());
+    order.tracker.pending = session.undecided.clone();
     let cfg::Cfg {
         base: mut cfg,
         scoped_values,
@@ -1777,7 +1800,11 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
     let mut option_scopes = load_option_scopes(args, &sources, &modules, &uses)?;
     check_symbol_spellings(&cfg)?;
     let scopes = subst::Scopes::new(&sources.modules, &sources.standard, &name);
-    scopes.check(&cfg).map_err(config_error)?;
+    let plan =
+        SpecProcessor::plan(&scopes, &sources.sany, &cfg, &scoped_values).map_err(|e| match e {
+            PlanError::Config(m) => config_error(m),
+            PlanError::Refusal(m) => eyre!(m),
+        })?;
     if let Some((what, n)) = scopes.hidden(&cfg) {
         return Err(config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
@@ -1791,7 +1818,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         .map(|(x, _)| x.clone())
         .chain(cfg.constants.iter().map(|(x, _)| x.clone()))
         .collect();
-    let reached = scoped_override_winners(&scopes, &cfg, &scoped_values)?;
+    let reached = plan.scoped_winners();
     // the names of the root's scope whose definition a module-scoped override reaches, through
     // any body it reads, and no unscoped one sets, which TLC checks on states rather than at
     // startup
@@ -1855,7 +1882,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
     let is_unscoped = |n: &str| {
         cfg.substitutions.iter().any(|(x, _)| x == n) || cfg.constants.iter().any(|(c, _)| c == n)
     };
-    let cfg_written: HashMap<String, Rc<Def>> = cfg
+    let cfg_written: HashMap<String, Arc<Def>> = cfg
         .init
         .iter()
         .chain(&cfg.next)
@@ -1919,7 +1946,20 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
     // above left them: a standard operator's is applied by `resolve_standard_substitutions`,
     // a symbol the spec defines goes by its lowered name, and a built-in right side by the
     // definition installed for it
-    let winners = scoped_override_winners(&scopes, &cfg, &scoped_values)?;
+    let winners = scoped_override_winners(&plan, &scopes, &cfg);
+    uses.scoped_replaced = root_overridden
+        .iter()
+        .filter_map(|n| {
+            let layers = scopes.body_layers(&name, n);
+            let (_, e) = layers
+                .iter()
+                .find_map(|l| winners.iter().find(|(w, _)| w == l))?;
+            match &e.kind {
+                OverrideKind::Replace(by) => Some((n.clone(), by.clone())),
+                OverrideKind::Value(_) => None,
+            }
+        })
+        .collect();
     // TLC evaluates a `-postCondition` M!OP's body as M wrote it, past a module-scoped
     // override of OP itself, while every other override reaches the names it reads, so where
     // the cfg overrides OP a copy of the modules takes every override but that one
@@ -1956,7 +1996,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
     refuse_cfg_overridden_let_instances(&mut modules, &scopes, &cfg, &scoped_values);
     // the others read the body every override leaves, found where `MOD!OP` names it: the
     // spec's modules or the module's own scope beside the root, which no override reaches
-    let postconditions_written: Vec<Option<Rc<Def>>> = postconditions_written
+    let postconditions_written: Vec<Option<Arc<Def>>> = postconditions_written
         .into_iter()
         .zip(&args.postconditions)
         .map(|(copied, p)| {
@@ -2021,11 +2061,14 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         }
         let def = cfg::install_table(&mut modules, &t)?;
         let graph = t.rows.iter().map(|(args, v)| {
-            let key = CV::Tup(args.iter().map(cfg_cv).collect());
-            (key, cfg_cv(v))
+            let key = Value::tuple_entries(args.iter().map(|v| cfg_cv(&order, v)).collect());
+            (key, cfg_cv(&order, v))
         });
         // the sort is stable and keeps the first of equal keys, so the first entry wins, as in TLC
-        tables.push((cfg::table_name(&t.name), CV::fun(graph.collect())));
+        tables.push((
+            cfg::table_name(&t.name),
+            order.tracker.stage_fun(graph.collect()),
+        ));
         cfg.substitutions.push((t.name, def));
     }
     // a definition of the root module's scope the cfg gives a value is that value wherever
@@ -2047,7 +2090,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         let mut found = !held.is_empty();
         for (i, j) in held {
             let d = &mut modules[i].defs[j];
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
@@ -2064,7 +2107,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         if standard && let Some(root) = modules.last_mut() {
             let k = scopes.arity(None, n).unwrap_or(0);
             let def = format!("{name}/{k}");
-            root.defs.push(Rc::new(Def {
+            root.defs.push(Arc::new(Def {
                 name: def.clone(),
                 op_arity: vec![0; k],
                 params: (0..k).map(|i| format!("a{i}")).collect(),
@@ -2077,7 +2120,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
             found = true;
         }
         if found {
-            tables.push((name, cfg_cv(v)));
+            tables.push((name, cfg_cv(&order, v)));
         }
     }
     cfg.substitutions.extend(standard_values);
@@ -2112,7 +2155,6 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         cfg_written,
         parsed,
         order,
-        name_order,
         tables,
         held,
         builtin_substs,
@@ -2384,7 +2426,7 @@ fn resolve_standard_substitutions(
                 continue;
             }
             root.defs
-                .push(std::rc::Rc::new(warpspec_syntax::lower::Def {
+                .push(std::sync::Arc::new(warpspec_syntax::lower::Def {
                     name,
                     op_arity: vec![0; params.len()],
                     params,
@@ -2405,14 +2447,14 @@ fn resolve_standard_substitutions(
             .defs
             .iter()
             .map(|d| {
-                if d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX) {
+                if d.instance == warpspec_syntax::lower::InstanceRole::BuiltinCopy {
                     return d.clone();
                 }
                 let (om, on) = written_as(m, d);
                 if warpspec_sema::overrides::bypasses_body(&om, &on, d.params.len()) {
                     return d.clone();
                 }
-                std::rc::Rc::new(match standard_copy(scopes, m, d) {
+                std::sync::Arc::new(match standard_copy(scopes, m, d) {
                     Some(_) => resolve_def_symbols(d, &copied),
                     None => resolve_def_symbols(d, &user),
                 })
@@ -2573,7 +2615,7 @@ fn follow_internal_refs(
                     }
                     let body = rename(&d.body, &r.names, n)
                         .map_err(|w| eyre!("CONSTANT {n}: {}: {w}", r.def))?;
-                    md.defs[x] = Rc::new(Def {
+                    md.defs[x] = Arc::new(Def {
                         name: d.name.clone(),
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
@@ -2643,14 +2685,14 @@ fn refuse_cfg_overridden_let_instances(
                                 if overrides.contains(&(None, on.clone()))
                                     || overrides.contains(&(Some(om.clone()), on.clone())) =>
                             {
-                                Ast::Apply(
-                                    bundled::LET_CFG_OVERRIDE.into(),
+                                Ast::Intrinsic(
+                                    Intrinsic::LetCfgOverride,
                                     vec![Ast::Str(format!("{om}!{on}"))],
                                 )
                             }
                             _ => walk(&d.body, overrides),
                         };
-                        Rc::new(Def {
+                        Arc::new(Def {
                             name: d.name.clone(),
                             params: d.params.clone(),
                             op_arity: d.op_arity.clone(),
@@ -2669,7 +2711,7 @@ fn refuse_cfg_overridden_let_instances(
     for md in modules.iter_mut() {
         for d in &mut md.defs {
             let body = walk(&d.body, &overrides);
-            *d = Rc::new(Def {
+            *d = Arc::new(Def {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
@@ -2685,21 +2727,28 @@ fn refuse_cfg_overridden_let_instances(
     }
 }
 
-/// The winning module-scoped override per body via [`warpspec_sema::SpecProcessor`], ordered
-/// deterministically by `.cfg` entry order.
+/// The module-scoped override `plan` binds each body to, a replacement by the right side the
+/// passes before left in `cfg`: a built-in by the definition installed for it, a symbol by
+/// its lowered name. One those passes moved to the unscoped replacements, a standard
+/// operator's, is applied there
 fn scoped_override_winners(
+    plan: &BindingPlan,
     scopes: &subst::Scopes,
     cfg: &cfg::Base,
-    scoped_values: &[cfg::ScopedValue],
-) -> Result<Vec<(subst::DeclId, OverrideEntry)>> {
-    let processor = SpecProcessor::new(scopes, cfg, scoped_values).map_err(|m| eyre!(m))?;
-    let mut winners: Vec<(subst::DeclId, OverrideEntry)> = processor
-        .scoped_body_winners()
-        .iter()
-        .map(|(decl, entry)| (decl.clone(), entry.clone()))
-        .collect();
-    winners.sort_by_key(|(_, entry)| entry.order);
-    Ok(winners)
+) -> Vec<(subst::DeclId, OverrideEntry)> {
+    plan.scoped_winners()
+        .into_iter()
+        .filter_map(|(body, mut entry)| {
+            if let OverrideKind::Replace(by) = &mut entry.kind {
+                let (_, _, y) = cfg.scoped_substitutions.iter().find(|(m, x, _)| {
+                    entry.module.as_deref() == Some(m.as_str())
+                        && (*x == entry.name || scopes.body(m, x).as_ref() == Some(&body))
+                })?;
+                *by = y.clone();
+            }
+            Some((body, entry))
+        })
+        .collect()
 }
 
 /// The bodies the definition `d` of module `md` reads, outermost first: one a substituting
@@ -2739,7 +2788,7 @@ fn apply_body_overrides(
     unscoped: &HashSet<String>,
 ) -> Result<()> {
     let replace = |d: &Def, body| {
-        Rc::new(Def {
+        Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -2851,7 +2900,7 @@ fn rename_standard_uses(
     y: &str,
 ) -> Result<()> {
     let replace = |d: &Def, body| {
-        Rc::new(Def {
+        Arc::new(Def {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
@@ -2866,7 +2915,7 @@ fn rename_standard_uses(
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {
             let d = md.defs[j].clone();
-            if d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX) {
+            if d.instance == warpspec_syntax::lower::InstanceRole::BuiltinCopy {
                 continue;
             }
             let (om, on) = written_as(md, &d);
@@ -2899,14 +2948,14 @@ fn rename_standard_uses(
 /// `.cfg`, TLC runs `tlc2.module.Bags.BagIn` directly and never calls cfg-overridden operators
 /// like `BagToSet <- Override` referenced inside `Bags.tla`. Because the generator evaluates
 /// some Java methods from their built-in TLA+ bodies, we clone any referenced definitions
-/// under un-overrideable `!jb!<module>!<op>` names before `.cfg` overrides mutate module bodies,
+/// under private qualified names before `.cfg` overrides mutate module bodies,
 /// and rewrite free operator references inside Java-overridden bodies (and their pristine helper
 /// copies) to call those pristine copies or `!standard!<op>`. Direct overrides of a Java-overridden
 /// operator itself (`BagIn <- Override`, `BagIn = TRUE`, `BagIn <-[Bags] Override`) still override
 /// the operator's top-level binding as in TLC, while operator parameters (such as `F` in
 /// `BagOfAll(F(_), B)`) stay bound to the caller's arguments.
 fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
-    type DefEntry = (String, String, Rc<Def>);
+    type DefEntry = (String, String, Arc<Def>);
     let mut def_lookup: HashMap<String, DefEntry> = HashMap::new();
     for md in modules.iter() {
         for d in &md.defs {
@@ -2918,10 +2967,10 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
     fn is_synthetic_refusal(body: &Ast) -> bool {
         matches!(
             body,
-            Ast::Apply(op, _)
-                if op == bundled::JAVA_OVERRIDE
-                    || op == bundled::MODIFIED_JAVA
-                    || op == bundled::QUALIFIED_NATIVE
+            Ast::Intrinsic(
+                Intrinsic::JavaOverride | Intrinsic::ModifiedJava | Intrinsic::QualifiedNative,
+                _
+            )
         )
     }
 
@@ -2930,7 +2979,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         bound: &HashSet<String>,
         def_lookup: &HashMap<String, DefEntry>,
         queued: &mut HashSet<String>,
-        queue: &mut Vec<(String, Rc<Def>)>,
+        queue: &mut Vec<(String, Arc<Def>)>,
     ) -> warpspec_syntax::lower::Bound {
         warpspec_syntax::lower::Bound {
             names: b.names.clone(),
@@ -2945,12 +2994,9 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         bound: &HashSet<String>,
         def_lookup: &HashMap<String, DefEntry>,
         queued: &mut HashSet<String>,
-        queue: &mut Vec<(String, Rc<Def>)>,
+        queue: &mut Vec<(String, Arc<Def>)>,
     ) -> String {
-        if bound.contains(x)
-            || x.starts_with(bundled::JAVA_BUILTIN_PREFIX)
-            || x.starts_with(stage::STANDARD)
-        {
+        if bound.contains(x) || x.starts_with(stage::STANDARD) {
             return x.to_string();
         }
         if let Some((tom, ton, tdef)) = def_lookup.get(x) {
@@ -2960,7 +3006,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             ) {
                 return format!("{}{ton}", stage::STANDARD);
             }
-            let jb_name = format!("{}{tom}!{ton}", bundled::JAVA_BUILTIN_PREFIX);
+            let jb_name = format!("{tom}::{ton}");
             if queued.insert(jb_name.clone()) {
                 queue.push((jb_name.clone(), tdef.clone()));
             }
@@ -2977,7 +3023,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         bound: &HashSet<String>,
         def_lookup: &HashMap<String, DefEntry>,
         queued: &mut HashSet<String>,
-        queue: &mut Vec<(String, Rc<Def>)>,
+        queue: &mut Vec<(String, Arc<Def>)>,
     ) -> Ast {
         match a {
             Ast::Ident(x) => Ast::Ident(rewrite_name(x, bound, def_lookup, queued, queue)),
@@ -2999,7 +3045,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
                     .map(|d| {
                         let mut db = inner.clone();
                         db.extend(d.params.iter().cloned());
-                        Rc::new(Def {
+                        Arc::new(Def {
                             name: d.name.clone(),
                             params: d.params.clone(),
                             op_arity: d.op_arity.clone(),
@@ -3091,7 +3137,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
     }
 
     let mut queued: HashSet<String> = HashSet::new();
-    let mut queue: Vec<(String, Rc<Def>)> = Vec::new();
+    let mut queue: Vec<(String, Arc<Def>)> = Vec::new();
 
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {
@@ -3107,7 +3153,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             let bound: HashSet<String> = d.params.iter().cloned().collect();
             let new_body = rewrite_ast(&d.body, &bound, &def_lookup, &mut queued, &mut queue);
             if new_body != d.body {
-                md.defs[j] = Rc::new(Def {
+                md.defs[j] = Arc::new(Def {
                     name: d.name.clone(),
                     params: d.params.clone(),
                     op_arity: d.op_arity.clone(),
@@ -3120,21 +3166,21 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         }
     }
 
-    let mut pristine_defs: Vec<Rc<Def>> = Vec::new();
+    let mut pristine_defs: Vec<Arc<Def>> = Vec::new();
     let mut idx = 0;
     while idx < queue.len() {
         let (jb_name, orig_def) = queue[idx].clone();
         idx += 1;
         let bound: HashSet<String> = orig_def.params.iter().cloned().collect();
         let new_body = rewrite_ast(&orig_def.body, &bound, &def_lookup, &mut queued, &mut queue);
-        pristine_defs.push(Rc::new(Def {
+        pristine_defs.push(Arc::new(Def {
             name: jb_name,
             params: orig_def.params.clone(),
             op_arity: orig_def.op_arity.clone(),
             body: new_body,
             in_recursive: orig_def.in_recursive,
             origin: None,
-            instance: Default::default(),
+            instance: warpspec_syntax::lower::InstanceRole::BuiltinCopy,
         }));
     }
 

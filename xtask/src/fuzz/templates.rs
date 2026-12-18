@@ -22,7 +22,7 @@
 //! - `infinite-compare`: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC
 //!   fails on, beside comparisons TLC decides before reaching the infinite set
 //! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
-//!   outside the sequence, in `Init`, actions and invariants
+//!   outside the sequence, plus Java sequence predicates with state-dependent arguments
 //! - `temporal`: temporal properties (`SPECIFICATION`, `INVARIANT`, `PROPERTY`) covering
 //!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
@@ -387,17 +387,120 @@ fn continued_deadlock(rng: &mut Rng) -> TextSpec {
 
 fn community_io(rng: &mut Rng) -> TextSpec {
     let n = rng.range(1, 999);
-    let (module, effect, feature) = match rng.below(8) {
-        7 => {
-            // both graphs share an asymmetric domain already normalized by the decoder
-            let value = rng.range(1, 23);
+    let (module, effect, feature) = match rng.below(15) {
+        14 => (
+            "CSV",
+            format!(r#"CSVWrite("%1$s", <<{{{n}, "a"}}>>, "effects.csv")"#),
+            "csv_comparison",
+        ),
+        13 => (
+            "CSV",
+            format!(
+                r#"[a |-> 0] = [a |-> 0] /\ CSVWriteRecord([k |-> ([z |-> {n}, a |-> 2] :> 0)], ",", FALSE, "effects.csv")"#
+            ),
+            "csv_record_key",
+        ),
+        12 => (
+            "IOUtils",
+            format!(r#"IOEnvExec([K |-> {{{n}, "a"}}], <<"touch", "ran">>).exitValue = 0"#),
+            "environment_comparison",
+        ),
+        11 => {
             return small_case(
-                ", CBOR, Sequences",
+                ", IOUtils, Json",
+                format!(
+                    r#"ASSUME IOExec(<<"sh", "-c", "ln -s target.json link.json">>).exitValue = 0
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("target.json", <<{n}>>) /\ JsonDeserialize("link.json") = <<{n}>>"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "dangling_link",
+            );
+        }
+        10 => {
+            return small_case(
+                ", IOUtils, Json",
+                format!(
+                    r#"ASSUME IOExec(<<"sh", "-c", "echo '[0]' > state.json && ln -f state.json link.json">>).exitValue = 0
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("state.json", <<{n}>>) /\ JsonDeserialize("link.json") = <<{n}>>"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "hard_link",
+            );
+        }
+        9 => {
+            return small_case(
+                ", IOUtils, Json",
+                format!(
+                    r#"ASSUME IOExec(<<"sh", "-c", "touch state.json && chmod 200 state.json">>).exitValue = 0
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("state.json", <<{n}>>) /\ JsonDeserialize("state.json") = <<{n}>>"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "write_only",
+            );
+        }
+        8 => {
+            return small_case(
+                ", CSV, Json",
+                format!(
+                    r#"Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("sub/a.json", <<{n}>>) /\ CSVRecords("sub") = 0"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "pending_directory",
+            );
+        }
+        7 => {
+            // the decoder normalizes the domain, EXCEPT keeps it, and @@ builds a new one; a
+            // lookup walks insertion order below 32 keys and searches TLC's order above, and a
+            // set's sort starts from the order it holds its members in
+            let value = rng.range(1, 23);
+            let comparison = match rng.range(0, 19) {
+                0 => format!(r"FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{}}"),
+                1 => format!("FromCBOR(F({value}))[<<1>>] = {value}"),
+                2 => "([FromCBOR(F(0)) EXCEPT ![<<1>>] = x] @@ <<>>) = <<>>".into(),
+                3 => "(([a |-> 1, b |-> 2] :> x @@ <<1>> :> 0) @@ <<>>) # <<>>".into(),
+                4 => "([a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0)[<<x+1>>] = 1".into(),
+                5 => "(IF x=0 THEN FromCBOR(F(0)) ELSE ([a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0))[<<1>>] = 1".into(),
+                6 => format!(
+                    r"[k \in {{<<j>> : j \in 1..11}} \cup {{(5 :> j @@ 6 :> 0) : j \in 1..11}} \cup {{<<j, 0, 0>> : j \in 1..11}} |-> 0][<<{value}, 0, 0>>] = x"
+                ),
+                7 => "(IF x = 0 THEN <<[a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0>> ELSE <<FromCBOR(F(0))>>)[1][<<1>>] = 1".into(),
+                8 => "{[a |-> x], <<x, 0>>} # {}".into(),
+                9 => "{<<x, 0>>, [a |-> x]} # {}".into(),
+                // equal functions TLC holds apart, one per branch of a set
+                10 => r"(CHOOSE f \in (IF x = 0 THEN {FromCBOR(F(0))} ELSE {[a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0}) : TRUE)[<<1>>] = 1".into(),
+                11 => r"(CHOOSE f \in (IF x = 0 THEN {[a |-> 1, b |-> 2] :> 0 @@ <<1>> :> 0} ELSE {FromCBOR(F(0))}) : TRUE)[<<1>>] = 1".into(),
+                // a function a runtime value may be keeps the order it was built in
+                13 => r"(CHOOSE f \in {(<<>> :> x @@ [a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x)} : TRUE)[<<1>>] = x".into(),
+                // an IF between equal functions TLC holds apart keeps each arm's
+                14 => r"Append(<<0>>, IF x = 0 THEN (<<>> :> x @@ [a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x) ELSE FromCBOR(<<217,128,232,131,130,128,0,130,162,97,97,1,97,98,2,0,130,129,1,0>>))[2][<<1>>] = 0".into(),
+                // a listed set inside another compares as TLC sorts it
+                15 => r#"Cardinality({1..1, {1, "a"}}) = 2"#.into(),
+                16 => r#"IsInjective(<<{1, "a"}, {1}>>)"#.into(),
+                // set equality compares the members it pairs up, even one with itself, and
+                // only when the sizes agree
+                17 => r#"{{x, "a"}} = {{x, "a"}}"#.into(),
+                18 => r#"LET s == {{x, "a"}} IN s # {}"#.into(),
+                _ => r"[k \in {[a |-> 1, b |-> 2], <<1>>} |-> x] = <<>>".into(),
+            };
+            return small_case(
+                ", CBOR, Sequences, FiniteSets, Functions",
                 format!(
                     r"Init == x = 0
 Next == UNCHANGED x
 F(i) == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,i>>
-Inv == x # 0 \/ FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{{{}}}}"
+Inv == x # 0 \/ {comparison}"
                 ),
                 "INVARIANT Inv\n",
                 false,
@@ -497,6 +600,126 @@ Next == W /\ UNCHANGED x"#
 }
 
 fn mixed_failures(rng: &mut Rng) -> TextSpec {
+    if rng.below(8) == 0 {
+        let (modules, body) = match rng.below(13) {
+            0 => (
+                ", FiniteSets",
+                r"Init == x = {[a : {1}, b : {2}]}
+Next == x' = x \cup {{[a |-> 1, b |-> 2]}}
+Inv == Cardinality(x) = 1",
+            ),
+            1 => (
+                ", Bags",
+                r#"Init == x = ToString(("0" :> 1) (+) ("0" :> 2))
+Next == x' = x
+Inv == x = "(\"0\" :> 3)""#,
+            ),
+            2 => (
+                ", Sequences, SequencesExt",
+                r"Init == x = Len(ToString(10 + 10)) - 2
+Next == x' = Len(SetToSeq([a : {ToString(50 + 50), ToString(10 + 10)}])[1].a)
+Inv == x \in {0, 2}",
+            ),
+            3 => (
+                "",
+                r"Init == x = 0
+Next == UNCHANGED x
+Inv == [UNION {1..0} -> Int] = {<<>>} /\ 1 \in UNION ({Int} \cup SUBSET {1})",
+            ),
+            4 => (
+                ", Sequences",
+                r"Init == x = 0
+Next == x' = SubSeq(<<Seq({1, TRUE})>>, 2, 2)
+Inv == TRUE",
+            ),
+            5 => (
+                ", Sequences, FiniteSets",
+                r"Init == x = 0
+Next == x' = 1 \/ x' = Cardinality(UNION {Seq({})})
+Inv == TRUE",
+            ),
+            6 => (
+                ", FiniteSets",
+                r"Init == x \in 1..3
+Next == UNCHANGED x
+Inv == x = 1 \/ Cardinality((1..65536) \X (1..65536)) = -1",
+            ),
+            7 => (
+                ", Bags",
+                r"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
+Init == x = BagCardinality((1 :> 2) (-) (1 :> 1))
+Next == UNCHANGED x
+Inv == x = 1",
+            ),
+            8 => (
+                "",
+                r#"Init == x \in [f : 0..64]
+Next == UNCHANGED x
+Inv == ToString(x) # """#,
+            ),
+            9 => (
+                ", FiniteSets",
+                r#"ASSUME IsFiniteSet(Print(1, {1, "a"}))
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE"#,
+            ),
+            10 => (
+                "",
+                r#"Init == x = 0
+Next == PrintT(<<{x, "a"}>>) /\ UNCHANGED x
+Inv == TRUE"#,
+            ),
+            11 => (
+                ", FiniteSets, Functions",
+                r"VARIABLE y
+F == {g \in [{1} -> {(20 :> x @@ 30 :> 1 @@ 10 :> TRUE)}] : TRUE}
+Init == x = 1 /\ y = 0
+Next == /\ \E g \in F : Cardinality({g[1], (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)}) = 2
+        /\ \E h \in F : ~IsInjective(h[1])
+        /\ UNCHANGED <<x, y>>
+Inv == TRUE",
+            ),
+            _ => (
+                "",
+                r#"C == << (<<2>> :> 1) @@ (<<1>> :> 2), {1, "a"} >>
+Init == x = ToString(C[1])
+Next == x' = x
+Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)""#,
+            ),
+        };
+        return small_case(
+            modules,
+            body.into(),
+            "INVARIANT Inv\n",
+            false,
+            "value_order",
+        );
+    }
+    if rng.below(6) == 0 {
+        let (constants, test, assignments) = match rng.below(5) {
+            0 => ("", r#"LET S == {1, "a"} IN Cardinality(S) = 2"#, ""),
+            1 => ("", r#"Cardinality({2, 1, "a"}) = 3"#, ""),
+            2 => ("", "Cardinality({Nat, STRING}) = 2", ""),
+            3 => (
+                "CONSTANTS m1, m2",
+                r"m2 \in {UNION {Nat}, m1, m2}",
+                "CONSTANTS m1 = m1 m2 = m2\n",
+            ),
+            _ => (
+                "CONSTANTS m1, m2",
+                r"m2 \in {SUBSET Nat, m1, m2}",
+                "CONSTANTS m1 = m1 m2 = m2\n",
+            ),
+        };
+        return small_case(
+            ", FiniteSets",
+            format!("{constants}\nInit == x = 0\nNext == x' = x\nInv == {test}"),
+            &format!("{assignments}INVARIANT Inv\n"),
+            false,
+            "mixed_set_comparisons",
+        );
+    }
     if rng.below(5) == 0 {
         let bad = rng.range(1, 4);
         return small_case(
@@ -590,6 +813,37 @@ enum KeyClass {
 
 fn override_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["override"]);
+    if rng.chance(1, 12) {
+        let (feature, init_n, inv) = match rng.below(6) {
+            0 => (
+                "compound_domain",
+                "n = 0",
+                r#"~((<<1>> :> n) = (<<"a">> :> 1))"#,
+            ),
+            1 => ("override_membership", "n = 0", r"~(f \in {1 :> n})"),
+            2 => ("override_print", "n = 0", "PrintT(f)"),
+            3 => ("override_self", "n = 0", "f = f"),
+            4 => (
+                "override_copy",
+                "n = 0",
+                r#"LET p == "a1" :> 1 @@ "z1" :> 2 IN PrintT(p) /\ ToString(p) = "[a1 |-> 1, z1 |-> 2]""#,
+            ),
+            _ => (
+                "override_branch_order",
+                "n \\in {0, 1}",
+                r"LET g == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN IF n = 0 THEN DOMAIN g /= {} ELSE g[[i \in 1..0 |-> 0]] = 2",
+            ),
+        };
+        features.insert(feature);
+        let body = format!(
+            "VARIABLE n\nPrior == [z1 |-> 0, a1 |-> 0]\nf == ([a |-> 1] :> n) @@ (<<1, 2>> :> 1)\nInit == {init_n}\nNext == n' = n\nInv == {inv}\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
     let class = match rng.below(16) {
         0 => KeyClass::Mixed,
         1..=7 => KeyClass::Str,
@@ -798,6 +1052,92 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
             "INSTANCE Bags\nPickBag(b) == LET v == b IN CHOOSE m \\in {v} : TRUE",
             "BagCardinality(PickBag(SetToBag({1})) (+) SetToBag({2})) = 2",
         )),
+        10 => Some((
+            "bag_union_copy",
+            "INSTANCE Bags",
+            "BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>>",
+        )),
+        11 => Some((
+            "bag_image_copy",
+            "INSTANCE Bags\nIdentity(k) == k",
+            "BagOfAll(Identity, (1 :> FALSE)) = <<FALSE>>",
+        )),
+        op @ 12..=15 if class == KeyClass::Int => {
+            let (feature, expr) = match op {
+                12 if keys.len() == 3 && v == 1 => (
+                    "singleton_membership",
+                    r"IF {0} \in (IF n = 0 THEN {{n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
+                ),
+                13 if keys.len() == 3 && v == 1 => (
+                    "selected_bag_overflow",
+                    "BagCardinality(IF n = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
+                ),
+                14 if keys.len() == 3 && v == 1 => {
+                    ("permutation_sort", "IsFiniteSet(Permutations({n, TRUE}))")
+                }
+                15 if keys.len() == 3 && v == 1 => {
+                    ("subseq_diagnostic", "SubSeq(<<UNION {Nat}>>, 2, 2)")
+                }
+                12 if keys.len() == 3 && v == 2 => (
+                    "guarded_membership",
+                    r"IF {1} \in (IF n = 0 THEN {{1}, {n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
+                ),
+                13 if keys.len() == 3 && v == 2 => {
+                    ("bad_bag_count", "CopiesIn(1, <<FALSE, UNION {Nat}>>)")
+                }
+                14 if keys.len() == 3 && v == 2 => match rng.below(8) {
+                    0 => ("unsorted_argument", "Len({n, TRUE})"),
+                    1 => ("copied_set_count", "BagOfAll(MapKey, <<{n, TRUE}>>)"),
+                    2 => (
+                        "filtered_union_argument",
+                        r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ n = 1})",
+                    ),
+                    3 => (
+                        "permutation_subset",
+                        "IsFiniteSet(Permutations(SUBSET {1, TRUE}))",
+                    ),
+                    4 => ("cup_diagnostic", r"Len((SUBSET {1}) \cup {TRUE})"),
+                    5 => ("union_sort", r"Len(UNION ((SUBSET {1}) \cup {{TRUE}}))"),
+                    6 => ("function_diagnostic", r"Len([k \in UNION {Nat} |-> k])"),
+                    _ => ("filter_diagnostic", r"Len({k \in UNION {Nat} : k = n})"),
+                },
+                15 if keys.len() == 3 && v == 2 => (
+                    "selected_bag_diagnostic",
+                    "BagCardinality(IF n = 0 THEN UNION {Nat} ELSE (1 :> 1))",
+                ),
+                12 if v == 1 => (
+                    "bag_subset_missing",
+                    r"IF (1 :> 0) \sqsubseteq EmptyBag THEN 1 ELSE 0",
+                ),
+                12 => ("bag_union_cast", "BagUnion({(1 :> FALSE), (1 :> TRUE)})"),
+                13 if v == 1 => (
+                    "bag_image_order",
+                    "BagOfAll(MapKey, BagOfAll(Neg, <<2147483647, 1, FALSE>>))",
+                ),
+                13 => ("bag_image_cast", "BagOfAll(MapKey, <<FALSE, 1>>)"),
+                14 if v == 1 => (
+                    "nested_cardinality",
+                    "Cardinality(IF n = 0 THEN {{n}, {TRUE}} ELSE {{1}})",
+                ),
+                14 => (
+                    "selected_cardinality",
+                    "Cardinality(IF n = 0 THEN {0, TRUE} ELSE SUBSET {1})",
+                ),
+                15 if v == 1 => ("bag_diagnostic", "BagCardinality(UNION {Nat})"),
+                _ => (
+                    "selected_bag",
+                    "IF IsABag(SetToBag(IF n = 0 THEN {n, TRUE} ELSE 1..n)) THEN 1 ELSE 0",
+                ),
+            };
+            let body = format!(
+                "INSTANCE Bags\nVARIABLE n\nMapKey(k) == k % 1\nNeg(k) == -k\nInit == n = 0\nNext == n' = {expr}\n"
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features: BTreeSet::from([feature]),
+            };
+        }
         _ => None,
     };
     if let Some((feature, module, predicate)) = extra_check {
@@ -1417,6 +1757,119 @@ const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[
 /// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
 fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["lazy_function"]);
+    if rng.chance(1, 12) {
+        features.insert("function_forms");
+        let (state, predicate) =
+            if rng.chance(1, 3) {
+                (r"VARIABLES x, h
+Init == x \in {0, 1} /\ h = {}
+Next == x' = x /\ h' = IF h = {} THEN {h} ELSE h",
+             rng.pick(&[
+                r#"x = 1 \/ (LET s == IF x = 0 THEN {1, "a"} ELSE {2} IN Len(<<{s, h}>>) = 1)"#,
+                r"x = 1 \/ ~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE h) = (m :> 0))",
+                r"x = 1 \/ ~([a |-> 0] = (IF x = 0 THEN [i \in 1..0 |-> i] ELSE h))",
+             ]))
+            } else {
+                (
+                    r#"VARIABLES x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+F(y) == CHOOSE f \in [{"a"} -> {y}] : TRUE
+Bad(y) == ([a |-> 0] :> y) @@ (<<0, 0>> :> y)"#,
+                    rng.pick(&[
+                        "~((IF x = 0 THEN <<0>> ELSE <<1>>) = (m :> 0))",
+                        r"~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE [i \in 2..2 |-> 1]) = (m :> 0))",
+                        "~((IF x = 0 THEN F(0) ELSE F(1)) = <<0, 1>>)",
+                        "Len(<< DOMAIN Bad(x) >>) = 1",
+                        "Len(<< DOMAIN (IF x = 0 THEN Bad(0) ELSE <<1>>) >>) = 1",
+                        "DOMAIN Bad(x) # {}",
+                    ]),
+                )
+            };
+        return TextSpec {
+            module: format!(
+                "---- MODULE {MODULE} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m\n{state}\nInv == {predicate}\n====\n"
+            ),
+            cfg: cfg(&["m = m".into()], &["Inv".into()], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 12) {
+        features.insert("unlisted_membership");
+        let predicate = rng.pick(&[
+            r"\E S \in {{SUBSET Nat}} : m1 \in S",
+            r"\E S \in {{UNION {Nat}}} : m1 \in S",
+            r"\E S \in {{{SUBSET Nat}}} : {m1} \in S",
+            r"m1 \in {SUBSET Nat : i \in {1}}",
+            r"m1 \in ({SUBSET Nat} \cup {})",
+            r"m1 \in UNION {{SUBSET Nat}}",
+            r"\E S \in {{m1, m2}} : F \in S",
+            r"\E S \in {{m1}} : F \in S",
+            r"\E S \in {{<<1, m1>>, <<1, m2>>}} : <<1, F>> \in S",
+            r"m1 \in ({m1, m2} \cup {F})",
+            r"F \in ({m1} \cup {m2})",
+            r"F \in UNION {{m1}, {m2}}",
+            r"F \in Range(<<m1, m2>>)",
+            r"<<F>> \in AllSubSeqs(<<m1>>)",
+            r"LET S == {m1,m2} IN (F \in S) \/ (F \in S)",
+            r"AntiFunction(<<m1, F>>)[m1] = 1",
+            r"~((F :> m1) \in Permutations({m1}))",
+            r"~(((m1 :> F) @@ (m2 :> m1)) \in Permutations({m1, m2}))",
+            r"IsInjective((1 :> m1) @@ (2 :> F))",
+        ]);
+        return TextSpec {
+            module: format!(
+                r"---- MODULE {MODULE} ----
+EXTENDS Naturals, FiniteSets, TLC, Functions, SequencesExt
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = IF ({predicate}) THEN 1 ELSE 2
+====
+"
+            ),
+            cfg: cfg(&["m1 = m1".into(), "m2 = m2".into()], &[], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 8) {
+        features.insert("lambda_sort");
+        let first = rng.chance(1, 2);
+        let n = if first { 2 } else { *rng.pick(&[1, 2, 22]) };
+        let mut models: Vec<_> = (1..=n).map(|i| format!("m{i}")).collect();
+        let constants = models
+            .iter()
+            .map(|m| format!("{m} = {m}"))
+            .collect::<Vec<_>>();
+        let names = models.join(", ");
+        models.reverse();
+        let prefix = models.join(", ");
+        let action = if first {
+            features.insert("asymmetric_literal");
+            rng.pick(&[
+                r"m2 \in {F, m1, m2} /\ x' = 1",
+                r"m2 \in {UNION {Nat}, m1, m2} /\ x' = 1",
+                r"m2 \in {SUBSET Nat, m1, m2} /\ x' = 1",
+                r"m1 \in UNION {{F, m1, m2}} /\ x' = 1",
+                r"\E S \in {{m1, m2}} : Cardinality(S) = 2 /\ F \in S /\ x' = 1",
+                r"\E S \in {{m1, m2}} : Cardinality(S) = 2 /\ m1 \in (S \cup {F}) /\ x' = 1",
+                r"\E S \in {{F, m1, m2}} : x' = Cardinality(S) /\ m2 \in S",
+                "x' = {F, m1, m2}",
+            ])
+            .to_string()
+        } else {
+            format!("x' = Cardinality({{{prefix}, F}})")
+        };
+        let body = format!(
+            "CONSTANTS {names}\nVARIABLE x\nF == [n \\in Nat |-> n]\nInit == x = 0\nNext == x = 0 /\\ {action}\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&constants, &[], "", false),
+            features,
+        };
+    }
     let k = rng.range(2, 4);
     let err = *rng.pick(&LAZY_ERRORS);
     let f = format!("[t \\in BOOLEAN |-> {err}]");
@@ -1429,7 +1882,7 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let _ = writeln!(body, "Init == x = 0");
     // an integer that is `x + 1` when TLC leaves the failing body unforced
     let lazy_int = |rng: &mut Rng, features: &mut BTreeSet<&'static str>| -> String {
-        let (e, feature) = match rng.below(7) {
+        let (e, feature) = match rng.below(8) {
             0 => (format!("<<x + 1, {f}>>[1]"), "tuple_pick"),
             1 => (format!("[a |-> x + 1, b |-> {f}][\"a\"]"), "record_bracket"),
             2 => (format!("Pick(x + 1, {f})"), "op_arg"),
@@ -1439,6 +1892,10 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
                 r"IF x < 0 THEN (((1073741824 + x) * 1073741824) * (-8)) \div (-1) ELSE x + 1"
                     .to_string(),
                 "guarded_div",
+            ),
+            6 => (
+                r"Append([i \in 1..2 |-> i], x + 1)[3]".into(),
+                "lazy_sequence",
             ),
             _ => (
                 format!("IF x = {} THEN {f}[TRUE] ELSE x + 1", rng.range(1, k)),
@@ -1461,7 +1918,7 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         names.push(name);
     }
     let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
-    let (inv, feature) = match rng.below(4) {
+    let (inv, feature) = match rng.below(6) {
         0 => (format!("DOMAIN <<x, {f}>>[2] = BOOLEAN"), "domain"),
         1 => (
             format!("x \\in DOMAIN <<{f}, [i \\in 0..{k} |-> i]>>[2]"),
@@ -1470,6 +1927,14 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         2 => (
             format!("{} <= {k} + 1", lazy_int(rng, &mut features)),
             "inv_lazy",
+        ),
+        3 => (
+            r#"([a |-> [i \in {1, "k"} |-> x]])["a"] \in [{1} -> {x}]"#.into(),
+            "lazy_mixed_domain",
+        ),
+        4 => (
+            r#"<<DOMAIN [i \in {x, "k"} |-> i], x>>[2] = x"#.into(),
+            "domain_in_target",
         ),
         _ => (format!("x # {}", rng.range(1, k + 1)), "plain"),
     };
@@ -1598,6 +2063,49 @@ fn subseq_bound(rng: &mut Rng) -> &'static str {
 /// sequence, in `Init`, actions and invariants (#460)
 fn subseq_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["subseq"]);
+    if rng.chance(1, 6) {
+        features.insert("sequence_predicate");
+        let call = rng.pick(&[
+            "IsPrefix(<<1>>, x) = (Len(x) > 0)",
+            "Contains(x, 2) = (Len(x) >= 2)",
+            r#"Contains(<<Len(x), "later">>, Len(x))"#,
+            r#"~IsPrefix(<<Len(x), 1>>, <<5, "later">>)"#,
+            "IsPrefix([a |-> x], x)",
+            "Contains([a |-> x], 1)",
+        ]);
+        return TextSpec {
+            module: format!(
+                r"---- MODULE {MODULE} ----
+EXTENDS Naturals, Sequences, SequencesExt
+VARIABLE x
+Init == x = <<>>
+Next == IF Len(x) < 3 THEN x' = Append(x, Len(x)+1) ELSE x' = x
+Inv == {call}
+====
+"
+            ),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 6) {
+        features.insert("subsequence_argument");
+        let argument = rng.pick(&[
+            "[a |-> 1]",
+            "FALSE",
+            "{}",
+            "<<1, 1>>",
+            "<<>>",
+            r#"<<1, "a">>"#,
+        ]);
+        return TextSpec {
+            module: format!(
+                "---- MODULE {MODULE} ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == AllSubSeqs({argument}) /= {{}}\n====\n"
+            ),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 5) {
         features.insert("empty_tuple_enum");
         let bound = rng.pick(&["0", "x", "x - x", "Len(logs[2]) + x"]);
@@ -1663,7 +2171,7 @@ Inv == SubSeq({seq}, 1, {bound}) = <<>>
     let alias = if rng.chance(1, 4) {
         features.insert("trace_string_order");
         body.push_str(
-            r#"Show == [x |-> x, q |-> q, names |-> {"z" \o ToString(x), ToString(q)}]
+            r#"Show == [x |-> x, q |-> q, names |-> {"z" \o ToString(x), ToString(q)}, rec |-> [zeta |-> x, alpha |-> q]]
 "#,
         );
         "ALIAS Show\n"
@@ -1758,6 +2266,30 @@ Inv == L = 1
         return TextSpec {
             module: wrap("", &body),
             cfg: cfg(&["F <- G".into()], &invariants, "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 16) {
+        // TLC drops a failure computing a constant-level substitution at startup and keeps
+        // no value, so the error is raised only where C is used
+        let used = rng.chance(1, 2);
+        features.insert(if used {
+            "failing_substitution_used"
+        } else {
+            "failing_substitution_unused"
+        });
+        let init = if used { r"x = 0 /\ C" } else { "x = 0" };
+        let body = format!(
+            r#"CONSTANTS C
+VARIABLE x
+D == PrintT("d") /\ 1 \div 0 = 1
+Init == {init}
+Next == x' = (x + 1) % 2
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&["C <- D".into()], &[], "", false),
             features,
         };
     }
@@ -2054,6 +2586,61 @@ ASSUME Stop"#,
 /// instead tests a filter whose predicate can only read a field after a tag guard
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
+    if rng.chance(1, 10) {
+        features.insert("function_membership");
+        // a set of functions asks its domain about the function's keys, which a record
+        // there stops on and a tuple there does not
+        let test = rng.pick(&[
+            r"<<1, 2>> \in ({[a |-> 1]} \cup {[a |-> 2]})",
+            r"[a |-> 1] \in ({<<1, 2>>} \cup {<<2, 3>>})",
+            r"<<1, 2>> \in {[a |-> i] : i \in {1, 2}}",
+            r"(<<y, 2>> :> 1) \in [{[a |-> 1]} -> {1}]",
+            r"([a |-> y] :> 1) \in [{<<0, 2>>} -> {1}]",
+            r"(<<y, 2>> :> 1) \in [{[a |-> y]} -> {1}]",
+            r"([a |-> y] :> 1) \in [{<<y, 2>>} -> {1}]",
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE x\nInit == \\E y \\in {{0, 1}} : x = ({test})\nNext == UNCHANGED x\n"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 10) {
+        features.insert("arena_comparison");
+        // `s` is held in the compiled models' interned arena, which may meet a comparison TLC
+        // never makes, on a key whose domain bit is masked or on what a failed CHOOSE leaves;
+        // a function against a string is TLC's error whichever is the receiver
+        let (next, inv) = rng.pick(&[
+            (
+                r"s' = {s}",
+                r"[(<<1, 0>> :> 5) EXCEPT ![<<x, s>>] = 6] = (<<1, 0>> :> 5)",
+            ),
+            (r"s' = s \cup {(x :> 1)}", r#"\A f \in s : f # "a""#),
+            (
+                r"s' = s \cup {(x :> 1)}",
+                r"x = 2 => (CHOOSE f \in s : f \in Nat) = 0",
+            ),
+            (
+                r"s' = s \cup {((x + 1) :> 1)}",
+                r"\A f \in s : \A k \in DOMAIN f : [f EXCEPT ![k] = 2][k] = 2",
+            ),
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE x, s\nInit == x \\in {{0, 2}} /\\ s = {{}}\nNext == x < 4 /\\ x' = x + 1 /\\ {next}\nInv == {inv}\n"
+                ),
+            ),
+            cfg: cfg(&[], &["Inv".to_string()], "", false),
+            features,
+        };
+    }
     let steps = rng.range(2, 4);
     let (init, init_feature) = match rng.below(4) {
         0 => ("{}", "init_empty"),
@@ -2651,6 +3238,39 @@ Prop == {prop}
                 features,
             };
         }
+        5 => {
+            features.insert("random_element_domain");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "ASSUME\n  /\\ ToString(DOMAIN RandomElement([1..2 -> {0}])) = \"{1, 2}\"\n  /\\ ToString(DOMAIN (RandomElement([a: [1..2 -> {0}]])).a) = \"{1, 2}\"\n  /\\ ToString(RandomElement([b: {1}, a: {2}])) = \"[a |-> 2, b |-> 1]\"\n  /\\ ToString(DOMAIN RandomElement([1..2 -> {0}] \\cup [1..2 -> {1}])) = \"1..2\"\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\n".into(),
+                features,
+            };
+        }
+        6 => {
+            features.insert("print_int_set_form");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(1..2) /\\ PrintT({1, 2})\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\n".into(),
+                features,
+            };
+        }
+        7 => {
+            features.insert("typeok_probe_init_print");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "VARIABLES x, y\nTypeOK == x \\in UNION {[1..n -> {1}] : n \\in 0..2} /\\ y \\in 0..1\nInit == x = <<1>> /\\ y = 0 /\\ PrintT(\"init_probe\")\nNext == y' = 1 - y /\\ UNCHANGED x\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\nINVARIANT TypeOK\n".into(),
+                features,
+            };
+        }
         _ => "",
     };
     let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars{fairness}{extra}");
@@ -2769,7 +3389,9 @@ mod tests {
     #[test]
     fn each_template_reaches_its_bug_class() {
         let features = |t: Template| -> BTreeSet<&'static str> {
-            (0..200)
+            // the override cases also split on the key class, domain size and value range
+            let seeds = if t == Template::Override { 8192 } else { 200 };
+            (0..seeds)
                 .flat_map(|s| t.generate(s).unwrap().features)
                 .collect()
         };
@@ -2784,6 +3406,12 @@ mod tests {
         );
         let o = features(Template::Override);
         for f in [
+            "compound_domain",
+            "override_membership",
+            "override_print",
+            "override_self",
+            "override_copy",
+            "override_branch_order",
             "override_left",
             "override_right",
             "override_swap",
@@ -2804,6 +3432,31 @@ mod tests {
             "evaluated_assert",
             "recursive_assert",
             "rebound_bag",
+            "bag_union_copy",
+            "bag_image_copy",
+            "bag_union_cast",
+            "bag_image_cast",
+            "bag_subset_missing",
+            "bag_image_order",
+            "nested_cardinality",
+            "bag_diagnostic",
+            "guarded_membership",
+            "bad_bag_count",
+            "selected_bag_diagnostic",
+            "singleton_membership",
+            "selected_bag_overflow",
+            "permutation_sort",
+            "subseq_diagnostic",
+            "unsorted_argument",
+            "copied_set_count",
+            "filtered_union_argument",
+            "permutation_subset",
+            "cup_diagnostic",
+            "union_sort",
+            "function_diagnostic",
+            "filter_diagnostic",
+            "selected_cardinality",
+            "selected_bag",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }
@@ -2842,10 +3495,17 @@ mod tests {
                 &[
                     "csv",
                     "csv_record",
+                    "csv_comparison",
+                    "csv_record_key",
+                    "environment_comparison",
                     "json",
                     "cbor",
                     "cbor_mixed_set",
                     "cbor_domain",
+                    "write_only",
+                    "pending_directory",
+                    "hard_link",
+                    "dangling_link",
                     "io_exec",
                     "io_utils",
                 ][..],
@@ -2906,6 +3566,13 @@ mod tests {
                     "record_dot",
                     "op_arg",
                     "lazy_apply",
+                    "lazy_sequence",
+                    "lazy_mixed_domain",
+                    "domain_in_target",
+                    "lambda_sort",
+                    "asymmetric_literal",
+                    "unlisted_membership",
+                    "function_forms",
                     "forced_late",
                     "guarded_div",
                     "domain",
@@ -2937,6 +3604,7 @@ mod tests {
                     "subseq_inv",
                     "subseq_ne",
                     "empty_tuple_enum",
+                    "sequence_predicate",
                 ][..],
             ),
             (
@@ -2954,6 +3622,9 @@ mod tests {
                     "startup_draw_replay",
                     "fingerprint_product_bound",
                     "instance_draw_order",
+                    "random_element_domain",
+                    "print_int_set_form",
+                    "typeok_probe_init_print",
                     "labeled_box",
                     "nested_box",
                     "box_not_dia",
@@ -3014,6 +3685,8 @@ mod tests {
                     "named_init_branches",
                     "numeric_substitution",
                     "named_substitution",
+                    "failing_substitution_used",
+                    "failing_substitution_unused",
                     "quit_before_late",
                     "no_quit_before_late",
                     "early_then_quit",
@@ -3051,6 +3724,8 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "arena_comparison",
+                    "function_membership",
                     "variant_domain",
                     "guarded_filter",
                     "init_empty",

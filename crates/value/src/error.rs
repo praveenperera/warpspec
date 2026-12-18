@@ -213,6 +213,18 @@ impl fmt::Display for FaultClass {
 
 const EFFECT_REQUIRED: &str = "evaluation requires an effect";
 
+pub(crate) const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+pub(crate) const ZERO_POWER_ZERO: &str = "0^0 is undefined.";
+
+/// Whether a fault proves the exact exception text observed by TLCExt!AssertError
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageProvenance {
+    /// A typed operation with a verified, context-independent TLC message
+    Exact(&'static str),
+    /// Text for display only, including faults received through a string boundary
+    Diagnostic,
+}
+
 /// Why evaluation did not produce a value: an error TLC raises too, or a construct the
 /// evaluator does not decide.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -220,6 +232,8 @@ pub enum Fault {
     /// TLC stops on this too, with this message (TLC's `TLCRuntimeException` / `Assert.fail` /
     /// `FingerprintException`, exit 75 in Next).
     Eval(String),
+    /// A runtime error that MethodValue raises outside its operand source chain
+    Method(String),
     /// [`Fault::Eval`] raised inside an operation of a composite value that the expression
     /// being evaluated built, such as comparing a member of a set enumeration written in
     /// place: TLC's replay of Init, which reports an error checking an initial state, builds
@@ -250,33 +264,37 @@ pub enum Fault {
     EffectRequired,
 }
 
-/// A TLC evaluation fault held inside a lazy set (`SetPredValue`) until TLC forces it.
-/// Excludes `MaybeEval` and `Unsupported` by construction.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum DeferredFault {
-    /// A held [`Fault::Eval`].
+/// An error TLC raises too, which is part of TLC's answer and so must be reproduced: never a
+/// refusal ([`Refusal`]) or a resource stop ([`ResourceStop`]), by construction. Each variant
+/// is the [`Fault`] of the same name; a lazy set (`SetPredValue`) holds one until TLC forces it
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TlcError {
+    /// [`Fault::Eval`].
     Eval(String),
-    /// A held [`Fault::Sourced`].
+    /// A runtime error that MethodValue raises outside its operand source chain
+    Method(String),
+    /// [`Fault::Sourced`].
     Sourced(String),
-    /// A held [`Fault::Undefined`].
+    /// [`Fault::Undefined`].
     Undefined(String),
-    /// A held [`Fault::Module`].
+    /// [`Fault::Module`].
     Module(String),
     /// A standard module arithmetic error with its original operation
     Arithmetic(ArithmeticFault, String),
-    /// A held [`Fault::Overflow`].
+    /// [`Fault::Overflow`].
     Overflow(String),
-    /// A held [`Fault::Assert`].
+    /// [`Fault::Assert`].
     Assert(String),
 }
 
-impl DeferredFault {
-    /// Captures a TLC evaluation fault, returning `None` for refusals (`MaybeEval`/`Unsupported`).
+impl TlcError {
+    /// The TLC error `f` is, or `None` for a refusal (`MaybeEval`, `Unsupported`,
+    /// `EffectRequired`)
     pub fn of(f: &Fault) -> Option<Self> {
         f.clone().into_deferred().ok()
     }
 
-    /// Reconstructs the underlying [`Fault`] when the lazy set is forced.
+    /// The underlying [`Fault`], as when a lazy set holding it is forced
     pub fn to_fault(&self) -> Fault {
         self.clone().into_fault()
     }
@@ -285,6 +303,7 @@ impl DeferredFault {
     pub fn into_fault(self) -> Fault {
         match self {
             Self::Eval(m) => Fault::Eval(m),
+            Self::Method(m) => Fault::Method(m),
             Self::Sourced(m) => Fault::Sourced(m),
             Self::Undefined(m) => Fault::Undefined(m),
             Self::Module(m) => Fault::Module(m),
@@ -297,7 +316,9 @@ impl DeferredFault {
     /// The check kind retained by a deferred evaluation error
     pub fn eval_error_kind(&self) -> EvalErrorKind {
         match self {
-            Self::Eval(_) | Self::Undefined(_) | Self::Sourced(_) => EvalErrorKind::Core,
+            Self::Eval(_) | Self::Method(_) | Self::Undefined(_) | Self::Sourced(_) => {
+                EvalErrorKind::Core
+            }
             Self::Module(_) | Self::Arithmetic(..) | Self::Overflow(_) => EvalErrorKind::Module,
             Self::Assert(_) => EvalErrorKind::Assert,
         }
@@ -306,7 +327,7 @@ impl DeferredFault {
     /// The class of the fault held, which is always a TLC error.
     pub fn class(&self) -> FaultClass {
         match self {
-            Self::Eval(_) => FaultClass::Core,
+            Self::Eval(_) | Self::Method(_) => FaultClass::Core,
             Self::Sourced(_) => FaultClass::Sourced,
             Self::Undefined(_) => FaultClass::Undefined,
             Self::Module(_) | Self::Arithmetic(..) => FaultClass::Module,
@@ -319,6 +340,7 @@ impl DeferredFault {
     pub fn message(&self) -> &str {
         match self {
             Self::Eval(m)
+            | Self::Method(m)
             | Self::Sourced(m)
             | Self::Undefined(m)
             | Self::Module(m)
@@ -332,7 +354,7 @@ impl DeferredFault {
 /// A [`Fault`] that is no TLC error: the engine gives no answer rather than TLC's. The other
 /// half of [`Fault::into_deferred`]'s partition, so a caller that splits a fault keeps the
 /// refusal's message and kind instead of collapsing it to `None`.
-// no `From<Refusal>` or `From<DeferredFault>` for `Fault`: a second `From` into `Fault` leaves
+// no `From<Refusal>` or `From<TlcError>` for `Fault`: a second `From` into `Fault` leaves
 // `?` in closures across the workspace without an inferable error type
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
@@ -395,7 +417,7 @@ impl Fault {
     /// built: an error TLC raises becomes [`Fault::Sourced`].
     pub fn sourced(self) -> Self {
         match self {
-            Fault::Eval(m) => Fault::Sourced(m),
+            Fault::Eval(m) | Fault::Method(m) => Fault::Sourced(m),
             other => other,
         }
     }
@@ -446,7 +468,7 @@ impl Fault {
     /// A runtime exception wrapped by TLC while forcing a value
     pub fn wrapped(self) -> Self {
         match self.demote_module() {
-            Fault::Assert(m) | Fault::Sourced(m) => Fault::Eval(m),
+            Fault::Assert(m) | Fault::Method(m) | Fault::Sourced(m) => Fault::Eval(m),
             other => other,
         }
     }
@@ -454,7 +476,7 @@ impl Fault {
     /// The fault's class, which picks TLC's exception and exit code.
     pub fn class(&self) -> FaultClass {
         match self {
-            Fault::Eval(_) => FaultClass::Core,
+            Fault::Eval(_) | Fault::Method(_) => FaultClass::Core,
             Fault::Sourced(_) => FaultClass::Sourced,
             Fault::Undefined(_) => FaultClass::Undefined,
             Fault::Module(_) | Fault::Arithmetic(..) => FaultClass::Module,
@@ -462,6 +484,22 @@ impl Fault {
             Fault::Assert(_) => FaultClass::Assert,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
             Fault::EffectRequired | Fault::Unsupported(_) => FaultClass::Unsupported,
+        }
+    }
+
+    /// Evidence for an exact string comparison, independent of exit classification
+    pub fn message_provenance(&self) -> MessageProvenance {
+        use MessageProvenance::{Diagnostic, Exact};
+        // string-only faults lose the operation that produced them, even if their
+        // text happens to coincide with a verified message
+        match self {
+            Self::Arithmetic(ArithmeticFault::DivisionByZero, m) if m == DIVISION_BY_ZERO => {
+                Exact(DIVISION_BY_ZERO)
+            }
+            Self::Arithmetic(ArithmeticFault::InvalidPower, m) if m == ZERO_POWER_ZERO => {
+                Exact(ZERO_POWER_ZERO)
+            }
+            _ => Diagnostic,
         }
     }
 
@@ -477,15 +515,16 @@ impl Fault {
 
     /// Splits the fault into a TLC error a lazy value may hold until TLC forces it, or the
     /// refusal it is, keeping the message either way.
-    pub fn into_deferred(self) -> Result<DeferredFault, Refusal> {
+    pub fn into_deferred(self) -> Result<TlcError, Refusal> {
         match self {
-            Fault::Eval(m) => Ok(DeferredFault::Eval(m)),
-            Fault::Sourced(m) => Ok(DeferredFault::Sourced(m)),
-            Fault::Undefined(m) => Ok(DeferredFault::Undefined(m)),
-            Fault::Module(m) => Ok(DeferredFault::Module(m)),
-            Fault::Arithmetic(op, m) => Ok(DeferredFault::Arithmetic(op, m)),
-            Fault::Overflow(m) => Ok(DeferredFault::Overflow(m)),
-            Fault::Assert(m) => Ok(DeferredFault::Assert(m)),
+            Fault::Eval(m) => Ok(TlcError::Eval(m)),
+            Fault::Method(m) => Ok(TlcError::Method(m)),
+            Fault::Sourced(m) => Ok(TlcError::Sourced(m)),
+            Fault::Undefined(m) => Ok(TlcError::Undefined(m)),
+            Fault::Module(m) => Ok(TlcError::Module(m)),
+            Fault::Arithmetic(op, m) => Ok(TlcError::Arithmetic(op, m)),
+            Fault::Overflow(m) => Ok(TlcError::Overflow(m)),
+            Fault::Assert(m) => Ok(TlcError::Assert(m)),
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
             Fault::EffectRequired => Err(Refusal::EffectRequired),
             Fault::Unsupported(m) => Err(Refusal::Unsupported(m)),
@@ -493,7 +532,7 @@ impl Fault {
     }
 
     /// The fault a lazy value held, raised now that TLC forces the value.
-    pub fn from_deferred(f: DeferredFault) -> Self {
+    pub fn from_deferred(f: TlcError) -> Self {
         f.into_fault()
     }
 
@@ -523,7 +562,7 @@ impl Fault {
     /// `Ok(s)` holds exactly when [`Fault::from_marked`] gives `self` back from `s`.
     pub fn into_marked(self) -> Result<String, Self> {
         let s = match &self {
-            Fault::Eval(m) | Fault::Undefined(m) => eval_error(m.clone()),
+            Fault::Eval(m) | Fault::Method(m) | Fault::Undefined(m) => eval_error(m.clone()),
             Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
             Fault::EffectRequired => return Err(self),
             Fault::Unsupported(m) => m.clone(),
@@ -542,6 +581,7 @@ impl Fault {
     pub fn message(&self) -> &str {
         match self {
             Fault::Eval(m)
+            | Fault::Method(m)
             | Fault::Sourced(m)
             | Fault::Undefined(m)
             | Fault::Module(m)
@@ -559,6 +599,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Fault::Eval(m)
+            | Fault::Method(m)
             | Fault::Sourced(m)
             | Fault::Undefined(m)
             | Fault::Module(m)
@@ -596,4 +637,253 @@ pub enum ArithmeticFault {
     InvalidModulo,
     /// Negative exponent or zero raised to zero
     InvalidPower,
+}
+
+impl fmt::Display for TlcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for TlcError {}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EffectRequired => f.write_str(EFFECT_REQUIRED),
+            Self::MaybeEval(m) | Self::Unsupported(m) => write!(f, "unsupported: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// A limit of the engine, not of TLC, that stops it before it reaches TLC's answer: the check
+/// stops rather than refuse a construct or report a TLC error
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ResourceStop {
+    /// The run's time limit passed
+    Deadline,
+    /// Building more would pass the memory the check may hold; the message says what
+    Memory(String),
+    /// A table of fixed capacity, such as an intern arena's, is full
+    Capacity {
+        /// The table, as messages name it
+        table: &'static str,
+    },
+    /// A value larger than the engine builds, such as `SUBSET` of a large set listed
+    TooLarge {
+        /// What was being built
+        what: &'static str,
+        /// How large it would be
+        size: u64,
+    },
+    /// A value that does not fit the width its packed encoding gives it
+    Encoding(String),
+}
+
+impl fmt::Display for ResourceStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deadline => f.write_str("evaluation passed the time limit"),
+            Self::Memory(why) => write!(f, "stopped short of the memory the check may hold: {why}"),
+            Self::Capacity { table } => write!(f, "the {table} table is full"),
+            Self::TooLarge { what, size } => write!(f, "{what} of {size} is too large"),
+            Self::Encoding(why) => write!(f, "a value does not fit its encoding: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ResourceStop {}
+
+impl ResourceStop {
+    /// The stop as the legacy [`Fault`] channel carries it, which has no variant for a stop: a
+    /// refusal ([`Fault::Unsupported`]) with the stop's message. Either way the engine gives
+    /// no answer, and a stop is never a TLC error
+    pub fn into_fault(self) -> Fault {
+        Fault::Unsupported(self.to_string())
+    }
+}
+
+/// Why an engine gives no answer at all rather than TLC's: a refusal or a resource stop. No
+/// construct that catches TLC's errors (such as `TLCExt!AssertError`) may catch it, so a
+/// caller gets it apart from any [`TlcError`] it may catch ([`Failure::catch`])
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NoAnswer {
+    /// The engine cannot guarantee TLC's exact semantics here
+    Refusal(Refusal),
+    /// A limit of the engine stopped it
+    Stop(ResourceStop),
+}
+
+impl NoAnswer {
+    /// The legacy [`Fault`] for it, which is always a refusal's
+    pub fn into_fault(self) -> Fault {
+        match self {
+            Self::Refusal(r) => r.into_fault(),
+            Self::Stop(s) => s.into_fault(),
+        }
+    }
+}
+
+impl fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refusal(r) => r.fmt(f),
+            Self::Stop(s) => s.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// Why evaluation produced no value, split by who owns the answer: TLC's error, which must be
+/// reproduced, a refusal, after which another engine must decide, or a stop of this engine.
+/// Unlike [`Fault`] the three are apart in the type, so code that handles TLC's errors
+/// cannot take a refusal or a stop for one
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Failure {
+    /// TLC raises this error too
+    Tlc(TlcError),
+    /// The engine cannot guarantee TLC's exact semantics here
+    Refusal(Refusal),
+    /// A limit of the engine stopped it
+    Stop(ResourceStop),
+}
+
+impl Failure {
+    /// The TLC error a construct that catches TLC's errors may catch, or else what gives no
+    /// answer, which it must pass on
+    pub fn catch(self) -> Result<TlcError, NoAnswer> {
+        match self {
+            Self::Tlc(e) => Ok(e),
+            Self::Refusal(r) => Err(NoAnswer::Refusal(r)),
+            Self::Stop(s) => Err(NoAnswer::Stop(s)),
+        }
+    }
+
+    /// Whether TLC raises this error too, so it is part of TLC's answer
+    pub fn is_tlc_error(&self) -> bool {
+        matches!(self, Self::Tlc(_))
+    }
+
+    /// The legacy [`Fault`]: a TLC error or refusal as itself, and a stop as a refusal
+    /// ([`ResourceStop::into_fault`])
+    pub fn into_fault(self) -> Fault {
+        match self {
+            Self::Tlc(e) => e.into_fault(),
+            Self::Refusal(r) => r.into_fault(),
+            Self::Stop(s) => s.into_fault(),
+        }
+    }
+}
+
+impl From<TlcError> for Failure {
+    fn from(e: TlcError) -> Self {
+        Self::Tlc(e)
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(r: Refusal) -> Self {
+        Self::Refusal(r)
+    }
+}
+
+impl From<ResourceStop> for Failure {
+    fn from(s: ResourceStop) -> Self {
+        Self::Stop(s)
+    }
+}
+
+impl From<NoAnswer> for Failure {
+    fn from(n: NoAnswer) -> Self {
+        match n {
+            NoAnswer::Refusal(r) => Self::Refusal(r),
+            NoAnswer::Stop(s) => Self::Stop(s),
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tlc(e) => e.fmt(f),
+            Self::Refusal(r) => r.fmt(f),
+            Self::Stop(s) => s.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl Fault {
+    /// Splits the legacy fault by who owns the answer. The legacy channel has no stop: the
+    /// evaluator's deadline and memory limits still travel as [`Fault::Unsupported`], so they
+    /// come back as refusals, which, like stops, are never caught as TLC errors
+    pub fn split(self) -> Failure {
+        match self.into_deferred() {
+            Ok(e) => Failure::Tlc(e),
+            Err(r) => Failure::Refusal(r),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitting_a_fault_keeps_tlc_errors_apart_from_refusals() {
+        let tlc = Fault::module("Attempted to apply Head to the empty sequence.");
+        assert_eq!(
+            tlc.clone().split(),
+            Failure::Tlc(TlcError::Module(
+                "Attempted to apply Head to the empty sequence.".into()
+            ))
+        );
+        assert_eq!(tlc.clone().split().into_fault(), tlc);
+        assert_eq!(
+            Fault::maybe_eval("deferred").split().catch(),
+            Err(NoAnswer::Refusal(Refusal::MaybeEval("deferred".into())))
+        );
+        assert_eq!(
+            Fault::EffectRequired.split().catch(),
+            Err(NoAnswer::Refusal(Refusal::EffectRequired))
+        );
+        for f in [
+            Fault::eval("e"),
+            Fault::Method("m".into()),
+            Fault::Sourced("s".into()),
+            Fault::undefined("u"),
+            Fault::module("m"),
+            Fault::Arithmetic(ArithmeticFault::DivisionByZero, DIVISION_BY_ZERO.into()),
+            Fault::overflow("o"),
+            Fault::assert("a"),
+            Fault::maybe_eval("x"),
+            Fault::unsupported("y"),
+            Fault::EffectRequired,
+        ] {
+            let split = f.clone().split();
+            assert_eq!(split.is_tlc_error(), f.is_tlc_error(), "{f:?}");
+            assert_eq!(split.into_fault(), f);
+        }
+    }
+
+    #[test]
+    fn a_stop_is_never_caught_as_a_tlc_error() {
+        let stop = Failure::from(ResourceStop::Capacity { table: "value" });
+        assert!(!stop.is_tlc_error());
+        assert_eq!(
+            stop.clone().catch(),
+            Err(NoAnswer::Stop(ResourceStop::Capacity { table: "value" }))
+        );
+        let fault = stop.into_fault();
+        assert_eq!(fault, Fault::Unsupported("the value table is full".into()));
+        assert!(fault.is_refusal());
+        assert_eq!(
+            Failure::from(NoAnswer::Stop(ResourceStop::Deadline)),
+            Failure::Stop(ResourceStop::Deadline)
+        );
+    }
 }

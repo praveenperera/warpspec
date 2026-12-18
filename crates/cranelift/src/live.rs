@@ -5,8 +5,8 @@
 //! them, so they are compiled apart from [`crate::CompiledModel`], as the generated Rust
 //! model's `live` module keeps them apart from its search
 
-use warpspec_lir::ir::{Int, Liveness, Module, Pass, Ty};
-use warpspec_lir::opt;
+use warpspec_lir::ir::{Int, Liveness, Pass, Ty};
+use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
 use std::ffi::c_void;
@@ -79,7 +79,7 @@ impl LiveImage {
     /// pass, and an error for one whose atoms did not lower, so a caller never runs the
     /// search without the checks the PROPERTIES ask for. The code of a model with an
     /// interned-value arena loads only against its search's ([`Self::load_in`])
-    pub fn compile(m: &Module) -> Result<Option<Self>, Error> {
+    pub fn compile(m: &VerifiedModule) -> Result<Option<Self>, Error> {
         let live = match &m.live {
             Liveness::Off => return Ok(None),
             Liveness::Unsupported(why) => {
@@ -211,7 +211,7 @@ impl LiveImage {
         }
 
         // the atoms are ordinary functions of a module without a liveness pass of its own
-        let mut with = m.clone();
+        let mut with = m.module().clone();
         with.funcs.extend(live.funcs.iter().cloned());
         with.live = Liveness::Off;
         // a model that calls the runtime has no liveness pass, which the generator refuses
@@ -300,7 +300,7 @@ impl LiveModel {
     /// Compiles `m`'s liveness atoms and loads them, as [`LiveImage::compile`] says. A model
     /// with an interned-value arena is refused, as only its search's arena reads its states'
     /// handles ([`Self::compile_with`])
-    pub fn compile(m: &Module) -> Result<Option<Self>, Error> {
+    pub fn compile(m: &VerifiedModule) -> Result<Option<Self>, Error> {
         if m.intern.is_some() {
             return Err(Error::new(
                 "module",
@@ -312,7 +312,7 @@ impl LiveModel {
 
     /// [`Self::compile`] loaded against `hosts`, whose arena is the one the model's search was
     /// loaded against, for a model that has one
-    pub fn compile_with(m: &Module, hosts: &crate::Hosts) -> Result<Option<Self>, Error> {
+    pub fn compile_with(m: &VerifiedModule, hosts: &crate::Hosts) -> Result<Option<Self>, Error> {
         LiveImage::compile(m)?.map(|i| i.load_in(hosts)).transpose()
     }
 

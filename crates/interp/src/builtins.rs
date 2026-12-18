@@ -1,16 +1,28 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
-use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect};
-use warpspec_value::LazySet;
-use warpspec_value::draw::DrawCall;
+use warpspec_abi::effect_gate::EffectEvent;
+use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
+use warpspec_tlc_value::LazySet;
+use warpspec_tlc_value::bags;
+use warpspec_tlc_value::draw::DrawCall;
+use warpspec_tlc_value::order::Order;
+use warpspec_tlc_value::stdlib::ModelUpdate;
+use warpspec_tlc_value::{RecordForm, fun_sorted};
 use warpspec_value::integer::{Division, power};
 
+use crate::check::POSSIBLE_REGISTER;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
-use crate::ir::{Bi, Expr};
+use crate::execution::Context;
+use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
+
+/// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
+/// each worker
+const MAX_NAMED_COPIES: u64 = 1 << 20;
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`,
 /// whose text names the operation as `Integers.java` writes it (`2147483647+1`), which
@@ -78,6 +90,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     }
     r.map_err(|f| match f {
         Fault::Eval(why)
+        | Fault::Method(why)
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
@@ -90,7 +103,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
-use warpspec_value::tlc_enumerable;
+use warpspec_tlc_value::tlc_enumerable;
 
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
@@ -99,6 +112,39 @@ enum Chars {
 }
 
 impl Machine<'_> {
+    fn print_operand(&self, x: &Value) -> R<String> {
+        if x.has_opaque_lazy() {
+            return Err(Fault::unsupported(
+                "printing a lazy function or filter whose TLA+ text is not preserved",
+            ));
+        }
+        x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
+            Err(Fault::Unsupported(_)) if !self.expired() && self.memory.stopped().is_none() => {
+                Ok(x.to_string())
+            }
+            result => result,
+        })
+        .map_err(Fault::wrapped)
+    }
+
+    /// A sequence parameter of a Java method, including its diagnostic on rejection
+    fn sequence_argument(
+        &self,
+        v: &Value,
+        op: &str,
+        rejected: impl FnOnce() -> Fault,
+    ) -> R<Items<Value>> {
+        match self.to_tuple(v)? {
+            Some(xs) => Ok(xs),
+            // to_tuple has excluded effects in the rejected body. FcnLambdaValue
+            // falls back to the expression text if expanding the function fails
+            None if matches!(v, Value::LazyFun(_)) => Err(Fault::module(format!(
+                "Attempted to apply {op} to a function that is not a sequence"
+            ))),
+            None => Err(rejected()),
+        }
+    }
+
     /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
     /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
     /// command line gives them, as TLC picks them at random otherwise. TLC's installation
@@ -179,33 +225,250 @@ impl Machine<'_> {
     /// `{[name |-> ..., location |-> [beginLine |-> ..., beginColumn |-> ..., endLine |-> ...,
     /// endColumn |-> ..., module |-> ...]], ...}` as returned by `TLCGet("spec")`.
     fn spec_entries_value(&self, entries: &[crate::load::SpecEntry]) -> R<Value> {
-        let i = &self.prog.interner;
         let budget = self.budget();
         let mut set = Vec::with_capacity(entries.len());
         for e in entries {
-            let loc = Value::rec(
-                vec![
-                    (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
-                    (
-                        i.atom("beginColumn"),
-                        Value::Int(i64::from(e.loc.begin_col)),
-                    ),
-                    (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
-                    (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
-                    (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
-                ],
-                budget,
-            )?;
-            let rec = Value::rec(
-                vec![
-                    (i.atom("name"), Value::Str(i.atom(&e.name))),
-                    (i.atom("location"), loc),
-                ],
-                budget,
-            )?;
-            budget.push(&mut set, rec)?;
+            budget.push(&mut set, self.spec_entry_record(e)?)?;
         }
         Value::set(set, budget, false)
+    }
+
+    /// TLC's `RecordValue(Action)` of an action without parameters, `[name |-> ...,
+    /// location |-> [...]]`, as `TLCGet("spec")` and `CounterExample` hold it
+    pub(crate) fn spec_entry_record(&self, e: &crate::load::SpecEntry) -> R<Value> {
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        // the Java builds both records unnormalized, in these orders
+        let loc = Value::insertion_record(
+            vec![
+                (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
+                (
+                    i.atom("beginColumn"),
+                    Value::Int(i64::from(e.loc.begin_col)),
+                ),
+                (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
+                (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
+                (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
+            ],
+            budget,
+        )?;
+        Value::insertion_record(
+            vec![
+                (i.atom("name"), Value::Str(i.atom(&e.name))),
+                (i.atom("location"), loc),
+            ],
+            budget,
+        )
+    }
+
+    /// Field `name` of `TLCGet("stats")` in a finalizer: one of the finished search's totals
+    pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
+        let Some((totals, role)) = self.context().finalizer_totals() else {
+            return Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name}, a field the interpreter does not report"
+            )));
+        };
+        let exact = totals.exact().map_err(|why| {
+            Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name} in {} after a search without TLC's totals ({why:?})",
+                role.label()
+            ))
+        })?;
+        let val = match name {
+            "generated" => exact.generated(),
+            "distinct" => exact.distinct(),
+            "queue" => exact.queue(),
+            "diameter" => exact.diameter(),
+            "initial" => exact.initial(),
+            "duration" => exact.duration(),
+            "worker" => 0,
+            _ => {
+                return Err(Fault::unsupported(format!(
+                    "TLCGet(\"stats\").{name}, a field the interpreter does not report"
+                )));
+            }
+        };
+        // TLC's AbstractChecker.getStatistics narrows every counter via IntValue.narrowToIntValue
+        Ok(Value::Int(narrow_stat_u64(val)))
+    }
+
+    /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's
+    /// `AbstractChecker.getStatistics` field order
+    pub(crate) fn stats_record(&self) -> R<Value> {
+        let Some((totals, role)) = self.context().finalizer_totals() else {
+            return Err(Fault::unsupported("TLCGet(\"stats\")"));
+        };
+        let exact = totals.exact().map_err(|why| {
+            Fault::unsupported(format!(
+                "TLCGet(\"stats\") in {} after a search without TLC's totals ({why:?})",
+                role.label()
+            ))
+        })?;
+        let i = &self.prog.interner;
+        let field = |name: &str, n: u64| -> (Atom, Value) {
+            (i.atom(name), Value::Int(narrow_stat_u64(n)))
+        };
+        Value::insertion_record(
+            vec![
+                field("queue", exact.queue()),
+                field("distinct", exact.distinct()),
+                field("initial", exact.initial()),
+                field("generated", exact.generated()),
+                field("diameter", exact.diameter()),
+                field("duration", exact.duration()),
+                (i.atom("worker"), Value::Int(0)),
+            ],
+            self.budget(),
+        )
+    }
+
+    /// The level `TLCGet("level")` reads: the state's, primed the next state's, which
+    /// defaults to `level + 1` and which ENABLED (1) and action composition override. An
+    /// ALIAS runs at the levels of the trace state it shows, and a POSTCONDITION, evaluated
+    /// on no state, reads 0
+    fn frame_level(&self, cx: &Ctx) -> u64 {
+        match &*self.context() {
+            Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
+            Context::Running | Context::Alias(_) => self.level.get(),
+            Context::Postcondition(_) => 0,
+        }
+    }
+
+    /// Notes the write of `v` to the named register `r`: a finalizer's (ALIAS or POSTCONDITION)
+    /// lands on the copies its thread writes, and one the search makes once Init's states were
+    /// checked lands only on the worker that took the step
+    fn note_named_write(&self, r: &Register, name: &Atom, v: &Value) {
+        if let Some((slots, role)) = self.context().finalizer_slots() {
+            self.post_named.borrow_mut().insert(r.clone(), v.clone());
+            match slots.writer() {
+                SlotWriter::All => {
+                    self.post_caller_only.borrow_mut().remove(r);
+                }
+                SlotWriter::CallerOnly => {
+                    self.post_caller_only.borrow_mut().insert(r.clone(), role);
+                }
+            }
+            return;
+        }
+        if matches!(&*self.context(), Context::Running) {
+            // a later search write supersedes any prior mid-search finalizer write
+            self.post_named.borrow_mut().remove(r);
+            self.post_caller_only.borrow_mut().remove(r);
+            if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER {
+                self.named_after_init.set(true);
+            }
+        }
+    }
+
+    /// Worker copies of one named register `r` (`name`), shared by `TLCGet("all:named")` and
+    /// `_Possible!_Counts`: a main-thread finalizer write lands on every worker; a failing
+    /// worker's finalizer write is racy with multiple workers; otherwise worker 0 holds `regs`
+    /// and the other `workers - 1` workers hold `idle` (`init_regs`, or `regs` when the search
+    /// stopped before finishing Init)
+    pub(crate) fn named_register_copies(
+        &self,
+        r: &Register,
+        name: &Atom,
+        require_idle: bool,
+        context_label: &str,
+    ) -> R<Vec<(Value, u32)>> {
+        let workers = self.prog.workers.max(1);
+        let caller_only = self.post_caller_only.borrow();
+        // the failing worker's thread wrote only its own copy, and which of TLC's
+        // workers failed is the race's to decide
+        if workers > 1
+            && let Some(role) = caller_only.get(r)
+        {
+            return Err(Fault::unsupported(format!(
+                "{context_label}: {writer} wrote {name} on only the copy of the worker that failed, one of TLC's {workers} workers",
+                writer = role.writer(),
+                name = name.as_str()
+            )));
+        }
+        let post = self.post_named.borrow();
+        if let Some(v) = post.get(r) {
+            return Ok(vec![(v.clone(), workers)]);
+        }
+        let regs = self.regs.borrow();
+        let Some(explorer) = regs.get(r) else {
+            return Ok(Vec::new());
+        };
+        let mut out = vec![(explorer.clone(), 1)];
+        if workers > 1 {
+            let init = self.init_regs.borrow();
+            // a search that stopped before Init's states were all checked took no step
+            let idle = init.as_ref().unwrap_or(&*regs);
+            if let Some(other) = idle.get(r) {
+                out.push((other.clone(), workers - 1));
+            } else if require_idle {
+                return Err(Fault::unsupported(format!(
+                    "{context_label}: {name} is set only after Init's states, so it is unset on those of TLC's {workers} workers that took no step, which TLC's tuple holds no value for",
+                    name = name.as_str()
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `TLCGet("all:named")` in a finalizer (ALIAS or POSTCONDITION): each named register, a
+    /// tuple of its value on each of TLC's workers. The ASSUMEs, Init and a finalizer the main
+    /// thread runs set them on every worker, one the failing worker runs sets only that worker's,
+    /// and `_POSSIBLE`'s counts are told in the schedule where the first worker took every step,
+    /// one TLC's workers may run, as the generator reads them. With one worker the search's own
+    /// registers are TLC's; with more, any other register the search writes depends on which
+    /// worker took the step, so it is refused
+    fn all_named(&self, role: crate::execution::FinalizerRole) -> R<Value> {
+        let context_label = format!("TLCGet(\"all:named\") in {}", role.label());
+        let unknown = |why: &str| Fault::unsupported(format!("{context_label}: {why}"));
+        let workers = self.prog.workers.max(1);
+        if workers > 1 && self.named_after_init.get() {
+            return Err(unknown(&format!(
+                "the spec writes a named register as it explores, whose value on each of TLC's {workers} workers depends on which took the step"
+            )));
+        }
+        let budget = self.budget();
+        let named: Vec<(Register, Atom)> = {
+            let regs = self.regs.borrow();
+            let post = self.post_named.borrow();
+            regs.iter()
+                .filter_map(|(r, v)| match r {
+                    Register::Named(name) => Some((r, name, v)),
+                    Register::Index(_) => None,
+                })
+                // `_Possible` holds no counts until a predicate was evaluated
+                .filter(|(r, name, v)| {
+                    name.as_str() != POSSIBLE_REGISTER
+                        || post.contains_key(*r)
+                        || !matches!(v, Value::Seq(xs, _) if xs.is_empty())
+                })
+                .map(|(r, name, _)| (r.clone(), name.clone()))
+                .collect()
+        };
+        // a copy of each register for each worker, which a run with TLC's largest worker
+        // counts cannot hold, where TLC runs out of memory too
+        let copies = u64::try_from(named.len())
+            .ok()
+            .and_then(|n| n.checked_mul(u64::from(workers)))
+            .filter(|&n| n <= MAX_NAMED_COPIES);
+        if copies.is_none() {
+            return Err(unknown(&format!(
+                "it holds a copy of each of the {} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds",
+                named.len()
+            )));
+        }
+        let mut entries = Vec::with_capacity(named.len());
+        for (r, name) in named {
+            let worker_copies = self.named_register_copies(&r, &name, true, &context_label)?;
+            let mut values = Vec::with_capacity(workers as usize);
+            for (v, count) in worker_copies {
+                values.extend(std::iter::repeat_n(v, count as usize));
+            }
+            entries.push((Value::Str(name), Value::tuple(budget.items(values)?)));
+        }
+        if entries.is_empty() {
+            return Ok(Value::empty_seq());
+        }
+        Value::fun(entries, Dom::Listed, budget)
     }
 
     /// Field `name` of `TLCGet("spec")`, matching `TLCGetSet.TLCGetStringValue` (`SPEC`).
@@ -262,18 +525,19 @@ impl Machine<'_> {
             "temporals",
             "invariants",
             "impliedinits",
-            "impliedactions",
             "impliedtemporals",
             "variables",
             "actionconstraints",
             "constraints",
+            "impliedactions",
         ];
         let i = &self.prog.interner;
         let mut pairs = Vec::with_capacity(FIELDS.len());
         for &name in FIELDS {
             pairs.push((i.atom(name), self.spec_field(name)?));
         }
-        Value::rec(pairs, self.budget())
+        // the Java builds the record unnormalized, in this order
+        Value::insertion_record(pairs, self.budget())
     }
 
     /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
@@ -294,23 +558,13 @@ impl Machine<'_> {
     }
 }
 
-fn seq_of(v: &Value, op: &str) -> R<Items<Value>> {
-    match v {
-        Value::Seq(xs, _) => Ok(xs.clone()),
-        v => Err(Fault::module(format!(
-            "Attempted to apply {op} to {} {v}, which is not a sequence",
-            v.describe()
-        ))),
-    }
-}
-
 impl<'p> Machine<'p> {
     /// The operator an argument expression passes
     pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
-        match a {
-            Expr::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
-            Expr::OpRef(id) => Ok(Closure::Global(*id)),
-            Expr::Local(s) => {
+        match &a.kind {
+            ExprKind::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
+            ExprKind::OpRef(id) => Ok(Closure::Global(*id)),
+            ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Op(c) => Ok(c.clone()),
@@ -319,18 +573,139 @@ impl<'p> Machine<'p> {
                 }
             }
             // an operator argument the compiler refused, with its reason
-            Expr::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
+            ExprKind::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
             _ => Err(Fault::unsupported("an expression passed for an operator")),
         }
     }
 
-    pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if let Bi::Java(op) = bi {
+    /// Bags.SqSubseteq stops on the first positive difference. BagDiff keeps
+    /// all such entries. Both subtract as Java ints and cast only visited counts
+    fn bag_difference(&self, left: &Value, right: &Value, subset: bool) -> R<Value> {
+        let budget = self.budget();
+        let graph = |v: &Value| {
+            v.graph(budget)?
+                .ok_or_else(|| Value::module_fault(v, "Expected a function with a finite domain"))
+        };
+        let a = graph(left)?;
+        let b = graph(right)?;
+        let unordered_left = subset && a.len() > 1 && !ordered_domain(left);
+        if unordered_left && a.iter().chain(&b).any(|(_, v)| !matches!(v, Value::Int(_))) {
+            return Err(Fault::unsupported(
+                "subbag comparison with unknown count cast order",
+            ));
+        }
+        if unordered_left || (b.len() > 1 && !ordered_domain(right)) {
+            // an earlier match or positive difference can skip a later key clash
+            for (key, _) in &a {
+                for (other, _) in &b {
+                    budget.tick()?;
+                    if let Err(e) = value::eq(key, other, budget) {
+                        return Err(if e.is_tlc_error() {
+                            Fault::unsupported("bag comparison with unknown key comparison order")
+                        } else {
+                            e
+                        });
+                    }
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for (key, count) in a {
+            let mut n = bags::integer(&count)?;
+            for (other, value) in &b {
+                budget.tick()?;
+                if value::eq(&key, other, budget)? {
+                    n = n.wrapping_sub(bags::integer(value)?);
+                    break;
+                }
+            }
+            if n > 0 {
+                if subset {
+                    return Ok(Value::FALSE);
+                }
+                budget.push(&mut result, (key, Value::Int(i64::from(n))))?;
+            }
+        }
+        if subset {
+            Ok(Value::TRUE)
+        } else {
+            Value::fun(result, Dom::Listed, budget)
+        }
+    }
+
+    /// BagUnion and BagOfAll copy the first count at each key without casting it
+    fn combine_bags(&self, bags: &[Value], image: Option<&Closure<'p>>, cx: &Ctx) -> R<Value> {
+        let budget = self.budget();
+        let mut entries: Vec<(Value, Value)> = Vec::new();
+        for bag in bags {
+            let graph = bag.graph(budget)?.ok_or_else(|| {
+                Value::module_fault(bag, "Expected a function with a finite domain")
+            })?;
+            if image.is_some() && graph.len() > 1 && !ordered_domain(bag) {
+                return Err(Fault::unsupported(
+                    "BagOfAll with unknown domain insertion order",
+                ));
+            }
+            if image.is_none()
+                && graph.len() > 1
+                && !entries.is_empty()
+                && !ordered_domain(bag)
+                && graph
+                    .iter()
+                    .chain(&entries)
+                    .any(|(_, v)| !matches!(v, Value::Int(_)))
+            {
+                return Err(Fault::unsupported(
+                    "BagUnion with unknown order of count casts and additions",
+                ));
+            }
+            'entry: for (key, count) in graph {
+                let key = match image {
+                    Some(op) => self.apply_closure(op, vec![key], cx)?,
+                    None => key,
+                };
+                for (old, total) in &mut entries {
+                    budget.tick()?;
+                    if value::eq(&key, old, budget)? {
+                        let (a, b) = (total.as_int()?, count.as_int()?);
+                        *total = int(a + b, || format!("{a}+{b}"))?;
+                        continue 'entry;
+                    }
+                }
+                budget.push(&mut entries, (key, count))?;
+            }
+        }
+        // forcing the count here would report a fingerprint error before
+        // TLC has counted the successor
+        if entries
+            .iter()
+            .any(|(_, count)| value::check_diagnostic(count).is_err())
+        {
+            return Err(Fault::unsupported(
+                "copying a bag count that fails during fingerprinting",
+            ));
+        }
+        Value::fun(entries, Dom::Listed, budget)
+    }
+
+    pub(crate) fn builtin(
+        &self,
+        bi: BuiltinId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        if let BuiltinId::Java(op) = bi {
             return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
         }
         if matches!(
             bi,
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
+            BuiltinId::TlcGet
+                | BuiltinId::TlcSet
+                | BuiltinId::RandomElement
+                | BuiltinId::Print
+                | BuiltinId::PrintT
+                | BuiltinId::JavaTime
         ) {
             match self.effects.get() {
                 Effects::Run => {}
@@ -340,6 +715,17 @@ impl<'p> Machine<'p> {
             }
         }
         let ev = |i: usize| self.eval(&args[i], env, cx);
+        let seq_of = |v: &Value, op: &str| {
+            self.sequence_argument(v, op, || {
+                Value::module_fault(
+                    v,
+                    format!(
+                        "Attempted to apply {op} to {} {v}, which is not a sequence",
+                        v.describe()
+                    ),
+                )
+            })
+        };
         // TLC evaluates every argument of an operator its Java overrides, left to right, before
         // the method checks any: a later argument's error comes before an earlier one's type
         let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
@@ -355,62 +741,137 @@ impl<'p> Machine<'p> {
             Ok((i64::from(cast_int(&a, m)?), i64::from(cast_int(&b, m)?)))
         };
         match bi {
-            Bi::Plus => {
+            BuiltinId::BagMethod(check) => {
+                use warpspec_sema::overrides::BagCheck;
+                let (body, params) = args.split_last().expect("Bags source body");
+                let values = check
+                    .values(params)
+                    .iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<Vec<_>>>()?;
+                match check {
+                    BagCheck::Image => {
+                        let op = self.closure_of(&params[0], env)?;
+                        let literal = match &op {
+                            Closure::Global(id) => self.prog.hir.ops[*id].literal_body,
+                            Closure::Let(d, _) => d.literal_body,
+                            Closure::Lambda(l, _) => l.literal_body,
+                        };
+                        if literal {
+                            return Err(Fault::module("BagOfAll expects an operator"));
+                        }
+                        return self.combine_bags(&values, Some(&op), cx);
+                    }
+                    BagCheck::Difference | BagCheck::Subset => {
+                        return self.bag_difference(
+                            &values[0],
+                            &values[1],
+                            check == BagCheck::Subset,
+                        );
+                    }
+                    BagCheck::Function => {
+                        if !values[0].is_fcn() {
+                            return Err(Value::module_fault(
+                                &values[0],
+                                "Expected a function with a finite domain",
+                            ));
+                        }
+                    }
+                    BagCheck::Set | BagCheck::Union => {
+                        let set = &values[0];
+                        if !tlc_enumerable(set) {
+                            return Err(Value::module_fault(
+                                set,
+                                "Expected a finite enumerable set",
+                            ));
+                        }
+                        let members = set.normalized_members(self.budget())?;
+                        if check == BagCheck::Union {
+                            if members.len() == 1 {
+                                return Ok(members[0].clone());
+                            }
+                            return self.combine_bags(&members, None, cx);
+                        }
+                    }
+                }
+                self.eval(body, env, cx)
+            }
+            BuiltinId::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
                 int(a + b, || format!("{a}+{b}"))
             }
-            Bi::Minus => {
+            BuiltinId::Minus => {
                 let (a, b) = cast("IntValue", "Minus")?;
                 int(a - b, || format!("{a}-{b}"))
             }
-            Bi::Times => {
+            BuiltinId::Times => {
                 let (a, b) = cast("IntValue", "Times")?;
                 int(a * b, || format!("{a}*{b}"))
             }
-            Bi::Div => {
+            BuiltinId::Div => {
                 let (a, b) = cast("IntValue", "Divide")?;
                 Division::Quotient.eval(a, b).map(Value::Int)
             }
-            Bi::Mod => {
+            BuiltinId::Mod => {
                 let (a, b) = cast("IntValue", "Mod")?;
                 Division::Modulo.eval(a, b).map(Value::Int)
             }
-            Bi::Pow => {
+            BuiltinId::Pow => {
                 let (a, b) = cast("IntValue", "Expt")?;
                 power(a, b).map(Value::Int)
             }
-            Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
-            Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
-            Bi::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
-            Bi::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
-            Bi::Range => {
+            BuiltinId::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
+            BuiltinId::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
+            BuiltinId::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
+            BuiltinId::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
+            BuiltinId::Range => {
                 let (a, b) = cast("IntervalValue", "DotDot")?;
                 Ok(Value::Lazy(LazySet::new(Lazy::Interval(a, b))))
             }
-            Bi::Neg => {
+            BuiltinId::Neg => {
                 let a = i64::from(cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?);
                 int(-a, || format!("-{a}"))
             }
-            Bi::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
-            Bi::IntSet => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
+            BuiltinId::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
+            BuiltinId::IntSet => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
             // TLC holds Real as a placeholder, which fails as a set in its own words
-            Bi::Real => Err(Fault::unsupported(
+            BuiltinId::Real => Err(Fault::unsupported(
                 "Real, which TLC holds as a placeholder rather than a set",
             )),
-            Bi::Strings => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
-            Bi::Boolean => Ok(Value::set_sorted(Items::small(vec![
+            BuiltinId::Strings => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
+            BuiltinId::Boolean => Ok(Value::set_sorted(Items::small(vec![
                 Value::FALSE,
                 Value::TRUE,
             ]))),
-            Bi::Union => {
-                let (a, b) = (ev(0)?, ev(1)?);
+            BuiltinId::Union | BuiltinId::SetMinus => {
+                let a = ev(0)?;
+                let b = if let ExprKind::SetEnum(xs) = &args[1].kind
+                    && let [elem] = xs.as_slice()
+                    && matches!(&a, Value::Set(items) if items.has_model() || items.is_empty())
+                {
+                    let budget = self.budget();
+                    budget.tick()?;
+                    let x = self.eval(elem, env, cx)?;
+                    let update = if bi == BuiltinId::Union {
+                        ModelUpdate::Add
+                    } else {
+                        ModelUpdate::Remove
+                    };
+                    if let Some(result) = update.apply(&a, &x, budget)? {
+                        return Ok(result);
+                    }
+                    Value::enumeration(vec![x], budget)?
+                } else {
+                    ev(1)?
+                };
+                if bi == BuiltinId::SetMinus {
+                    return self.builtin_set_minus_vals(a, b);
+                }
                 // TLC's SetEnumValue.cup lists the other side's members with elements(), which
                 // sorts an unsorted enumeration and fails where its members do not compare, and
                 // otherwise keeps the enumeration's members in the order written
                 if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
-                    return Err(Fault::unsupported(
-                        "a union with a set enumeration whose members do not compare",
-                    ));
+                    return warpspec_tlc_value::stdlib::cup(a, b, self.budget());
                 }
                 // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
                 // IntervalValue): an empty Reducible returns the other operand untouched; two
@@ -446,7 +907,7 @@ impl<'p> Machine<'p> {
                             budget.check_set_size(xs.len() as u64)?;
                         }
                     }
-                    return Value::set_unsized(xs, budget, false);
+                    return Value::enumeration(xs, budget);
                 }
                 // TLC's `SetEnumValue.cup` returns `b` directly when `this` is empty, and
                 // `OPCODE_cup` dispatches to `val2.cup(val1)` when only `val2` is Reducible, so
@@ -462,35 +923,31 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Lazy(LazySet::new(Lazy::cup(a, b))))
             }
-            Bi::Intersect => {
+            BuiltinId::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 self.builtin_intersect_vals(a, b)
             }
-            Bi::SetMinus => {
-                let (a, b) = (ev(0)?, ev(1)?);
-                self.builtin_set_minus_vals(a, b)
-            }
-            Bi::Subseteq => {
+            BuiltinId::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 Ok(Value::Bool(value::subseteq(&a, &b, self.budget())?))
             }
-            Bi::Subset => subset_of(ev(0)?),
-            Bi::BigUnion => {
+            BuiltinId::Subset => subset_of(ev(0)?),
+            BuiltinId::BigUnion => {
                 let s = ev(0)?;
                 self.builtin_big_union_val(s)
             }
-            Bi::Domain => self.eval_domain(&args[0], env, cx),
-            Bi::Seq => {
+            BuiltinId::Domain => self.eval_domain(&args[0], env, cx),
+            BuiltinId::Seq => {
                 // TLC checks that the base is a set only when an operation inspects it
                 Ok(Value::Lazy(LazySet::new(Lazy::Seq(ev(0)?))))
             }
             // TLC's Len, Tail and SubSeq take a string as the sequence of its characters, in
             // Java's UTF-16 units, and the others refuse one
-            Bi::Len => match ev(0)? {
+            BuiltinId::Len => match ev(0)? {
                 Value::Str(a) => Ok(Value::Int(a.as_str().encode_utf16().count() as i64)),
                 v => Ok(Value::Int(seq_of(&v, "Len")?.len() as i64)),
             },
-            Bi::Concat => match (ev(0)?, ev(1)?) {
+            BuiltinId::Concat => match (ev(0)?, ev(1)?) {
                 (Value::Str(a), Value::Str(b)) => {
                     let budget = self.budget();
                     let (a, b) = (a.as_str(), b.as_str());
@@ -502,6 +959,7 @@ impl<'p> Machine<'p> {
                     budget.admit(s.len() as u64)?;
                     Ok(Value::Str(self.prog.interner.atom(&s)))
                 }
+                (Value::Str(_), b) => Err(arg_error("second", "\\o", "a string", &b)),
                 (a, b) => {
                     let (xs, ys) = (seq_of(&a, "\\o")?, seq_of(&b, "\\o")?);
                     let n = xs.len().saturating_add(ys.len());
@@ -509,7 +967,7 @@ impl<'p> Machine<'p> {
                     Ok(Value::tuple(self.budget().items_from(n, joined)?))
                 }
             },
-            Bi::Append => {
+            BuiltinId::Append => {
                 let (s, x) = both()?;
                 let xs = seq_of(&s, "Append")?;
                 let x = x.normalized(self.budget())?;
@@ -517,13 +975,13 @@ impl<'p> Machine<'p> {
                 let appended = xs.iter().cloned().chain(std::iter::once(x));
                 Ok(Value::tuple(self.budget().items_from(n, appended)?))
             }
-            Bi::Head => {
+            BuiltinId::Head => {
                 let xs = seq_of(&ev(0)?, "Head")?;
                 xs.first()
                     .cloned()
                     .ok_or_else(|| Fault::module("Attempted to apply Head to the empty sequence."))
             }
-            Bi::Tail => {
+            BuiltinId::Tail => {
                 let v = ev(0)?;
                 if let Value::Str(a) = &v {
                     let units = self.budget().collect(a.as_str().encode_utf16())?;
@@ -542,21 +1000,29 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(self.budget().items_of(&xs[1..])?))
             }
-            Bi::SubSeq => {
+            BuiltinId::SubSeq => {
                 let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
-                let (m, n) = (mod_int(&m)?, mod_int(&n)?);
                 let whole = match &v {
                     Value::Str(a) => Chars::Str(self.budget().collect(a.as_str().encode_utf16())?),
                     v => Chars::Seq(seq_of(v, "SubSeq")?),
                 };
+                // Java converts the sequence before validating either bound
+                let bound = |which, value: &Value| match value {
+                    Value::Int(i) => Ok(*i),
+                    _ => Err(arg_error(which, "SubSeq", "an integer", value)),
+                };
+                let (m, n) = (bound("second", &m)?, bound("third", &n)?);
                 let len = match &whole {
                     Chars::Str(u) => u.len(),
                     Chars::Seq(xs) => xs.len(),
                 };
                 let out_of = |which: &str, k: i64| {
-                    Fault::module(format!(
-                        "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
-                    ))
+                    Value::module_fault(
+                        &v,
+                        format!(
+                            "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
+                        ),
+                    )
                 };
                 let range = if m > n {
                     0..0
@@ -572,7 +1038,7 @@ impl<'p> Machine<'p> {
                     Chars::Seq(xs) => Ok(Value::tuple(self.budget().items_of(&xs[range])?)),
                 }
             }
-            Bi::SelectSeq => {
+            BuiltinId::SelectSeq => {
                 let xs = seq_of(&ev(0)?, "SelectSeq")?;
                 let test = self.closure_of(&args[1], env)?;
                 let budget = self.budget();
@@ -591,80 +1057,23 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(out)?))
             }
-            Bi::IsFiniteSet => match ev(0)? {
-                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
-                Value::Set(_) => Ok(Value::TRUE),
-                v => Err(Fault::eval(format!(
-                    "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
-                    v.describe()
-                ))),
-            },
-            // TLC's Cardinality is its size(), which asks the size of each part of a set
-            // of functions, records or tuples, failing on one TLC cannot count even where
-            // the cardinality would not need it
-            Bi::Cardinality => match ev(0)? {
-                Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                v @ Value::Lazy(_) => count(value::tlc_size(&v, self.budget())?, "Cardinality"),
-                v => Err(Fault::module(format!(
-                    "Attempted to compute the cardinality of {} {v}, which is not a set",
-                    v.describe()
-                ))),
-            },
-            Bi::Print => {
+            BuiltinId::IsFiniteSet => {
+                warpspec_tlc_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
+            }
+            BuiltinId::Cardinality => {
+                warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget())
+            }
+            BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
-                if out.has_opaque_lazy() || v.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "Print of a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                let fmt_val = |x: &Value| -> R<String> {
-                    match x.to_tla_string(self.budget()) {
-                        Ok(s) => Ok(s),
-                        Err(Fault::Unsupported(_)) => Ok(x.to_string()),
-                        // MethodValue.apply wraps Print's RuntimeException in EvalException(2154),
-                        // which TLC exits 75 for (matching Fault::Eval)
-                        Err(
-                            Fault::Eval(m)
-                            | Fault::Sourced(m)
-                            | Fault::Module(m)
-                            | Fault::Arithmetic(_, m)
-                            | Fault::Overflow(m)
-                            | Fault::Assert(m),
-                        ) => Err(Fault::eval(m)),
-                        Err(f) => Err(f),
-                    }
-                };
-                self.observe(EffectEvent::External(ExternalEffect::Print))?;
-                self.prints
-                    .borrow_mut()
-                    .push(vec![fmt_val(&out)?, fmt_val(&v)?]);
+                self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
                 Ok(v)
             }
-            Bi::PrintT => {
+            BuiltinId::PrintT => {
                 let out = ev(0)?;
-                if out.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "PrintT of a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                let rendered = match out.to_tla_string(self.budget()) {
-                    Ok(s) => s,
-                    Err(Fault::Unsupported(_)) => out.to_string(),
-                    Err(
-                        Fault::Eval(m)
-                        | Fault::Sourced(m)
-                        | Fault::Module(m)
-                        | Fault::Arithmetic(_, m)
-                        | Fault::Overflow(m)
-                        | Fault::Assert(m),
-                    ) => return Err(Fault::eval(m)),
-                    Err(f) => return Err(f),
-                };
-                self.observe(EffectEvent::External(ExternalEffect::Print))?;
-                self.prints.borrow_mut().push(vec![rendered]);
+                self.print_line(vec![self.print_operand(&out)?])?;
                 Ok(Value::TRUE)
             }
-            Bi::Assert => {
+            BuiltinId::Assert => {
                 // TLC's Assert is Java's, which gets both arguments evaluated, in order, and
                 // holds only on TRUE: any other value, a non-Boolean one included, fails it
                 let (holds, msg) = (ev(0)?, ev(1)?);
@@ -678,7 +1087,7 @@ impl<'p> Machine<'p> {
             // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
-            Bi::TlcGet => match ev(0)? {
+            BuiltinId::TlcGet => match ev(0)? {
                 Value::Str(s) if self.splitting_actions.get() && s.as_str() == "duration" => {
                     Ok(Value::Int(0))
                 }
@@ -703,17 +1112,24 @@ impl<'p> Machine<'p> {
                         Fault::eval(format!("TLCGet({name}) was undefined."))
                     })
                 }
-                // primed, it is the level of the next state (`s1`), which defaults to `level + 1`
-                // and is overridden inside ENABLED (1) and action composition (`\cdot`)
-                Value::Str(s) if s.as_str() == "level" => int(
-                    (if cx.primed {
-                        self.next_state_level()
-                    } else {
-                        self.level.get()
-                    }) as i64,
-                    || "the value of TLCGet(\"level\")".to_string(),
-                ),
+                Value::Str(s) if s.as_str() == "level" => {
+                    let level = self.frame_level(cx);
+                    int(i64::try_from(level).unwrap_or(i64::MAX), || {
+                        "the value of TLCGet(\"level\")".to_string()
+                    })
+                }
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
+                Value::Str(s)
+                    if s.as_str() == "stats" && self.context().finalizer_slots().is_some() =>
+                {
+                    self.stats_record()
+                }
+                Value::Str(s)
+                    if s.as_str() == "all:named"
+                        && let Some((_, role)) = self.context().finalizer_slots() =>
+                {
+                    self.all_named(role)
+                }
                 Value::Str(s) if s.as_str().starts_with("-D") => {
                     match self.prog.jvm.get_tlc(s.as_str()) {
                         Ok(v) => Ok(Value::Str(self.prog.interner.atom(&v))),
@@ -724,6 +1140,21 @@ impl<'p> Machine<'p> {
                             Err(Fault::unsupported(why))
                         }
                     }
+                }
+                // once the search is done, a finalizer (ALIAS or POSTCONDITION) reads its
+                // totals through the schedule's Totals owner, refusing parallel stop races
+                Value::Str(s)
+                    if let Some((n, role)) = self.context().finalizer_total(s.as_str()) =>
+                {
+                    let n = n.map_err(|why| {
+                        Fault::unsupported(format!(
+                            "TLCGet({s}) in {} after a search without TLC's totals ({why:?})",
+                            role.label()
+                        ))
+                    })?;
+                    int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                        format!("the value of TLCGet({s})")
+                    })
                 }
                 // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
                 // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
@@ -756,7 +1187,7 @@ impl<'p> Machine<'p> {
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },
-            Bi::TlcSet => {
+            BuiltinId::TlcSet => {
                 // TLC evaluates both arguments left-to-right before validating the register key
                 let k = ev(0)?;
                 let v = ev(1)?;
@@ -772,6 +1203,9 @@ impl<'p> Machine<'p> {
                                     "TLCSet(\"exit\", TRUE) outside breadth-first search",
                                 ));
                             }
+                            // ending the search is the run's own effect: a run with no
+                            // effects refuses it, and a recorded one keeps it in its ledger
+                            self.observe(EffectEvent::RegisterWrite)?;
                             self.queue.set(Queue::Finished);
                         }
                         Ok(Value::TRUE)
@@ -779,6 +1213,12 @@ impl<'p> Machine<'p> {
                     Value::Int(i) if i < 0 => Err(Fault::module(format!(
                         "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                     ))),
+                    // TLC sets the Java system property the key names, which TLCGet("-D...")
+                    // then reads, process-wide and across workers; the interpreter reads
+                    // only the properties the command line gives
+                    Value::Str(ref name) if name.as_str().starts_with("-D") => Err(
+                        Fault::unsupported(format!("TLCSet({k}, ..) of a Java system property")),
+                    ),
                     // in Init, TLC's main thread sets every worker's register; here one search
                     // stands for them all, as one worker that took every step
                     k if let Some(r) = Register::of(&k) => {
@@ -795,70 +1235,50 @@ impl<'p> Machine<'p> {
                         }
                         let v = v.normalized(self.budget())?;
                         self.observe(EffectEvent::RegisterWrite)?;
+                        if let Register::Named(name) = &r {
+                            self.note_named_write(&r, name, &v);
+                        }
                         self.regs.borrow_mut().insert(r, v);
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)
                     }
-                    v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
+                    v => Err(arg_error(
+                        "first",
+                        "TLCSet",
+                        "nonnegative integer or string",
+                        &v,
+                    )),
                 }
             }
             // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
-            Bi::ColonGt => {
+            BuiltinId::ColonGt => {
                 let (k, v) = (ev(0)?, ev(1)?);
                 Value::fun(vec![(k, v)], Dom::Listed, self.budget())
             }
-            Bi::AtAt => {
+            BuiltinId::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
-                let budget = self.budget();
-                let (Some(mut kv), Some(gv)) = (f.graph(budget)?, g.graph(budget)?) else {
-                    return Err(Fault::module(format!(
-                        "Attempted to apply @@ to {f} and {g}, which are not both functions"
-                    )));
-                };
-                // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
-                // which compares sets as built rather than by their listings
-                let n = kv.len();
-                for (k, v) in gv {
-                    let mut found = false;
-                    for (fk, _) in &kv[..n] {
-                        budget.tick()?;
-                        if value::eq(&k, fk, budget)? {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        budget.push(&mut kv, (k, v))?;
-                    }
-                }
-                Value::fun(kv, Dom::Listed, budget)
+                warpspec_tlc_value::stdlib::override_function(&f, &g, self.budget())
             }
-            Bi::Permutations => {
-                let s = ev(0)?.members(self.budget()).map_err(|f| match f {
-                    Fault::Eval(m) => Fault::Module(m),
-                    other => other,
-                })?;
+            BuiltinId::Permutations => {
+                let set = ev(0)?;
+                if !tlc_enumerable(&set) {
+                    return Err(Value::module_fault(
+                        &set,
+                        "Permutations expects a finite set",
+                    ));
+                }
+                let s = set.normalized_members(self.budget())?;
                 let n = s.len();
                 if n > 9 {
                     return Err(Fault::unsupported(format!(
                         "Permutations of a set of {n} members"
                     )));
                 }
-                let mut out = Vec::new();
-                let mut idx: Vec<usize> = (0..n).collect();
-                // up to 9! functions, so the deadline is checked as each is built
-                let budget = self.budget();
-                permute(&mut idx, 0, &mut |p| {
-                    budget.tick()?;
-                    let kv =
-                        budget.collect(s.iter().zip(p).map(|(k, &j)| (k.clone(), s[j].clone())))?;
-                    budget.push(&mut out, value::fun_sorted(kv, Dom::Listed, budget)?)
-                })?;
-                // TLC's Permutations pre-sizes `new ValueVec(n!)`, which -maxSetSize never
-                // bounds
-                Value::set_unsized(out, budget, false)
+                // Permutations is a SetEnumValue whose first membership scans the
+                // generated functions. Cardinality switches it to binary search
+                Ok(Value::Lazy(Lazy::Perms(Value::Set(s)).into()))
             }
-            Bi::SortSeq => {
+            BuiltinId::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
                 let lt = self.closure_of(&args[1], env)?;
                 let budget = self.budget();
@@ -881,25 +1301,20 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(v)?))
             }
-            Bi::ToString => {
+            BuiltinId::ToString => {
                 let v = ev(0)?;
-                if crate::value::holds_multi_field_record(&v) {
-                    return Err(Fault::unsupported(
-                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
-                    ));
-                }
                 Ok(Value::Str(
                     self.prog.interner.atom(&v.to_tla_string(self.budget())?),
                 ))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
-            Bi::TlcEval => ev(0)
+            BuiltinId::TlcEval => ev(0)
                 .and_then(|v| tlc_eval(v, self.budget()))
                 .map_err(Fault::wrapped),
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
-            Bi::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
+            BuiltinId::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
                 let s = ev(0)?;
                 let mut stream = self.enumerable.get();
                 let value = match &s {
@@ -932,11 +1347,7 @@ impl<'p> Machine<'p> {
                         xs[stream.index(xs.len())].clone()
                     }
                     _ if self.prog.seed.is_none() && s.is_set() => {
-                        let xs = s.members_for_enum(self.budget())?;
-                        if xs.is_empty() {
-                            return Err(Fault::unsupported("RandomElement of the empty set"));
-                        }
-                        xs[stream.index(xs.len())].clone()
+                        self.draw_random(&s, &mut stream)?
                     }
                     _ => {
                         return Err(Fault::unsupported(format!(
@@ -955,26 +1366,96 @@ impl<'p> Machine<'p> {
                 }
                 self.record_draw(DrawCall::RandomElement(&s), value)
             }
-            Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
-                "{bi:?}, which TLC computes from the clock or randomness"
+            BuiltinId::JavaTime | BuiltinId::RandomElement | BuiltinId::Any => {
+                Err(Fault::unsupported(format!(
+                    "{bi:?}, which TLC computes from the clock or randomness"
+                )))
+            }
+            BuiltinId::Java(_) => unreachable!("dispatched above"),
+            BuiltinId::FoldSet
+            | BuiltinId::FoldFunction
+            | BuiltinId::FoldSeq
+            | BuiltinId::FoldFunctionOnSet
+            | BuiltinId::FoldLeft
+            | BuiltinId::FoldRight
+            | BuiltinId::FoldLeftDomain
+            | BuiltinId::FoldRightDomain
+            | BuiltinId::Quantify
+            | BuiltinId::SelectInSeq
+            | BuiltinId::SelectInSubSeq
+            | BuiltinId::SelectLastInSeq
+            | BuiltinId::SelectLastInSubSeq
+            | BuiltinId::RemoveFirstMatch
+            | BuiltinId::FoldBag => self.java_method(bi, args, env, cx),
+            BuiltinId::DotDiGraph => self.dot_di_graph(args, env, cx),
+        }
+    }
+
+    /// Draws a member of finite set `s` matching TLC's `RandomElement` domain representation:
+    /// `SetOfFcnsValue` lists its domain keys (`Dom::for_random_element`), record and tuple sets
+    /// draw component-wise, and other sets enumerate before drawing uniformly
+    fn draw_random(
+        &self,
+        s: &Value,
+        stream: &mut warpspec_sema::jvm::EnumerableRandom,
+    ) -> R<Value> {
+        let budget = self.budget();
+        match s {
+            Value::Set(_) => {
+                let xs = s.members(budget)?;
+                if xs.is_empty() {
+                    return Err(Fault::unsupported("RandomElement of the empty set"));
+                }
+                Ok(xs[stream.index(xs.len())].clone())
+            }
+            Value::Lazy(l) => match l.as_ref() {
+                Lazy::Interval(lo, hi) if hi >= lo => {
+                    let n = i32::try_from(i128::from(*hi) - i128::from(*lo) + 1).map_err(|_| {
+                        Fault::unsupported("RandomElement of an oversized interval")
+                    })?;
+                    Ok(Value::Int(lo + stream.index(n as usize) as i64))
+                }
+                Lazy::Interval(..) => Err(Fault::unsupported("RandomElement of the empty set")),
+                Lazy::FunSet(d, c) => {
+                    let dom = d.members_for_enum(budget)?;
+                    let mut kv = budget.vec(dom.len())?;
+                    for k in dom.iter() {
+                        budget.tick()?;
+                        kv.push((k.clone(), self.draw_random(c, stream)?));
+                    }
+                    fun_sorted(kv, Dom::for_random_element(), budget)
+                }
+                Lazy::RecSet(fs) => {
+                    let mut rec = budget.vec(fs.len())?;
+                    for (name, set) in fs.iter() {
+                        budget.tick()?;
+                        rec.push((name.clone(), self.draw_random(set, stream)?));
+                    }
+                    rec.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(Value::Rec(
+                        budget.entries(rec, Order::Sorted)?,
+                        RecordForm::Record,
+                    ))
+                }
+                Lazy::Product(ss) => {
+                    let mut out = budget.vec(ss.len())?;
+                    for set in ss.iter() {
+                        budget.tick()?;
+                        out.push(self.draw_random(set, stream)?);
+                    }
+                    Ok(Value::tuple(budget.items(out)?))
+                }
+                _ => {
+                    let xs = s.members_for_enum(budget)?;
+                    if xs.is_empty() {
+                        return Err(Fault::unsupported("RandomElement of the empty set"));
+                    }
+                    Ok(xs[stream.index(xs.len())].clone())
+                }
+            },
+            _ => Err(Fault::unsupported(format!(
+                "RandomElement of {s}, whose draw order is unknown"
             ))),
-            Bi::Java(_) => unreachable!("dispatched above"),
-            Bi::FoldSet
-            | Bi::FoldFunction
-            | Bi::FoldSeq
-            | Bi::FoldFunctionOnSet
-            | Bi::FoldLeft
-            | Bi::FoldRight
-            | Bi::FoldLeftDomain
-            | Bi::FoldRightDomain
-            | Bi::Quantify
-            | Bi::SelectInSeq
-            | Bi::SelectInSubSeq
-            | Bi::SelectLastInSeq
-            | Bi::SelectLastInSubSeq
-            | Bi::RemoveFirstMatch
-            | Bi::FoldBag => self.java_method(bi, args, env, cx),
-            Bi::DotDiGraph => self.dot_di_graph(args, env, cx),
         }
     }
 
@@ -986,7 +1467,8 @@ impl<'p> Machine<'p> {
         let el = self.closure_of(&args[2], env)?;
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs) = &g else {
+        let graph = crate::eval::concrete_function(&g, budget)?;
+        let Value::Rec(fs, _) = graph.as_ref() else {
             return Err(Fault::eval(format!(
                 "DotDiGraph: first argument {g} is not a graph record"
             )));
@@ -1003,7 +1485,8 @@ impl<'p> Machine<'p> {
         if self.prog.fp.is_none() {
             self.record_choice(crate::eval::Draws::Other);
         }
-        let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+        let fp64 =
+            warpspec_tlc_value::tlc_ext::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)))?;
         let nodes = nodes_val.members(budget)?;
         let edges = edges_val.members(budget)?;
         let mut out = String::from("digraph MyGraph {");
@@ -1017,7 +1500,7 @@ impl<'p> Machine<'p> {
         }
         for e in edges.iter() {
             budget.tick()?;
-            let Value::Seq(pair, _) = e else {
+            let Some(pair) = self.to_tuple(e)? else {
                 return Err(Fault::eval(format!(
                     "DotDiGraph: edge {e} is not a pair <<from, to>>"
                 )));
@@ -1045,7 +1528,7 @@ impl<'p> Machine<'p> {
     /// on each element in its own order and stops where it stops. `MethodValue` passes an
     /// `EvalException` the method raises through, and wraps any other error, an operator's
     /// too, in its own message naming the method
-    fn java_method(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    fn java_method(&self, bi: BuiltinId, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let mut vals = Vec::with_capacity(args.len());
         let mut op = None;
         for (i, a) in args.iter().enumerate() {
@@ -1057,7 +1540,7 @@ impl<'p> Machine<'p> {
         }
         let op = op.expect("every Java override with an operator takes one");
         self.java_run(bi, &op, vals, cx).map_err(|f| match f {
-            Fault::Eval(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
+            Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
                 "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
                 java_signature(bi)
             )),
@@ -1066,11 +1549,14 @@ impl<'p> Machine<'p> {
     }
 
     /// The body of the Java method `bi`, on its operator and its other arguments' values
-    fn java_run(&self, bi: Bi, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
+    fn java_run(&self, bi: BuiltinId, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
         let budget = self.budget();
         let name = java_name(bi);
+        let java_tuple = |v: &Value, which: &str, name: &str| {
+            self.sequence_argument(v, name, || arg_error(which, name, "sequence", v))
+        };
         match (bi, vals.as_slice()) {
-            (Bi::FoldSet, [base, set]) => {
+            (BuiltinId::FoldSet, [base, set]) => {
                 let xs = java_enumerable(set, name, budget)?;
                 let mut acc = base.clone();
                 for i in 0..xs.len() {
@@ -1080,7 +1566,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::FoldFunction | Bi::FoldSeq, [base, fun]) => {
+            (BuiltinId::FoldFunction | BuiltinId::FoldSeq, [base, fun]) => {
                 // FoldSeq's method is FoldFunction's, whose message it raises
                 java_function(fun, "third", "FoldFunction")?;
                 // TLC folds over the domain `getDomain` gives, normalized for a function it
@@ -1094,7 +1580,7 @@ impl<'p> Machine<'p> {
                 let dom = Members::of(&fun.domain(budget)?, budget)?;
                 self.fold_function(op, base.clone(), fun, &dom, cx)
             }
-            (Bi::FoldFunctionOnSet, [base, fun, set]) => {
+            (BuiltinId::FoldFunctionOnSet, [base, fun, set]) => {
                 java_function(fun, "third", name)?;
                 if !set.is_set() {
                     return Err(arg_error("fourth", name, "set", set));
@@ -1102,12 +1588,12 @@ impl<'p> Machine<'p> {
                 let xs = java_enumerable(set, name, budget)?;
                 self.fold_function(op, base.clone(), fun, &xs, cx)
             }
-            (Bi::FoldLeft | Bi::FoldLeftDomain, [base, seq]) => {
+            (BuiltinId::FoldLeft | BuiltinId::FoldLeftDomain, [base, seq]) => {
                 let xs = java_tuple(seq, "third", name)?;
                 let mut acc = base.clone();
                 for (i, x) in xs.iter().enumerate() {
                     budget.tick()?;
-                    let x = if bi == Bi::FoldLeft {
+                    let x = if bi == BuiltinId::FoldLeft {
                         x.clone()
                     } else {
                         index(i)?
@@ -1116,12 +1602,12 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::FoldRight | Bi::FoldRightDomain, [seq, base]) => {
+            (BuiltinId::FoldRight | BuiltinId::FoldRightDomain, [seq, base]) => {
                 let xs = java_tuple(seq, "second", name)?;
                 let mut acc = base.clone();
                 for (i, x) in xs.iter().enumerate().rev() {
                     budget.tick()?;
-                    let x = if bi == Bi::FoldRight {
+                    let x = if bi == BuiltinId::FoldRight {
                         x.clone()
                     } else {
                         index(i)?
@@ -1130,7 +1616,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::Quantify, [set]) => {
+            (BuiltinId::Quantify, [set]) => {
                 if !set.is_set() {
                     return Err(arg_error("first", name, "set", set));
                 }
@@ -1178,15 +1664,15 @@ impl<'p> Machine<'p> {
                 }
                 count(n, "Quantify")
             }
-            (Bi::SelectInSeq | Bi::SelectLastInSeq, [seq]) => {
+            (BuiltinId::SelectInSeq | BuiltinId::SelectLastInSeq, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let mut at = budget.collect(0..xs.len())?;
-                if bi == Bi::SelectLastInSeq {
+                if bi == BuiltinId::SelectLastInSeq {
                     at.reverse();
                 }
                 self.select_first(op, &xs, at, name, cx)
             }
-            (Bi::SelectInSubSeq | Bi::SelectLastInSubSeq, [seq, from, to]) => {
+            (BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq, [seq, from, to]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let Value::Int(f) = *from else {
                     return Err(arg_error("second", name, "natural", from));
@@ -1200,18 +1686,21 @@ impl<'p> Machine<'p> {
                 let len = xs.len() as i64;
                 for (which, k) in [("second", f), ("third", t)] {
                     if k < 1 || k > len {
-                        return Err(Fault::module(format!(
-                            "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
-                        )));
+                        return Err(Value::module_fault(
+                            seq,
+                            format!(
+                                "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
+                            ),
+                        ));
                     }
                 }
                 let mut at = budget.collect(f as usize - 1..t as usize)?;
-                if bi == Bi::SelectLastInSubSeq {
+                if bi == BuiltinId::SelectLastInSubSeq {
                     at.reverse();
                 }
                 self.select_first(op, &xs, at, name, cx)
             }
-            (Bi::FoldBag, [base, bag]) => {
+            (BuiltinId::FoldBag, [base, bag]) => {
                 let Some(entries) = bag.graph(budget)? else {
                     return Err(arg_error("third", name, "bag", bag));
                 };
@@ -1229,7 +1718,7 @@ impl<'p> Machine<'p> {
                     && (!entries
                         .iter()
                         .all(|(_, mult)| matches!(mult, Value::Int(n) if *n > 0))
-                        || !is_order_independent_fold(op, base, &entries, &self.prog.ops))
+                        || !is_order_independent_fold(op, base, &entries, self.prog.hir.ops.defs()))
                 {
                     return Err(Fault::unsupported(
                         "BagsExt!FoldBag with an order-sensitive, invalid, or overflow-prone multi-key bag, whose TLC domain construction order is not tracked",
@@ -1239,16 +1728,16 @@ impl<'p> Machine<'p> {
                 // effects on earlier keys run before a later invalid multiplicity is rejected.
                 let mut acc = base.clone();
                 for (k, mult) in entries {
-                    let Value::Int(count) = mult else {
-                        return Err(Fault::module(format!(
-                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                        )));
+                    let Value::Int(count @ 1..) = mult else {
+                        // FoldBag prints the count, then the key and count together
+                        value::check_diagnostic(&mult)?;
+                        return Err(Value::module_fault(
+                            &k,
+                            format!(
+                                "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
+                            ),
+                        ));
                     };
-                    if count <= 0 {
-                        return Err(Fault::module(format!(
-                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                        )));
-                    }
                     for _ in 0..count {
                         budget.tick()?;
                         acc = self.apply_closure(op, vec![acc, k.clone()], cx)?;
@@ -1256,7 +1745,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::RemoveFirstMatch, [seq]) => {
+            (BuiltinId::RemoveFirstMatch, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let mut out = budget.vec(xs.len())?;
                 let mut found = false;
@@ -1281,8 +1770,7 @@ impl<'p> Machine<'p> {
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
         let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
         let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
-        let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
-        let reducible = red(&a) || red(&b);
+        let reducible = is_reducible(&a) || is_reducible(&b);
         if !reducible
             && (a_unlisted
                 || b_unlisted
@@ -1292,9 +1780,9 @@ impl<'p> Machine<'p> {
             return Ok(Value::Lazy(LazySet::new(Lazy::Cap(a, b))));
         }
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
-        let (small, other) = if red(&a) {
+        let (small, other) = if is_reducible(&a) {
             (a, b)
-        } else if red(&b) {
+        } else if is_reducible(&b) {
             (b, a)
         } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
             (a, b)
@@ -1339,7 +1827,7 @@ impl<'p> Machine<'p> {
             return Ok(Value::Lazy(LazySet::new(Lazy::Diff(a, b))));
         }
         let written = value::unsorted_enum(&a).cloned();
-        let reducible = is_reducible(&a) || written.is_some();
+        let reducible = is_reducible(&a);
         let budget = self.budget();
         let ma = match &written {
             Some(xs) => Members::Walk(xs.clone()),
@@ -1368,58 +1856,7 @@ impl<'p> Machine<'p> {
 
     /// `UNION s` on evaluated operand `s`
     pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
-        let budget = self.budget();
-        // TLC's `UnionValue.union` combines a `SetEnumValue` of `SetEnumValue`s eagerly and
-        // returns a lazy `UnionValue` for every other operand without inspecting or listing it
-        let Some(outer) = value::set_enum_items(&s) else {
-            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
-        };
-        if !outer.iter().all(value::is_set_enum) {
-            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
-        }
-        let mut xs = Vec::new();
-        let mut has_lazy = !matches!(&s, Value::Set(_));
-        for m in outer.iter() {
-            budget.tick()?;
-            if !matches!(m, Value::Set(_)) {
-                has_lazy = true;
-            }
-            let inner = value::set_enum_items(m).expect("checked is_set_enum");
-            for x in inner.iter() {
-                budget.tick()?;
-                if matches!(x, Value::Lazy(_)) || x.needs_fingerprint_norm() {
-                    has_lazy = true;
-                }
-                budget.push(&mut xs, x.clone())?;
-            }
-        }
-        if !has_lazy {
-            let union = Value::set_unsized(xs, budget, true)?;
-            if let Value::Set(u) = &union {
-                budget.check_set_size(u.len() as u64)?;
-            }
-            return Ok(union);
-        }
-        // `UnionValue.union` inserts each element into an unnormalized `SetEnumValue`, testing
-        // `!result.member(elem)` via `equals` rather than `compareTo`, so elements that compare
-        // unequal lazily (such as `SUBSET Nat` vs `SUBSET Int`) succeed without being listed
-        let mut res: Vec<Value> = Vec::new();
-        for elem in xs {
-            budget.tick()?;
-            let mut present = false;
-            for existing in &res {
-                budget.tick()?;
-                if value::eq(existing, &elem, budget).map_err(Fault::demote_module)? {
-                    present = true;
-                    break;
-                }
-            }
-            if !present {
-                budget.push(&mut res, elem)?;
-                budget.check_set_size(res.len() as u64)?;
-            }
-        }
-        Value::enumeration(res, budget)
+        warpspec_tlc_value::stdlib::union(s, self.budget())
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -1481,28 +1918,30 @@ fn is_order_independent_fold(
     op: &Closure<'_>,
     base: &Value,
     entries: &[(Value, Value)],
-    ops: &[crate::ir::OpDef],
+    ops: &[warpspec_sema::hir::OpDef],
 ) -> bool {
     let body = match op {
         Closure::Lambda(l, _) if l.params == 2 => &l.body,
-        Closure::Global(id) if ops[*id as usize].params == [0, 0] => &ops[*id as usize].body,
+        Closure::Global(id) if ops[id.index()].params == [0, 0] => &ops[id.index()].body,
         Closure::Let(d, _) if d.params == [0, 0] => &d.body,
         _ => return false,
     };
     let is_param_pair = |a: &Expr, b: &Expr| {
         matches!(
-            (a, b),
+            (&a.kind, &b.kind),
             (
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 0 }),
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 1 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 0 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 1 }),
             ) | (
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 1 }),
-                Expr::Local(crate::ir::Slot { depth: 0, idx: 0 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 1 }),
+                ExprKind::Local(LocalSlot { depth: 0, idx: 0 }),
             )
         )
     };
-    match body {
-        Expr::Builtin(Bi::Plus, args) if args.len() == 2 && is_param_pair(&args[0], &args[1]) => {
+    match &body.kind {
+        ExprKind::Builtin(BuiltinId::Plus, args)
+            if args.len() == 2 && is_param_pair(&args[0], &args[1]) =>
+        {
             let Value::Int(b) = *base else { return false };
             let mut pos: i128 = 0;
             let mut neg: i128 = 0;
@@ -1521,7 +1960,9 @@ fn is_order_independent_fold(
             let lo = i128::from(b).saturating_add(neg);
             lo >= i128::from(i32::MIN) && hi <= i128::from(i32::MAX)
         }
-        Expr::Builtin(Bi::Times, args) if args.len() == 2 && is_param_pair(&args[0], &args[1]) => {
+        ExprKind::Builtin(BuiltinId::Times, args)
+            if args.len() == 2 && is_param_pair(&args[0], &args[1]) =>
+        {
             let Value::Int(b) = *base else { return false };
             if b == 0 {
                 return entries.iter().all(|(k, _)| matches!(k, Value::Int(_)));
@@ -1549,7 +1990,7 @@ fn is_order_independent_fold(
             // Allow -2^31 only if magnitude stays strictly within i32::MAX so sign flips cannot overflow.
             mag <= i128::from(i32::MAX)
         }
-        Expr::And(xs) | Expr::Or(xs) if xs.len() == 2 && is_param_pair(&xs[0], &xs[1]) => {
+        ExprKind::And(xs) | ExprKind::Or(xs) if xs.len() == 2 && is_param_pair(&xs[0], &xs[1]) => {
             matches!(base, Value::Bool(_))
                 && entries.iter().all(|(k, _)| matches!(k, Value::Bool(_)))
         }
@@ -1557,12 +1998,23 @@ fn is_order_independent_fold(
     }
 }
 
+/// Listed graphs are canonical here, but TLC can still hold the insertion order
+pub(crate) fn ordered_domain(bag: &Value) -> bool {
+    matches!(
+        bag,
+        Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
+        // RecordValue.toFcnRcd normalizes the fields before making the graph
+        | Value::Rec(_, warpspec_tlc_value::RecordForm::Record)
+    )
+}
+
 /// TLC's `EvalException` for an override's argument of the wrong kind
 /// (`EC.TLC_MODULE_ARGUMENT_ERROR`)
 fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
-    Fault::module(format!(
-        "The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"
-    ))
+    Value::module_fault(
+        v,
+        format!("The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"),
+    )
 }
 
 /// TLC's error for a `TLCGet` argument that is no string or nonnegative integer, which its
@@ -1580,14 +2032,6 @@ fn index(i: usize) -> R<Value> {
         .map_err(|_| Fault::unsupported("a sequence longer than TLC's integers"))
 }
 
-/// The elements of `v`, an argument a Java override takes as a sequence (`toTuple`)
-fn java_tuple(v: &Value, which: &str, name: &str) -> R<Items<Value>> {
-    match v {
-        Value::Seq(xs, _) => Ok(xs.clone()),
-        v => Err(arg_error(which, name, "sequence", v)),
-    }
-}
-
 /// Checks `v`, an argument a Java override takes as a function (`FunctionValue`)
 fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
     if v.is_fcn() {
@@ -1598,61 +2042,64 @@ fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
 }
 
 /// The slot of the operator argument of the Java override `bi`
-fn java_op_slot(bi: Bi) -> usize {
+fn java_op_slot(bi: BuiltinId) -> usize {
     match bi {
-        Bi::Quantify | Bi::SelectInSeq | Bi::SelectLastInSeq | Bi::RemoveFirstMatch => 1,
-        Bi::SelectInSubSeq | Bi::SelectLastInSubSeq => 3,
+        BuiltinId::Quantify
+        | BuiltinId::SelectInSeq
+        | BuiltinId::SelectLastInSeq
+        | BuiltinId::RemoveFirstMatch => 1,
+        BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq => 3,
         _ => 0,
     }
 }
 
 /// The TLA+ name of the Java override `bi`
-fn java_name(bi: Bi) -> &'static str {
+fn java_name(bi: BuiltinId) -> &'static str {
     match bi {
-        Bi::FoldSet => "FoldSet",
-        Bi::FoldFunction => "FoldFunction",
-        Bi::FoldSeq => "FoldSeq",
-        Bi::FoldFunctionOnSet => "FoldFunctionOnSet",
-        Bi::FoldLeft => "FoldLeft",
-        Bi::FoldRight => "FoldRight",
-        Bi::FoldLeftDomain => "FoldLeftDomain",
-        Bi::FoldRightDomain => "FoldRightDomain",
-        Bi::Quantify => "Quantify",
-        Bi::SelectInSeq => "SelectInSeq",
-        Bi::SelectInSubSeq => "SelectInSubSeq",
-        Bi::SelectLastInSeq => "SelectLastInSeq",
-        Bi::SelectLastInSubSeq => "SelectLastInSubSeq",
-        Bi::RemoveFirstMatch => "RemoveFirstMatch",
-        Bi::FoldBag => "FoldBag",
-        Bi::DotDiGraph => "DotDiGraph",
+        BuiltinId::FoldSet => "FoldSet",
+        BuiltinId::FoldFunction => "FoldFunction",
+        BuiltinId::FoldSeq => "FoldSeq",
+        BuiltinId::FoldFunctionOnSet => "FoldFunctionOnSet",
+        BuiltinId::FoldLeft => "FoldLeft",
+        BuiltinId::FoldRight => "FoldRight",
+        BuiltinId::FoldLeftDomain => "FoldLeftDomain",
+        BuiltinId::FoldRightDomain => "FoldRightDomain",
+        BuiltinId::Quantify => "Quantify",
+        BuiltinId::SelectInSeq => "SelectInSeq",
+        BuiltinId::SelectInSubSeq => "SelectInSubSeq",
+        BuiltinId::SelectLastInSeq => "SelectLastInSeq",
+        BuiltinId::SelectLastInSubSeq => "SelectLastInSubSeq",
+        BuiltinId::RemoveFirstMatch => "RemoveFirstMatch",
+        BuiltinId::FoldBag => "FoldBag",
+        BuiltinId::DotDiGraph => "DotDiGraph",
         _ => "an operator",
     }
 }
 
 /// The Java signature of the override `bi`, as TLC's `MethodValue` prints it (`Method.toString`)
-fn java_signature(bi: Bi) -> String {
+fn java_signature(bi: BuiltinId) -> String {
     const V: &str = "tlc2.value.impl.Value";
     const OP: &str = "tlc2.value.impl.OpValue";
     let (class, method, params): (&str, &str, &[&str]) = match bi {
-        Bi::FoldSet => (
+        BuiltinId::FoldSet => (
             "FiniteSetsExt",
             "foldSet",
             &[OP, V, "tlc2.value.impl.Enumerable"],
         ),
-        Bi::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
-        Bi::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
-        Bi::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
-        Bi::FoldSeq => ("SequencesExt", "foldSeq", &[OP, V, V]),
-        Bi::FoldLeft => ("SequencesExt", "foldLeft", &[OP, V, V]),
-        Bi::FoldRight => ("SequencesExt", "foldRight", &[OP, V, V]),
-        Bi::FoldLeftDomain => ("SequencesExt", "foldLeftDomain", &[OP, V, V]),
-        Bi::FoldRightDomain => ("SequencesExt", "foldRightDomain", &[OP, V, V]),
-        Bi::SelectInSeq => ("SequencesExt", "selectInSeq", &[V, OP]),
-        Bi::SelectInSubSeq => ("SequencesExt", "SelectInSubSeq", &[V, V, V, OP]),
-        Bi::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
-        Bi::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
-        Bi::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
-        Bi::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
+        BuiltinId::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
+        BuiltinId::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
+        BuiltinId::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
+        BuiltinId::FoldSeq => ("SequencesExt", "foldSeq", &[OP, V, V]),
+        BuiltinId::FoldLeft => ("SequencesExt", "foldLeft", &[OP, V, V]),
+        BuiltinId::FoldRight => ("SequencesExt", "foldRight", &[OP, V, V]),
+        BuiltinId::FoldLeftDomain => ("SequencesExt", "foldLeftDomain", &[OP, V, V]),
+        BuiltinId::FoldRightDomain => ("SequencesExt", "foldRightDomain", &[OP, V, V]),
+        BuiltinId::SelectInSeq => ("SequencesExt", "selectInSeq", &[V, OP]),
+        BuiltinId::SelectInSubSeq => ("SequencesExt", "SelectInSubSeq", &[V, V, V, OP]),
+        BuiltinId::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
+        BuiltinId::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
+        BuiltinId::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
+        BuiltinId::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
         _ => return format!("{bi:?}"),
     };
     format!(
@@ -1677,29 +2124,12 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
     }
 }
 
-pub(crate) fn permute(
-    idx: &mut Vec<usize>,
-    k: usize,
-    f: &mut dyn FnMut(&[usize]) -> R<()>,
-) -> R<()> {
-    if k == idx.len() {
-        return f(idx);
-    }
-    for i in k..idx.len() {
-        idx.swap(k, i);
-        let r = permute(idx, k + 1, f);
-        idx.swap(k, i);
-        r?;
-    }
-    Ok(())
-}
-
 /// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
 /// infinite set is TLC's error
 fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
-    if let Value::LazyFun(id) = v {
-        return budget.lazy_eval()?.fun_materialize(id);
+    if let Value::LazyFun(_) = v {
+        return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
     }
     let Value::Lazy(l) = &v else {
         return Ok(v);
@@ -1718,4 +2148,46 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
 /// enumeration, etc.), so `{} \in SUBSET 1` and `(SUBSET 1) = (SUBSET 1)` both succeed
 pub(crate) fn subset_of(s: Value) -> R<Value> {
     Ok(Value::Lazy(LazySet::new(Lazy::Subset(s))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::stack_for;
+    use crate::load::{LoadMode, Options, load};
+    use std::path::Path;
+
+    #[test]
+    fn big_union_lists_symbolic_permutations_under_the_machine_limit() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let options = Options {
+            max_set_size: 5,
+            ..Options::default()
+        };
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &options,
+            LoadMode::Simulate { seed: None },
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let union = |n| {
+            let base = Value::Lazy(Lazy::Interval(1, n).into());
+            let p = Value::Lazy(Lazy::Perms(base).into());
+            assert!(warpspec_tlc_value::is_set_enum(&p));
+            assert!(warpspec_tlc_value::set_enum_items(&p).is_none());
+            m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
+        };
+        assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");
+        assert!(
+            matches!(union(4), Err(Fault::Eval(msg)) if msg == "Attempted to construct a set with too many elements (>5).")
+        );
+    }
 }

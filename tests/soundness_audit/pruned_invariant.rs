@@ -97,18 +97,27 @@ fn pruned_invariant_origin_is_independent_of_trace_limit_and_mode() {
             let what = format!("LaterPrunedErr run {i} {extra:?} {backend}: {v}");
             assert_eq!(code, Some(75), "{what}");
         }
-        // TLC's -continue stops at the error too (4 generated, 3 distinct), which a replay of
-        // at most one state cannot place, so the check names neither an order nor counts
+        // one state cannot place the error in compiled replay. The interpreter
+        // counts the search as it goes, even when it cannot keep the trace
         let short = ["--continue", "--trace-limit", "1"].map(String::from);
         let (code, v) = check(&tla, &cfg, backend, &short);
-        assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
-        let said = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(said.contains("ends at --trace-limit"), "{backend}: {v}");
-        assert!(
-            v["compiled_bfs"].is_null() && v["stopped_bfs"].is_null(),
-            "{backend}: {v}"
-        );
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+        assert!(v["compiled_bfs"].is_null(), "{backend}: {v}");
+        if backend == crate::harness::AUTO_COLD {
+            assert_eq!(code, Some(75), "{backend}: {v}");
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+            let totals = &v["stopped_bfs"];
+            assert_eq!(totals["generated"], 4, "{v}");
+            assert_eq!(totals["distinct"], 3, "{v}");
+            assert_eq!(totals["depth"], 3, "{v}");
+            assert_eq!(totals["queue"], 0, "{v}");
+        } else {
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+            assert!(v["stopped_bfs"].is_null(), "{backend}: {v}");
+        }
         let (code, v) = check(&tla, &cfg, backend, &["--continue".to_string()]);
         assert_eq!(code, Some(75), "{backend}: {v}");
         assert_eq!(

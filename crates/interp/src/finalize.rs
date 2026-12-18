@@ -1,0 +1,1199 @@
+//! The interpreter's side of TLC's schedule once its search ends
+//! ([`warpspec_abi::finalization`]): the schedule decides which state is recovered, shown,
+//! looked up or evaluated, and in what order, and this module evaluates each request on the
+//! run's own machine, in the [`Context`] the request describes, so the run-state operators
+//! read that request's frame and refuse where it gives them nothing
+//!
+//! Trace recovery itself stays the search's ([`crate::check`]): it reports each state it
+//! recovers to the printer's cursor, which then asks for the rows due at that point
+
+// a new variant of a schedule enum must choose its arm in every match here
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use std::cell::{Cell, RefCell};
+use std::num::NonZeroU32;
+
+use warpspec_abi::RaisedKind;
+use warpspec_abi::finalization::{
+    self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
+    DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
+    LassoNext, Lookup, NoValues, OutputEvent, PendingRecovery, PostNext, ResolutionFailure,
+    RowSink, SearchCounts, ShowRequest, Totals, TraceSource, WitnessAliases, WitnessEnd,
+    reporting_diameter,
+};
+use warpspec_abi::trace_recovery::RecoveryFailureKind;
+use warpspec_sema::hir::{Expr, OpId};
+use warpspec_sema::plan::CfgOp;
+use warpspec_tlc_value::order::fields_in_tlc_order;
+use warpspec_value::TlcException;
+
+use warpspec_abi::check_order::CheckMode;
+
+use crate::action::Label;
+use crate::check::{Ending, Raised, Stats, Stop, Verdict, after_startup, stop};
+use crate::error::{Fault, R};
+use crate::eval::{Ctx, Machine, St};
+use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
+use crate::list::List;
+use crate::load::Program;
+use crate::render::{ShownState, show_record, show_state};
+use crate::value::{Atom, Value};
+
+/// One state of a printed trace as TLC shows it
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayRow {
+    /// The ALIAS's record printed in place of the state, or the state itself where TLC
+    /// prints it raw
+    pub shown: ShownState,
+}
+
+/// The rows of a printed trace, which only the printer's schedule pushes
+#[derive(Default)]
+pub(crate) struct Rows(pub(crate) Vec<DisplayRow>);
+
+impl RowSink for Rows {
+    type Row = DisplayRow;
+    fn push(&mut self, row: DisplayRow) {
+        self.0.push(row);
+    }
+}
+
+/// The witness ALIAS on one state of the counterexample
+pub(crate) enum WitnessValue {
+    Row(AliasRow<Value, String>),
+    /// TLC's own lookup of `Trace` raised an error it catches, whose message the interpreter
+    /// does not know, so neither is the `_ALIASEvalError` record TLC keeps
+    LookupRaised,
+}
+
+/// The witness ALIAS's values, which only the witness schedule pushes
+#[derive(Default)]
+pub(crate) struct Values(Vec<WitnessValue>);
+
+impl RowSink for Values {
+    type Row = WitnessValue;
+    fn push(&mut self, value: WitnessValue) {
+        self.0.push(value);
+    }
+}
+
+/// How one POSTCONDITION, or one `_POSSIBLE` check, ended
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostconditionOutcome {
+    /// Which list of the cfg names it
+    pub kind: CheckKind,
+    /// The name the cfg gives
+    pub name: String,
+    /// Where its definition is written, as TLC names it: `line a, col b to line c, col d of
+    /// module M`
+    pub at: String,
+    pub held: PostconditionHeld,
+}
+
+/// What one POSTCONDITION came to
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostconditionHeld {
+    True,
+    /// TLC's `Postcondition P at ... is false.`
+    False,
+    /// Evaluating it raised an error TLC raises too: TLC's `Evaluating postcondition P at ...
+    /// failed.`, then the message
+    Failed {
+        message: String,
+        raised: RaisedKind,
+    },
+    /// The interpreter cannot evaluate it as TLC does, for this reason, so the check has no
+    /// answer and evaluates none after it
+    Refused(String),
+}
+
+/// Whether and how TLC ran the POSTCONDITIONs
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Postconditions {
+    /// The cfg names none
+    None,
+    /// TLC does not run them after a check that ended so
+    NotRun,
+    /// TLC runs them over the incomplete initial state Init left, whose unassigned variables
+    /// it holds as `null`, which no engine reproduces
+    OverIncompleteInit,
+    /// Those TLC evaluated, in its order, up to the first that did not hold
+    Ran { outcomes: Vec<PostconditionOutcome> },
+    /// TLC could not resolve the one named `name` before evaluating any, which the thread
+    /// running them handles as `disposition` says
+    Unresolved {
+        name: String,
+        failure: ResolutionFailure,
+        disposition: Disposition,
+    },
+}
+
+impl Postconditions {
+    /// Why the interpreter could not evaluate one as TLC does, which leaves the check with no
+    /// answer
+    pub fn refusal(&self) -> Option<&str> {
+        match self {
+            Postconditions::Ran { outcomes } => outcomes.iter().find_map(|o| match &o.held {
+                PostconditionHeld::Refused(why) => Some(why.as_str()),
+                PostconditionHeld::True
+                | PostconditionHeld::False
+                | PostconditionHeld::Failed { .. } => None,
+            }),
+            Postconditions::None
+            | Postconditions::NotRun
+            | Postconditions::OverIncompleteInit
+            | Postconditions::Unresolved { .. } => None,
+        }
+    }
+}
+
+/// How TLC's worker walk of the counterexample ended
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessOutcome {
+    /// The check printed no failure whose worker walks a counterexample, or nothing reads it
+    NotScheduled,
+    /// The walk recovered the counterexample
+    Ready,
+    /// The walk failed as TLC's does, so no POSTCONDITION ran
+    Failed(warpspec_abi::RecoveryFailureKind),
+}
+
+/// What TLC's finalizers did once the search was done
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finalized {
+    /// The ALIAS on each state of the printed trace TLC printed; none without an ALIAS or a
+    /// trace
+    pub alias: Option<Vec<DisplayRow>>,
+    pub witness: WitnessOutcome,
+    pub postconditions: Postconditions,
+    /// What they printed, among the trace's states and the checks, in TLC's order; the run's
+    /// own prints hold none of it
+    pub transcript: Transcript,
+}
+
+impl Finalized {
+    /// Nothing finalized: no trace shown and no POSTCONDITION run
+    pub(crate) fn nothing(postconditions: Postconditions) -> Self {
+        Finalized {
+            alias: None,
+            witness: WitnessOutcome::NotScheduled,
+            postconditions,
+            transcript: Transcript::default(),
+        }
+    }
+}
+
+/// What TLC wrote as it finalized, in its order: each print as its values, which TLC writes
+/// on one line
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transcript(Vec<OutputEvent<Vec<String>>>);
+
+impl Transcript {
+    /// The events, in TLC's order
+    pub fn events(&self) -> &[OutputEvent<Vec<String>>] {
+        &self.0
+    }
+}
+
+/// The transcript as the finalizers write it: the machine's prints from where finalizing
+/// began are copied in as each event comes, so the search's own accounting of its prints
+/// still holds until the transcript is taken
+#[derive(Default)]
+struct Recorder {
+    /// Where the machine's prints stood when finalizing began, and how many of them the
+    /// transcript holds
+    from: Option<(usize, usize)>,
+    events: Vec<OutputEvent<Vec<String>>>,
+}
+
+impl Recorder {
+    /// Copies the prints made since the last event
+    fn sync(&mut self, m: &Machine<'_>) {
+        let prints = m.prints.borrow();
+        let (start, synced) = *self.from.get_or_insert((prints.len(), prints.len()));
+        let synced = synced.min(prints.len());
+        self.events.extend(
+            prints[synced..]
+                .iter()
+                .map(|p| OutputEvent::Print(p.clone())),
+        );
+        self.from = Some((start, prints.len()));
+    }
+}
+
+/// What TLC's startup made of a definition, which alone decides whether a cfg name stands
+/// for a value TLC refuses there (`SpecProcessor.processConstantDefns`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FoldOutcome {
+    /// Startup replaced the definition by the value it computed, which no finalizer reads:
+    /// TLC refuses the name
+    Folded,
+    /// Startup tried and its evaluation raised, so the definition stays one
+    FoldFailed,
+    /// Startup keeps no value of it: it takes arguments, reads the state or the run, or is a
+    /// statement
+    NotConstantLevel,
+}
+
+mod fold {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use warpspec_abi::finalization::ResolutionFailure;
+    use warpspec_sema::hir::OpId;
+    use warpspec_sema::plan::{CfgOp, CfgTarget};
+
+    use super::FoldOutcome;
+    use crate::error::{Fault, R};
+    use crate::eval::{Ctx, Machine};
+
+    /// Proof that TLC's startup replaced a definition by the value it folded to, which only
+    /// a fold that succeeded gives. No caller makes one, so no name is refused as a constant
+    /// on any other ground:
+    ///
+    /// ```compile_fail
+    /// let _ = warpspec_interp::FinalizerDef::Folded(warpspec_interp::FoldEvidence(()));
+    /// ```
+    ///
+    /// while a resolution failure needs no evidence:
+    ///
+    /// ```
+    /// use warpspec_abi::finalization::ResolutionFailure;
+    /// let def = warpspec_interp::FinalizerDef::Failure(ResolutionFailure::Undefined);
+    /// assert_eq!(def.failure(), Some(ResolutionFailure::Undefined));
+    /// ```
+    pub struct FoldEvidence(());
+
+    /// What a cfg finalizer name stands for once TLC looks it up
+    pub enum FinalizerDef {
+        /// A definition TLC evaluates
+        Definition(OpId),
+        /// A definition startup replaced by its value
+        Folded(FoldEvidence),
+        Failure(ResolutionFailure),
+    }
+
+    impl FinalizerDef {
+        /// Why TLC refuses the name, none where it evaluates it
+        pub fn failure(&self) -> Option<ResolutionFailure> {
+            match self {
+                FinalizerDef::Definition(_) => None,
+                FinalizerDef::Folded(FoldEvidence(())) => Some(ResolutionFailure::Constant),
+                FinalizerDef::Failure(f) => Some(*f),
+            }
+        }
+    }
+
+    /// Each definition's [`FoldOutcome`], computed once
+    #[derive(Default)]
+    pub(crate) struct Folds(RefCell<HashMap<OpId, FoldOutcome>>);
+
+    impl Folds {
+        /// What startup made of `id`. A definition startup computes at a step of its own kept
+        /// a value only where it folded; any other it keeps holds no effect, so computing it
+        /// now gives what TLC's startup computed
+        pub(crate) fn outcome(&self, m: &Machine<'_>, id: OpId) -> R<FoldOutcome> {
+            if let Some(f) = self.0.borrow().get(&id).copied() {
+                return Ok(f);
+            }
+            let outcome = fold(m, id)?;
+            self.0.borrow_mut().insert(id, outcome);
+            Ok(outcome)
+        }
+
+        /// What `cfg` stands for as TLC looks it up at a use (`Spec.getPostConditionSpecs`,
+        /// `Spec.getAliasSpec`)
+        pub(crate) fn resolve(&self, m: &Machine<'_>, cfg: &CfgOp) -> R<FinalizerDef> {
+            match cfg.target {
+                CfgTarget::Definition(id) => Ok(match self.outcome(m, id)? {
+                    FoldOutcome::Folded => FinalizerDef::Folded(FoldEvidence(())),
+                    FoldOutcome::FoldFailed | FoldOutcome::NotConstantLevel => {
+                        FinalizerDef::Definition(id)
+                    }
+                }),
+                CfgTarget::Undefined => Ok(FinalizerDef::Failure(ResolutionFailure::Undefined)),
+                CfgTarget::Parameterized => Ok(FinalizerDef::Failure(ResolutionFailure::Arity)),
+                CfgTarget::Unclassified => Err(Fault::unsupported(format!(
+                    "the cfg finalizer {}, which names a constant, a variable or a name TLC \
+                     looks up in a way the loader does not model",
+                    cfg.name
+                ))),
+            }
+        }
+    }
+
+    /// What TLC's startup made of `id`, computed afresh
+    fn fold(m: &Machine<'_>, id: OpId) -> R<FoldOutcome> {
+        if !m.prog.hir.ops[id].startup.keeps_value() {
+            return Ok(FoldOutcome::NotConstantLevel);
+        }
+        if m.prog.plan.startup.is_eager(id) {
+            return Ok(match m.prog.cache(id).memo.borrow().is_some() {
+                true => FoldOutcome::Folded,
+                false => FoldOutcome::FoldFailed,
+            });
+        }
+        match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
+            Ok(_) => Ok(FoldOutcome::Folded),
+            Err(f) if f.is_refusal() => Err(f),
+            Err(_) => Ok(FoldOutcome::FoldFailed),
+        }
+    }
+}
+
+pub use fold::{FinalizerDef, FoldEvidence};
+
+/// The cfg's ALIAS and POSTCONDITIONs by name, none looked up before TLC uses it, and the
+/// `_POSSIBLE` checks startup resolved
+pub(crate) struct Finalizers {
+    alias: Option<CfgOp>,
+    /// Whether the cfg names a `_POSSIBLE` predicate ([`Program::possible_checks`])
+    possible: bool,
+    postconditions: Vec<CfgOp>,
+    folds: fold::Folds,
+    output: RefCell<Recorder>,
+}
+
+impl Finalizers {
+    /// Begins the transcript where the machine's prints stand, unless it began already
+    fn begin(&self, m: &Machine<'_>) {
+        self.output.borrow_mut().sync(m);
+    }
+
+    /// Records `event` after whatever was printed before it
+    fn emit(&self, m: &Machine<'_>, event: OutputEvent<Vec<String>>) {
+        let mut output = self.output.borrow_mut();
+        output.sync(m);
+        output.events.push(event);
+    }
+
+    /// The transcript once finalizing is done, whose prints leave the machine's: those are
+    /// what the search printed
+    fn transcript(&self, m: &Machine<'_>) -> Transcript {
+        let mut output = self.output.borrow_mut();
+        let Some((start, _)) = output.from else {
+            return Transcript::default();
+        };
+        output.sync(m);
+        m.prints.borrow_mut().truncate(start);
+        output.from = None;
+        Transcript(std::mem::take(&mut output.events))
+    }
+
+    /// The cfg's finalizers, where the check runs them itself ([`Program::finalizes`])
+    pub(crate) fn of(prog: &Program) -> Option<Self> {
+        prog.finalizes.then(|| Finalizers {
+            alias: prog.plan.alias.clone(),
+            possible: prog.possible_checks.is_some(),
+            postconditions: prog.plan.postconditions.clone(),
+            folds: fold::Folds::default(),
+            output: RefCell::default(),
+        })
+    }
+
+    /// The definition bodies of every configured ALIAS and POSTCONDITION when all resolve,
+    /// used only to prove a lookup unused across the whole finalization phase
+    pub(crate) fn resolved_roots(prog: &Program) -> Option<Vec<&Expr>> {
+        let mut roots = Vec::new();
+        for root in prog.plan.alias.iter().chain(&prog.plan.postconditions) {
+            // a name the cfg gives that defines nothing proves nothing
+            roots.push(&prog.hir.ops[root.op()?].body);
+        }
+        Some(roots)
+    }
+
+    /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate or a
+    /// POSTCONDITION
+    pub(crate) fn has_checks(&self) -> bool {
+        self.possible || !self.postconditions.is_empty()
+    }
+
+    /// The ALIAS on `request` over `states`, resolved as TLC resolves it at each use
+    fn alias_row(
+        &self,
+        m: &Machine<'_>,
+        request: ShowRequest<'_>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+    ) -> R<WitnessValue> {
+        let cfg = self
+            .alias
+            .as_ref()
+            .ok_or_else(|| Fault::unsupported("an ALIAS row with no ALIAS"))?;
+        let unresolved = |f: ResolutionFailure| {
+            let (before, after) = f.message_parts(FinalizerField::Alias);
+            WitnessValue::Row(AliasRow::EvalError(format!("{before}{}{after}", cfg.name)))
+        };
+        let op = match self.folds.resolve(m, cfg)? {
+            FinalizerDef::Definition(op) => op,
+            def @ (FinalizerDef::Folded(_) | FinalizerDef::Failure(_)) => {
+                let f = def
+                    .failure()
+                    .ok_or_else(|| Fault::unsupported("an unresolved ALIAS with no failure"))?;
+                return Ok(unresolved(f));
+            }
+        };
+        Ok(match alias_on(m, op, request, states, counts)? {
+            AliasValue::Value(v) => WitnessValue::Row(AliasRow::Shown(v)),
+            AliasValue::Raised(message) => WitnessValue::Row(AliasRow::EvalError(message)),
+            AliasValue::LookupRaised => WitnessValue::LookupRaised,
+        })
+    }
+
+    /// The row TLC's printer shows for `request` over `states`: the ALIAS's record, or the
+    /// state beside the `_ALIASEvalError` TLC caught
+    fn show(
+        &self,
+        m: &Machine<'_>,
+        request: ShowRequest<'_>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+    ) -> R<DisplayRow> {
+        let shown = match self.alias_row(m, request, states, counts)? {
+            WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
+                m.prog,
+                &fields_in_tlc_order(&fields).cloned().collect::<Vec<_>>(),
+            )?,
+            // TLC shows any other value as the state itself (`IValue.toState` gives none),
+            // which is refused rather than guessed
+            WitnessValue::Row(AliasRow::Shown(_)) => {
+                return Err(Fault::unsupported("an ALIAS whose value is not a record"));
+            }
+            WitnessValue::Row(AliasRow::EvalError(message)) => show_record(
+                m.prog,
+                &eval_error_fields(m, &states[request.state()], &message),
+            )?,
+            WitnessValue::LookupRaised => {
+                return Err(Fault::unsupported(
+                    "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
+                     message the interpreter does not know",
+                ));
+            }
+        };
+        Ok(DisplayRow { shown })
+    }
+
+    /// TLC's `Tool.checkPostCondition` over `post`: every POSTCONDITION resolved, then each
+    /// in the cfg's order, on no state, up to the first that does not hold
+    pub(crate) fn postconditions<C>(
+        &self,
+        m: &Machine<'_>,
+        post: fin::Postconditions<'_, C>,
+        counterexample: Counterexample,
+    ) -> R<Postconditions> {
+        let count = self.postconditions.len();
+        let totals = post.totals();
+        let slots = post.executor().register_slots();
+        self.emit(m, OutputEvent::Checking);
+        // TLC looks each name up as it collects them, refusing one startup replaced by its
+        // value (one that failed to fold stays a definition)
+        let mut ops = Vec::with_capacity(count);
+        let resolve = |k: usize| -> R<Option<ResolutionFailure>> {
+            let cfg = &self.postconditions[k];
+            let def = self.folds.resolve(m, cfg)?;
+            if let FinalizerDef::Definition(op) = def {
+                let at = m.prog.postcondition_locations[k].clone().ok_or_else(|| {
+                    Fault::unsupported(format!(
+                        "a POSTCONDITION {} whose definition has no source location",
+                        cfg.name
+                    ))
+                })?;
+                ops.push((cfg.name.clone(), op, at));
+            }
+            Ok(def.failure())
+        };
+        let checks = m.prog.possible_checks.as_ref();
+        let possible = checks.map_or(&[][..], |p| &p.preds[..]);
+        let mut evaluating = match post.resolve(possible.len(), count, resolve)? {
+            fin::Resolved::Evaluating(e) => e,
+            fin::Resolved::Unresolved(unresolved) => {
+                return Ok(Postconditions::Unresolved {
+                    name: self.postconditions[unresolved.index()].name.clone(),
+                    failure: unresolved.failure(),
+                    disposition: unresolved.disposition(),
+                });
+            }
+        };
+        let last = Final::new(counterexample, totals, slots);
+        let mut out = Vec::with_capacity(possible.len() + count);
+        while let Some(check) = evaluating.current() {
+            // `_CheckName("P")` for a `_POSSIBLE` P, the definition for a POSTCONDITION
+            let (name, op, args, at) = match (check, checks) {
+                (Check::Possible(i), Some(p)) => {
+                    let pred = &p.preds[i];
+                    let at = pred.at.clone().ok_or_else(|| {
+                        Fault::unsupported(format!(
+                            "a _POSSIBLE {} whose definition has no source location",
+                            pred.name
+                        ))
+                    })?;
+                    (&pred.name, p.check, std::slice::from_ref(&pred.literal), at)
+                }
+                (Check::Possible(_), None) => {
+                    return Err(Fault::unsupported(
+                        "a _POSSIBLE check the cfg names none of",
+                    ));
+                }
+                (Check::Postcondition(k), _) => {
+                    let (name, op, at) = &ops[k];
+                    (name, *op, &[][..], at.clone())
+                }
+            };
+            let outcome = |held| PostconditionOutcome {
+                kind: check.kind(),
+                name: name.clone(),
+                at: at.clone(),
+                held,
+            };
+            let context = Context::Postcondition(last.clone());
+            let r = m.in_context(context, || m.call_global(op, args, &None, &Ctx::CONSTANT));
+            let held = match r {
+                Ok(Value::Bool(true)) => {
+                    out.push(outcome(PostconditionHeld::True));
+                    Held::True
+                }
+                Ok(Value::Bool(false)) => {
+                    out.push(outcome(PostconditionHeld::False));
+                    Held::False
+                }
+                Ok(_) => match check.kind() {
+                    CheckKind::Postcondition => {
+                        out.push(outcome(PostconditionHeld::Failed {
+                            message: format!(
+                                "TLC expected a boolean value, but did not find one. {at}"
+                            ),
+                            raised: RaisedKind::Core,
+                        }));
+                        Held::Raised
+                    }
+                    CheckKind::Possible => {
+                        return Err(Fault::unsupported(format!(
+                            "a _POSSIBLE check {name} whose value is not a Boolean"
+                        )));
+                    }
+                },
+                // what follows is TLC's only if this one held, which is not known; a deadline
+                // that passed stops the check for its limit instead
+                Err(f) if f.is_refusal() && !m.expired() => {
+                    out.push(outcome(PostconditionHeld::Refused(f.message().to_string())));
+                    break;
+                }
+                Err(f) => {
+                    let Some(raised) = Raised::of(&f).and_then(Raised::kind) else {
+                        return Err(f);
+                    };
+                    out.push(outcome(PostconditionHeld::Failed {
+                        message: f.message().to_string(),
+                        raised,
+                    }));
+                    Held::Raised
+                }
+            };
+            self.emit(m, OutputEvent::Checked);
+            match evaluating.evaluated(held) {
+                PostNext::Evaluate(e) => evaluating = e,
+                PostNext::Done(_) => break,
+            }
+        }
+        Ok(Postconditions::Ran { outcomes: out })
+    }
+}
+
+/// The row of a state TLC prints raw
+pub(crate) fn raw_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
+    let (text, vars, tla) = show_state(m.prog, state.iter().map(Some))?;
+    Ok(DisplayRow {
+        shown: ShownState { text, vars, tla },
+    })
+}
+
+/// What an ALIAS evaluated to
+enum AliasValue {
+    Value(Value),
+    /// It raised an error TLC's `Tool.evalAlias` catches, with this message
+    Raised(String),
+    /// TLC's own lookup of `Trace` raised, with a message the interpreter does not know
+    LookupRaised,
+}
+
+/// The fields TLC's `Tool.evalAlias` shows and keeps for a state whose ALIAS failed with
+/// `message`: the state's variables, then `_ALIASEvalError`
+fn eval_error_fields(m: &Machine<'_>, state: &List<Value>, message: &str) -> Vec<(Atom, Value)> {
+    let i = &m.prog.interner;
+    m.prog
+        .hir
+        .vars
+        .iter()
+        .zip(state.iter())
+        .map(|(name, v)| (i.atom(name), v.clone()))
+        .chain(std::iter::once((
+            i.atom(ALIAS_EVAL_ERROR),
+            Value::Str(i.atom(message)),
+        )))
+        .collect()
+}
+
+/// The field TLC adds to a state whose ALIAS failed
+const ALIAS_EVAL_ERROR: &str = "_ALIASEvalError";
+
+/// The ALIAS `op` for `request` over `states`, in the frame the request describes
+fn alias_on(
+    m: &Machine<'_>,
+    op: OpId,
+    request: ShowRequest<'_>,
+    states: &[List<Value>],
+    counts: SearchCounts,
+) -> R<AliasValue> {
+    let k = request.state();
+    let paired = request.paired();
+    let (Some(state), Some(next)) = (states.get(k), states.get(paired)) else {
+        return Err(Fault::unsupported(
+            "an ALIAS request past the trace it shows",
+        ));
+    };
+    let records = |len: usize| -> R<Vec<Value>> {
+        states[..len.min(states.len())]
+            .iter()
+            .map(|s| m.state_record(s))
+            .collect()
+    };
+    let trace = match request.trace() {
+        TraceSource::Supplied(prefix) => TraceBinding::Supplied(records(prefix.len())?),
+        TraceSource::WorkerLookup(at) => TraceBinding::Lookup(match at.lookup() {
+            Lookup::Initial => Ok(vec![m.state_record(state)?]),
+            Lookup::Stored => Ok(records(at.state() + 1)?),
+            Lookup::Rebuilt => Err("a state the worker rebuilt by equality"),
+        }),
+    };
+    let executor = request.executor();
+    let frame = Frame {
+        trace,
+        lookup_raised: Cell::new(false),
+        totals: Totals::of_stop(tlc_workers(m), executor, counts),
+        slots: executor.register_slots(),
+    };
+    // the state's level, and that of the state TLC pairs it with as its successor
+    let (level, successor) = (k as u64 + 1, paired as u64 + 1);
+    let cx = Ctx {
+        cur: St::Full(state),
+        next: St::Full(next),
+        primed: false,
+        enabled: false,
+    };
+    let (r, lookup_raised) = m.with_levels(level, Some(successor), || {
+        m.in_context(Context::Alias(frame), || {
+            let r = m.call_global(op, &[], &None, &cx);
+            let raised = matches!(&*m.context(), Context::Alias(f) if f.lookup_raised.get());
+            (r, raised)
+        })
+    });
+    match r {
+        Ok(v) => Ok(AliasValue::Value(v)),
+        // TLC's own lookup raises where the interpreter has no state to give
+        Err(_) if lookup_raised => Ok(AliasValue::LookupRaised),
+        Err(f) if f.is_refusal() => Err(f),
+        // `Tool.evalAlias` catches an `EvalException` and an `Assert` failure, and nothing else
+        Err(f) => match f.class().tlc_exception() {
+            Some(TlcException::Eval | TlcException::Runtime) => {
+                Ok(AliasValue::Raised(f.message().to_string()))
+            }
+            Some(TlcException::Fingerprint) | None => Err(Fault::unsupported(format!(
+                "an ALIAS that raises an error TLC's evaluation of it does not catch: {}",
+                f.message()
+            ))),
+        },
+    }
+}
+
+/// The action into each state of a trace after the first, and whether the worker whose
+/// counterexample it is reported the failure itself, which TLC's `CounterExample` records
+#[derive(Clone, Copy)]
+pub(crate) struct TraceSteps<'a> {
+    pub(crate) actions: &'a [Option<Label>],
+    pub(crate) reported: bool,
+}
+
+impl TraceSteps<'_> {
+    /// A trace of one state, whose worker reported it
+    pub(crate) const INITIAL: TraceSteps<'static> = TraceSteps {
+        actions: &[],
+        reported: true,
+    };
+
+    /// The behavior through `states`, the first of the trace's states, with their steps
+    fn behavior(self, states: Vec<Value>) -> R<Behavior> {
+        let steps = self.actions[..states.len().saturating_sub(1).min(self.actions.len())].to_vec();
+        Behavior::new(states, steps, self.reported)
+    }
+}
+
+/// The states of a temporal property's lasso, as TLC's liveness printer shows them
+pub(crate) struct LassoStates {
+    pub(crate) states: Vec<List<Value>>,
+    /// How many come before the cycle
+    pub(crate) stem: usize,
+    pub(crate) close: LassoClose,
+}
+
+impl Finalizers {
+    /// The row TLC prints for `request`: under the ALIAS, or the state itself without one
+    fn row(
+        &self,
+        m: &Machine<'_>,
+        request: ShowRequest<'_>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+    ) -> R<DisplayRow> {
+        match self.alias {
+            Some(_) => self.show(m, request, states, counts),
+            None => raw_row(m, &states[request.state()]),
+        }
+    }
+
+    /// What the POSTCONDITIONs did where TLC runs none: nothing, or nothing for a cfg naming any
+    pub(crate) fn not_run(&self) -> Postconditions {
+        if self.has_checks() {
+            Postconditions::NotRun
+        } else {
+            Postconditions::None
+        }
+    }
+
+    /// Whether the cfg names an ALIAS
+    pub(crate) fn has_alias(&self) -> bool {
+        self.alias.is_some()
+    }
+
+    /// What TLC's finalizers did on a failure: the printed rows where an ALIAS shows them, the
+    /// worker's walk as `witness` ended, and the POSTCONDITIONs on its counterexample over
+    /// `states` and their `steps` with the search's `counts`
+    pub(crate) fn after_witness<'p, C: CounterexampleValues>(
+        &self,
+        m: &Machine<'_>,
+        rows: Option<Rows>,
+        witness: WitnessEnd<'p, C>,
+        (states, steps): (&[List<Value>], TraceSteps<'_>),
+        counts: SearchCounts,
+    ) -> R<Finalized> {
+        let alias = rows.filter(|_| self.has_alias()).map(|r| r.0);
+        let none = || self.not_run();
+        let (witness, postconditions) = match witness {
+            WitnessEnd::Ready(ce) => {
+                let counterexample = match ce.kind() {
+                    CounterexampleKind::RawStates(n) => Counterexample::States(
+                        steps.behavior(records(m, &states[..n.min(states.len())])?)?,
+                    ),
+                    CounterexampleKind::Aliased(_) => match ce.values().values(m, states)? {
+                        Some(values) => Counterexample::States(steps.behavior(values)?),
+                        None => Counterexample::Unreadable,
+                    },
+                    CounterexampleKind::Lasso { .. } => Counterexample::Lasso,
+                    CounterexampleKind::Empty => Counterexample::Empty,
+                };
+                let post = match ce.postconditions(tlc_workers(m), counts) {
+                    Some(post) if self.has_checks() => {
+                        self.postconditions(m, post, counterexample)?
+                    }
+                    _ => none(),
+                };
+                (WitnessOutcome::Ready, post)
+            }
+            WitnessEnd::Failed(f) => (WitnessOutcome::Failed(f.kind()), none()),
+            WitnessEnd::NotScheduled => (WitnessOutcome::NotScheduled, none()),
+        };
+        Ok(Finalized {
+            alias,
+            witness,
+            postconditions,
+            transcript: self.transcript(m),
+        })
+    }
+
+    /// TLC's finalizers on a failure on an initial state: its row, then the POSTCONDITIONs on
+    /// its raw state where `failure` says they follow
+    pub(crate) fn initial<'p>(
+        &self,
+        m: &Machine<'_>,
+        failure: InitialFailure<'p>,
+        state: &List<Value>,
+        counts: SearchCounts,
+    ) -> R<Finalized> {
+        let show = failure.show();
+        let states = std::slice::from_ref(state);
+        self.begin(m);
+        let row = match show.request() {
+            Some(request) => self.show(m, request, states, counts)?,
+            None => raw_row(m, state)?,
+        };
+        let (row, witness) = show.shown(row);
+        // TLC shows the state inside its error, after the ALIAS printed
+        self.emit(m, OutputEvent::Header);
+        self.emit(m, OutputEvent::Row);
+        let trace = (states, TraceSteps::INITIAL);
+        self.after_witness(m, Some(Rows(vec![row])), witness, trace, counts)
+    }
+
+    /// TLC's liveness printer over `lasso`, then the POSTCONDITIONs on its raw states
+    pub(crate) fn lasso<'p>(
+        &self,
+        m: &Machine<'_>,
+        lasso: Lasso<'p>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+    ) -> R<Finalized> {
+        let mut display = lasso.display(Rows::default());
+        self.begin(m);
+        loop {
+            match display.next() {
+                LassoNext::Show(pending) => {
+                    let row = self.row(m, pending.request(), states, counts)?;
+                    display = pending.shown(row);
+                }
+                // TLC's liveness printer evaluates every row before it prints its error
+                LassoNext::Done(rows, witness) => {
+                    self.emit(m, OutputEvent::Header);
+                    for _ in &rows.0 {
+                        self.emit(m, OutputEvent::Row);
+                    }
+                    // a lasso's counterexample keeps no steps the interpreter reads
+                    let trace = (states, TraceSteps::INITIAL);
+                    return self.after_witness(m, Some(rows), witness, trace, counts);
+                }
+            }
+        }
+    }
+
+    /// The witness ALIAS on each state of the worker's counterexample over `states`
+    pub(crate) fn witness_aliases<'p>(
+        &self,
+        m: &Machine<'_>,
+        mut aliases: WitnessAliases<'p, Values>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+    ) -> R<WitnessEnd<'p, Values>> {
+        loop {
+            match aliases.next() {
+                AliasNext::Evaluate(pending) => {
+                    let value = self.alias_row(m, pending.request(), states, counts)?;
+                    aliases = pending.evaluated(value);
+                }
+                AliasNext::Done(end) => return Ok(end),
+            }
+        }
+    }
+}
+
+/// The values a counterexample holds of its own, which only the witness ALIAS gives
+pub(crate) trait CounterexampleValues {
+    /// The values, each on the state of `states` at its index; none where TLC's own lookup
+    /// raised on any, whose record the interpreter does not know
+    fn values(&self, m: &Machine<'_>, states: &[List<Value>]) -> R<Option<Vec<Value>>>;
+}
+
+impl CounterexampleValues for Values {
+    fn values(&self, m: &Machine<'_>, states: &[List<Value>]) -> R<Option<Vec<Value>>> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for (v, state) in self.0.iter().zip(states) {
+            out.push(match v {
+                WitnessValue::Row(AliasRow::Shown(v @ Value::Rec(..))) => v.clone(),
+                // TLC's `IValue.toState` returns null for a non-record, keeping the raw state
+                WitnessValue::Row(AliasRow::Shown(_)) => m.state_record(state)?,
+                // `Tool.evalAlias` keeps the state with the error beside it, as built
+                WitnessValue::Row(AliasRow::EvalError(message)) => {
+                    Value::written_record(eval_error_fields(m, state, message), m.budget())?
+                }
+                WitnessValue::LookupRaised => return Ok(None),
+            });
+        }
+        Ok(Some(out))
+    }
+}
+
+impl CounterexampleValues for NoValues {
+    fn values(&self, _: &Machine<'_>, _: &[List<Value>]) -> R<Option<Vec<Value>>> {
+        Ok(Some(Vec::new()))
+    }
+}
+
+/// The records of `states`, as `Trace` and `CounterExample` hold them
+fn records(m: &Machine<'_>, states: &[List<Value>]) -> R<Vec<Value>> {
+    states.iter().map(|s| m.state_record(s)).collect()
+}
+
+/// TLC's printer over a finite trace, driven by the search's own recovery walk: the walk
+/// reports each state it recovers, and the printer shows the rows due once it has
+pub(crate) struct Printer<'f, 'p> {
+    finalizers: &'f Finalizers,
+    states: &'f [List<Value>],
+    counts: SearchCounts,
+    at: Option<PrinterAt<'p>>,
+    /// Whether message 2121 ("The behavior up to this point is:") has been recorded
+    behavior_emitted: Cell<bool>,
+    /// The prints and register writes its rows made, which are not the walk's effects
+    made: Cell<(usize, u64)>,
+}
+
+enum PrinterAt<'p> {
+    /// Waiting on a recovery the walk has not reported yet
+    Waiting(PendingRecovery<'p, Rows>),
+    Ended(DisplayEnd<'p, Rows>),
+}
+
+impl<'f, 'p> Printer<'f, 'p> {
+    /// The printer over `states` from its start, having shown what it shows before any
+    /// recovery
+    pub(crate) fn start(
+        m: &Machine<'_>,
+        finalizers: &'f Finalizers,
+        states: &'f [List<Value>],
+        display: Display<'p, Rows>,
+        counts: SearchCounts,
+    ) -> R<Self> {
+        finalizers.begin(m);
+        // a worker prints its error before it recovers the trace
+        finalizers.emit(m, OutputEvent::Header);
+        let mut printer = Printer {
+            finalizers,
+            states,
+            counts,
+            at: None,
+            behavior_emitted: Cell::new(false),
+            made: Cell::new((0, 0)),
+        };
+        printer.at = Some(printer.advance(m, display)?);
+        Ok(printer)
+    }
+
+    /// Shows every row due until the next recovery, or the end
+    fn advance(&self, m: &Machine<'_>, mut display: Display<'p, Rows>) -> R<PrinterAt<'p>> {
+        loop {
+            match display.next() {
+                DisplayNext::Recover(pending) => return Ok(PrinterAt::Waiting(pending)),
+                DisplayNext::Show(pending) => {
+                    if !self.behavior_emitted.replace(true) {
+                        self.finalizers.emit(m, OutputEvent::Behavior);
+                    }
+                    let before = (m.prints.borrow().len(), m.reg_writes.get());
+                    let row =
+                        self.finalizers
+                            .row(m, pending.request(), self.states, self.counts)?;
+                    let (prints, writes) = self.made.get();
+                    self.made.set((
+                        prints + m.prints.borrow().len() - before.0,
+                        writes + (m.reg_writes.get() - before.1),
+                    ));
+                    display = pending.shown(row);
+                    self.finalizers.emit(m, OutputEvent::Row);
+                }
+                DisplayNext::Raw(pending) => {
+                    if !self.behavior_emitted.replace(true) {
+                        self.finalizers.emit(m, OutputEvent::Behavior);
+                    }
+                    let row = raw_row(m, &self.states[0])?;
+                    display = pending.shown(row);
+                    self.finalizers.emit(m, OutputEvent::Row);
+                }
+                DisplayNext::Done(end) => return Ok(PrinterAt::Ended(end)),
+            }
+        }
+    }
+
+    /// The prints and register writes the rows shown so far made
+    pub(crate) fn made(&self) -> (usize, u64) {
+        self.made.get()
+    }
+
+    /// The walk recovered the state at `k`, and every state before it
+    pub(crate) fn reached(&mut self, m: &Machine<'_>, k: usize) -> R<()> {
+        let at = self.at.take().expect("the printer is between operations");
+        self.at = Some(match at {
+            PrinterAt::Waiting(pending) if pending.op().last() == k => {
+                self.advance(m, pending.recovered())?
+            }
+            PrinterAt::Waiting(pending) if pending.op().last() < k => {
+                return Err(Fault::unsupported(
+                    "a recovery walk past a state TLC's printer recovers apart",
+                ));
+            }
+            // a state the walk recovers that the printer has no recovery for
+            at @ (PrinterAt::Waiting(_) | PrinterAt::Ended(_)) => at,
+        });
+        Ok(())
+    }
+
+    /// The walk failed as TLC's does, with `kind`
+    pub(crate) fn failed(&mut self, m: &Machine<'_>, kind: RecoveryFailureKind) -> R<()> {
+        let at = self.at.take().expect("the printer is between operations");
+        self.at = Some(match at {
+            PrinterAt::Waiting(pending) => {
+                let ended = pending.failed(kind).map_err(|_| {
+                    Fault::unsupported(format!(
+                        "a recovery failure ({kind:?}) after which TLC prints another state than \
+                         the search's"
+                    ))
+                })?;
+                self.finalizers.emit(m, OutputEvent::Interrupted);
+                PrinterAt::Ended(ended)
+            }
+            PrinterAt::Ended(_) => {
+                return Err(Fault::unsupported(
+                    "a recovery failure after TLC's printer was done",
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    /// The printer once the walk ended. `walked` says whether the walk ran Next again; where
+    /// TLC's own recovery evaluates nothing, its recoveries each give the search's state
+    pub(crate) fn end(mut self, m: &Machine<'_>, walked: bool) -> R<DisplayEnd<'p, Rows>> {
+        loop {
+            match self.at.take().expect("the printer is between operations") {
+                PrinterAt::Ended(end) => return Ok(end),
+                PrinterAt::Waiting(pending) if !walked => {
+                    self.at = Some(self.advance(m, pending.recovered())?);
+                }
+                PrinterAt::Waiting(_) => {
+                    return Err(Fault::unsupported(
+                        "a recovery TLC's printer makes that the search's walk did not",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// TLC's finalizers that follow the search's end: the ALIAS on a temporal property's lasso
+/// and the POSTCONDITIONs after it, or after a search that found no failure, reading the
+/// search's totals. A failure's finalizers already ran where its trace was printed, and a
+/// refusal of any of them keeps what startup printed
+pub(crate) fn finish_search(
+    m: &Machine<'_>,
+    verdict: &Verdict,
+    stats: &Stats,
+    ending: Ending,
+) -> Result<Finalized, Stop> {
+    finalize_ending(m, verdict, stats, ending).map_err(|e| after_startup(m, e))
+}
+
+fn finalize_ending(
+    m: &Machine<'_>,
+    verdict: &Verdict,
+    stats: &Stats,
+    ending: Ending,
+) -> Result<Finalized, Stop> {
+    let finalizers = Finalizers::of(m.prog).ok_or_else(|| {
+        Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
+    })?;
+    let counts = search_counts(m, stats);
+    let follow = |end| finalizers.has_checks() && fin::finalizers_follow(CheckMode::Bfs, end);
+    match ending {
+        Ending::Failure(finalized) => Ok(finalized),
+        Ending::Lasso(LassoStates {
+            states,
+            stem,
+            close,
+        }) => {
+            let lasso = Lasso::new(
+                stem,
+                states.len(),
+                close,
+                follow(CheckEnd::LivenessViolated),
+            )
+            .ok_or_else(|| {
+                Stop::Unsupported("a lasso TLC's liveness printer cannot show".into())
+            })?;
+            finalizers.lasso(m, lasso, &states, counts).map_err(stop)
+        }
+        Ending::NoTrace if !follow(verdict_end(verdict)) => {
+            Ok(Finalized::nothing(finalizers.not_run()))
+        }
+        Ending::NoTrace => match verdict {
+            Verdict::InitError {
+                at: crate::check::InitStep::Incomplete,
+                ..
+            } => Ok(Finalized::nothing(Postconditions::OverIncompleteInit)),
+            Verdict::Passed => {
+                let post = fin::Postconditions::after_success(tlc_workers(m), counts);
+                let postconditions = finalizers
+                    .postconditions(m, post, Counterexample::Empty)
+                    .map_err(stop)?;
+                Ok(Finalized {
+                    transcript: finalizers.transcript(m),
+                    ..Finalized::nothing(postconditions)
+                })
+            }
+            Verdict::Violated { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => Err(Stop::Unsupported(
+                "POSTCONDITIONs after a failure that printed no trace".into(),
+            )),
+        },
+    }
+}
+
+/// What `m`'s search counted where it stopped, as `stats` gives it
+pub(crate) fn search_counts(m: &Machine<'_>, stats: &Stats) -> SearchCounts {
+    SearchCounts {
+        generated: stats.generated,
+        distinct: stats.distinct,
+        queue: stats.queue,
+        diameter: reporting_diameter(m.diameter.get().unwrap_or(1)),
+        initial: stats.init.map_or(stats.generated, |i| i.generated),
+        duration: stats.seconds.max(0.0) as u64,
+    }
+}
+
+/// How many workers TLC runs the check on
+fn tlc_workers(m: &Machine<'_>) -> NonZeroU32 {
+    NonZeroU32::new(m.prog.workers).unwrap_or(NonZeroU32::MIN)
+}
+
+/// How the interpreter's search ended, as TLC's finalizer rule reads it
+fn verdict_end(verdict: &Verdict) -> CheckEnd {
+    match verdict {
+        Verdict::Passed
+        | Verdict::Violated { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. } => CheckEnd::Answered,
+        Verdict::LivenessViolated { .. } => CheckEnd::LivenessViolated,
+        Verdict::InitError {
+            at: crate::check::InitStep::Incomplete,
+            ..
+        } => CheckEnd::InitIncomplete,
+        Verdict::NextError {
+            cause,
+            then_deadlocked,
+            ..
+        } => CheckEnd::Raised {
+            before_deadlock: cause.raised_before_deadlock(),
+            then_deadlocked: *then_deadlocked,
+        },
+        Verdict::InvariantError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. } => CheckEnd::Raised {
+            before_deadlock: false,
+            then_deadlocked: false,
+        },
+        // a continued search is refused before it finalizes
+        Verdict::Continued(_) => CheckEnd::Unanswered,
+    }
+}

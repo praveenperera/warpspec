@@ -949,6 +949,34 @@ fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
         }
         other => panic!("expected TLC's overflow, got {other:?}"),
     }
+
+    // MethodValue stops TLC at x = 2 even when another initial state exists
+    for last in [2, 3] {
+        let tla = include_str!("specs/CardWrap.tla")
+            .replace("Init == x = 0", &format!(r"Init == x \in 1..{last}"))
+            .replace(r"Inv == x = 0 /\", r"Inv == x = 1 \/");
+        let r = check_inline(
+            "CardWrap",
+            &tla,
+            include_str!("specs/CardWrap.cfg"),
+            &Options::default(),
+        )
+        .expect("CardWrap checks");
+        assert!(
+            matches!(
+                &r.verdict,
+                Verdict::InvariantError {
+                    at: InvariantErrorAt::Initial(totals),
+                    invariant,
+                    ..
+                } if *totals == InitTotals::SoFar && invariant == "Inv"
+            ),
+            "{:?}",
+            r.verdict
+        );
+        assert_eq!(totals(&r), (None, 2, 2, 2, 1));
+        assert_eq!(trace_states(&r), ["x=2"]);
+    }
 }
 
 /// The states of a check's trace, each as `x=v` joined by spaces, `null` for a variable
@@ -2443,6 +2471,32 @@ Next == UNCHANGED x
     );
     assert_eq!(totals(&r), (None, 1, 0, 0, 1));
 
+    // DoInitFunctor counts the two remaining states after a FingerprintException
+    // but adds neither of them to the queue or the distinct states
+    let more = fp_init.replace(
+        "SUBSET (SUBSET (1..36))",
+        r"SUBSET (SUBSET (1..36)) \/ x = 1 \/ x = 2",
+    );
+    let r = check_inline(
+        "FpOverflowInit",
+        &more,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("FpOverflowInit with more initial states checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                at: InitStep::State(InitTotals::Replayed(3)),
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 0, 0, 1));
+
     // Infinite values (Nat, LazyFun, LazyFilter) in Init without VIEW fail fingerprinting
     for (tag, expr) in [
         ("Nat", "Nat"),
@@ -2976,8 +3030,15 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
             };
             let err = check(&p, &c, &opts, Limits::default())
                 .expect_err("shared repeated union in cached rec_fn domain must refuse");
+            // a refusal past startup keeps the line Warm printed as TLC evaluated it
+            let warm = [vec!["\"warm\"".to_string(), "0".to_string()]];
             assert!(
-                matches!(err, Stop::Unsupported(ref m) if m.contains("unbuilt union")),
+                match &err {
+                    Stop::Unsupported(m) => m.contains("unbuilt union"),
+                    Stop::UnsupportedAfterStartup { why, startup } =>
+                        why.contains("unbuilt union") && *startup == warm,
+                    _ => false,
+                },
                 "{name} workers={workers}: {err:?}"
             );
         }

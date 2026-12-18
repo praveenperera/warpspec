@@ -13,6 +13,285 @@ use crate::support::{
     steps_follow_tlc, write_spec,
 };
 
+fn compiled_refusal(interpreted: bool, code: Option<i32>, v: &Value, case: &str) -> bool {
+    if interpreted || code != Some(1) {
+        return false;
+    }
+    assert_eq!(v["result"], "stopped", "{case}: {v}");
+    assert!(
+        matches!(v["error"]["kind"].as_str(), Some("runner" | "generation")),
+        "{case}: {v}"
+    );
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}: {v}");
+    true
+}
+
+#[test]
+fn unlisted_enumerations_and_java_functions_keep_the_comparison_receiver() {
+    let cases = [
+        (r"\E S \in {{SUBSET Nat}} : m1 \in S", None),
+        (r"\E S \in {{UNION {Nat}}} : m1 \in S", None),
+        (r"\E S \in {{{SUBSET Nat}}} : {m1} \in S", None),
+        (r"m1 \in {SUBSET Nat : i \in {1}}", None),
+        (r"m1 \in ({SUBSET Nat} \cup {})", None),
+        (r"m1 \in UNION {{SUBSET Nat}}", None),
+        (r"\E S \in {{m1, m2}} : F \in S", Some(false)),
+        (r"\E S \in {{m1}} : F \in S", Some(false)),
+        (
+            r"\E S \in {{<<1, m1>>, <<1, m2>>}} : <<1, F>> \in S",
+            Some(false),
+        ),
+        (r"m1 \in ({m1, m2} \cup {F})", Some(true)),
+        (r"F \in ({m1} \cup {m2})", Some(false)),
+        (r"F \in UNION {{m1}, {m2}}", Some(false)),
+        (r"F \in Range(<<m1, m2>>)", Some(false)),
+        (r"<<F>> \in AllSubSeqs(<<m1>>)", Some(false)),
+        (r"LET S == {m1,m2} IN (F \in S) \/ (F \in S)", Some(false)),
+        (r"AntiFunction(<<m1, F>>)[m1] = 1", None),
+        (r"~((F :> m1) \in Permutations({m1}))", Some(true)),
+        (
+            r"~(((m1 :> F) @@ (m2 :> m1)) \in Permutations({m1, m2}))",
+            Some(true),
+        ),
+        (r"IsInjective((1 :> m1) @@ (2 :> F))", None),
+        (
+            r"\E P \in {Permutations({m1})} : Cardinality(P) = 1 /\ (F :> m1) \in P",
+            None,
+        ),
+        (
+            r"\E P \in {Permutations({m1,m2})} : Cardinality(P) = 2 /\ ((m1 :> F) @@ (m2 :> m1)) \in P",
+            None,
+        ),
+    ];
+    for (predicate, expected) in cases {
+        let want = if expected == Some(true) { 1 } else { 2 };
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, TLC, Functions, SequencesExt
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = IF ({predicate}) THEN 1 ELSE 2
+Inv == x = 0 \/ x = {want}
+====
+"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+        for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], "interp") {
+            let case = format!("{at} {predicate}: {v}");
+            if expected.is_some() {
+                assert_eq!(code, Some(0), "{case}");
+                assert_eq!(counts(&v), (2, 2, 2), "{case}");
+            } else {
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn asymmetric_literals_preserve_membership_order_until_forced() {
+    use crate::support::check_modes;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+    let module = |init: &str, next: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == {init}
+Next == {next}
+====
+"
+        )
+    };
+    for predicate in [
+        r"m2 \in {F, m1, m2}",
+        r"m2 \in {UNION {Nat}, m1, m2}",
+        r"m2 \in {SUBSET Nat, m1, m2}",
+        r"m1 \in UNION {{F, m1, m2}}",
+        r"\E S \in {{F, m1, m2}} : m2 \in S",
+    ] {
+        let tla = module("x = 0", &format!(r"x = 0 /\ ({predicate}) /\ x' = 1"));
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                let case = format!("{at} {predicate}: {v}");
+                if compiled_refusal(backend == "interp", code, &v, &case) {
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+    let alias = module(
+        "x = <<0, FALSE>>",
+        r"x[1] = 0 /\ \E S \in {{F, m1, m2}} : x' = <<Cardinality(S), m2 \in S>>",
+    );
+    let stored = module("x = 0", r"x = 0 /\ x' = {F, m1, m2}");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in check_modes(&alias, cfg, &[], backend) {
+            if compiled_refusal(backend == "interp", code, &v, &at) {
+                continue;
+            }
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
+        }
+        for (at, (code, v)) in check_modes(&stored, cfg, &[], backend) {
+            if compiled_refusal(backend == "interp", code, &v, &at) {
+                continue;
+            }
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}: {v}");
+        }
+    }
+}
+
+#[test]
+fn singleton_model_union_defers_search_but_difference_preserves_it() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2 m3 = m3\n";
+    for (expr, code) in [
+        (r"x \cup {m1}", 0),
+        (r"x \cup {m3}", 0),
+        (r"x \ {m1}", 75),
+        (r"x \ {m3}", 75),
+    ] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals
+CONSTANTS m1, m2, m3
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = {{m1, m2}}
+Next == x /= {{}} /\ F \notin ({expr}) /\ x' = {{}}
+====
+"
+        );
+        for (at, (actual, v)) in crate::support::check_modes(&spec, cfg, &[], "interp") {
+            let case = format!("{at}, {expr}: {v}");
+            assert_eq!(actual, Some(code), "{case}");
+            if code == 0 {
+                assert_eq!(counts(&v), (2, 2, 2), "{case}");
+            } else {
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sorted_membership_compares_the_incoming_lambda_with_the_stored_model() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+    for predicate in [r"F \in x", r"m1 \in (x \cup {F})"] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = {{m1, m2}}
+Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], backend) {
+                let case = format!("{at}, {predicate}: {v}");
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "generation", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cardinality_forces_mixed_literals_in_invariants() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for predicate in [
+        r#"LET S == {1, "a"} IN Cardinality(S) = 2"#,
+        r#"Cardinality({2, 1, "a"}) = 3"#,
+        "Cardinality({Nat, STRING}) = 2",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {predicate}\n====\n"
+        );
+        for (at, code, v) in crate::support::check_every_run(&tla, cfg, &[], &[]) {
+            let case = format!("{at:?} {predicate}: {v}");
+            if compiled_refusal(matches!(at, crate::support::Run::Interp), code, &v, &case) {
+                continue;
+            }
+            assert_eq!(code, Some(75), "{case}");
+            assert_eq!(v["result"], "error", "{case}");
+            assert!(v["stats"].is_null(), "{case}");
+            if v["cpu_backend"] == "interp" {
+                assert_eq!(v["error"]["kind"], "evaluation", "{case}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            } else {
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
+                assert!(v["trace"].is_null(), "{case}");
+            }
+        }
+    }
+}
+
+/// A model value can compare with a lambda without listing its domain. The incoming
+/// lambda is the receiver here, so TLC must count Nat even after sorting a long prefix
+#[test]
+fn cardinality_forces_an_incoming_lambda_after_model_values() {
+    for n in [1, 2, 22] {
+        let mut names: Vec<_> = (1..=n).map(|i| format!("m{i}")).collect();
+        let mut cfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for name in &names {
+            cfg.push_str(&format!("CONSTANT {name} = {name}\n"));
+        }
+        let constants = names.join(", ");
+        names.reverse();
+        let prefix = names.join(", ");
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS {constants}
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = Cardinality({{{prefix}, F}})
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
+                let case = format!("{at}, {n} models: {v}");
+                // compiled engines can refuse an infinite domain during generation
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "generation", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+}
+
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
 /// `backend`
 fn check(
@@ -915,6 +1194,27 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
 #[test]
 fn print_formats_its_first_argument_after_evaluating_its_second() {
     let dir = tempfile::tempdir().expect("temp dir");
+    // the inner line is printed again during error replay. The outer line
+    // cannot start because formatting its first argument fails
+    let (spec, config) = write_spec(
+        dir.path(),
+        "PrintReplay",
+        r#"---- MODULE PrintReplay ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == Print({1, "a"}, PrintT("first")) /\ x' = x
+===="#,
+        "INIT Init NEXT Next",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) =
+            crate::support::check(&spec, &config, backend, &["--threads".into(), "1".into()]);
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation");
+        assert_eq!(v["prints"], json!(["\"first\"", "\"first\""]));
+        assert_eq!(v["trace"][0]["vars"]["x"], 0);
+    }
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
     let module = |name: &str, f: &str, inv: &str| {
         format!(
@@ -1249,4 +1549,473 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
             assert_eq!(counts(v), (65, 130, 1), "{at}: {v}");
         },
     );
+}
+
+/// TLC never sorts the mixed domain when the function is discarded or
+/// when an EXCEPT update supplies the only key read
+#[test]
+fn mixed_domains_stay_lazy_until_a_function_is_listed() {
+    // equality forces both domains before it checks their sizes, then visits
+    // corresponding compound keys only until the first difference
+    for (inv, exit) in [
+        (r#"~((<<1>> :> 1) = (<<"a">> :> 1))"#, 75),
+        (r#"~(([a |-> 1] :> 1) = ([a |-> "x"] :> 1))"#, 75),
+        (r#"~(({1} :> 1) = ({"a"} :> 1))"#, 75),
+        (r#"~((<<1>> :> x) = (<<"a">> :> 1))"#, 75),
+        ("~(f = (1 :> x))", 75),
+        (r"~(f \in {1 :> x})", 75),
+        (r"~(f = [i \in {} |-> 1])", 75),
+        (r"~(f = [i \in {j \in {1, 2}: j <= x} |-> 0])", 75),
+        ("PrintT(([a |-> 1] :> x) @@ (<<1, 2>> :> 1))", 75),
+        (r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#, 0),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Naturals\nVARIABLE x\nf == ([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)\nInit == x = 1\nNext == x' = x\nInv == {inv}\n===="
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for (run, code, v) in crate::support::check_every_run(&tla, cfg, &[], &[]) {
+            let at = format!("{inv} {run:?}");
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["prints"], json!([]), "{at}");
+            if exit == 75 {
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+            } else {
+                assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            }
+        }
+    }
+    for (definition, inv) in [
+        ("", r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#),
+        (r#"f == [y \in {1, "a"} |-> 0]"#, "<<f, 1>>[2] = 1"),
+        (
+            "",
+            r#"LET f == [y \in {1, "a"} |-> 0] IN ([f EXCEPT ![1] = 2][1] = 2)"#,
+        ),
+        (
+            r#"f == [y \in {1, "a"} |-> 0]"#,
+            "[f EXCEPT ![1] = 2][1] = 2",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{definition}\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(0), "{inv} on {at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{inv} on {at}: {v}");
+                assert!(v["trace"].is_null(), "{inv} on {at}: {v}");
+            }
+        }
+    }
+}
+
+/// TLC passes KeepLazy through the entire target of an application, including
+/// operator bodies, selected fields and arguments evaluated by a Java override
+#[test]
+fn application_targets_inherit_lazy_evaluation() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences, TLC, FiniteSets
+VARIABLE x
+f == [y \in {1, "a"} |-> 0]
+R == [a |-> [k \in {1, "a"} |-> 0]]
+G(n) == [a |-> [k \in {n, "a"} |-> 0]]
+F == [i \in {1} |-> [k \in {1, "a"} |-> 0]]
+H == [i \in 1..1 |-> [k \in {1, "a"} |-> 0]]
+T == [i \in {1} |-> <<[k \in {1, "a"} |-> 0]>>]
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+    /\ R.a[1] = 0
+    /\ G(1).a[1] = 0
+    /\ [a |-> [k \in {1, "a"} |-> 0]].a[1] = 0
+    /\ F[1][1] = 0
+    /\ H[1][1] = 0
+    /\ T[1][1][1] = 0
+    /\ ([a |-> f, b |-> 1])["b"] = 1
+    /\ ([a |-> f, b |-> 1])["a"][1] = 0
+    /\ ([[a |-> f, b |-> 1] EXCEPT !.b = 2])["b"] = 2
+    /\ (LET r == [a |-> f, b |-> 1] IN r["b"]) = 1
+    /\ (1 :> f @@ 2 :> 1)[2] = 1
+    /\ (1 :> f)[1][1] = 0
+    /\ ([a |-> [b |-> f, c |-> 1]]).a["c"] = 1
+    /\ Tail(<<f, 1>>)[1] = 1
+    /\ Append(<<f>>, 1)[2] = 1
+    /\ (<<f>> \o <<1>>)[2] = 1
+    /\ SubSeq(<<f, 1>>, 2, 2)[1] = 1
+    /\ (IF x = 0 THEN <<f, 1>> ELSE <<1, 1>>)[2] = 1
+    /\ (CASE x = 0 -> <<f, 1>> [] OTHER -> <<1, 1>>)[2] = 1
+    /\ Len(<<([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]>>) = 1
+    /\ Len(<< <<[y \in {1, "a"} |-> 0]>>[1] >>) = 1
+    /\ Cardinality({([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]}) = 1
+    /\ ([a |-> [b |-> [y \in {1, "a"} |-> 0], c |-> 1]])["a"].c = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// Picking a function leaves its body unforced even without a second application
+#[test]
+fn picking_a_function_does_not_execute_its_body() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Len(<<([a |-> [y \in {1, "a"} |-> 1 \div 0], b |-> 1])["a"]>>) = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if matches!(b, "jit" | "rustc") && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            } else {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            }
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// DOMAIN inherits KeepLazy through arguments and unselected tuple and record members
+#[test]
+fn domain_in_an_application_target_keeps_its_operand_lazy() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE v
+D(f) == DOMAIN f
+Init == v = 0
+Next == UNCHANGED v
+Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
+       /\ <<D([x \in {0, "a"} |-> 1]), 2>>[2] = 2
+       /\ [a |-> DOMAIN [x \in {v, "a"} |-> 1], b |-> v]["b"] = v
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// Outside an application TLC sorts the mixed domain even when a sequence
+/// operation, record projection or EXCEPT would discard the function
+#[test]
+fn mixed_domains_are_sorted_outside_an_application() {
+    for inv in [
+        r#"Len(<<[y \in {1, "a"} |-> 0], 1>>) = 2"#,
+        r#"1 \in DOMAIN [y \in {1, "a"} |-> 0]"#,
+        r#"IsFiniteSet(DOMAIN [y \in {0, "a"} |-> 1])"#,
+        r#"1 \in DOMAIN TopF"#,
+        "Len(<<DOMAIN TopF, 1>>) = 2",
+        "Len(<<[TopF EXCEPT ![1] = 2], 1>>) = 2",
+        r#"1 \in DOMAIN [TopF EXCEPT ![1] = 2]"#,
+        r#"[a |-> [y \in {1, "a"} |-> 0], b |-> 1].b = 1"#,
+        r#"Head(Tail(<<[y \in {1, "a"} |-> 0], 1>>)) = 1"#,
+        r#"SubSeq(<<[y \in {1, "a"} |-> 0], 1>>, 2, 2) = <<1>>"#,
+        r#"Cardinality({<<[y \in {1, "a"} |-> 0], 1>>}) = 1"#,
+        "[TopF EXCEPT ![1] = 2] # TopF",
+        r#"LET f == [y \in {1,"a"} |-> 0] IN [f EXCEPT ![1] = 2] # [f EXCEPT ![1] = 3]"#,
+        r#"LET f == [y \in {1,"a"} |-> 0] IN Cardinality(DOMAIN [f EXCEPT ![1] = 2]) = 2"#,
+        r#"<<[y \in {1, "a"} |-> 0]>> # <<1>>"#,
+        "<<TopF>> # <<>>",
+        "Len(<<TopF>>) = 1",
+        "{TopF} # {}",
+        r#"([a \in {}, b \in {1, "a"} |-> 0]) = <<>>"#,
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, FiniteSets
+VARIABLE x
+TopF == [y \in {{1, "a"}} |-> 0]
+Init == x = 0
+Next == UNCHANGED x
+Inv == {inv}
+====
+"#
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(75), "{inv} on {at}: {v}");
+                assert_eq!(v["result"], "error", "{inv} on {at}: {v}");
+                assert!(
+                    v["violation"].is_null() && v["stats"].is_null(),
+                    "{inv} on {at}: {v}"
+                );
+                if v["trace"].is_array() {
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{inv} on {at}: {v}");
+                    assert_eq!(v["stopped_bfs"]["generated"], 1, "{inv} on {at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// Sequence operators evaluate their arguments under KeepLazy and then call toTuple
+#[test]
+fn sequence_operators_convert_lazy_functions_in_application_targets() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, SequencesExt
+VARIABLE x
+Init == x = (Append([i \in 1..2 |-> i], Print(3, 3)))[3]
+Next == UNCHANGED x
+Inv ==
+    /\ x = 3
+    /\ Append([i \in 1..2 |-> i], 3)[3] = 3
+    /\ Tail([i \in 1..2 |-> i])[1] = 2
+    /\ (<<0>> \o [i \in 1..2 |-> i])[2] = 1
+    /\ SubSeq([i \in 1..2 |-> i], 1, 2)[2] = 2
+    /\ SortSeq([i \in 1..2 |-> i], <)[1] = 1
+    /\ SelectSeq([i \in 1..2 |-> i], LAMBDA a : a > 0)[1] = 1
+    /\ (IF Len([i \in 1..2 |-> i]) = 2 THEN <<1>> ELSE <<2>>)[1] = 1
+    /\ (IF \A y \in {[i \in 1..2 |-> i]} : Len(y) = 2 THEN <<1>> ELSE <<2>>)[1] = 1
+    /\ Reverse([i \in 1..2 |-> i])[1] = 2
+    /\ Head([i \in 1..2 |-> <<i>>])[1] = 1
+    /\ Append([i \in {2,1} |-> i], 3)[1] = 1
+====
+"#;
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in
+            crate::support::check_modes(tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+        {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(v["prints"], json!(["3  3"]), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// A user operator can pass a lazy function through a formal parameter to Append
+#[test]
+fn a_lazy_sequence_argument_reaches_append_in_a_successor_invariant() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences
+VARIABLE q
+MkSeq(n) == [i \in 1..n |-> i * 10]
+Push(s, v) == Append(s, v)
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' = Push(MkSeq(Len(q) + 1), 0)
+Inv == Len(q) = 0 \/ Push(MkSeq(1), 7)[2] = 7
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if matches!(b, "jit" | "rustc") && code == Some(1) {
+                // the packed sequence can have only the length seen in Init
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                continue;
+            }
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+// the interpreter checks Inv on the initial state. A constant failure during
+// generation precedes the search and cannot carry a trace
+fn initial_invariant_error(at: &str, v: &Value) {
+    assert!(v["stats"].is_null(), "{at}: {v}");
+    if v["cpu_backend"] == "interp" {
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+        assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
+    } else {
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+        assert!(v["trace"].is_null(), "{at}: {v}");
+    }
+}
+
+/// A tuple needs every entry on 1..n, even when the caller reads only the appended value
+#[test]
+fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
+    for f in [
+        r"[i \in 2..3 |-> i]",
+        r"[i \in Nat |-> i]",
+        r"[i \in 1..2 |-> 1 \div (2-i)]",
+        r"[i \in 2..3 |-> 1 \div 0]",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append({f}, 3)[3] = 3\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                if matches!(b, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert!(
+                        v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
+                        "{at}: {v}"
+                    );
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{f} on {at}: {v}");
+                initial_invariant_error(&at, &v);
+            }
+        }
+    }
+}
+
+/// TLC can evaluate a rejected function again to render the sequence error
+#[test]
+fn a_sequence_error_must_not_report_partial_prints() {
+    for (domain, expected) in [("1..2", 0), ("{1,3}", 1)] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append([i \\in {domain} |-> Print(i, i)], 3)[1] = 1\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                assert_eq!(code, Some(expected), "{at}: {v}");
+                assert!(
+                    v["trace"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                if expected == 0 {
+                    assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                    assert_eq!(v["prints"], json!(["1  1", "2  2"]), "{at}: {v}");
+                } else {
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert!(v["stats"].is_null(), "{at}: {v}");
+                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC can apply a picked lambda at one key but cannot enumerate its mixed domain
+#[test]
+fn listing_a_picked_lambda_requires_a_sortable_domain() {
+    let picked = r#"([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]"#;
+    let bag = r#"([a |-> [y \in {1, "a"} |-> 1], b |-> 1])["a"]"#;
+    for inv in [
+        format!(r#"{picked} \in [{{1, "a"}} -> {{0}}]"#),
+        format!(r"{picked} \in [{{1}} -> {{0}}]"),
+        format!("Cardinality(DOMAIN ({picked})) = 2"),
+        format!("IsABag({bag})"),
+        format!("FoldBag(LAMBDA a,b : a + 1, 0, {bag}) = 2"),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, FiniteSets, Bags, BagsExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                // TLC raises 75. A backend that cannot attribute the sort failure must stop
+                if code == Some(75) {
+                    initial_invariant_error(&at, &v);
+                    continue;
+                }
+                assert_eq!(code, Some(1), "{inv} on {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                for field in ["stats", "trace", "violation"] {
+                    assert_eq!(v[field], json!(null), "{at}: {v}");
+                }
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn workers_keep_normalized_literals_inside_deferred_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS m1, m2
+VARIABLES id, step, x
+Init == id \in 1..64 /\ step = 0 /\ x = {}
+Next ==
+  \/ step = 0 /\ \E S \in {{SUBSET Nat, m1, m2}} :
+        Cardinality(S) = 3 /\ x' = ((UNION (SUBSET {m2})) \ S) /\ step' = 1 /\ id' = id
+  \/ step = 1 /\ ~(m2 \in x) /\ x' = {} /\ step' = 2 /\ id' = id
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n",
+    );
+    for threads in ["1", "4"] {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            threads,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{threads}: {v}");
+        assert_eq!(counts(&v), (192, 192, 3));
+    }
+}
+
+/// TLC evaluates only the selected key after the sibling update
+#[test]
+fn projected_function_survives_calls_and_except() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in [0, 1] {
+        let defs = format!(
+            r"Pass(x) == x
+Wrap(x) == LET r == [keep |-> x, n |-> 0] IN [r EXCEPT !.n = @ + 1].keep
+Inv == Wrap(Pass([i \in 0..1 |-> v \div (1 - i)]))[{key}] = v"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, report) = check(
+                dir.path(),
+                "Project",
+                "v = 1",
+                "UNCHANGED v",
+                &defs,
+                backend,
+            );
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{backend} {key}: {report}");
+                assert_eq!(report["result"], "stopped");
+                assert_eq!(report["error"]["kind"], "generation");
+                assert!(report["stats"].is_null() && report["trace"].is_null());
+            } else if key == 0 {
+                assert_eq!(code, Some(0), "{backend}: {report}");
+                assert_eq!(counts(&report), (1, 2, 1));
+            } else {
+                assert_eq!(code, Some(75), "{backend}: {report}");
+                assert_eq!(report["error"]["kind"], "evaluation");
+                assert_eq!(report["trace"][0]["vars"], json!({"v": 1}));
+            }
+        }
+    }
 }

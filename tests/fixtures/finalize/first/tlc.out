@@ -1,0 +1,10 @@
+Starting... (DATE)
+Computing initial states...
+"alias"  0
+Error: Invariant Inv is violated by the initial state:
+/\ z = 0
+/\ a = 99
+/\ b = 0
+
+<<"post", 1, 1, 1, 1>>
+Finished in 00s at (DATE)

@@ -15,7 +15,7 @@ pub fn power(base: i64, exponent: i64) -> R<i64> {
     if base == 0 && exponent == 0 {
         return Err(Fault::Arithmetic(
             ArithmeticFault::InvalidPower,
-            "0^0 is undefined.".into(),
+            crate::error::ZERO_POWER_ZERO.into(),
         ));
     }
     u32::try_from(exponent)
@@ -41,7 +41,7 @@ impl Division {
         match self {
             Self::Quotient if y == 0 => Err(Fault::Arithmetic(
                 ArithmeticFault::DivisionByZero,
-                "The second argument of \\div is 0.".into(),
+                crate::error::DIVISION_BY_ZERO.into(),
             )),
             Self::Quotient => {
                 let overflow = || Fault::integer_overflow(&format!("{x} \\div {y}"));
@@ -51,7 +51,7 @@ impl Division {
             Self::Modulo if y <= 0 => Err(Fault::Arithmetic(
                 ArithmeticFault::InvalidModulo,
                 format!(
-                    "The second argument of % should be a positive number, but instead it is: {y}"
+                    "The second argument of % should be a positive number, but instead it is:\n{y}"
                 ),
             )),
             Self::Modulo => Ok(x.rem_euclid(y)),

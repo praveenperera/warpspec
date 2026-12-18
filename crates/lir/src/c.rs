@@ -24,6 +24,8 @@ use crate::ir::{
     Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
     Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
 };
+use crate::traced::TraceWalk;
+use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
 
 type R<T> = Result<T, String>;
 
@@ -187,25 +189,13 @@ impl Cxx {
 /// dialects hold the IR's 128-bit integers: CUDA C++ as `__int128` (NVRTC on Windows, which
 /// cannot compile it, refuses such a model itself in warpspec_cuda), MSL as its prelude's
 /// two-word structs
-pub fn emit(m: &Module, d: Dialect) -> Result<String, Blocker> {
+pub fn emit<P: Purpose>(m: &GpuModule<P>, d: Dialect) -> Result<String, Blocker> {
     let cxx = match d {
         Dialect::Msl => Cxx::Msl,
         Dialect::Cuda => Cxx::Cuda,
     };
-    emit_text(m, cxx).map_err(|why| Blocker::construct(d.backend(), why))
+    emit_text(m.module(), cxx).map_err(|why| Blocker::construct(d.backend(), why))
 }
-
-/// The model's functions only the CPU runner calls, for its traces, its replay of Init, its
-/// liveness pass under a VIEW and the second hash `--fp128` keys on, left out of the kernels
-const CPU_TRACE_FNS: &[&str] = &[
-    "fingerprint_hi",
-    "fmix_hi",
-    "fault",
-    "live_step_fault",
-    "live_init",
-    "live_atom_fault",
-    "live_tableau",
-];
 
 fn collect_calls_block<'a>(b: &'a Block, out: &mut Vec<&'a str>) {
     fn in_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
@@ -220,11 +210,11 @@ fn collect_calls_block<'a>(b: &'a Block, out: &mut Vec<&'a str>) {
                 }
             }
             ExprKind::Block { body, .. } => collect_calls_block(body, out),
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| in_expr(x, out)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => in_expr(x, out),
+            | ExprKind::Fill(x) => in_expr(x, out),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 in_expr(a, out);
                 in_expr(b, out);
@@ -313,7 +303,7 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
     let mut reachable: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut stack: Vec<&Func> = m
         .all_funcs()
-        .filter(|f| !CPU_TRACE_FNS.contains(&f.name.as_str()))
+        .filter(|f| !CPU_ONLY_FNS.contains(&f.name.as_str()))
         .collect();
     for f in &stack {
         reachable.insert(f.name.as_str());
@@ -379,6 +369,14 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
         "template <typename S> {f} {u32_} successors({t}const State& s, {t}S& sink) {{ return m_successors(s, sink); }}"
     )
     .unwrap();
+    // the counterexample kernels' walk, which their functors' trace_* methods take events of
+    if m.func(TraceWalk::Full.name()).is_some() {
+        writeln!(
+            out,
+            "template <typename S> {f} {u32_} traced_successors({t}const State& s, {t}S& sink) {{ return m_traced_successors(s, sink); }}"
+        )
+        .unwrap();
+    }
     writeln!(
         out,
         "{f} {u32_} invariants_hold({t}const State& s) {{ return m_invariants_hold(s); }}"
@@ -1299,6 +1297,16 @@ impl<'a> FnEmitter<'a> {
                     SinkCall::Overflow => format!("{SINK}.overflow()"),
                     SinkCall::Emit(x) => format!("{SINK}.emit({})", self.expr(x)?),
                     SinkCall::Pruned(x) => format!("{SINK}.pruned({})", self.expr(x)?),
+                    // these kernels always check pruned successors
+                    SinkCall::ChecksPruned => "true".to_string(),
+                    SinkCall::Trace(ev) => {
+                        let xs = ev
+                            .operands()
+                            .into_iter()
+                            .map(|x| self.expr(x))
+                            .collect::<R<Vec<_>>>()?;
+                        format!("{SINK}.{}({})", ev.name(), xs.join(", "))
+                    }
                 }
             }
             ExprKind::Select(c, x, y) => {

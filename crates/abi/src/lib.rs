@@ -9,17 +9,20 @@
 
 #![no_std]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "wire"))]
 extern crate std;
 
 pub mod check_order;
 pub mod codegen;
 pub mod effect_gate;
 pub mod fault;
+pub mod finalization;
 pub mod hash;
 pub mod packed;
 pub mod stop;
 pub mod trace_recovery;
+#[cfg(feature = "wire")]
+pub mod wire;
 
 pub use check_order::{InitPropCheck, check_init_props};
 pub use effect_gate::{
@@ -30,7 +33,7 @@ pub use effect_gate::{
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
     FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK,
-    FaultCause, FaultKind, FaultStage, RaisedKind,
+    FaultCause, FaultKind, FaultStage, RaisedKind, ViolationKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
@@ -63,7 +66,7 @@ pub use trace_recovery::{
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).
-pub const ABI_VERSION: u32 = 19;
+pub const ABI_VERSION: u32 = 20;
 
 /// Oldest C model ABI table version the host runner still loads.
 pub const MIN_ABI_VERSION: u32 = 1;
@@ -261,6 +264,14 @@ mod tests {
     }
 
     #[test]
+    fn violation_wire_names_round_trip() {
+        for kind in ViolationKind::ALL {
+            assert_eq!(ViolationKind::from_wire(kind.as_wire()), Some(kind));
+        }
+        assert_eq!(ViolationKind::from_wire(""), None);
+    }
+
+    #[test]
     fn site_sentinels_and_stop_wire_tags_round_trip() {
         assert_eq!(classify_site(0), SiteRef::EvalError);
         assert_eq!(classify_site(1), SiteRef::Table(1));
@@ -302,6 +313,7 @@ mod tests {
             StopReason::NeedSkipLiveness,
             StopReason::Unsettled,
             StopReason::TraceRecovery,
+            StopReason::Unsupported,
             StopReason::RunnerError,
         ] {
             assert_eq!(StopReason::from_wire(reason.as_wire()), Some(reason));

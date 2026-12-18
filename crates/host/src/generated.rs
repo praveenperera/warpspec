@@ -459,14 +459,12 @@ impl Fault {
 
     /// The trace's `violation.kind` for a successor that failed this way; every raised error
     /// also carries its explicit `raised` class (`Raised::name`)
-    pub fn kind(self) -> &'static str {
+    pub fn kind(self) -> warpspec_abi::wire::ViolationKind {
+        use warpspec_abi::wire::ViolationKind;
         match self {
-            Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.violation_kind(),
-            Self::Eval => warpspec_abi::FaultCause::EvalError.violation_kind(),
-            Self::Module => warpspec_abi::FaultCause::ModuleError.violation_kind(),
-            Self::Undefined => warpspec_abi::FaultCause::UndefinedIdent.violation_kind(),
-            Self::Unknown => warpspec_abi::FaultCause::UnknownError.violation_kind(),
-            Self::Assert => warpspec_abi::FaultCause::AssertFalse.violation_kind(),
+            Self::Overflow => ViolationKind::Encoding,
+            Self::Eval | Self::Module | Self::Undefined | Self::Unknown => ViolationKind::Evaluation,
+            Self::Assert => ViolationKind::Assert,
         }
     }
 }
@@ -533,17 +531,13 @@ pub struct Failed {
 impl Failed {
     /// The trace's `violation` for this failure, with no action named
     pub fn violation(self) -> Value {
-        let mut v = serde_json::json!({ "kind": self.fault.kind(), "name": Value::Null });
-        if let Some(r) = Raised::of(Some(self.fault)) {
-            v["raised"] = r.name().into();
-            v["stage"] = self.stage.as_str().into();
-        } else if self.stage.is_pruning() {
-            v["stage"] = self.stage.as_str().into();
-        }
-        if let Some(s) = self.site {
-            v["site"] = s.into();
-        }
-        v
+        serde_json::to_value(self.detail()).expect("serializable successor fault")
+    }
+
+    pub(crate) fn detail(self) -> warpspec_abi::wire::ViolationDetail {
+        let raised = Raised::of(Some(self.fault)).map(Raised::kind);
+        let stage = (raised.is_some() || self.stage.is_pruning()).then(|| warpspec_abi::FaultStage::of_code(self.stage.flag()));
+        warpspec_abi::wire::ViolationDetail { kind: self.fault.kind(), name: None, site: self.site, raised, stage }
     }
 }
 
@@ -831,6 +825,10 @@ pub struct InternHooks {
     pub export: fn() -> Vec<u8>,
     /// Restores a snapshot, which fails once the model has used its arena
     pub install: fn(&[u8]) -> Result<(), String>,
+    /// Why an operation the model asked of its arena got neither a value nor TLC's error.
+    /// The compiled code sees only that the operation failed and raises it as an error, so
+    /// a run that met one has no verdict of its own
+    pub unanswered: fn() -> Option<String>,
 }
 
 /// The code a model runs, as a checkpoint identifies it
@@ -1810,7 +1808,7 @@ pub(crate) fn traced<P: Spec>(
                 stop.cutoff = None;
                 // totals the diagnostics took at the stop came before the replay kept its states
                 if let Some(summary) = stop.summary.as_mut()
-                    && summary.get("stopped_bfs").is_some()
+                    && matches!(warpspec_abi::wire::cutoff(summary), Ok(Some(Ok(_))))
                     && let Some(placed) = crate::progress::last_level()
                 {
                     summary["stopped_bfs"] = placed;
@@ -1993,12 +1991,20 @@ macro_rules! dense_key_bits_of {
 macro_rules! intern_of {
     ($name:ident) => {{
         #[allow(dead_code)]
-        const INTERN_HOOKS: Option<(fn() -> Vec<u8>, fn(&[u8]) -> Result<(), String>)> = None;
+        const INTERN_HOOKS: Option<(
+            fn() -> Vec<u8>,
+            fn(&[u8]) -> Result<(), String>,
+            fn() -> Option<String>,
+        )> = None;
         {
             #[allow(unused_imports)]
             use $name::*;
             match INTERN_HOOKS {
-                Some((export, install)) => Some($crate::generated::InternHooks { export, install }),
+                Some((export, install, unanswered)) => Some($crate::generated::InternHooks {
+                    export,
+                    install,
+                    unanswered,
+                }),
                 None => None,
             }
         }
@@ -2536,9 +2542,42 @@ impl GenArgs {
     }
 }
 
+/// A driver's result, which a run whose arena left an operation unanswered gives up
+pub trait Answer {
+    /// The result of a run that met an operation its arena could neither answer nor raise
+    /// as TLC's error, `why`
+    fn unanswered(self, why: String) -> Self;
+}
+
+impl<T> Answer for Result<T> {
+    fn unanswered(self, why: String) -> Self {
+        // whatever the run found came after an operation whose failure the compiled code
+        // raised as an error TLC may not raise, so none of it is TLC's answer
+        Err(Report::new(crate::HostStop::unsettled(format!(
+            "the compiled model cannot settle TLC's answer: {why}"
+        ))))
+    }
+}
+
+/// `f`, given up once it ends if the model's arena left an operation unanswered
+/// ([`InternHooks::unanswered`])
+struct Settled<F>(F);
+
+impl<F: WithModel<Out: Answer>> WithModel for Settled<F> {
+    type Out = F::Out;
+
+    fn run<P: Spec>(self) -> F::Out {
+        let out = self.0.run::<P>();
+        match P::meta().intern.and_then(|intern| (intern.unanswered)()) {
+            Some(why) => out.unanswered(why),
+            None => out,
+        }
+    }
+}
+
 /// Runs `f` with the model `args` names, installing the model library first when it names
 /// one (`model_abi`)
-pub fn with_spec<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::Out> {
+pub fn with_spec<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
     #[cfg(feature = "dynamic")]
     if let Source::Library(path) = args.source() {
         crate::model_abi::load(path)?;
@@ -2549,10 +2588,11 @@ pub fn with_spec<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::O
 
 /// Runs `f` with the model `args` names on 64-bit fingerprints only, without compiling `f` for
 /// [`Wide`] (used by drivers like simulation and trace conformance that refuse `--fp128`)
-pub fn with_spec_64<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::Out> {
+pub fn with_spec_64<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
     if args.fp128 {
         return Err(fp128_refused("this command"));
     }
+    let f = Settled(f);
     #[cfg(feature = "dynamic")]
     if let Source::Library(path) = args.source() {
         crate::model_abi::load(path)?;
@@ -2582,7 +2622,8 @@ impl<F: WithModel> WithModel for Widened<F> {
 
 /// Runs `f` with the model `args` names: one `M` compiles in, or the installed model library
 /// at its width, keyed on 128-bit fingerprints under `--fp128`
-pub(crate) fn with_installed<M: Registry, F: WithModel>(args: &GenArgs, f: F) -> Result<F::Out> {
+pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
+    let f = Settled(f);
     match args.source() {
         Source::Compiled(m) if args.fp128 => M::with(m, Widened(f)),
         Source::Compiled(m) => M::with(m, f),
@@ -3680,7 +3721,7 @@ fn cpu_compact_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, slots: u64, n
 
     let secs = start.elapsed().as_secs_f64();
     let g = v.g;
-    let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(), "bytes_per_state": g.bytes() as f64 / tot.distinct.max(1) as f64, "load": tot.distinct as f64 / (g.nb * g.per as u64) as f64}}));
+    let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": warpspec_abi::wire::CompactStats { buckets: g.nb, entry_bits: g.wbits.into(), per_bucket: g.per.into(), bytes: g.bytes(), bytes_per_state: Some(g.bytes() as f64 / tot.distinct.max(1) as f64), load: Some(tot.distinct as f64 / (g.nb * g.per as u64) as f64) }}));
     Ok(checkpoint::reported(ck, out, paused))
 }
 
@@ -4699,14 +4740,12 @@ fn pow2(n: u64) -> String {
 }
 
 pub(crate) fn summary<P: Spec>(mode: &str, t: &Totals, secs: f64, extra: Value) -> Value {
-    json!({
-        "spec": P::meta().name, "mode": mode, "generated_model": true, "state_bytes": P::W * 8,
-        "init": t.init, "init_generated": P::meta().init_generated, "distinct": t.distinct,
-        "generated_all": t.gen_all, "generated_in_model": t.gen_in,
-        "depth": t.depth, "widest_level": t.widest, "seconds": secs,
-        "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
-        "extra": extra,
-    })
+    warpspec_abi::wire::RunnerTotals {
+        init: t.init, init_generated: P::meta().init_generated, distinct: t.distinct,
+        generated_all: t.gen_all, generated_in_model: Some(t.gen_in), depth: t.depth,
+        widest_level: Some(t.widest), seconds: secs, queue: None, dfid: None,
+        distinct_per_s: Some(t.distinct as f64 / secs.max(1e-9)), generated_per_s: Some(t.gen_all as f64 / secs.max(1e-9)),
+    }.record(P::meta().name, mode, P::W * 8, extra)
 }
 
 /// The per-level table `--compact` gets without `--slots`
@@ -4717,7 +4756,7 @@ pub const LEVEL_SLOTS: u64 = 1 << 27;
 /// which is sound only while one fingerprint means one state
 fn compact_view<P: Spec>(compact: Option<u64>) -> Result<()> {
     if compact.is_some() && P::meta().view {
-        bail!("--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not");
+        return Err(crate::HostStop::unsupported("--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not").into());
     }
 
     Ok(())
@@ -4784,13 +4823,13 @@ impl WithModel for CpuBfs<'_> {
         if compact.is_some()
             && let Some(why) = in_order::<P>(threads)
         {
-            bail!("{why}, which --compact and --spill check out of TLC's order; run without them");
+            return Err(crate::HostStop::unsupported(format!("{why}, which --compact and --spill check out of TLC's order; run without them")).into());
         }
         if compact.is_some()
             && spill.spill.is_some()
             && let Some(why) = spill_order::<P>(threads)
         {
-            bail!("{why}; run without --spill");
+            return Err(crate::HostStop::unsupported(format!("{why}; run without --spill")).into());
         }
         // every search here checks Init's states in TLC's order, doing Init's effects as it
         // goes: the plain search as it seeds its table, and the compact set and the spill tier
@@ -5019,46 +5058,30 @@ pub fn unknown_totals(why: &str) -> Value {
 /// verdict. Otherwise the totals are unknown, never the counts the failing level started from
 /// or finished with
 fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live: &dyn Fn() -> Result<crate::liveness::LiveSpill>) -> Result<Value> {
+    use warpspec_abi::wire::PropertyStatus;
     let mut place_args = args.clone();
     place_args.trace.no_trace = true;
     match res {
         Ok(mut out)
-            if out.get("kind").and_then(Value::as_str) == Some("action")
-                && matches!(out.get("status").and_then(Value::as_str), Some("property_violated" | "property_error"))
-                && out.get("stopped_bfs").is_none()
-                && out.get("stopped_bfs_unknown").is_none() =>
+            if PropertyStatus::action(&out).is_some()
+                && matches!(warpspec_abi::wire::cutoff(&out), Ok(None)) =>
         {
             let why = if P::meta().labels_each_copy {
                 let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(&place_args, threads, &crate::explore::DiagArgs::default(), live)));
                 match again.map_err(|e| e.downcast::<Stopped>()) {
-                    Ok(placed)
-                        if placed.get("status") == out.get("status")
-                            && placed.get("kind") == out.get("kind")
-                            && placed.get("property") == out.get("property")
-                            && placed.get("stopped_bfs").is_some() =>
-                    {
-                        out["stopped_bfs"] = placed["stopped_bfs"].clone();
-                        return Ok(out);
+                    Ok(placed) => {
+                        let action = PropertyStatus::action(&placed);
+                        match warpspec_abi::wire::cutoff(&placed).map_err(|why| eyre!(why))? {
+                            Some(Ok(counts)) if action == PropertyStatus::action(&out) => {
+                                out["stopped_bfs"] = serde_json::to_value(counts)?;
+                                return Ok(out);
+                            }
+                            Some(Err(why)) => why.into_string(),
+                            _ if action == PropertyStatus::action(&out) => "the search placing TLC's stop gave no totals at it".to_string(),
+                            _ if PropertyStatus::placed_failure(&placed) => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+                            _ => "the search placing TLC's stop ran to its end".to_string(),
+                        }
                     }
-                    Ok(placed) if placed.get("stopped_bfs_unknown").and_then(Value::as_str).is_some() => {
-                        placed["stopped_bfs_unknown"].as_str().unwrap_or_default().to_string()
-                    }
-                    Ok(placed)
-                        if placed.get("status") == out.get("status")
-                            && placed.get("kind") == out.get("kind")
-                            && placed.get("property") == out.get("property") =>
-                    {
-                        "the search placing TLC's stop gave no totals at it".to_string()
-                    }
-                    Ok(placed)
-                        if matches!(
-                            placed.get("status").and_then(Value::as_str),
-                            Some("property_violated" | "property_error")
-                        ) =>
-                    {
-                        "TLC meets another failure first, which warpspec ranks below this one".to_string()
-                    }
-                    Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
                     Err(Ok(_)) => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
                     Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
                 }
@@ -5085,7 +5108,7 @@ fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live:
                         stop.rebuild = placed.rebuild;
                         return Err(Report::new(stop));
                     }
-                    Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| v.get("stopped_bfs").is_some()) => {
+                    Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| matches!(warpspec_abi::wire::cutoff(v), Ok(Some(Ok(_))))) => {
                         stop.summary = placed.summary;
                         stop.rebuild = placed.rebuild;
                         return Err(Report::new(stop));
@@ -5093,10 +5116,7 @@ fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live:
                     Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),
                     Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
                     Ok(placed)
-                        if matches!(
-                            placed.get("status").and_then(Value::as_str),
-                            Some("property_violated" | "property_error")
-                        ) =>
+                        if PropertyStatus::placed_failure(&placed) =>
                     {
                         "TLC meets another failure first, which warpspec ranks below this one".to_string()
                     }
@@ -5217,7 +5237,7 @@ impl WithModel for CpuContinue<'_> {
         // the search neither stops at `INIT_ERROR` nor tells a view's evaluation error, which TLC
         // stops at even with -continue, from an encoding overflow it notes and passes
         if P::meta().view {
-            bail!("--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops");
+            return Err(crate::HostStop::unsupported("--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops").into());
         }
         let threads = rt_begin::<P>(threads, InitEffects::InOrder)?;
 
@@ -5246,10 +5266,10 @@ impl WithModel for CpuDfid<'_> {
         // picks which state stands for each view, so its counts and verdict follow no fixed order;
         // the search also never stops at `INIT_ERROR`
         if P::meta().view {
-            bail!("--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes");
+            return Err(crate::HostStop::unsupported("--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes").into());
         }
         if writes_registers::<P>() {
-            bail!("{WRITES_REGISTERS}, which --dfid checks once a state's successors are all found; run without --dfid");
+            return Err(crate::HostStop::unsupported(format!("{WRITES_REGISTERS}, which --dfid checks once a state's successors are all found; run without --dfid")).into());
         }
         rt_begin::<P>(1, InitEffects::InitFirst)?;
 
@@ -5270,7 +5290,7 @@ impl WithModel for Simulate<'_> {
     fn run<P: Spec>(self) -> Result<Value> {
         // the generated Init keeps one state per view, so a walk could not start from the others
         if P::meta().view {
-            bail!("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one");
+            return Err(crate::HostStop::unsupported("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one").into());
         }
 
         // TLC's simulator does Init's own effects before it checks a state, and the
@@ -5374,11 +5394,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
     let mut grow_s = 0.0;
     // the most bytes the packed frontier was seen to take, at the checks between passes
     let mut peak_front = 0u64;
-    let extra = |table: &FpTable<P::Fp>, grows: u32, grow_s: f64, peak_front: u64| {
+    let extra = |table: &FpTable<P::Fp>, grows: u32, grow_s: f64, peak_front: u64, spill| {
         let mut x = json!({"threads": threads, "alloc_s": alloc_s, "inline": inline, "peak_rss": peak_rss()});
         table.describe(&mut x);
         if let Some(a) = auto {
-            x["auto"] = json!({"start_slots": a.start_for(slot_bytes), "grows": grows, "grow_s": grow_s, "ram_budget": a.ram, "spilled": false, "frontier_peak_bytes": peak_front});
+            x["auto"] = serde_json::to_value(warpspec_abi::wire::AutoSizingStats { start_slots: a.start_for(slot_bytes), grows: grows.into(), grow_s, ram_budget: a.ram, spill, frontier_peak_bytes: Some(peak_front) }).expect("serializable sizing");
         }
         x
     };
@@ -5634,10 +5654,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                         let acc = crate::spill::Counts { gen_all: part.gen_all, gen_in: part.gen_in, expand: crate::spill::Faults { err: part.err, inv: part.inv }, ..Default::default() };
                         // a growth checks the waiting states, so none waits here checked
                         let r = crate::spill::Handed::<P> { tot, seed, cur: cur.into_rest(from), next: part.next, pending: part.pending, checked: Vec::new(), acc, deadlock, held: 0 };
-                        let mut x = extra(&table, grows, grow_s, peak_front);
-                        x["auto"]["spilled"] = json!(true);
-                        x["auto"]["spill_depth"] = json!(r.tot.depth);
-                        x["auto"]["spill_states"] = json!(held);
+                        let x = extra(&table, grows, grow_s, peak_front, warpspec_abi::wire::SpillStatus::Spilled { spill_depth: r.tot.depth, spill_states: held });
                         return P::narrow(SpillHandOff { inline, threads, table, handed: r, auto: a, start, extra: x, ck }).unwrap_or_else(|| Err(fp128_refused("the spill tier")));
                     }
                     Room::Grow => {
@@ -6171,7 +6188,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
     }
 
     let secs = start.elapsed().as_secs_f64();
-    let out = summary::<P>("cpu", &tot, secs, extra(&table, grows, grow_s, peak_front));
+    let out = summary::<P>("cpu", &tot, secs, extra(&table, grows, grow_s, peak_front, warpspec_abi::wire::SpillStatus::InMemory));
     Ok(checkpoint::reported(ck, out, paused))
 }
 
@@ -6312,7 +6329,7 @@ pub mod gpu {
     #[allow(clippy::too_many_arguments)]
     fn compact_of<P: Spec>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, cands: u64, levels: bool, nb: u64, deadlock: bool) -> Result<Value> {
         if P::meta().symmetry {
-            bail!("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend");
+            return Err(crate::HostStop::unsupported("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend").into());
         }
         let w = P::W;
         // main's validate has checked nb against cset::MIN_NB..=2^32
@@ -6444,7 +6461,7 @@ pub mod gpu {
         let secs = start.elapsed().as_secs_f64();
         let levels_s = start_levels.elapsed().as_secs_f64();
         let dev = ctx.name()?;
-        Ok(summary::<P>("gpu", &tot, secs, json!({"device": dev, "inline": inline, "level_slots": slots, "frontier": frontier, "candidates": cands, "setup_s": setup_s, "levels_s": levels_s, "levels": per_level, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(), "bytes_per_state": g.bytes() as f64 / tot.distinct.max(1) as f64, "load": tot.distinct as f64 / (g.nb * g.per as u64) as f64}})))
+        Ok(summary::<P>("gpu", &tot, secs, json!({"device": dev, "inline": inline, "level_slots": slots, "frontier": frontier, "candidates": cands, "setup_s": setup_s, "levels_s": levels_s, "levels": per_level, "compact": warpspec_abi::wire::CompactStats { buckets: g.nb, entry_bits: g.wbits.into(), per_bucket: g.per.into(), bytes: g.bytes(), bytes_per_state: Some(g.bytes() as f64 / tot.distinct.max(1) as f64), load: Some(tot.distinct as f64 / (g.nb * g.per as u64) as f64) }})))
     }
 
     fn bfs_of<P: Spec>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, levels: bool, deadlock: bool) -> Result<Value> {
@@ -6545,6 +6562,14 @@ mod tests {
         #![deny(warnings)]
         pub fn drop(_: ()) {}
         crate::models! {}
+    }
+
+    #[test]
+    fn a_completed_recount_has_no_competing_property_failure() {
+        use warpspec_abi::wire::{Property, PropertyStatus};
+        assert!(!PropertyStatus::placed_failure(&PropertyStatus::Ok.record()));
+        let failure = PropertyStatus::PropertyViolated { kind: Property::Action, property: "Step".into() };
+        assert!(PropertyStatus::placed_failure(&failure.record()));
     }
 
     #[test]

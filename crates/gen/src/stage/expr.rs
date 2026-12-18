@@ -70,12 +70,12 @@ pub(crate) enum QuantUse {
 pub struct QuantFaultCode(u64);
 
 impl QuantFaultCode {
-    pub(super) fn encode(index: usize) -> crate::cv::R<Self> {
+    pub(super) fn encode(index: usize) -> crate::univ::R<Self> {
         u64::try_from(index)
             .ok()
             .and_then(|i| i.checked_add(2))
             .map(Self)
-            .ok_or_else(|| crate::cv::Fault::unsupported("too many quantifier checks"))
+            .ok_or_else(|| crate::univ::Fault::unsupported("too many quantifier checks"))
     }
 
     pub(crate) fn get(self) -> u64 {
@@ -235,7 +235,8 @@ pub enum RuntimeOp {
     Gcd(StageExpr, StageExpr),
     Members(StageExpr),
     Elements(StageExpr),
-    ElementAt(StageExpr, usize, StageExpr),
+    /// Element `k` of an `Elements` slice, the failed handle past its end
+    ElementAt(StageExpr, usize),
     EnumIndex {
         table: usize,
         handle: StageExpr,
@@ -246,6 +247,7 @@ pub enum RuntimeOp {
         word: usize,
     },
     MemberCount(StageExpr),
+    /// Member `at` of a `Members` slice, the failed handle past its end
     MemberAt(StageExpr, StageExpr),
     Wide {
         source: StateSource,
@@ -306,14 +308,12 @@ impl RuntimeOp {
         };
         match self {
             Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
-            Self::NextSubset(x, y)
-            | Self::Gcd(x, y)
-            | Self::MemberAt(x, y)
-            | Self::ElementAt(x, _, y) => {
+            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
                 add(x.deps());
                 add(y.deps());
             }
             Self::Elements(x)
+            | Self::ElementAt(x, _)
             | Self::Members(x)
             | Self::EnumIndex { handle: x, .. }
             | Self::SetWord { members: x, .. }
@@ -565,7 +565,7 @@ impl RuntimeOp {
                 "{{ let (mut a, mut b) = (({ni}).abs(), ({di}).abs()); while b != 0 {{ let t = a % b; a = b; b = t; }} a }}"
             ),
             Self::Elements(h) => format!("gm::elems(arena(), {h})"),
-            Self::ElementAt(es, k, fls) => format!("{es}.0.get({k}).copied().unwrap_or({fls})"),
+            Self::ElementAt(es, k) => format!("{es}.0.get({k}).copied().unwrap_or(gm::FAILED)"),
             Self::Members(h) => format!("gm::members(arena(), {h})"),
             Self::EnumIndex { table, handle } => format!(
                 "UH{table}.iter().position(|&x| x == {handle}).map_or(u64::MAX, |i| i as u64)"
@@ -578,7 +578,9 @@ impl RuntimeOp {
                 "{{ let mut w = 0u64; let mut all = true; for &x in {members}.0 {{ match UH{table}.iter().position(|&y| y == x) {{ None => all = false, Some(i) if i / 64 == {word} => w |= 1u64 << (i % 64), _ => () }} }} (w, all) }}"
             ),
             Self::MemberCount(ms) => format!("{ms}.0.len() as u64"),
-            Self::MemberAt(ms, at) => format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
+            Self::MemberAt(ms, at) => {
+                format!("{ms}.0.get({at} as usize).copied().unwrap_or(gm::FAILED)")
+            }
             Self::JavaNot(ns) => format!(
                 "{{ let x = ({ns}) as i32; (!x & (i32::MAX >> ((x.leading_zeros() as i32 - 1) & 31))) as i64 }}"
             ),
@@ -639,7 +641,11 @@ impl RuntimeOp {
                                 format!("{i} => gm::rec_of(arena(), &[{}]), ", pairs(xs))
                             })
                             .collect();
-                        let call = format!("match {code} {{ {cases}_ => (0u32, false) }}");
+                        // a failed operation leaves FALSE, as `gm` does, which every value of
+                        // another kind clashes with, so a comparison on it is TLC's error
+                        let call = format!(
+                            "match {code} {{ {cases}_ => (gm::boolean(arena(), false), false) }}"
+                        );
                         return match g {
                             None => call,
                             Some(g) => format!(
@@ -761,7 +767,7 @@ impl RuntimeOp {
                     Fold::Choose => (
                         "u32::MAX",
                         format!("if {value} {{ acc = {elem}; break; }}"),
-                        "if acc == u32::MAX { (0u32, false) } else { (acc, true) }",
+                        "if acc == u32::MAX { (gm::boolean(arena(), false), false) } else { (acc, true) }",
                     ),
                     Fold::Filter => (
                         "Vec::new()",
@@ -814,14 +820,12 @@ impl RuntimeOp {
         let rename = |x: &mut StageExpr| *x = x.rename(f);
         match &mut op {
             Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
-            Self::NextSubset(x, y)
-            | Self::Gcd(x, y)
-            | Self::MemberAt(x, y)
-            | Self::ElementAt(x, _, y) => {
+            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
                 rename(x);
                 rename(y);
             }
             Self::Elements(x)
+            | Self::ElementAt(x, _)
             | Self::Members(x)
             | Self::EnumIndex { handle: x, .. }
             | Self::SetWord { members: x, .. }
@@ -1194,24 +1198,22 @@ mod tests {
         }
     }
     use crate::stage::Root;
-    use crate::stage::temp;
 
     #[test]
     fn renamed_arena_operands_keep_their_types() {
         use warpspec_lir::ir::ArenaFn;
         let a = Temp(4);
         let b = Temp(7);
-        let e = StageExpr::runtime(RuntimeOp::Call {
-            op: ArenaFn::Eq,
-            args: vec![Root::from(a).field(0).into(), StageExpr::temp(b)],
-            guard: Some(Root::from(a).field(1).into()),
-        });
-        let renamed = e.renamed(|t| (t == a).then_some(Temp(1)));
+        let eq = |x: Temp| {
+            StageExpr::runtime(RuntimeOp::Call {
+                op: ArenaFn::Eq,
+                args: vec![Root::from(x).field(0).into(), StageExpr::temp(b)],
+                guard: Some(Root::from(x).field(1).into()),
+            })
+        };
+        let renamed = eq(a).renamed(|t| (t == a).then_some(Temp(1)));
         assert_eq!(renamed.deps(), [Temp(1), b]);
-        assert_eq!(
-            temp::spell(&renamed.to_string()),
-            "if v1.1 { gm::eq(arena(), v1.0, v7) } else { (false, true) }"
-        );
+        assert_eq!(renamed, eq(Temp(1)));
         let ExprKind::Runtime(op, _) = renamed.kind() else {
             panic!()
         };
@@ -1231,7 +1233,9 @@ mod tests {
         assert_eq!(e.deps(), [a, b]);
         let r = e.renamed(|t| (t == a).then_some(Temp(1)));
         assert_eq!(r.deps(), [Temp(1), b]);
-        assert_eq!(temp::spell(&r.to_string()), "[v1, v12[0 as usize], v1]");
+        let one = Temp(1);
+        let want = Root::array(vec![one.into(), Root::from(b).index(0), one.into()]);
+        assert_eq!(r, StageExpr::from(want));
     }
 
     #[test]

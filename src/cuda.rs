@@ -108,6 +108,7 @@ impl Found {
             Settles::Proven => None,
             Settles::Ordered | Settles::Trace => Some(Stop {
                 kind: stop.kind,
+                disposition: stop.disposition,
                 message: format!(
                     "the {} search needs the CPU runner to confirm TLC's first failure or recover its trace, but the runner stopped before it did: {}",
                     self.gpu.name(),
@@ -117,6 +118,7 @@ impl Found {
             }),
             Settles::Incomplete => Some(Stop {
                 kind: stop.kind,
+                disposition: stop.disposition,
                 message: format!(
                     "the {} search's last level overflowed its table or buffers beside a failure, leaving some successors unchecked, and the CPU runner, which settles the level in TLC's order, stopped before it did: {}",
                     self.gpu.name(),
@@ -669,6 +671,7 @@ fn compile_ptx(
             .spawn_scoped(s, || {
                 let src = warpspec_lir::wire::read_gpu(rs)
                     .map_err(|e| CompileError::Direct(Blocker::construct("PTX", e)))?;
+                let src = warpspec_lir::GpuModule::try_from(src).map_err(CompileError::Direct)?;
                 let kernels = warpspec_cuda::compile_direct_program(
                     model,
                     &src,
@@ -1250,16 +1253,9 @@ impl Ran {
             };
         }
         let t = s.totals;
-        let secs = s.seconds.max(1e-9);
-        let summary = json!({
-            "spec": meta.name, "mode": "gpu", "generated_model": true,
-            "state_bytes": meta.words * 8, "init": t.init,
-            "init_generated": meta.init_generated, "distinct": t.distinct,
-            "generated_all": t.gen_all, "generated_in_model": t.gen_in,
-            "depth": t.depth, "widest_level": t.widest, "seconds": s.seconds,
-            "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
-            "extra": extra,
-        });
+        let summary =
+            t.wire(meta.init_generated, s.seconds)
+                .record(&meta.name, "gpu", meta.words * 8, extra);
         Self {
             success: true,
             stdout: summary.to_string(),
@@ -2055,8 +2051,9 @@ mod tests {
     /// is no cache hit, and its build time counts both
     #[test]
     fn the_cache_hit_and_build_time_cover_the_liveness_kernels() {
-        let src = warpspec_gen::fixtures::module("live_weak");
-        let low = warpspec_lir::lower_module(src.clone(), "live_weak", warpspec_lir::Dialect::Cuda)
+        let verified = warpspec_gen::fixtures::module("live_weak");
+        let src = warpspec_lir::GpuModule::try_from(verified.clone()).expect("a GPU module");
+        let low = warpspec_lir::lower_module(verified, "live_weak", warpspec_lir::Dialect::Cuda)
             .expect("the lowering");
         let model = Model {
             meta: low.meta,

@@ -1,4 +1,4 @@
-//! Rust source emitter from [`crate::ir::Module`], mirroring [`crate::c`].
+//! Rust source emitter from a verified [`crate::ir::Module`], mirroring [`crate::c`].
 //!
 //! Emits clean, warning-free Rust (`rustc --edition 2024 -D warnings`) whose integer
 //! operations always use explicit wrapping methods (`wrapping_add`, `wrapping_sub`,
@@ -20,8 +20,18 @@ use crate::build::{
 use crate::gpu::Blocker;
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
-    Live, Liveness, Local, Module, Pass, Place, PrunedTrace, SinkCall, Stmt, Ty, UnOp, VisitOp,
+    Live, Liveness, Local, Module, Pass, Place, PrunedTrace, SinkCall, SinkProtocol, Stmt, Ty,
+    UnOp, VisitOp,
 };
+use crate::verify::{Purpose, Verified};
+
+#[cfg(feature = "runner")]
+mod decode;
+#[cfg(feature = "runner")]
+mod runner;
+
+#[cfg(feature = "runner")]
+pub use runner::{RunnerSource, emit_runner};
 
 type R<T> = Result<T, String>;
 
@@ -47,10 +57,9 @@ pub struct RustOptions {
     /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
     /// `Some(Err(..))` unless disabled.
     pub emit_pruned_trace: bool,
-    /// Allow emitting a model whose `meta.pruned_checks` is true while `meta.pruned_lowered`
-    /// is false (i.e. pruned-state checks were skipped during lowering). Defaults to `false` so
-    /// a pruned-state invariant failure can never silently become a pass.
-    pub allow_skipped_pruned_checks: bool,
+    /// With `emit_pruned_trace`, return the pruned trace decoders apart, in
+    /// [`EmittedRust::pruned_trace`], for a caller that writes the `trace` module around them
+    pub detach_pruned_trace: bool,
     /// Allow emitting a module carrying `Module::intern` seed/lazy/permutation data without
     /// serializing that arena initializer. Defaults to `false` so interned arena data is never
     /// silently dropped.
@@ -74,7 +83,7 @@ impl Default for RustOptions {
             emit_sink_trait: true,
             emit_live_module: true,
             emit_pruned_trace: true,
-            allow_skipped_pruned_checks: false,
+            detach_pruned_trace: false,
             allow_omitted_intern: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
@@ -88,6 +97,8 @@ impl Default for RustOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmittedFeatures {
     pub uses_sink: bool,
+    /// Whether a function takes a trace walk's sink, the emitted `TraceSink`
+    pub uses_trace_sink: bool,
     pub uses_live: bool,
     pub uses_pruned_trace: bool,
     pub host_fns: BTreeSet<HostFn>,
@@ -101,16 +112,32 @@ pub struct EmittedFeatures {
 pub struct EmittedRust {
     pub code: String,
     pub features: EmittedFeatures,
+    /// The pruned trace decoders, when [`RustOptions::detach_pruned_trace`] asked for them apart
+    pub pruned_trace: Option<PrunedDecoders>,
 }
 
-/// Emits `m` as standalone Rust source with default [`RustOptions`].
-pub fn emit_rust(m: &Module) -> Result<String, Blocker> {
+/// A model's pruned-state trace decoders written apart from the `trace` module: functions
+/// `pruned_var` and `init_pruned_var` and the helpers they call, which name `Kind` and `Visit`
+/// and the model's items as the module around them brings them into scope
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrunedDecoders {
+    pub code: String,
+    /// Whether a decoder visits an interned value by its handle (`Visit::handle`)
+    pub uses_handle: bool,
+}
+
+/// Emits `m` as standalone Rust source with default [`RustOptions`]: its trace walks too. A
+/// verdict module that checks pruned states comes lowered with those checks; a probe may not
+pub fn emit_rust<P: Purpose>(m: &Verified<P>) -> Result<String, Blocker> {
     emit_rust_with(m, &RustOptions::default()).map(|emitted| emitted.code)
 }
 
 /// Emits `m` as Rust source under `opts`, returning both the source and typed [`EmittedFeatures`].
-pub fn emit_rust_with(m: &Module, opts: &RustOptions) -> Result<EmittedRust, Blocker> {
-    emit_module(m, opts).map_err(|why| Blocker::construct("Rust", why))
+pub fn emit_rust_with<P: Purpose>(
+    m: &Verified<P>,
+    opts: &RustOptions,
+) -> Result<EmittedRust, Blocker> {
+    emit_module(m.module(), opts).map_err(|why| Blocker::construct("Rust", why))
 }
 
 /// Formats a Rust string literal safely (escaping quotes, backslashes, and control characters).
@@ -144,12 +171,6 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         return Err(format!("invalid visit_module path `{vm}`"));
     }
 
-    if m.meta.pruned_checks && !m.meta.pruned_lowered && !opts.allow_skipped_pruned_checks {
-        return Err(
-            "model has pruned-state checks that were not lowered (retain discarded-state checks or set allow_skipped_pruned_checks=true for non-verdict emission)"
-                .into(),
-        );
-    }
     if m.intern.is_some() && !opts.allow_omitted_intern {
         return Err(
             "module carries interned arena seed data (Module::intern) which rust_emit does not serialize (set allow_omitted_intern=true only when supplying an external gm module)"
@@ -319,13 +340,16 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         }
     }
 
-    // Emit top-level functions.
+    let inline = inline_policy(m);
+    // Emit top-level functions; a trace walk takes the trace's sink, not the search's
     let mut fns_out = String::new();
     let mut sink_state_words: Option<u64> = None;
     for f in &m.funcs {
-        if f.sink {
+        let trace_sink = f.sink && crate::verify::sink_protocol(&f.name) == SinkProtocol::Trace;
+        if f.sink && !trace_sink {
             features.uses_sink = true;
         }
+        features.uses_trace_sink |= trace_sink;
         if sink_state_words.is_none() {
             sink_state_words = find_sink_emit_words(&f.body);
         }
@@ -340,6 +364,8 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             opts,
             &mut features,
         )?;
+        fe.trace_sink = trace_sink;
+        fe.inline = inline[f.name.as_str()];
         fe.emit(&mut fns_out)
             .map_err(|e| format!("{}: {e}", f.name))?;
         fns_out.push('\n');
@@ -359,6 +385,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                     m.meta.words > 0,
                     m.meta.view,
                     &reserved_globals,
+                    &inline,
                     opts,
                     &mut features,
                     &mut live_out,
@@ -374,6 +401,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
 
     // Emit pruned-state trace decoders if present and enabled; refuse silently dropping errors.
     let mut trace_out = String::new();
+    let mut detached = None;
     if opts.emit_pruned_trace
         && let Some(pt_res) = &m.pruned_trace
     {
@@ -381,15 +409,19 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             Ok(pt) => {
                 features.uses_pruned_trace = true;
                 features.widest_int = features.widest_int.max(widest_int_in_funcs(&pt.funcs));
-                emit_pruned_trace_module(
+                let decoders = pruned_decoders(
                     pt,
                     &top_fn_passes,
                     &const_names,
                     &reserved_globals,
                     opts,
                     &mut features,
-                    &mut trace_out,
                 )?;
+                if opts.detach_pruned_trace {
+                    detached = Some(decoders);
+                } else {
+                    pruned_trace_module(&decoders, &mut trace_out);
+                }
             }
             Err(why) => {
                 return Err(format!(
@@ -427,7 +459,8 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     if let Some(w) = state_words
-        && (opts.emit_meta_consts || (opts.emit_sink_trait && features.uses_sink))
+        && (opts.emit_meta_consts
+            || (opts.emit_sink_trait && (features.uses_sink || features.uses_trace_sink)))
     {
         writeln!(out, "pub type State = [u64; {w}];").unwrap();
     }
@@ -440,9 +473,17 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             "\npub trait Sink {\n    const PRUNED: bool = true;\n    fn generated(&mut self);\n    fn emit(&mut self, s: &State);\n    fn overflow(&mut self);\n    fn pruned(&mut self, code: u32);\n}\n\n",
         );
     }
+    if opts.emit_sink_trait && features.uses_trace_sink {
+        if state_words.is_none() {
+            return Err("a trace walk takes a sink, but no State width is defined".into());
+        }
+        out.push_str(
+            "\npub trait TraceSink {\n    fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;\n    fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;\n    fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;\n}\n\n",
+        );
+    }
 
     if opts.emit_meta_consts && m.meta.words > 0 {
-        emit_meta_consts(m, &const_names, &mut out)?;
+        emit_meta_consts(m, &const_names, None, &mut out)?;
         out.push('\n');
     }
 
@@ -472,6 +513,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     Ok(EmittedRust {
         code: out,
         features,
+        pruned_trace: detached,
     })
 }
 
@@ -495,11 +537,14 @@ fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
                 in_expr(s, expected)
             }
             ExprKind::Block { body, .. } => check_sink_emit_words(body, expected),
+            ExprKind::Sink(s) => s
+                .operands()
+                .into_iter()
+                .try_for_each(|x| in_expr(x, expected)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Pruned(x)) => in_expr(x, expected),
+            | ExprKind::Fill(x) => in_expr(x, expected),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 in_expr(a, expected)?;
                 in_expr(b, expected)
@@ -615,7 +660,7 @@ fn find_sink_emit_words_stmt(s: &Stmt) -> Option<u64> {
 fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
     match &e.kind {
         ExprKind::Sink(SinkCall::Emit(x)) => x.ty.array().map(|(_, n)| n),
-        ExprKind::Sink(SinkCall::Pruned(x)) => find_sink_emit_words_expr(x),
+        ExprKind::Sink(s) => s.operands().into_iter().find_map(find_sink_emit_words_expr),
         ExprKind::Block { body, .. } => find_sink_emit_words(body),
         ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             find_sink_emit_words_expr(x)
@@ -639,147 +684,288 @@ fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
     }
 }
 
-fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R<()> {
+/// The most initial states `INIT` lists one by one; past this it is written as runs
+const INIT_LISTED: usize = 1 << 16;
+
+/// Extra runner-only metadata slices emitted beside the shared module metadata constants
+#[cfg(feature = "runner")]
+pub(super) struct RunnerMeta<'a> {
+    pub(super) var_names: Vec<&'a str>,
+    pub(super) slot_names: &'a [String],
+}
+
+#[cfg(not(feature = "runner"))]
+pub(super) struct RunnerMeta<'a> {
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+/// `states` as runs `(first, step, n)`, in order: the `n` states from `first` on, each `step`
+/// past the one before it, word by word with wrapping
+fn init_runs(states: &[Vec<u64>]) -> Vec<(&[u64], Vec<u64>, u64)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < states.len() {
+        let first = &states[i];
+        let step: Vec<u64> = match states.get(i + 1) {
+            Some(next) => next
+                .iter()
+                .zip(first)
+                .map(|(b, a)| b.wrapping_sub(*a))
+                .collect(),
+            None => vec![0; first.len()],
+        };
+        let mut n = 1;
+        while let Some(s) = states.get(i + n)
+            && s.iter()
+                .zip(&states[i + n - 1])
+                .zip(&step)
+                .all(|((b, a), d)| b.wrapping_sub(*a) == *d)
+        {
+            n += 1;
+        }
+        runs.push((first.as_slice(), step, n as u64));
+        i += n;
+    }
+    runs
+}
+
+/// `INIT`: Init's states that satisfy the CONSTRAINT, listed, or as runs past [`INIT_LISTED`]
+fn emit_init(m: &Module, out: &mut String) -> R<()> {
+    let w = usize::try_from(m.meta.words).map_err(|_| "meta.words does not fit usize")?;
+    if w == 0 || !m.meta.init.len().is_multiple_of(w) {
+        return Err(format!(
+            "meta.init length {} is not a multiple of meta.words {}",
+            m.meta.init.len(),
+            m.meta.words
+        ));
+    }
+    let words = |s: &[u64]| {
+        s.iter()
+            .map(|x| format!("{x:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let states: Vec<Vec<u64>> = m.meta.init.chunks(w).map(<[u64]>::to_vec).collect();
+    // millions of initial states listed one per line would be too much code to compile, while
+    // the states a product of ranges lists step through its last range a word at a time
+    if states.len() > INIT_LISTED {
+        out.push_str("/// Init's states that satisfy the CONSTRAINT, too many to list: each run `(first, step, n)`\n/// stands for the `n` states `first + i * step`, word by word with wrapping, for `i` in `0..n`\npub const INIT: &[(State, State, u64)] = &[\n");
+        for (first, step, n) in init_runs(&states) {
+            writeln!(out, "    ([{}], [{}], {n}),", words(first), words(&step)).unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "/// Init's states that satisfy the CONSTRAINT\npub const INIT: [State; {}] = [",
+            states.len()
+        )
+        .unwrap();
+        for s in &states {
+            writeln!(out, "    [{}],", words(s)).unwrap();
+        }
+    }
+    out.push_str("];\n");
+    Ok(())
+}
+
+/// Single owner of the metadata constants emitted from `m.meta` for both standalone modules and
+/// runner files, skipping any constant already defined in `existing`
+pub(super) fn emit_meta_consts(
+    m: &Module,
+    existing: &HashSet<&str>,
+    runner: Option<&RunnerMeta<'_>>,
+    out: &mut String,
+) -> R<()> {
     let meta = &m.meta;
     let w = usize::try_from(meta.words).map_err(|_| "meta.words does not fit usize")?;
-    if !existing.contains("W") {
-        writeln!(out, "pub const W: usize = {w}usize;").unwrap();
+    let mut put = |name: &str, doc: &str, ty: &str, val: String| {
+        if !existing.contains(name) {
+            writeln!(out, "/// {doc}\npub const {name}: {ty} = {val};").unwrap();
+        }
+    };
+    let strs = |xs: &mut dyn Iterator<Item = &str>| {
+        format!("&[{}]", xs.map(rust_str_lit).collect::<Vec<_>>().join(", "))
+    };
+    let nums = |xs: &[u32]| {
+        format!(
+            "&[{}]",
+            xs.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+        )
+    };
+    if runner.is_none() {
+        put("W", "State width in 64-bit words", "usize", w.to_string());
+    }
+    put(
+        "INIT_GENERATED",
+        "Init's states as TLC counts them generated, before the CONSTRAINT",
+        "u64",
+        meta.init_generated.to_string(),
+    );
+    put(
+        "CHECK_DEADLOCK",
+        "The cfg's CHECK_DEADLOCK",
+        "bool",
+        meta.check_deadlock.to_string(),
+    );
+    put(
+        "SYMMETRY",
+        "Whether `fingerprint` reduces by the cfg's SYMMETRY",
+        "bool",
+        meta.symmetry.to_string(),
+    );
+    put(
+        "VIEW",
+        "Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several",
+        "bool",
+        meta.view.to_string(),
+    );
+    put(
+        "INIT_ERROR",
+        "Whether TLC stops with an error evaluating the VIEW of the initial state after the last of `INIT`",
+        "bool",
+        meta.view_init_error().to_string(),
+    );
+    put(
+        "INV_EVAL_ERROR",
+        "The flag an invariant code carries when evaluating it raised TLC's error",
+        "u32",
+        meta.inv_eval_error.to_string(),
+    );
+    put(
+        "INV_OVERFLOW",
+        "The flag an invariant code carries when it gave a value outside the encoding",
+        "u32",
+        meta.inv_overflow.to_string(),
+    );
+    put(
+        "INV_ONE_CODE",
+        "Whether `invariants_hold` fails with one code only",
+        "bool",
+        meta.inv_one_code.to_string(),
+    );
+    put(
+        "HAS_PRUNED_CHECKS",
+        "Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks",
+        "bool",
+        meta.pruned_checks.to_string(),
+    );
+    if meta.dense_key_bits != 0 {
+        put(
+            "DENSE_KEY_BITS",
+            "Used bits of the one packed word that is each state's own key",
+            "u32",
+            meta.dense_key_bits.to_string(),
+        );
+    }
+    let (eval, constraint) = match &meta.init_stop {
+        Some(crate::ir::InitStop::Eval(why)) => (why.to_string(), None),
+        Some(crate::ir::InitStop::Constraint(why)) => (String::new(), Some(why.to_string())),
+        Some(crate::ir::InitStop::View) | None => (String::new(), None),
+    };
+    put(
+        "INIT_EVAL_ERROR",
+        "TLC's error the branch of Init after the last of `INIT` raises, or empty where none does",
+        "&str",
+        rust_str_lit(&eval),
+    );
+    if let Some(why) = constraint {
+        put(
+            "INIT_CONSTRAINT_ERROR",
+            "TLC's error evaluating a CONSTRAINT on the initial state after the last of `INIT`",
+            "&str",
+            rust_str_lit(&why),
+        );
+    }
+    put(
+        "INVARIANT_NAMES",
+        "The cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order `invariants_hold` checks them",
+        "&[&str]",
+        strs(&mut meta.invariant_names.iter().map(String::as_str)),
+    );
+    #[cfg(feature = "runner")]
+    if let Some(r) = runner {
+        put(
+            "VAR_NAMES",
+            "The state variables, in the order `trace::var` numbers them",
+            "&[&str]",
+            strs(&mut r.var_names.iter().copied()),
+        );
+        put(
+            "SLOT_NAMES",
+            "The TLC action each slot belongs to, which a counterexample prints as its operator",
+            "&[&str]",
+            strs(&mut r.slot_names.iter().map(String::as_str)),
+        );
+        put(
+            "TLC_ACTION_IDS",
+            "Ordered TLC action index of each slot",
+            "&[u32]",
+            nums(&meta.tlc_action_ids),
+        );
+    }
+    put(
+        "INIT_PRUNED",
+        "Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code each",
+        "&[u32]",
+        nums(&meta.init_pruned),
+    );
+    put(
+        "INIT_AT",
+        "The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry; empty when the places are the states' own indices",
+        "&[u32]",
+        nums(&meta.init_at),
+    );
+    if runner.is_none() {
+        if meta.pruned_property != 0 {
+            put(
+                "PRUNED_PROPERTY",
+                "Pruned-state code flag for a temporal property check",
+                "u32",
+                meta.pruned_property.to_string(),
+            );
+        }
+        if meta.pruned_truncated != 0 {
+            put(
+                "PRUNED_TRUNCATED",
+                "Pruned-state code sentinel when too many pruned failures occurred",
+                "u32",
+                meta.pruned_truncated.to_string(),
+            );
+        }
+    }
+    if meta.runtime || (runner.is_none() && (meta.one_worker || meta.prints)) {
+        put(
+            "RT_ONE_WORKER",
+            "Whether the search runs on one worker, as a model that writes TLC's registers must",
+            "bool",
+            meta.one_worker.to_string(),
+        );
+        put(
+            "RT_PRINTS",
+            "Whether the model prints as it searches, so one worker checks in TLC's order",
+            "bool",
+            meta.prints.to_string(),
+        );
+        if runner.is_some() {
+            let recovery = match &meta.recovery {
+                Some(r) => format!(
+                    "Some(({}, {}, {}))",
+                    r.seeds,
+                    r.init_reads,
+                    nums(&r.through)
+                ),
+                None => "None".into(),
+            };
+            put(
+                "RT_RECOVERY",
+                "Effects evaluated again when TLC recovers a behavior",
+                "Option<(usize, bool, &[u32])>",
+                recovery,
+            );
+        }
     }
     if !existing.contains("INIT") {
-        if w == 0 || !meta.init.len().is_multiple_of(w) {
-            return Err(format!(
-                "meta.init length {} is not a multiple of meta.words {}",
-                meta.init.len(),
-                meta.words
-            ));
-        }
-        let n_states = meta.init.len() / w;
-        writeln!(out, "pub const INIT: [State; {n_states}] = [").unwrap();
-        for chunk in meta.init.chunks(w) {
-            let words: Vec<String> = chunk.iter().map(|x| format!("{x:#x}u64")).collect();
-            writeln!(out, "    [{}],", words.join(", ")).unwrap();
-        }
-        writeln!(out, "];").unwrap();
-    }
-    if !existing.contains("INIT_GENERATED") {
-        writeln!(
-            out,
-            "pub const INIT_GENERATED: u64 = {}u64;",
-            meta.init_generated
-        )
-        .unwrap();
-    }
-    if !existing.contains("CHECK_DEADLOCK") {
-        writeln!(
-            out,
-            "pub const CHECK_DEADLOCK: bool = {};",
-            meta.check_deadlock
-        )
-        .unwrap();
-    }
-    if !existing.contains("INVARIANT_NAMES") {
-        let names: Vec<String> = meta
-            .invariant_names
-            .iter()
-            .map(|n| rust_str_lit(n))
-            .collect();
-        writeln!(
-            out,
-            "pub const INVARIANT_NAMES: &[&str] = &[{}];",
-            names.join(", ")
-        )
-        .unwrap();
-    }
-    if !existing.contains("INV_EVAL_ERROR") {
-        writeln!(
-            out,
-            "pub const INV_EVAL_ERROR: u32 = {}u32;",
-            meta.inv_eval_error
-        )
-        .unwrap();
-    }
-    if !existing.contains("INV_OVERFLOW") {
-        writeln!(
-            out,
-            "pub const INV_OVERFLOW: u32 = {}u32;",
-            meta.inv_overflow
-        )
-        .unwrap();
-    }
-    if meta.pruned_checks && !existing.contains("HAS_PRUNED_CHECKS") {
-        writeln!(out, "pub const HAS_PRUNED_CHECKS: bool = true;").unwrap();
-    }
-    if meta.view && !existing.contains("VIEW") {
-        writeln!(out, "pub const VIEW: bool = true;").unwrap();
-    }
-    if meta.view_init_error() && !existing.contains("INIT_ERROR") {
-        writeln!(out, "pub const INIT_ERROR: bool = true;").unwrap();
-    }
-    if meta.inv_one_code && !existing.contains("INV_ONE_CODE") {
-        writeln!(out, "pub const INV_ONE_CODE: bool = true;").unwrap();
-    }
-    if meta.dense_key_bits != 0 && !existing.contains("DENSE_KEY_BITS") {
-        writeln!(
-            out,
-            "pub const DENSE_KEY_BITS: u32 = {}u32;",
-            meta.dense_key_bits
-        )
-        .unwrap();
-    }
-    if let Some(crate::ir::InitStop::Eval(why)) = &meta.init_stop
-        && !existing.contains("INIT_EVAL_ERROR")
-    {
-        writeln!(
-            out,
-            "pub const INIT_EVAL_ERROR: &str = {};",
-            rust_str_lit(why)
-        )
-        .unwrap();
-    }
-    if let Some(crate::ir::InitStop::Constraint(why)) = &meta.init_stop
-        && !existing.contains("INIT_CONSTRAINT_ERROR")
-    {
-        writeln!(
-            out,
-            "pub const INIT_CONSTRAINT_ERROR: &str = {};",
-            rust_str_lit(why)
-        )
-        .unwrap();
-    }
-    if (!meta.init_pruned.is_empty() || meta.pruned_lowered) && !existing.contains("INIT_PRUNED") {
-        let codes: Vec<String> = meta.init_pruned.iter().map(|c| format!("{c}u32")).collect();
-        writeln!(
-            out,
-            "pub const INIT_PRUNED: &[u32] = &[{}];",
-            codes.join(", ")
-        )
-        .unwrap();
-    }
-    if !meta.init_at.is_empty() && !existing.contains("INIT_AT") {
-        let ats: Vec<String> = meta.init_at.iter().map(|c| format!("{c}u32")).collect();
-        writeln!(out, "pub const INIT_AT: &[u32] = &[{}];", ats.join(", ")).unwrap();
-    }
-    if meta.pruned_property != 0 && !existing.contains("PRUNED_PROPERTY") {
-        writeln!(
-            out,
-            "pub const PRUNED_PROPERTY: u32 = {}u32;",
-            meta.pruned_property
-        )
-        .unwrap();
-    }
-    if meta.pruned_truncated != 0 && !existing.contains("PRUNED_TRUNCATED") {
-        writeln!(
-            out,
-            "pub const PRUNED_TRUNCATED: u32 = {}u32;",
-            meta.pruned_truncated
-        )
-        .unwrap();
-    }
-    if meta.one_worker && !existing.contains("RT_ONE_WORKER") {
-        writeln!(out, "pub const RT_ONE_WORKER: bool = true;").unwrap();
-    }
-    if meta.prints && !existing.contains("RT_PRINTS") {
-        writeln!(out, "pub const RT_PRINTS: bool = true;").unwrap();
+        emit_init(m, out)?;
     }
     Ok(())
 }
@@ -797,6 +983,100 @@ fn fresh_param(base: &str, reserved: &HashSet<String>, used: &mut HashSet<String
         }
         k += 1;
     }
+}
+
+/// How rustc may compile an emitted function. The cuda-oxide kernels' PTX build refuses a
+/// `call`, so every function a kernel reaches is inlined into it, and `pruned`, with what only it
+/// reaches, is inlined only where the kernels check pruned states: on the CPU it stays cold and
+/// out of line
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inline {
+    Always,
+    WithGpuPrunedChecks,
+    Free,
+}
+
+impl Inline {
+    /// The attribute written before the function, if any
+    fn attr(self) -> &'static str {
+        match self {
+            Inline::Always => "#[inline(always)]\n",
+            Inline::WithGpuPrunedChecks => {
+                "#[cfg_attr(warpspec_gpu_pruned_checks, inline(always))]\n"
+            }
+            Inline::Free => "",
+        }
+    }
+}
+
+/// The module's functions the GPU kernels call, besides every liveness function
+const KERNEL_ENTRIES: [&str; 6] = [
+    "successors",
+    "invariants_hold",
+    "fingerprint",
+    "fingerprint_hi",
+    "canon",
+    "enabled",
+];
+
+/// The check of a pruned successor, which a kernel reaches only under
+/// `warpspec_gpu_pruned_checks`
+const PRUNED_CHECK: &str = "pruned";
+
+/// Each function's [`Inline`] from the call graph: what a kernel entry reaches without passing
+/// through [`PRUNED_CHECK`] is inlined always, what only that check reaches is inlined with it
+fn inline_policy(m: &Module) -> HashMap<&str, Inline> {
+    /// The functions `f` calls
+    fn callees(f: &Func) -> Vec<&str> {
+        let mut out = Vec::new();
+        crate::verify::visit_block(&f.body, &mut |e: &Expr| {
+            if let ExprKind::Call { func, .. } = &e.kind {
+                out.push(func.as_str());
+            }
+        });
+        out
+    }
+    /// The functions of `funcs` that `roots` reach, without passing through `skip`
+    fn reach<'m>(
+        funcs: &HashMap<&'m str, &'m Func>,
+        roots: Vec<&'m str>,
+        skip: &HashSet<&'m str>,
+    ) -> HashSet<&'m str> {
+        let mut seen = HashSet::new();
+        let mut todo = roots;
+        while let Some(n) = todo.pop() {
+            let Some(f) = funcs.get(n) else { continue };
+            if skip.contains(n) || !seen.insert(n) {
+                continue;
+            }
+            todo.extend(callees(f));
+        }
+        seen
+    }
+    let funcs: HashMap<&str, &Func> = m.all_funcs().map(|f| (f.name.as_str(), f)).collect();
+    let live = match &m.live {
+        Liveness::Lowered(l) => l.funcs.iter().map(|f| f.name.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    let always = reach(
+        &funcs,
+        KERNEL_ENTRIES.into_iter().chain(live).collect(),
+        &HashSet::from([PRUNED_CHECK]),
+    );
+    let pruned = reach(&funcs, vec![PRUNED_CHECK], &always);
+    funcs
+        .into_keys()
+        .map(|n| {
+            let how = if always.contains(n) {
+                Inline::Always
+            } else if pruned.contains(n) {
+                Inline::WithGpuPrunedChecks
+            } else {
+                Inline::Free
+            };
+            (n, how)
+        })
+        .collect()
 }
 
 fn emit_abi_helpers(words: u64, reserved_globals: &HashSet<String>, out: &mut String) {
@@ -839,6 +1119,7 @@ fn emit_live_module(
     w_is_usize: bool,
     has_view: bool,
     reserved_globals: &HashSet<String>,
+    inline: &HashMap<&str, Inline>,
     opts: &RustOptions,
     features: &mut EmittedFeatures,
     out: &mut String,
@@ -1039,6 +1320,7 @@ fn emit_live_module(
             opts,
             features,
         )?;
+        fe.inline = inline[f.name.as_str()];
         let mut buf = String::new();
         fe.emit(&mut buf).map_err(|e| format!("{}: {e}", f.name))?;
         for line in buf.lines() {
@@ -1055,15 +1337,16 @@ fn emit_live_module(
     Ok(())
 }
 
-fn emit_pruned_trace_module(
+/// The pruned trace decoders of `pt`, written to sit in a module that brings `Kind`, `Visit`
+/// and the model's items into scope
+fn pruned_decoders(
     pt: &PrunedTrace,
     base_fn_passes: &HashMap<&str, Vec<Pass>>,
     const_names: &HashSet<&str>,
     reserved_globals: &HashSet<String>,
     opts: &RustOptions,
     features: &mut EmittedFeatures,
-    out: &mut String,
-) -> R<()> {
+) -> R<PrunedDecoders> {
     let mut fn_passes = base_fn_passes.clone();
     let mut trace_names: HashSet<&str> = HashSet::new();
     let mut trace_reserved = reserved_globals.clone();
@@ -1113,51 +1396,24 @@ fn emit_pruned_trace_module(
             opts,
             features,
         )?;
-        let mut buf = String::new();
-        fe.emit(&mut buf)
+        fe.emit(&mut decoders_out)
             .map_err(|e| format!("trace::{}: {e}", f.name))?;
         trace_uses_handle |= func_uses_visit_handle(f);
-        for line in buf.lines() {
-            if line.is_empty() {
-                decoders_out.push('\n');
-            } else {
-                writeln!(decoders_out, "    {line}").unwrap();
-            }
-        }
         decoders_out.push('\n');
     }
-
-    writeln!(out, "pub mod trace {{").unwrap();
-    writeln!(out, "    #[allow(unused_imports)]").unwrap();
-    writeln!(out, "    use super::*;").unwrap();
-    writeln!(
-        out,
-        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
-    )
-    .unwrap();
-    let handle_method = if trace_uses_handle {
-        "        fn handle(&mut self, h: u32);\n"
-    } else {
-        ""
-    };
-    writeln!(
-        out,
-        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n{handle_method}    }}\n"
-    )
-    .unwrap();
-    out.push_str(&decoders_out);
 
     let mut init_used = HashSet::new();
     let pj = fresh_param("ws_j", &trace_reserved, &mut init_used);
     let pi = fresh_param("ws_i", &trace_reserved, &mut init_used);
     let pv = fresh_param("ws_v", &trace_reserved, &mut init_used);
+    let out = &mut decoders_out;
     writeln!(
         out,
-        "    pub fn init_pruned_var<V: Visit>({pj}: usize, {pi}: usize, {pv}: &mut V) {{\n        match ({pj}, {pi}) {{"
+        "pub fn init_pruned_var<V: Visit>({pj}: usize, {pi}: usize, {pv}: &mut V) {{\n    match ({pj}, {pi}) {{"
     )
     .unwrap();
     for ((j, i), ops) in &pt.init {
-        write!(out, "            ({j}, {i}) => {{").unwrap();
+        write!(out, "        ({j}, {i}) => {{").unwrap();
         for op in ops {
             match op {
                 VisitOp::Int(n) => write!(out, " {pv}.int({n}i64);").unwrap(),
@@ -1176,8 +1432,42 @@ fn emit_pruned_trace_module(
         }
         writeln!(out, " }}").unwrap();
     }
-    writeln!(out, "            _ => {{}}\n        }}\n    }}\n}}").unwrap();
-    Ok(())
+    writeln!(out, "        _ => {{}}\n    }}\n}}").unwrap();
+    Ok(PrunedDecoders {
+        code: decoders_out,
+        uses_handle: trace_uses_handle,
+    })
+}
+
+/// The standalone `trace` module around `d`, whose `Visit` requires `handle` only where a
+/// decoder calls it, so a visitor never silently drops an interned value
+fn pruned_trace_module(d: &PrunedDecoders, out: &mut String) {
+    writeln!(out, "pub mod trace {{").unwrap();
+    writeln!(out, "    #[allow(unused_imports)]").unwrap();
+    writeln!(out, "    use super::*;").unwrap();
+    writeln!(
+        out,
+        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
+    )
+    .unwrap();
+    let handle_method = if d.uses_handle {
+        "        fn handle(&mut self, h: u32);\n"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n{handle_method}    }}\n"
+    )
+    .unwrap();
+    for line in d.code.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            writeln!(out, "    {line}").unwrap();
+        }
+    }
+    writeln!(out, "}}").unwrap();
 }
 
 fn visit_kind_ident(code: u32) -> R<&'static str> {
@@ -1384,6 +1674,10 @@ struct FnEmitter<'a> {
     out: String,
     ind: usize,
     temp_counter: u32,
+    /// Whether the function takes a trace walk's sink ([`SinkProtocol::Trace`])
+    trace_sink: bool,
+    /// The inlining attribute written before it
+    inline: Inline,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1469,6 +1763,8 @@ impl<'a> FnEmitter<'a> {
             out: String::new(),
             ind: 1,
             temp_counter: 0,
+            trace_sink: false,
+            inline: Inline::Free,
         })
     }
 
@@ -1505,7 +1801,12 @@ impl<'a> FnEmitter<'a> {
         let mut generic_params = Vec::new();
         if self.f.sink {
             params.push(format!("{}: &mut S", self.sink_param));
-            generic_params.push(format!("S: {}", self.scope.sink_trait()));
+            let bound = if self.trace_sink {
+                "TraceSink"
+            } else {
+                self.scope.sink_trait()
+            };
+            generic_params.push(format!("S: {bound}"));
         }
         if self.scope.is_trace() {
             params.push(format!("{}: &mut V", self.visit_param));
@@ -1527,6 +1828,7 @@ impl<'a> FnEmitter<'a> {
         {
             writeln!(dst, "#[allow(non_snake_case)]").unwrap();
         }
+        dst.push_str(self.inline.attr());
         writeln!(
             dst,
             "pub fn {}{generics}({}){ret} {{\n{}}}",
@@ -1981,6 +2283,8 @@ impl<'a> FnEmitter<'a> {
                 let code = match call {
                     SinkCall::Generated => format!("{sp}.generated()"),
                     SinkCall::Overflow => format!("{sp}.overflow()"),
+                    // an associated const, so a sink without the checks compiles them out
+                    SinkCall::ChecksPruned => "S::PRUNED".to_string(),
                     SinkCall::Emit(x) => {
                         let c = self.expr(x)?;
                         if expr_may_have_effects(x) {
@@ -1991,22 +2295,33 @@ impl<'a> FnEmitter<'a> {
                             format!("{sp}.emit(&{{ {c} }})")
                         }
                     }
+                    // the module guards the whole check on `SinkCall::ChecksPruned`, so
+                    // this call reports what that check found
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
-                        // Evaluate non-trivial operands unconditionally before the `S::PRUNED`
-                        // guard so side effects and faults (e.g. division by zero, out-of-bounds
-                        // indexing, calls) run identically whether `S::PRUNED` is true or false.
-                        if matches!(
-                            x.kind,
-                            ExprKind::Int(_) | ExprKind::Const(_) | ExprKind::Local(_)
-                        ) {
-                            format!("if S::PRUNED {{ {sp}.pruned({c}); }}")
-                        } else {
+                        if expr_may_have_effects(x) {
                             let t = self.fresh_temp("pruned")?;
-                            format!(
-                                "{{ let {t}: u32 = {c}; if S::PRUNED {{ {sp}.pruned({t}); }} }}"
-                            )
+                            format!("{{ let {t}: u32 = {c}; {sp}.pruned({t}); }}")
+                        } else {
+                            format!("{sp}.pruned({c})")
                         }
+                    }
+                    // each operand into a temporary first, in the event's order; arrays go to
+                    // the sink by reference
+                    SinkCall::Trace(ev) => {
+                        let mut lets = String::new();
+                        let mut args = Vec::new();
+                        for x in ev.operands() {
+                            let c = self.expr(x)?;
+                            let t = self.fresh_temp("ev")?;
+                            write!(lets, "let {t}: {} = {c}; ", fmt_ty(&x.ty)).unwrap();
+                            args.push(if x.ty.array().is_some() {
+                                format!("&{t}")
+                            } else {
+                                t
+                            });
+                        }
+                        format!("{{ {lets}{sp}.{}({}) }}", ev.name(), args.join(", "))
                     }
                 };
                 (code, true)
@@ -2547,16 +2862,13 @@ fn expr_reads_conflicting_place(e: &Expr, borrowed: &Place, aliases: &HashMap<u3
             || place_indices_conflict(&p, borrowed, aliases);
     }
     match &e.kind {
-        ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Const(_)
-        | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => false,
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .any(|x| expr_reads_conflicting_place(x, borrowed, aliases)),
         ExprKind::Local(l) => places_conflict_in_rust(borrowed, &Place::Local(*l), aliases),
-        ExprKind::Unary(_, x)
-        | ExprKind::Cast(x)
-        | ExprKind::Field(x, _)
-        | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             expr_reads_conflicting_place(x, borrowed, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
@@ -2652,11 +2964,11 @@ fn expr_mutably_borrows_conflict(
         ExprKind::Block { body, .. } => {
             block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
         }
-        ExprKind::Unary(_, x)
-        | ExprKind::Cast(x)
-        | ExprKind::Field(x, _)
-        | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .any(|x| expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
@@ -2874,9 +3186,10 @@ fn collect_let_ref_expr(
             Arg::Value(x) => collect_let_ref_expr(x, kinds, aliases),
             Arg::Place(p) => collect_let_ref_place(p, kinds, aliases),
         }),
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-            collect_let_ref_expr(x, kinds, aliases)
-        }
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .try_for_each(|x| collect_let_ref_expr(x, kinds, aliases)),
         _ => Ok(()),
     }
 }
@@ -2981,8 +3294,10 @@ fn collect_mut_expr(e: &Expr, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &
                 collect_mut_expr(x, fn_passes, needs_mut);
             }
         }
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-            collect_mut_expr(x, fn_passes, needs_mut);
+        ExprKind::Sink(s) => {
+            for x in s.operands() {
+                collect_mut_expr(x, fn_passes, needs_mut);
+            }
         }
         _ => {}
     }
@@ -3054,7 +3369,10 @@ fn label_used_in_expr(label: Label, e: &Expr) -> bool {
             Arg::Value(x) => label_used_in_expr(label, x),
             Arg::Place(p) => label_used_in_place(label, p),
         }),
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => label_used_in_expr(label, x),
+        ExprKind::Sink(s) => s
+            .operands()
+            .into_iter()
+            .any(|x| label_used_in_expr(label, x)),
         _ => false,
     }
 }
@@ -3101,11 +3419,11 @@ fn widest_int_in_funcs(funcs: &[Func]) -> u32 {
     fn expr_bits(e: &Expr) -> u32 {
         let inner = match &e.kind {
             ExprKind::Block { body, .. } => block_bits(body),
+            ExprKind::Sink(s) => s.operands().into_iter().map(expr_bits).max().unwrap_or(0),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => expr_bits(x),
+            | ExprKind::Fill(x) => expr_bits(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_bits(a).max(expr_bits(b)),
             ExprKind::Select(c, a, b) => expr_bits(c).max(expr_bits(a)).max(expr_bits(b)),
             ExprKind::Intrinsic(_, xs)
@@ -3171,11 +3489,11 @@ fn func_uses_visit_handle(f: &Func) -> bool {
         match &e.kind {
             ExprKind::Host(HostFn::VisitHandle, _) => true,
             ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Sink(s) => s.operands().into_iter().any(in_expr),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => in_expr(x),
+            | ExprKind::Fill(x) => in_expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
             ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
             ExprKind::Intrinsic(_, xs)
@@ -3254,11 +3572,11 @@ pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
         match &e.kind {
             ExprKind::Sink(SinkCall::Pruned(_)) => true,
             ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Sink(s) => s.operands().into_iter().any(in_expr),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x)) => in_expr(x),
+            | ExprKind::Fill(x) => in_expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
             ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
             ExprKind::Intrinsic(_, xs)

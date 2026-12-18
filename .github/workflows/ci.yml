@@ -1,14 +1,15 @@
 # Checks for pull requests to master, merge groups, pushes to master, and manual runs
 #
-#   lint     internal-ID lint, formatting, clippy with warnings denied, and lockfiles that
-#            match the manifests (the workspace, xtask and the standalone host crate), on Linux
+#   lint     internal-ID lint, the architecture rules (cargo xtask check-arch), formatting,
+#            clippy with warnings denied, and lockfiles that match the manifests (the
+#            workspace, xtask and the standalone host crate), on Linux
 #   tests    cargo test for the workspace and for xtask on Linux, with the tlaplus/Examples
 #            corpus, CommunityModules and the TLAPS library the syntax tests parse, pinned to
 #            the commits the checked-in results were made with; xtask's TLC-backed suites
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out. It
 #            runs as parts side by side (scripts/ci_tests.py): the crates, warpspec's suites
-#            (with cache_eviction split into its own job so it runs beside cli), xtask, and
-#            shards of check.rs, which split it test by test so each test runs in exactly one;
+#            (cache_eviction and widen each run beside cli), xtask, and shards of check.rs
+#            and tlc.rs, with each test in exactly one shard
 #   soundness runs fixed regressions and, for PRs and merge groups, affected modules
 #   ci-required requires all jobs to succeed
 #   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
@@ -77,9 +78,11 @@ jobs:
       runs-on: ${{ steps.pick.outputs.ci }}
       small: ${{ steps.pick.outputs.small }}
       audit: ${{ steps.pick.outputs.audit }}
+      macos: ${{ steps.pick.outputs.macos }}
     steps:
       - id: pick
         env:
+          MACOS_OPT_IN: ${{ vars.MACOS_SELF_HOSTED_CI == 'true' }}
           OPT_IN: >-
             ${{ github.repository == 'praveenperera/warpspec' &&
                 github.actor == 'praveenperera' &&
@@ -98,6 +101,11 @@ jobs:
             echo 'ci=["ubuntu-24.04"]'
             echo 'small=["ubuntu-24.04"]'
             echo 'audit=["ubuntu-24.04"]'
+          fi >> "$GITHUB_OUTPUT"
+          if [ "$OPT_IN" = true ] && [ "$MACOS_OPT_IN" = true ]; then
+            echo 'macos=["self-hosted","macOS","ARM64"]'
+          else
+            echo 'macos=["macos-15"]'
           fi >> "$GITHUB_OUTPUT"
 
   lint:
@@ -125,6 +133,9 @@ jobs:
 
       - name: Check tracked files for internal IDs
         run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids
+
+      - name: Check the architecture rules
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-arch
 
       - name: Check CI scripts
         run: python3 -m unittest discover -s scripts
@@ -163,6 +174,8 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          # the value core and the arena on it, as runners build them: without the object model
+          cargo clippy --locked -p warpspec-value -p warpspec-intern --no-default-features --lib -- -D warnings
           cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/fetch-corpus/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/modal/Cargo.toml --all-targets -- -D warnings
@@ -214,7 +227,7 @@ jobs:
             needs.choose-runner.outputs.small ||
             needs.choose-runner.outputs.runs-on
           ) }}
-    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || matrix.part == 'cli' && 90 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || (matrix.part == 'cli' || matrix.part == 'check') && 90 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -266,6 +279,29 @@ jobs:
 
   soundness:
     needs: choose-runner
+    name: soundness (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - "1/18"
+          - "2/18"
+          - "3/18"
+          - "4/18"
+          - "5/18"
+          - "6/18"
+          - "7/18"
+          - "8/18"
+          - "9/18"
+          - "10/18"
+          - "11/18"
+          - "12/18"
+          - "13/18"
+          - "14/18"
+          - "15/18"
+          - "16/18"
+          - "17/18"
+          - "18/18"
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 90
     env:
@@ -291,23 +327,31 @@ jobs:
           echo "WARPSPEC_TEST_CACHE_DIR=$RUNNER_TEMP/cli-test-cache" >> "$GITHUB_ENV"
           cargo test --locked -p warpspec --test soundness_audit --no-run
       - name: Check the Linux release inventory
+        if: matrix.shard == '1/18'
         run: |
           cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
           diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
+        if: matrix.shard == '1/18'
         timeout-minutes: 3
         run: python3 scripts/ci_tests.py fast-audit
       # cloudlease-ci pull requests already run every module in parallel in soundness-audit.yml
       - name: Affected soundness modules
         if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci'))
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           test -n "$BASE"
-          cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
+          if [ "$SHARD" = "1/18" ]; then
+            cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
+          else
+            cargo xtask select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
+          fi
           cat "$RUNNER_TEMP/modules"
           if [ -s "$RUNNER_TEMP/modules" ]; then
             cargo fetch-corpus
           fi
-          python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules"
+          python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules" "$SHARD"
 
   host:
     needs: choose-runner
@@ -350,7 +394,7 @@ jobs:
             save: true
           - part: tlc
             save: false
-    runs-on: macos-15
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.macos) }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
