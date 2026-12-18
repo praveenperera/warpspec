@@ -106,7 +106,7 @@ pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
     },
     ForbiddenEdges {
         from: "warpspec-intern",
-        to: &["warpspec-gen", "warpspec-interp"],
+        to: &["warpspec-gen", "warpspec-interp", "warpspec-tlc-value"],
     },
     ForbiddenEdges {
         from: "warpspec-tlc-value",
@@ -181,33 +181,51 @@ pub struct RetiredModule {
     pub owner: &'static str,
 }
 
+const fn retired_gen(module: &'static str) -> RetiredModule {
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module,
+        owner: "use the verified compiler pipeline instead",
+    }
+}
+
 /// Modules that must stay deleted
 pub const RETIRED_MODULES: &[RetiredModule] = &[
-    RetiredModule {
-        crate_dir: "crates/gen",
-        module: "stage",
-        owner: "compilation belongs to pipeline",
-    },
-    RetiredModule {
-        crate_dir: "crates/gen",
-        module: "const_eval",
-        owner: "compilation belongs to pipeline",
-    },
-    RetiredModule {
-        crate_dir: "crates/gen",
-        module: "rt",
-        owner: "compilation belongs to pipeline",
-    },
-    RetiredModule {
-        crate_dir: "crates/gen",
-        module: "compile",
-        owner: "compilation belongs to pipeline",
-    },
-    RetiredModule {
-        crate_dir: "crates/gen",
-        module: "direct_lir",
-        owner: "compilation belongs to pipeline",
-    },
+    retired_gen("act"),
+    retired_gen("alias"),
+    retired_gen("bundled"),
+    retired_gen("catalog"),
+    retired_gen("cbor"),
+    retired_gen("cfg"),
+    retired_gen("compile"),
+    retired_gen("const_eval"),
+    retired_gen("ctx"),
+    retired_gen("direct_lir"),
+    retired_gen("explain"),
+    retired_gen("fp64"),
+    retired_gen("frontend"),
+    retired_gen("gpu"),
+    retired_gen("layout"),
+    retired_gen("level"),
+    retired_gen("liveness"),
+    retired_gen("locate"),
+    retired_gen("main"),
+    retired_gen("meta"),
+    retired_gen("model"),
+    retired_gen("plan"),
+    retired_gen("possible"),
+    retired_gen("postcondition"),
+    retired_gen("rt"),
+    retired_gen("shadow"),
+    retired_gen("stage"),
+    retired_gen("startup"),
+    retired_gen("subst"),
+    retired_gen("sym"),
+    retired_gen("tests"),
+    retired_gen("text"),
+    retired_gen("ty"),
+    retired_gen("univ"),
+    retired_gen("view"),
     RetiredModule {
         crate_dir: "crates/gen",
         module: "emit",
@@ -898,16 +916,16 @@ pub fn run(root: &Path) -> Result<ExitCode> {
 }
 
 fn check_edges(deps: &WorkspaceDeps, found: &mut Found) {
-    if deps.has_edge("warpspec-gen", "warpspec-tlc-value", DepKind::Dev) {
-        found.add(
-            RuleKind::ForbiddenDependency {
-                from: "warpspec-gen",
-                to: "warpspec-tlc-value",
-            },
-            Location::Crate("warpspec-gen".into()),
-            None,
-            "generator tests must use canonical values".into(),
-        );
+    for from in ["warpspec-gen", "warpspec-intern"] {
+        let to = "warpspec-tlc-value";
+        if deps.has_edge(from, to, DepKind::Dev) {
+            found.add(
+                RuleKind::ForbiddenDependency { from, to },
+                Location::Crate(from.into()),
+                None,
+                "tests must use canonical values".into(),
+            );
+        }
     }
     let named: BTreeSet<&'static str> = FORBIDDEN_EDGES
         .iter()
@@ -2278,7 +2296,7 @@ mod tests {
                 r#"
                 //! Mentions of Feedback, StoredSets, OriginTree, thread_local! and
                 //! ExprKind::Runtime in comments never match
-                mod model;
+                mod pipeline;
                 mod builder;
                 /// `temp::refs` in a doc comment does not match either
                 pub fn note() -> &'static str {
@@ -2287,7 +2305,7 @@ mod tests {
                 "#,
             );
             f.write(
-                "crates/gen/src/model.rs",
+                "crates/gen/src/pipeline.rs",
                 r#"
                 pub struct Slot { pub label: String, pub body: crate::builder::Core }
                 pub struct Model { pub slots: Vec<Slot> }
@@ -2493,26 +2511,42 @@ mod tests {
     }
 
     #[test]
-    fn compiler_cannot_restore_staging_or_heap_values() {
+    fn deleted_compiler_paths_fail() {
         let f = Fixture::clean();
-        for module in ["stage", "const_eval", "rt", "compile", "direct_lir", "emit"] {
+        for module in [
+            "stage",
+            "const_eval",
+            "rt",
+            "compile",
+            "direct_lir",
+            "emit",
+            "frontend",
+            "shadow",
+            "sym",
+            "liveness",
+        ] {
             f.write(&format!("crates/gen/src/{module}.rs"), "");
             assert!(f.kinds().contains(&RuleKind::RetiredModule {
                 crate_dir: "crates/gen",
                 module
             }));
         }
-        for kind in [DepKind::Normal, DepKind::Build, DepKind::Dev] {
-            let mut deps = clean_deps();
-            deps.add_edge("warpspec-gen", "warpspec-tlc-value", kind);
-            assert!(
-                f.check(&deps)
-                    .kinds()
-                    .contains(&RuleKind::ForbiddenDependency {
-                        from: "warpspec-gen",
-                        to: "warpspec-tlc-value"
-                    })
-            );
+    }
+
+    #[test]
+    fn generator_and_interner_reject_heap_values_in_all_dependency_kinds() {
+        let f = Fixture::clean();
+        for from in ["warpspec-gen", "warpspec-intern"] {
+            for kind in [DepKind::Normal, DepKind::Build, DepKind::Dev] {
+                let mut deps = clean_deps();
+                let to = "warpspec-tlc-value";
+                deps.add_edge(from, to, kind);
+                assert_eq!(
+                    f.check(&deps).kinds(),
+                    only(RuleKind::ForbiddenDependency { from, to }),
+                    "{from} {kind:?}"
+                );
+            }
         }
     }
 
@@ -2827,7 +2861,7 @@ mod tests {
     fn each_named_mechanism_fails() {
         let cases: &[(&str, &str, Legacy)] = &[
             (
-                "crates/gen/src/model.rs",
+                "crates/gen/src/pipeline.rs",
                 "pub struct Meta { pub sets: crate::alias::StoredSets }\n",
                 Legacy::StoredSets,
             ),
@@ -2915,7 +2949,7 @@ mod tests {
     fn context_in_model_fails_directly_and_through_wrappers() {
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "pub struct Slot { pub label: String, pub cx: crate::builder::Cx }\n\
              pub struct Model { pub slots: Vec<Slot> }\n",
         );
@@ -2926,7 +2960,7 @@ mod tests {
 
         let f = Fixture::clean();
         f.append(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "pub struct Lowered { pub walk: Option<Box<LowerCx>> }\n\
              pub struct ProbeModel { pub parts: std::collections::BTreeMap<u32, Lowered> }\n",
         );
@@ -2972,7 +3006,7 @@ mod tests {
         // two `Walk`s: the model holds the fieldless one, another module's holds a context
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "use crate::builder::dynv;\n\
              pub struct Slot { pub label: String, pub fold: dynv::Fold }\n\
              pub struct Model { pub slots: Vec<Slot> }\n",
@@ -3006,7 +3040,7 @@ mod tests {
             ),
         ] {
             let f = Fixture::clean();
-            f.write("crates/gen/src/model.rs", model);
+            f.write("crates/gen/src/pipeline.rs", model);
             f.append("crates/gen/src/builder.rs", "pub mod dynv;\npub mod act;\n");
             f.write("crates/gen/src/builder/dynv.rs", dynv);
             f.write(
@@ -3032,7 +3066,7 @@ mod tests {
     fn context_reached_through_a_glob_imported_module_fails() {
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "use crate::builder::*;\npub struct Slot { pub walk: act::Walk }\n",
         );
         f.append("crates/gen/src/builder.rs", "pub mod act;\npub mod dynv;\n");
@@ -3067,7 +3101,7 @@ mod tests {
             ),
         ] {
             let f = Fixture::clean();
-            f.write("crates/gen/src/model.rs", model);
+            f.write("crates/gen/src/pipeline.rs", model);
             let report = f.check(&clean_deps());
             assert_eq!(report.kinds(), legacy(Legacy::ContextInModel), "{model}");
             assert!(report.violations()[0].reason.contains(chain), "{report}");
@@ -3104,7 +3138,7 @@ mod tests {
             let f = Fixture::clean();
             f.append("crates/gen/src/lib.rs", lib);
             f.write("crates/gen/src/prelude.rs", "pub use crate::builder::*;\n");
-            f.write("crates/gen/src/model.rs", model);
+            f.write("crates/gen/src/pipeline.rs", model);
             f.append("crates/gen/src/builder.rs", "pub mod act;\npub mod dynv;\n");
             f.write(
                 "crates/gen/src/builder/act.rs",
@@ -3133,7 +3167,7 @@ mod tests {
     fn type_imported_from_another_crate_is_not_a_generator_type() {
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "use warpspec_lir::Plan;\npub struct Model { pub plan: Plan }\n",
         );
         f.append(
@@ -3146,7 +3180,7 @@ mod tests {
         // the generator's own `Plan`, named with no import, still resolves
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "pub struct Model { pub plan: Plan }\n",
         );
         f.append(
@@ -3224,7 +3258,7 @@ mod tests {
         ] {
             let f = Fixture::clean();
             f.append(
-                "crates/gen/src/model.rs",
+                "crates/gen/src/pipeline.rs",
                 &format!("pub struct LiveSlot {{ {field} }}\n"),
             );
             assert_eq!(f.kinds(), legacy(Legacy::ContextInModel), "{field}");
@@ -3457,7 +3491,7 @@ mod tests {
     fn each_line_keeps_its_own_reason() {
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/model.rs",
+            "crates/gen/src/pipeline.rs",
             "pub struct Slot { pub cx: crate::builder::Cx }\n\
              pub struct Model { pub slots: Vec<Slot> }\n",
         );

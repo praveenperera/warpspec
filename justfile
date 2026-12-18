@@ -45,7 +45,7 @@ gates base="origin/master":
       actionlint "${existing_workflows[@]}"
     fi
 
-# Run library unit tests for workspace crates and xtask touched vs base ref
+# Run library unit tests for touched crates and xtask vs base ref
 touched-crates base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -56,6 +56,10 @@ touched-crates base="origin/master":
       toml="${crate_dir}/Cargo.toml"
       [ -f "$toml" ] || continue
       name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
+      if [ "$name" = warpspec-host ]; then
+        cargo test --locked --manifest-path "$toml" --features dynamic --lib
+        continue
+      fi
       [ -n "$name" ] && pkgs+=("-p" "$name")
     done < <(printf '%s\n' "$changed" | sed -n 's|^\(crates/[^/]*\)/.*|\1|p' | sort -u)
     if [ "${#pkgs[@]}" -gt 0 ]; then
