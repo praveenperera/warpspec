@@ -1116,6 +1116,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
             return self.guard(e, env, k, act);
         }
+        if let Some((result, inner)) = self.m.recursive_entry(e, env, &self.cx())? {
+            return self.go(result, &inner, k, act);
+        }
         match &e.kind {
             ExprKind::And(xs) => match xs.split_first() {
                 None => self.proceed(k, act),

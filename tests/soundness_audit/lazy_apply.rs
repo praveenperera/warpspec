@@ -321,6 +321,40 @@ fn check(
 fn applied_predicates_and_lazy_bounds() {
     let scratch = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\n";
+    for (name, init, prints) in [
+        (
+            "RecInit",
+            r"LET r[i \in {1}] == IF i = 1 THEN x = 1 ELSE r[i-1] IN r[1]",
+            json!([]),
+        ),
+        (
+            "RecEffects",
+            r"LET r[i \in {1,2}] == IF i = 1 THEN Print(1, TRUE) ELSE Print(2, r[1]) IN r[1] /\ x = 1",
+            json!(["1  TRUE"]),
+        ),
+        (
+            "RecDomain",
+            r"x = LET r[t \in {Print(7,1),2}] == IF t = 1 THEN 0 ELSE r[1] IN r[2]",
+            json!(["7  1"]),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, conf) = write_spec(scratch.path(), name, &tla, cfg);
+        for backend in ["interp"]
+            .into_iter()
+            .chain(BACKENDS.into_iter().filter(|_| name != "RecDomain"))
+        {
+            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+            if compiled_refusal(backend == "interp", code, &v, name) {
+                continue;
+            }
+            assert_eq!(code, Some(0), "{name} {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1));
+            assert_eq!(v["prints"], prints, "{name} {backend}: {v}");
+        }
+    }
     for (name, init, exit) in [
         ("InitUnbuilt", r"[i \in SUBSET {1} |-> y = i][{}]", 0),
         (
@@ -361,6 +395,7 @@ fn applied_predicates_and_lazy_bounds() {
         (r"[t \in {V} |-> Len(t)][<<1, 2, 3>>]", 0),
         (r"LET r == [t \in {V} |-> Len(t)] IN r[<<1, 2, 3>>]", 0),
         ("LenOf(V)", 0),
+        ("GlobalLen[<<1, 2, 3>>]", 0),
         (r"LET r[t \in {V}] == Len(t) IN 3", 0),
         (r"LET r[t \in {Print(7, V)}] == Len(t) IN r[<<1, 2, 3>>]", 0),
         (
@@ -376,6 +411,7 @@ Variant(tag, val) == [t \in {tag} |-> val]
 VariantGetOrElse(tag, v, d) == IF tag \in DOMAIN v THEN v[tag] ELSE d
 V == VariantGetOrElse("A", Variant("B", CASE FALSE -> <<1>>), <<1, 2, 3>>)
 LenOf(s) == LET r[t \in {s}] == Len(t) IN r[s]
+GlobalLen[t \in {V}] == Len(t)
 Init == x = EXPR
 Next == UNCHANGED x
 ===="#

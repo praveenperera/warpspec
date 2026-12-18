@@ -18,7 +18,7 @@ use crate::value::Atom;
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, LocalSlot};
 
 /// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
 /// each worker
@@ -1437,6 +1437,8 @@ impl<'p> Machine<'p> {
         let g = self.eval(&args[0], env, cx)?;
         let vl = self.closure_of(&args[1], env)?;
         let el = self.closure_of(&args[2], env)?;
+        self.check_java_operator(BuiltinId::DotDiGraph, &vl)?;
+        self.check_java_operator(BuiltinId::DotDiGraph, &el)?;
         let budget = self.budget();
         let i = &self.prog.interner;
         let graph = crate::eval::concrete_function(&g, budget)?;
@@ -1528,22 +1530,28 @@ impl<'p> Machine<'p> {
             }
         }
         let op = op.expect("every Java override with an operator takes one");
+        self.check_java_operator(bi, &op)?;
         self.java_run(bi, &op, vals, cx).map_err(|f| match f {
-            Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
-                "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
-                java_signature(bi)
-            )),
+            Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => {
+                java_exception(bi, &m)
+            }
             other => other,
         })
     }
 
+    /// Checks the Java OpValue cast before the method can iterate its input
+    pub(crate) fn check_java_operator(&self, bi: BuiltinId, op: &Closure<'p>) -> R<()> {
+        if let Some(class) = self.operator_literal_class(op) {
+            return Err(java_exception(
+                bi,
+                &format!("Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"),
+            ));
+        }
+        Ok(())
+    }
+
     /// The body of the Java method `bi`, on its operator and its other arguments' values
     fn java_run(&self, bi: BuiltinId, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
-        if let Some(class) = self.operator_literal_class(op) {
-            return Err(Fault::eval(format!(
-                "Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"
-            )));
-        }
         let budget = self.budget();
         let name = java_name(bi);
         let java_tuple = |v: &Value, which: &str, name: &str| {
@@ -2070,7 +2078,14 @@ fn java_name(bi: BuiltinId) -> &'static str {
     }
 }
 
-/// The Java signature of the override `bi`, as TLC's `MethodValue` prints it (`Method.toString`)
+fn java_exception(bi: BuiltinId, message: &str) -> Fault {
+    Fault::eval(format!(
+        "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{message}",
+        java_signature(bi)
+    ))
+}
+
+/// The Java signature of the override as TLC prints it
 fn java_signature(bi: BuiltinId) -> String {
     const V: &str = "tlc2.value.impl.Value";
     const OP: &str = "tlc2.value.impl.OpValue";
@@ -2094,11 +2109,22 @@ fn java_signature(bi: BuiltinId) -> String {
         BuiltinId::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
         BuiltinId::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
         BuiltinId::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
+        BuiltinId::DotDiGraph => ("GraphViz", "dotDiGraph", &[V, OP, OP]),
+        BuiltinId::Java(JavaNative::CausalOrder) => (
+            "VectorClocks",
+            "causalOrder",
+            &["tlc2.value.impl.TupleValue", OP, OP, OP],
+        ),
         _ => return format!("{bi:?}"),
     };
     format!(
-        "public static {V} tlc2.overrides.{class}.{method}({})",
-        params.join(",")
+        "public static {V} tlc2.overrides.{class}.{method}({}){}",
+        params.join(","),
+        if bi == BuiltinId::DotDiGraph {
+            " throws java.lang.Exception"
+        } else {
+            ""
+        }
     )
 }
 

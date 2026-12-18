@@ -37,6 +37,11 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
     for (name, element, want) in [
         ("BindTuple", "<<1,2>>", Tlc::Passed((3, 4, 3))),
         (
+            "BindConstantFunction",
+            r"[i \in 1..2 |-> i]",
+            Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"x":0})]),
+        ),
+        (
             "BindFunction",
             r"[i \in 1..2 |-> (x % 2) + i]",
             Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"x":0})]),
@@ -46,7 +51,10 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == (\\E <<a,b>> \\in {{{element}}} : TRUE) /\\ x' = (x+1)%3\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in ["interp", "jit", "rustc", AUTO_COLD]
+            .into_iter()
+            .filter(|b| name != "BindConstantFunction" || *b == "interp")
+        {
             let (code, v) = check(&spec, &cfg, backend, &[]);
             if backend != "interp" && code == Some(1) {
                 assert_report(name, code, v, &Tlc::Refused);

@@ -210,6 +210,29 @@ fn a_java_fold_runs_its_operator_in_the_methods_order() {
 #[test]
 fn a_java_select_stops_at_the_first_match() {
     let dir = tempfile::tempdir().unwrap();
+    for (module, expr) in [
+        ("GraphViz", "DotDiGraph([node |-> {}, edge |-> {}], Op, Op)"),
+        ("VectorClocks", "CausalOrder(<<>>, Op, Op, Op)"),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, {module}\nVARIABLE x\nOp(a) == 1\nInit == x = {expr}\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, cfg) =
+            crate::support::write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp"].into_iter().chain(
+            crate::support::BACKENDS
+                .into_iter()
+                .filter(|_| module == "GraphViz"),
+        ) {
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+            let want = if backend != "interp" && code == Some(1) {
+                Tlc::Refused
+            } else {
+                Tlc::InitEvaluation
+            };
+            crate::support::assert_report(module, code, v, &want);
+        }
+    }
     for (method, body, want) in [
         ("RemoveFirstMatch", "1", Tlc::InitEvaluation),
         ("RemoveFirstMatch", r#""bad""#, Tlc::InitEvaluation),
