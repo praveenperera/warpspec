@@ -2391,7 +2391,7 @@ impl<'p> Machine<'p> {
         };
         for (val, mult) in sources {
             match &val {
-                Value::Fun(kv, _) => {
+                Value::Fun(kv, Dom::Listed) => {
                     val.normalize_order_in(budget)?;
                     for (k, v) in kv.iter() {
                         add(k.clone(), v, mult)?;
@@ -2409,13 +2409,24 @@ impl<'p> Machine<'p> {
                         add(Value::Int(idx as i64 + 1), v, mult)?;
                     }
                 }
-                Value::Seq(_, Dom::Interval) => {
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval) => {
                     // `FcnRcdValue` with `intv != null` has `domain == null` in TLC's Java
                     return Err(Fault::unsupported(
                         "_Possible!_Counts: interval-backed function in \"s:_possible\"",
                     ));
                 }
-                _ => {}
+                // TLC's `_Possible.counts` inspects only `FcnRcdValue` entries and skips tuples,
+                // records, unbuilt lambdas, and non-function values
+                Value::Fun(_, Dom::Tuple | Dom::Unbuilt)
+                | Value::Seq(_, Dom::Tuple | Dom::Unbuilt)
+                | Value::Rec(_, RecordForm::Record)
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Str(_)
+                | Value::Model(_)
+                | Value::Set(_)
+                | Value::Lazy(_)
+                | Value::LazyFun(_) => {}
             }
         }
         if totals.is_empty() {

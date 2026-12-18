@@ -563,6 +563,7 @@ fn agrees(
                 );
                 assert_eq!(v["runner"]["trace_unprintable"], true, "{what}: {v}");
             } else {
+                assert!(v["trace"].is_array(), "{what}: expected trace: {v}");
                 assert_eq!(json!(trace_of(&v["trace"])), tlc["trace"], "{what}: {v}");
             }
         }

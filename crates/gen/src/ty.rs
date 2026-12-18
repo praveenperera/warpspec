@@ -207,6 +207,77 @@ fn first_len(vals: &[Value]) -> usize {
     }
 }
 
+/// Normalizes mixed-length interval-domain sequences inside a TypeOK set (such as
+/// `UNION {[1..n -> Vals] : n \in 0..k}` or records holding such a field) to tuple form,
+/// matching runtime `<<>>`/`Append`/`SubSeq` values while `Univ::code_of` still enforces
+/// `same_runtime_identity` on every stored value
+fn typeok_tuple_seqs(xs: Vec<Value>) -> Vec<Value> {
+    let is_mixed_seq_slice = |vs: &[Value]| {
+        !vs.is_empty()
+            && vs.iter().all(|x| matches!(x, Value::Seq(_, _)))
+            && vs.iter().any(
+                |x| !matches!(x, Value::Seq(t, _) if !t.is_empty() && t.len() == first_len(vs)),
+            )
+    };
+    let to_tuple = |v: Value| match v {
+        Value::Seq(t, warpspec_tlc_value::Dom::Interval | warpspec_tlc_value::Dom::Listed) => {
+            Value::tuple_entries(t.to_vec())
+        }
+        other => other,
+    };
+    if is_mixed_seq_slice(&xs) {
+        return xs.into_iter().map(to_tuple).collect();
+    }
+    if let Some(Value::Rec(f0, warpspec_tlc_value::RecordForm::Record)) = xs.first() {
+        let names: Vec<_> = f0.iter().map(|(n, _)| n.clone()).collect();
+        let all_same_rec = xs.iter().all(|x| {
+            matches!(
+                x,
+                Value::Rec(f, warpspec_tlc_value::RecordForm::Record)
+                    if f.len() == names.len() && f.iter().zip(&names).all(|((a, _), b)| a == b)
+            )
+        });
+        if all_same_rec {
+            let mixed_fields: Vec<bool> = (0..names.len())
+                .map(|i| {
+                    let col: Vec<Value> = xs
+                        .iter()
+                        .map(|x| match x {
+                            Value::Rec(f, _) => f[i].1.clone(),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    is_mixed_seq_slice(&col)
+                })
+                .collect();
+            if mixed_fields.iter().any(|&m| m) {
+                return xs
+                    .into_iter()
+                    .map(|x| match x {
+                        Value::Rec(f, warpspec_tlc_value::RecordForm::Record) => {
+                            let fields = f
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (n, v))| {
+                                    let v = if mixed_fields[i] {
+                                        to_tuple(v.clone())
+                                    } else {
+                                        v.clone()
+                                    };
+                                    (n.clone(), v)
+                                })
+                                .collect();
+                            Value::record_entries(fields)
+                        }
+                        _ => unreachable!(),
+                    })
+                    .collect();
+            }
+        }
+    }
+    xs
+}
+
 /// The widest bitset a state variable may pack, in elements; a set over a wider universe
 /// packs as a `Ty::Sparse` list of its members
 pub const MAX_SET_BITS: usize = 4096;
@@ -445,7 +516,7 @@ impl Ty {
                         cap: None,
                     }
                 }
-                Lazy::Subset(b) => Ty::Set(Rc::new(Univ::new(b.elems()?))),
+                Lazy::Subset(b) => Ty::Set(Rc::new(Univ::new(typeok_tuple_seqs(b.elems()?)))),
                 Lazy::RecSet(fs) => {
                     let mut out = Vec::new();
                     for (n, s) in fs {
@@ -546,6 +617,12 @@ impl Ty {
                     cap_c: false,
                 });
             }
+            // Mixed-length TypeOK sequence sets (such as `UNION {[1..n -> Vals] : n \in 0..k}`)
+            // list interval-domain functions even though runtime sequence ops (`<<>>`, `Append`,
+            // `SubSeq`) produce tuples; store tuple members here while `Univ::code_of` still
+            // checks `same_runtime_identity` on every stored value so interval assignments refuse
+            let xs = typeok_tuple_seqs(xs);
+            return Ok(Ty::Enum(Rc::new(Univ::new(xs))));
         }
         // records with one field set: a record type whose fields range over the values seen
         if let Value::Rec(f0, _) = &xs[0] {

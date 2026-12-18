@@ -3299,4 +3299,69 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
         assert_eq!(found.stop, None, "{name}");
         assert_eq!((found.distinct, found.generated), (1, 2), "{name}");
     }
+    let empty_fun_fault = run(
+        "empty_fun_apply_reached",
+        "---- MODULE EmptyFunFault ----\nEXTENDS Integers\nVARIABLES f, x\n\
+         Init == f = [k \\in {} |-> k] /\\ x = 0\nNext == UNCHANGED f /\\ x' = f[x]\n====\n",
+        "INIT Init\nNEXT Next\n",
+        |_| {
+            vec![
+                (
+                    Sort::Function {
+                        dom: Box::new(Sort::Int),
+                        range: Box::new(Sort::Int),
+                    },
+                    VarRepr::Function {
+                        keys: vec![],
+                        range: Box::new(int(0, 1)),
+                    },
+                ),
+                (Sort::Int, int(0, 1)),
+            ]
+        },
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&empty_fun_fault);
+    assert!(
+        found.stop.is_some(),
+        "applying an empty-domain function must stop with a fault"
+    );
+
+    // 8. SetOfTuplesValue.member on static functions: all-integer domains return FALSE,
+    // non-integer keys raise EvalError (TLC jar verified)
+    let int_key_product = run(
+        "int_key_product_member",
+        r#"---- MODULE IntKeyProduct ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF ((2 :> 1) \in ({1, 2} \X {1})) \/ ([i \in 2..3 |-> 0] \in ({1} \X {2})) THEN 1 ELSE 0
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&int_key_product);
+    assert_eq!(found.stop, None);
+    assert_eq!((found.distinct, found.generated), (1, 2));
+
+    let str_key_product = run(
+        "str_key_product_member",
+        r#"---- MODULE StrKeyProduct ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    let found = both(&str_key_product);
+    assert!(
+        found.stop.is_some(),
+        "expected EvalError on non-integer function key"
+    );
 }

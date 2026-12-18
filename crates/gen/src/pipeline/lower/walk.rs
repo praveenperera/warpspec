@@ -909,6 +909,7 @@ impl<'m> Ctx<'m> {
             },
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
+            CoreExpr::Binary(CoreBinOp::Apply, x, y) => self.apply(b, x, y, rep),
             CoreExpr::Binary(op, x, y) => self.binary(*op, x, y, rep),
             CoreExpr::Select {
                 cond,
@@ -1087,14 +1088,19 @@ impl<'m> Ctx<'m> {
             }
             O::And => Ok(self.boolean(x)?.and(self.boolean(y)?)?),
             O::Or => Ok(self.boolean(x)?.or(self.boolean(y)?)?),
-            O::Apply => self.apply(x, y, rep),
-            O::Pow | O::Range | O::Append | O::Concat => {
+            O::Apply | O::Pow | O::Range | O::Append | O::Concat => {
                 self.l.no(format!("{op:?} of values computed at run time"))
             }
         }
     }
 
-    fn apply(&self, f: &CoreVal, k: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+    fn apply(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        f: &CoreVal,
+        k: &CoreVal,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
         let fr = self.rep_of(f)?;
         let fv = self.operand(f, &fr)?;
         let u = self.u();
@@ -1104,7 +1110,10 @@ impl<'m> Ctx<'m> {
                     return self.l.no("a function's value in another form");
                 }
                 if self.u().values(*kind).is_empty() {
-                    // unreachable: an empty-domain function never passes the domain check
+                    // verify_core precedes every Apply with a domain check that always fails
+                    // for an empty domain; fail unconditionally here too so this dead branch
+                    // can never fabricate a zero if reached directly
+                    self.guard_fail(b, StagedVal::bool(false), None)?;
                     return Ok(rep.zero(u)?);
                 }
                 let (_, idx) = self.position(k, *kind)?;

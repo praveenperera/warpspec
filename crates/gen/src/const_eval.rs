@@ -2830,7 +2830,21 @@ impl Builtins {
                 }
             },
             ("_Possible!_Counts", []) if self.in_post() => match &self.finished {
-                Some(run) => run.possible_counts(),
+                Some(run) => {
+                    let key = self.order.string(POSSIBLE_REGISTER.into());
+                    let direct_write = self.registers.contains_key(&key)
+                        || self
+                            .frames
+                            .iter()
+                            .any(|f| f.writes.iter().any(|(k, _)| k == &key));
+                    if direct_write || run.named_unknown.is_some() {
+                        Err(crate::univ::Fault::unsupported(
+                            "_Possible!_Counts after a direct write to \"s:_possible\" is not supported on compiled postconditions",
+                        ))
+                    } else {
+                        run.possible_counts()
+                    }
+                }
                 None => Err("_Counts in a POSTCONDITION evaluated with no finished run".into()),
             },
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),

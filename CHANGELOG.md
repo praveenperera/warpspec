@@ -6,7 +6,7 @@
 
 - More models run on the Cranelift JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`. The JIT can compile large helpers as separate functions instead of copying them into each caller.
 - Compiled checks can loop over packed functions with fixed domains and reduce more states under `SYMMETRY` when values are interned. Liveness checks on the JIT and GPU can search large integer ranges with variable bounds and stop at the first decisive result or error.
-- The generator now lowers staged expressions directly to typed LIR. It no longer parses generated Rust or scalar expression text. The `.wscode` cache uses stable numeric IDs for imported symbols and checks the symbol table before loading code.
+- The generator now lowers staged expressions directly to typed LIR and emits the rustc runner from the same verified LIR module (sharing the 512-word state limit). It no longer parses generated Rust or scalar expression text. Checkpoints saved by earlier pre-LIR emitters are refused cleanly rather than resumed across different model identities. The `.wscode` cache uses stable numeric IDs for imported symbols and checks the symbol table before loading code.
 - GPU checks reject incomplete initial state records and invalid failure codes. Older models can still omit the order table.
 
 ### Checks and counterexamples

@@ -1103,7 +1103,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        if let Some((binds, body, fenv)) = self.lambda_of(f, env) {
+        if let Some((binds, body, fenv)) = self.lambda_of(f, env).map_err(Halt::Decline)? {
             let benv = self.lambda_frames(binds, &fenv, args, env, st, id)?;
             return self.value(body, &benv, st);
         }

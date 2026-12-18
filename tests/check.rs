@@ -12920,7 +12920,7 @@ fn copy_checkpoint(from: &Path, to: &Path) {
 /// as a model identity mismatch instead of corruptly resumed; current checkpoints resume
 /// across every CPU backend (`checkpoints_resume_under_every_cpu_backend`)
 #[test]
-fn a_checkpoint_master_saved_resumes() {
+fn a_checkpoint_master_saved_is_refused() {
     let dir = fresh_dir("checkpoint-master");
     std::fs::create_dir_all(&dir).expect("dir");
     let cases = [
@@ -13043,7 +13043,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
 /// A checkpoint saved by the retired pre-LIR emitter (3b56af78) is refused cleanly as a
 /// model identity mismatch on every CPU backend
 #[test]
-fn a_checkpoint_from_before_the_fault_flags_resumes() {
+fn a_checkpoint_from_before_the_fault_flags_is_refused() {
     let dir = fresh_dir("checkpoint-v021");
     std::fs::create_dir_all(&dir).expect("dir");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/CheckpointV021");

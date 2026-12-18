@@ -74,6 +74,9 @@ enum SetVal<'a> {
     },
 }
 
+/// The parts of a function constructor reached through aliases
+pub(super) type LambdaTarget<'a> = (&'a [Bind], &'a Expr, Env<'a>);
+
 impl<'a> Spec<'a> {
     /// Each bound's domain, evaluated once in source order, each checked enumerable before
     /// the next is evaluated
@@ -783,6 +786,16 @@ impl<'a> Spec<'a> {
                             Ok(acc)
                         }
                         Some(_) => Ok(self.bool(false)),
+                        None if matches!(
+                            c.node(),
+                            Node::Fun(kv) if kv.iter().all(|(k, _)| matches!(k.node(), Node::Int(_)))
+                        ) =>
+                        {
+                            // TLC's `SetOfTuplesValue.member` returns FALSE for any function whose
+                            // domain is an interval or contains only integers, faulting only on a
+                            // non-integer key
+                            Ok(self.bool(false))
+                        }
                         None => self.fail(
                             FaultCause::EvalError,
                             format!(
@@ -972,7 +985,7 @@ impl<'a> Spec<'a> {
         &self,
         f: &'a Expr,
         env: &Env<'a>,
-    ) -> Option<(&'a [Bind], &'a Expr, Env<'a>)> {
+    ) -> Result<Option<LambdaTarget<'a>>, DeclineReason> {
         self.lambda_of_at(f, env, 32)
     }
 
@@ -981,11 +994,15 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         env: &Env<'a>,
         depth: usize,
-    ) -> Option<(&'a [Bind], &'a Expr, Env<'a>)> {
-        let next = depth.checked_sub(1)?;
+    ) -> Result<Option<LambdaTarget<'a>>, DeclineReason> {
+        let Some(next) = depth.checked_sub(1) else {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "function constructor alias chain exceeds specialization depth limit".into(),
+            });
+        };
         match &f.kind {
             ExprKind::FuncCons(binds, body) if binds.iter().all(|b| !b.tuple) => {
-                Some((binds, body, env.clone()))
+                Ok(Some((binds, body, env.clone())))
             }
             ExprKind::Label(x) => self.lambda_of_at(x, env, next),
             ExprKind::Let(g, body) => self.lambda_of_at(body, &let_frame(g, env), next),
@@ -1045,7 +1062,7 @@ impl<'a> Spec<'a> {
                         self.lambda_of_at(&def.body, &at, next)
                     }
                     Some((Bound::Lazy(..) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _))
-                    | None => None,
+                    | None => Ok(None),
                 }
             }
             ExprKind::Call(op, args) if args.is_empty() => {
@@ -1054,7 +1071,7 @@ impl<'a> Spec<'a> {
                 if def.params.is_empty() && !def.rec_fn && !memo {
                     self.lambda_of_at(&def.body, &None, next)
                 } else {
-                    None
+                    Ok(None)
                 }
             }
             ExprKind::Lit(_)
@@ -1099,7 +1116,7 @@ impl<'a> Spec<'a> {
             | ExprKind::AngleAct(..)
             | ExprKind::Compose(..)
             | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => None,
+            | ExprKind::Temporal(..) => Ok(None),
         }
     }
 

@@ -258,7 +258,7 @@ impl<'a> Spec<'a> {
                     self.guard_value(e, env, k, st)
                 }
             },
-            ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st) {
+            ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let x = match self.value(rhs, env, &st) {
                         Ok(x) => x,
@@ -268,7 +268,7 @@ impl<'a> Spec<'a> {
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
-            ExprKind::In(lhs, set) => match self.target(lhs, env, &st) {
+            ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let s = match self.stream(set, env, &st) {
                         Ok(s) => s,
@@ -280,7 +280,7 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Builtin(warpspec_sema::hir::BuiltinId::Subseteq, args) if args.len() == 2 => {
                 // `x' \subseteq S` assigns `x'` each subset of S, as `x' \in SUBSET S`
-                match self.target(&args[0], env, &st) {
+                match self.target(&args[0], env, &st)? {
                     Some(v) if st.primed[v.index()].is_none() => {
                         let s = match self.subsets(&args[1], env, &st, id) {
                             Ok(s) => s,
@@ -352,14 +352,29 @@ impl<'a> Spec<'a> {
 
     /// The variable `lhs` assigns where it stands left of `=`, `\in` or `\subseteq`: `x'` in
     /// Next, `x` in Init, through labels, aliases and the argument a parameter names
-    fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St) -> Option<VarId> {
+    fn target(
+        &self,
+        lhs: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Result<Option<VarId>, DeclineReason> {
         self.target_at(lhs, env, st, 32)
     }
 
-    fn target_at(&self, lhs: &'a Expr, env: &Env<'a>, st: &St, depth: usize) -> Option<VarId> {
-        let next = depth.checked_sub(1)?;
+    fn target_at(
+        &self,
+        lhs: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        depth: usize,
+    ) -> Result<Option<VarId>, DeclineReason> {
+        let Some(next) = depth.checked_sub(1) else {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "assignment target alias chain exceeds specialization depth limit".into(),
+            });
+        };
         match (&lhs.kind, st.mode) {
-            (ExprKind::Primed(v), Mode::Next) | (ExprKind::Var(v), Mode::Init) => Some(*v),
+            (ExprKind::Primed(v), Mode::Next) | (ExprKind::Var(v), Mode::Init) => Ok(Some(*v)),
             (ExprKind::Prime(x), Mode::Next) => self.unprimed_var_at(x, env, next),
             (ExprKind::Label(x), _) => self.target_at(x, env, st, next),
             (ExprKind::Local(slot) | ExprKind::CallLocal(slot, _), _) => {
@@ -373,7 +388,7 @@ impl<'a> Spec<'a> {
                     {
                         self.target_at(&def.body, &at, st, next)
                     }
-                    _ => None,
+                    _ => Ok(None),
                 }
             }
             (ExprKind::Call(op, args), _) if args.is_empty() => {
@@ -381,15 +396,20 @@ impl<'a> Spec<'a> {
                 if def.params.is_empty() && !def.rec_fn {
                     self.target_at(&def.body, &None, st, next)
                 } else {
-                    None
+                    Ok(None)
                 }
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
     /// The variable an expression primed as a whole stands for (`P'` for `P == x`)
-    fn unprimed_var_at(&self, x: &'a Expr, env: &Env<'a>, depth: usize) -> Option<VarId> {
+    fn unprimed_var_at(
+        &self,
+        x: &'a Expr,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> Result<Option<VarId>, DeclineReason> {
         let st = St {
             mode: Mode::Init,
             primed: Vec::new(),
@@ -618,7 +638,7 @@ impl<'a> Spec<'a> {
         st: St,
         e: &'a Expr,
     ) -> A {
-        let Some((binds, body, fenv)) = self.lambda_of(f, env) else {
+        let Some((binds, body, fenv)) = self.lambda_of(f, env)? else {
             return self.guard_value(e, env, k, st);
         };
         let benv = match self.lambda_frames(binds, &fenv, args, env, &st, Some(e.id())) {
