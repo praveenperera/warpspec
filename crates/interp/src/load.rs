@@ -4999,6 +4999,16 @@ impl<'a> Loader<'a> {
                     self.safety_parts(&by, x, false, out, depth + 1)?;
                 }
             }
+            // nullary recursion has no changing arguments to terminate a split cycle
+            Ast::Ident(n)
+                if !self.vars.contains_key(n)
+                    && !self.substituted_copies.contains(n)
+                    && let Some((_, d)) = self.def_named(n)
+                    && d.in_recursive
+                    && d.params.is_empty() =>
+            {
+                self.safety_parts(n, &d.body, whole, out, depth + 1)?;
+            }
             // the scoped split must consult startup values before opening a definition
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) | Ast::Quant(true, ..) | Ast::Bool(_) => {
                 out.push(Part::Opaque {
