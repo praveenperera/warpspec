@@ -2503,9 +2503,9 @@ impl<'a> Loader<'a> {
                 };
                 // TLC keeps a replacement's value on the replacing definition alone, so each
                 // use of the replaced name computes that definition's written body anew,
-                // printing again, where the interpreter keeps one value for both
+                // printing again, where an uncopied replacement keeps one value for both
                 let replaced_by = match effective {
-                    Some(e) if e.index() != id => Some(e),
+                    Some(e) if e.index() != id && !overrides.contains_key(&d.name) => Some(e),
                     _ if self.scoped_bodies.contains(&OpId::from_index(id)) => {
                         Some(OpId::from_index(id))
                     }

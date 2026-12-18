@@ -283,7 +283,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]
+        shard: [
+          "1/12",
+          "2/12",
+          "3/12",
+          "4/12",
+          "5/12",
+          "6/12",
+          "7/12",
+          "8/12",
+          "9/12",
+          "10/12",
+          "11/12",
+          "12/12",
+        ]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 90
     env:
@@ -309,12 +322,12 @@ jobs:
           echo "WARPSPEC_TEST_CACHE_DIR=$RUNNER_TEMP/cli-test-cache" >> "$GITHUB_ENV"
           cargo test --locked -p warpspec --test soundness_audit --no-run
       - name: Check the Linux release inventory
-        if: matrix.shard == '1/6'
+        if: matrix.shard == '1/12'
         run: |
           cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
           diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
-        if: matrix.shard == '1/6'
+        if: matrix.shard == '1/12'
         timeout-minutes: 3
         run: python3 scripts/ci_tests.py fast-audit
       # cloudlease-ci pull requests already run every module in parallel in soundness-audit.yml
@@ -324,7 +337,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           test -n "$BASE"
-          cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
+          if [ "$SHARD" = "1/12" ]; then
+            cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
+          else
+            cargo xtask select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
+          fi
           cat "$RUNNER_TEMP/modules"
           if [ -s "$RUNNER_TEMP/modules" ]; then
             cargo fetch-corpus

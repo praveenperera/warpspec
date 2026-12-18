@@ -21,7 +21,7 @@ mod sequencing;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use warpspec_lir::interp::{Interp, Sink, Value};
+use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::{Dialect, GpuModule, emit, verify_probe};
 
 use backends::{c_family, c_head, device_source, interp, rust_emit, rustc, sanitized, scratch};
@@ -579,6 +579,58 @@ fn deep_select_chain_uses_constant_stack() {
             .unwrap()
     });
     assert_eq!(res, Ok(Value::Int(U64, 999)));
+
+    // an intermediate Select whose type disagrees with the outer and leaf types is still
+    // rejected as malformed IR
+    let bad_mid = Expr {
+        ty: Ty::Int(U64),
+        kind: ExprKind::Select(
+            Box::new(Expr {
+                ty: Ty::Bool,
+                kind: ExprKind::Bool(false),
+            }),
+            Box::new(Expr {
+                ty: Ty::Int(U64),
+                kind: ExprKind::Int(1),
+            }),
+            Box::new(Expr {
+                ty: Ty::Bool,
+                kind: ExprKind::Select(
+                    Box::new(Expr {
+                        ty: Ty::Bool,
+                        kind: ExprKind::Bool(true),
+                    }),
+                    Box::new(Expr {
+                        ty: Ty::Int(U64),
+                        kind: ExprKind::Int(2),
+                    }),
+                    Box::new(Expr {
+                        ty: Ty::Int(U64),
+                        kind: ExprKind::Int(3),
+                    }),
+                ),
+            }),
+        ),
+    };
+    let bad_m = Module {
+        funcs: vec![Func {
+            name: "bad".into(),
+            params: vec![],
+            ret: Ty::Int(U64),
+            sink: false,
+            locals: vec![],
+            labels: 0,
+            body: Block {
+                stmts: vec![Stmt::Return(Some(bad_mid))],
+            },
+        }],
+        ..m
+    };
+    let bad_it = Interp::new(&bad_m).unwrap();
+    assert!(
+        matches!(bad_it.call("bad", &mut [], None), Err(Error::Malformed(_))),
+        "intermediate Select with mismatched type must fail as malformed"
+    );
 }
 
 #[test]

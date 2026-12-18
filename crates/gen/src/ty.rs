@@ -209,15 +209,24 @@ fn first_len(vals: &[Value]) -> usize {
 
 /// Normalizes mixed-length interval-domain sequences inside a TypeOK set (such as
 /// `UNION {[1..n -> Vals] : n \in 0..k}` or records holding such a field) to tuple form,
-/// matching runtime `<<>>`/`Append`/`SubSeq` values while `Univ::code_of` still enforces
-/// `same_runtime_identity` on every stored value
-fn typeok_tuple_seqs(xs: Vec<Value>) -> Vec<Value> {
+/// returning `(members, changed)` so `TypeOK` keeps its exact forms unless a spec stores
+/// runtime tuples (`<<>>`/`Append`/`SubSeq`) into that variable
+fn typeok_tuple_seqs(xs: Vec<Value>) -> (Vec<Value>, bool) {
     let is_mixed_seq_slice = |vs: &[Value]| {
         !vs.is_empty()
             && vs.iter().all(|x| matches!(x, Value::Seq(_, _)))
             && vs.iter().any(
                 |x| !matches!(x, Value::Seq(t, _) if !t.is_empty() && t.len() == first_len(vs)),
             )
+    };
+    let is_non_tuple_seq = |v: &Value| {
+        matches!(
+            v,
+            Value::Seq(
+                _,
+                warpspec_tlc_value::Dom::Interval | warpspec_tlc_value::Dom::Listed
+            )
+        )
     };
     let to_tuple = |v: Value| match v {
         Value::Seq(t, warpspec_tlc_value::Dom::Interval | warpspec_tlc_value::Dom::Listed) => {
@@ -226,7 +235,12 @@ fn typeok_tuple_seqs(xs: Vec<Value>) -> Vec<Value> {
         other => other,
     };
     if is_mixed_seq_slice(&xs) {
-        return xs.into_iter().map(to_tuple).collect();
+        let changed = xs.iter().any(is_non_tuple_seq);
+        return if changed {
+            (xs.into_iter().map(to_tuple).collect(), true)
+        } else {
+            (xs, false)
+        };
     }
     if let Some(Value::Rec(f0, warpspec_tlc_value::RecordForm::Record)) = xs.first() {
         let names: Vec<_> = f0.iter().map(|(n, _)| n.clone()).collect();
@@ -247,35 +261,84 @@ fn typeok_tuple_seqs(xs: Vec<Value>) -> Vec<Value> {
                             _ => unreachable!(),
                         })
                         .collect();
-                    is_mixed_seq_slice(&col)
+                    is_mixed_seq_slice(&col) && col.iter().any(is_non_tuple_seq)
                 })
                 .collect();
             if mixed_fields.iter().any(|&m| m) {
-                return xs
-                    .into_iter()
-                    .map(|x| match x {
-                        Value::Rec(f, warpspec_tlc_value::RecordForm::Record) => {
-                            let fields = f
-                                .iter()
-                                .enumerate()
-                                .map(|(i, (n, v))| {
-                                    let v = if mixed_fields[i] {
-                                        to_tuple(v.clone())
-                                    } else {
-                                        v.clone()
-                                    };
-                                    (n.clone(), v)
-                                })
-                                .collect();
-                            Value::record_entries(fields)
-                        }
-                        _ => unreachable!(),
-                    })
-                    .collect();
+                return (
+                    xs.into_iter()
+                        .map(|x| match x {
+                            Value::Rec(f, warpspec_tlc_value::RecordForm::Record) => {
+                                let fields = f
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (n, v))| {
+                                        let v = if mixed_fields[i] {
+                                            to_tuple(v.clone())
+                                        } else {
+                                            v.clone()
+                                        };
+                                        (n.clone(), v)
+                                    })
+                                    .collect();
+                                Value::record_entries(fields)
+                            }
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                    true,
+                );
             }
         }
     }
-    xs
+    (xs, false)
+}
+
+impl Ty {
+    /// Whether this TypeOK type holds a mixed-length sequence universe whose members have
+    /// non-tuple (`Interval` or `Listed`) domain forms
+    pub(crate) fn has_typeok_non_tuple_seqs(&self) -> bool {
+        match self {
+            Ty::Enum(u) | Ty::Set(u) => typeok_tuple_seqs(u.list.clone()).1,
+            Ty::Rec(fs) => fs.iter().any(|(_, t)| t.has_typeok_non_tuple_seqs()),
+            Ty::Fun(kv) => kv.iter().any(|(_, t)| t.has_typeok_non_tuple_seqs()),
+            Ty::Var { fields, .. } => fields.iter().any(|(_, t)| t.has_typeok_non_tuple_seqs()),
+            Ty::Sparse { elem, .. } | Ty::Seq { elem, .. } => elem.has_typeok_non_tuple_seqs(),
+            Ty::Map { val, .. } => val.has_typeok_non_tuple_seqs(),
+            Ty::Int { .. } | Ty::Bool | Ty::Dyn => false,
+        }
+    }
+
+    /// Normalizes mixed-length non-tuple sequence universes inside this TypeOK type to tuple
+    /// form while `Univ::code_of` still enforces `same_runtime_identity` on every stored value
+    pub(crate) fn normalize_typeok_tuple_seqs(&mut self) {
+        match self {
+            Ty::Enum(u) | Ty::Set(u) => {
+                let (xs, changed) = typeok_tuple_seqs(u.list.clone());
+                if changed {
+                    *u = Rc::new(Univ::new(xs));
+                }
+            }
+            Ty::Rec(fs) => {
+                for (_, t) in fs {
+                    t.normalize_typeok_tuple_seqs();
+                }
+            }
+            Ty::Fun(kv) => {
+                for (_, t) in kv {
+                    t.normalize_typeok_tuple_seqs();
+                }
+            }
+            Ty::Var { fields, .. } => {
+                for (_, t) in fields {
+                    t.normalize_typeok_tuple_seqs();
+                }
+            }
+            Ty::Sparse { elem, .. } | Ty::Seq { elem, .. } => elem.normalize_typeok_tuple_seqs(),
+            Ty::Map { val, .. } => val.normalize_typeok_tuple_seqs(),
+            Ty::Int { .. } | Ty::Bool | Ty::Dyn => {}
+        }
+    }
 }
 
 /// The widest bitset a state variable may pack, in elements; a set over a wider universe
@@ -480,7 +543,7 @@ impl Ty {
                 },
                 Lazy::FunSet(d, c) => {
                     let ct = Ty::of_set(order, c)?;
-                    Ty::Fun(d.elems()?.into_iter().map(|k| (k, ct.clone())).collect())
+                    Ty::Fun(d.walk()?.into_iter().map(|k| (k, ct.clone())).collect())
                 }
                 // sets of sets too many for a bitset, as SUBSET of a described SUBSET, and
                 // bases too wide to list, as a record set whose fields multiply to millions:
@@ -516,7 +579,7 @@ impl Ty {
                         cap: None,
                     }
                 }
-                Lazy::Subset(b) => Ty::Set(Rc::new(Univ::new(typeok_tuple_seqs(b.elems()?)))),
+                Lazy::Subset(b) => Ty::Set(Rc::new(Univ::new(b.elems()?))),
                 Lazy::RecSet(fs) => {
                     let mut out = Vec::new();
                     for (n, s) in fs {
@@ -617,11 +680,6 @@ impl Ty {
                     cap_c: false,
                 });
             }
-            // Mixed-length TypeOK sequence sets (such as `UNION {[1..n -> Vals] : n \in 0..k}`)
-            // list interval-domain functions even though runtime sequence ops (`<<>>`, `Append`,
-            // `SubSeq`) produce tuples; store tuple members here while `Univ::code_of` still
-            // checks `same_runtime_identity` on every stored value so interval assignments refuse
-            let xs = typeok_tuple_seqs(xs);
             return Ok(Ty::Enum(Rc::new(Univ::new(xs))));
         }
         // records with one field set: a record type whose fields range over the values seen

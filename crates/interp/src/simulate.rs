@@ -142,6 +142,7 @@ pub(crate) fn run<'p>(
     }
     r.map_err(|e| match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
+        other if m.stage.get() != Stage::Startup => crate::check::after_startup(&m, other),
         other => other,
     })
 }

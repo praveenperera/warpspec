@@ -700,26 +700,30 @@ fn ambiguous_external_fields_stop_before_replay() {
     let path = dir.path().join("r.json");
     for field in ["a |-> 1, b", "], [a", "]", " a", "b "] {
         std::fs::write(&path, json!({field: 2}).to_string()).unwrap();
-        for (setup, check, cfg) in [
+        for (setup, check, cfg, interp_passes) in [
             (
                 "",
                 "A == [x |-> x, valid |-> Len(y) = 1 /\\ y[1] = rec]",
                 "INVARIANT Inv\nALIAS A",
+                false,
             ),
             (
                 "ASSUME TLCSet(1, <<rec>>)",
                 "Post == Len(TLCGet(1)) = 1 /\\ TLCGet(1)[1] = rec",
                 "POSTCONDITION Post",
+                true,
             ),
             (
                 "D == RandomElement({<<rec>>})",
                 r#"Post == Len(D) = 1 /\ D[1] = rec /\ TLCGet("distinct") = 2"#,
                 "POSTCONDITION Post",
+                false,
             ),
             (
                 "",
                 r#"Post == PrintT(ToTrace(CounterExample))"#,
                 "INVARIANT Inv\nPOSTCONDITION Post",
+                false,
             ),
         ] {
             let tla = format!(
@@ -739,7 +743,14 @@ Inv == x = 0
             let cfg = format!("INIT Init\nNEXT Next\n{cfg}\n");
             for b in BACKENDS.into_iter().chain(["interp"]) {
                 for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], b) {
-                    assert_record_refusal(&format!("{field:?} {check} on {at}"), code, &v);
+                    if interp_passes && !matches!(b, "jit" | "rustc") {
+                        // the interpreter runs POSTCONDITION directly on values without
+                        // text replay when no counterexample trace is rendered, matching TLC
+                        assert_eq!(code, Some(0), "{field:?} {check} on {at}: {v}");
+                        assert_eq!(counts(&v), (2, 3, 2), "{field:?} {check} on {at}: {v}");
+                    } else {
+                        assert_record_refusal(&format!("{field:?} {check} on {at}"), code, &v);
+                    }
                 }
             }
         }

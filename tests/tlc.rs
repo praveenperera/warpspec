@@ -2422,10 +2422,10 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     }
 }
 
-/// `DOMAIN` of a tuple keeps TLC's interval representation when printed or formatted with
-/// `ToString` in the interpreter (TLC prints `1..2` and `"1..3"`, never `{1, 2}`); legacy
-/// staging materializes small intervals, and compiled interval printing lands with the new
-/// compiler pipeline
+/// `DOMAIN` of a tuple or interval function keeps TLC's interval representation when printed
+/// or formatted with `ToString` (TLC prints `1..2`, `"1..3"`, and `{1, 2, 7}`, never `{1, 2}`);
+/// compiled backends must either print TLC's exact form or refuse cleanly so `auto` falls back
+/// to the interpreter
 #[test]
 fn domain_of_tuple_prints_as_interval() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2437,34 +2437,166 @@ fn domain_of_tuple_prints_as_interval() {
          EXTENDS Integers, TLC\n\
          VARIABLE x\n\
          Init == x = 0\n\
-         Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(ToString(DOMAIN <<x, 2, 3>>))\n\
+         Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(DOMAIN [i \\in 1..2 |-> x]) /\\ PrintT((DOMAIN <<x, 2>>) \\cup {7}) /\\ PrintT(ToString(DOMAIN <<x, 2, 3>>))\n\
          ====\n",
     )
     .expect("write DomTuplePrint.tla");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrint.cfg");
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .args([
+    let expected = serde_json::json!([
+        "1..2",
+        "1..2",
+        "{1, 2, 7}",
+        "\"1..3\"",
+        "1..2",
+        "1..2",
+        "{1, 2, 7}",
+        "\"1..3\""
+    ]);
+    for (backend, tier0_off, must_answer) in [
+        ("interp", false, true),
+        ("auto", false, true),
+        ("auto", true, false),
+        ("jit", true, false),
+        ("rustc", true, false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
             "check",
             "--cpu",
             "--cpu-backend",
-            "interp",
+            backend,
             "--threads",
             "1",
             "--no-cache",
             "--json",
             tla.to_str().unwrap(),
             cfg.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run DomTuplePrint");
-    let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrint json");
-    assert_eq!(out.status.code(), Some(0), "interp: {v}");
-    assert_eq!(v["result"], "ok", "interp: {v}");
-    assert_eq!(
-        v["prints"],
-        serde_json::json!(["1..2", "\"1..3\"", "1..2", "\"1..3\""]),
-        "interp: {v}"
-    );
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run DomTuplePrint");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrint json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(v["result"], "ok", "{backend}: {v}");
+            assert_eq!(v["prints"], expected, "{backend}: {v}");
+        } else if v["result"] == "ok" {
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(v["prints"], expected, "{backend}: {v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        }
+    }
+    // plain PrintT of DOMAIN <<x, 2>> without ToString must also never print {1, 2} on jit/rustc
+    let plain_tla = dir.path().join("DomTuplePrintPlain.tla");
+    let plain_cfg = dir.path().join("DomTuplePrintPlain.cfg");
+    std::fs::write(
+        &plain_tla,
+        "---- MODULE DomTuplePrintPlain ----\n\
+         EXTENDS Integers, TLC\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(DOMAIN [i \\in 1..2 |-> x]) /\\ PrintT((DOMAIN <<x, 2>>) \\cup {7})\n\
+         ====\n",
+    )
+    .expect("write DomTuplePrintPlain.tla");
+    std::fs::write(&plain_cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrintPlain.cfg");
+    let plain_expected =
+        serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
+    for (backend, tier0_off, must_answer) in [
+        ("interp", false, true),
+        ("auto", false, true),
+        ("auto", true, false),
+        ("jit", true, false),
+        ("rustc", true, false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            plain_tla.to_str().unwrap(),
+            plain_cfg.to_str().unwrap(),
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run DomTuplePrintPlain");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrintPlain json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
+            assert_eq!(v["result"], "ok", "plain {backend}: {v}");
+            assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
+        } else if v["result"] == "ok" {
+            assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
+            assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "plain {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "plain {backend}: {v}");
+        }
+    }
+    // a locally defined operator named `TLCEval` returning an interval must not be treated
+    // as TLC's builtin `TLCEval` (which materializes intervals to listed sets)
+    let shadow_tla = dir.path().join("LocalTlcEvalShadow.tla");
+    let shadow_cfg = dir.path().join("LocalTlcEvalShadow.cfg");
+    std::fs::write(
+        &shadow_tla,
+        "---- MODULE LocalTlcEvalShadow ----\n\
+         EXTENDS Integers\n\
+         T == INSTANCE TLC\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == LET TLCEval(a) == 1..2\n\
+                 IN x' = 1 - x /\\ T!PrintT(TLCEval(x)) /\\ T!ToString(TLCEval(x)) = \"1..2\"\n\
+         ====\n",
+    )
+    .expect("write LocalTlcEvalShadow.tla");
+    std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\n").expect("write LocalTlcEvalShadow.cfg");
+    let shadow_expected = serde_json::json!(["1..2", "1..2"]);
+    for (backend, tier0_off, must_answer) in [
+        ("interp", false, true),
+        ("auto", false, true),
+        ("auto", true, false),
+        ("jit", true, false),
+        ("rustc", true, false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+            shadow_tla.to_str().unwrap(),
+            shadow_cfg.to_str().unwrap(),
+        ]);
+        if tier0_off {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run LocalTlcEvalShadow");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("LocalTlcEvalShadow json");
+        if must_answer {
+            assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
+            assert_eq!(v["result"], "ok", "shadow {backend}: {v}");
+            assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
+        } else if v["result"] == "ok" {
+            assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
+            assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "shadow {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "shadow {backend}: {v}");
+        }
+    }
 }
 
 /// `-tool` frames the unwitnessed predicate, an undefined name and a name given twice under

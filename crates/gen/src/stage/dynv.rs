@@ -1106,7 +1106,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Lazy::Any => LazySet::Any,
                 Lazy::Seq(x) => LazySet::Seq(b(x)?),
                 Lazy::Subset(x) => LazySet::Subset(b(x)?),
-                Lazy::FunSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
+                Lazy::FunSet(d, r) => {
+                    let d = self.materialize_small_interval(d.clone());
+                    LazySet::FuncSet(b(&d)?, b(r)?)
+                }
                 Lazy::Product(xs) => {
                     LazySet::Product(xs.iter().map(|x| self.lazy_set(x)).collect::<R<_>>()?)
                 }

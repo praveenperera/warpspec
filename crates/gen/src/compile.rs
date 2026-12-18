@@ -56,10 +56,20 @@ pub(crate) fn compile(
         let mut forms = StagedForms {
             seen: Rc::new(RefCell::new(seen.clone())),
             after_init: None,
+            tuple_seq_candidates: Vec::new(),
         };
         let res = compile_staged(feedback, session, args, extra, reach, promoted, &mut forms)
             .map_err(|e| {
-                if promoted.is_empty() {
+                if !forms.tuple_seq_candidates.is_empty()
+                    && format!("{e:#}")
+                        .contains("equal values TLC holds apart, in one encoded universe")
+                {
+                    TupleSeqMismatch {
+                        vars: std::mem::take(&mut forms.tuple_seq_candidates),
+                        cause: e,
+                    }
+                    .into()
+                } else if promoted.is_empty() {
                     e
                 } else {
                     Promoted {
@@ -255,6 +265,7 @@ impl InitStream {
 struct StagedForms {
     seen: Rc<RefCell<stage::Seen>>,
     after_init: Option<stage::Seen>,
+    tuple_seq_candidates: Vec<String>,
 }
 
 fn compile_staged(
@@ -779,6 +790,11 @@ fn compile_staged(
         let t = match found {
             // the invariant claims the type, so a value outside it violates that invariant
             Some(mut t) => {
+                if args.tuple_seq_vars.contains(v) {
+                    t.normalize_typeok_tuple_seqs();
+                } else if t.has_typeok_non_tuple_seqs() {
+                    forms.tuple_seq_candidates.push(v.clone());
+                }
                 t.claimed(v);
                 if typed_by_key(&g, &inv_conj, v, &mut t) {
                     notes.push(format!(
@@ -3317,6 +3333,22 @@ impl std::fmt::Display for Promoted {
 
 impl std::error::Error for Promoted {}
 
+/// A `TypeOK` mixed-length sequence universe held interval/listed domains while `Init`/`Next`
+/// stored tuple values (`<<>>`, `Append`, `SubSeq`) into one or more of `vars`
+#[derive(Debug)]
+struct TupleSeqMismatch {
+    vars: Vec<String>,
+    cause: color_eyre::eyre::Report,
+}
+
+impl std::fmt::Display for TupleSeqMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.cause)
+    }
+}
+
+impl std::error::Error for TupleSeqMismatch {}
+
 /// An open sequence whose elements leave no space for its length
 #[derive(Debug)]
 struct WideSequence {
@@ -3788,6 +3820,39 @@ fn generate_leaves(
         Err(e) => e,
         out => return out,
     };
+    if let Some(m) = first.downcast_ref::<TupleSeqMismatch>() {
+        let vars = m.vars.clone();
+        let with_tuple_seqs = |extra: &BTreeSet<String>| Args {
+            tuple_seq_vars: args.tuple_seq_vars.union(extra).cloned().collect(),
+            ..args.clone()
+        };
+        let all: BTreeSet<String> = vars.iter().cloned().collect();
+        if let Ok(out) = generate_leaves(session, encoding, &with_tuple_seqs(&all)) {
+            return Ok(out);
+        }
+        // When a spec has both interval-typed and tuple-typed sequence variables, normalize
+        // only the subset that actually stores tuples; a single variable mixing both still fails
+        if vars.len() > 1 {
+            for skip in &vars {
+                let subset: BTreeSet<String> =
+                    vars.iter().filter(|v| *v != skip).cloned().collect();
+                if let Ok(out) = generate_leaves(session, encoding, &with_tuple_seqs(&subset)) {
+                    return Ok(out);
+                }
+            }
+            for single in &vars {
+                let mut subset = BTreeSet::new();
+                subset.insert(single.clone());
+                if let Ok(out) = generate_leaves(session, encoding, &with_tuple_seqs(&subset)) {
+                    return Ok(out);
+                }
+            }
+        }
+        return Err(first
+            .downcast::<TupleSeqMismatch>()
+            .expect("checked downcast")
+            .cause);
+    }
     let (leaves, why) = if let Some(w) = first.downcast_ref::<StillWidening>() {
         (w.leaves.clone(), "inferred types kept widening".to_string())
     } else if let Some(p) = first.downcast_ref::<Promoted>() {

@@ -578,7 +578,14 @@ fn sym_mem(x: &Value, s: &Value, sym: &Lazy, ord: &TlcOrder) -> R<Option<bool>> 
             let dom = ord
                 .tracker
                 .stage_set(g.iter().map(|(k, _)| k.clone()).collect());
-            if !cv_tlc_eq(d, &dom, ord).map_err(demote_module_err)? {
+            let d_cmp = if matches!(d, Value::Lazy(s) if matches!(**s, Lazy::Interval(..)))
+                && let Ok(ks) = d.walk()
+            {
+                std::borrow::Cow::Owned(ord.tracker.stage_set(ks))
+            } else {
+                std::borrow::Cow::Borrowed(d)
+            };
+            if !cv_tlc_eq(&d_cmp, &dom, ord).map_err(demote_module_err)? {
                 return Ok(Some(false));
             }
             // TLC normalizes the function first, testing its values in its order of the keys

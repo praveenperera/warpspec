@@ -1534,6 +1534,16 @@ fn run(
                     "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
                 ));
             }
+            // the stop keeps what startup printed, as TLC printed it before any simulation
+            (Err(warpspec_interp::Stop::UnsupportedAfterStartup { why, startup }), Use::Only) => {
+                startup_first(report, &startup, startup.len());
+                return Err(Stop::unsupported(format!(
+                    "unsupported by the interpreter: {why}"
+                ))
+                .with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ));
+            }
             (Err(e), _) => {
                 report.tier0 = Some(tier0(Outcome::Declined, Some(e.message().to_string())));
                 return Ok(None);

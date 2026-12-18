@@ -717,18 +717,54 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         Ok(v)
     }
 
+    /// Whether two types have the exact same [`Value::has_shape`] predicate
+    fn same_shape(a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Bool, Ty::Bool) | (Ty::Unit, Ty::Unit) => true,
+            (Ty::Int(i), Ty::Int(j)) => i == j,
+            (Ty::Array(_, m), Ty::Array(_, n)) => m == n,
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len(),
+            _ => false,
+        }
+    }
+
+    fn is_unit_compat(t: &Ty) -> bool {
+        matches!(t, Ty::Unit) || matches!(t, Ty::Tuple(ts) if ts.is_empty())
+    }
+
     fn expr(&mut self, fr: &mut Frame<'m>, mut e: &'m Expr) -> R<Value> {
         // between two calls the nested expressions take stack too, which an unoptimized
         // build spends freely
         self.stack_room()?;
         let outer_ty = &e.ty;
-        // unwind Select chains iteratively so deep decision trees use constant stack
+        // unwind Select chains iteratively so deep decision trees use constant stack while
+        // preserving shape validation at every traversed Select node
+        let mut mismatch_ty: Option<&'m Ty> = None;
+        let mut saw_unit = false;
         while let ExprKind::Select(c, x, y) = &e.kind {
+            if !Self::same_shape(&e.ty, outer_ty) {
+                if Self::is_unit_compat(&e.ty) && Self::is_unit_compat(outer_ty) {
+                    saw_unit = true;
+                } else {
+                    mismatch_ty.get_or_insert(&e.ty);
+                }
+            }
             e = if self.cond(fr, c)? { x } else { y };
         }
         let v = self.eval(fr, e)?;
-        if !v.has_shape(&e.ty) || !v.has_shape(outer_ty) {
+        if !v.has_shape(&e.ty) {
+            return malformed(format!("{v:?} for an expression of type {:?}", e.ty));
+        }
+        if !v.has_shape(outer_ty) {
             return malformed(format!("{v:?} for an expression of type {:?}", outer_ty));
+        }
+        if saw_unit && !v.has_shape(&Ty::Unit) {
+            return malformed(format!("{v:?} for an expression of type {:?}", Ty::Unit));
+        }
+        if let Some(ty) = mismatch_ty
+            && !v.has_shape(ty)
+        {
+            return malformed(format!("{v:?} for an expression of type {ty:?}"));
         }
         Ok(v)
     }

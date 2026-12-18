@@ -2373,7 +2373,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 unreachable!("not constructed during staging")
             }
             Lazy::FunSet(d, c) => self.demote_module(cx, |cx| {
-                self.map_in_fns(cx, keys, dom, vals, &V::C(d.clone()), |_| Some(set(c)))
+                let d = self.materialize_small_interval(d.clone());
+                self.map_in_fns(cx, keys, dom, vals, &V::C(d), |_| Some(set(c)))
             })?,
             Lazy::Product(ss) => self.demote_module(cx, |cx| {
                 let parts: Vec<V> = ss.iter().map(set).collect();

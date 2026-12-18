@@ -2450,10 +2450,12 @@ impl Builtins {
             Value::Lazy(sym) => match &**sym {
                 Lazy::FunSet(d, c) => {
                     let mut kv = Vec::new();
-                    for k in d.elems()? {
+                    for k in d.walk()? {
                         kv.push((k, self.draw(c)?));
                     }
-                    Ok(self.order.tracker.stage_fun(kv))
+                    self.order
+                        .tracker
+                        .function_member(kv, warpspec_tlc_value::Dom::of(d))
                 }
                 Lazy::RecSet(fs) => {
                     let mut out = Vec::new();
@@ -6042,7 +6044,7 @@ fn unrank_cv(order: &TlcOrder, s: &Value, idx: u128) -> R<Value> {
                 Ok(Value::tuple_entries(out))
             }
             Lazy::FunSet(dom, rng) => {
-                let keys = dom.elems()?;
+                let keys = dom.walk()?;
                 if keys.is_empty() {
                     return Ok(Value::tuple_entries(Vec::new()));
                 }
@@ -6056,7 +6058,9 @@ fn unrank_cv(order: &TlcOrder, s: &Value, idx: u128) -> R<Value> {
                     rem /= c_rng;
                     kv.push((k, unrank_cv(order, rng, sub)?));
                 }
-                Ok(order.tracker.stage_fun(kv))
+                order
+                    .tracker
+                    .function_member(kv, warpspec_tlc_value::Dom::of(dom))
             }
             Lazy::RecSet(fs) => {
                 let mut rem = idx;

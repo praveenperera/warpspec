@@ -103,12 +103,12 @@ fn a_substitution_tlc_cannot_compute_at_startup_refuses_the_cfg() {
         assert_eq!(interp(&tla, cfg, &[]), Some(1), "{what} on interp");
     }
     // a constant whose computation fails stands where the spec never uses it (exit 0, 1
-    // distinct, 2 generated); tier 0 leaves that to the compiled pipeline too
+    // distinct, 2 generated); the interpreter now matches TLC directly as well
     let tla = format!("{head}D == Assert(FALSE, \"no\")\nInit == x = 0\nNext == x' = x\n====\n");
     assert_verdict("SubstAssertFalse", &tla, cfg, &[], Verdict::Ok(1, 2));
     assert_eq!(
         interp(&tla, cfg, &[]),
-        Some(1),
+        Some(0),
         "SubstAssertFalse on interp"
     );
 }

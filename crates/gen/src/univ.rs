@@ -1233,7 +1233,7 @@ impl Staged for Value {
         Ok(match &**s {
             Lazy::FunSet(d, c) => {
                 let dom = Dom::of(d);
-                let d = d.elems()?;
+                let d = d.walk()?;
                 // [{} -> C] is {<<>>} whatever C is, an infinite C included
                 let c = if d.is_empty() { Vec::new() } else { c.elems()? };
                 Box::new(Choices::new(vec![c; d.len()]).map(move |vs| {

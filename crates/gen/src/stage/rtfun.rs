@@ -295,7 +295,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let (dom, es) = fun.listed()?;
         let parts = match s {
             V::C(Value::Lazy(sym)) => match &**sym {
-                Lazy::FunSet(d, c) => Some((V::C(d.clone()), V::C(c.clone()))),
+                Lazy::FunSet(d, c) => {
+                    let d = self.materialize_small_interval(d.clone());
+                    Some((V::C(d), V::C(c.clone())))
+                }
                 _ => None,
             },
             V::X(sx) => match &**sx {

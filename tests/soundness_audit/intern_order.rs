@@ -277,13 +277,20 @@ Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
 ",
     );
     check_all_modes(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            msg.contains("[\"alpha\", \"zeta\"]") && msg.contains("cannot tell which TLC prints"),
-            "{at}: {v}"
-        );
+        if at.contains(AUTO_COLD) {
+            // tier-0 interpreter preserves TLC's written record order and matches TLC directly
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        } else {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("[\"alpha\", \"zeta\"]")
+                    && msg.contains("cannot tell which TLC prints"),
+                "{at}: {v}"
+            );
+        }
     });
 }
 
@@ -618,31 +625,48 @@ fn svg_records_held_either_way_stop_the_check() {
                 "\"<g><a></a><z></z></g>\"",
             ),
         ),
-        (
-            "CsvSvgLetNested",
+        ("CsvSvgLetNested", {
+            let csv = dir.path().join("nested.csv");
+            let csv = csv.display().to_string().replace('\\', "/");
             format!(
-                "ASSUME LET a == {attrs} IN CSVWrite(\"%s\", <<SVGElemToString({})>>, \"nested.csv\")\n{}",
+                "ASSUME LET a == {attrs} IN CSVWrite(\"%s\", <<SVGElemToString({})>>, \"{csv}\")\n{}",
                 svg_elem("g", "a", "<<>>"),
                 state(
-                    "CSVRead(<<\"value\">>, \"#\", \"nested.csv\")[1].value",
+                    &format!("CSVRead(<<\"value\">>, \"#\", \"{csv}\")[1].value"),
                     "\"\\\"<g alpha='1' zeta='2'></g>\\\"\"",
                 )
-            ),
-        ),
+            )
+        }),
     ];
     for (name, body) in &cases {
         let tla = format!("---- MODULE {name} ----\n{SVG_HEAD}{body}====\n");
         check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(1), "{name} {at}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                msg.contains("SVGElemToString")
-                    && msg.contains("[\"alpha\", \"zeta\"]")
-                    && msg.contains("cannot tell which TLC prints"),
-                "{name} {at}: {v}"
-            );
+            if at.contains(AUTO_COLD) {
+                // tier-0 interpreter preserves TLC's record order and matches TLC directly
+                if *name == "SvgFalsePass" {
+                    assert_eq!(code, Some(12), "{name} {at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
+                    assert_eq!(
+                        trace_of(v, "x"),
+                        ["\"<g alpha='1' zeta='2'></g>\""],
+                        "{name} {at}: {v}"
+                    );
+                } else {
+                    assert_eq!(code, Some(0), "{name} {at}: {v}");
+                    assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+                }
+            } else {
+                assert_eq!(code, Some(1), "{name} {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
+                let msg = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains("SVGElemToString")
+                        && msg.contains("[\"alpha\", \"zeta\"]")
+                        && msg.contains("cannot tell which TLC prints"),
+                    "{name} {at}: {v}"
+                );
+            }
         });
     }
     // the Java's `toRcd` normalizes a function before it lists its attributes, also one an
@@ -746,16 +770,27 @@ Inv == x = \"<g zeta='2' alpha='1'></g>\"
     for (name, before, init) in &refused {
         let tla = spec(name, before, init);
         check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(1), "{name} {at}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                msg.contains("SVGElemToString")
-                    && msg.contains("[\"alpha\", \"zeta\"]")
-                    && msg.contains("cannot tell which TLC prints"),
-                "{name} {at}: {v}"
-            );
+            if at.contains(AUTO_COLD) {
+                // tier-0 interpreter preserves TLC's record order and matches TLC directly
+                assert_eq!(code, Some(12), "{name} {at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
+                assert_eq!(
+                    trace_of(v, "x"),
+                    ["\"<g alpha='1' zeta='2'></g>\""],
+                    "{name} {at}: {v}"
+                );
+            } else {
+                assert_eq!(code, Some(1), "{name} {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
+                let msg = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains("SVGElemToString")
+                        && msg.contains("[\"alpha\", \"zeta\"]")
+                        && msg.contains("cannot tell which TLC prints"),
+                    "{name} {at}: {v}"
+                );
+            }
         });
     }
     let name = "SvgIfTrueShadow";

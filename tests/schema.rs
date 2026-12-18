@@ -652,7 +652,14 @@ Post == PrintT(<<"POST", Pick>>)
     for extra in [&[][..], &["--simulate", "--num-traces", "3", "--seed", "1"]] {
         let args = [&base[..], extra].concat();
         let report = check_tier0(&v, &args, &[], 1, "stopped");
-        assert_closed_stop(&report, 0);
+        // TLC folds constant-level `Post == PrintT(<<"POST", Pick>>)` at startup, so a
+        // post-startup refusal keeps that single startup print and discards all search prints
+        assert_closed_stop(&report, 1);
+        let prints = report["prints"].as_array().unwrap();
+        assert!(
+            prints[0].as_str().unwrap().starts_with("<<\"POST\", "),
+            "expected startup print only: {report:#}"
+        );
         assert_eq!(report["error"]["kind"], "generation", "{report:#}");
         assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
