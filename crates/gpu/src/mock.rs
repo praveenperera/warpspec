@@ -3329,6 +3329,82 @@ fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
     }
 }
 
+/// Each search the backends share refuses a probe's model that left out a check, before
+/// its device runs anything
+#[test]
+fn every_shared_search_refuses_a_model_that_left_out_a_check() {
+    let mut meta = base_meta(vec![0], vec![]);
+    meta.dropped_checks = true;
+    let dev = MockBfsModel {
+        succ: |s| vec![s],
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: false,
+        mem_words: 0,
+    };
+    let plain = PlainConfig {
+        slots: 16,
+        max_slots: 16,
+        frontier: 8,
+        max_frontier: 8,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    match run_plain(&dev, &meta, &plain, Instant::now()) {
+        Err(SearchError::Stopped(why)) => assert_eq!(
+            why,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        ),
+        other => panic!("run_plain: expected a refusal, got {:?}", other.err()),
+    }
+    let mut compact = MockDeviceCompact::new(|s| vec![s], |s| s + 1, |_| 0, 100, 100, 100);
+    let cfg = DeviceCompactConfig {
+        slots: 100,
+        frontier: 100,
+        cands: 100,
+        buckets: cset::MIN_NB,
+        levels: false,
+        progress: None,
+    };
+    match run_device_compact(&mut compact, &meta, &cfg, Instant::now()) {
+        Err(SearchError::Stopped(why)) => assert_eq!(
+            why,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        ),
+        other => panic!(
+            "run_device_compact: expected a refusal, got {:?}",
+            other.err()
+        ),
+    }
+    let mut adapter = SpillAdapter::new(MockSpill::new(|_| 0..1, 4));
+    let err = run_host_compact(&mut adapter, &meta, 1, false)
+        .err()
+        .expect("run_host_compact refuses");
+    assert_eq!(
+        err.to_string(),
+        "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let spill = SpillConfig {
+        dir: dir.path().to_path_buf(),
+        ram: 0,
+    };
+    let err = run_spill(&mut adapter, &meta, &spill, 1, false)
+        .err()
+        .expect("run_spill refuses");
+    assert_eq!(
+        err.to_string(),
+        "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+    );
+}
+
 #[test]
 fn seed_resolution_refuses_incomplete_device_results() {
     use warpspec_lir::meta::{InitError, Stop};

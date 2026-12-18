@@ -247,6 +247,7 @@ impl Simulator {
         }
         let t = Instant::now();
         let model: &Model = kernels.model();
+        warpspec_gpu::checks_kept(&model.meta)?;
         model
             .meta
             .refuse_under_view(ViewMode::Simulate)

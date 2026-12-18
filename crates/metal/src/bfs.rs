@@ -907,6 +907,19 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     }
 
     #[test]
+    fn a_model_that_left_out_a_check_never_reaches_the_simulator() {
+        let mut m = stepper();
+        m.meta.dropped_checks = true;
+        let Err(err) = crate::sim::Simulator::new(&m) else {
+            panic!("a simulation of a probe's model");
+        };
+        assert_eq!(
+            err.to_string(),
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        );
+    }
+
+    #[test]
     fn a_full_metal_table_still_reports_a_deadlock() {
         let gpu = Gpu::new().expect("a Metal device");
         let lib = gpu.compile(&stepper().source()).expect("compile");

@@ -458,6 +458,7 @@ pub fn run_spill<D: SpillDevice>(
     threads: usize,
     levels: bool,
 ) -> Result<SpillOutcome> {
+    crate::checks_pruned(meta).map_err(|e| eyre::eyre!("{e}"))?;
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
     adapter.claim_run(meta.symmetry, true)?;

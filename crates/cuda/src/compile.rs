@@ -631,6 +631,29 @@ pub(crate) fn write_cached(
     }
 }
 
+/// Kernels for tests that never load them
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Compiler, Kernels};
+    use crate::{Model, Program};
+
+    /// The kernels of `model` for `program`, with no code, for a test that ends before a load
+    pub(crate) fn unloaded(model: Model, program: Program) -> Kernels {
+        Kernels {
+            model,
+            program,
+            arch: String::new(),
+            cubin: None,
+            ptx: None,
+            key: String::new(),
+            cached: false,
+            cache_written: false,
+            compile_s: 0.0,
+            compiler: Compiler::DirectPtx,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;
