@@ -5,7 +5,8 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
 
   crates             cargo test for every workspace crate but warpspec, doc tests included
   cli                warpspec's unit tests and every integration suite not listed below
-  <separate suite>   an unsharded warpspec suite in SEPARATE_CLI, run in its own job
+  widen, cache_eviction  paired CLI suites, each with its own cache
+  macos-tlc K/2      half of tlc.rs on hosted macOS
   xtask              xtask's tests but the ones that need TLC
   windows-tlc-smoke  Windows CLI, file and compiled backend checks for pull requests
   windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
@@ -81,7 +82,8 @@ SHARD_THREADS = {"check": 1, "soundness_audit": 2}
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-SEPARATE_CLI = {"cache_eviction", "widen"}
+CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade"), "widen": ("widen", "cross_product")}
+SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends
 WINDOWS_TLC_SMOKE = {
@@ -114,13 +116,13 @@ def fail(message):
     sys.exit(2)
 
 
-def cargo(*args, capture=False):
+def cargo(*args, capture=False, env=None):
     """Runs cargo from the repository root; its stdout when `capture`"""
     command = ["cargo", *args]
     print("+ " + " ".join(command), file=sys.stderr, flush=True)
     if capture:
         return subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
-    subprocess.run(command, cwd=ROOT, check=True)
+    subprocess.run(command, cwd=ROOT, check=True, env=env)
     return None
 
 
@@ -174,7 +176,7 @@ def matrix(include_soundness=False, soundness_only=False):
                       "cache": "crates", "save": True})
         parts.append({"name": "cli", "part": "cli", "shard": "",
                       "cache": "cli", "save": True})
-        for suite in sorted(SEPARATE_CLI):
+        for suite in sorted(CLI_JOBS):
             parts.append({"name": suite, "part": suite, "shard": "",
                           "cache": "cli", "save": False})
         parts.append({"name": "xtask", "part": "xtask", "shard": "",
@@ -236,21 +238,26 @@ def load_timings(suite, path=None):
             or isinstance(seconds, bool)
             or not isinstance(seconds, (int, float))
             or not math.isfinite(seconds)
-            or seconds <= 0
+            or seconds <= 0 or seconds > 86400
         ):
-            fail(f"{source}[{suite!r}][{name!r}] must be a positive finite number, not {seconds!r}")
+            fail(f"{source}[{suite!r}][{name!r}] must be a positive duration of at most 86400 seconds, not {seconds!r}")
         timings[name] = float(seconds)
     return timings
 
 
 def shards(names, n, timings=None):
     """`names` split into `n` shards: LPT-balanced by `timings` when recorded, else round-robin"""
+    if len(set(names)) != len(names):
+        fail("duplicate test name")
     if not timings or not any(name in timings for name in names):
         return [names[k::n] for k in range(n)]
+    # integer microseconds keep equal loads tied in both CI and release evidence
+    timings = {name: max(1, math.floor(seconds * 1_000_000 + 0.5))
+               for name, seconds in timings.items()}
     default_weight = statistics.median(timings.values())
     ordered = sorted(names, key=lambda name: (-timings.get(name, default_weight), name))
     buckets = [[] for _ in range(n)]
-    loads = [0.0] * n
+    loads = [0] * n
     for name in ordered:
         idx = min(range(n), key=lambda i: (loads[i], len(buckets[i]), i))
         buckets[idx].append(name)
@@ -287,6 +294,14 @@ def check_shard_args(extra):
                  f"it accepts: {', '.join(sorted(SHARD_FLAGS | SHARD_OPTIONS))}")
 
 
+def shard_names(part, suite):
+    """Apply the hosted macOS exclusions before balancing, retaining the full libtest count."""
+    names = listed(suite)
+    if part == "macos-tlc":
+        return [name for name in names if "metal" not in name and "real_rustc" not in name], len(names)
+    return names, len(names)
+
+
 def run_shard(part, shard, extra):
     suite, n = SHARDED_PARTS[part]
     k = parse_shard(part, shard, n)
@@ -294,13 +309,13 @@ def run_shard(part, shard, extra):
     threads = SHARD_THREADS.get(suite)
     if threads is not None and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
         extra = [*extra, f"--test-threads={threads}"]
-    names = listed(suite)
+    names, total = shard_names(part, suite)
     timings = load_timings(suite)
     mine = shards(names, n, timings)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
     if not mine:
         fail(f"empty shard {shard}")
-    run_exact(suite, mine, len(names), extra)
+    run_exact(suite, mine, total, extra)
 
 
 def run_exact(suite, names, total, extra):
@@ -357,12 +372,16 @@ def run(part, shard, extra):
         serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
         for s in serial_suites:
             cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
-    elif part in SEPARATE_CLI:
+    elif part in CLI_JOBS:
         cli_suites()
-        if part in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
-            extra = [*extra, "--test-threads=1"]
-        suite_tail = ["--", *extra] if extra else []
-        cargo("test", "--locked", "-p", "warpspec", "--test", part, *suite_tail)
+        root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
+        for suite in CLI_JOBS[part]:
+            args = list(extra)
+            if suite in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in args):
+                args.append("--test-threads=1")
+            env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
+            cargo("test", "--locked", "-p", "warpspec", "--test", suite,
+                  *(["--", *args] if args else []), env=env)
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
@@ -380,7 +399,7 @@ def plan(part):
     if part not in SHARDED_PARTS:
         fail(f"{part} is not sharded")
     suite, n = SHARDED_PARTS[part]
-    names = listed(suite)
+    names, _ = shard_names(part, suite)
     timings = load_timings(suite)
     use_timings = bool(timings) and any(name in timings for name in names)
     default_weight = statistics.median(timings.values()) if use_timings else 0.0
@@ -414,6 +433,25 @@ def run_fixed(suite, selected, extra):
     run_exact(suite, sorted(selected), len(names), extra)
 
 
+def audit_matrix(modules):
+    """Use one known test per selected module as a lower bound on the test count."""
+    requested = sorted(set(Path(modules).read_text().splitlines()))
+    timings = load_timings("soundness_audit")
+    costs = dict.fromkeys(requested, 0)
+    for name, seconds in timings.items():
+        module = name.partition("::")[0]
+        if module in costs:
+            costs[module] += seconds
+    # target the mean full shard cost without building the test binary in the planner
+    limit = RELEASE_ONLY_SHARDED["soundness_audit"]
+    target = sum(timings.values()) / limit if timings else 1
+    fallback = statistics.median(timings.values()) if timings else 1
+    count = math.ceil(sum(cost or fallback for cost in costs.values()) / target)
+    n = max(1, min(limit, len(requested), count))
+    print("audit_shards=" + json.dumps([f"{k}/{n}" for k in range(1, n + 1)]))
+    print("audit_modules=" + json.dumps(requested))
+
+
 def audit(modules, shard=None):
     names = listed("soundness_audit")
     requested = set(Path(modules).read_text().splitlines())
@@ -428,7 +466,7 @@ def audit(modules, shard=None):
             fail(f"a shard is K/N, not {shard!r}")
         if n < 1 or not 1 <= k <= n:
             fail(f"no shard {k} of {n}")
-        mine = shards(selected, n)[k - 1]
+        mine = shards(selected, n, load_timings("soundness_audit"))[k - 1]
         print(
             f"soundness_audit affected shard {k}/{n}: {len(mine)} of {len(selected)} selected tests",
             file=sys.stderr,
@@ -446,6 +484,8 @@ def main(argv):
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
     match args:
+        case ["audit-matrix", modules] if not extra:
+            audit_matrix(modules)
         case ["fast-audit"] if not extra:
             run_fixed("soundness_audit", FAST_AUDIT, [])
         case ["affected-audit", modules] if not extra:

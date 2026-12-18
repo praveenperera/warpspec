@@ -1,5 +1,6 @@
 //! Run the CI soundness partition with one queue shared by all worker slots
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -133,12 +134,56 @@ pub(crate) fn listed(output: &str) -> Result<Vec<&str>> {
     Ok(names)
 }
 
-// scripts/ci_tests.py takes names[k-1::18] for each one-based shard k
+// use integer microseconds so equal loads stay equal across Rust and Python
+#[derive(Deserialize)]
+struct Timings {
+    #[serde(default)]
+    soundness_audit: BTreeMap<String, f64>,
+}
+
 pub(crate) fn partition<'a>(names: &'a [&'a str]) -> impl Iterator<Item = (Shard, &'a str)> {
-    (1..=AUDIT_SHARDS)
-        .map(Shard)
-        .cycle()
-        .zip(names.iter().copied())
+    let timings: Timings = serde_json::from_str(include_str!("../../scripts/ci_test_timings.json"))
+        .expect("valid checked-in timings");
+    weighted(names, timings)
+        .expect("valid test durations")
+        .into_iter()
+}
+
+fn weighted<'a>(names: &[&'a str], timings: Timings) -> Result<Vec<(Shard, &'a str)>> {
+    let mut weights = BTreeMap::new();
+    for (name, seconds) in timings.soundness_audit {
+        ensure!(
+            seconds.is_finite() && seconds > 0.0 && seconds <= 86400.0,
+            "invalid duration for {name}"
+        );
+        weights.insert(name, (seconds * 1_000_000.0).round().max(1.0) as u64);
+    }
+    let mut values: Vec<_> = weights.values().copied().collect();
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    let fallback = if values.is_empty() {
+        2
+    } else {
+        values[mid] + values[(values.len() - 1) / 2]
+    };
+    let mut ordered: Vec<_> = names
+        .iter()
+        .map(|&name| {
+            let weight = weights.get(name).map_or(fallback, |w| 2 * w);
+            (Reverse(weight), name)
+        })
+        .collect();
+    ordered.sort_unstable();
+    let mut loads: Vec<_> = (1..=AUDIT_SHARDS).map(|k| (0_u128, 0_usize, k)).collect();
+    let mut plan = Vec::with_capacity(names.len());
+    for (Reverse(weight), name) in ordered {
+        let (load, count, index) = loads.iter_mut().min().expect("at least one shard");
+        *load += u128::from(weight);
+        *count += 1;
+        plan.push((Shard(*index), name));
+    }
+    plan.sort_unstable_by_key(|&(_, name)| name);
+    Ok(plan)
 }
 
 #[derive(Serialize)]
@@ -546,6 +591,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn matches_ci_weighted_shards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let output = Command::new("python3")
+            .current_dir(root.join("scripts"))
+            .args([
+                "-c",
+                r#"
+import ci_tests as ci, json
+weights = {f"case::{i:02}": (i % 9 + 1) / 10 for i in range(80)}
+names = sorted([*weights, "untimed::new"])
+print(json.dumps((weights, ci.shards(names, ci.ALL_SHARDED["soundness_audit"], weights))))
+"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (soundness_audit, expected): (BTreeMap<String, f64>, Vec<Vec<String>>) =
+            serde_json::from_slice(&output.stdout).unwrap();
+        let mut names: Vec<_> = expected.iter().flatten().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names.len(), 81);
+        let mut actual = vec![Vec::new(); usize::try_from(AUDIT_SHARDS).unwrap()];
+        for (Shard(k), name) in weighted(&names, Timings { soundness_audit }).unwrap() {
+            actual[usize::try_from(k - 1).unwrap()].push(name);
+        }
+        assert_eq!(actual, expected);
+    }
     #[test]
     fn matches_ci_sorted_strided_slices() {
         let input = (0..41)
