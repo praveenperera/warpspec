@@ -118,3 +118,14 @@ fn failure_replay_finishes_alias_and_postcondition_once() {
         );
     }
 }
+
+#[test]
+fn postcondition_cannot_replace_the_first_failure() {
+    let post = r#"Bad == TLCGet("distinct") = 99"#;
+    let failed = run(post, "POSTCONDITION Bad", "jit", 10);
+    assert_eq!(failed["result"], "error");
+    let earlier = run(post, "INVARIANT Inv\nPOSTCONDITION Bad", "jit", 12);
+    assert_eq!(earlier["violation"]["property"], "Inv");
+    let missing = run("", "POSTCONDITION Missing", "jit", 255);
+    assert_eq!(missing["result"], "error");
+}

@@ -1,6 +1,7 @@
-//! Compare the packed path with the interpreter before ALIAS changes the displayed values
+//! Decode canonical failure claims, including the discarded successor outside the BFS queue
 use super::{End, Found, error};
-use warpspec_interp::{Report, Stop};
+use warpspec_abi::packed::InvFailure;
+use warpspec_interp::{CompiledOutcome, CompiledReplayKind, CompiledSafetyKind, Stop};
 use warpspec_lir::{
     VerifiedModule,
     interp::{Error, Interp, Sink, Value},
@@ -9,6 +10,7 @@ use warpspec_lir::{
     traced::{Event, TraceWalk},
 };
 use warpspec_trace::Layout;
+use warpspec_value::canon::Tree;
 
 #[derive(Default)]
 struct Pruned(Option<(u32, u32, Vec<u64>)>);
@@ -35,24 +37,14 @@ impl Sink for Pruned {
 }
 
 impl Found {
-    pub fn check_path(&self, m: &VerifiedModule, layout: &Layout, r: &Report) -> Result<(), Stop> {
-        let mismatch = || error("compiled trace disagrees with interpreter replay");
-        let rows = r
-            .trace
-            .as_ref()
-            .and_then(|t| t.json["trace"].as_array())
-            .ok_or_else(mismatch)?;
-        let pruned = matches!(self.end, End::Pruned(_));
-        if rows.len() != self.path.len() + usize::from(pruned) {
-            return Err(mismatch());
-        }
-        for (s, row) in self.path.iter().zip(rows) {
-            for (name, v) in layout.decode(s) {
-                if row["vars"][name] != v.to_json() {
-                    return Err(mismatch());
-                }
-            }
-        }
+    pub fn outcome(
+        &self,
+        m: &VerifiedModule,
+        layout: &Layout,
+        tree: &Tree,
+    ) -> Result<CompiledOutcome, Stop> {
+        let mismatch = || error("invalid compiled failure path");
+        let mut path = Self::decode(&self.path, layout, tree)?;
         if let End::Pruned(expected) = self.end {
             let parent = self.path.last().ok_or_else(mismatch)?;
             let mut sink = Pruned::default();
@@ -67,25 +59,48 @@ impl Found {
                 .call(TraceWalk::Full.name(), &mut [state], Some(&mut sink))
                 .map_err(error)?;
             let (slot, code, cursor) = sink.0.ok_or_else(mismatch)?;
-            let row = rows.last().ok_or_else(mismatch)?;
-            if expected != code || row["pruned"] != true {
+            if expected != code {
                 return Err(mismatch());
             }
             let decoder = Decoder::new(m).map_err(error)?;
-            for (i, name) in layout.var_names().enumerate() {
+            let mut state = vec![];
+            for i in 0..layout.var_names().count() {
                 let ops = decoder
                     .successor_var(parent, slot, &cursor, i)
                     .map_err(error)?;
-                let matches = match ops.as_slice() {
-                    [VisitOp::Int(n)] => row["vars"][name] == *n,
-                    [VisitOp::Bool(b)] => row["vars"][name] == *b,
-                    _ => false,
-                };
-                if !matches {
-                    return Err(mismatch());
+                state.push(match ops.as_slice() {
+                    [VisitOp::Int(n)] => tree.int((*n).try_into().map_err(error)?),
+                    [VisitOp::Bool(b)] => tree.bool(*b),
+                    _ => return Err(mismatch()),
+                });
+            }
+            path.push(state);
+        }
+        Ok(match self.end {
+            End::Passed => CompiledOutcome::Passed,
+            End::Deadlock => CompiledOutcome::SafetyViolation {
+                kind: CompiledSafetyKind::Deadlock,
+                path,
+            },
+            End::Fault => CompiledOutcome::RuntimeReplay {
+                kind: CompiledReplayKind::NextError,
+                path,
+            },
+            End::Invariant(code) | End::Pruned(code) => {
+                match InvFailure::decode(code, |i| m.meta.invariant_names.get(i).cloned())
+                    .ok_or_else(mismatch)?
+                {
+                    InvFailure::Violated(name) => CompiledOutcome::SafetyViolation {
+                        kind: CompiledSafetyKind::Invariant { name },
+                        path,
+                    },
+                    InvFailure::EvalError(name) => CompiledOutcome::RuntimeReplay {
+                        kind: CompiledReplayKind::InvariantError { name },
+                        path,
+                    },
+                    InvFailure::Overflow(_) => return Err(error("invariant encoding overflow")),
                 }
             }
-        }
-        Ok(())
+        })
     }
 }

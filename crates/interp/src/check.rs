@@ -925,10 +925,15 @@ struct Search<'m, 'p> {
     cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     finalizing: Option<Finalizing>,
+    expected_path: Option<Vec<Vec<Value>>>,
 }
 
-/// What a run that finalizes in the interpreter runs on its search's first trace: TLC's
-/// printer as recovery walks it, the worker's walk and the POSTCONDITIONs, with what they did
+/// Trace finalization and optional raw rows to verify before ALIAS
+pub(crate) struct TraceRequest {
+    pub finalizing: Option<Finalizing>,
+    pub expected_path: Option<Vec<Vec<Value>>>,
+}
+
 pub(crate) struct Finalizing {
     finalizers: Finalizers,
     done: RefCell<Option<Finalized>>,
@@ -1212,8 +1217,19 @@ fn run_with<'a, F: FnMut(Progress)>(
         } => return failed(verdict, under_symmetry),
     };
     let finalizing = finalizers.map(Finalizing::new);
-    let (found, ending) = search_started(m, prog, started, limits, start, progress, finalizing)
-        .map_err(|e| after_startup(m, e))?;
+    let (found, ending) = search_started(
+        m,
+        prog,
+        started,
+        limits,
+        start,
+        progress,
+        TraceRequest {
+            finalizing,
+            expected_path: None,
+        },
+    )
+    .map_err(|e| after_startup(m, e))?;
     let finalized = ending
         .map(|ending| finish_search(m, &found.0, &found.1, ending))
         .transpose()?;
@@ -1229,7 +1245,7 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
     limits: Limits,
     start: Instant,
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
-    finalizing: Option<Finalizing>,
+    request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
     let Started {
         init,
@@ -1303,7 +1319,8 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
         cov,
         dump,
         cont,
-        finalizing,
+        finalizing: request.finalizing,
+        expected_path: request.expected_path,
     };
     let r = {
         let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
@@ -1410,6 +1427,7 @@ fn unreduced_liveness<'p>(
         dump: None,
         cont: None,
         finalizing: None,
+        expected_path: None,
     };
     let was = m.effects.replace(crate::eval::Effects::Deferred(
         crate::eval::Deferral::Unreduced,
@@ -6517,6 +6535,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 pruned: *pruned,
             }))
             .collect();
+        if let Some(expected) = &self.expected_path
+            && (expected.len() != rows.len()
+                || rows
+                    .iter()
+                    .zip(expected)
+                    .any(|(row, state)| !row.vars.iter().copied().eq(state.iter().map(Some))))
+        {
+            return Err(Fault::Unsupported(
+                "compiled path differs from the first interpreter failure".into(),
+            ));
+        }
         let n = path.len();
         let (kind, name, mut text) = match head {
             Head::Deadlock => (

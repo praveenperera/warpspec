@@ -19,7 +19,7 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_interp::{
     self as interp, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledSearchExit,
-    CompiledSeenStates, Options, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop, Verdict,
+    CompiledSeenStates, Options, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
 };
 use warpspec_lir::ir::LayoutId;
 use zero_rustc::search::End;
@@ -122,6 +122,7 @@ fn main() -> ExitCode {
                     Err(Stop::Unsupported("search mode".into())),
                     c.json,
                     c.no_trace,
+                    vec![],
                 );
             }
             let backend = c
@@ -166,17 +167,23 @@ fn check(
     compile: CompileOptions,
 ) -> ExitCode {
     let cfg = cfg.unwrap_or_else(|| spec.with_extension("cfg"));
-    let bounded = options.slots.is_some();
+    let bounded = options.slots.is_some() || options.workers > 1;
+    let mut startup_prints = vec![];
     let run = interp::startup(
         &spec,
         &cfg,
         RunConfig::recorded(options, Default::default()),
-        move |outcome| match outcome {
+        |outcome| match outcome {
             StartupOutcome::Settled(r) => Ok(report::Answer::settled(r)),
-            StartupOutcome::Ready(ready) => execute(ready, cpu, gpu, bounded, compile),
+            StartupOutcome::Ready(ready) => {
+                if let Ok(s) = ready.snapshot() {
+                    startup_prints.clone_from(&s.output().prints);
+                }
+                execute(ready, cpu, gpu, bounded, compile)
+            }
         },
     );
-    report::show(run, output.0, output.1)
+    report::show(run, output.0, output.1, startup_prints)
 }
 
 fn execute(
@@ -209,7 +216,7 @@ fn execute(
         return fallback(ready, "GPU execution".into());
     }
     if bounded {
-        return fallback(ready, "fixed table capacity".into());
+        return fallback(ready, "fixed table capacity or parallel search".into());
     }
     if cpu == Cpu::Interp {
         return fallback(ready, "interpreter selected".into());
@@ -257,7 +264,15 @@ fn execute(
     let seen = ready.prove_unused();
     let found = zero_rustc::run(&model, cpu == Cpu::Rustc, seen.is_none())?;
     let name = if cpu == Cpu::Rustc { "rustc" } else { "jit" };
-    let result = if found.end == End::Passed {
+    if cpu == Cpu::Auto && found.end == End::Fault {
+        return fallback(ready, "fault requires interpreter evaluation".into());
+    }
+    let outcome = match found.outcome(&model, &layout, &input.startup.tree) {
+        Ok(o) => o,
+        Err(Stop::Unsupported(why)) => return fallback(ready, why),
+        Err(e) => return Err(e),
+    };
+    let result = {
         let registers = match ready.prove_unused() {
             Some(proof) => CompiledRegisters::Unused(proof),
             None => {
@@ -274,6 +289,7 @@ fn execute(
             }
         };
         let seen_states = match seen {
+            None if found.end != End::Passed => CompiledSeenStates::Replay,
             Some(proof) => CompiledSeenStates::Unused(proof),
             None => {
                 CompiledSeenStates::Supplied(found.canonical_states(&layout, &input.startup.tree)?)
@@ -281,8 +297,14 @@ fn execute(
         };
         let exit = CompiledSearchExit {
             diameter: Some(found.stats.depth),
-            counts: CompiledCounts::AtStop(found.stats),
-            outcome: CompiledOutcome::Passed,
+            counts: if matches!(outcome, CompiledOutcome::RuntimeReplay { .. })
+                || (matches!(found.end, End::Invariant(_)) && found.path.len() == 1)
+            {
+                CompiledCounts::NotCounted
+            } else {
+                CompiledCounts::AtStop(found.stats)
+            },
+            outcome,
             search_prints: vec![],
             registers,
             seen_states,
@@ -290,32 +312,6 @@ fn execute(
         };
         let (run, verified) = ready.accept_compiled_exit(exit)?;
         run.finish(verified)?
-    } else {
-        let (run, verified) = ready.search()?;
-        let result = run.finish(verified)?;
-        let r = &result.report;
-        found.check_path(&model, &layout, r)?;
-        let agrees = match (&found.end, &r.verdict) {
-            (End::Invariant(c) | End::Pruned(c), Verdict::Violated { invariant }) => {
-                model.meta.invariant_names.get(c.saturating_sub(1) as usize) == Some(invariant)
-            }
-            (End::Invariant(c) | End::Pruned(c), Verdict::InvariantError { .. }) => {
-                c & warpspec_abi::INV_EVAL_ERROR != 0
-            }
-            (End::Deadlock, Verdict::Deadlock) | (End::Fault, Verdict::NextError { .. }) => true,
-            _ => false,
-        };
-        if !agrees
-            || found.path.is_empty()
-            || (found.end != End::Fault
-                && (found.stats.generated, found.stats.distinct)
-                    != (r.stats.generated, r.stats.distinct))
-        {
-            return Err(Stop::Unsupported(
-                "compiled result disagrees with replay".into(),
-            ));
-        }
-        result
     };
     Ok(report::Answer::finished(result, name, None))
 }

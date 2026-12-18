@@ -108,6 +108,15 @@ fn outcome(v: &Verdict) -> (u8, &'static str, String) {
             };
             (code, "error", message.clone())
         }
+        Verdict::InitError {
+            at: warpspec_interp::InitStep::Incomplete | warpspec_interp::InitStep::Unprintable,
+            message,
+        } => (255, "error", message.clone()),
+        Verdict::InitTemporalError {
+            undefined: true,
+            message,
+            ..
+        } => (151, "error", message.clone()),
         Verdict::InitError { message, .. }
         | Verdict::InitPropertyError { message, .. }
         | Verdict::InitTemporalError { message, .. } => (75, "error", message.clone()),
@@ -117,7 +126,12 @@ fn outcome(v: &Verdict) -> (u8, &'static str, String) {
     }
 }
 
-pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> ExitCode {
+pub fn show(
+    run: Result<Answer, Stop>,
+    json_output: bool,
+    no_trace: bool,
+    startup_prints: Vec<Vec<String>>,
+) -> ExitCode {
     let a = match run {
         Ok(a) => a,
         Err(stop) => {
@@ -134,6 +148,11 @@ pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> Exi
                 Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, "limit", vec![]),
                 Stop::MaybeEval(_) => (StopKind::Runner, "unsettled", vec![]),
             };
+            let prints = if prints.is_empty() {
+                startup_prints
+            } else {
+                prints
+            };
             if json_output {
                 println!(
                     "{}",
@@ -149,23 +168,58 @@ pub fn show(run: Result<Answer, Stop>, json_output: bool, no_trace: bool) -> Exi
         }
     };
     let (mut code, mut verdict, mut message) = outcome(&a.verdict);
+    use warpspec_abi::finalization::Disposition;
+    let stop = |reason: String| {
+        show(
+            Err(Stop::Unsupported(reason)),
+            json_output,
+            no_trace,
+            startup_prints,
+        )
+    };
     if code == 1 {
-        return show(Err(Stop::MaybeEval(message)), json_output, no_trace);
+        return stop(message);
     }
-    if let Some(reason) = a.post.refusal() {
-        return show(Err(Stop::Unsupported(reason.into())), json_output, no_trace);
-    }
-    if let Postconditions::Ran { outcomes } = &a.post
-        && let Some(p) = outcomes
-            .iter()
-            .find(|p| !matches!(p.held, PostconditionHeld::True))
-    {
-        code = 10;
-        verdict = "postcondition_failed";
-        message = format!("Postcondition {}: {:?}", p.name, p.held);
+    match &a.post {
+        Postconditions::None | Postconditions::NotRun => {}
+        Postconditions::OverIncompleteInit => {
+            return stop("postcondition over incomplete Init".into());
+        }
+        Postconditions::Unresolved {
+            name, disposition, ..
+        } => {
+            code = match disposition {
+                Disposition::Swallow => code,
+                Disposition::Exit1 => return stop(format!("unresolved postcondition {name}")),
+                Disposition::Exit151 => 151,
+                Disposition::Exit255 => 255,
+            };
+            if *disposition != Disposition::Swallow {
+                verdict = "error";
+                message = format!("Unresolved postcondition {name}");
+            }
+        }
+        Postconditions::Ran { outcomes } => {
+            for p in outcomes {
+                match &p.held {
+                    PostconditionHeld::True => continue,
+                    PostconditionHeld::Refused(why) => return stop(why.clone()),
+                    PostconditionHeld::Failed { message: why, .. } => return stop(why.clone()),
+                    PostconditionHeld::False => {
+                        if code == 0 {
+                            code = 10;
+                            verdict = "error";
+                        }
+                        message
+                            .push_str(&format!("\nPostcondition {} at {} is false.", p.name, p.at));
+                        break;
+                    }
+                }
+            }
+        }
     }
     if json_output {
-        let mut out = json!({"tool":"warpspec","schema_version":1,"result":verdict,"exit_code":code,"cpu_backend":a.backend,"decline":a.decline,"prints":lines(&a.prints),"message":message});
+        let mut out = json!({"tool":"warpspec","result":verdict,"exit_code":code,"cpu_backend":a.backend,"decline":a.decline,"prints":lines(&a.prints),"message":message});
         if let Some(s) = a.stats {
             out["stats"] = json!({"generated":s.generated,"distinct":s.distinct,"depth":s.depth});
         }

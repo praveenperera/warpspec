@@ -156,7 +156,7 @@ fn rust(m: &VerifiedModule, keep_seen: bool) -> Result<String, Stop> {
     .map_err(|e| error(format!("{e:?}")))?;
     let meta = &m.meta;
     let source = source.code;
-    let driver = include_str!("rust_model.inc");
+    let driver = include_str!("zero_rustc/rust_model.rs");
     let search = include_str!("zero_rustc/search.rs");
     let code = format!(
         "{source}\nmod search {{\n{search}\n}}\n{driver}\nfn main(){{driver::run(&{:?},{},{},{},{keep_seen});}}",
@@ -173,6 +173,7 @@ fn rust(m: &VerifiedModule, keep_seen: bool) -> Result<String, Stop> {
         fs::write(&src, code).map_err(error)?;
         let build = Command::new("rustc")
             .arg("--edition=2024")
+            .arg("-O")
             .arg(src)
             .arg("-o")
             .arg(&exe)
@@ -196,11 +197,18 @@ impl Found {
         layout: &warpspec_trace::Layout,
         tree: &warpspec_value::canon::Tree,
     ) -> Result<Vec<Vec<warpspec_value::canon::CanonValue>>, Stop> {
-        use warpspec_trace::Val;
         if self.seen.len() as u64 != self.stats.distinct {
             return Err(error("incomplete compiled seen states"));
         }
-        self.seen
+        Self::decode(&self.seen, layout, tree)
+    }
+    fn decode(
+        states: &[Vec<u64>],
+        layout: &warpspec_trace::Layout,
+        tree: &warpspec_value::canon::Tree,
+    ) -> Result<Vec<Vec<warpspec_value::canon::CanonValue>>, Stop> {
+        use warpspec_trace::Val;
+        states
             .iter()
             .map(|s| {
                 layout
