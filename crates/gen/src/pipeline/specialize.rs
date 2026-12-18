@@ -367,15 +367,22 @@ impl<'a> Spec<'a> {
         r
     }
 
-    /// Next as one slot: the actions TLC splits Next into at startup are not part of the
-    /// compiler's input, so no slot names one
     fn next(&mut self) -> Result<Vec<Slot>, DeclineReason> {
         self.phase = EffectPhase::Successor;
         let st = St {
             mode: Mode::Next,
             primed: vec![None; self.vars()],
         };
-        let body = self.action_root(&self.input.plan.next, st, true)?;
+        let actions = &self.input.actions;
+        let body = if !actions.is_empty() && actions.iter().all(|a| a.scope.frames.is_empty()) {
+            let mut choices = Vec::with_capacity(actions.len());
+            for a in actions {
+                choices.push(self.action_root(a.expr, st.clone(), false)?)
+            }
+            action::choose(choices)
+        } else {
+            self.action_root(&self.input.plan.next, st, true)?
+        };
         Ok(vec![Slot {
             name: "Next".into(),
             body,
@@ -384,9 +391,9 @@ impl<'a> Spec<'a> {
 
     fn invariants(&mut self) -> Result<Vec<Invariant>, DeclineReason> {
         self.phase = EffectPhase::State;
-        let plan = self.input.plan;
-        let mut out = Vec::with_capacity(plan.invariants.len());
-        for (name, e) in &plan.invariants {
+        let mut out = Vec::with_capacity(self.input.checks.invariants.len());
+        for check in &self.input.checks.invariants {
+            let (name, e) = (&check.source.name, check.expr);
             let st = St {
                 mode: Mode::State,
                 primed: vec![None; self.vars()],

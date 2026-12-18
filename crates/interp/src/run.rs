@@ -97,8 +97,8 @@ use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    Ending, Finalizing, Found, Lasso, Limits, PropertyKind, Report, Stats, Stop, UnderSymmetry,
-    Verdict, after_startup, conclude, search_started, settle, stop,
+    Ending, Finalizing, Found, Lasso, Limits, PropertyKind, Report, Stats, Stop, TraceRequest,
+    UnderSymmetry, Verdict, after_startup, conclude, search_started, settle, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -333,6 +333,37 @@ pub enum CompiledReplayKind {
     LivenessError,
 }
 
+enum FailureClaim {
+    Safety(CompiledSafetyKind),
+    Runtime(CompiledReplayKind),
+}
+
+impl FailureClaim {
+    fn matches(&self, verdict: &Verdict) -> bool {
+        use CompiledReplayKind as Runtime;
+        use CompiledSafetyKind as Safety;
+        match self {
+            Self::Safety(Safety::Invariant { name }) => {
+                matches!(verdict,Verdict::Violated{invariant} if name==invariant)
+            }
+            Self::Safety(Safety::Deadlock) => matches!(verdict, Verdict::Deadlock),
+            Self::Safety(Safety::Property { kind, name }) => {
+                matches!(verdict,Verdict::PropertyViolated{kind:k,property} if k==kind && name==property)
+            }
+            Self::Runtime(Runtime::InvariantError { name }) => {
+                matches!(verdict,Verdict::InvariantError{invariant,..} if name==invariant)
+            }
+            Self::Runtime(Runtime::InitError) => matches!(verdict, Verdict::InitError { .. }),
+            Self::Runtime(Runtime::NextError) => matches!(verdict, Verdict::NextError { .. }),
+            Self::Runtime(Runtime::PropertyError { name }) => {
+                matches!(verdict,Verdict::ActionPropertyError{property,..}|Verdict::InitPropertyError{atom:property,..} if property==name)
+            }
+            Self::Runtime(Runtime::LivenessError) => {
+                matches!(verdict, Verdict::LivenessError { .. })
+            }
+        }
+    }
+}
 /// The search outcome a compiled backend hands to [`ReadyRun::accept_compiled_exit`]
 #[derive(Clone, Debug)]
 pub enum CompiledOutcome {
@@ -368,6 +399,8 @@ pub enum CompiledRegisters<'run> {
 /// Seen states a compiled search hands to the finalizer: canonical states or proof unused
 #[derive(Debug)]
 pub enum CompiledSeenStates<'run> {
+    /// The interpreter reconstructs the visited set while replaying a failure
+    Replay,
     Supplied(Vec<Vec<CanonValue>>),
     Unused(UnusedProof<'run, SeenStates>),
 }
@@ -489,6 +522,11 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
+    /// Output already produced on this machine, even when a snapshot cannot be exported
+    pub fn startup_prints(&self) -> Vec<Vec<String>> {
+        self.m.prints.borrow().clone()
+    }
+
     /// What startup left, frozen for other threads, or why it cannot leave this machine
     pub fn snapshot(&self) -> Result<&Arc<StartupSnapshot>, &CompileDecline> {
         self.phase.snapshot.as_ref()
@@ -531,6 +569,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.search_path(None)
+    }
+
+    fn search_path(
+        self,
+        expected_path: Option<Vec<Vec<Value>>>,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
@@ -542,7 +587,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             self.limits.clone(),
             self.start,
             |_, _| |_| {},
-            finalizing,
+            TraceRequest {
+                finalizing,
+                expected_path,
+            },
         );
         let (found, ending) =
             r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
@@ -590,8 +638,51 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: CompiledSearchExit<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        // the finalizers read a search's counts as TLC's totals, so counts taken anywhere else
-        // never reach them
+        // replay starts with the original machine, before importing any compiled effects or
+        // lookups. Its search owns both failure order and the raw rows before ALIAS
+        let replay = |claim: FailureClaim, path: Vec<Vec<CanonValue>>, ready: Self| {
+            let wrong =
+                || Stop::Unsupported("compiled failure does not match interpreter replay".into());
+            if path.is_empty() || !exit.search_prints.is_empty() {
+                return Err(wrong());
+            }
+            let expected = path
+                .iter()
+                .map(|s| {
+                    if s.len() != ready.prog.hir.vars.len() {
+                        return Err(wrong());
+                    }
+                    s.iter()
+                        .map(|v| {
+                            Value::from_canon(v, &ready.prog.interner, ready.m.budget())
+                                .map_err(stop)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (searched, verified) = ready.search_path(Some(expected))?;
+            let (verdict, stats, trace, ..) = &verified.found;
+            if trace.is_none() || !claim.matches(verdict) {
+                return Err(wrong());
+            }
+            match &exit.counts {
+                CompiledCounts::AtStop(c)
+                    if (c.generated, c.distinct) == (stats.generated, stats.distinct) => {}
+                CompiledCounts::NotCounted
+                    if matches!(claim, FailureClaim::Runtime(_)) || path.len() == 1 => {}
+                _ => return Err(wrong()),
+            }
+            Ok((searched, verified))
+        };
+        match exit.outcome {
+            CompiledOutcome::SafetyViolation { kind, path } => {
+                return replay(FailureClaim::Safety(kind), path, self);
+            }
+            CompiledOutcome::RuntimeReplay { kind, path } => {
+                return replay(FailureClaim::Runtime(kind), path, self);
+            }
+            CompiledOutcome::Passed | CompiledOutcome::LivenessViolation { .. } => {}
+        }
         let stats = match exit.counts {
             CompiledCounts::AtStop(stats) => stats,
             CompiledCounts::LevelStart(_) | CompiledCounts::NotCounted => {
@@ -641,6 +732,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
         };
         let seen_states = match exit.seen_states {
+            CompiledSeenStates::Replay => {
+                return Err(Stop::Unsupported("no replay for this outcome".into()));
+            }
             CompiledSeenStates::Unused(proof) => Requirement::Unused(proof),
             CompiledSeenStates::Supplied(states) => {
                 let mut set = HashSet::with_capacity(states.len());
@@ -677,19 +771,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 }));
                 (Verdict::LivenessViolated { property, lasso }, ending)
             }
-            CompiledOutcome::SafetyViolation { path, .. }
-            | CompiledOutcome::RuntimeReplay { path, .. } => {
-                if path.is_empty() {
-                    return Err(Stop::Unsupported(
-                        "compiled failure exit carried an empty state path".into(),
-                    ));
-                }
-                for s in &path {
-                    let _ = convert_state(s)?;
-                }
-                return Err(Stop::Unsupported(
-                    "compiled failure trace replay is not yet wired".into(),
-                ));
+            CompiledOutcome::SafetyViolation { .. } | CompiledOutcome::RuntimeReplay { .. } => {
+                unreachable!("failure claims are replayed before importing search state")
             }
         };
         let found: Found = (verdict, stats, None, exit.under_symmetry, None, None);
@@ -739,5 +822,69 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
         let r = finalized.map(|f| (found, f));
         let (report, finalized) = conclude(&self.m, self.prog, &self.limits, self.notes, r)?;
         Ok(FinalReport { report, finalized })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_value::canon::{NameTable, Tree};
+
+    #[test]
+    fn reject_false_compiled_claims() {
+        let dir = std::env::temp_dir().join(format!("warpspec-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("Replay.tla");
+        let cfg = spec.with_extension("cfg");
+        std::fs::write(&spec,"---- MODULE Replay ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 2\n====\n").unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv").unwrap();
+        for (states, name, generated) in [
+            ([1, 1, 2], "Inv", 3),
+            ([0, 0, 2], "Inv", 3),
+            ([0, 1, 2], "Other", 3),
+            ([0, 1, 2], "Inv", 4),
+            ([0, 1, 2], "Inv", 3),
+        ] {
+            let result = startup(
+                &spec,
+                &cfg,
+                RunConfig::recorded(crate::Options::default(), Limits::default()),
+                |o| {
+                    let StartupOutcome::Ready(ready) = o else {
+                        panic!("expected ready machine")
+                    };
+                    let tree = Tree::new(NameTable::new([]));
+                    let exit = CompiledSearchExit {
+                        counts: CompiledCounts::AtStop(crate::Stats {
+                            generated,
+                            distinct: 3,
+                            ..Default::default()
+                        }),
+                        diameter: Some(3),
+                        outcome: CompiledOutcome::SafetyViolation {
+                            kind: CompiledSafetyKind::Invariant { name: name.into() },
+                            path: states.into_iter().map(|n| vec![tree.int(n)]).collect(),
+                        },
+                        search_prints: vec![],
+                        registers: CompiledRegisters::Supplied(vec![]),
+                        seen_states: CompiledSeenStates::Replay,
+                        under_symmetry: None,
+                    };
+                    let (run, verified) = ready.accept_compiled_exit(exit)?;
+                    Ok(run.finish(verified)?.report.verdict)
+                },
+            );
+            if states == [0, 1, 2] && name == "Inv" && generated == 3 {
+                assert_eq!(
+                    result.unwrap(),
+                    Verdict::Violated {
+                        invariant: "Inv".into()
+                    }
+                );
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))), "{result:?}")
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

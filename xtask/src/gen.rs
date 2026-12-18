@@ -13,18 +13,13 @@ use tempfile::TempDir;
 
 use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, say, strip_ansi};
 
-#[path = "../../crates/gen/src/catalog.rs"]
+#[path = "gen/catalog.rs"]
 mod catalog;
 pub use catalog::{GEN_MODELS, GenModel};
 
-/// Builds `warpspec-gen` from `root/gen` into `target` and returns the binary
-pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {
-    let mut cmd = util::cargo();
-    cmd.args(["build", "-q", "--release"])
-        .current_dir(root.join("crates/gen"))
-        .env("CARGO_TARGET_DIR", target);
-    util::run_checked(&mut cmd)?;
-    Ok(target.join("release/warpspec-gen"))
+/// The standalone generator is no longer part of the workspace
+pub fn build_generator(_root: &Path, _target: &Path) -> Result<PathBuf> {
+    bail!("the standalone generator was removed; supply an external generator binary")
 }
 
 /// Where `gen models` writes and what it does with the files

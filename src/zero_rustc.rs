@@ -1,224 +1,226 @@
-//! CPU checks with no rustc: the host drivers (`warpspec_host`, built into `warpspec` with its
-//! `dynamic` feature) run a model whose code Cranelift compiles in-process ([`jit`]) from the
-//! warpspec-lir lowering of the generated model
-//!
-//! `warpspec check` runs the drivers in its own process ([`inproc`]), reading their output
-//! as it reads a runner rustc built: the same command line, JSON on stdout and verdicts. A
-//! run that saves checkpoints, which pauses on Ctrl-C, runs them in a child process,
-//! `warpspec __runner`, as does every run off Unix. Either way the model's code comes from
-//! the code cache ([`code_cache`]) when an earlier check compiled it. It runs the liveness
-//! pass the PROPERTIES need, over atoms lowered from the generated model's `live` module. A
-//! model the JIT cannot lower or compile (constructs or liveness atoms the lowering refuses)
-//! goes to the tier-0 interpreter under `auto`; only `--cpu-backend rustc` builds the rustc
-//! runner
+mod replay;
+pub mod search;
+use search::{End, Event, Model};
+use std::fmt::Display;
+use std::{fs, process::Command};
+use warpspec_cranelift::{CompiledModel, SinkEvent, StateBuf};
+use warpspec_interp::{InitCount, Stats, Stop};
+use warpspec_lir::VerifiedModule;
 
-pub mod code_cache;
-pub mod inproc;
-pub mod jit;
-
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-
-use color_eyre::eyre::{Result, WrapErr, eyre};
-use serde::Deserialize;
-use warpspec_lir::ModelMeta;
-use warpspec_lir::meta::Liveness;
-use warpspec_trace::Layout;
-
-use crate::runner::ZeroModel;
-
-/// What the generator writes beside its CPU lowering (`--emit-lir`): the model's metadata and
-/// the layout its states decode by, which the JIT reads
-pub struct Description {
-    pub meta: ModelMeta,
-    pub layout: Layout,
+pub struct Found {
+    pub stats: Stats,
+    pub end: End,
+    pub path: Vec<Vec<u64>>,
+    seen: Vec<Vec<u64>>,
 }
-
-#[derive(Deserialize)]
-struct RawDescription {
-    #[serde(flatten)]
-    meta: ModelMeta,
-    layout: Option<Layout>,
-    layout_error: Option<String>,
-}
-
-impl Description {
-    /// The description `text`, read from `path`
-    pub fn parse(text: &str, path: &Path) -> Result<Self> {
-        let raw: RawDescription = serde_json::from_str(text)
-            .wrap_err_with(|| format!("parse the model description {}", path.display()))?;
-        let layout = match (raw.layout, raw.layout_error) {
-            (Some(l), None) => l,
-            (None, Some(e)) => {
-                return Err(eyre!(
-                    "the generator could not describe the state layout: {e}"
-                ));
+struct Jit(CompiledModel);
+impl Model for Jit {
+    fn invariant(&self, s: &[u64]) -> u32 {
+        self.0.invariants_hold(s)
+    }
+    fn expand(&self, s: &[u64], events: &mut Vec<Event>) -> u32 {
+        let mut out = StateBuf::new(s.len());
+        let n = self.0.successors(s, &mut out);
+        let mut states = out.states();
+        if out.events().is_empty() {
+            for t in states {
+                events.push(Event::Generated);
+                events.push(Event::Kept(t.to_vec()))
             }
-            _ => {
-                return Err(eyre!(
-                    "{} holds neither one layout nor one layout error",
-                    path.display()
-                ));
+        } else {
+            for e in out.events() {
+                match e {
+                    SinkEvent::Kept => {
+                        events.push(Event::Generated);
+                        events.push(Event::Kept(
+                            states.next().expect("one state per kept event").to_vec(),
+                        ))
+                    }
+                    SinkEvent::Constrained => events.push(Event::Generated),
+                    SinkEvent::Overflow => events.push(Event::Fault),
+                    SinkEvent::Pruned(c) => events.push(Event::Pruned(*c)),
+                }
             }
+        }
+        n
+    }
+}
+
+fn error(e: impl Display) -> Stop {
+    Stop::Unsupported(e.to_string())
+}
+pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, Stop> {
+    let meta = &m.meta;
+    let words = meta.words as usize;
+    let (generated, distinct, depth, initial, widest_level, end, mut path) = if rustc {
+        let result = rust(m, keep_seen)?;
+        let mut lines = result.lines();
+        let fields = lines
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let [g, d, h, i, w, k, c] = fields.as_slice() else {
+            return Err(error("invalid runner result"));
         };
-        if layout.words() != raw.meta.words {
-            return Err(eyre!(
-                "a {}-word layout for {}-word states",
-                layout.words(),
-                raw.meta.words
-            ));
-        }
-        if !(1..=warpspec_host::model_abi::MAX_WORDS).contains(&raw.meta.words) {
-            return Err(eyre!(
-                "a state of {} words; the model ABI's drivers take 1 to {}",
-                raw.meta.words,
-                warpspec_host::model_abi::MAX_WORDS
-            ));
-        }
-        // the CPU lowering refuses atoms it cannot translate, so a description that says so
-        // never stands for a model whose liveness checks go unchecked
-        if let Some(Liveness::Unsupported(why)) = &raw.meta.liveness {
-            return Err(eyre!(
-                "the model's liveness atoms did not lower, so only the rustc runner checks its PROPERTIES: {why}"
-            ));
-        }
-        // the runner reads an invariant code's flags at the model ABI's bits
-        if raw.meta.inv_eval_error != warpspec_host::model_abi::INV_EVAL_ERROR
-            || raw.meta.inv_overflow != warpspec_host::model_abi::INV_OVERFLOW
-        {
-            return Err(eyre!(
-                "the model's invariant code flags are not the model ABI's"
-            ));
-        }
-        Ok(Self {
-            meta: raw.meta,
-            layout,
-        })
-    }
-}
-
-/// The model files a zero-rustc check reads, in the model's cache directory
-pub struct ModelFiles {
-    /// Companion Rust output used to verify the module identity
-    pub rust: PathBuf,
-    /// Required CPU module, including liveness atoms
-    pub lir: PathBuf,
-    /// The description beside it: the metadata and the state layout
-    pub description: PathBuf,
-}
-
-impl ModelFiles {
-    /// The files as the generator writes them, side by side in `dir`
-    pub fn in_dir(dir: &Path) -> Self {
-        Self {
-            rust: dir.join("model.rs"),
-            lir: dir.join("model.lir"),
-            description: dir.join("model.json"),
-        }
-    }
-
-    /// The files as the cache keeps them: the model in its directory, and the lowering with
-    /// what was built from it under `zero/` and the lowering's hash `lowered`
-    pub fn cached(model_dir: &Path, lowered: &str) -> Self {
-        let dir = model_dir
-            .join("zero")
-            .join(crate::cache::lowered_dir_key(lowered));
-        Self {
-            rust: model_dir.join("model.rs"),
-            lir: dir.join("model.lir"),
-            description: dir.join("model.json"),
-        }
-    }
-
-    /// The IR beside `description`, where the generator writes it
-    pub fn lir_of(description: &Path) -> PathBuf {
-        description.with_extension("lir")
-    }
-
-    /// Whether the CPU lowering in the root-anchored cache directory `dir` is held as regular
-    /// files (never following symlinks) and hashes to `lowered`
-    pub fn holds_in(dir: &warpspec_cachefile::CacheDir, lowered: &str) -> bool {
-        let Ok(desc) = dir.open_regular("model.json") else {
-            return false;
+        let end = match (*k, c.parse::<u32>().map_err(error)?) {
+            ("passed", 0) => End::Passed,
+            ("invariant", code) => End::Invariant(code),
+            ("pruned", code) => End::Pruned(code),
+            ("deadlock", 0) => End::Deadlock,
+            ("fault", 0) => End::Fault,
+            _ => return Err(error("invalid runner outcome")),
         };
-        let Ok(lir) = dir.open_regular("model.lir") else {
-            return false;
-        };
-        crate::generator::lowering_hash_files(desc, lir).is_ok_and(|h| h == lowered)
-    }
-
-    /// The directory of the lowering
-    pub fn lowering_dir(&self) -> &Path {
-        self.description
-            .parent()
-            .expect("the lowering is a file in a directory")
-    }
-}
-
-/// A runner process with no models compiled in: `warpspec __runner` runs installed models only
-pub struct NoModels;
-
-impl warpspec_host::Registry for NoModels {
-    const NAMES: &'static [&'static str] = &[];
-
-    fn with<F: warpspec_host::WithModel>(name: &str, _: F) -> Result<F::Out> {
-        Err(warpspec_host::generated::unknown_model(name, Self::NAMES))
-    }
-}
-
-/// `warpspec __runner [--model MODEL --description JSON [--code-cache DIR]] -- ARGS`: the
-/// host drivers in this process, run as a runner rustc built would be with ARGS, over the
-/// model the JIT compiles from the generated MODEL described by JSON, or reads from the
-/// warpspec cache DIR's code cache. It is named by MODEL's source, so a checkpoint resumes
-/// under either CPU backend. Errors print as a runner's do, so `warpspec check` reads them the
-/// same way
-pub fn runner_main(
-    installed: Option<ZeroModel>,
-    cache: Option<PathBuf>,
-    args: Vec<OsString>,
-) -> ExitCode {
-    let run = || -> Result<()> {
-        color_eyre::install()?;
-        if let Some(ZeroModel { model, description }) = &installed {
-            let code = cache
-                .as_deref()
-                .map(code_cache::CodeCache::new)
-                .transpose()
-                .map_err(|e| eyre!(e))?;
-            jit::install(model, description, code.as_ref())?;
+        let mut path = vec![];
+        for line in lines {
+            let state = line
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<Vec<u64>, _>>()
+                .map_err(error)?;
+            if state.len() != words {
+                return Err(error("invalid runner state"));
+            }
+            path.push(state)
         }
-        let argv = std::iter::once(OsString::from("warpspec-runner")).chain(args);
-        warpspec_host::main_from::<NoModels, _, _>(argv)
+        (
+            g.parse().map_err(error)?,
+            d.parse().map_err(error)?,
+            h.parse().map_err(error)?,
+            i.parse().map_err(error)?,
+            w.parse().map_err(error)?,
+            end,
+            path,
+        )
+    } else {
+        let jit = Jit(CompiledModel::compile(m).map_err(error)?);
+        let r = search::search(
+            &jit,
+            &meta.init,
+            words,
+            meta.init_generated,
+            meta.check_deadlock,
+        );
+        let mut path = vec![];
+        if keep_seen && r.end == End::Passed {
+            path.extend(r.states.iter().map(|(s, _)| s.clone()));
+        }
+        let mut last = r.last;
+        while let Some(j) = last {
+            let (s, p) = &r.states[j];
+            path.push(s.clone());
+            last = *p
+        }
+        (
+            r.generated,
+            r.states.len() as u64,
+            r.depth,
+            r.initial,
+            r.widest,
+            r.end,
+            path,
+        )
     };
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            // as a `fn main() -> Result` runner prints its error
-            eprintln!("Error: {e:?}");
-            ExitCode::from(1)
-        }
-    }
+    path.reverse();
+    let seen = if end == End::Passed {
+        std::mem::take(&mut path)
+    } else {
+        vec![]
+    };
+    Ok(Found {
+        seen,
+        stats: Stats {
+            generated,
+            distinct,
+            depth,
+            widest_level,
+            init: Some(InitCount {
+                generated: meta.init_generated,
+                distinct: initial,
+            }),
+            ..Stats::default()
+        },
+        end,
+        path,
+    })
 }
 
-#[cfg(test)]
-mod tests {
-    /// The CPU lowering refuses past the width the model ABI's drivers hold, and no narrower
-    #[test]
-    fn the_lowering_and_the_drivers_agree_on_the_widest_state() {
-        assert_eq!(
-            warpspec_lir::cpu::MAX_WORDS,
-            warpspec_host::model_abi::MAX_WORDS
-        );
-    }
+fn rust(m: &VerifiedModule, keep_seen: bool) -> Result<String, Stop> {
+    let source = warpspec_lir::rust_emit::emit_rust_with(
+        m,
+        &warpspec_lir::rust_emit::RustOptions {
+            emit_pruned_trace: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| error(format!("{e:?}")))?;
+    let meta = &m.meta;
+    let source = source.code;
+    let driver = include_str!("zero_rustc/rust_model.rs");
+    let search = include_str!("zero_rustc/search.rs");
+    let code = format!(
+        "{source}\nmod search {{\n{search}\n}}\n{driver}\nfn main(){{driver::run(&{:?},{},{},{},{keep_seen});}}",
+        meta.init, meta.words, meta.init_generated, meta.check_deadlock
+    );
+    let temp = crate::download::TempDir(
+        crate::upgrade::create_private_dir(&std::env::temp_dir(), "warpspec-model-")
+            .map_err(error)?,
+    );
+    let dir = temp.path();
+    let run = || {
+        let src = dir.join("model.rs");
+        let exe = dir.join(format!("runner{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&src, code).map_err(error)?;
+        let build = Command::new("rustc")
+            .arg("--edition=2024")
+            .arg("-O")
+            .arg(src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .map_err(error)?;
+        if !build.status.success() {
+            return Err(error(String::from_utf8_lossy(&build.stderr)));
+        }
+        let out = Command::new(exe).output().map_err(error)?;
+        if !out.status.success() {
+            return Err(error(String::from_utf8_lossy(&out.stderr)));
+        }
+        String::from_utf8(out.stdout).map_err(error)
+    };
+    run()
+}
 
-    /// A GPU search stopped at `INIT_ERROR` says what the CPU drivers say there, so the CLI
-    /// reads both as the same error
-    #[test]
-    fn the_gpu_and_the_drivers_name_the_init_view_error_alike() {
-        assert_eq!(
-            warpspec_lir::meta::INIT_VIEW_ERROR,
-            warpspec_host::generated::INIT_VIEW_ERROR
-        );
+impl Found {
+    pub fn canonical_states(
+        &self,
+        layout: &warpspec_trace::Layout,
+        tree: &warpspec_value::canon::Tree,
+    ) -> Result<Vec<Vec<warpspec_value::canon::CanonValue>>, Stop> {
+        if self.seen.len() as u64 != self.stats.distinct {
+            return Err(error("incomplete compiled seen states"));
+        }
+        Self::decode(&self.seen, layout, tree)
+    }
+    fn decode(
+        states: &[Vec<u64>],
+        layout: &warpspec_trace::Layout,
+        tree: &warpspec_value::canon::Tree,
+    ) -> Result<Vec<Vec<warpspec_value::canon::CanonValue>>, Stop> {
+        use warpspec_trace::Val;
+        states
+            .iter()
+            .map(|s| {
+                layout
+                    .decode(s)
+                    .into_iter()
+                    .map(|(_, v)| match v {
+                        Val::Int(i) => Ok(tree.int(i.try_into().map_err(error)?)),
+                        Val::Bool(b) => Ok(tree.bool(b)),
+                        _ => Err(error("non-scalar compiled state")),
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }

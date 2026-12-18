@@ -157,6 +157,9 @@ const RULES: &[(&str, &[&str])] = &[
             "symmetry_storage",
             "value_order",
             "record_order",
+            "symmetry_sets",
+            "view_symmetry_cmp",
+            "intern_order",
         ],
     ),
     (
@@ -193,7 +196,7 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "crates/gen/src/act",
+        "crates/gen/src/pipeline/specialize/action",
         &[
             "assigned",
             "composition",
@@ -204,34 +207,24 @@ const RULES: &[(&str, &[&str])] = &[
             "successor_order",
         ],
     ),
-    ("crates/gen/src/alias.rs", RECORDS),
-    ("crates/gen/src/cbor", &["cbor"]),
-    ("crates/gen/src/cfg", &["config_props", "property_setup"]),
-    ("crates/gen/src/compile", &["let_effects"]),
+    ("crates/gen/src/pipeline/analysis/transfer", &["cbor"]),
     (
-        "crates/gen/src/ctx",
+        "crates/gen/src/pipeline/analysis/callgraph",
         &[
-            "startup_effects",
-            "let_effects",
-            "runtime_effects",
-            "value_order",
-        ],
-    ),
-    (
-        "crates/gen/src/const_eval",
-        &[
+            "config_props",
+            "property_setup",
+            "temporal_shape",
+            "shadowing",
+            "standard_replacement",
+            "startup",
+            "startup_scope",
             "fresh_constants",
-            "argument_order",
-            "lazy_filter_errors",
-            "lazy_apply",
-            "hostile_text",
         ],
     ),
-    ("crates/gen/src/univ", VALUES),
-    ("crates/gen/src/univ.rs", &["record_order"]),
     (
-        "crates/gen/src/direct_lir",
+        "crates/gen/src/pipeline/mod",
         &[
+            "let_effects",
             "view_symmetry_cmp",
             "intern_order",
             "emitted_stop",
@@ -245,29 +238,59 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "crates/gen/src/direct_lir/runtime",
+        "crates/gen/src/pipeline/specialize/env",
+        &[
+            "startup_effects",
+            "let_effects",
+            "runtime_effects",
+            "value_order",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/analysis/rules",
+        &[
+            "fresh_constants",
+            "argument_order",
+            "lazy_filter_errors",
+            "lazy_apply",
+            "hostile_text",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/schema/repr",
+        &[
+            "record_order",
+            "widths",
+            "pruned_encoding",
+            "interval_sizes",
+            "observed_sizes",
+            "interval_set_rep",
+            "lazy_fingerprint",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/lower/walk/effect",
         &["membership_eval", "stored_sets", "sorted_domains"],
     ),
     (
         "crates/lir/src/rust_emit",
         &["emitted_stop", "trace_rebuild"],
     ),
-    ("crates/gen/src/fp64", &["fingerprint", "lazy_fingerprint"]),
-    ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
-    ("crates/gen/src/level", &["level_bounds"]),
-    ("crates/gen/src/lib", &["let_effects"]),
-    ("crates/gen/src/liveness", &["temporal_shape"]),
-    ("crates/gen/src/model", &["fuzztla", "enabled_overflow"]),
-    ("crates/gen/src/plan.rs", RECORDS),
-    ("crates/gen/src/possible", &["possible_dump"]),
-    ("crates/gen/src/postcondition.rs", RECORDS),
-    ("crates/gen/src/rt", VALUES),
     (
-        "crates/gen/src/shadow",
-        &["shadowing", "standard_replacement"],
+        "crates/gen/src/pipeline/lower/state",
+        &["fingerprint", "lazy_fingerprint", "view"],
     ),
     (
-        "crates/gen/src/stage",
+        "crates/gen/src/pipeline/analysis/solve",
+        &["level_bounds", "possible_dump"],
+    ),
+    ("crates/gen/src/lib", &["let_effects"]),
+    (
+        "crates/gen/src/pipeline/core_ir/verify",
+        &["fuzztla", "enabled_overflow"],
+    ),
+    (
+        "crates/gen/src/pipeline/types",
         &[
             "evaluation_order",
             "value_order",
@@ -286,57 +309,43 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "crates/gen/src/stage/expr",
-        &["lazy_apply", "argument_order", "lazy_filter_errors"],
-    ),
-    (
-        "crates/gen/src/stage/java_ops",
-        &["tlcget_keys", "assert_error_text", "tlc_module_errors"],
-    ),
-    ("crates/gen/src/stage/map", &["maps", "bag_dispatch"]),
-    (
-        "crates/gen/src/stage/member",
-        &["function_sets", "record_order", "lazy_subset_nonset"],
-    ),
-    (
-        "crates/gen/src/stage/narrow",
-        &["interval_sizes", "observed_sizes"],
-    ),
-    (
-        "crates/gen/src/stage/operand",
-        &["argument_order", "isfiniteset_order"],
-    ),
-    (
-        "crates/gen/src/stage/quant",
-        &["quantifier_bounds", "sorted_domains", "filtered_init"],
-    ),
-    (
-        "crates/gen/src/stage/rtfun",
-        &["lazy_apply", "seq_emptiness"],
-    ),
-    (
-        "crates/gen/src/stage/set_build",
-        &["lazy_union", "lazy_filter_errors", "runtime_class_sets"],
-    ),
-    (
-        "crates/gen/src/stage/stored",
-        &["interval_set_rep", "lazy_fingerprint"],
-    ),
-    (
-        "crates/gen/src/startup",
-        &["startup", "startup_scope", "fresh_constants"],
-    ),
-    (
-        "crates/gen/src/sym",
+        "crates/gen/src/pipeline/specialize/value",
         &[
-            "symmetry_sets",
-            "view_symmetry_cmp",
-            "intern_order",
-            "symmetry_storage",
+            "lazy_apply",
+            "argument_order",
+            "lazy_filter_errors",
+            "isfiniteset_order",
+            "seq_emptiness",
         ],
     ),
-    ("crates/gen/src/text", &["hostile_text", "strict_text"]),
-    ("crates/gen/src/view", &["view"]),
+    (
+        "crates/gen/src/pipeline/specialize/builtin",
+        &[
+            "tlcget_keys",
+            "assert_error_text",
+            "tlc_module_errors",
+            "maps",
+            "bag_dispatch",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/specialize/sets",
+        &[
+            "function_sets",
+            "record_order",
+            "lazy_subset_nonset",
+            "quantifier_bounds",
+            "sorted_domains",
+            "filtered_init",
+            "lazy_union",
+            "lazy_filter_errors",
+            "runtime_class_sets",
+        ],
+    ),
+    (
+        "crates/gen/src/pipeline/lower/decode",
+        &["hostile_text", "strict_text", "trace_validation"],
+    ),
     ("crates/gpu/", ENGINE_TESTS),
     ("crates/host/", &["stop_counts", "symmetry_storage"]),
     (
@@ -659,35 +668,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("specs/regress/Unlift", &["intern_unlift"]),
     ("src/", &["startup_checks", "exit_codes"]),
     (
-        "src/alias",
+        "src/report",
         &[
             "hostile_text",
             "record_order",
             "trace_validation",
             "runtime_effects",
-        ],
-    ),
-    (
-        "src/check",
-        &["skipped_liveness", "continue_invariants", "property_setup"],
-    ),
-    (
-        "src/effects",
-        &[
-            "startup_effects",
-            "runtime_effects",
-            "init_effects",
-            "effect_order",
-            "speculative",
-            "print_order",
-            "let_effects",
-        ],
-    ),
-    ("src/generator", &["generator_record", "startup_errors"]),
-    ("src/interp", &["tier0_values"]),
-    (
-        "src/outcome",
-        &[
             "first_stop",
             "stop_cause",
             "stop_totals",
@@ -695,12 +681,29 @@ const RULES: &[(&str, &[&str])] = &[
             "replay_raise",
             "after_run",
             "interacting_failures",
+            "possible_dump",
         ],
     ),
-    ("src/postcondition", &["possible_dump"]),
-    ("src/symmetry", &["symmetry_liveness"]),
+    (
+        "src/main",
+        &[
+            "skipped_liveness",
+            "continue_invariants",
+            "property_setup",
+            "startup_effects",
+            "runtime_effects",
+            "init_effects",
+            "effect_order",
+            "speculative",
+            "print_order",
+            "let_effects",
+            "generator_record",
+            "startup_errors",
+            "tier0_values",
+            "symmetry_liveness",
+        ],
+    ),
     ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
-    ("src/trace_dump", RECORDS),
     (
         "src/zero_rustc",
         &[
@@ -873,9 +876,8 @@ fn needs_parity(change: &Change<'_>) -> bool {
     let (Change::Present(path) | Change::Deleted(path)) = change;
     [
         "crates/lir/src/rust_emit",
-        "crates/gen/src/plan",
-        "crates/gen/src/sym",
-        "crates/gen/src/direct_lir",
+        "crates/gen/src/pipeline/types",
+        "crates/gen/src/pipeline/mod",
         "crates/gen/src/pipeline/schema",
         "crates/gen/src/pipeline/lower",
     ]
@@ -908,8 +910,8 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
     let selected = inventory.select(changes.iter().copied())?;
     if run_parity && changes.iter().any(needs_parity) {
         for (package, test) in [
-            ("warpspec-cranelift", "differential"),
-            ("warpspec-gen", "direct_lir_parity"),
+            ("warpspec-gen", "pipeline_specialize"),
+            ("warpspec-gen", "pipeline_e2e"),
         ] {
             let status = Command::new("cargo")
                 .current_dir(root)
@@ -938,37 +940,43 @@ mod tests {
             ("crates/abi/src/effect_gate.rs", "startup_effects"),
             ("crates/abi/src/check_order.rs", "first_stop"),
             ("crates/modules/tlapm/TLAPS.tla", "config_props"),
-            ("crates/gen/src/direct_lir/hashes.rs", "intern_order"),
-            ("crates/gen/src/sym/direct.rs", "view_symmetry_cmp"),
+            ("crates/gen/src/pipeline/mod.rs", "intern_order"),
+            ("crates/gen/src/pipeline/schema.rs", "view_symmetry_cmp"),
             ("crates/sema/src/actions.rs", "action_split"),
             ("crates/sema/src/overrides.rs", "overrides"),
             ("crates/sema/src/let_instance.rs", "let_instance_params"),
             ("crates/sema/src/liveness.rs", "temporal_shape"),
-            ("crates/gen/src/cbor.rs", "cbor"),
+            ("crates/gen/src/pipeline/analysis/transfer.rs", "cbor"),
             ("crates/tlc-value/src/cbor.rs", "cbor"),
             ("crates/tlc-value/src/cbor/runtime.rs", "cbor"),
             ("crates/tableau/src/product.rs", "liveness_atoms"),
-            ("crates/gen/src/compile.rs", "let_effects"),
-            ("crates/gen/src/const_eval.rs", "lazy_filter_errors"),
-            ("crates/gen/src/const_eval.rs", "lazy_apply"),
-            ("crates/gen/src/const_eval.rs", "hostile_text"),
+            ("crates/gen/src/pipeline/mod.rs", "let_effects"),
+            (
+                "crates/gen/src/pipeline/analysis/rules.rs",
+                "lazy_filter_errors",
+            ),
+            ("crates/gen/src/pipeline/analysis/rules.rs", "lazy_apply"),
+            ("crates/gen/src/pipeline/analysis/rules.rs", "hostile_text"),
             ("crates/sema/src/order.rs", "hostile_text"),
             ("crates/gen/src/lib.rs", "let_effects"),
-            ("crates/gen/src/act/listing.rs", "lazy_filter_errors"),
+            (
+                "crates/gen/src/pipeline/specialize/action.rs",
+                "lazy_filter_errors",
+            ),
             ("crates/interp/src/action.rs", "let_effects"),
             ("crates/interp/src/check.rs", "lazy_filter_errors"),
             ("crates/interp/src/eval.rs", "let_effects"),
             ("crates/interp/src/par.rs", "lazy_filter_errors"),
             ("crates/value/src/error.rs", "lazy_filter_errors"),
-            ("src/effects.rs", "let_effects"),
+            ("src/main.rs", "let_effects"),
             ("crates/host/src/dfid.rs", "tlcget_modes"),
             ("crates/host/src/rt.rs", "runtime_effects"),
             ("crates/host/src/generated.rs", "emitted_stop"),
             ("crates/host/src/fair.rs", "liveness_atoms"),
             ("crates/host/src/lib.rs", "first_stop"),
-            ("src/alias.rs", "hostile_text"),
-            ("src/effects.rs", "runtime_effects"),
-            ("src/outcome.rs", "stop_totals"),
+            ("src/report.rs", "hostile_text"),
+            ("src/main.rs", "runtime_effects"),
+            ("src/report.rs", "stop_totals"),
             ("src/zero_rustc/jit.rs", "trace_rebuild"),
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
@@ -982,10 +990,10 @@ mod tests {
         for path in [
             "crates/lir/src/rust_emit.rs",
             "crates/lir/src/rust_emit/runner.rs",
-            "crates/gen/src/plan.rs",
-            "crates/gen/src/sym/direct.rs",
-            "crates/gen/src/direct_lir.rs",
-            "crates/gen/src/direct_lir/live.rs",
+            "crates/gen/src/pipeline/types.rs",
+            "crates/gen/src/pipeline/schema.rs",
+            "crates/gen/src/pipeline/mod.rs",
+            "crates/gen/src/pipeline/lower/walk.rs",
         ] {
             assert!(needs_parity(&Change::Present(path)));
             assert!(needs_parity(&Change::Deleted(path)));
@@ -1028,8 +1036,7 @@ mod tests {
         assert_eq!(reached_from_source, expected_from_source);
         // the generator and interpreter share value and record semantics
         for path in [
-            "crates/gen/src/univ.rs",
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/pipeline/types.rs",
             "crates/interp/src/eval.rs",
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
@@ -1067,18 +1074,21 @@ mod tests {
             ("crates/intern/src/canon.rs", "trace_validation"),
             ("crates/interp/src/tlc_bin.rs", "trace_validation"),
             ("crates/interp/src/java.rs", "hostile_text"),
-            ("crates/gen/src/alias.rs", "hostile_text"),
-            ("crates/gen/src/postcondition.rs", "trace_validation"),
-            ("crates/gen/src/plan.rs", "trace_validation"),
-            ("src/trace_dump.rs", "hostile_text"),
+            ("crates/gen/src/pipeline/lower/decode.rs", "hostile_text"),
+            (
+                "crates/gen/src/pipeline/lower/decode.rs",
+                "trace_validation",
+            ),
+            ("crates/gen/src/pipeline/types.rs", "trace_validation"),
+            ("src/report.rs", "hostile_text"),
             ("crates/interp/src/eval.rs", "lazy_apply"),
-            ("crates/gen/src/stage.rs", "connected_components"),
+            ("crates/gen/src/pipeline/types.rs", "connected_components"),
             ("crates/sema/src/order.rs", "startup_scope"),
             ("crates/tlc-value/src/val.rs", "membership_eval"),
             ("crates/interp/src/eval.rs", "stored_sets"),
             ("crates/tlc-value/src/formats.rs", "hostile_text"),
-            ("crates/gen/src/univ.rs", "record_order"),
-            ("crates/gen/src/stage.rs", "quantifier_bounds"),
+            ("crates/gen/src/pipeline/schema/repr.rs", "record_order"),
+            ("crates/gen/src/pipeline/types.rs", "quantifier_bounds"),
             ("crates/host/src/trace.rs", "trace_validation"),
         ] {
             for change in [Change::Present(path), Change::Deleted(path)] {
@@ -1092,16 +1102,26 @@ mod tests {
     #[test]
     fn quantifier_changes_select_expression_and_filtered_init_regressions() {
         let inventory = inventory();
-        let path = "crates/gen/src/stage/quant.rs";
-        let mut expected = BTreeSet::from([
-            "connected_components",
+        let path = "crates/gen/src/pipeline/specialize/sets.rs";
+        let expected = BTreeSet::from([
+            "argument_order",
+            "evaluation_order",
             "filtered_init",
+            "function_sets",
             "gen_error_class",
             "invariant_order",
-            "lazy_sets",
-            "union_staging",
+            "lazy_filter_errors",
+            "lazy_subset_nonset",
+            "lazy_union",
+            "let_effects",
+            "pruned_invariant",
+            "quantifier_bounds",
+            "record_order",
+            "runtime_class_sets",
+            "runtime_effects",
+            "sorted_domains",
+            "successor_order",
         ]);
-        expected.extend(VALUES);
         for change in [Change::Present(path), Change::Deleted(path)] {
             assert_eq!(inventory.select([change]).unwrap(), expected);
         }
@@ -1125,7 +1145,7 @@ mod tests {
                     "crates/intern/src/value.rs",
                     "crates/interp/src/eval.rs",
                     "crates/tlc-value/src/formats.rs",
-                    "crates/gen/src/stage.rs",
+                    "crates/gen/src/pipeline/types.rs",
                 ]
                 .map(Change::Present),
             )
@@ -1182,7 +1202,7 @@ mod tests {
             "tests/soundness_audit/fixtures/missing.vos",
         ] {
             let error = inventory
-                .select([Change::Present("src/outcome.rs"), Change::Present(path)])
+                .select([Change::Present("src/report.rs"), Change::Present(path)])
                 .unwrap_err();
             assert!(error.to_string().contains(path));
         }

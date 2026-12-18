@@ -1,32 +1,9 @@
 //! What a consented download from the network needs: consent and how to ask for it, a
 //! fetcher, staging directories removed when dropped, and SHA-256 checks of what arrived
-//!
-//! `nvrtc_install` downloads with these; the `Fetch` and `Prompt` traits let its tests copy
-//! local files and answer prompts instead
-
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
-
-/// How a downloaded release is packed
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArchiveKind {
-    TarXz,
-    Zip,
-}
-
-/// Whether a download may run
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Consent {
-    /// A flag or environment variable allowed it
-    Granted,
-    /// An interactive terminal: ask, defaulting to no
-    Ask,
-    /// Neither: never download
-    Refused,
-}
 
 /// Whether stdin, stdout and stderr are all a terminal outside CI, so a prompt can be
 /// answered; a run piped anywhere, such as into `tee`, never prompts
@@ -44,42 +21,6 @@ pub fn interactive() -> bool {
 /// [`interactive`] given whether stdin, stdout and stderr are terminals and the value of `CI`
 pub fn interactive_with(terminals: [bool; 3], ci: Option<&std::ffi::OsStr>) -> bool {
     terminals.iter().all(|&t| t) && ci.is_none_or(|v| v.is_empty() || v == "false")
-}
-
-/// Downloads a URL to a file
-pub trait Fetch {
-    fn fetch(&self, url: &str, dest: &Path) -> Result<(), String>;
-}
-
-/// `curl` over HTTPS only
-pub struct Curl;
-
-impl Fetch for Curl {
-    fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
-        let out = crate::proc::output(
-            Command::new("curl")
-                .args([
-                    "--proto",
-                    "=https",
-                    "--tlsv1.2",
-                    "-fsSL",
-                    "--retry",
-                    "2",
-                    "-o",
-                ])
-                .arg(dest)
-                .arg(url),
-        )
-        .map_err(|e| format!("run curl: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "curl {url} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
-    }
 }
 
 /// Asks the person at the terminal whether to download

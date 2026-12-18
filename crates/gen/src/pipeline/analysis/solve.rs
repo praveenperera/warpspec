@@ -159,8 +159,8 @@ impl<'p> Solver<'p> {
     /// The invariants of a state TLC checks them on, in order, each where those before it
     /// may hold
     fn invariants(&mut self, st: &[Val]) -> R<()> {
-        let plan = self.input.plan;
-        for (_, inv) in &plan.invariants {
+        for check in &self.input.checks.invariants {
+            let inv = check.expr;
             let f = self.rules.predicate(inv, Cx::state(st.to_vec()))?;
             if !holds_somewhere(f) {
                 break;

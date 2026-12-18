@@ -270,7 +270,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use warpspec_gen::fixtures::module;
+    use warpspec_gen::fixtures::width;
 
     use super::*;
 
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_file_whose_image_its_purpose_never_compiles_is_refused() {
-        let intact = ModelImage::compile(&module("trace_diehard"), false)
+        let intact = ModelImage::compile(&width(1), false)
             .expect("compile")
             .parts()
             .clone();

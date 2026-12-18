@@ -393,6 +393,9 @@ fn module(
         );
     {
         let meta = out.meta_mut();
+        meta.layout = super::decoder(layout)
+            .ok()
+            .map(|d| warpspec_lir::ir::LayoutId::of(&d));
         meta.pruned_checks = pruned_checks;
         if !init.pruned.is_empty() {
             // the places of the kept states, then of the pruned ones that fail a check

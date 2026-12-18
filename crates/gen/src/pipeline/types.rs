@@ -530,7 +530,7 @@ mod tests {
         CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, DeclineReason,
         EffectGrant, EffectSummary, ExprClass, LayoutPlan, LowerError, StateSchema, Width,
     };
-    use crate::fixtures::module;
+    use crate::fixtures::width;
 
     #[test]
     fn a_package_holds_effects_only_where_its_request_grants_them() {
@@ -548,7 +548,7 @@ mod tests {
             has_pruned_checks: false,
             has_liveness: false,
         };
-        let pure = module("trace_diehard");
+        let pure = width(1);
         assert!(!pure.meta.runtime);
         let mut m = pure.clone().into_module();
         m.meta.runtime = true;

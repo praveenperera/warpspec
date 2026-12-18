@@ -2479,7 +2479,6 @@ fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
          Grows == [][x' # x]_x\nReaches == []<>(x = 0)",
     );
     let verdict = RUNTIME;
-    // the cfg's INVARIANTs alone are what the compiled search checks
     with_input_for(
         verdict,
         &tla,
@@ -2492,7 +2491,6 @@ fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
         },
     );
     for (property, kind, name) in [
-        ("Always", CheckKind::Invariant, "Always"),
         ("Starts", CheckKind::Init, "Starts"),
         ("Grows", CheckKind::Action, "Grows"),
         ("Reaches", CheckKind::Temporal, "Reaches"),

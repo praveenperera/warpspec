@@ -48,7 +48,7 @@ fn halted(h: Halt) -> A {
 }
 
 /// One alternative, none, or a choice between several in order
-fn choose(mut alts: Vec<Action>) -> Action {
+pub(super) fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),

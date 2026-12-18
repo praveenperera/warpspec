@@ -58,6 +58,10 @@ pub struct ForbiddenEdges {
 /// none of which may reach the generator or a backend
 pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
     ForbiddenEdges {
+        from: "warpspec-gen",
+        to: &["warpspec-tlc-value"],
+    },
+    ForbiddenEdges {
         from: "warpspec-value",
         to: &[
             "warpspec-intern",
@@ -179,6 +183,31 @@ pub struct RetiredModule {
 
 /// Modules that must stay deleted
 pub const RETIRED_MODULES: &[RetiredModule] = &[
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "stage",
+        owner: "compilation belongs to pipeline",
+    },
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "const_eval",
+        owner: "compilation belongs to pipeline",
+    },
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "rt",
+        owner: "compilation belongs to pipeline",
+    },
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "compile",
+        owner: "compilation belongs to pipeline",
+    },
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "direct_lir",
+        owner: "compilation belongs to pipeline",
+    },
     RetiredModule {
         crate_dir: "crates/gen",
         module: "emit",
@@ -857,203 +886,11 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     found.into_report()
 }
 
-/// Legacy staging files in `crates/gen/src/` still being retired as the new compiler
-/// pipeline takes over, each pinned to its exact occurrence count `(file, kind, count)`.
-/// Any new occurrence (even in a listed file), any violation outside this set, or any
-/// stale/shrunk entry fails `check-arch` immediately; remove this table once legacy
-/// staging is deleted
-const LEGACY_GEN_BASELINE: &[(&str, Legacy, usize)] = &[
-    ("crates/gen/src/plan.rs", Legacy::CodeTextScan, 4),
-    ("crates/gen/src/stage/temp.rs", Legacy::CodeTextScan, 4),
-    ("crates/gen/src/stage.rs", Legacy::CodeTextScan, 1),
-    (
-        "crates/gen/src/direct_lir/scalar/arena.rs",
-        Legacy::RuntimeRustText,
-        2,
-    ),
-    (
-        "crates/gen/src/direct_lir/scalar/loops.rs",
-        Legacy::RuntimeRustText,
-        1,
-    ),
-    (
-        "crates/gen/src/direct_lir/scalar.rs",
-        Legacy::RuntimeRustText,
-        4,
-    ),
-    ("crates/gen/src/stage/expr.rs", Legacy::RuntimeRustText, 6),
-    ("crates/gen/src/tests.rs", Legacy::RuntimeRustText, 1),
-    ("crates/gen/src/alias.rs", Legacy::StoredSets, 1),
-    ("crates/gen/src/meta.rs", Legacy::StoredSets, 2),
-    ("crates/gen/src/model.rs", Legacy::StoredSets, 1),
-    ("crates/gen/src/stage/stored.rs", Legacy::StoredSets, 3),
-    ("crates/gen/src/compile.rs", Legacy::FeedbackRetry, 6),
-    ("crates/gen/src/ctx.rs", Legacy::FeedbackRetry, 2),
-    ("crates/gen/src/stage.rs", Legacy::FeedbackRetry, 10),
-    ("crates/gen/src/sym.rs", Legacy::FeedbackRetry, 3),
-    (
-        "crates/gen/src/act/listing.rs",
-        Legacy::HeapLattice("AssignedSet"),
-        55,
-    ),
-    (
-        "crates/gen/src/act.rs",
-        Legacy::HeapLattice("AssignedSet"),
-        19,
-    ),
-    (
-        "crates/gen/src/compile.rs",
-        Legacy::HeapLattice("AssignedSet"),
-        6,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("AssignedSet"),
-        10,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("GlobalNorm"),
-        20,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("LocalNorm"),
-        2,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("NormStatus"),
-        20,
-    ),
-    (
-        "crates/gen/src/act/listing.rs",
-        Legacy::HeapLattice("OriginTree"),
-        2,
-    ),
-    (
-        "crates/gen/src/act.rs",
-        Legacy::HeapLattice("OriginTree"),
-        4,
-    ),
-    (
-        "crates/gen/src/stage/member.rs",
-        Legacy::HeapLattice("OriginTree"),
-        1,
-    ),
-    (
-        "crates/gen/src/stage/quant.rs",
-        Legacy::HeapLattice("OriginTree"),
-        1,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("OriginTree"),
-        128,
-    ),
-    (
-        "crates/gen/src/stage/nested.rs",
-        Legacy::HeapLattice("VarSetRep"),
-        6,
-    ),
-    (
-        "crates/gen/src/stage/stored.rs",
-        Legacy::HeapLattice("VarSetRep"),
-        25,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("VarSetRep"),
-        64,
-    ),
-    (
-        "crates/gen/src/act/listing.rs",
-        Legacy::HeapLattice("ViewNorm"),
-        2,
-    ),
-    ("crates/gen/src/act.rs", Legacy::HeapLattice("ViewNorm"), 4),
-    (
-        "crates/gen/src/model.rs",
-        Legacy::HeapLattice("ViewNorm"),
-        22,
-    ),
-    (
-        "crates/gen/src/stage.rs",
-        Legacy::HeapLattice("ViewNorm"),
-        18,
-    ),
-    ("crates/gen/src/model.rs", Legacy::ContextInModel, 2),
-];
-
-/// Drops only the exact `(file, kind, count)` legacy staging entries in `baseline`, failing
-/// on any unpinned violation, any count increase in a pinned file, or any stale/shrunk entry
-fn filter_legacy_gen_baseline(
-    report: ArchReport,
-    baseline: &[(&str, Legacy, usize)],
-) -> (ArchReport, usize) {
-    let mut matched = vec![false; baseline.len()];
-    let mut suppressed = 0usize;
-    let mut violations = Vec::new();
-    for mut v in report.violations {
-        let entry = match (&v.rule, &v.at) {
-            (RuleKind::LegacyMechanism(kind), Location::Path(path)) => baseline
-                .iter()
-                .enumerate()
-                .find(|(_, (file, pinned_kind, _))| {
-                    *pinned_kind == *kind && path == Path::new(file)
-                }),
-            _ => None,
-        };
-        if let Some((idx, &(_, _, expected))) = entry {
-            matched[idx] = true;
-            let actual = v.occurrences;
-            if actual == expected {
-                suppressed += 1;
-                continue;
-            }
-            if actual > expected {
-                v.reason.push_str(&format!(
-                    " (found {actual} occurrences, pinned baseline allows {expected})"
-                ));
-            } else {
-                v.reason.push_str(&format!(
-                    " (found {actual} occurrences, shrink LEGACY_GEN_BASELINE from {expected})"
-                ));
-            }
-        }
-        violations.push(v);
-    }
-    for (idx, &(file, kind, expected)) in baseline.iter().enumerate() {
-        if !matched[idx] {
-            violations.push(ArchViolation {
-                rule: RuleKind::LegacyMechanism(kind),
-                at: Location::Path(PathBuf::from(file)),
-                lines: Vec::new(),
-                occurrences: 0,
-                reason: format!(
-                    "stale LEGACY_GEN_BASELINE entry ({expected} occurrences no longer present; remove it)"
-                ),
-            });
-        }
-    }
-    (ArchReport { violations }, suppressed)
-}
-
-/// Runs the check on the checkout at `root`, printing the report; fails on any violation
-/// outside [`LEGACY_GEN_BASELINE`], any increased count, or any stale baseline entry
 pub fn run(root: &Path) -> Result<ExitCode> {
     let deps = WorkspaceDeps::load(root)?;
-    let (report, suppressed) =
-        filter_legacy_gen_baseline(check_workspace(root, &deps), LEGACY_GEN_BASELINE);
+    let report = check_workspace(root, &deps);
     if report.is_clean() {
-        if suppressed > 0 {
-            println!(
-                "check-arch: no new violations ({suppressed}/{} pinned legacy gen entries remaining)",
-                LEGACY_GEN_BASELINE.len()
-            );
-        } else {
-            print!("{report}");
-        }
+        print!("{report}");
         return Ok(ExitCode::SUCCESS);
     }
     eprint!("{report}");
@@ -1061,6 +898,17 @@ pub fn run(root: &Path) -> Result<ExitCode> {
 }
 
 fn check_edges(deps: &WorkspaceDeps, found: &mut Found) {
+    if deps.has_edge("warpspec-gen", "warpspec-tlc-value", DepKind::Dev) {
+        found.add(
+            RuleKind::ForbiddenDependency {
+                from: "warpspec-gen",
+                to: "warpspec-tlc-value",
+            },
+            Location::Crate("warpspec-gen".into()),
+            None,
+            "generator tests must use canonical values".into(),
+        );
+    }
     let named: BTreeSet<&'static str> = FORBIDDEN_EDGES
         .iter()
         .flat_map(|r| std::iter::once(r.from).chain(r.to.iter().copied()))
@@ -2382,8 +2230,6 @@ mod tests {
             ("warpspec-interp", "warpspec-sema"),
             ("warpspec-lir", "warpspec-abi"),
             ("warpspec-gen", "warpspec-value"),
-            ("warpspec-gen", "warpspec-intern"),
-            ("warpspec-gen", "warpspec-interp"),
             ("warpspec-gen", "warpspec-lir"),
             ("warpspec-gen", "warpspec-sema"),
             ("warpspec-cranelift", "warpspec-lir"),
@@ -2433,7 +2279,7 @@ mod tests {
                 //! Mentions of Feedback, StoredSets, OriginTree, thread_local! and
                 //! ExprKind::Runtime in comments never match
                 mod model;
-                mod stage;
+                mod builder;
                 /// `temp::refs` in a doc comment does not match either
                 pub fn note() -> &'static str {
                     "Feedback StoredSets GlobalNorm thread_local! temp::refs Cx"
@@ -2443,23 +2289,23 @@ mod tests {
             f.write(
                 "crates/gen/src/model.rs",
                 r#"
-                pub struct Slot { pub label: String, pub body: crate::stage::Core }
+                pub struct Slot { pub label: String, pub body: crate::builder::Core }
                 pub struct Model { pub slots: Vec<Slot> }
                 pub struct VerifiedModel<P> { pub model: Model, pub purpose: P }
                 "#,
             );
             f.write(
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 r#"
                 pub mod temp;
                 pub struct Cx { pub depth: usize }
                 pub struct Core { pub ops: Vec<ExprKind> }
                 pub enum ExprKind { Const(u64), Call(Box<ExprKind>) }
-                pub fn stage(cx: &mut Cx) -> Core { cx.depth += 1; Core { ops: vec![] } }
+                pub fn builder(cx: &mut Cx) -> Core { cx.depth += 1; Core { ops: vec![] } }
                 "#,
             );
             f.write(
-                "crates/gen/src/stage/temp.rs",
+                "crates/gen/src/builder/temp.rs",
                 r#"
                 pub struct Temp(pub usize);
                 impl Temp { pub fn next(self) -> Temp { Temp(self.0 + 1) } }
@@ -2644,6 +2490,30 @@ mod tests {
         let report = f.check(&clean_deps());
         assert!(report.is_clean(), "{report}");
         assert_eq!(report.to_string(), "check-arch: no violations\n");
+    }
+
+    #[test]
+    fn compiler_cannot_restore_staging_or_heap_values() {
+        let f = Fixture::clean();
+        for module in ["stage", "const_eval", "rt", "compile", "direct_lir", "emit"] {
+            f.write(&format!("crates/gen/src/{module}.rs"), "");
+            assert!(f.kinds().contains(&RuleKind::RetiredModule {
+                crate_dir: "crates/gen",
+                module
+            }));
+        }
+        for kind in [DepKind::Normal, DepKind::Build, DepKind::Dev] {
+            let mut deps = clean_deps();
+            deps.add_edge("warpspec-gen", "warpspec-tlc-value", kind);
+            assert!(
+                f.check(&deps)
+                    .kinds()
+                    .contains(&RuleKind::ForbiddenDependency {
+                        from: "warpspec-gen",
+                        to: "warpspec-tlc-value"
+                    })
+            );
+        }
     }
 
     #[test]
@@ -2946,7 +2816,7 @@ mod tests {
         for &lattice in HEAP_LATTICES {
             let f = Fixture::clean();
             f.append(
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 &format!("pub struct Cache {{ seen: Vec<{lattice}> }}\n"),
             );
             assert_eq!(f.kinds(), legacy(Legacy::HeapLattice(lattice)), "{lattice}");
@@ -2962,27 +2832,27 @@ mod tests {
                 Legacy::StoredSets,
             ),
             (
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 "pub fn widen(fb: &mut Feedback) {}\n",
                 Legacy::FeedbackRetry,
             ),
             (
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 "thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }\n",
                 Legacy::ThreadLocal,
             ),
             (
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 "fn f(e: &ExprKind) -> bool { matches!(e, ExprKind::Runtime(..)) }\n",
                 Legacy::RuntimeRustText,
             ),
             (
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 "fn g(code: &str) -> usize { temp::refs(code).count() }\n",
                 Legacy::CodeTextScan,
             ),
             (
-                "crates/gen/src/stage.rs",
+                "crates/gen/src/builder.rs",
                 "use self::temp::{Temp, refs};\n",
                 Legacy::CodeTextScan,
             ),
@@ -2998,7 +2868,7 @@ mod tests {
     fn nested_use_tree_names_do_not_count_as_temp_refs() {
         let f = Fixture::clean();
         f.append(
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/builder.rs",
             "use self::temp::{Temp, other::refs};\n",
         );
         assert!(f.check(&clean_deps()).is_clean());
@@ -3008,7 +2878,7 @@ mod tests {
     fn runtime_variant_definition_fails() {
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/builder.rs",
             r#"
             pub mod temp;
             pub struct Cx { pub depth: usize }
@@ -3029,13 +2899,13 @@ mod tests {
             "impl Temp { pub fn of(code: &std::borrow::Cow<'_, str>) -> Option<Temp> { None } }",
         ] {
             let f = Fixture::clean();
-            f.append("crates/gen/src/stage/temp.rs", &format!("{helper}\n"));
+            f.append("crates/gen/src/builder/temp.rs", &format!("{helper}\n"));
             assert_eq!(f.kinds(), legacy(Legacy::CodeTextScan), "{helper}");
         }
         // the same helper outside the temp module is not a temp scan
         let f = Fixture::clean();
         f.append(
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/builder.rs",
             "pub fn label(name: &str) -> String { name.to_owned() }\n",
         );
         assert!(f.check(&clean_deps()).is_clean());
@@ -3046,7 +2916,7 @@ mod tests {
         let f = Fixture::clean();
         f.write(
             "crates/gen/src/model.rs",
-            "pub struct Slot { pub label: String, pub cx: crate::stage::Cx }\n\
+            "pub struct Slot { pub label: String, pub cx: crate::builder::Cx }\n\
              pub struct Model { pub slots: Vec<Slot> }\n",
         );
         let report = f.check(&clean_deps());
@@ -3085,13 +2955,13 @@ mod tests {
     fn report_names_rule_place_and_lines() {
         let f = Fixture::clean();
         f.append(
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/builder.rs",
             "pub fn a(f: Feedback) {}\npub fn b(f: Feedback) {}\n",
         );
         let text = f.check(&clean_deps()).to_string();
         assert_eq!(
             text,
-            "check-arch: 1 violation(s)\n  [legacy-mechanism] crates/gen/src/stage.rs:8 (+1 more): \
+            "check-arch: 1 violation(s)\n  [legacy-mechanism] crates/gen/src/builder.rs:8 (+1 more): \
              `Feedback`: a side channel that reruns staging; layout is a fixpoint computed \
              once\n"
         );
@@ -3103,17 +2973,17 @@ mod tests {
         let f = Fixture::clean();
         f.write(
             "crates/gen/src/model.rs",
-            "use crate::stage::dynv;\n\
+            "use crate::builder::dynv;\n\
              pub struct Slot { pub label: String, pub fold: dynv::Fold }\n\
              pub struct Model { pub slots: Vec<Slot> }\n",
         );
-        f.append("crates/gen/src/stage.rs", "pub mod dynv;\npub mod act;\n");
+        f.append("crates/gen/src/builder.rs", "pub mod dynv;\npub mod act;\n");
         f.write(
-            "crates/gen/src/stage/dynv.rs",
+            "crates/gen/src/builder/dynv.rs",
             "pub struct Fold { pub walk: Walk }\npub enum Walk { InOrder, Reverse }\n",
         );
         f.write(
-            "crates/gen/src/stage/act.rs",
+            "crates/gen/src/builder/act.rs",
             "pub struct Walk<'a> { pub done: Vec<super::Cx>, pub at: &'a str }\n",
         );
         let report = f.check(&clean_deps());
@@ -3123,24 +2993,24 @@ mod tests {
         // and a glob import fails, with the chain it took
         for (model, dynv) in [
             (
-                "pub struct Slot { pub fold: crate::stage::dynv::Fold }\n",
+                "pub struct Slot { pub fold: crate::builder::dynv::Fold }\n",
                 "pub struct Fold { pub walk: super::act::Walk<'static> }\n",
             ),
             (
-                "use crate::stage::dynv::Fold;\npub struct Slot { pub fold: Fold }\n",
+                "use crate::builder::dynv::Fold;\npub struct Slot { pub fold: Fold }\n",
                 "pub use super::act::Walk;\npub struct Fold { pub walk: Walk<'static> }\n",
             ),
             (
-                "use crate::stage::dynv::*;\npub struct Slot { pub fold: Fold }\n",
+                "use crate::builder::dynv::*;\npub struct Slot { pub fold: Fold }\n",
                 "use super::act::*;\npub struct Fold { pub walk: Option<Box<Walk<'static>>> }\n",
             ),
         ] {
             let f = Fixture::clean();
             f.write("crates/gen/src/model.rs", model);
-            f.append("crates/gen/src/stage.rs", "pub mod dynv;\npub mod act;\n");
-            f.write("crates/gen/src/stage/dynv.rs", dynv);
+            f.append("crates/gen/src/builder.rs", "pub mod dynv;\npub mod act;\n");
+            f.write("crates/gen/src/builder/dynv.rs", dynv);
             f.write(
-                "crates/gen/src/stage/act.rs",
+                "crates/gen/src/builder/act.rs",
                 "pub struct Walk<'a> { pub done: Vec<super::Cx>, pub at: &'a str }\n",
             );
             let report = f.check(&clean_deps());
@@ -3163,15 +3033,15 @@ mod tests {
         let f = Fixture::clean();
         f.write(
             "crates/gen/src/model.rs",
-            "use crate::stage::*;\npub struct Slot { pub walk: act::Walk }\n",
+            "use crate::builder::*;\npub struct Slot { pub walk: act::Walk }\n",
         );
-        f.append("crates/gen/src/stage.rs", "pub mod act;\npub mod dynv;\n");
+        f.append("crates/gen/src/builder.rs", "pub mod act;\npub mod dynv;\n");
         f.write(
-            "crates/gen/src/stage/act.rs",
+            "crates/gen/src/builder/act.rs",
             "pub struct Walk { pub cx: super::Cx }\n",
         );
         f.write(
-            "crates/gen/src/stage/dynv.rs",
+            "crates/gen/src/builder/dynv.rs",
             "pub struct Walk { pub n: u32 }\n",
         );
         let report = f.check(&clean_deps());
@@ -3188,11 +3058,11 @@ mod tests {
     fn context_under_another_name_fails() {
         for (model, chain) in [
             (
-                "use crate::stage::Cx as StageState;\npub struct Slot { pub state: StageState }\n",
+                "use crate::builder::Cx as StageState;\npub struct Slot { pub state: StageState }\n",
                 "through Slot -> Cx:",
             ),
             (
-                "use crate::stage::Cx as S;\npub type Held = S;\npub struct Slot { pub h: Held }\n",
+                "use crate::builder::Cx as S;\npub type Held = S;\npub struct Slot { pub h: Held }\n",
                 "through Slot -> Held -> Cx:",
             ),
         ] {
@@ -3209,11 +3079,11 @@ mod tests {
         // two `Walk`s, so only resolution, not the one-definition fallback, can find it
         for (lib, model) in [
             (
-                "pub use crate::stage::act;\n",
+                "pub use crate::builder::act;\n",
                 "pub struct Slot { pub w: crate::act::Walk }\n",
             ),
             (
-                "pub use crate::stage::act;\n",
+                "pub use crate::builder::act;\n",
                 "use crate::act::Walk;\npub struct Slot { pub w: Walk }\n",
             ),
             (
@@ -3222,26 +3092,26 @@ mod tests {
             ),
             (
                 "",
-                "use warpspec_lir::*;\nuse crate::stage::*;\npub struct Slot { pub w: act::Walk }\n",
+                "use warpspec_lir::*;\nuse crate::builder::*;\npub struct Slot { pub w: act::Walk }\n",
             ),
             (
                 "",
-                "#[cfg(feature = \"a\")]\nuse crate::stage::act::Walk;\n\
-                 #[cfg(not(feature = \"a\"))]\nuse crate::stage::dynv::Walk;\n\
+                "#[cfg(feature = \"a\")]\nuse crate::builder::act::Walk;\n\
+                 #[cfg(not(feature = \"a\"))]\nuse crate::builder::dynv::Walk;\n\
                  pub struct Slot { pub w: Walk }\n",
             ),
         ] {
             let f = Fixture::clean();
             f.append("crates/gen/src/lib.rs", lib);
-            f.write("crates/gen/src/prelude.rs", "pub use crate::stage::*;\n");
+            f.write("crates/gen/src/prelude.rs", "pub use crate::builder::*;\n");
             f.write("crates/gen/src/model.rs", model);
-            f.append("crates/gen/src/stage.rs", "pub mod act;\npub mod dynv;\n");
+            f.append("crates/gen/src/builder.rs", "pub mod act;\npub mod dynv;\n");
             f.write(
-                "crates/gen/src/stage/act.rs",
+                "crates/gen/src/builder/act.rs",
                 "pub struct Walk { pub cx: super::Cx }\n",
             );
             f.write(
-                "crates/gen/src/stage/dynv.rs",
+                "crates/gen/src/builder/dynv.rs",
                 "pub struct Walk { pub n: u32 }\n",
             );
             let report = f.check(&clean_deps());
@@ -3267,7 +3137,7 @@ mod tests {
             "use warpspec_lir::Plan;\npub struct Model { pub plan: Plan }\n",
         );
         f.append(
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/builder.rs",
             "pub struct Plan { pub cx: Cx }\n",
         );
         let report = f.check(&clean_deps());
@@ -3280,7 +3150,7 @@ mod tests {
             "pub struct Model { pub plan: Plan }\n",
         );
         f.append(
-            "crates/gen/src/stage.rs",
+            "crates/gen/src/builder.rs",
             "pub struct Plan { pub cx: Cx }\n",
         );
         assert_eq!(f.kinds(), legacy(Legacy::ContextInModel));
@@ -3348,9 +3218,9 @@ mod tests {
     #[test]
     fn context_in_fn_pointers_and_associated_types_fails() {
         for field in [
-            "pub run: fn(&mut crate::stage::Cx) -> u32",
-            "pub walks: Box<dyn Iterator<Item = crate::stage::Cx>>",
-            "pub table: Vec<(u32, [crate::stage::Cx; 2])>",
+            "pub run: fn(&mut crate::builder::Cx) -> u32",
+            "pub walks: Box<dyn Iterator<Item = crate::builder::Cx>>",
+            "pub table: Vec<(u32, [crate::builder::Cx; 2])>",
         ] {
             let f = Fixture::clean();
             f.append(
@@ -3365,18 +3235,18 @@ mod tests {
     fn temp_submodules_and_text_bounds_fail() {
         let f = Fixture::clean();
         f.write(
-            "crates/gen/src/stage/temp.rs",
+            "crates/gen/src/builder/temp.rs",
             "pub mod scan;\npub struct Temp(pub usize);\n",
         );
         f.write(
-            "crates/gen/src/stage/temp/scan.rs",
+            "crates/gen/src/builder/temp/scan.rs",
             "pub fn find(code: &str) -> usize { code.len() }\n",
         );
         let report = f.check(&clean_deps());
         assert_eq!(report.kinds(), legacy(Legacy::CodeTextScan));
         assert_eq!(
             report.violations()[0].at,
-            Location::Path(PathBuf::from("crates/gen/src/stage/temp/scan.rs"))
+            Location::Path(PathBuf::from("crates/gen/src/builder/temp/scan.rs"))
         );
 
         for helper in [
@@ -3385,7 +3255,7 @@ mod tests {
             "pub fn walk(f: fn(&str) -> usize) -> usize { f(\"\") }",
         ] {
             let f = Fixture::clean();
-            f.append("crates/gen/src/stage/temp.rs", helper);
+            f.append("crates/gen/src/builder/temp.rs", helper);
             assert_eq!(f.kinds(), legacy(Legacy::CodeTextScan), "{helper}");
         }
     }
@@ -3588,7 +3458,7 @@ mod tests {
         let f = Fixture::clean();
         f.write(
             "crates/gen/src/model.rs",
-            "pub struct Slot { pub cx: crate::stage::Cx }\n\
+            "pub struct Slot { pub cx: crate::builder::Cx }\n\
              pub struct Model { pub slots: Vec<Slot> }\n",
         );
         let report = f.check(&clean_deps());
@@ -3740,95 +3610,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_gen_baseline_pins_only_exact_counts_and_rejects_stale_entries() {
-        let mk = |rule: RuleKind, file: &str, lines: Vec<usize>| {
-            let occurrences = lines.len();
-            ArchViolation {
-                rule,
-                at: Location::Path(PathBuf::from(file)),
-                lines,
-                occurrences,
-                reason: "test".into(),
-            }
-        };
-        let baseline = &[
-            ("crates/gen/src/stage.rs", Legacy::FeedbackRetry, 2),
-            ("crates/gen/src/ctx.rs", Legacy::FeedbackRetry, 3),
-            ("crates/gen/src/sym.rs", Legacy::FeedbackRetry, 1),
-            ("crates/gen/src/alias.rs", Legacy::StoredSets, 1),
-        ];
-        let exact = mk(
-            RuleKind::LegacyMechanism(Legacy::FeedbackRetry),
-            "crates/gen/src/stage.rs",
-            vec![10, 20],
-        );
-        let grew = mk(
-            RuleKind::LegacyMechanism(Legacy::FeedbackRetry),
-            "crates/gen/src/ctx.rs",
-            vec![1, 2, 3, 4],
-        );
-        let shrunk = mk(
-            RuleKind::LegacyMechanism(Legacy::StoredSets),
-            "crates/gen/src/alias.rs",
-            vec![],
-        );
-        let new_file = mk(
-            RuleKind::LegacyMechanism(Legacy::FeedbackRetry),
-            "crates/gen/src/pipeline/mod.rs",
-            vec![1],
-        );
-        let wrong_kind = mk(
-            RuleKind::LegacyMechanism(Legacy::ThreadLocal),
-            "crates/gen/src/stage.rs",
-            vec![1],
-        );
-        let non_legacy = mk(
-            RuleKind::SingleOwner {
-                job: "record-order",
-            },
-            "crates/gen/src/stage.rs",
-            vec![1],
-        );
-        let report = ArchReport {
-            violations: vec![
-                exact,
-                grew,
-                shrunk,
-                new_file.clone(),
-                wrong_kind.clone(),
-                non_legacy.clone(),
-            ],
-        };
-        let (filtered, suppressed) = filter_legacy_gen_baseline(report, baseline);
-        assert_eq!(suppressed, 1);
-        let vs = filtered.violations();
-        assert_eq!(
-            vs.len(),
-            6,
-            "expected grew, shrunk, 3 unpinned, 1 stale: {vs:?}"
-        );
-        assert!(
-            vs[0]
-                .reason
-                .contains("found 4 occurrences, pinned baseline allows 3")
-        );
-        assert!(
-            vs[1]
-                .reason
-                .contains("found 0 occurrences, shrink LEGACY_GEN_BASELINE from 1")
-        );
-        assert_eq!(&vs[2..5], &[new_file, wrong_kind, non_legacy]);
-        assert_eq!(
-            vs[5].at,
-            Location::Path(PathBuf::from("crates/gen/src/sym.rs"))
-        );
-        assert!(vs[5].reason.contains("stale LEGACY_GEN_BASELINE entry"));
-    }
-
-    #[test]
     fn duplicate_occurrences_on_the_same_line_count_individually() {
         let mut found = Found::default();
-        let file = Path::new("crates/gen/src/stage.rs");
+        let file = Path::new("crates/gen/src/builder.rs");
         found.at_path(
             RuleKind::LegacyMechanism(Legacy::CodeTextScan),
             file,
@@ -3845,15 +3629,5 @@ mod tests {
         assert_eq!(report.violations().len(), 1);
         assert_eq!(report.violations()[0].lines, vec![42]);
         assert_eq!(report.violations()[0].occurrences, 2);
-
-        let baseline = &[("crates/gen/src/stage.rs", Legacy::CodeTextScan, 1)];
-        let (filtered, suppressed) = filter_legacy_gen_baseline(report, baseline);
-        assert_eq!(suppressed, 0);
-        assert_eq!(filtered.violations().len(), 1);
-        assert!(
-            filtered.violations()[0]
-                .reason
-                .contains("found 2 occurrences, pinned baseline allows 1")
-        );
     }
 }

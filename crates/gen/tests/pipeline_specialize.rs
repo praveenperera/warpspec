@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_cranelift::bfs::{self, ProbeEnd, Stop as CStop};
 use warpspec_cranelift::{CompiledModel, CompiledProbe};
-use warpspec_gen::direct_lir::{RustModel, rust_model, stage_model};
 use warpspec_gen::pipeline::core_ir::{
     Action, CoreProgram, VerifiedCore, verify_core, verify_program,
 };
@@ -28,7 +27,6 @@ use warpspec_interp::{
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 use warpspec_lir::pruned::Decoder;
-use warpspec_lir::{RunnerSource, emit_runner};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
 use warpspec_value::error::ResourceStop;
@@ -105,7 +103,7 @@ struct Ran {
 struct Shape {
     /// The choices among alternatives anywhere in Init
     init_choices: usize,
-    /// Next's slots: one, as the actions TLC splits Next into are not the compiler's input
+    /// Next has one slot with its alternatives in startup order
     slots: usize,
     /// The label of each fault site, in site order
     fault_labels: Vec<String>,
@@ -3417,53 +3415,4 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             "{name}"
         );
     }
-}
-
-#[test]
-fn a_pipeline_module_names_no_layout_a_runner_may_decode_its_states_by() {
-    let cfg = "INIT HCini\nNEXT HCnxt\nINVARIANT TypeOK\n";
-    let ran = run(
-        "hour_clock_runner",
-        HOUR_CLOCK,
-        cfg,
-        |_| vec![(Sort::Int, int(0, 4))],
-        ModelPurpose::VerdictReady,
-    );
-    let Some(Ok(CompiledArtifact::Verdict(module))) = ran.compiled else {
-        panic!("the pipeline lowers a verdict module");
-    };
-    assert_eq!(module.module().meta.layout, None);
-    // the generator's own model of the same check names the layout it decodes by, and the
-    // pipeline's module of the same width decodes by none until lowering gives it one
-    let legacy = generated(HOUR_CLOCK, cfg);
-    assert_eq!(legacy.layout.words() as u64, module.module().meta.words);
-    let header: Vec<String> = Vec::new();
-    let source = RunnerSource {
-        header: &header,
-        layout: &legacy.layout,
-    };
-    assert!(emit_runner(&legacy.module, &source).is_ok());
-    assert!(emit_runner(&module, &source).is_err());
-}
-
-/// The generator's own Rust model of the module `tla` under `cfg`
-fn generated(tla: &str, cfg: &str) -> RustModel {
-    let dir = tempfile::tempdir().expect("a spec directory");
-    let (spec, conf) = (dir.path().join("Spec.tla"), dir.path().join("Spec.cfg"));
-    std::fs::write(&spec, tla.replacen("MODULE HourClock", "MODULE Spec", 1)).expect("the spec");
-    std::fs::write(&conf, cfg).expect("the cfg");
-    let out = dir.path().join("out.rs");
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            // the generator recurses as deep as the spec's expressions
-            .stack_size(1 << 28)
-            .spawn_scoped(s, || {
-                let args = [PathBuf::from("gen"), spec, conf, out];
-                let (model, report) = stage_model(args).expect("the spec stages");
-                rust_model(&model, &report).expect("a Rust model")
-            })
-            .expect("a generator thread")
-            .join()
-            .expect("the generator finishes")
-    })
 }
