@@ -5,8 +5,10 @@
 //!
 //! - crate edges ([`FORBIDDEN_EDGES`], [`REQUIRED_EDGES`]), read from `cargo metadata` for
 //!   each of [`MANIFESTS`]. A forbidden edge counts direct and transitive production
-//!   dependencies (normal and build, on every target platform, optional or not);
-//!   dev-dependencies build only a crate's own tests and are not part of its dependency graph
+//!   dependencies (normal and build, on every target platform, optional or not); direct
+//!   dev-dependencies from `warpspec-gen` and `warpspec-intern` to `warpspec-tlc-value` are
+//!   also forbidden, while other dev-dependencies build only a crate's own tests and are not
+//!   part of its dependency graph
 //! - retired modules ([`RETIRED_MODULES`]): a module whose job moved to another owner, found by
 //!   its file, its directory or a `mod` declaration of its name at the crate root
 //! - compiled trace walking ([`BACKEND_CRATES`]): a compiled backend runs the traced
@@ -209,7 +211,12 @@ pub const RETIRED_MODULES: &[RetiredModule] = &[
     retired_gen("level"),
     retired_gen("liveness"),
     retired_gen("locate"),
-    retired_gen("main"),
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "main",
+        owner: "the standalone warpspec-gen CLI was retired; use the warpspec CLI and verified \
+                compiler pipeline instead",
+    },
     retired_gen("meta"),
     retired_gen("model"),
     retired_gen("plan"),
@@ -221,7 +228,6 @@ pub const RETIRED_MODULES: &[RetiredModule] = &[
     retired_gen("startup"),
     retired_gen("subst"),
     retired_gen("sym"),
-    retired_gen("tests"),
     retired_gen("text"),
     retired_gen("ty"),
     retired_gen("univ"),
@@ -523,7 +529,8 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
 /// Which rule a violation breaks, with the rule's subject
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
-    /// `from` reaches `to` through production dependencies
+    /// `from` reaches `to` through forbidden dependencies (production edges, plus direct
+    /// dev-dependencies from `warpspec-gen` and `warpspec-intern` to `warpspec-tlc-value`)
     ForbiddenDependency {
         /// The constrained crate
         from: &'static str,
@@ -2512,7 +2519,6 @@ mod tests {
 
     #[test]
     fn deleted_compiler_paths_fail() {
-        let f = Fixture::clean();
         for module in [
             "stage",
             "const_eval",
@@ -2525,12 +2531,28 @@ mod tests {
             "sym",
             "liveness",
         ] {
+            let f = Fixture::clean();
             f.write(&format!("crates/gen/src/{module}.rs"), "");
-            assert!(f.kinds().contains(&RuleKind::RetiredModule {
-                crate_dir: "crates/gen",
-                module
-            }));
+            assert_eq!(
+                f.kinds(),
+                only(RuleKind::RetiredModule {
+                    crate_dir: "crates/gen",
+                    module
+                }),
+                "{module}"
+            );
         }
+    }
+
+    #[test]
+    fn inline_unit_tests_in_gen_crate_root_remain_allowed() {
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n",
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
     }
 
     #[test]

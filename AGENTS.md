@@ -34,17 +34,16 @@ place left open somewhere else.
   built-in text" means `warpspec_syntax::same_module_text`: only comments and layout that
   moves no token may differ, and every engine compares through it.
 - Each effect, eligibility or stopping predicate has one owner that every caller reads (such
-  as `may_write` for what a definition writes); never restate it beside the owner. Match
+  as `may_write_registers` for what a definition writes); never restate it beside the owner. Match
   `Verdict` and `ContinueFailure` with no wildcard arm wherever the variant decides a trace,
   a finalizer or a failure order, so a new variant must choose.
 - A `"stopped"` report carries no part of an answer: no totals, violation, trace,
   simulation, tier-0 verdict or print the search made; what startup printed stays. Only a
-  compiled stop's partial `compiled_bfs` and `invariants_before_stop`, the `postcondition`
-  report when a POSTCONDITION or `_POSSIBLE` predicate is what stopped the check, and the
-  path and prints an encoding-overflow stop reached and the prints a full table stopped
-  after, may appear. `Draft::close_stop` applies
-  this once every finalizer has run, whatever stopped the check; still build an answer apart
-  and commit it to the report only once nothing after the search can still stop it.
+  compiled stop's partial progress fields, the postcondition report when a POSTCONDITION or
+  `_POSSIBLE` predicate is what stopped the check, and the path and prints an encoding-overflow
+  stop reached and the prints a full table stopped after, may appear. Build an answer apart
+  and commit it through `src/report.rs` only once every finalizer has run and nothing after the
+  search can still stop it.
 
 ## Tests
 
@@ -57,7 +56,7 @@ place left open somewhere else.
   takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
   unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
 - Assert exit codes, counts and traces, not just "no error".
-- Assert typed metadata (such as the generated `Model.sites`) and typed report fields, not
+- Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
   gates, `actionlint` for workflow changes, touched crate `--lib` suites, and affected

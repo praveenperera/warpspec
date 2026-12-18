@@ -30,6 +30,7 @@ gates base="origin/master":
     PYTHONPATH=scripts python3 -m unittest discover -s scripts
     workflows_changed=$(
       { git diff --name-only "{{base}}...HEAD" -- .github/workflows/ || true
+        git diff --cached --name-only -- .github/workflows/ || true
         git diff --name-only -- .github/workflows/ || true
         git ls-files --others --exclude-standard -- .github/workflows/ || true; } | sort -u
     )
@@ -49,7 +50,12 @@ gates base="origin/master":
 touched-crates base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
-    changed=$(git diff --name-only "{{base}}...HEAD"; git diff --name-only; git ls-files --others --exclude-standard)
+    changed=$(
+      git diff --name-only "{{base}}...HEAD"
+      git diff --cached --name-only
+      git diff --name-only
+      git ls-files --others --exclude-standard
+    )
     pkgs=()
     while IFS= read -r crate_dir; do
       [ -z "$crate_dir" ] && continue
@@ -57,7 +63,11 @@ touched-crates base="origin/master":
       [ -f "$toml" ] || continue
       name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
       if [ "$name" = warpspec-host ]; then
-        cargo test --locked --manifest-path "$toml" --features dynamic --lib
+        cargo test --locked --manifest-path "$toml" --features dynamic,lean --lib
+        continue
+      fi
+      if [ "$name" = warpspec-kernels ]; then
+        echo "skipping excluded nightly GPU crate warpspec-kernels (build with cargo xtask build ptx)" >&2
         continue
       fi
       [ -n "$name" ] && pkgs+=("-p" "$name")
