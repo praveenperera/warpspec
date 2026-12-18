@@ -6,6 +6,15 @@
 
 use crate::Level;
 use warpspec_syntax::lower::Ast;
+use warpspec_value::{Fault, TlcException};
+
+/// SpecProcessor catches only TLCRuntimeException while obtaining bounded contexts
+pub fn domain_raises(fault: &Fault) -> bool {
+    matches!(
+        fault.class().tlc_exception(),
+        Some(TlcException::Eval | TlcException::Fingerprint)
+    )
+}
 
 /// Substitution context carried by SpecProcessor.processConfigProps
 #[derive(Clone, Copy, Default)]

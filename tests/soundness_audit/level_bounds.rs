@@ -24,6 +24,13 @@ fn an_invariant_is_refused_only_by_what_its_body_reads() {
     check_temporal_case(r"Op(LC) ~> []<><<x' # x>>_x", "", Expected::Pass);
     check_temporal_case(r"FALSE ~> []<><<x' # x>>_x", "", Expected::Pass);
     check_temporal_case(r"Op(L) ~> []<>(x = 1)", "", Expected::Pass);
+    for pred in ["Pred", "LAMBDA p : x = p"] {
+        check_temporal_case(
+            &format!("(SelectSeq(<<>>, {pred}) # <<>>) ~> []<><<x' # x>>_x"),
+            "",
+            Expected::TemporalError,
+        );
+    }
     for defs in ["Inv == Ignore(x') /\\ x < 2", "Inv == LET u == x' IN x < 2"] {
         assert_verdict(
             defs,

@@ -29,8 +29,12 @@ fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
         "",
         Expected::InitialInvariant,
     );
-    check_temporal_case(r"[]SF_x(x' = x + 1)", "", Expected::ActionForm);
-    check_temporal_case(r"[](WF_x(x' = x + 1) /\ x >= 0)", "", Expected::ActionForm);
+    check_temporal_case(r"[]SF_x(x' = x + 1)", "", Expected::TemporalError);
+    check_temporal_case(
+        r"[](WF_x(x' = x + 1) /\ x >= 0)",
+        "",
+        Expected::TemporalError,
+    );
     check_temporal_case(r"WF_x(x' = x + 1)", "", Expected::Stutter);
     let box_deadlock = [json!({ "x": 0 }), json!({ "x": 1 })];
     for backend in ["auto", "interp", "jit"] {
@@ -1904,7 +1908,7 @@ pub(super) enum Expected {
     InitialProperty,
     Stutter,
     Config,
-    ActionForm,
+    TemporalError,
     WitnessError,
 }
 
@@ -1916,7 +1920,7 @@ pub(super) fn check_temporal_case(prop: &str, fair: &str, expected: Expected) {
         LaterInvariant => (12, "violation", "x < 2"),
         InitialProperty | Stutter => (13, "violation", ""),
         Config => (151, "stopped", ""),
-        ActionForm | WitnessError => (255, "error", ""),
+        TemporalError | WitnessError => (255, "error", ""),
     };
     let dir = tempfile::tempdir().unwrap();
     let (inv_def, inv_cfg) = if inv.is_empty() {
@@ -1934,6 +1938,10 @@ Spec == Init /\ [][Next]_x {fair}
 Op(P(_)) == FALSE
 L(p) == x
 LC(p) == 1
+Pred(p) == x = p
+C == 1 = 2
+D == 42
+CONSTANT K
 Never(v) == FALSE
 Pick(a,b) == b
 {inv_def}
@@ -1941,7 +1949,9 @@ Prop == {prop}
 ====
 "
     );
-    let cfg = format!("SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n{inv_cfg}\n");
+    let cfg = format!(
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\nCONSTANT K = 42\n{inv_cfg}\n"
+    );
     let (p, f) = write_spec(dir.path(), "Probe", &tla, &cfg);
     for backend in ["interp"].into_iter().chain(BACKENDS) {
         let out = run(&[
@@ -1994,7 +2004,7 @@ Prop == {prop}
                     .collect();
                 assert_eq!(trace, states, "{at}");
             }
-            Config | ActionForm => {
+            Config | TemporalError => {
                 assert!(v["stats"].is_null() && stopped.is_null(), "{at}");
                 assert_eq!(
                     v["error"]["kind"],

@@ -706,6 +706,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                     }
                 }
             },
+            Ast::Lambda(..) if sem == LevelSemantics::TlcBound => Form::Constant,
             Ast::Lambda(ps, body) => {
                 Form::Other(vec![under(body, ps.iter().map(String::as_str).collect())])
             }
@@ -857,6 +858,9 @@ impl<'a, E> Resolved<'a, E> {
         closed: bool,
     ) -> Self {
         if let (LevelSemantics::TlcBound, Some(arities)) = (sem, arities) {
+            if argc == 0 && !arities.is_empty() {
+                return Self::Constant;
+            }
             return Self::BoundCall {
                 body,
                 env,

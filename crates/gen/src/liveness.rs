@@ -358,6 +358,8 @@ pub enum Refused {
     Equals(String, String),
     /// A bounded `\A` over no values, which TLC refuses as a tautology
     EmptyForall,
+    /// A domain raised an exception not caught by SpecProcessor
+    Domain(TableauError),
 }
 
 /// The cfg's PROPERTIES split into their kinds, and the SPECIFICATION's fairness, before the
@@ -1142,13 +1144,17 @@ impl<'a> Live<'a> {
         // TLC computes every domain on no state before it enumerates any, so one that reads
         // a variable fails even past an empty one
         let mut cx = Cx::default();
-        let combos = g.bindings(&mut cx, env, bounds)?;
+        let (combos, effects) = g.pure_probe(|p| p.bindings(&mut cx, env, bounds));
+        if effects {
+            return Err(crate::univ::Fault::EffectRequired);
+        }
+        let combos = combos?;
+        if !cx.stmts.is_empty() || !cx.checks.is_empty() {
+            return Err("a quantifier over a domain that is not constant".into());
+        }
         let mut out = Vec::new();
         for (e, guard, _) in combos {
-            if !matches!(guard, V::C(Value::Bool(true)))
-                || !cx.stmts.is_empty()
-                || !cx.checks.is_empty()
-            {
+            if !matches!(guard, V::C(Value::Bool(true))) {
                 return Err("a quantifier over a domain that is not constant".into());
             }
             out.push(e);
@@ -1316,6 +1322,7 @@ impl<'a> Live<'a> {
                 .try_for_each(|x| Self::refused_in(g, x, env, held, scope, depth + 1)),
             Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, Value::Bool(*b)),
             Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
+                Err(f) if liveness::domain_raises(&f) => Err(Refused::Domain(eval_error(f))),
                 Ok(all) if all.is_empty() => Err(Refused::EmptyForall),
                 Ok(all) => all
                     .iter()

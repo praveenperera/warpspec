@@ -2349,22 +2349,6 @@ impl<'a> Loader<'a> {
         level::module_level(self, a, LevelSemantics::TlcBound) > Level::Constant
     }
 
-    /// `a` with a name of a definition without parameters replaced by its body, until it is
-    /// no such name
-    fn unfold<'b>(&'b self, a: &'b Ast) -> &'b Ast {
-        let mut a = a;
-        for _ in 0..64 {
-            match a {
-                Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                    Some((_, d)) if d.params.is_empty() => a = &d.body,
-                    _ => break,
-                },
-                _ => break,
-            }
-        }
-        a
-    }
-
     /// TLC's startup over `ops` (see [`StartupOrder`]), where `copies` are the cfg's substitutions
     /// for declared constants and `overrides` the replacement of each definition the cfg
     /// replaces, which TLC computes in that definition's place. TLC computes a module's substitutions in the order of SANY's
@@ -5015,18 +4999,8 @@ impl<'a> Loader<'a> {
                     self.safety_parts(&by, x, false, out, depth + 1)?;
                 }
             }
-            // keep the call so the runtime split enters its substitution context
-            Ast::Ident(n) if self.substituted_copies.contains(n) => out.push(Part::Opaque {
-                name: name.to_string(),
-                whole,
-                ast: a,
-            }),
-            Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
-                let (inner, x) = self.unfold_named(a);
-                self.safety_parts(inner.unwrap_or(name), x, whole, out, depth + 1)?
-            }
-            // only the scoped split can distinguish a held FALSE from a predicate
-            Ast::Apply(..) | Ast::Let(..) | Ast::Quant(true, ..) | Ast::Bool(_) => {
+            // the scoped split must consult startup values before opening a definition
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) | Ast::Quant(true, ..) | Ast::Bool(_) => {
                 out.push(Part::Opaque {
                     name: name.to_string(),
                     whole,
@@ -5048,7 +5022,6 @@ impl<'a> Loader<'a> {
                     }
                     Property::Step(step) => Part::Action(name.to_string(), step.expr),
                     Property::Initial(Ast::Label(inner)) => Part::Init(name.to_string(), inner),
-                    Property::Initial(Ast::Ident(_)) => opaque(),
                     Property::Initial(p) => Part::Init(name.to_string(), p),
                     Property::Temporal(Ast::Label(inner)) => Part::Live(inner),
                     Property::Temporal(p @ Ast::Temporal(..)) => Part::Live(p),
@@ -5118,22 +5091,6 @@ impl<'a> Loader<'a> {
             }
             _ => {}
         }
-    }
-
-    /// [`Self::unfold`], with the name of the last definition it unfolded, none where it
-    /// unfolded none
-    fn unfold_named<'b>(&'b self, a: &'b Ast) -> (Option<&'b str>, &'b Ast) {
-        let (mut name, mut a) = (None, a);
-        for _ in 0..64 {
-            match a {
-                Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                    Some((_, d)) if d.params.is_empty() => (name, a) = (Some(n.as_str()), &d.body),
-                    _ => break,
-                },
-                _ => break,
-            }
-        }
-        (name, a)
     }
 }
 

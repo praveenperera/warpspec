@@ -403,7 +403,9 @@ fn reads_state_in<'p, H: PropertyHost<'p>>(
         }
         _ => {}
     }
-    h.level(e, env, LevelSemantics::TlcBound) > Level::Constant
+    // astToLive asks for the bound only when the supplied level is constant
+    (translated && h.level(e, env, LevelSemantics::SanyLexical) > Level::Constant)
+        || h.level(e, env, LevelSemantics::TlcBound) > Level::Constant
 }
 
 /// Translates PROPERTY conjuncts and SPECIFICATION fairness into formulas over atoms

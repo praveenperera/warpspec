@@ -75,6 +75,25 @@ fn a_false_constant_in_a_property_stops_before_the_search() {
     check_temporal_case(r"Never(1)", "", Expected::Config);
     check_temporal_case(r"[](x >= 0) /\ FALSE", "", Expected::Config);
     check_temporal_case(r"\A q \in {x} : FALSE", "", Expected::InitialProperty);
+    for name in ["C", "D", "K"] {
+        check_temporal_case(&format!(r"[](x >= 0) /\ {name}"), "", Expected::Config);
+    }
+    check_temporal_case(
+        r"\A q \in {IF TRUE THEN Head(<<>>) ELSE x} : FALSE",
+        "",
+        Expected::TemporalError,
+    );
+    check_temporal_case(
+        r"\E q \in {IF FALSE THEN x ELSE 1} : <>(x = q)",
+        "",
+        Expected::Stutter,
+    );
+    check_temporal_case(r"\A i \in {}, q \in {x} : FALSE", "", Expected::Pass);
+    check_temporal_case(
+        r"\A i \in {}, q \in {Head(<<>>)} : FALSE",
+        "",
+        Expected::TemporalError,
+    );
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill);
