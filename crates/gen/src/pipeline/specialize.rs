@@ -449,11 +449,7 @@ impl<'a> Spec<'a> {
             Ok(v) => Ok(v),
             Err(OpError::Tlc(f)) => self.fail(cause, f.to_string(), expr),
             Err(OpError::Decline(d)) => Err(decline(d, expr).into()),
-            Err(OpError::Stop(s)) => Err(DeclineReason::LayoutLimit {
-                var: None,
-                why: s.to_string(),
-            }
-            .into()),
+            Err(OpError::Stop(stop)) => Err(DeclineReason::ResourceLimit { expr, stop }.into()),
         }
     }
 

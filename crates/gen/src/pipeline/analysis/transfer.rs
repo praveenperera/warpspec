@@ -27,6 +27,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{CanonValue, CheckError, Decline, Name, Node, OpError, Tree, ops};
+use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::{Division, power};
 
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
@@ -45,6 +46,8 @@ pub(crate) enum Halt {
     Identity { expr: ExprId, why: String },
     /// An effect no compiled runtime performs, or whose order the input cannot fix
     Effect { expr: ExprId, why: String },
+    /// A limit of the engine stopped a value the analysis builds, which TLC would build
+    Resource { expr: ExprId, stop: ResourceStop },
 }
 
 /// A step of the analysis, or why it stops
@@ -638,9 +641,9 @@ fn op_failed(at: &Expr, e: OpError) -> Failed {
     match e {
         OpError::Tlc(_) => Failed::Fault,
         OpError::Decline(d) => Failed::Halt(decline(at, d)),
-        OpError::Stop(s) => Failed::Halt(Halt::Gap {
+        OpError::Stop(stop) => Failed::Halt(Halt::Resource {
             expr: at.id(),
-            why: s.to_string(),
+            stop,
         }),
     }
 }
@@ -1669,10 +1672,17 @@ impl<'a> Kit<'a> {
     ) -> R<Flow<'p, Val>> {
         match (which, a) {
             (SetUnary::Subset, Val::Canon(x)) => {
+                // the analysis follows fewer subsets than the store would build
                 if let Node::Set(ms) = x.node()
                     && ms.len() > 12
                 {
-                    return gap(at, "SUBSET of more than 12 members");
+                    return Err(Halt::Resource {
+                        expr: at.id(),
+                        stop: ResourceStop::TooLarge {
+                            what: "SUBSET of a set",
+                            size: ms.len() as u64,
+                        },
+                    });
                 }
                 self.lazy_canon(at, ops::subset(self.tree, x), cx)
             }

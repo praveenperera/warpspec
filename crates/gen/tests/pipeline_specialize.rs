@@ -25,6 +25,7 @@ use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 use warpspec_lir::pruned::Decoder;
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
+use warpspec_value::error::ResourceStop;
 
 /// A variable's sort and packed form, given the startup store its values live in
 type Vars = fn(&Tree) -> Vec<(Sort, VarRepr)>;
@@ -53,6 +54,8 @@ enum Declined {
     Layout,
     Effect,
     Feature,
+    /// A limit of the engine, with its typed cause
+    Resource(ResourceStop),
     Other(String),
     /// A defect the compiler reports, which no case expects
     Internal(String),
@@ -65,6 +68,7 @@ impl From<&DeclineReason> for Declined {
             DeclineReason::LayoutLimit { .. } => Declined::Layout,
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
+            DeclineReason::ResourceLimit { stop, .. } => Declined::Resource(stop.clone()),
             other => Declined::Other(format!("{other:?}")),
         }
     }
@@ -3364,5 +3368,35 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
         found.stop.as_deref(),
         Some("fault"),
         "expected EvalError on non-integer function key"
+    );
+}
+
+const LARGE_SUBSET: &str = r#"---- MODULE LargeSubset ----
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
+====
+"#;
+
+/// A value larger than the compiled path lists stops the compile with that limit as its typed
+/// cause, never an unsupported feature, a layout limit or a TLC error, while the interpreter
+/// still checks the model as TLC does
+#[test]
+fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
+    let ran = run(
+        "large_subset",
+        LARGE_SUBSET,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (1, 2));
+    assert_eq!(
+        ran.core.err(),
+        Some(Declined::Resource(ResourceStop::TooLarge {
+            what: "SUBSET of a set",
+            size: 17,
+        }))
     );
 }

@@ -12,6 +12,7 @@ use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{AdmissionError, CanonValue};
+use warpspec_value::error::ResourceStop;
 
 /// Whether a compiled module is built to report a final verdict or only to probe a layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +79,12 @@ pub enum DeclineReason {
     UnboundedRecursion { scc: Vec<OpId>, why: String },
     /// State or field encoding exceeds checked bit-width or word limits
     LayoutLimit { var: Option<VarId>, why: String },
+    /// A limit of the engine, not of TLC, stopped evaluation at compile time, such as a value
+    /// larger than the canonical store builds: the stop's own cause, never a TLC error
+    ResourceLimit {
+        expr: Option<ExprId>,
+        stop: ResourceStop,
+    },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
     UnsupportedFeature { why: String },
 }
@@ -92,6 +99,7 @@ impl fmt::Display for DeclineReason {
             Self::UnsupportedEffect { why, .. } => write!(f, "unsupported effect: {why}"),
             Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
+            Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnsupportedFeature { why } => write!(f, "unsupported feature: {why}"),
         }
     }

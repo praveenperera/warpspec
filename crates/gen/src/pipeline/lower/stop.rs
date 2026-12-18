@@ -100,11 +100,16 @@ impl Carry {
         })
     }
 
-    /// The builder's answer, with the stop a closure handed over in place of its stand-in
+    /// The builder's answer, with the stop a closure handed over in place of its stand-in. A
+    /// builder that finished after a closure stopped dropped that closure's error, which is a
+    /// defect rather than a module to keep
     fn give<T>(self, r: BuildResult<T>) -> LR<T> {
-        match self.0.into_inner() {
-            Some(s) => Err(s),
-            None => r.map_err(Stop::Build),
+        match (self.0.into_inner(), r) {
+            (Some(held), Err(_)) => Err(held),
+            (Some(held), Ok(_)) => Err(Stop::Bug(format!(
+                "the LIR builder finished after a closure stopped with {held:?}"
+            ))),
+            (None, r) => r.map_err(Stop::Build),
         }
     }
 }
@@ -114,4 +119,56 @@ pub fn carry<T>(call: impl FnOnce(&Carry) -> BuildResult<T>) -> LR<T> {
     let k = Carry::default();
     let r = call(&k);
     k.give(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_value::ResourceStop;
+
+    use super::*;
+
+    fn limit() -> DeclineReason {
+        DeclineReason::ResourceLimit {
+            expr: None,
+            stop: ResourceStop::Deadline,
+        }
+    }
+
+    /// A builder call that runs its closure and stops on the first error, as the LIR builder
+    /// does
+    fn build<T>(f: impl FnOnce() -> BuildResult<T>) -> BuildResult<T> {
+        f()
+    }
+
+    #[test]
+    fn a_closure_stop_comes_back_typed_through_the_builder() {
+        // a decline keeps its typed cause past the builder's stand-in error
+        let r: LR<()> = carry(|k| build(|| k.hold(Err(Stop::Decline(limit())))));
+        assert!(matches!(r, Err(Stop::Decline(d)) if d == limit()));
+        // the first stop of several is the one kept
+        let r: LR<()> = carry(|k| {
+            let _ = k.hold::<()>(Err(Stop::Bug("first".into())));
+            build(|| k.hold(Err(Stop::Decline(limit()))))
+        });
+        assert!(matches!(r, Err(Stop::Bug(why)) if why == "first"));
+        // the builder's own refusal passes through as itself
+        let r: LR<()> = carry(|k| {
+            build(|| {
+                k.hold(Err(Stop::Build(BuildError::UnsupportedExpression(
+                    "x".into(),
+                ))))
+            })
+        });
+        assert!(matches!(
+            r,
+            Err(Stop::Build(BuildError::UnsupportedExpression(why))) if why == "x"
+        ));
+        // a builder that finishes after a closure stopped is a defect, not a module
+        let r: LR<u8> = carry(|k| {
+            let _ = k.hold::<()>(Err(Stop::Decline(limit())));
+            Ok(1)
+        });
+        assert!(matches!(r, Err(Stop::Bug(_))));
+        assert!(matches!(carry(|_| Ok::<_, BuildError>(7)), Ok(7)));
+    }
 }

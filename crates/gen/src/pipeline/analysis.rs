@@ -248,6 +248,10 @@ fn halted(input: &CompilerInput<'_>, h: Halt) -> DeclineReason {
             op: owner(input, expr),
             why,
         },
+        Halt::Resource { expr, stop } => DeclineReason::ResourceLimit {
+            expr: Some(expr),
+            stop,
+        },
     }
 }
 

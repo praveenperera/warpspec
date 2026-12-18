@@ -1200,9 +1200,9 @@ impl<'a> Spec<'a> {
                         why: "an EXCEPT key of another kind than the function's domain".into(),
                     }))
                 }
-                Err(OpError::Stop(s)) => Err(Halt::Decline(DeclineReason::LayoutLimit {
-                    var: None,
-                    why: s.to_string(),
+                Err(OpError::Stop(stop)) => Err(Halt::Decline(DeclineReason::ResourceLimit {
+                    expr: id,
+                    stop,
                 })),
             };
         }

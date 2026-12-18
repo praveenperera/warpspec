@@ -15,7 +15,7 @@ use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
 use warpspec_value::canon::{CanonValue, OpError, ops, to_tlc_string};
 use warpspec_value::integer::{self, Division};
-use warpspec_value::{Fault, FaultClass};
+use warpspec_value::{Fault, FaultClass, ResourceStop};
 
 use super::env::Env;
 use super::value::all_static;
@@ -92,8 +92,16 @@ impl<'a> Spec<'a> {
             B::Subseteq => self.subseteq(arg(0), arg(1), id),
             B::Subset => match arg(0) {
                 CoreVal::Static(s) => {
-                    if members(&s).is_some_and(|m| m.len() > 16) {
-                        return unsupported("the subsets of a set too large to list");
+                    // the compiled path lists fewer subsets than the store would build
+                    if let Some(n) = members(&s).map(|m| m.len()).filter(|&n| n > 16) {
+                        return Err(DeclineReason::ResourceLimit {
+                            expr: id,
+                            stop: ResourceStop::TooLarge {
+                                what: "SUBSET of a set",
+                                size: n as u64,
+                            },
+                        }
+                        .into());
                     }
                     let r = ops::subset::<_, OpError>(self.tree, &s);
                     let r = self.op(r, FaultCause::EvalError, id)?;
