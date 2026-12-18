@@ -40,7 +40,9 @@
 //! under a millisecond rather than compiling it again
 //!
 //! [`bfs`] is a small single-threaded breadth-first search over these entry points with TLC's
-//! counts, the reference the tests and the benchmark (`examples/bench.rs`) run
+//! counts, the reference the tests and the benchmark (`examples/bench.rs`) run. Only a verdict
+//! model ([`CompiledModel`]) enters its search; a probe ([`CompiledProbe`]) only counts states
+//! ([`bfs::count`])
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -705,12 +707,153 @@ pub struct EntryPoints {
     pub rt_start: Option<RtStartFn>,
 }
 
-/// A model compiled to native code
-pub struct CompiledModel {
+/// What a compiled image may be used for, which its `.wscode` file records and a load checks
+///
+/// A verdict image ([`ModelImage`], [`CompiledModel`]) kept every check TLC makes, the checks on
+/// states a CONSTRAINT or ACTION_CONSTRAINT prunes included, so a search over it may report
+/// TLC's verdict. A probe image ([`ProbeImage`], [`CompiledProbe`]) may have left those checks
+/// out: it counts states ([`bfs::count`]) and never reaches [`bfs::search`] or a verdict
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImagePurpose {
+    /// Compiled from a [`VerifiedModule`], for a search that reports a verdict
+    Verdict,
+    /// Compiled from a [`ProbeModule`], for counting states only
+    Probe,
+}
+
+impl ImagePurpose {
+    /// The byte a `.wscode` header records the purpose as
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Verdict => 1,
+            Self::Probe => 2,
+        }
+    }
+
+    /// The purpose a `.wscode` header byte records, none for a byte no purpose writes
+    pub(crate) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Verdict),
+            2 => Some(Self::Probe),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ImagePurpose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Verdict => "a verdict model",
+            Self::Probe => "a probe",
+        })
+    }
+}
+
+/// Loaded code and its entry points, shared by both purposes and reachable from neither's
+/// public API except through the purpose's own methods
+struct LoadedCode {
     code: Code,
     entry: EntryPoints,
     meta: Meta,
     compile_time: Duration,
+}
+
+impl LoadedCode {
+    fn words(&self) -> usize {
+        self.meta.words as usize
+    }
+
+    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+        assert_eq!(s.len(), self.words(), "a state of the model's width");
+        assert_eq!(out.words, self.words(), "a buffer of the model's width");
+        let sink = out.sink();
+        // SAFETY: `s` holds one state and is not `out`'s buffer, and the code keeps the Sink
+        // contract
+        unsafe {
+            let n = (self.entry.successors)(s.as_ptr(), sink);
+            out.finish();
+            n
+        }
+    }
+
+    fn invariants_hold(&self, s: &[u64]) -> u32 {
+        assert_eq!(s.len(), self.words(), "a state of the model's width");
+        // SAFETY: `s` holds one state
+        unsafe { (self.entry.invariants_hold)(std::ptr::null_mut(), s.as_ptr()) }
+    }
+
+    fn fingerprint(&self, s: &[u64]) -> u64 {
+        assert_eq!(s.len(), self.words(), "a state of the model's width");
+        // SAFETY: `s` holds one state
+        unsafe { (self.entry.fingerprint)(std::ptr::null_mut(), s.as_ptr()) }
+    }
+
+    fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
+        assert_eq!(s.len(), self.words(), "a state of the model's width");
+        // SAFETY: `s` holds one state, and the entry has `fingerprint`'s signature
+        self.entry
+            .fingerprint_hi
+            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr()) })
+    }
+
+    fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
+        assert_eq!(s.len(), self.words(), "a state of the model's width");
+        let f = self.entry.invariant_failed?;
+        // SAFETY: `s` holds one state
+        Some(unsafe { f(std::ptr::null_mut(), s.as_ptr(), k) })
+    }
+}
+
+/// The searchable view of loaded code, private to this crate so only the purposes that may
+/// search reach [`bfs`]'s walk: [`CompiledModel`] through [`bfs::search`], [`CompiledProbe`]
+/// through the count-only [`bfs::count`]
+pub(crate) struct Walk<'a>(&'a LoadedCode);
+
+impl bfs::Model for Walk<'_> {
+    fn words(&self) -> usize {
+        self.0.words()
+    }
+
+    fn init(&self) -> &[u64] {
+        &self.0.meta.init
+    }
+
+    fn init_generated(&self) -> u64 {
+        self.0.meta.init_generated
+    }
+
+    fn check_deadlock(&self) -> bool {
+        self.0.meta.check_deadlock
+    }
+
+    fn init_pruned(&self) -> &[u32] {
+        &self.0.meta.init_pruned
+    }
+
+    fn init_at(&self) -> &[u32] {
+        &self.0.meta.init_at
+    }
+
+    #[inline]
+    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+        self.0.successors(s, out)
+    }
+
+    #[inline]
+    fn invariants_hold(&self, s: &[u64]) -> u32 {
+        self.0.invariants_hold(s)
+    }
+
+    #[inline]
+    fn fingerprint(&self, s: &[u64]) -> u64 {
+        self.0.fingerprint(s)
+    }
+}
+
+/// A verdict model compiled to native code: compiled only from a [`VerifiedModule`] or loaded
+/// only from a [`ModelImage`], so a search over it ([`bfs::search`]) may report TLC's verdict
+pub struct CompiledModel {
+    loaded: LoadedCode,
 }
 
 impl CompiledModel {
@@ -729,124 +872,190 @@ impl CompiledModel {
 
     /// [`Self::compile`] against `hosts`
     pub fn compile_in(m: &VerifiedModule, hosts: &Hosts) -> Result<Self, Error> {
-        Self::compile_module(m, hosts)
-    }
-
-    /// [`Self::compile`] for a model that may check pruned states, leaving those checks out: for
-    /// a caller that counts kept states or compares entry points and reports no verdict
-    pub fn compile_skipping_pruned_checks(m: &ProbeModule) -> Result<Self, Error> {
-        Self::compile_module(m, &Hosts::new(m, None))
-    }
-
-    /// Compiles a verified module of either purpose against `hosts`
-    fn compile_module(m: &Module, hosts: &Hosts) -> Result<Self, Error> {
         let start = Instant::now();
-        let image = ModelImage::compile_module(m, hosts.runtime.is_some())?;
+        let image = ModelImage::compile(m, hosts.runtime.is_some())?;
         let mut model = image.load_in(hosts)?;
-        model.compile_time = start.elapsed();
+        model.loaded.compile_time = start.elapsed();
         Ok(model)
     }
 
     /// u64 words per state
     pub fn words(&self) -> usize {
-        self.meta.words as usize
+        self.loaded.words()
     }
 
     /// What the host needs besides the code: Init's states, the invariants' names, ...
     pub fn meta(&self) -> &Meta {
-        &self.meta
+        &self.loaded.meta
     }
 
     /// The arena the code calls, for a model that has one: its handles name the values in
     /// the states the code produces
     pub fn arena(&self) -> Option<&Arc<Arena>> {
-        self.code.arena()
+        self.loaded.code.arena()
     }
 
     /// The time `compile` took, Cranelift's code generation included, or
     /// [`ModelImage::load`] the image
     pub fn compile_time(&self) -> Duration {
-        self.compile_time
+        self.loaded.compile_time
     }
 
     /// The raw entry points, valid while `self` lives
     pub fn entry_points(&self) -> EntryPoints {
-        let _ = &self.code;
-        self.entry
+        let _ = &self.loaded.code;
+        self.loaded.entry
     }
 
     /// Appends `s`'s successors that satisfy the CONSTRAINT to `out`, counting what Next
     /// generated there too; returns the successors generated (0 is a deadlock)
     pub fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
-        assert_eq!(s.len(), self.words(), "a state of the model's width");
-        assert_eq!(out.words, self.words(), "a buffer of the model's width");
-        let sink = out.sink();
-        // SAFETY: `s` holds one state and is not `out`'s buffer, and the code keeps the Sink
-        // contract
-        unsafe {
-            let n = (self.entry.successors)(s.as_ptr(), sink);
-            out.finish();
-            n
-        }
+        self.loaded.successors(s, out)
     }
 
     /// 0 when every invariant holds in `s`, else the code of the first that fails
     pub fn invariants_hold(&self, s: &[u64]) -> u32 {
-        assert_eq!(s.len(), self.words(), "a state of the model's width");
-        // SAFETY: `s` holds one state
-        unsafe { (self.entry.invariants_hold)(std::ptr::null_mut(), s.as_ptr()) }
+        self.loaded.invariants_hold(s)
     }
 
     pub fn fingerprint(&self, s: &[u64]) -> u64 {
-        assert_eq!(s.len(), self.words(), "a state of the model's width");
-        // SAFETY: `s` holds one state
-        unsafe { (self.entry.fingerprint)(std::ptr::null_mut(), s.as_ptr()) }
+        self.loaded.fingerprint(s)
     }
 
     /// The model's second hash of `s`, or None for a model without `fingerprint_hi`
     pub fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
-        assert_eq!(s.len(), self.words(), "a state of the model's width");
-        // SAFETY: `s` holds one state, and the entry has `fingerprint`'s signature
-        self.entry
-            .fingerprint_hi
-            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr()) })
+        self.loaded.fingerprint_hi(s)
     }
 
     /// The code of the invariant at the 1-based index `k` alone, 0 when it holds; `None` when
     /// the image omits `invariant_failed` (see [`EntryPoints::invariant_failed`])
     pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
-        assert_eq!(s.len(), self.words(), "a state of the model's width");
-        let f = self.entry.invariant_failed?;
-        // SAFETY: `s` holds one state
-        Some(unsafe { f(std::ptr::null_mut(), s.as_ptr(), k) })
+        self.loaded.invariant_failed(s, k)
     }
 }
 
-/// A model compiled to relocatable native code and not yet loaded: what
-/// [`CompiledModel`] loads, and what [`wscode`] keeps on disk for another process to load
+impl bfs::Model for CompiledModel {
+    fn words(&self) -> usize {
+        self.words()
+    }
+
+    fn init(&self) -> &[u64] {
+        &self.loaded.meta.init
+    }
+
+    fn init_generated(&self) -> u64 {
+        self.loaded.meta.init_generated
+    }
+
+    fn check_deadlock(&self) -> bool {
+        self.loaded.meta.check_deadlock
+    }
+
+    fn init_pruned(&self) -> &[u32] {
+        &self.loaded.meta.init_pruned
+    }
+
+    fn init_at(&self) -> &[u32] {
+        &self.loaded.meta.init_at
+    }
+
+    #[inline]
+    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+        self.loaded.successors(s, out)
+    }
+
+    #[inline]
+    fn invariants_hold(&self, s: &[u64]) -> u32 {
+        self.loaded.invariants_hold(s)
+    }
+
+    #[inline]
+    fn fingerprint(&self, s: &[u64]) -> u64 {
+        self.loaded.fingerprint(s)
+    }
+}
+
+/// A probe compiled to native code: compiled only from a [`ProbeModule`] or loaded only from a
+/// [`ProbeImage`], which may have left out the checks TLC makes on pruned states
+///
+/// It has no [`bfs::Model`] and no raw entry-point table, so it never enters [`bfs::search`] or
+/// a host's verdict search; [`bfs::count`] counts its states and says only whether that count
+/// ran to the end. Its per-state entry points compare its code with another compilation's
+pub struct CompiledProbe {
+    loaded: LoadedCode,
+}
+
+impl CompiledProbe {
+    /// Compiles the probe `m` with no runtime and a new arena for a model that calls one. A
+    /// probe performs no effect, so a model that calls the checker's runtime is refused
+    pub fn compile(m: &ProbeModule) -> Result<Self, Error> {
+        let start = Instant::now();
+        let image = ProbeImage::compile(m)?;
+        let mut probe = image.load()?;
+        probe.loaded.compile_time = start.elapsed();
+        Ok(probe)
+    }
+
+    /// u64 words per state
+    pub fn words(&self) -> usize {
+        self.loaded.words()
+    }
+
+    /// What the host needs besides the code
+    pub fn meta(&self) -> &Meta {
+        &self.loaded.meta
+    }
+
+    /// The time `compile` took, or [`ProbeImage::load`] the image
+    pub fn compile_time(&self) -> Duration {
+        self.loaded.compile_time
+    }
+
+    /// Appends `s`'s successors that satisfy the CONSTRAINT to `out`, as
+    /// [`CompiledModel::successors`]
+    pub fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+        self.loaded.successors(s, out)
+    }
+
+    /// As [`CompiledModel::invariants_hold`], for comparing one state's code with another
+    /// compilation's
+    pub fn invariants_hold(&self, s: &[u64]) -> u32 {
+        self.loaded.invariants_hold(s)
+    }
+
+    /// As [`CompiledModel::fingerprint`]
+    pub fn fingerprint(&self, s: &[u64]) -> u64 {
+        self.loaded.fingerprint(s)
+    }
+
+    /// As [`CompiledModel::fingerprint_hi`]
+    pub fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
+        self.loaded.fingerprint_hi(s)
+    }
+
+    /// As [`CompiledModel::invariant_failed`]
+    pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
+        self.loaded.invariant_failed(s, k)
+    }
+
+    pub(crate) fn walk(&self) -> Walk<'_> {
+        Walk(&self.loaded)
+    }
+}
+
+/// Relocatable code and what loading it needs, shared by both purposes' images
 #[derive(Clone, Debug, PartialEq)]
-pub struct ModelImage {
-    image: Image,
-    meta: Meta,
+pub(crate) struct ImageParts {
+    pub image: Image,
+    pub meta: Meta,
     /// Whether the image has `invariant_failed`
-    one_by_one: bool,
+    pub one_by_one: bool,
     /// What the model's arena starts from, for a model whose code calls one
-    intern: Option<Intern>,
+    pub intern: Option<Intern>,
 }
 
-impl ModelImage {
-    /// [`CompiledModel::compile`]'s compilation, against the checker's runtime when `runtime`
-    /// is set, which a model that calls it needs and must then be loaded with
-    pub fn compile(m: &VerifiedModule, runtime: bool) -> Result<Self, Error> {
-        Self::compile_module(m, runtime)
-    }
-
-    /// [`CompiledModel::compile_skipping_pruned_checks`]'s compilation
-    pub fn compile_skipping_pruned_checks(m: &ProbeModule, runtime: bool) -> Result<Self, Error> {
-        Self::compile_module(m, runtime)
-    }
-
-    fn compile_module(m: &Module, runtime: bool) -> Result<Self, Error> {
+impl ImageParts {
+    fn compile(m: &Module, runtime: bool) -> Result<Self, Error> {
         check_entry_points(m)?;
         let mut exports = vec![
             Export::plain("successors"),
@@ -868,7 +1077,7 @@ impl ModelImage {
         let names: Vec<&str> = exports.iter().map(|e| e.name).collect();
         let optimized = warpspec_lir::opt::optimize_reachable(m, &names);
         let m = &optimized;
-        Ok(ModelImage {
+        Ok(ImageParts {
             image: Image::compile(m, &exports, runtime)?,
             meta: m.meta.clone(),
             one_by_one,
@@ -876,24 +1085,14 @@ impl ModelImage {
         })
     }
 
-    /// What a load of the image calls: `runtime`, and a new arena seeded as the model seeds
-    /// its own, for a model that has one. Every compilation of the model that one search runs
-    /// (its traced successors, its liveness atoms) must load against the same
-    pub fn hosts(&self, runtime: Option<Runtime>) -> Hosts {
+    fn hosts(&self, runtime: Option<Runtime>) -> Hosts {
         Hosts {
             runtime,
             arena: self.intern.as_ref().map(Arena::new),
         }
     }
 
-    /// Maps the code executable, calling `runtime`'s functions where the model calls the
-    /// checker's runtime, and a new arena for a model that has one
-    pub fn load(&self, runtime: Option<Runtime>) -> Result<CompiledModel, Error> {
-        self.load_in(&self.hosts(runtime))
-    }
-
-    /// Maps the code executable against `hosts`
-    pub fn load_in(&self, hosts: &Hosts) -> Result<CompiledModel, Error> {
+    fn load_in(&self, hosts: &Hosts) -> Result<LoadedCode, Error> {
         let start = Instant::now();
         if self.intern.is_some() && hosts.arena.is_none() {
             return Err(Error::new(
@@ -929,86 +1128,116 @@ impl ModelImage {
                 rt_start: rt_start.map(|f| std::mem::transmute::<*const u8, RtStartFn>(f)),
             }
         };
-        Ok(CompiledModel {
+        Ok(LoadedCode {
             code: jit.code,
             entry,
             meta: self.meta.clone(),
             compile_time: start.elapsed(),
         })
     }
+}
+
+/// A verdict model compiled to relocatable native code and not yet loaded: what
+/// [`CompiledModel`] loads, and what [`wscode`] keeps on disk for another process to load
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelImage {
+    parts: ImageParts,
+}
+
+impl ModelImage {
+    /// [`CompiledModel::compile`]'s compilation, against the checker's runtime when `runtime`
+    /// is set, which a model that calls it needs and must then be loaded with
+    pub fn compile(m: &VerifiedModule, runtime: bool) -> Result<Self, Error> {
+        Ok(ModelImage {
+            parts: ImageParts::compile(m, runtime)?,
+        })
+    }
+
+    /// What a load of the image calls: `runtime`, and a new arena seeded as the model seeds
+    /// its own, for a model that has one. Every compilation of the model that one search runs
+    /// (its traced successors, its liveness atoms) must load against the same
+    pub fn hosts(&self, runtime: Option<Runtime>) -> Hosts {
+        self.parts.hosts(runtime)
+    }
+
+    /// Maps the code executable, calling `runtime`'s functions where the model calls the
+    /// checker's runtime, and a new arena for a model that has one
+    pub fn load(&self, runtime: Option<Runtime>) -> Result<CompiledModel, Error> {
+        self.load_in(&self.hosts(runtime))
+    }
+
+    /// Maps the code executable against `hosts`
+    pub fn load_in(&self, hosts: &Hosts) -> Result<CompiledModel, Error> {
+        Ok(CompiledModel {
+            loaded: self.parts.load_in(hosts)?,
+        })
+    }
 
     /// What the host needs besides the code, as [`CompiledModel::meta`]
     pub fn meta(&self) -> &Meta {
-        &self.meta
+        &self.parts.meta
     }
 
     /// The bytes the code, its constants and its import table map
     pub fn code_size(&self) -> usize {
-        self.image.size()
+        self.parts.image.size()
     }
 
-    pub(crate) fn parts(&self) -> (&Image, &Meta, bool, Option<&Intern>) {
-        (
-            &self.image,
-            &self.meta,
-            self.one_by_one,
-            self.intern.as_ref(),
-        )
+    pub(crate) fn parts(&self) -> &ImageParts {
+        &self.parts
     }
 
-    pub(crate) fn from_parts(
-        image: Image,
-        meta: Meta,
-        one_by_one: bool,
-        intern: Option<Intern>,
-    ) -> Self {
-        ModelImage {
-            image,
-            meta,
-            one_by_one,
-            intern,
-        }
+    pub(crate) fn from_parts(parts: ImageParts) -> Self {
+        ModelImage { parts }
     }
 }
 
-impl bfs::Model for CompiledModel {
-    fn words(&self) -> usize {
-        self.words()
+/// A probe compiled to relocatable native code and not yet loaded: what [`CompiledProbe`]
+/// loads, and what [`wscode::ProbeArtifact`] keeps on disk. It loads only as a
+/// [`CompiledProbe`], never as a [`CompiledModel`]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeImage {
+    parts: ImageParts,
+}
+
+impl ProbeImage {
+    /// [`CompiledProbe::compile`]'s compilation: no runtime, as a probe performs no effect,
+    /// so a model that calls the checker's runtime is refused
+    pub fn compile(m: &ProbeModule) -> Result<Self, Error> {
+        if m.meta.runtime {
+            return Err(Error::new(
+                "module",
+                "a probe performs no effect, and the model calls the checker's runtime",
+            ));
+        }
+        Ok(ProbeImage {
+            parts: ImageParts::compile(m, false)?,
+        })
     }
 
-    fn init(&self) -> &[u64] {
-        &self.meta.init
+    /// Maps the code executable, with a new arena for a model that has one
+    pub fn load(&self) -> Result<CompiledProbe, Error> {
+        Ok(CompiledProbe {
+            loaded: self.parts.load_in(&self.parts.hosts(None))?,
+        })
     }
 
-    fn init_generated(&self) -> u64 {
-        self.meta.init_generated
+    /// What the host needs besides the code
+    pub fn meta(&self) -> &Meta {
+        &self.parts.meta
     }
 
-    fn check_deadlock(&self) -> bool {
-        self.meta.check_deadlock
+    /// The bytes the code, its constants and its import table map
+    pub fn code_size(&self) -> usize {
+        self.parts.image.size()
     }
 
-    fn init_pruned(&self) -> &[u32] {
-        &self.meta.init_pruned
+    pub(crate) fn parts(&self) -> &ImageParts {
+        &self.parts
     }
 
-    fn init_at(&self) -> &[u32] {
-        &self.meta.init_at
-    }
-
-    #[inline]
-    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
-        CompiledModel::successors(self, s, out)
-    }
-
-    #[inline]
-    fn invariants_hold(&self, s: &[u64]) -> u32 {
-        CompiledModel::invariants_hold(self, s)
-    }
-
-    #[inline]
-    fn fingerprint(&self, s: &[u64]) -> u64 {
-        CompiledModel::fingerprint(self, s)
+    pub(crate) fn from_parts(parts: ImageParts) -> Self {
+        ProbeImage { parts }
     }
 }
 

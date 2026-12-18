@@ -1200,9 +1200,9 @@ impl<'a> Spec<'a> {
                         why: "an EXCEPT key of another kind than the function's domain".into(),
                     }))
                 }
-                Err(OpError::Stop(s)) => Err(Halt::Decline(DeclineReason::LayoutLimit {
-                    var: None,
-                    why: s.to_string(),
+                Err(OpError::Stop(stop)) => Err(Halt::Decline(DeclineReason::ResourceLimit {
+                    expr: id,
+                    stop,
                 })),
             };
         }
@@ -1619,7 +1619,7 @@ impl<'a> Spec<'a> {
             .iter()
             .try_fold(1usize, |acc, c| acc.checked_mul(c.len()));
         let Some(total) = total.filter(|n| *n <= super::MAX_UNROLL) else {
-            return unsupported("a set of functions too large to list");
+            return super::too_large("a set of functions", total, id);
         };
         self.set_budget(total)?;
         let mut out = Vec::with_capacity(total);

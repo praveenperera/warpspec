@@ -18,11 +18,12 @@ use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
-    Action, Block, CHECK_EFFECT, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
-    EffectPhase, EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId,
-    each_operand,
+    Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
+    EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId, each_operand,
 };
-use crate::pipeline::specialize::sorts;
+use crate::pipeline::schema::Layout;
+use crate::pipeline::specialize::{Specialized, sorts};
+use warpspec_abi::CHECK_EFFECT;
 
 /// The highest invariant count whose codes stay clear of every flag `invariants_hold` and the
 /// pruned checks pack beside them
@@ -91,14 +92,14 @@ impl std::fmt::Display for CoreVerifyError {
 
 impl std::error::Error for CoreVerifyError {}
 
-/// A [`CoreProgram`] that passed [`verify_core`], with the facts lowering reads from it
+/// A [`CoreProgram`] that passed [`verify_program`], with the facts lowering reads from it
 #[derive(Clone, Debug)]
-pub struct VerifiedCore {
+pub struct VerifiedProgram {
     program: CoreProgram,
     effect_cuts: Vec<u64>,
 }
 
-impl VerifiedCore {
+impl VerifiedProgram {
     /// The verified program
     pub fn program(&self) -> &CoreProgram {
         &self.program
@@ -170,8 +171,8 @@ struct Verifier<'p> {
     loops: u32,
 }
 
-/// Verifies `p`, giving the only form lowering accepts
-pub fn verify_core(p: CoreProgram) -> Result<VerifiedCore, CoreVerifyError> {
+/// Verifies the region program `p` alone: its regions, temporaries, sites and effects
+pub fn verify_program(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
     let mut v = Verifier {
         p: &p,
         defined: HashSet::new(),
@@ -204,9 +205,65 @@ pub fn verify_core(p: CoreProgram) -> Result<VerifiedCore, CoreVerifyError> {
         v.scoped(|v| v.block_any(view, Region::State))?;
     }
     drop(v);
-    Ok(VerifiedCore {
+    Ok(VerifiedProgram {
         program: p,
         effect_cuts,
+    })
+}
+
+/// A specialized check whose program passed [`verify_program`], with the layout it was
+/// specialized for: the only form [`lower`](crate::pipeline::lower::lower) accepts
+pub struct VerifiedCore<'i, 's> {
+    layout: Layout<'i, 's>,
+    program: VerifiedProgram,
+}
+
+impl<'i, 's> VerifiedCore<'i, 's> {
+    /// The layout the program was specialized for
+    pub fn layout(&self) -> &Layout<'i, 's> {
+        &self.layout
+    }
+
+    /// The verified program and the facts lowering reads from it
+    pub fn verified(&self) -> &VerifiedProgram {
+        &self.program
+    }
+
+    /// The verified program
+    pub fn program(&self) -> &CoreProgram {
+        self.program.program()
+    }
+}
+
+#[cfg(feature = "fixtures")]
+impl VerifiedCore<'_, '_> {
+    /// The check with its layout plan changed by `f` after verification, as a layout pass
+    /// that broke its contract would hand lowering a plan
+    pub fn reshaped(self, f: impl FnOnce(&mut crate::pipeline::LayoutPlan)) -> Self {
+        VerifiedCore {
+            layout: self.layout.reshaped(f),
+            program: self.program,
+        }
+    }
+}
+
+impl std::fmt::Debug for VerifiedCore<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedCore")
+            .field("layout", &self.layout)
+            .field("program", &self.program)
+            .finish()
+    }
+}
+
+/// Verifies the program `s` was specialized into, keeping the layout it was written for
+pub fn verify_core<'i, 's>(
+    s: Specialized<'i, 's>,
+) -> Result<VerifiedCore<'i, 's>, CoreVerifyError> {
+    let (layout, program) = s.into_parts();
+    Ok(VerifiedCore {
+        layout,
+        program: verify_program(program)?,
     })
 }
 

@@ -1,12 +1,14 @@
 //! `.wscode` files: a model's compiled code written to bytes, read back and loaded searches
 //! exactly as the code compiled in-process does, and a file for another CPU target, of another
-//! key, a cut-short one or a corrupted one is refused rather than run
+//! key, a cut-short one or a corrupted one is refused rather than run. A probe's file loads
+//! back only as a probe, and a verdict reader refuses it, as a probe reader refuses a verdict
+//! model's
 
-use warpspec_gen::fixtures::module;
+use warpspec_gen::fixtures::{module, probe};
 
-use warpspec_cranelift::bfs::{self, Counts};
-use warpspec_cranelift::wscode::Artifact;
-use warpspec_cranelift::{LiveImage, ModelImage, StateBuf};
+use warpspec_cranelift::bfs::{self, Counts, ProbeCounts, ProbeEnd};
+use warpspec_cranelift::wscode::{Artifact, ProbeArtifact};
+use warpspec_cranelift::{LiveImage, ModelImage, ProbeImage, StateBuf};
 
 /// `bytes` read back under `key`
 fn decode(bytes: &[u8], key: &[u8]) -> Result<Artifact, String> {
@@ -178,4 +180,91 @@ fn private_recursion_keeps_the_arena_and_sink_after_loading() {
     assert_eq!(loaded.successors(&[3], &mut out), 3);
     assert_eq!(out.generated_count(), 3);
     assert_eq!(out.words(), &[6, 5, 2]);
+}
+
+/// `bytes` read back as a probe under `key`
+fn decode_probe(bytes: &[u8], key: &[u8]) -> Result<ProbeArtifact, String> {
+    // SAFETY: as `decode`'s
+    unsafe { ProbeArtifact::decode(bytes, key) }
+}
+
+/// Where a file's purpose byte sits: after the magic, format, import hash, target and key
+fn purpose_at(key: &[u8]) -> usize {
+    let target = warpspec_cranelift::target_id().expect("a host target");
+    8 + 4 + 8 + 4 + target.len() + 4 + key.len()
+}
+
+#[test]
+fn a_probe_file_loads_back_only_as_a_probe_that_counts() {
+    let p = probe("ewd998big_n2");
+    let built = ProbeArtifact {
+        probe: ProbeImage::compile(&p).expect("compile the probe"),
+    };
+    let bytes = built.encode(b"key").expect("encode");
+    assert_eq!(
+        bytes[purpose_at(b"key")],
+        2,
+        "the probe purpose in the header"
+    );
+    let read = decode_probe(&bytes, b"key").expect("read back");
+    assert_eq!(read, built);
+    let want = ProbeCounts {
+        distinct: 16_354,
+        generated: 83_308,
+        depth: 35,
+        end: ProbeEnd::Exhausted,
+    };
+    assert_eq!(
+        bfs::count(&built.probe.load().expect("load")),
+        want,
+        "the compiled probe"
+    );
+    assert_eq!(
+        bfs::count(&read.probe.load().expect("load the file")),
+        want,
+        "the reloaded probe"
+    );
+    // the verdict reader refuses the probe's file, whatever its key
+    let err = decode(&bytes, b"key").expect_err("a probe is no verdict model");
+    assert_eq!(err, "a .wscode file of a probe, not a verdict model");
+}
+
+#[test]
+fn a_verdict_file_is_refused_as_a_probe_and_a_changed_purpose_is_refused() {
+    let m = module("trace_diehard");
+    let a = Artifact {
+        model: ModelImage::compile(&m, false).expect("compile"),
+        live: None,
+    };
+    let bytes = a.encode(b"key").expect("encode");
+    let at = purpose_at(b"key");
+    assert_eq!(bytes[at], 1, "the verdict purpose in the header");
+    let err = decode_probe(&bytes, b"key").expect_err("a verdict model is no probe");
+    assert_eq!(err, "a .wscode file of a verdict model, not a probe");
+    // the purpose byte rewritten to a probe's: the verdict reader refuses it, and the probe
+    // reader, which then reads the verdict body, refuses its trailing liveness flag
+    let mut relabelled = bytes.clone();
+    relabelled[at] = 2;
+    let err = decode(&relabelled, b"key").expect_err("relabelled as a probe");
+    assert_eq!(err, "a .wscode file of a probe, not a verdict model");
+    assert!(decode_probe(&relabelled, b"key").is_err());
+    for tag in [0, 3, 0xff] {
+        let mut unknown = bytes.clone();
+        unknown[at] = tag;
+        let err = decode(&unknown, b"key").expect_err("an unknown purpose");
+        assert_eq!(err, format!("a .wscode file of unknown purpose {tag}"));
+    }
+    assert_eq!(decode(&bytes, b"key").expect("intact"), a);
+}
+
+#[test]
+fn a_probe_module_that_calls_the_checkers_runtime_is_not_compiled() {
+    let mut m = probe("ewd998big_n2").into_module();
+    m.meta.runtime = true;
+    let effects = warpspec_lir::verify_probe(m).expect("verify");
+    let err = ProbeImage::compile(&effects).expect_err("a probe performs no effect");
+    assert_eq!(
+        err.to_string(),
+        "module: a probe performs no effect, and the model calls the checker's runtime"
+    );
 }

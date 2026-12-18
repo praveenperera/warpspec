@@ -23,7 +23,7 @@ use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, EffectGrant};
 
 impl<'a> Spec<'a> {
     pub(super) fn builtin(
@@ -72,10 +72,13 @@ impl<'a> Spec<'a> {
                 let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) else {
                     return unsupported("an interval with bounds known only at run time");
                 };
-                let n = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
-                if n > super::MAX_UNROLL {
-                    return unsupported("an interval too large to list");
-                }
+                // an empty interval has no members; a length past usize is past the cap too
+                let len = (i64::from(hi) - i64::from(lo) + 1).max(0);
+                let n = match usize::try_from(len) {
+                    Ok(n) if n <= super::MAX_UNROLL => n,
+                    Ok(n) => return super::too_large("an interval", Some(n), id),
+                    Err(_) => return super::too_large("an interval", None, id),
+                };
                 self.set_budget(n)?;
                 let xs = (lo..=hi).map(|i| self.tree.int(i)).collect();
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
@@ -92,8 +95,9 @@ impl<'a> Spec<'a> {
             B::Subseteq => self.subseteq(arg(0), arg(1), id),
             B::Subset => match arg(0) {
                 CoreVal::Static(s) => {
-                    if members(&s).is_some_and(|m| m.len() > 16) {
-                        return unsupported("the subsets of a set too large to list");
+                    // the compiled path lists fewer subsets than the store would build
+                    if let Some(n) = members(&s).map(|m| m.len()).filter(|&n| n > 16) {
+                        return super::too_large("SUBSET of a set", Some(n), id);
                     }
                     let r = ops::subset::<_, OpError>(self.tree, &s);
                     let r = self.op(r, FaultCause::EvalError, id)?;
@@ -228,7 +232,7 @@ impl<'a> Spec<'a> {
 
     /// Writes an ordered effect where the walk stands
     fn effect(&mut self, effect: Effect) -> R<()> {
-        if !self.opts.allow_effects || self.opts.gpu_target {
+        if self.effects == EffectGrant::Denied {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "an effect on a target that allows none".into(),
@@ -317,7 +321,7 @@ impl<'a> Spec<'a> {
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
             }));
         }
-        if !self.opts.allow_effects || self.opts.gpu_target {
+        if self.effects == EffectGrant::Denied {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "a register read on a target that allows no effects".into(),

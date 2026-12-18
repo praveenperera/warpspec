@@ -18,8 +18,8 @@ use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
     DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
     LassoNext, Lookup, NoValues, OutputEvent, PendingRecovery, PostNext, ResolutionFailure,
-    RowSink, SearchCounts, ShowRequest, Totals, TraceSource, WitnessAliases, WitnessEnd,
-    reporting_diameter,
+    RowSink, SearchCounts, ShowRequest, StopCounts, Totals, TraceSource, WitnessAliases,
+    WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::{Expr, OpId};
@@ -669,7 +669,7 @@ fn alias_on(
     let frame = Frame {
         trace,
         lookup_raised: Cell::new(false),
-        totals: Totals::of_stop(tlc_workers(m), executor, counts),
+        totals: Totals::of_stop(tlc_workers(m), executor, StopCounts::AtStop(counts)),
         slots: executor.register_slots(),
     };
     // the state's level, and that of the state TLC pairs it with as its successor
@@ -790,7 +790,7 @@ impl Finalizers {
                     CounterexampleKind::Lasso { .. } => Counterexample::Lasso,
                     CounterexampleKind::Empty => Counterexample::Empty,
                 };
-                let post = match ce.postconditions(tlc_workers(m), counts) {
+                let post = match ce.postconditions(tlc_workers(m), StopCounts::AtStop(counts)) {
                     Some(post) if self.has_checks() => {
                         self.postconditions(m, post, counterexample)?
                     }
@@ -1114,7 +1114,8 @@ fn finalize_ending(
                 ..
             } => Ok(Finalized::nothing(Postconditions::OverIncompleteInit)),
             Verdict::Passed => {
-                let post = fin::Postconditions::after_success(tlc_workers(m), counts);
+                let post =
+                    fin::Postconditions::after_success(tlc_workers(m), StopCounts::AtStop(counts));
                 let postconditions = finalizers
                     .postconditions(m, post, Counterexample::Empty)
                     .map_err(stop)?;

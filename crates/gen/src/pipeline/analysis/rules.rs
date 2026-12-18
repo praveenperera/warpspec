@@ -34,7 +34,7 @@ use super::callgraph::kept;
 use super::domain::{Lazy, Val};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
-    MEMBER_LIMIT, NormalizedMembers, R, SetOp, SetUnary, Summary, Target, gap, identity,
+    MEMBER_LIMIT, NormalizedMembers, R, SetOp, SetUnary, Summary, Target, gap, identity, too_large,
 };
 
 /// Calls nested in one another before the analysis stops following a recursion
@@ -1079,7 +1079,7 @@ impl<'p> Rules<'p> {
             // a member held only by its bounds makes a set known by its size
             self.kit.each_member(at, false, parts, c, |vals, c| {
                 if vals.len() > MEMBER_LIMIT {
-                    return gap(at, format!("a set of more than {MEMBER_LIMIT} members"));
+                    return too_large(at, "a set", vals.len());
                 }
                 self.kit.set_enum(at, vals, c)
             })
@@ -2233,7 +2233,11 @@ fn combos(at: &Expr, lists: &[Rc<NormalizedMembers>]) -> R<Vec<Vec<CanonValue>>>
     for l in lists {
         let ms = l.members();
         if out.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-            return gap(at, format!("bounds of more than {MEMBER_LIMIT} choices"));
+            return too_large(
+                at,
+                "the contexts of a bound",
+                out.len().saturating_mul(ms.len()),
+            );
         }
         out = out
             .into_iter()

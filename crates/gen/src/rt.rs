@@ -62,8 +62,7 @@ impl When {
 /// Set in the number of an effect the CONSTRAINT made on an initial state, beside the state's
 /// place in Init's order: TLC's breadth-first search does Init's own effects and these in Init's
 /// order, while its `-dfid` computes all of Init, doing Init's own, before it checks any state.
-/// The host's `rt::CHECK_EFFECT`
-pub const CHECK_EFFECT: u64 = 1 << 32;
+pub use warpspec_abi::CHECK_EFFECT;
 
 /// An effect evaluated while generating, which the model replays when a run starts
 #[derive(Clone, Debug, PartialEq, Eq)]

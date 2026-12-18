@@ -54,7 +54,8 @@ pub trait RowSink {
 // totals
 
 /// TLC's totals once its search is done, as `TLCGet` reads them in a POSTCONDITION and TLC
-/// reports them. Only [`Totals::of_stop`] makes them, where the search's counts are TLC's
+/// reports them. Only [`Totals::of_stop`] makes them, from counts taken at TLC's own stop
+/// point ([`StopCounts::AtStop`]) where no schedule decides them
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExactTotals {
     generated: u64,
@@ -65,9 +66,10 @@ pub struct ExactTotals {
     duration: u64,
 }
 
-/// What a search counted where it stopped: the states generated, the distinct states found,
-/// the states left on the queue, TLC's reporting diameter ([`reporting_diameter`]), the
-/// initial states generated (`TLCGet("stats").initial`), and the elapsed search seconds
+/// What a search counted: the states generated, the distinct states found, the states left
+/// on the queue, TLC's reporting diameter ([`reporting_diameter`]), the initial states
+/// generated (`TLCGet("stats").initial`), and the elapsed search seconds. Where they were
+/// counted is [`StopCounts`]'s to say
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SearchCounts {
     pub generated: u64,
@@ -78,35 +80,103 @@ pub struct SearchCounts {
     pub duration: u64,
 }
 
+/// Where an engine took a stopped search's counts, which it states where it counts them, so
+/// counts taken anywhere but TLC's own stop point never pose as TLC's totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StopCounts {
+    /// Counted state by state up to the point TLC stops, as TLC counts them
+    AtStop(SearchCounts),
+    /// Counted at the start of the level the search stopped in, as a level-synchronous (GPU)
+    /// search counts: what it had done before that level, a diagnostic and never TLC's totals
+    LevelStart(SearchCounts),
+    /// Not counted as TLC counts
+    NotCounted,
+}
+
+/// A level-synchronous search's counts at the start of the level it stopped in: a diagnostic
+/// of the work before that level, which no `TLCGet` and no report of TLC's totals reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LevelStartCounts(SearchCounts);
+
+impl LevelStartCounts {
+    /// The counts, for a diagnostic only
+    pub const fn diagnostic(&self) -> &SearchCounts {
+        &self.0
+    }
+}
+
+/// One of TLC's totals, as `TLCGet` names it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stat {
+    /// `TLCGet("generated")`
+    Generated,
+    /// `TLCGet("distinct")`
+    Distinct,
+    /// `TLCGet("queue")`
+    Queue,
+    /// `TLCGet("diameter")`
+    Diameter,
+    /// `TLCGet("stats").initial`, which no direct key reads
+    Initial,
+    /// `TLCGet("duration")`
+    Duration,
+}
+
+impl Stat {
+    /// The total a direct `TLCGet(key)` reads, none for a key that names no direct counter
+    pub fn of_key(key: &str) -> Option<Stat> {
+        match key {
+            "generated" => Some(Stat::Generated),
+            "distinct" => Some(Stat::Distinct),
+            "queue" => Some(Stat::Queue),
+            "diameter" => Some(Stat::Diameter),
+            "duration" => Some(Stat::Duration),
+            _ => None,
+        }
+    }
+}
+
 impl ExactTotals {
+    /// The total `stat`
+    pub const fn get(&self, stat: Stat) -> u64 {
+        match stat {
+            Stat::Generated => self.generated,
+            Stat::Distinct => self.distinct,
+            Stat::Queue => self.queue,
+            Stat::Diameter => self.diameter,
+            Stat::Initial => self.initial,
+            Stat::Duration => self.duration,
+        }
+    }
+
     /// The states generated
     pub const fn generated(&self) -> u64 {
-        self.generated
+        self.get(Stat::Generated)
     }
 
     /// The distinct states found
     pub const fn distinct(&self) -> u64 {
-        self.distinct
+        self.get(Stat::Distinct)
     }
 
     /// The states left on the queue
     pub const fn queue(&self) -> u64 {
-        self.queue
+        self.get(Stat::Queue)
     }
 
     /// `TLCGet("diameter")` and `TLCGet("stats").diameter`
     pub const fn diameter(&self) -> u64 {
-        self.diameter
+        self.get(Stat::Diameter)
     }
 
     /// `TLCGet("stats").initial`: initial states generated (including duplicates and pruned states)
     pub const fn initial(&self) -> u64 {
-        self.initial
+        self.get(Stat::Initial)
     }
 
     /// `TLCGet("duration")` and `TLCGet("stats").duration`: whole seconds elapsed
     pub const fn duration(&self) -> u64 {
-        self.duration
+        self.get(Stat::Duration)
     }
 }
 
@@ -133,12 +203,15 @@ pub enum TotalsUnavailable {
     ParallelStop,
     /// The engine did not count the search as TLC does
     NotCounted,
+    /// The engine counted only to the start of the level it stopped in
+    LevelStart,
 }
 
-/// A search's totals: TLC's, or why there are none to read
+/// A search's totals: TLC's, a level-synchronous search's diagnostic counts, or why there are
+/// none to read
 ///
 /// Exact totals come only from [`Totals::of_stop`], which knows where TLC's counts depend
-/// on its schedule:
+/// on its schedule and where they were taken:
 ///
 /// ```compile_fail
 /// use warpspec_abi::finalization::{ExactTotals, Totals};
@@ -152,9 +225,13 @@ pub enum TotalsUnavailable {
 /// });
 /// ```
 ///
+/// Counts from the start of a level never read as TLC's, whatever the schedule:
+///
 /// ```
 /// use core::num::NonZeroU32;
-/// use warpspec_abi::finalization::{Executor, MainEnd, SearchCounts, Totals};
+/// use warpspec_abi::finalization::{
+///     Executor, MainEnd, SearchCounts, Stat, StopCounts, Totals, TotalsUnavailable,
+/// };
 /// let counts = SearchCounts {
 ///     generated: 2,
 ///     distinct: 1,
@@ -164,21 +241,31 @@ pub enum TotalsUnavailable {
 ///     duration: 0,
 /// };
 /// let one = NonZeroU32::new(1).unwrap();
-/// assert!(Totals::of_stop(one, Executor::Worker, counts).exact().is_ok());
+/// let exact = Totals::of_stop(one, Executor::Worker, StopCounts::AtStop(counts));
+/// assert_eq!(exact.stat(Stat::Generated), Ok(2));
+/// let level = Totals::of_stop(one, Executor::Worker, StopCounts::LevelStart(counts));
+/// assert_eq!(level.exact().err(), Some(TotalsUnavailable::LevelStart));
+/// assert_eq!(level.stat(Stat::Generated), Err(TotalsUnavailable::LevelStart));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Totals {
     Exact(ExactTotals),
+    LevelStart(LevelStartCounts),
     Unavailable(TotalsUnavailable),
 }
 
 impl Totals {
     /// The totals TLC's finalizers read once the search stopped where `executor` runs them,
-    /// with `tlc_workers` of TLC's workers: the search's `counts`, where they are TLC's. With
-    /// several workers, a failure a worker met, or a lasso a liveness check found while they
-    /// ran, stops them at counts their schedule decides; Init and a finished search are
-    /// counted alike on any schedule
-    pub fn of_stop(tlc_workers: NonZeroU32, executor: Executor, counts: SearchCounts) -> Totals {
+    /// with `tlc_workers` of TLC's workers: the search's `counts`, where they were taken at
+    /// TLC's stop point and are TLC's. With several workers, a failure a worker met, or a
+    /// lasso a liveness check found while they ran, stops them at counts their schedule
+    /// decides; Init and a finished search are counted alike on any schedule
+    pub fn of_stop(tlc_workers: NonZeroU32, executor: Executor, counts: StopCounts) -> Totals {
+        let counts = match counts {
+            StopCounts::AtStop(c) => c,
+            StopCounts::LevelStart(c) => return Totals::LevelStart(LevelStartCounts(c)),
+            StopCounts::NotCounted => return Totals::Unavailable(TotalsUnavailable::NotCounted),
+        };
         let determinate = match executor {
             Executor::Main(MainEnd::Finished | MainEnd::InitialFailure) => true,
             Executor::Worker | Executor::Liveness => tlc_workers.get() == 1,
@@ -196,11 +283,22 @@ impl Totals {
         }
     }
 
-    /// The totals, `Err` with why where a read of them must be refused
+    /// The whole record of TLC's totals, `Err` with why where a read of them must be
+    /// refused. The one projection every read goes through, a single field's included
+    /// ([`Self::stat`])
     pub const fn exact(&self) -> Result<&ExactTotals, TotalsUnavailable> {
         match self {
             Totals::Exact(t) => Ok(t),
+            Totals::LevelStart(_) => Err(TotalsUnavailable::LevelStart),
             Totals::Unavailable(why) => Err(*why),
+        }
+    }
+
+    /// One of TLC's totals, through [`Self::exact`]
+    pub const fn stat(&self, stat: Stat) -> Result<u64, TotalsUnavailable> {
+        match self.exact() {
+            Ok(t) => Ok(t.get(stat)),
+            Err(why) => Err(why),
         }
     }
 }
@@ -1316,7 +1414,7 @@ impl<'r, C> Counterexample<'r, C> {
     pub fn postconditions(
         self,
         tlc_workers: NonZeroU32,
-        counts: SearchCounts,
+        counts: StopCounts,
     ) -> Option<Postconditions<'r, C>> {
         let totals = Totals::of_stop(tlc_workers, self.executor, counts);
         self.postconditions.then_some(Postconditions {
@@ -1541,7 +1639,7 @@ pub struct Postconditions<'r, C> {
 impl<'r> Postconditions<'r, NoValues> {
     /// The POSTCONDITIONs after a search that found no failure, which read an empty
     /// counterexample and its `counts`, on the main thread
-    pub fn after_success(tlc_workers: NonZeroU32, counts: SearchCounts) -> Self {
+    pub fn after_success(tlc_workers: NonZeroU32, counts: StopCounts) -> Self {
         let executor = Executor::Main(MainEnd::Finished);
         let totals = Totals::of_stop(tlc_workers, executor, counts);
         Postconditions {
@@ -1947,7 +2045,10 @@ mod tests {
             Ok(Resolved::Evaluating(_)) | Err(()) => None,
         };
         assert_eq!(
-            disposition(Postconditions::after_success(one, counts)),
+            disposition(Postconditions::after_success(
+                one,
+                StopCounts::AtStop(counts)
+            )),
             Some((1, ResolutionFailure::Constant, Disposition::Exit255))
         );
         // an initial state's failure, on the main thread
@@ -1958,7 +2059,7 @@ mod tests {
         assert_eq!(cx.executor(), Executor::Main(MainEnd::InitialFailure));
         assert_eq!(
             disposition(
-                cx.postconditions(one, counts)
+                cx.postconditions(one, StopCounts::AtStop(counts))
                     .expect("postconditions follow")
             ),
             Some((1, ResolutionFailure::Constant, Disposition::Exit151))
@@ -1976,7 +2077,7 @@ mod tests {
         };
         assert_eq!(
             disposition(
-                cx.postconditions(one, counts)
+                cx.postconditions(one, StopCounts::AtStop(counts))
                     .expect("postconditions follow")
             ),
             Some((1, ResolutionFailure::Constant, Disposition::Exit1))
@@ -1998,7 +2099,7 @@ mod tests {
         );
         assert_eq!(
             disposition(
-                cx.postconditions(one, counts)
+                cx.postconditions(one, StopCounts::AtStop(counts))
                     .expect("postconditions follow")
             ),
             Some((1, ResolutionFailure::Constant, Disposition::Swallow))
@@ -2059,23 +2160,88 @@ mod tests {
         let [one, four] = [1, 4].map(|n| NonZeroU32::new(n).unwrap());
         for executor in [Executor::Worker, Executor::Liveness] {
             assert_eq!(
-                Totals::of_stop(one, executor, counts)
+                Totals::of_stop(one, executor, StopCounts::AtStop(counts))
                     .exact()
                     .map(|t| (t.generated(), t.queue())),
                 Ok((5100, 4900))
             );
             assert_eq!(
-                Totals::of_stop(four, executor, counts).exact().err(),
+                Totals::of_stop(four, executor, StopCounts::AtStop(counts))
+                    .exact()
+                    .err(),
                 Some(TotalsUnavailable::ParallelStop)
             );
         }
         for end in [MainEnd::Finished, MainEnd::InitialFailure] {
             assert!(
-                Totals::of_stop(four, Executor::Main(end), counts)
+                Totals::of_stop(four, Executor::Main(end), StopCounts::AtStop(counts))
                     .exact()
                     .is_ok()
             );
         }
+    }
+
+    /// Counts from the start of a level, or none, never read as TLC's totals, on any
+    /// executor or schedule, and a single total reads as the whole record does
+    #[test]
+    fn level_start_and_uncounted_totals_never_read_as_exact() {
+        let counts = SearchCounts {
+            generated: 7,
+            distinct: 5,
+            queue: 3,
+            diameter: 2,
+            initial: 1,
+            duration: 0,
+        };
+        let [one, four] = [1, 4].map(|n| NonZeroU32::new(n).unwrap());
+        let executors = [
+            Executor::Worker,
+            Executor::Liveness,
+            Executor::Main(MainEnd::Finished),
+            Executor::Main(MainEnd::InitialFailure),
+        ];
+        for workers in [one, four] {
+            for executor in executors {
+                let level = Totals::of_stop(workers, executor, StopCounts::LevelStart(counts));
+                assert_eq!(level.exact().err(), Some(TotalsUnavailable::LevelStart));
+                let Totals::LevelStart(diagnostic) = level else {
+                    panic!("level-start counts stay a diagnostic");
+                };
+                assert_eq!(diagnostic.diagnostic(), &counts);
+                let none = Totals::of_stop(workers, executor, StopCounts::NotCounted);
+                assert_eq!(none.exact().err(), Some(TotalsUnavailable::NotCounted));
+                for stat in [
+                    Stat::Generated,
+                    Stat::Distinct,
+                    Stat::Queue,
+                    Stat::Diameter,
+                    Stat::Initial,
+                    Stat::Duration,
+                ] {
+                    assert_eq!(level.stat(stat), Err(TotalsUnavailable::LevelStart));
+                    assert_eq!(none.stat(stat), Err(TotalsUnavailable::NotCounted));
+                }
+            }
+        }
+        let exact = Totals::of_stop(one, Executor::Worker, StopCounts::AtStop(counts));
+        let record = exact.exact().expect("one worker's stop is TLC's");
+        for (stat, want) in [
+            (Stat::Generated, 7),
+            (Stat::Distinct, 5),
+            (Stat::Queue, 3),
+            (Stat::Diameter, 2),
+            (Stat::Initial, 1),
+            (Stat::Duration, 0),
+        ] {
+            assert_eq!(exact.stat(stat), Ok(want));
+            assert_eq!(record.get(stat), want);
+        }
+        assert_eq!(Stat::of_key("generated"), Some(Stat::Generated));
+        assert_eq!(
+            Stat::of_key("initial"),
+            None,
+            "only TLCGet(\"stats\") reads it"
+        );
     }
 
     #[test]
@@ -2090,7 +2256,8 @@ mod tests {
             duration: 0,
         };
         let Ok(Resolved::Evaluating(e)) =
-            Postconditions::after_success(four, counts).resolve(0, 3, |_| Ok::<_, ()>(None))
+            Postconditions::after_success(four, StopCounts::AtStop(counts))
+                .resolve(0, 3, |_| Ok::<_, ()>(None))
         else {
             panic!("definitions")
         };
@@ -2106,7 +2273,7 @@ mod tests {
         // leaves them unevaluated
         let mut resolved = Vec::new();
         let Ok(Resolved::Evaluating(mut e)) =
-            Postconditions::after_success(four, counts).resolve(2, 1, |k| {
+            Postconditions::after_success(four, StopCounts::AtStop(counts)).resolve(2, 1, |k| {
                 resolved.push(k);
                 Ok::<_, ()>(None)
             })
@@ -2135,7 +2302,7 @@ mod tests {
         );
         let missing = |_| Ok::<_, ()>(Some(ResolutionFailure::Undefined));
         assert!(matches!(
-            Postconditions::after_success(four, counts).resolve(2, 1, missing),
+            Postconditions::after_success(four, StopCounts::AtStop(counts)).resolve(2, 1, missing),
             Ok(Resolved::Unresolved(u)) if u.index() == 0
         ));
     }

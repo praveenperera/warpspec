@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use warpspec_cranelift::bfs::{self, Counts, Stop};
-use warpspec_cranelift::{CompiledModel, StateBuf};
+use warpspec_cranelift::bfs::{self, ProbeCounts, ProbeEnd, Stop};
+use warpspec_cranelift::{CompiledModel, CompiledProbe, StateBuf};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -12,15 +12,15 @@ fn root() -> PathBuf {
 
 use warpspec_gen::fixtures::module as model;
 
-fn compile(name: &str) -> CompiledModel {
-    CompiledModel::compile_skipping_pruned_checks(&warpspec_gen::fixtures::probe(name))
+fn compile(name: &str) -> CompiledProbe {
+    CompiledProbe::compile(&warpspec_gen::fixtures::probe(name))
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn check(name: &str, want: (u64, u64, u64)) {
     let m = compile(name);
     let start = std::time::Instant::now();
-    let got = bfs::search(&m);
+    let got = bfs::count(&m);
     eprintln!(
         "{name}: compile {:.1} ms, search {:.3} s, {got:?}",
         m.compile_time().as_secs_f64() * 1e3,
@@ -29,11 +29,11 @@ fn check(name: &str, want: (u64, u64, u64)) {
     let (distinct, generated, depth) = want;
     assert_eq!(
         got,
-        Counts {
+        ProbeCounts {
             distinct,
             generated,
             depth,
-            stop: None
+            end: ProbeEnd::Exhausted
         },
         "{name}"
     );
@@ -49,7 +49,7 @@ fn every_model_compiles() {
     assert!(names.len() >= 38, "{names:?}");
     let mut failed = Vec::new();
     for name in &names {
-        match CompiledModel::compile_skipping_pruned_checks(&warpspec_gen::fixtures::probe(name)) {
+        match CompiledProbe::compile(&warpspec_gen::fixtures::probe(name)) {
             Ok(m) => eprintln!("{name}: {:.1} ms", m.compile_time().as_secs_f64() * 1e3),
             Err(e) => failed.push(format!("{name}: {e}")),
         }
@@ -191,10 +191,11 @@ macro_rules! rustc_model {
     }};
 }
 
-/// Searches the Cranelift build of `name` to a stop, which must be `want` and reached at
+/// Searches the Cranelift verdict build of `name` to a stop, which must be `want` and reached at
 /// the counts the rustc build stops at
 fn check_verdict(name: &str, rustc: &dyn bfs::Model, want: Stop) {
-    let got = bfs::search(&compile(name));
+    let m = CompiledModel::compile(&model(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let got = bfs::search(&m);
     eprintln!("{name}: {got:?}");
     assert_eq!(got.stop, Some(want), "{name}");
     assert_eq!(got, bfs::search(rustc), "{name}");
@@ -346,7 +347,7 @@ fn pruned_state_checks_match_rustc() {
         warpspec_lir::verify(module.clone().into_module()).unwrap_err(),
         warpspec_lir::VerifyError::DroppedPrunedChecks
     );
-    assert!(CompiledModel::compile_skipping_pruned_checks(&module).is_ok());
+    assert!(CompiledProbe::compile(&module).is_ok());
     assert!(CompiledModel::compile(&model("trace_diehard")).is_ok());
 }
 

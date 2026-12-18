@@ -46,6 +46,8 @@ warpspec-interp = { workspace = true }
 warpspec-ptx = { workspace = true }
 warpspec-cranelift = { workspace = true }
 tempfile = "3"
+# the pipeline tests build one pass's input from stated parts to check it apart from the rest
+warpspec-gen = { path = ".", features = ["fixtures"] }
 
 [features]
 fixtures = ["dep:tempfile"]

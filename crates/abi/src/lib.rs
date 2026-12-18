@@ -14,6 +14,7 @@ extern crate std;
 
 pub mod check_order;
 pub mod codegen;
+pub mod effect;
 pub mod effect_gate;
 pub mod fault;
 pub mod finalization;
@@ -25,6 +26,7 @@ pub mod trace_recovery;
 pub mod wire;
 
 pub use check_order::{InitPropCheck, check_init_props};
+pub use effect::{CHECK_EFFECT, InitEffect};
 pub use effect_gate::{
     AfterSearch, EffectGate, EffectGateError, EffectPermission, FirstOwner, LiveExecutionPhase,
     ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupPhase,

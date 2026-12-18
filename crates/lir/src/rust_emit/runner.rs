@@ -20,7 +20,7 @@ use super::{
     rust_str_lit,
 };
 use crate::gpu::Blocker;
-use crate::ir::{ArenaFn, Func, Intern, LazySet, Live, Liveness, Module, Pass, Ty};
+use crate::ir::{ArenaFn, Func, Intern, LayoutId, LazySet, Live, Liveness, Module, Pass, Ty};
 use crate::traced::SlotShape;
 use crate::verify::VerifiedModule;
 
@@ -30,7 +30,9 @@ pub struct RunnerSource<'a> {
     /// types, layout and slots; non-ASCII and control characters (including bidi controls and
     /// line breaks) are escaped so untrusted spec text cannot escape the comment or trip rustc
     pub header: &'a [String],
-    /// How the model's states decode, which also names its variables and its slots' actions
+    /// How the model's states decode, which also names its variables and its slots' actions:
+    /// the layout the module was lowered with ([`crate::ir::Meta::layout`]), or the runner
+    /// refuses it
     pub layout: &'a Layout,
 }
 
@@ -60,6 +62,14 @@ fn sanitize_header_line(line: &str) -> String {
 
 fn runner(m: &Module, shape: Option<&SlotShape>, src: &RunnerSource<'_>) -> R<EmittedRust> {
     let shape = shape.ok_or("the model has no slot functions for a trace walk to call")?;
+    // the decoder names the variables, slots and constants a trace prints, so only the layout
+    // the module was lowered with may decode its states, whatever another one's width
+    let lowered = (m.meta.layout)
+        .ok_or("the module names no state layout for a trace to decode its states by")?;
+    if LayoutId::of(src.layout) != lowered {
+        return Err("the state layout is not the one the module was lowered with".into());
+    }
+    // the identity names the layout, not that the module's states are as wide as it
     if src.layout.words() as u64 != m.meta.words {
         return Err(format!(
             "a {}-word state layout for {}-word states",

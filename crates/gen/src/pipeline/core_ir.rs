@@ -43,18 +43,14 @@ use warpspec_sema::startup::StartupRegister;
 pub use super::types::{
     CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, Sort, TempId,
 };
-pub use verify::{CoreVerifyError, VerifiedCore, verify_core};
-
-/// The bit the runtime sets in the number of an effect a CONSTRAINT makes on an initial
-/// state, beside the state's place in Init's order; every other effect number stays below it
-pub(crate) const CHECK_EFFECT: u64 = 1 << 32;
+pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
 /// Where an effect runs, which decides how the runtime numbers it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectPhase {
     /// Init's own evaluation, which a run does again by its place in Init's order
     Init,
-    /// A CONSTRAINT on an initial state, which the runtime tags `CHECK_EFFECT`
+    /// A CONSTRAINT on an initial state, numbered as `warpspec_abi::InitEffect::Check`
     InitCheck,
     /// An action of Next or a constraint on its successor, done once per state expanded
     Successor,

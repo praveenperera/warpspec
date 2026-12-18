@@ -92,15 +92,16 @@ pub use load::{
 };
 pub use render::ShownState;
 pub use run::{
-    CompiledOutcome, CompiledRegisters, CompiledReplayKind, CompiledSafetyKind, CompiledSearchExit,
-    CompiledSeenStates, FinalReport, LookupKind, Phase, Ready, ReadyRun, ReferenceMachine,
-    Registers, Requirement, RunIdentity, RunRegisters, RunSeenStates, Searched, SearchedRun,
-    SeenStates, StartupOutcome, StartupReport, UnusedProof, VerifiedSearchExit, startup,
+    CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledReplayKind, CompiledSafetyKind,
+    CompiledSearchExit, CompiledSeenStates, FinalReport, LookupKind, Phase, Ready, ReadyRun,
+    ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters, RunSeenStates, Searched,
+    SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof, VerifiedSearchExit,
+    startup,
 };
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use snapshot::{
-    CanonStartup, CheckerOptions, CompileDecline, CompilerInput, StartupOutput, StartupRegister,
-    StartupSnapshot,
+    CanonStartup, CheckerOptions, CompileDecline, CompileRequest, CompileTarget, CompilerInput,
+    EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;

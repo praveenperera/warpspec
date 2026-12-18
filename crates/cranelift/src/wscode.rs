@@ -1,10 +1,13 @@
 //! `.wscode`: a model's compiled code kept on disk, so a later process maps it executable in
 //! well under a millisecond instead of compiling the model again
 //!
-//! A file holds the search's [`ModelImage`] and, for a model whose PROPERTIES need the
-//! liveness pass, its [`LiveImage`]: each the relocatable machine code, the constants it reads
-//! and the list of runtime functions its import table names (see `image.rs`). There is no
-//! separate relocation list. Private calls are PC-relative and linked in the image before
+//! A file holds either a verdict model ([`Artifact`]: the search's [`ModelImage`] and, for a
+//! model whose PROPERTIES need the liveness pass, its [`LiveImage`]) or a probe
+//! ([`ProbeArtifact`]: a [`ProbeImage`] alone), each the relocatable machine code, the
+//! constants it reads and the list of runtime functions its import table names (see
+//! `image.rs`). The header records which ([`ImagePurpose`]), and each reader refuses a file of
+//! the other purpose, so a probe written to disk never loads back as a verdict model. There is
+//! no separate relocation list. Private calls are PC-relative and linked in the image before
 //! serialization. Files omit debug and unwind information and record the CPU target
 //! ([`crate::target_id`]: the triple, the ISA's features and Cranelift's settings) and with
 //! the key its writer filed it under, which must cover everything else that decides what the
@@ -15,16 +18,18 @@
 //!
 //! ```text
 //! magic "WSCODE\0\n"  format u32  import hash u64  target (u32 length, bytes)  key (u32 length, bytes)
-//! body length u64  checksum u64
+//! purpose u8 (1 verdict, 2 probe)  body length u64  checksum u64
 //! body: meta JSON (u32 length, bytes, Init's states left out)  Init's states (u32 count, u64s)
 //!       arena seed JSON (u32 length, bytes; `null` without an arena)
 //!       has invariant_failed u8  model image  has liveness u8  [3 × u32 widths, live image]
 //! ```
+//!
+//! A probe's body has no liveness part: it ends after the model image
 
 use warpspec_lir::ir::{Intern, Meta};
 
 use crate::image::{Image, Reader, put_bytes, put_u32};
-use crate::{LiveImage, ModelImage};
+use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 
 /// The version of the layout below; a change to it, or to how an image's code reaches its data,
 /// imports and sink, takes a new one. 7: the sink records each successor event in Next's order
@@ -33,14 +38,15 @@ use crate::{LiveImage, ModelImage};
 /// image written with any of them is rebuilt. 9 adds private calls within an image
 /// 10 assigns stable import IDs and checks the import table hash
 /// 11 stores a single optional initial stop in the metadata
-pub const FORMAT: u32 = 11;
+/// 12 records the image's purpose, verdict or probe, in the header
+pub const FORMAT: u32 = 12;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write
 pub const MAGIC: &[u8; 8] = b"WSCODE\0\n";
 
-/// What a `.wscode` file holds: the compiled search and, when the PROPERTIES need it, the
-/// compiled liveness atoms
+/// What a verdict `.wscode` file holds: the compiled search and, when the PROPERTIES need it,
+/// the compiled liveness atoms
 #[derive(Clone, Debug, PartialEq)]
 pub struct Artifact {
     pub model: ModelImage,
@@ -48,28 +54,10 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    /// The file's bytes, stamped with this host's CPU target and `key`; an error only when
-    /// Cranelift has no target for this host, which compiled nothing
+    /// The file's bytes, stamped with this host's CPU target, `key` and the verdict purpose; an
+    /// error only when Cranelift has no target for this host, which compiled nothing
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        let target = crate::target_id().map_err(|e| e.to_string())?;
-        let (image, meta, one_by_one, intern) = self.model.parts();
-        let mut body = Vec::with_capacity(image.size() + 4096);
-        let mut bare = meta.clone();
-        let init = std::mem::take(&mut bare.init);
-        put_bytes(
-            &mut body,
-            &serde_json::to_vec(&bare).expect("Meta serializes"),
-        );
-        put_u32(&mut body, init.len() as u32);
-        for w in &init {
-            body.extend_from_slice(&w.to_le_bytes());
-        }
-        put_bytes(
-            &mut body,
-            &serde_json::to_vec(&intern).expect("Intern serializes"),
-        );
-        body.push(u8::from(one_by_one));
-        image.encode(&mut body);
+        let mut body = body(self.model.parts());
         match &self.live {
             None => body.push(0),
             Some(l) => {
@@ -81,20 +69,12 @@ impl Artifact {
                 image.encode(&mut body);
             }
         }
-        let mut out = Vec::with_capacity(body.len() + 64 + key.len());
-        out.extend_from_slice(MAGIC);
-        put_u32(&mut out, FORMAT);
-        out.extend_from_slice(&crate::image::IMPORT_HASH.to_le_bytes());
-        put_bytes(&mut out, target.as_bytes());
-        put_bytes(&mut out, key);
-        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        out.extend_from_slice(&checksum(&body).to_le_bytes());
-        out.extend_from_slice(&body);
-        Ok(out)
+        frame(ImagePurpose::Verdict, key, &body)
     }
 
-    /// The artifact `encode` wrote stamped with `key`; an error for a file of another format,
-    /// CPU target or key, or one cut short or corrupted
+    /// The verdict artifact `encode` wrote stamped with `key`; an error for a probe's file, an
+    /// image without the checks on pruned states, or one of another format, CPU target or key,
+    /// or one cut short or corrupted
     ///
     /// # Safety
     ///
@@ -104,52 +84,14 @@ impl Artifact {
     /// name. Bytes from anyone the caller does not trust as it trusts its own executable may
     /// run anything
     pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
-        let mut r = Reader(bytes);
-        if r.take(MAGIC.len())? != MAGIC {
-            return Err("not a .wscode file".into());
+        let mut r = unframe(bytes, key, ImagePurpose::Verdict)?;
+        let parts = parts(&mut r)?;
+        // a verdict keeps the checks TLC makes on pruned states, as verification required of
+        // the module the image was compiled from
+        if parts.meta.pruned_checks && !parts.meta.pruned_lowered {
+            return Err("a verdict image without the checks on pruned states".into());
         }
-        let format = r.u32()?;
-        if format != FORMAT {
-            return Err(format!(
-                "a .wscode file of format {format}, not this build's {FORMAT}"
-            ));
-        }
-        let target = crate::target_id().map_err(|e| e.to_string())?;
-        if r.u64()? != crate::image::IMPORT_HASH {
-            return Err("incompatible .wscode import table".into());
-        }
-        let theirs = r.bytes()?;
-        if theirs != target.as_bytes() {
-            return Err(format!(
-                "a .wscode file compiled for {}, not this host's {target}",
-                String::from_utf8_lossy(theirs)
-            ));
-        }
-        if r.bytes()? != key {
-            return Err("a .wscode file of another key".into());
-        }
-        let len = r.u64()?;
-        let sum = r.u64()?;
-        if len != r.0.len() as u64 {
-            return Err("a .wscode file of the wrong length".into());
-        }
-        if checksum(r.0) != sum {
-            return Err("a corrupted .wscode file".into());
-        }
-        let mut meta: Meta = serde_json::from_slice(r.bytes()?)
-            .map_err(|e| format!("the .wscode file's metadata: {e}"))?;
-        let n = r.u32()? as usize;
-        let init = r.take(n.checked_mul(8).ok_or("too many initial words")?)?;
-        meta.init = init
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        let intern: Option<Intern> = serde_json::from_slice(r.bytes()?)
-            .map_err(|e| format!("the .wscode file's arena seed: {e}"))?;
-        let one_by_one = flag(&mut r)?;
-        let model = ModelImage::from_parts(Image::decode(&mut r)?, meta, one_by_one, intern);
+        let model = ModelImage::from_parts(parts);
         let live = if flag(&mut r)? {
             let widths = [r.u32()? as usize, r.u32()? as usize, r.u32()? as usize];
             Some(LiveImage::from_parts(Image::decode(&mut r)?, widths))
@@ -161,6 +103,146 @@ impl Artifact {
         }
         Ok(Artifact { model, live })
     }
+}
+
+/// What a probe's `.wscode` file holds: the compiled probe, which loads only as a
+/// [`crate::CompiledProbe`]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeArtifact {
+    pub probe: ProbeImage,
+}
+
+impl ProbeArtifact {
+    /// The file's bytes, stamped with this host's CPU target, `key` and the probe purpose
+    pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+        frame(ImagePurpose::Probe, key, &body(self.probe.parts()))
+    }
+
+    /// The probe `encode` wrote stamped with `key`; an error for a verdict model's file, an image
+    /// that calls the checker's runtime, or one of another format, CPU target or key, or one cut
+    /// short or corrupted
+    ///
+    /// # Safety
+    ///
+    /// As [`Artifact::decode`]'s
+    pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
+        let mut r = unframe(bytes, key, ImagePurpose::Probe)?;
+        let parts = parts(&mut r)?;
+        // a probe performs no effect, as compiling it required of its module
+        if parts.meta.runtime {
+            return Err("a probe image that calls the checker's runtime".into());
+        }
+        let probe = ProbeImage::from_parts(parts);
+        if !r.0.is_empty() {
+            return Err("trailing bytes in the .wscode file".into());
+        }
+        Ok(ProbeArtifact { probe })
+    }
+}
+
+/// The body every image starts with: its metadata, Init's states, its arena seed, whether it
+/// has `invariant_failed`, and its code
+fn body(parts: &ImageParts) -> Vec<u8> {
+    let mut body = Vec::with_capacity(parts.image.size() + 4096);
+    let mut bare = parts.meta.clone();
+    let init = std::mem::take(&mut bare.init);
+    put_bytes(
+        &mut body,
+        &serde_json::to_vec(&bare).expect("Meta serializes"),
+    );
+    put_u32(&mut body, init.len() as u32);
+    for w in &init {
+        body.extend_from_slice(&w.to_le_bytes());
+    }
+    put_bytes(
+        &mut body,
+        &serde_json::to_vec(&parts.intern).expect("Intern serializes"),
+    );
+    body.push(u8::from(parts.one_by_one));
+    parts.image.encode(&mut body);
+    body
+}
+
+/// The image [`body`] wrote
+fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
+    let mut meta: Meta = serde_json::from_slice(r.bytes()?)
+        .map_err(|e| format!("the .wscode file's metadata: {e}"))?;
+    let n = r.u32()? as usize;
+    let init = r.take(n.checked_mul(8).ok_or("too many initial words")?)?;
+    meta.init = init
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let intern: Option<Intern> = serde_json::from_slice(r.bytes()?)
+        .map_err(|e| format!("the .wscode file's arena seed: {e}"))?;
+    let one_by_one = flag(r)?;
+    Ok(ImageParts {
+        image: Image::decode(r)?,
+        meta,
+        one_by_one,
+        intern,
+    })
+}
+
+/// The whole file: the header naming `purpose`, then `body`
+fn frame(purpose: ImagePurpose, key: &[u8], body: &[u8]) -> Result<Vec<u8>, String> {
+    let target = crate::target_id().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(body.len() + 64 + key.len());
+    out.extend_from_slice(MAGIC);
+    put_u32(&mut out, FORMAT);
+    out.extend_from_slice(&crate::image::IMPORT_HASH.to_le_bytes());
+    put_bytes(&mut out, target.as_bytes());
+    put_bytes(&mut out, key);
+    out.push(purpose.tag());
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(&checksum(body).to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// The body of a file [`frame`] wrote for `want` under `key`, its header checked
+fn unframe<'a>(bytes: &'a [u8], key: &[u8], want: ImagePurpose) -> Result<Reader<'a>, String> {
+    let mut r = Reader(bytes);
+    if r.take(MAGIC.len())? != MAGIC {
+        return Err("not a .wscode file".into());
+    }
+    let format = r.u32()?;
+    if format != FORMAT {
+        return Err(format!(
+            "a .wscode file of format {format}, not this build's {FORMAT}"
+        ));
+    }
+    let target = crate::target_id().map_err(|e| e.to_string())?;
+    if r.u64()? != crate::image::IMPORT_HASH {
+        return Err("incompatible .wscode import table".into());
+    }
+    let theirs = r.bytes()?;
+    if theirs != target.as_bytes() {
+        return Err(format!(
+            "a .wscode file compiled for {}, not this host's {target}",
+            String::from_utf8_lossy(theirs)
+        ));
+    }
+    if r.bytes()? != key {
+        return Err("a .wscode file of another key".into());
+    }
+    let tag = r.take(1)?[0];
+    match ImagePurpose::from_tag(tag) {
+        Some(got) if got == want => {}
+        Some(got) => return Err(format!("a .wscode file of {got}, not {want}")),
+        None => return Err(format!("a .wscode file of unknown purpose {tag}")),
+    }
+    let len = r.u64()?;
+    let sum = r.u64()?;
+    if len != r.0.len() as u64 {
+        return Err("a .wscode file of the wrong length".into());
+    }
+    if checksum(r.0) != sum {
+        return Err("a corrupted .wscode file".into());
+    }
+    Ok(r)
 }
 
 fn flag(r: &mut Reader<'_>) -> Result<bool, String> {
@@ -184,4 +266,53 @@ fn checksum(bytes: &[u8]) -> u64 {
     tail[..rest.len()].copy_from_slice(rest);
     h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(K);
     h ^ (h >> 29)
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_gen::fixtures::module;
+
+    use super::*;
+
+    /// `parts` written as a file of `purpose`, as a writer that skipped the compilers' checks would
+    fn forged(purpose: ImagePurpose, parts: &ImageParts) -> Vec<u8> {
+        let mut body = body(parts);
+        if purpose == ImagePurpose::Verdict {
+            // no liveness part
+            body.push(0);
+        }
+        frame(purpose, b"key", &body).expect("a host target")
+    }
+
+    #[test]
+    fn a_file_whose_image_its_purpose_never_compiles_is_refused() {
+        let intact = ModelImage::compile(&module("trace_diehard"), false)
+            .expect("compile")
+            .parts()
+            .clone();
+        assert!(!intact.meta.runtime && !intact.meta.pruned_checks);
+        let mut unpruned = intact.clone();
+        unpruned.meta.pruned_checks = true;
+        unpruned.meta.pruned_lowered = false;
+        let mut effects = intact.clone();
+        effects.meta.runtime = true;
+        // SAFETY: each file holds this build's encoding of an image it compiled, its metadata
+        // changed; none is loaded
+        unsafe {
+            assert!(Artifact::decode(&forged(ImagePurpose::Verdict, &intact), b"key").is_ok());
+            assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &intact), b"key").is_ok());
+            // a verdict keeps the checks on pruned states; a probe may leave them out
+            assert_eq!(
+                Artifact::decode(&forged(ImagePurpose::Verdict, &unpruned), b"key"),
+                Err("a verdict image without the checks on pruned states".into())
+            );
+            assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &unpruned), b"key").is_ok());
+            // a probe performs no effect; a verdict model may
+            assert_eq!(
+                ProbeArtifact::decode(&forged(ImagePurpose::Probe, &effects), b"key"),
+                Err("a probe image that calls the checker's runtime".into())
+            );
+            assert!(Artifact::decode(&forged(ImagePurpose::Verdict, &effects), b"key").is_ok());
+        }
+    }
 }

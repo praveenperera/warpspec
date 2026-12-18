@@ -1,0 +1,18 @@
+error[E0277]: the trait bound `CompiledProbe: Model` is not satisfied
+ --> tests/compile_fail/reloaded_probe_enters_search.rs:9:17
+  |
+9 |     bfs::search(&p)
+  |     ----------- ^^ the trait `Model` is not implemented for `CompiledProbe`
+  |     |
+  |     required by a bound introduced by this call
+  |
+help: the trait `Model` is implemented for `CompiledModel`
+ --> src/lib.rs
+  |
+  | impl bfs::Model for CompiledModel {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `search`
+ --> src/bfs.rs
+  |
+  | pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
+  |                  ^^^^^ required by this bound in `search`

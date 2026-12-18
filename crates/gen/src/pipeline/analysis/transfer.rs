@@ -27,6 +27,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{CanonValue, CheckError, Decline, Name, Node, OpError, Tree, ops};
+use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::{Division, power};
 
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
@@ -45,6 +46,8 @@ pub(crate) enum Halt {
     Identity { expr: ExprId, why: String },
     /// An effect no compiled runtime performs, or whose order the input cannot fix
     Effect { expr: ExprId, why: String },
+    /// A limit of the engine stopped a value the analysis builds, which TLC would build
+    Resource { expr: ExprId, stop: ResourceStop },
 }
 
 /// A step of the analysis, or why it stops
@@ -54,6 +57,18 @@ pub(crate) fn gap<T>(at: &Expr, why: impl Into<String>) -> R<T> {
     Err(Halt::Gap {
         expr: at.id(),
         why: why.into(),
+    })
+}
+
+/// A value past what the analysis lists, such as a set of more than [`MEMBER_LIMIT`]
+/// members: an engine limit, so it stops on a typed resource limit, never a missing feature
+pub(crate) fn too_large<T>(at: &Expr, what: &'static str, size: usize) -> R<T> {
+    Err(Halt::Resource {
+        expr: at.id(),
+        stop: ResourceStop::TooLarge {
+            what,
+            size: u64::try_from(size).unwrap_or(u64::MAX),
+        },
     })
 }
 
@@ -638,9 +653,9 @@ fn op_failed(at: &Expr, e: OpError) -> Failed {
     match e {
         OpError::Tlc(_) => Failed::Fault,
         OpError::Decline(d) => Failed::Halt(decline(at, d)),
-        OpError::Stop(s) => Failed::Halt(Halt::Gap {
+        OpError::Stop(stop) => Failed::Halt(Halt::Resource {
             expr: at.id(),
-            why: s.to_string(),
+            stop,
         }),
     }
 }
@@ -1669,10 +1684,11 @@ impl<'a> Kit<'a> {
     ) -> R<Flow<'p, Val>> {
         match (which, a) {
             (SetUnary::Subset, Val::Canon(x)) => {
+                // the analysis follows fewer subsets than the store would build
                 if let Node::Set(ms) = x.node()
                     && ms.len() > 12
                 {
-                    return gap(at, "SUBSET of more than 12 members");
+                    return too_large(at, "SUBSET of a set", ms.len());
                 }
                 self.lazy_canon(at, ops::subset(self.tree, x), cx)
             }
@@ -1777,7 +1793,7 @@ impl<'a> Kit<'a> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         if members.len() > MEMBER_LIMIT {
-            return gap(at, format!("a set of more than {MEMBER_LIMIT} members"));
+            return too_large(at, "a set", members.len());
         }
         self.canon(at, ops::set(self.tree, members), cx)
     }
@@ -1800,7 +1816,7 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => return gap(at, LAZY_OPERAND),
             };
             if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-                return gap(at, format!("a product of more than {MEMBER_LIMIT} tuples"));
+                return too_large(at, "a product of sets", rows.len().saturating_mul(ms.len()));
             }
             rows = rows
                 .into_iter()
@@ -1838,7 +1854,7 @@ impl<'a> Kit<'a> {
         };
         let count = (rng.len() as f64).powi(dom.len() as i32);
         if count > MEMBER_LIMIT as f64 {
-            return gap(at, format!("a set of more than {MEMBER_LIMIT} functions"));
+            return too_large(at, "a set of functions", count as usize);
         }
         let mut graphs: Vec<Vec<(CanonValue, CanonValue)>> = vec![Vec::new()];
         for k in dom {
@@ -2218,7 +2234,7 @@ impl<'a> Kit<'a> {
                 return gap(at, LAZY_OPERAND);
             };
             if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-                return gap(at, format!("a set of more than {MEMBER_LIMIT} records"));
+                return too_large(at, "a set of records", rows.len().saturating_mul(ms.len()));
             }
             let n = self.field_name(at, name)?;
             rows = rows
