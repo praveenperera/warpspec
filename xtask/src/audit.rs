@@ -287,6 +287,7 @@ impl Inventory {
                         | "action.yml"
                         | "LICENSE"
                         | "clippy.toml"
+                        | "justfile"
                         | ".cargo/config.toml"
                 )
             {

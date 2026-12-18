@@ -214,7 +214,7 @@ jobs:
             needs.choose-runner.outputs.small ||
             needs.choose-runner.outputs.runs-on
           ) }}
-    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || matrix.part == 'cli' && 90 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || (matrix.part == 'cli' || matrix.part == 'check') && 90 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

@@ -11,13 +11,15 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
   windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
-A suite is split test by test: its tests, as `--list` names them, are sorted and the Kth
-shard takes every Nth from the Kth, so each test runs in exactly one shard and a new test or
-module joins one by itself. Each shard then checks that libtest ran exactly the tests it was
-given, so a filter that matched more or fewer fails the job, and refuses libtest arguments
-that could change which tests run (filters, `--skip`, `--exact`, `--ignored`). A new suite
-under tests/ runs in `cli` unless it is added to SHARDED, RELEASE_ONLY_SHARDED, or
-SEPARATE_CLI.
+A suite is split test by test: its tests, as `--list` names them, are sorted and either
+packed by recorded duration from `scripts/ci_test_timings.json` (longest-processing-time
+first, with unmeasured tests weighted at the suite median) or split round-robin (`K`th shard
+taking every `N`th test) when no timings are recorded for that suite. Each test runs in
+exactly one shard and a new test or module joins one automatically. Each shard then checks
+that libtest ran exactly the tests it was given, so a filter that matched more or fewer
+fails the job, and refuses libtest arguments that could change which tests run (filters,
+`--skip`, `--exact`, `--ignored`). A new suite under tests/ runs in `cli` unless it is added
+to SHARDED, RELEASE_ONLY_SHARDED, or SEPARATE_CLI.
 
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -31,16 +33,20 @@ SEPARATE_CLI.
 """
 
 import json
+import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in
-SHARDED = {"check": 4}
+# (8 timing-weighted check shards cap every shard at the single longest test, ~19.5 min)
+SHARDED = {"check": 8, "tlc": 3}
 
 # the release audit has over 800 tests. Some take 15 to 30 minutes across backends,
 # so use 18 shards to leave time for compilation and the other tests in each job
@@ -74,7 +80,7 @@ SHARD_THREADS = {"check": 1, "soundness_audit": 2}
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-SEPARATE_CLI = {"cache_eviction"}
+SEPARATE_CLI = {"cache_eviction", "widen"}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends
 WINDOWS_TLC_SMOKE = {
@@ -209,9 +215,46 @@ def listed(suite):
     return names
 
 
-def shards(names, n):
-    """`names` split into `n` shards, the kth taking every nth name from the kth"""
-    return [names[k::n] for k in range(n)]
+def load_timings(suite, path=None):
+    """Recorded per-test durations in seconds for `suite`, or `{}` when none exist"""
+    source = TIMINGS_PATH if path is None else Path(path)
+    if not source.is_file():
+        return {}
+    raw = json.loads(source.read_text())
+    if not isinstance(raw, dict):
+        fail(f"{source} must contain a JSON object keyed by suite name")
+    suite_map = raw.get(suite)
+    if suite_map is None:
+        return {}
+    if not isinstance(suite_map, dict):
+        fail(f"{source}[{suite!r}] must be an object mapping test names to seconds")
+    timings = {}
+    for name, seconds in suite_map.items():
+        if (
+            not isinstance(name, str)
+            or isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds)
+            or seconds <= 0
+        ):
+            fail(f"{source}[{suite!r}][{name!r}] must be a positive finite number, not {seconds!r}")
+        timings[name] = float(seconds)
+    return timings
+
+
+def shards(names, n, timings=None):
+    """`names` split into `n` shards: LPT-balanced by `timings` when recorded, else round-robin"""
+    if not timings or not any(name in timings for name in names):
+        return [names[k::n] for k in range(n)]
+    default_weight = statistics.median(timings.values())
+    ordered = sorted(names, key=lambda name: (-timings.get(name, default_weight), name))
+    buckets = [[] for _ in range(n)]
+    loads = [0.0] * n
+    for name in ordered:
+        idx = min(range(n), key=lambda i: (loads[i], len(buckets[i]), i))
+        buckets[idx].append(name)
+        loads[idx] += timings.get(name, default_weight)
+    return [sorted(bucket) for bucket in buckets]
 
 
 def parse_shard(part, shard, expected):
@@ -251,7 +294,8 @@ def run_shard(part, shard, extra):
     if threads is not None and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
         extra = [*extra, f"--test-threads={threads}"]
     names = listed(suite)
-    mine = shards(names, n)[k - 1]
+    timings = load_timings(suite)
+    mine = shards(names, n, timings)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
     if not mine:
         fail(f"empty shard {shard}")
@@ -336,12 +380,19 @@ def plan(part):
         fail(f"{part} is not sharded")
     suite, n = SHARDED_PARTS[part]
     names = listed(suite)
-    split = shards(names, n)
+    timings = load_timings(suite)
+    use_timings = bool(timings) and any(name in timings for name in names)
+    default_weight = statistics.median(timings.values()) if use_timings else 0.0
+    split = shards(names, n, timings)
     seen = [name for shard in split for name in shard]
     if sorted(seen) != names or len(set(seen)) != len(seen):
         fail(f"{suite}'s shards do not cover its {len(names)} tests exactly once")
     for k, shard in enumerate(split, 1):
-        print(f"{suite} {k}/{len(split)}: {len(shard)} tests")
+        if use_timings:
+            est = sum(timings.get(name, default_weight) for name in shard)
+            print(f"{suite} {k}/{len(split)}: {len(shard)} tests (~{est:.1f}s)")
+        else:
+            print(f"{suite} {k}/{len(split)}: {len(shard)} tests")
         for name in shard:
             print(f"  {name}")
     print(f"{suite}: {len(names)} tests in {len(split)} shards, each in exactly one")

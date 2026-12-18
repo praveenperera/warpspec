@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
-use color_eyre::eyre::{Result, WrapErr, bail, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -30,6 +30,8 @@ use crate::tlc_cache::{
 pub enum TlcCommand {
     /// Run TLC with the pinned jars (replaces the process, like `exec`)
     Run(RunArgs),
+    /// Run a quick one-off TLC probe on an inline snippet or spec and summarize exit/counts/stdout
+    Probe(ProbeArgs),
     /// Time one TLC run and keep its filtered log in results/tlc/<tag>.log
     Bench(BenchArgs),
     /// Single-worker TLC logs for tlaplus/Examples models whose manifest records no counts
@@ -56,6 +58,7 @@ pub fn run(root: &RepoRoot, command: TlcCommand) -> Result<()> {
             };
             host::exec("java", invocation.command())
         }
+        TlcCommand::Probe(args) => probe(root, &args),
         TlcCommand::Bench(args) => {
             let jvm = args.jvm.resolve()?;
             bench(root, &args.run, &args.extra, jvm, &mut StdoutSink)
@@ -85,11 +88,15 @@ pub struct JvmOptions {
 
 impl JvmOptions {
     fn resolve(&self) -> Result<ResolvedJvm> {
+        self.resolve_with_default_heap("24g")
+    }
+
+    fn resolve_with_default_heap(&self, default_heap: &str) -> Result<ResolvedJvm> {
         let heap = host::flag_or_env(self.heap.clone(), "TLC_HEAP")?;
         let java_opts: Option<String> = host::flag_or_env(self.java_opts.clone(), "TLC_JAVA_OPTS")?;
         let metadir = host::flag_or_env(self.metadir.clone(), "TLC_METADIR")?;
         Ok(ResolvedJvm {
-            heap: heap.unwrap_or_else(|| "24g".to_owned()),
+            heap: heap.unwrap_or_else(|| default_heap.to_owned()),
             java_opts: java_opts
                 .map(|opts| opts.split_whitespace().map(str::to_owned).collect())
                 .unwrap_or_default(),
@@ -117,6 +124,41 @@ pub struct RunArgs {
     /// Model config, relative to the spec's directory
     cfg: String,
     /// Extra TLC arguments, such as -deadlock
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    extra: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct ProbeSource {
+    /// Inline TLA+ module source, or `@path` to read from a file
+    #[arg(long)]
+    tla: Option<String>,
+    /// Existing TLA+ spec file to run in its directory
+    #[arg(long)]
+    spec: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    #[command(flatten)]
+    jvm: JvmOptions,
+    #[command(flatten)]
+    source: ProbeSource,
+    /// Inline TLC config text, or `@path` to read from a file (defaults to `INIT Init\nNEXT Next`
+    /// for `--tla`, or `<spec>.cfg` beside `--spec`)
+    #[arg(long)]
+    cfg: Option<String>,
+    /// TLC worker count
+    #[arg(long, default_value = "1")]
+    workers: Workers,
+    /// Timeout in seconds
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// Keep TLC chatter lines (Progress, Parsing file, Semantic processing)
+    #[arg(long)]
+    verbose: bool,
+    /// Extra TLC arguments, such as -deadlock, -simulate, or -dfid 5
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     extra: Vec<String>,
 }
@@ -157,7 +199,8 @@ struct TlcInvocation<'a> {
 
 impl TlcInvocation<'_> {
     fn command(&self) -> Command {
-        let tools = self.root.join("tools");
+        let tools = crate::verify::trace_validate::tools_dir(self.root.path(), None)
+            .unwrap_or_else(|_| self.root.join("tools"));
         let metadir = self.jvm.metadir.join(format!(
             "{}-w{}-{}",
             cfg_stem(self.cfg),
@@ -223,6 +266,162 @@ fn is_tlc_noise(line: &str) -> bool {
         || ["Semantic processing", "Linting of", "Parsing file"]
             .iter()
             .any(|needle| line.contains(needle))
+}
+
+fn resolve_inline_or_file(raw: &str) -> Result<String> {
+    if let Some(path) = raw.strip_prefix('@') {
+        fs::read_to_string(path).wrap_err_with(|| format!("could not read {path}"))
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn extract_module_name(src: &str) -> Result<String> {
+    let re = Regex::new(r"(?m)^-{4,}\s*MODULE\s+([A-Za-z_][A-Za-z0-9_]*)\s*-{4,}")
+        .expect("static regex");
+    re.captures(src)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_owned())
+        .ok_or_else(|| eyre!("no `---- MODULE <Name> ----` header found in --tla input"))
+}
+
+fn parse_probe_counts(stdout: &str) -> Option<(u64, u64)> {
+    let re = Regex::new(r"(\d+)\s+states generated,\s+(\d+)\s+distinct states found")
+        .expect("static regex");
+    re.captures_iter(stdout)
+        .last()
+        .and_then(|caps| Some((caps[1].parse().ok()?, caps[2].parse().ok()?)))
+}
+
+fn probe(root: &RepoRoot, args: &ProbeArgs) -> Result<()> {
+    let tools = crate::verify::trace_validate::tools_dir(root.path(), None)?;
+    let jar = tools.join("tla2tools.jar");
+    ensure!(
+        jar.is_file(),
+        "TLC jar not found at {} (install tools/tla2tools.jar first)",
+        jar.display()
+    );
+
+    let tmp = tempfile::tempdir().wrap_err("could not create probe tempdir")?;
+    let traces = tmp.path().join("traces");
+    fs::create_dir_all(&traces).wrap_err("could not create probe trace dir")?;
+
+    let (spec_path, cfg_arg) = match (&args.source.tla, &args.source.spec) {
+        (Some(raw_tla), None) => {
+            let src = resolve_inline_or_file(raw_tla)?;
+            let module = extract_module_name(&src)?;
+            let spec_path = tmp.path().join(format!("{module}.tla"));
+            let cfg_name = format!("{module}.cfg");
+            let cfg_text = match &args.cfg {
+                Some(raw_cfg) => resolve_inline_or_file(raw_cfg)?,
+                None => "INIT Init\nNEXT Next\n".to_owned(),
+            };
+            fs::write(&spec_path, src).wrap_err("could not write probe .tla")?;
+            fs::write(tmp.path().join(&cfg_name), cfg_text)
+                .wrap_err("could not write probe .cfg")?;
+            (spec_path, cfg_name)
+        }
+        (None, Some(spec)) => {
+            let spec_path = spec
+                .canonicalize()
+                .wrap_err_with(|| format!("could not resolve spec {}", spec.display()))?;
+            let cfg_arg = match &args.cfg {
+                Some(raw_cfg) if raw_cfg.starts_with('@') => {
+                    let cfg_text = resolve_inline_or_file(raw_cfg)?;
+                    let cfg_path = tmp.path().join("probe.cfg");
+                    fs::write(&cfg_path, cfg_text).wrap_err("could not write probe .cfg")?;
+                    cfg_path.to_string_lossy().into_owned()
+                }
+                Some(raw_cfg) => {
+                    let candidate = Path::new(raw_cfg);
+                    if !raw_cfg.contains('\n')
+                        && (candidate.is_file() || spec_dir(&spec_path).join(candidate).is_file())
+                    {
+                        raw_cfg.clone()
+                    } else {
+                        let cfg_path = tmp.path().join("probe.cfg");
+                        fs::write(&cfg_path, raw_cfg).wrap_err("could not write probe .cfg")?;
+                        cfg_path.to_string_lossy().into_owned()
+                    }
+                }
+                None => {
+                    let stem = spec_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(|| eyre!("spec path has no valid stem"))?;
+                    let default_cfg = format!("{stem}.cfg");
+                    if !spec_dir(&spec_path).join(&default_cfg).is_file() {
+                        bail!(
+                            "no {default_cfg} beside {}; pass --cfg",
+                            spec_path.display()
+                        );
+                    }
+                    default_cfg
+                }
+            };
+            (spec_path, cfg_arg)
+        }
+        _ => unreachable!("clap group requires exactly one of --tla or --spec"),
+    };
+
+    let mut extra = vec![
+        "-teSpecOutDir".to_owned(),
+        traces.to_string_lossy().into_owned(),
+    ];
+    extra.extend(args.extra.iter().cloned());
+
+    let mut jvm = args.jvm.resolve_with_default_heap("2g")?;
+    jvm.metadir = tmp.path().join("metadir");
+
+    let invocation = TlcInvocation {
+        root,
+        workers: args.workers,
+        spec: &spec_path,
+        cfg: &cfg_arg,
+        jvm,
+        extra: &extra,
+    };
+
+    let started = Instant::now();
+    let run = run_with_limit(invocation.command(), Duration::from_secs(args.timeout))?;
+    let elapsed_ms = started.elapsed().as_millis();
+
+    match run {
+        LiveRun::Exited {
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            let exit = exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_owned());
+            let counts = parse_probe_counts(&stdout)
+                .map(|(g, d)| format!("{g}/{d}"))
+                .unwrap_or_else(|| "n/a".to_owned());
+            println!("tlc probe: exit={exit} states={counts} elapsed={elapsed_ms}ms");
+            for line in stdout.lines() {
+                if args.verbose || !is_tlc_noise(line) {
+                    println!("{line}");
+                }
+            }
+            if !stderr.trim().is_empty() {
+                eprintln!("--- stderr ---\n{stderr}");
+            }
+        }
+        LiveRun::TimedOut { stdout } => {
+            println!(
+                "tlc probe: timeout after {}s elapsed={elapsed_ms}ms",
+                args.timeout
+            );
+            for line in stdout.lines() {
+                if args.verbose || !is_tlc_noise(line) {
+                    println!("{line}");
+                }
+            }
+            bail!("TLC probe timed out after {}s", args.timeout);
+        }
+    }
+    Ok(())
 }
 
 /// Times one TLC run, keeping its filtered output in results/tlc/<tag>.log, as
@@ -889,5 +1088,26 @@ mod tests {
             oracle_slug("specifications/ewd840/EWD840_anim.cfg"),
             "ewd840_ewd840_anim"
         );
+    }
+
+    #[test]
+    fn probe_helpers_parse_module_headers_counts_and_files() {
+        let src = "\\* comment\n---- MODULE MyProbe_1 ----\nEXTENDS Naturals\n====\n";
+        assert_eq!(extract_module_name(src).unwrap(), "MyProbe_1");
+        assert!(extract_module_name("VARIABLE x\n").is_err());
+
+        let out =
+            "Progress\n4 states generated, 3 distinct states found, 0 states left on queue.\n";
+        assert_eq!(parse_probe_counts(out), Some((4, 3)));
+        assert_eq!(parse_probe_counts("Error: parsing failed\n"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("inline.cfg");
+        fs::write(&path, "INIT Init\n").unwrap();
+        assert_eq!(
+            resolve_inline_or_file(&format!("@{}", path.display())).unwrap(),
+            "INIT Init\n"
+        );
+        assert_eq!(resolve_inline_or_file("INIT A\n").unwrap(), "INIT A\n");
     }
 }
