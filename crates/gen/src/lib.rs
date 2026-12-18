@@ -295,10 +295,6 @@ pub(crate) struct Args {
     /// and `ctx::Feedback::past_room`); set by `generate_rounds`
     #[arg(skip)]
     pub(crate) held_rooms: BTreeSet<String>,
-    /// Variables whose TypeOK mixed-length sequence universes normalize interval/listed
-    /// domains to tuple form after `Init`/`Next` stored tuple values into them
-    #[arg(skip)]
-    pub(crate) tuple_seq_vars: BTreeSet<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
     /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`; with

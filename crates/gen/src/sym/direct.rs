@@ -45,6 +45,9 @@ pub(crate) fn orbit(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
                     V::u32(unknown),
                 )?)
             })?;
+            // `plan.comparison_fault` is `EvalError` only when `layout.vars.len() == 1 &&
+            // group.len() == 1`, and `UnknownError` otherwise so multi-variable states defer
+            // to the interpreter
             b.guard(comparable, |b| {
                 b.ret(V::u32(plan.comparison_fault.to_base_code()))
             })?;

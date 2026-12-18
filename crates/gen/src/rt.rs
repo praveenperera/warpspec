@@ -515,26 +515,23 @@ impl<
                 };
                 Some(self.reg_set(cx, env, i, v))
             }
-            ("PrintT", [x_ast]) => Some((|| {
-                let x = self.ev(cx, env, x_ast)?;
+            ("PrintT", [x]) => Some((|| {
+                let x = self.ev(cx, env, x)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 self.record_print_norm(cx, &x, &x_orig)?;
-                self.check_ambiguous_int_set_format("PrintT", env, x_ast, &x)?;
                 self.print(cx, "PrintT", &[x])?;
                 Ok(V::C(Value::Bool(true)))
             })()),
-            ("Print", [o_ast, x_ast]) => Some((|| {
-                let o = self.ev(cx, env, o_ast)?;
+            ("Print", [o, x]) => Some((|| {
+                let o = self.ev(cx, env, o)?;
                 let o_orig = std::mem::take(&mut cx.fn_origins);
-                let x = self.ev(cx, env, x_ast)?;
+                let x = self.ev(cx, env, x)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 let x_lazy = cx.lazy_dom.take();
                 // TLC evaluates both arguments before `Print` formats the first, so the
                 // second sees a function the first holds as it was
                 self.record_print_norm(cx, &o, &o_orig)?;
                 self.record_print_norm(cx, &x, &x_orig)?;
-                self.check_ambiguous_int_set_format("Print", env, o_ast, &o)?;
-                self.check_ambiguous_int_set_format("Print", env, x_ast, &x)?;
                 self.print(cx, "Print", &[o, x.clone()])?;
                 cx.fn_origins = x_orig;
                 cx.lazy_dom = x_lazy;

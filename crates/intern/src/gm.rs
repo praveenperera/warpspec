@@ -961,9 +961,10 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
             for &v in &images {
                 match a.rt_cmp(img, v) {
                     Ok(_) => {}
-                    // a two-element orbit compares its only pair in every visit order, so a
-                    // proven TLC clash always faults; larger orbits may skip a clashing pair
-                    // when a smaller image is visited first
+                    // a two-element orbit compares its only pair in every visit order when
+                    // this handle is the sole state variable; callers with other state
+                    // variables map `(false, true)` to `UnknownError` since another variable
+                    // may break the tie first in TLC's variable order
                     Err(RtError::Tlc(_)) if perms.len() == 1 => return (false, true),
                     Err(e) => {
                         a.note(&e);

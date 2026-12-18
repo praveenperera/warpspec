@@ -1812,6 +1812,22 @@ impl<'p> Machine<'p> {
             }
             ExprKind::Field(r, a) => {
                 let a = self.prog.atom(*a);
+                if let Some(key) = self.direct_tlc_get_key(r, env) {
+                    let direct = match key {
+                        "config" => Some(self.config_field(a.as_str())),
+                        "stats" if self.context().finalizer_slots().is_some() => {
+                            Some(self.stats_field(a.as_str()))
+                        }
+                        "spec" => Some(self.spec_field(a.as_str())),
+                        _ => None,
+                    };
+                    if let Some(res) = direct {
+                        if let Effects::Deferred(at) = self.effects.get() {
+                            return Err(Fault::unsupported(format!("TlcGet in {}", at.site())));
+                        }
+                        return res;
+                    }
+                }
                 let rv = match &r.kind {
                     // one field of a record the Java builds, whose order it then never shows
                     ExprKind::Builtin(BuiltinId::Java(op), args)
@@ -1819,24 +1835,6 @@ impl<'p> Machine<'p> {
                             && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
                     {
                         self.java_gated(*op, args, env, cx, crate::java::Taken::OneField)?
-                    }
-                    // one field of the run's settings, some of which only TLC knows
-                    ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "config")) =>
-                    {
-                        return self.config_field(a.as_str());
-                    }
-                    // one total of the finished search a finalizer (ALIAS or POSTCONDITION) reads,
-                    // where the record's other fields (its duration) are not TLC's to reproduce
-                    ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "stats"))
-                        && self.context().finalizer_slots().is_some() =>
-                    {
-                        return self.stats_field(a.as_str());
-                    }
-                    // one field of TLCGet("spec"), so known fields evaluate even when another
-                    // field (such as split actions or coverage counts) is not modeled
-                    ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [arg] if matches!(self.prog.literal_value(arg), Some(Value::Str(s)) if s.as_str() == "spec")) =>
-                    {
-                        return self.spec_field(a.as_str());
                     }
                     _ => self.eval(r, env, cx)?,
                 };
@@ -2901,6 +2899,46 @@ impl<'p> Machine<'p> {
             }
             _ => self.eval_node(e, env, cx).map(Callable::Val),
         }
+    }
+
+    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through nullary `LET`,
+    /// thunk, or argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
+    /// fields without materializing unmodeled fields like wall-clock duration
+    fn direct_tlc_get_key(&self, mut e: &'p Expr, env: &Env<'p>) -> Option<&'static str> {
+        let mut cur = env.clone();
+        for _ in 0..8 {
+            match &e.kind {
+                ExprKind::Builtin(BuiltinId::TlcGet, args) => {
+                    if let [arg] = args.as_slice()
+                        && let Some(Value::Str(s)) = self.prog.literal_value(arg)
+                    {
+                        return match s.as_str() {
+                            "config" => Some("config"),
+                            "stats" => Some("stats"),
+                            "spec" => Some("spec"),
+                            _ => None,
+                        };
+                    }
+                    return None;
+                }
+                ExprKind::Local(s) => {
+                    let (b, frame) = lookup(&cur, *s);
+                    match b {
+                        Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
+                            e = x;
+                            cur = tenv.clone();
+                        }
+                        Binding::Let(d, _, _) if d.params.is_empty() => {
+                            e = &d.body;
+                            cur = Some(frame.clone());
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn early_domain(&self, body: &Expr, sets: &[Value]) -> Option<EarlyDomain<'_>> {

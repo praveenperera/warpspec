@@ -297,10 +297,41 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     fn ast_has_record(ast: &Ast) -> bool {
-        matches!(ast, Ast::Record(_) | Ast::RecordSet(_))
-            || warpspec_syntax::lower::children(ast)
+        match ast {
+            Ast::Record(_) | Ast::RecordSet(_) | Ast::Field(..) => true,
+            Ast::Ident(name) | Ast::Apply(name, _)
+                if matches!(
+                    name.rsplit('!').next().unwrap_or(name),
+                    "TLCGet"
+                        | "CounterExample"
+                        | "ToTrace"
+                        | "JsonDeserialize"
+                        | "ndJsonDeserialize"
+                        | "CSVRead"
+                        | "CSVRecords"
+                        | "IOExec"
+                        | "IOExecTemplate"
+                        | "IOEnv"
+                        | "SVGElem"
+                        | "Text"
+                        | "Line"
+                        | "Rect"
+                        | "Circle"
+                        | "Group"
+                        | "Image"
+                        | "PointOnLine"
+                        | "Eval"
+                ) =>
+            {
+                true
+            }
+            Ast::Let(defs, body) => {
+                defs.iter().any(|d| Self::ast_has_record(&d.body)) || Self::ast_has_record(body)
+            }
+            _ => warpspec_syntax::lower::children(ast)
                 .into_iter()
-                .any(Self::ast_has_record)
+                .any(Self::ast_has_record),
+        }
     }
 
     pub(super) fn spec_has_records(&self) -> bool {
@@ -1106,10 +1137,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Lazy::Any => LazySet::Any,
                 Lazy::Seq(x) => LazySet::Seq(b(x)?),
                 Lazy::Subset(x) => LazySet::Subset(b(x)?),
-                Lazy::FunSet(d, r) => {
-                    let d = self.materialize_small_interval(d.clone());
-                    LazySet::FuncSet(b(&d)?, b(r)?)
-                }
+                Lazy::FunSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
                 Lazy::Product(xs) => {
                     LazySet::Product(xs.iter().map(|x| self.lazy_set(x)).collect::<R<_>>()?)
                 }

@@ -118,20 +118,21 @@ ASSUME CSVWrite("%1$s", <<({1,"a"} :> 0)>>, "out.csv")"#,
 ASSUME IOEnvExec([K |-> {1,"a"}], <<"touch", "ran">>).exitValue = 0"#,
             10,
         ),
-        // a function key retains its original field order through deep normalization
+        // a function key retains its original field order through deep normalization;
+        // the interpreter preserves TLC's written record order and writes TLC's exact line
         (
             "CSV, TLC",
             r#"Init == x = 1
 ASSUME [aa_first |-> 0] = [aa_first |-> 0]
 ASSUME CSVWrite("%1$s", <<([zz_second |-> 1, aa_first |-> 2] :> 0)>>, "out.csv")"#,
-            1,
+            0,
         ),
         (
             "CSV, TLC",
             r#"Init == x = 1
 ASSUME [aa_first |-> 0] = [aa_first |-> 0]
 ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FALSE, "out.csv")"#,
-            1,
+            0,
         ),
     ];
     for (modules, body, expected) in cases {
@@ -151,21 +152,30 @@ ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FAL
                 expected
             };
             assert_eq!(out.status.code(), Some(code), "{backend} {body}: {report}");
-            if code == 1 {
-                assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-            } else {
+            if code == 0 {
                 assert_eq!(
-                    report["error"]["kind"],
-                    if code == 75 {
-                        "init_evaluation"
-                    } else {
-                        "assumption"
-                    },
-                    "{report}"
+                    std::fs::read_to_string(d.path().join("out.csv")).unwrap(),
+                    "([zz_second |-> 1, aa_first |-> 2] :> 0)\n",
+                    "{backend} {body}: {report}"
                 );
-            }
-            for path in ["out.csv", "ran"] {
-                assert!(!d.path().join(path).exists(), "{backend} {body}: {path}");
+                assert!(!d.path().join("ran").exists(), "{backend} {body}: ran");
+            } else {
+                if code == 1 {
+                    assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+                } else {
+                    assert_eq!(
+                        report["error"]["kind"],
+                        if code == 75 {
+                            "init_evaluation"
+                        } else {
+                            "assumption"
+                        },
+                        "{report}"
+                    );
+                }
+                for path in ["out.csv", "ran"] {
+                    assert!(!d.path().join(path).exists(), "{backend} {body}: {path}");
+                }
             }
         }
     }
@@ -277,17 +287,17 @@ enum Interp {
 /// The fixtures of the generator's Java operators, each with TLC's exit code and what the
 /// interpreter gives
 const FIXTURES: &[(&str, &str, i32, Interp)] = &[
-    // Randomization draws at startup (cached as constant definitions, matching TLC)
-    ("tests/specs", "CommunityIO", 0, Interp::Exits(0)),
-    ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
-    ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
-    // attributes from @@, which TLC lists with the left side's first
+    // CSVRead of multiple rows whose columns are out of TLC's name order shares one mutable
+    // names array in TLC's Java, so normalizing one row swaps the other rows' fields
     (
         "tests/specs",
-        "CommunityIOEdges",
+        "CommunityIO",
         0,
-        Interp::Refuses("this spec has @@"),
+        Interp::Refuses("CSVRead of 3 lines whose columns are not in TLC's order of their names"),
     ),
+    ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
+    ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
+    ("tests/specs", "CommunityIOEdges", 0, Interp::Exits(0)),
     (
         "tests/specs/review",
         "AnyPrints",

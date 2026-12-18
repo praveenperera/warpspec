@@ -634,6 +634,9 @@ impl Value {
     /// mathematical equality ignores
     pub fn same_runtime_identity(&self, other: &Value) -> bool {
         if self.runtime_class() != other.runtime_class()
+            // `normalization()`, `insertion_order()` and `sort_fault()` cover TLC's `isNorm`
+            // and entry order; `DomainOrder::Unchecked` vs `Normalized` is internal provenance
+            // that behaves identically in `LookupStrategy::of`
             || self.fcn_spec().map(|s| s.kind) != other.fcn_spec().map(|s| s.kind)
             || self.domain_form() != other.domain_form()
             || self.normalization() != other.normalization()

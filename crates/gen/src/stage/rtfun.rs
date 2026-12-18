@@ -261,9 +261,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(acc)
     }
 
-    /// A function over a runtime domain as the function on the constant domain `keys` it must
-    /// have to be stored there; another domain cannot be encoded and stops the run
-    pub(super) fn rtfun_on(&self, cx: &mut Cx, f: &V, keys: &[Value], like: &V) -> R<V> {
+    /// A function over a runtime domain as the record (`is_rec`) or function on the constant
+    /// domain `keys` it must have to be stored there; another domain cannot be encoded and stops
+    /// the run
+    pub(super) fn rtfun_on(&self, cx: &mut Cx, f: &V, keys: &[Value], is_rec: bool) -> R<V> {
         let V::RtFun(fun) = f else { unreachable!() };
         let (dom, _) = fun.listed()?;
         let same = self.eq(cx, dom, &V::C(self.order.tracker.stage_set(keys.to_vec())))?;
@@ -280,12 +281,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::B(c) => {
                     Self::under(cx, c, true, |cx| self.rtfun_apply(cx, f, &V::C(k.clone())))?
                 }
-                V::C(Value::Bool(false)) => return Ok(like.clone()),
+                V::C(Value::Bool(false)) => {
+                    return Ok(if is_rec {
+                        V::Rec(vec![])
+                    } else {
+                        V::fun(vec![])
+                    });
+                }
                 _ => self.rtfun_apply(cx, f, &V::C(k.clone()))?,
             };
             g.push((k.clone(), v));
         }
-        regraph(&self.order, like, g)
+        if is_rec {
+            Ok(norm(
+                &self.order,
+                V::Rec(
+                    g.into_iter()
+                        .map(|(k, v)| {
+                            let Value::Str(n) = k else {
+                                unreachable!("record keys are strings")
+                            };
+                            (n.to_string(), v)
+                        })
+                        .collect(),
+                ),
+            ))
+        } else {
+            Ok(norm(&self.order, V::fun(g)))
+        }
     }
 
     /// `f \in S` for a function over a runtime domain: a function set by its domain and

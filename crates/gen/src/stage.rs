@@ -6598,34 +6598,6 @@ fn has_contiguous_int_set(c: &Value) -> bool {
     }
 }
 
-/// Whether a runtime value of type `t` may hold a nonempty contiguous integer set whose
-/// TLC display form (`a..b` vs `{a, ..., b}`) legacy staging does not track
-fn ty_may_hold_contiguous_int_set(t: &Ty) -> bool {
-    match t {
-        Ty::Int { .. } | Ty::Bool => false,
-        Ty::Enum(u) => u.list.iter().any(has_contiguous_int_set),
-        Ty::Rec(fs) => fs.iter().any(|(_, t)| ty_may_hold_contiguous_int_set(t)),
-        Ty::Fun(kv) => kv
-            .iter()
-            .any(|(k, t)| has_contiguous_int_set(k) || ty_may_hold_contiguous_int_set(t)),
-        Ty::Set(u) => u
-            .list
-            .iter()
-            .any(|m| matches!(m, Value::Int(_)) || has_contiguous_int_set(m)),
-        Ty::Sparse { .. } | Ty::Dyn => true,
-        Ty::Seq { elem, .. } => ty_may_hold_contiguous_int_set(elem),
-        Ty::Var { shapes, fields } => {
-            shapes.list.iter().any(has_contiguous_int_set)
-                || fields
-                    .iter()
-                    .any(|(_, t)| ty_may_hold_contiguous_int_set(t))
-        }
-        Ty::Map { keys, val } => {
-            keys.list.iter().any(has_contiguous_int_set) || ty_may_hold_contiguous_int_set(val)
-        }
-    }
-}
-
 /// Pairs of two classes of values whose signatures leave it to their values whether TLC
 /// stops are checked one by one up to this many
 const PAIRWISE: usize = 1 << 16;
@@ -11018,7 +10990,31 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn const_cv(&self, v: &V) -> Option<Value> {
         match v {
             V::C(c) => Some(c.clone()),
-            V::Map { keys, repr, .. } if keys.is_empty() => repr.empty_value(),
+            V::Map {
+                keys,
+                dom,
+                vals,
+                repr,
+            } => {
+                if keys.is_empty() {
+                    return repr.empty_value();
+                }
+                let dom_form = repr.member_domain().ok()?;
+                let mut entries = Vec::new();
+                for (w, (word, _)) in dom.iter().enumerate() {
+                    let mask = word.constant_word()?;
+                    for i in 0..64.min(keys.len().saturating_sub(64 * w)) {
+                        if (mask >> i) & 1 != 0 {
+                            let idx = 64 * w + i;
+                            entries.push((keys.list[idx].clone(), self.const_cv(&vals[idx])?));
+                        }
+                    }
+                }
+                if entries.is_empty() {
+                    return repr.empty_value();
+                }
+                self.order.tracker.function_member(entries, dom_form).ok()
+            }
             V::Rec(fs) => self
                 .order
                 .try_record(
@@ -15639,17 +15635,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if matches!(v, V::RtFun(..))
             && let Ty::Rec(_) | Ty::Fun(_) = t
         {
-            let (keys, like): (Vec<Value>, V) = match t {
+            let (keys, is_rec): (Vec<Value>, bool) = match t {
                 Ty::Rec(fs) => (
                     fs.iter()
                         .map(|(n, _)| self.order.string(n.clone()))
                         .collect(),
-                    V::Rec(vec![]),
+                    true,
                 ),
-                Ty::Fun(kv) => (kv.iter().map(|(k, _)| k.clone()).collect(), V::fun(vec![])),
+                Ty::Fun(kv) => (kv.iter().map(|(k, _)| k.clone()).collect(), false),
                 _ => unreachable!(),
             };
-            let g = self.rtfun_on(cx, v, &keys, &like)?;
+            let g = self.rtfun_on(cx, v, &keys, is_rec)?;
             return self.encode(cx, t, &g);
         }
         // a value that is no function, such as `NULL` or the model value a variant record
@@ -18420,12 +18416,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let on;
                 let v = if matches!(v, V::RtFun(..)) {
                     let keys: Vec<Value> = kl.iter().map(|(k, _)| k.clone()).collect();
-                    let like = if matches!(lay, Lay::Rec(_)) {
-                        V::Rec(vec![])
-                    } else {
-                        V::fun(vec![])
-                    };
-                    on = self.rtfun_on(cx, v, &keys, &like)?;
+                    let is_rec = matches!(lay, Lay::Rec(_));
+                    on = self.rtfun_on(cx, v, &keys, is_rec)?;
                     &on
                 } else {
                     v
@@ -22576,10 +22568,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     return Ok(V::C(self.order.string(s)));
                 }
-                self.check_ambiguous_int_set_format("ToString", env, &args[0], &v)?;
                 return match v {
-                    V::C(c) => self
-                        .with_effects(|b| {
+                    V::C(c) => {
+                        let top_listed = matches!(&args[0], Ast::SetEnum(_))
+                            || matches!(&args[0], Ast::Apply(op, _) if op.strip_prefix(STANDARD).unwrap_or(op) == "TLCEval");
+                        let ambiguous = match &c {
+                            Value::Set(xs) if top_listed => xs.iter().any(has_contiguous_int_set),
+                            _ => has_contiguous_int_set(&c),
+                        };
+                        if ambiguous {
+                            return Err(
+                                "ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                    .into(),
+                            );
+                        }
+                        self.with_effects(|b| {
                             b.tlc(
                                 "ToString",
                                 std::slice::from_ref(&c),
@@ -22596,7 +22599,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             })
                         })
                         .expect("ToString is a TLC builtin")
-                        .map(V::C),
+                        .map(V::C)
+                    }
                     x if let Some(vals) = self.ty_of(&x).as_ref().and_then(Self::values_of) => {
                         if vals.iter().any(has_contiguous_int_set) {
                             return Err(
@@ -22630,7 +22634,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let v = self.ev(cx, env, &args[0])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
                 self.record_print_norm(cx, &v, &v_orig)?;
-                self.check_ambiguous_int_set_format("PrintT", env, &args[0], &v)?;
                 if cx.always_raises().is_some() {
                     return Ok(V::C(Value::Bool(true)));
                 }
@@ -22654,8 +22657,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let v_lazy = cx.lazy_dom.take();
                 self.record_print_norm(cx, &out, &out_orig)?;
                 self.record_print_norm(cx, &v, &v_orig)?;
-                self.check_ambiguous_int_set_format("Print", env, &args[0], &out)?;
-                self.check_ambiguous_int_set_format("Print", env, &args[1], &v)?;
                 if cx.always_raises().is_some() {
                     cx.fn_origins = v_orig;
                     cx.lazy_dom = v_lazy;
@@ -27459,222 +27460,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
-    /// Whether `op` names an unshadowed standard or TLC builtin in `env`
-    fn is_unshadowed_builtin(&self, env: &Env<'a>, op: &str) -> bool {
-        op.starts_with(STANDARD)
-            || (lookup_frame(env, op).is_none()
-                && !self.defs.contains_key(op)
-                && !self.consts.contains_key(op))
-    }
-
-    /// Refuses formatting or printing a contiguous integer set whose TLC representation
-    /// (`a..b` vs `{a, ..., b}`) legacy staging no longer distinguishes
-    pub(crate) fn check_ambiguous_int_set_format(
-        &self,
-        op: &str,
-        env: &Env<'a>,
-        ast: &'a Ast,
-        v: &V,
-    ) -> R<()> {
-        if !self.ast_may_hold_interval(env, ast, 8) {
-            return Ok(());
-        }
-        let top_listed = matches!(ast, Ast::SetEnum(_))
-            || matches!(
-                ast,
-                Ast::Apply(name, _)
-                    if self.is_unshadowed_builtin(env, name)
-                        && name.strip_prefix(STANDARD).unwrap_or(name) == "TLCEval"
-            );
-        if self.value_has_ambiguous_int_set(v, top_listed) {
-            return Err(format!(
-                "{op} of an integer set, which TLC prints as a..b or {{a, ..., b}} depending on how it was built"
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    /// Whether `ast` can evaluate to a value containing a TLC `IntervalValue` (at top level
-    /// or nested inside a compound value), conservatively returning `true` when unknown
-    fn ast_may_hold_interval(&self, env: &Env<'a>, ast: &'a Ast, depth: u8) -> bool {
-        if depth == 0 {
-            return true;
-        }
-        match ast {
-            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Not(_) | Ast::Neg(_) => false,
-            Ast::Label(e) => self.ast_may_hold_interval(env, e, depth - 1),
-            Ast::SetEnum(xs) | Ast::Tuple(xs) => xs
-                .iter()
-                .any(|x| self.ast_may_hold_interval(env, x, depth - 1)),
-            Ast::Record(fs) => fs
-                .iter()
-                .any(|(_, x)| self.ast_may_hold_interval(env, x, depth - 1)),
-            Ast::Prefix("SUBSET", s) => self.ast_elem_may_hold_interval(env, s, depth - 1),
-            Ast::Bin(
-                "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | "<=" | ">" | ">=" | "=" | "#"
-                | "\\in" | "\\notin" | "\\subseteq" | "=>" | "<=>",
-                _,
-                _,
-            ) => false,
-            Ast::Intrinsic(Intrinsic::JavaOverride, args) => match args.first() {
-                Some(Ast::Str(id))
-                    if matches!(
-                        id.as_str(),
-                        "Randomization!RandomSetOfSubsets"
-                            | "Randomization!RandomSubset"
-                            | "Randomization!RandomSetOfSubsetsSet"
-                            | "Randomization!RandomSubsetSet"
-                    ) =>
-                {
-                    args.last()
-                        .is_none_or(|s| self.ast_elem_may_hold_interval(env, s, depth - 1))
-                }
-                _ => true,
-            },
-            Ast::Apply(op, args) => {
-                if let Some(Bind::Op(ps, _, body, def_env)) = self.op_named(env, op) {
-                    if ps.len() == args.len()
-                        && let Ast::Intrinsic(Intrinsic::JavaOverride, iargs) = body
-                        && let Some(Ast::Str(id)) = iargs.first()
-                        && matches!(
-                            id.as_str(),
-                            "Randomization!RandomSetOfSubsets"
-                                | "Randomization!RandomSubset"
-                                | "Randomization!RandomSetOfSubsetsSet"
-                                | "Randomization!RandomSubsetSet"
-                        )
-                    {
-                        return match iargs.last() {
-                            Some(Ast::Ident(param)) => {
-                                ps.iter().position(|p| p == param).is_none_or(|i| {
-                                    self.ast_elem_may_hold_interval(env, &args[i], depth - 1)
-                                })
-                            }
-                            Some(last) => {
-                                self.ast_elem_may_hold_interval(&def_env, last, depth - 1)
-                            }
-                            None => true,
-                        };
-                    }
-                    return true;
-                }
-                if !self.is_unshadowed_builtin(env, op) {
-                    return true;
-                }
-                let bare = op.strip_prefix(STANDARD).unwrap_or(op);
-                match bare {
-                    "RandomElement"
-                    | "RandomSetOfSubsets"
-                    | "RandomSubset"
-                    | "RandomSetOfSubsetsSet"
-                    | "RandomSubsetSet" => args
-                        .last()
-                        .is_none_or(|s| self.ast_elem_may_hold_interval(env, s, depth - 1)),
-                    "TLCEval" => args
-                        .first()
-                        .is_none_or(|s| self.ast_elem_may_hold_interval(env, s, depth - 1)),
-                    "TLCGet" => !matches!(
-                        args.as_slice(),
-                        [Ast::Str(k)]
-                            if matches!(
-                                k.as_str(),
-                                "generated"
-                                    | "distinct"
-                                    | "level"
-                                    | "diameter"
-                                    | "duration"
-                                    | "queue"
-                                    | "stats"
-                                    | "config"
-                            )
-                    ),
-                    _ => true,
-                }
-            }
-            Ast::Ident(name) => match self.nullary_body(env, name) {
-                Some((body, scope)) => self.ast_may_hold_interval(&scope, body, depth - 1),
-                None => true,
-            },
-            _ => true,
-        }
-    }
-
-    /// Whether any member of the set expression `ast` can evaluate to a value containing a
-    /// TLC `IntervalValue`
-    fn ast_elem_may_hold_interval(&self, env: &Env<'a>, ast: &'a Ast, depth: u8) -> bool {
-        if depth == 0 {
-            return true;
-        }
-        match ast {
-            Ast::Label(e) => self.ast_elem_may_hold_interval(env, e, depth - 1),
-            Ast::Bin("..", _, _) => false,
-            Ast::Ident(name)
-                if matches!(
-                    name.strip_prefix(STANDARD).unwrap_or(name),
-                    "Nat" | "Int" | "BOOLEAN" | "STRING"
-                ) =>
-            {
-                false
-            }
-            Ast::SetEnum(xs) => xs
-                .iter()
-                .any(|x| self.ast_may_hold_interval(env, x, depth - 1)),
-            Ast::Ident(name) => match self.nullary_body(env, name) {
-                Some((body, scope)) => self.ast_elem_may_hold_interval(&scope, body, depth - 1),
-                None => true,
-            },
-            _ => true,
-        }
-    }
-
-    fn value_has_ambiguous_int_set(&self, v: &V, top_listed: bool) -> bool {
-        match v {
-            V::C(c) => match c {
-                Value::Set(xs) if top_listed => xs.iter().any(has_contiguous_int_set),
-                _ => has_contiguous_int_set(c),
-            },
-            V::E(u, _) => u.list.iter().any(has_contiguous_int_set),
-            V::Tup(xs) => xs
-                .iter()
-                .any(|x| self.value_has_ambiguous_int_set(x, false)),
-            V::Rec(fs) => fs
-                .iter()
-                .any(|(_, x)| self.value_has_ambiguous_int_set(x, false)),
-            V::Fun(kv) => kv.iter().any(|(k, x)| {
-                has_contiguous_int_set(k) || self.value_has_ambiguous_int_set(x, false)
-            }),
-            V::Var(u, _, fs) => {
-                u.list.iter().any(has_contiguous_int_set)
-                    || fs
-                        .iter()
-                        .any(|(_, x)| self.value_has_ambiguous_int_set(x, false))
-            }
-            V::Seq(t, _, _) => ty_may_hold_contiguous_int_set(t),
-            V::Set(u, _) => {
-                let nested = u.list.iter().any(has_contiguous_int_set);
-                if top_listed {
-                    nested
-                } else {
-                    nested || u.list.iter().any(|m| matches!(m, Value::Int(_)))
-                }
-            }
-            V::Elems(xs) => xs.iter().any(|x| {
-                let may_be_int = match x {
-                    V::I(_) | V::C(Value::Int(_)) => true,
-                    V::E(u, _) | V::Var(u, _, _) => {
-                        u.list.iter().any(|m| matches!(m, Value::Int(_)))
-                    }
-                    _ => false,
-                };
-                (!top_listed && may_be_int) || self.value_has_ambiguous_int_set(x, false)
-            }),
-            V::X(_) => true,
-            V::I(_) | V::B(_) => false,
-            V::Sparse(..) | V::RtFun(..) | V::Map { .. } | V::H(_) => false,
-        }
-    }
-
     /// Materializes a small `Lazy::Interval` returned by `Value::domain` into a listed set,
     /// leaving intervals past `-maxSetSize` described so staging's interval-set paths see only
     /// oversized intervals
@@ -29094,10 +28879,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let Some(hi) = lo.checked_add((xs.len() - 1) as i64) else {
                 return d;
             };
-            self.order.tracker.describe(Lazy::Interval(*lo, hi))
-        } else {
-            d
+            return self.order.tracker.describe(Lazy::Interval(*lo, hi));
         }
+        d
     }
 
     /// The `ev_node` arm for `Ast::Unchanged`, kept out of it so its locals take no

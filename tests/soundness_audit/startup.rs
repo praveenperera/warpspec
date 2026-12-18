@@ -703,7 +703,13 @@ Next == x' = x
             v["prints"],
             serde_json::json!([
                 r#""[name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]]""#,
-                r#"[location |-> [beginColumn |-> 0, endColumn |-> 0, beginLine |-> 0, endLine |-> 0, module |-> "--TLA+ BUILTINS--"], name |-> "UnnamedAction"]"#,
+                "[ location |->",
+                "      [ beginColumn |-> 0,",
+                "        endColumn |-> 0,",
+                "        beginLine |-> 0,",
+                "        endLine |-> 0,",
+                "        module |-> \"--TLA+ BUILTINS--\" ],",
+                "  name |-> \"UnnamedAction\" ]",
             ]),
             "{b}: {v}"
         );

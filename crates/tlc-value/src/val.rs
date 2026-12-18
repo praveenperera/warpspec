@@ -2867,20 +2867,24 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             (Lazy::Nat, Lazy::Int) | (Lazy::Int, Lazy::Nat) => Ok(false),
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
-            (Lazy::Any, Lazy::Any) => Err(Fault::module(format!(
-                "Attempted to compare {a} with the value\n{}",
-                crate::formats::ppr(&b.to_tla_string(budget)?)
-            ))),
             _ => Err(unlisted_eq(a, b)),
         },
-        (Value::Set(_), Value::Lazy(y)) | (Value::Lazy(y), Value::Set(_))
-            if matches!(
-                &**y,
-                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
-            ) =>
+        (Value::Set(_), Value::Lazy(y))
+            if matches!(&**y, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)) =>
         {
             Err(Fault::eval(format!(
-                "Attempted to check equality of {a} with {b}"
+                "Attempted to check equality of the set {} with the value:\n{}",
+                crate::formats::ppr(&a.to_tla_string(budget)?),
+                crate::formats::ppr(&b.to_tla_string(budget)?)
+            )))
+        }
+        (Value::Lazy(x), Value::Set(_))
+            if matches!(&**x, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)) =>
+        {
+            Err(Fault::eval(format!(
+                "Attempted to compare overridden value {} with non-overridden value:\n{}",
+                crate::formats::ppr(&a.to_tla_string(budget)?),
+                crate::formats::ppr(&b.to_tla_string(budget)?)
             )))
         }
         _ if cannot_list => Err(unlisted_eq(a, b)),
@@ -6423,5 +6427,30 @@ mod tests {
         let cup_cmp_left = Value::Lazy(LazySet::new(Lazy::cup(single.clone(), prod)));
         assert_eq!(cmp(&cup_cmp_left, &single, B).unwrap(), Ordering::Equal);
         assert!(is_listed(&cup_cmp_left));
+    }
+
+    #[test]
+    fn enumerated_vs_unlisted_set_eq_errors_match_tlc_wording() {
+        let empty = Value::set(vec![], B, false).unwrap();
+        let one = Value::set(vec![Value::Int(1)], B, false).unwrap();
+        let nat = Value::Lazy(LazySet::new(Lazy::Nat));
+        let seq_one = Value::Lazy(LazySet::new(Lazy::Seq(one.clone())));
+
+        assert_eq!(
+            eq(&empty, &nat, B).unwrap_err().message(),
+            "Attempted to check equality of the set {} with the value:\nNat"
+        );
+        assert_eq!(
+            eq(&nat, &one, B).unwrap_err().message(),
+            "Attempted to compare overridden value Nat with non-overridden value:\n{1}"
+        );
+        assert_eq!(
+            eq(&empty, &seq_one, B).unwrap_err().message(),
+            "Attempted to check equality of the set {} with the value:\nSeq({1})"
+        );
+        assert_eq!(
+            eq(&seq_one, &empty, B).unwrap_err().message(),
+            "Attempted to compare overridden value Seq({1}) with non-overridden value:\n{}"
+        );
     }
 }

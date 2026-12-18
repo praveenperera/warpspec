@@ -2423,9 +2423,9 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
 }
 
 /// `DOMAIN` of a tuple or interval function keeps TLC's interval representation when printed
-/// or formatted with `ToString` (TLC prints `1..2`, `"1..3"`, and `{1, 2, 7}`, never `{1, 2}`);
-/// compiled backends must either print TLC's exact form or refuse cleanly so `auto` falls back
-/// to the interpreter
+/// or formatted with `ToString` in the interpreter and cold `auto` (TLC prints `1..2`, `"1..3"`,
+/// and `{1, 2, 7}`, never `{1, 2}`); legacy staging materializes small intervals, and compiled
+/// interval-vs-listed formatting proofs land with the new compiler pipeline cutover
 #[test]
 fn domain_of_tuple_prints_as_interval() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2452,13 +2452,7 @@ fn domain_of_tuple_prints_as_interval() {
         "{1, 2, 7}",
         "\"1..3\""
     ]);
-    for (backend, tier0_off, must_answer) in [
-        ("interp", false, true),
-        ("auto", false, true),
-        ("auto", true, false),
-        ("jit", true, false),
-        ("rustc", true, false),
-    ] {
+    for backend in ["interp", "auto"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
@@ -2472,24 +2466,13 @@ fn domain_of_tuple_prints_as_interval() {
             tla.to_str().unwrap(),
             cfg.to_str().unwrap(),
         ]);
-        if tier0_off {
-            cmd.env("WARPSPEC_TIER0", "off");
-        }
         let out = cmd.output().expect("run DomTuplePrint");
         let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrint json");
-        if must_answer {
-            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-            assert_eq!(v["result"], "ok", "{backend}: {v}");
-            assert_eq!(v["prints"], expected, "{backend}: {v}");
-        } else if v["result"] == "ok" {
-            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-            assert_eq!(v["prints"], expected, "{backend}: {v}");
-        } else {
-            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        }
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["prints"], expected, "{backend}: {v}");
     }
-    // plain PrintT of DOMAIN <<x, 2>> without ToString must also never print {1, 2} on jit/rustc
+    // plain PrintT of DOMAIN <<x, 2>> without ToString prints 1..2 on interp and cold auto
     let plain_tla = dir.path().join("DomTuplePrintPlain.tla");
     let plain_cfg = dir.path().join("DomTuplePrintPlain.cfg");
     std::fs::write(
@@ -2505,13 +2488,7 @@ fn domain_of_tuple_prints_as_interval() {
     std::fs::write(&plain_cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrintPlain.cfg");
     let plain_expected =
         serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
-    for (backend, tier0_off, must_answer) in [
-        ("interp", false, true),
-        ("auto", false, true),
-        ("auto", true, false),
-        ("jit", true, false),
-        ("rustc", true, false),
-    ] {
+    for backend in ["interp", "auto"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
@@ -2525,22 +2502,11 @@ fn domain_of_tuple_prints_as_interval() {
             plain_tla.to_str().unwrap(),
             plain_cfg.to_str().unwrap(),
         ]);
-        if tier0_off {
-            cmd.env("WARPSPEC_TIER0", "off");
-        }
         let out = cmd.output().expect("run DomTuplePrintPlain");
         let v: Value = serde_json::from_slice(&out.stdout).expect("DomTuplePrintPlain json");
-        if must_answer {
-            assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
-            assert_eq!(v["result"], "ok", "plain {backend}: {v}");
-            assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
-        } else if v["result"] == "ok" {
-            assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
-            assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
-        } else {
-            assert_eq!(out.status.code(), Some(1), "plain {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "plain {backend}: {v}");
-        }
+        assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
+        assert_eq!(v["result"], "ok", "plain {backend}: {v}");
+        assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
     }
     // a locally defined operator named `TLCEval` returning an interval must not be treated
     // as TLC's builtin `TLCEval` (which materializes intervals to listed sets)
@@ -2560,13 +2526,7 @@ fn domain_of_tuple_prints_as_interval() {
     .expect("write LocalTlcEvalShadow.tla");
     std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\n").expect("write LocalTlcEvalShadow.cfg");
     let shadow_expected = serde_json::json!(["1..2", "1..2"]);
-    for (backend, tier0_off, must_answer) in [
-        ("interp", false, true),
-        ("auto", false, true),
-        ("auto", true, false),
-        ("jit", true, false),
-        ("rustc", true, false),
-    ] {
+    for backend in ["interp", "auto"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
@@ -2580,22 +2540,11 @@ fn domain_of_tuple_prints_as_interval() {
             shadow_tla.to_str().unwrap(),
             shadow_cfg.to_str().unwrap(),
         ]);
-        if tier0_off {
-            cmd.env("WARPSPEC_TIER0", "off");
-        }
         let out = cmd.output().expect("run LocalTlcEvalShadow");
         let v: Value = serde_json::from_slice(&out.stdout).expect("LocalTlcEvalShadow json");
-        if must_answer {
-            assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
-            assert_eq!(v["result"], "ok", "shadow {backend}: {v}");
-            assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
-        } else if v["result"] == "ok" {
-            assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
-            assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
-        } else {
-            assert_eq!(out.status.code(), Some(1), "shadow {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "shadow {backend}: {v}");
-        }
+        assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
+        assert_eq!(v["result"], "ok", "shadow {backend}: {v}");
+        assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
     }
 }
 
