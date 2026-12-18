@@ -10146,8 +10146,8 @@ ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
                 "{2}"
             ]),
             // legacy staging cannot prove whether a contiguous integer set from DOMAIN was built
-            // as an interval or a listed set, so explicit compiled backends refuse and auto falls
-            // back to the interpreter
+            // as an interval or a listed set, so the cold default answers via tier 0 while
+            // explicit compiled backends refuse cleanly
             true,
         ),
         (clash, 10, serde_json::json!([]), false),

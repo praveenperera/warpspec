@@ -6579,7 +6579,7 @@ fn classes<'c>(
 
 /// Whether `c` contains a nonempty contiguous integer `Value::Set`, which TLC prints as `a..b`
 /// or `{a, ..., b}` depending on whether it was built as an interval or a set literal
-pub(crate) fn has_contiguous_int_set(c: &Value) -> bool {
+fn has_contiguous_int_set(c: &Value) -> bool {
     match c {
         Value::Set(xs) => {
             let contiguous = !xs.is_empty()
@@ -6596,6 +6596,36 @@ pub(crate) fn has_contiguous_int_set(c: &Value) -> bool {
             .any(|(k, v)| has_contiguous_int_set(k) || has_contiguous_int_set(v)),
         _ => false,
     }
+}
+
+/// Builds the refusal fault when legacy staging cannot prove whether TLC prints an integer set
+/// as `a..b` or `{a, ..., b}`
+pub(crate) fn refuse_ambiguous_int_set_format(op: &str) -> crate::univ::Fault {
+    format!(
+        "{op} of an integer set, which TLC prints as a..b or {{a, ..., b}} depending on how it was built"
+    )
+    .into()
+}
+
+/// Refuses `c` when it contains a nonempty contiguous integer set without a source expression
+/// proving TLC's formatting form
+pub(crate) fn check_constant_int_set_format(c: &Value, op: &str) -> crate::univ::R<()> {
+    if has_contiguous_int_set(c) {
+        return Err(refuse_ambiguous_int_set_format(op));
+    }
+    Ok(())
+}
+
+/// Refuses a runtime bitset over universe `u` unless `top_listed` proves TLC builds it as a
+/// listed `SetEnumValue`
+pub(crate) fn check_runtime_int_set_format(
+    u: &crate::univ::Univ,
+    top_listed: bool,
+) -> crate::univ::R<()> {
+    if !top_listed && u.list.iter().any(|x| matches!(x, Value::Int(_))) {
+        return Err(refuse_ambiguous_int_set_format("Print"));
+    }
+    Ok(())
 }
 
 /// Whether `ast` is syntactically guaranteed to produce a listed `SetEnumValue` (never an
@@ -22580,12 +22610,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 return match v {
                     V::C(c) => {
-                        if self.ambiguous_int_set_for_format(env, &args[0], &c) {
-                            return Err(
-                                "ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                                    .into(),
-                            );
-                        }
+                        self.check_int_set_format(env, &args[0], &c, "ToString")?;
                         self.with_effects(|b| {
                             b.tlc(
                                 "ToString",
@@ -22644,12 +22669,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if self.read_builtins(|b| b.prints_here())
                     && let Some(v) = self.const_cv(&v)
                 {
-                    if self.ambiguous_int_set_for_format(env, &args[0], &v) {
-                        return Err(
-                            "PrintT of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                                .into(),
-                        );
-                    }
+                    self.check_int_set_format(env, &args[0], &v, "PrintT")?;
                     return self
                         .with_effects(|b| b.print_t(&v))
                         .ok_or(crate::univ::Fault::EffectRequired)?
@@ -22675,14 +22695,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let res = if self.read_builtins(|b| b.prints_here())
                     && let (Some(out), Some(vc)) = (self.const_cv(&out), self.const_cv(&v))
                 {
-                    if self.ambiguous_int_set_for_format(env, &args[0], &out)
-                        || self.ambiguous_int_set_for_format(env, &args[1], &vc)
-                    {
-                        return Err(
-                            "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                                .into(),
-                        );
-                    }
+                    self.check_int_set_format(env, &args[0], &out, "Print")?;
+                    self.check_int_set_format(env, &args[1], &vc, "Print")?;
                     V::C(
                         self.with_effects(|b| b.print2(&out, &vc))
                             .ok_or(crate::univ::Fault::EffectRequired)??,
@@ -31557,6 +31571,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Intrinsic(Intrinsic::JavaOverride, args)
                 if matches!(args.first(), Some(Ast::Str(s)) if s == "Randomization!RandomSetOfSubsets")
         )
+    }
+
+    /// Refuses `c` when formatting it for `op` depends on whether TLC built a contiguous integer
+    /// set as an interval or a listed set
+    pub(crate) fn check_int_set_format(
+        &self,
+        env: &Env<'a>,
+        ast: &'a Ast,
+        c: &Value,
+        op: &str,
+    ) -> R<()> {
+        if self.ambiguous_int_set_for_format(env, ast, c) {
+            return Err(refuse_ambiguous_int_set_format(op));
+        }
+        Ok(())
     }
 
     /// Whether formatting `c` from source `ast` in `env` is ambiguous in legacy staging because it

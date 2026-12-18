@@ -1040,3 +1040,34 @@ Prop == []<>(x = 5)
     assert_eq!(v["lasso_trace"]["cycle"][0]["vars"]["x"], 1);
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Stuttering");
 }
+
+/// TLC (2026.11.28, `-workers 1`): 3 states generated, 2 distinct states, depth 2, and
+/// `"init_probe"` printed once. Legacy TypeOK non-tuple sequence probing runs `Init`
+/// speculatively and must not leak or duplicate `Init` effects into the checked run
+#[test]
+fn typeok_non_tuple_sequence_probe_keeps_init_prints_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE TypeOkInitProbeAudit ----\n\
+EXTENDS Integers, TLC\n\
+VARIABLES x, y\n\
+TypeOK == x \\in UNION {[1..n -> {1}] : n \\in 0..2} /\\ y \\in 0..1\n\
+Init == x = <<1>> /\\ y = 0 /\\ PrintT(\"init_probe\")\n\
+Next == y' = 1 - y /\\ UNCHANGED x\n\
+====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(
+            dir.path(),
+            "TypeOkInitProbeAudit",
+            tla,
+            cfg,
+            b,
+            &["--threads", "1"],
+        );
+        let at = format!("{b}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(crate::harness::counts(&v), (2, 3, 2), "{at}");
+        assert_eq!(prints(&v), ["\"init_probe\""], "{at}");
+    }
+}

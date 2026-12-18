@@ -787,12 +787,7 @@ impl<
             for (ast, v) in vals {
                 match self.const_cv_ref(v) {
                     Some(c) => {
-                        if self.ambiguous_int_set_for_format(env, ast, &c) {
-                            return Err(format!(
-                                "{op} of an integer set, which TLC prints as a..b or {{a, ..., b}} depending on how it was built"
-                            )
-                            .into());
-                        }
+                        self.check_int_set_format(env, ast, &c, op)?;
                         parts.push(self.read_builtins(|b| b.normalized_string(&c))?);
                     }
                     None => {
@@ -1001,11 +996,8 @@ impl<
     // must not prevent other alternatives from producing their own text
     fn print_constant(&self, cx: &mut Cx, o: &mut Out, on: &Root, c: &Value) -> R<()> {
         if !crate::univ::Formatting::Print.raises_core(c, &self.order)? {
-            if !o.muted && crate::stage::has_contiguous_int_set(c) {
-                return Err(
-                    "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                        .into(),
-                );
+            if !o.muted {
+                crate::stage::check_constant_int_set_format(c, "Print")?;
             }
             let text = self.read_builtins(|b| b.normalized_string(c))?;
             self.put(cx, o, on, &text);
@@ -1045,12 +1037,7 @@ impl<
                     for (j, x) in u.list.iter().enumerate() {
                         let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
                         if !crate::univ::Formatting::Print.raises_core(x, &self.order)? {
-                            if self.ambiguous_int_set_for_format(env, ast, x) {
-                                return Err(
-                                    "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                                        .into(),
-                                );
-                            }
+                            self.check_int_set_format(env, ast, x, "Print")?;
                             let text = self.read_builtins(|b| b.normalized_string(x))?;
                             self.put(cx, o, &g, &text);
                         }
@@ -1226,11 +1213,8 @@ impl<
                 (Shape::Rec, Value::Str(n)) => self.put(cx, o, on, &format!("{n} |-> ")),
                 _ => {
                     if kv.len() == 1 {
-                        if !o.muted && crate::stage::has_contiguous_int_set(k) {
-                            return Err(
-                                "Print of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                                    .into(),
-                            );
+                        if !o.muted {
+                            crate::stage::check_constant_int_set_format(k, "Print")?;
                         }
                         let text = self.read_builtins(|b| b.singleton_key_string(k))?;
                         self.put(cx, o, on, &text);
@@ -1269,12 +1253,7 @@ impl<
         if o.muted {
             return Ok(());
         }
-        if !top_listed && u.list.iter().any(|x| matches!(x, Value::Int(_))) {
-            return Err(
-                "Print of a runtime integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
-                    .into(),
-            );
-        }
+        crate::stage::check_runtime_int_set_format(u, top_listed)?;
         self.put(cx, o, on, "{");
         // whether a member before this one is present, so this one follows a separator
         let mut before: Option<Root> = None;

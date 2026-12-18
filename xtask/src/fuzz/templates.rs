@@ -3238,6 +3238,39 @@ Prop == {prop}
                 features,
             };
         }
+        5 => {
+            features.insert("random_element_domain");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "ASSUME\n  /\\ ToString(DOMAIN RandomElement([1..2 -> {0}])) = \"{1, 2}\"\n  /\\ ToString(DOMAIN (RandomElement([a: [1..2 -> {0}]])).a) = \"{1, 2}\"\n  /\\ ToString(RandomElement([b: {1}, a: {2}])) = \"[a |-> 2, b |-> 1]\"\n  /\\ ToString(DOMAIN RandomElement([1..2 -> {0}] \\cup [1..2 -> {1}])) = \"1..2\"\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\n".into(),
+                features,
+            };
+        }
+        6 => {
+            features.insert("print_int_set_form");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x /\\ PrintT(DOMAIN <<x, 2>>) /\\ PrintT(1..2) /\\ PrintT({1, 2})\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\n".into(),
+                features,
+            };
+        }
+        7 => {
+            features.insert("typeok_probe_init_print");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "VARIABLES x, y\nTypeOK == x \\in UNION {[1..n -> {1}] : n \\in 0..2} /\\ y \\in 0..1\nInit == x = <<1>> /\\ y = 0 /\\ PrintT(\"init_probe\")\nNext == y' = 1 - y /\\ UNCHANGED x\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\nINVARIANT TypeOK\n".into(),
+                features,
+            };
+        }
         _ => "",
     };
     let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars{fairness}{extra}");
@@ -3589,6 +3622,9 @@ mod tests {
                     "startup_draw_replay",
                     "fingerprint_product_bound",
                     "instance_draw_order",
+                    "random_element_domain",
+                    "print_int_set_form",
+                    "typeok_probe_init_print",
                     "labeled_box",
                     "nested_box",
                     "box_not_dia",

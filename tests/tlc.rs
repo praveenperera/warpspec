@@ -2486,8 +2486,7 @@ fn domain_of_tuple_prints_as_interval() {
             assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
             assert_eq!(v["prints"], expected, "{backend}: {v}");
         } else {
-            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_refused_generation(&out, &v, backend);
         }
     }
     // plain PrintT of DOMAIN <<x, 2>> without ToString must also never print {1, 2} on jit/rustc
@@ -2533,8 +2532,7 @@ fn domain_of_tuple_prints_as_interval() {
             assert_eq!(out.status.code(), Some(0), "plain {backend}: {v}");
             assert_eq!(v["prints"], plain_expected, "plain {backend}: {v}");
         } else {
-            assert_eq!(out.status.code(), Some(1), "plain {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "plain {backend}: {v}");
+            assert_refused_generation(&out, &v, &format!("plain {backend}"));
         }
     }
     // a locally defined operator named `TLCEval` returning an interval must not be treated
@@ -2582,10 +2580,19 @@ fn domain_of_tuple_prints_as_interval() {
             assert_eq!(out.status.code(), Some(0), "shadow {backend}: {v}");
             assert_eq!(v["prints"], shadow_expected, "shadow {backend}: {v}");
         } else {
-            assert_eq!(out.status.code(), Some(1), "shadow {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "shadow {backend}: {v}");
+            assert_refused_generation(&out, &v, &format!("shadow {backend}"));
         }
     }
+}
+
+/// Asserts that a compiled backend refused cleanly with a typed unsupported generation stop
+fn assert_refused_generation(out: &std::process::Output, v: &Value, ctx: &str) {
+    assert_eq!(out.status.code(), Some(1), "{ctx}: {v}");
+    assert_eq!(v["result"], "stopped", "{ctx}: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "{ctx}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{ctx}: {v}");
+    assert!(v["stats"].is_null(), "{ctx}: {v}");
+    assert_eq!(v["prints"], serde_json::json!([]), "{ctx}: {v}");
 }
 
 /// TLC's `RandomElement` on a `SetOfFcnsValue` lists its domain keys before building
@@ -2644,11 +2651,8 @@ fn random_element_function_domain_is_listed() {
         if must_answer {
             assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
             assert_eq!(v["result"], "ok", "{backend}: {v}");
-        } else if v["result"] == "ok" {
-            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         } else {
-            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_refused_generation(&out, &v, backend);
         }
     }
 }
