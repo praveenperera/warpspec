@@ -123,3 +123,26 @@ place left open somewhere else.
   While they exist, keep them in parity. Never add a new reader beside them; move their logic
   to the traced successors `warpspec-lir` lowers, and drop them from the parity list when they
   go.
+
+## Rewrites and retiring old code
+
+These rules come from multi-day churn spent keeping a retired compiler path green beside its
+replacement instead of deleting it first.
+
+- **Delete obsolete code first on non-releasing rewrites.** When replacing a subsystem on a
+  branch that is not shipping incremental releases yet, delete the old implementation, its
+  forbidden dependencies, and its baseline exemptions in the first change and let unported
+  tests or backends break on `master` until rebuilt on the replacement. Only maintain
+  compatibility shims or dual paths when actively releasing from `master` or when explicitly
+  requested.
+- **Never patch code scheduled for removal.** If a test fails in obsolete code, stop
+  immediately: delete the old path or move the test to the replacement instead of spending
+  commits repairing dead code or building freeze gates around it.
+- **Never accumulate lingering baseline exemptions.** Do not add `LEGACY_*_BASELINE`
+  allowlists so dead code can coexist with its replacement; enforce zero exemptions in
+  `cargo xtask check-arch`.
+- **Keep PRs small, contract-locked, and locally verified.** Lock shared typed contracts
+  (`trybuild` compile-fail tests and `cargo xtask tlc probe` checks) before fanning out
+  parallel work. Never bundle foundation changes with unrelated legacy fixes into a mega-PR;
+  verify each small slice locally, get a fresh independent review, and merge promptly.
+
