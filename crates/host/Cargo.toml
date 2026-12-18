@@ -56,6 +56,8 @@ clap = { version = "4", features = ["derive"] }
 color-eyre = "0.6"
 # the liveness pass's arrays, once it spills, are mapped files
 memmap2 = "0.9"
+# the plain search's frontier blocks once it moves to the compact set; builds libzstd from C
+zstd = { version = "0.14", default-features = false, features = ["zdict_builder"] }
 serde_json = "1"
 # the shared no_std ABI constants, packed encodings, fault and stop types
 warpspec-abi = { path = "../abi", version = "=0.5.0" }
