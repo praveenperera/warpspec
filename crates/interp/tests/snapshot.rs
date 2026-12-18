@@ -304,6 +304,8 @@ fn compiler_input_exposes_canonical_startup_constants_and_registers() {
                 .as_ref()
                 .expect("canonical reg");
             assert_eq!(reg_val.to_string(), "<<\"a\", 3>>");
+            let entries: Vec<_> = input.startup.registers.into_iter().collect();
+            assert_eq!(entries, &*input.startup.registers);
             let (searched, exit) = ready.search()?;
             searched.finish(exit)
         },
@@ -612,5 +614,334 @@ fn a_compiled_exit_with_counts_not_taken_at_the_stop_is_refused() {
             matches!(refused, Some(Stop::Unsupported(_))),
             "{counts:?} was admitted: {refused:?}"
         );
+    }
+}
+
+/// Give a test a ready run, with no files left to reload for subsequent projections
+fn with_ready<T: Send>(
+    test: &str,
+    body: &str,
+    cfg: &str,
+    f: impl for<'run> FnOnce(warpspec_interp::ReadyRun<'run, Recorded>) -> Result<T, Stop> + Send,
+) -> T {
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "warpspec_interp_snapshot_{}_{test}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let spec = dir.0.join("Projection.tla");
+    let conf = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        format!("---- MODULE Projection ----\n{body}\n====\n"),
+    )
+    .unwrap();
+    std::fs::write(&conf, cfg).unwrap();
+    startup(
+        &spec,
+        &conf,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected a ready run");
+            };
+            std::fs::remove_file(&spec).unwrap();
+            std::fs::remove_file(&conf).unwrap();
+            f(ready)
+        },
+    )
+    .expect("startup and search")
+}
+
+fn captured(scope: &warpspec_sema::startup::CapturedScope) -> String {
+    use warpspec_sema::startup::CapturedBinding;
+    let [frame] = scope.frames.as_slice() else {
+        panic!("expected one frame: {scope:?}")
+    };
+    let [CapturedBinding::Value(Ok(v))] = frame.as_slice() else {
+        panic!("expected one captured value: {scope:?}")
+    };
+    v.to_string()
+}
+
+#[test]
+fn projections_share_one_startup_but_never_another_runs_identity() {
+    let body = r#"EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME PrintT("once")
+Init == x = 0
+Inc(i) == x = 0 /\ x' = i
+Next == \E i \in 1..2 : Inc(i)
+Bounded == \A k \in {2} : [](x <= k)"#;
+    let cfg = "INIT Init NEXT Next PROPERTY Bounded CHECK_DEADLOCK FALSE";
+    let other = with_ready("other", body, cfg, |ready| {
+        Ok(ready.snapshot().unwrap().clone())
+    });
+    let report = with_ready("targets", body, cfg, |ready| {
+        let snap = ready.snapshot().unwrap();
+        let probe = CompileRequest::probe(ProbePlatform::Gpu);
+        let verdict = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let a = snap.compiler_input(probe).unwrap();
+        let b = snap.compiler_input(verdict).unwrap();
+        let foreign = other.compiler_input(probe).unwrap();
+        assert_eq!(foreign.output, a.output);
+        assert!(ready.bind_input(&foreign).is_none());
+        assert_eq!(
+            ready
+                .bind_input(&a)
+                .unwrap()
+                .input(ready.identity())
+                .request,
+            probe
+        );
+        assert_eq!(
+            ready
+                .bind_input(&b)
+                .unwrap()
+                .input(ready.identity())
+                .request,
+            verdict
+        );
+        assert!(std::ptr::eq(a.program, b.program));
+        assert!(std::ptr::eq(a.plan, b.plan));
+        assert!(std::ptr::eq(a.output, ready.startup_output()));
+        assert_eq!(a.output.prints, [vec!["\"once\""]]);
+        assert_eq!(b.output.notes.len(), 1);
+        for input in [&a, &b] {
+            assert_eq!(captured(&input.checks.invariants[0].scope), "2");
+            assert_eq!(
+                input
+                    .actions
+                    .iter()
+                    .map(|a| captured(&a.scope))
+                    .collect::<Vec<_>>(),
+                ["1", "2"]
+            );
+            assert_eq!(input.actions[0].expr.id(), a.actions[0].expr.id());
+            assert_eq!(input.actions[1].expr.id(), a.actions[1].expr.id());
+            assert!(input.temporal.is_none());
+        }
+        let (searched, exit) = ready.search()?;
+        searched.finish(exit)
+    });
+    assert_eq!(report.report.verdict, Verdict::Passed);
+    assert_eq!(report.report.stats.distinct, 3);
+    assert_eq!(report.report.stats.generated, 3);
+    assert_eq!(report.report.prints, [vec!["\"once\""]]);
+}
+
+#[test]
+fn evaluated_symmetry_and_tableau_properties_survive_projection() {
+    let body = r#"EXTENDS TLC
+CONSTANT S
+VARIABLE x
+Sym == Permutations(S)
+Init == x \in S
+Next == x' = x
+Stays == <>(x \in S)"#;
+    let cfg = "CONSTANT S = {a, b} INIT Init NEXT Next SYMMETRY Sym PROPERTY Stays";
+    let report = with_ready("symmetry", body, cfg, |ready| {
+        let input = ready
+            .snapshot()
+            .unwrap()
+            .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+            .unwrap();
+        assert!(input.plan.symmetry.is_some());
+        assert_eq!(input.permutations.len(), 1);
+        let model = |s| {
+            input
+                .startup
+                .tree
+                .model(input.startup.tree.names().get(s).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            input.permutations[0].moves,
+            [(model("a"), model("b")), (model("b"), model("a"))]
+        );
+        assert_eq!(input.under_symmetry.unwrap().tableau, ["Stays"]);
+        let plan = input.temporal.as_ref().unwrap();
+        assert_eq!(plan.schedule.tableau_props, ["Stays"]);
+        assert_eq!(plan.schedule.checks[0].property, "Stays");
+        assert_eq!(plan.schedule.tableau_atoms, [0]);
+        let (searched, exit) = ready.search()?;
+        searched.finish(exit)
+    });
+    assert_eq!(report.report.verdict, Verdict::Passed);
+    assert_eq!(report.report.under_symmetry.unwrap().tableau, ["Stays"]);
+    assert_eq!(report.report.stats.distinct, 1);
+    assert_eq!(report.report.stats.generated, 3);
+}
+
+#[test]
+fn weak_fairness_keeps_the_guard_subscript_and_atom_scopes() {
+    use warpspec_sema::startup::{ActionCheck, TemporalFormula, TemporalTest};
+    let body = r#"EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ PrintT(42)
+Next == x' = (x + 1) % 2
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Visits == \A k \in {1} : []<>(x = k)"#;
+    let report = with_ready(
+        "fair",
+        body,
+        "SPECIFICATION Spec PROPERTY Visits",
+        |ready| {
+            let snap = ready.snapshot().unwrap();
+            let input = snap
+                .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+                .unwrap();
+            let gpu = snap
+                .compiler_input(CompileRequest::probe(ProbePlatform::Gpu))
+                .unwrap();
+            let plan = input.temporal.as_ref().unwrap();
+            assert!(std::ptr::eq(
+                plan.schedule,
+                gpu.temporal.as_ref().unwrap().schedule
+            ));
+            assert_eq!(plan.schedule.fair.len(), 1);
+            let fair = &plan.schedule.fair[0];
+            assert!(!fair.strong);
+            assert_eq!(plan.schedule.used_step, [0]);
+            let TemporalTest::Angle {
+                act,
+                sub,
+                enabled: Some(guard),
+            } = plan.step[fair.step].test
+            else {
+                panic!("expected a guarded step");
+            };
+            assert_eq!(guard, fair.enabled);
+            let TemporalTest::Enabled {
+                act: enabled_act,
+                sub: enabled_sub,
+            } = plan.state[guard].test
+            else {
+                panic!("expected ENABLED");
+            };
+            assert!(std::ptr::eq(act, enabled_act));
+            assert!(std::ptr::eq(sub, enabled_sub));
+            let mut children = Vec::new();
+            input.plan.fairness[0].each_child(&mut |e| children.push(e.id()));
+            assert!(children.contains(&act.id()));
+            assert!(children.contains(&sub.id()));
+            assert_eq!(
+                plan.schedule.solutions[0].action_checks,
+                [
+                    ActionCheck::Wf {
+                        enabled: guard,
+                        step: fair.step
+                    },
+                    ActionCheck::State(1)
+                ]
+            );
+            let [predicate] = plan.schedule.checks[0].source_atoms.as_slice() else {
+                panic!("one state predicate")
+            };
+            let atom = &plan.state[*predicate];
+            let TemporalTest::Pred(expr) = atom.test else {
+                panic!("expected predicate")
+            };
+            let property = &input.checks.temporal[0];
+            assert_eq!(captured(&atom.scope), "1");
+            assert_eq!(atom.scope, property.scope);
+            let mut nested = Vec::new();
+            property
+                .expr
+                .each_child(&mut |e| e.each_child(&mut |inner| nested.push(inner.id())));
+            assert_eq!(nested, [expr.id()]);
+            let replay = plan.replay.as_ref().unwrap();
+            assert_eq!(replay.state[1].scope, atom.scope);
+            assert!(matches!(
+                replay.step[0].test,
+                TemporalTest::Angle {
+                    enabled: Some(0),
+                    ..
+                }
+            ));
+            assert_eq!(
+                replay.formulas,
+                [TemporalFormula::Always(Box::new(
+                    TemporalFormula::Eventually(Box::new(TemporalFormula::State(1, true)))
+                ))]
+            );
+            assert!(ready.startup_prints().is_empty());
+            let (searched, exit) = ready.search()?;
+            searched.finish(exit)
+        },
+    );
+    assert_eq!(report.report.verdict, Verdict::Passed);
+    assert_eq!(report.report.stats.distinct, 2);
+    assert_eq!(report.report.stats.generated, 3);
+    assert_eq!(report.report.prints, [vec!["42"]]);
+}
+
+#[test]
+fn declined_freeze_and_projection_keep_draws_output_and_captured_checks() {
+    for (case, cache) in [
+        ("failed_freeze", "ASSUME F(1) = 2"),
+        ("failed_projection", ""),
+    ] {
+        let body = format!(
+            r#"EXTENDS Naturals, TLC, TLCExt, Randomization
+VARIABLE x
+F(i) == TLCCache(i + 1, i)
+{cache}
+ASSUME PrintT(RandomElement(1..100)) /\ PrintT(RandomSubset(1, 1..100))
+Init == x = 0
+Inc(i) == x = 0 /\ x' = i
+Next == \E i \in 1..2 : Inc(i)
+Bounded == \A k \in {{1}} : [](x <= k)"#
+        );
+        let report = with_ready(
+            case,
+            &body,
+            "INIT Init NEXT Next PROPERTY Bounded CHECK_DEADLOCK FALSE",
+            |ready| {
+                let output = ready.startup_output().clone();
+                assert_eq!(output.prints.len(), 2);
+                assert_eq!(output.notes.len(), 1);
+                assert_eq!(ready.startup_prints(), output.prints);
+                if cache.is_empty() {
+                    let snap = ready.snapshot().unwrap();
+                    for platform in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
+                        assert_eq!(
+                            snap.compiler_input(CompileRequest::probe(platform)).err(),
+                            Some(CompileDecline::StartupDraws)
+                        );
+                    }
+                    assert_eq!(snap.output(), &output);
+                } else {
+                    assert_eq!(ready.snapshot().err(), Some(&CompileDecline::CacheFilled));
+                }
+                assert_eq!(ready.startup_output(), &output);
+                let (searched, exit) = ready.search()?;
+                let report = searched.finish(exit)?.report;
+                assert_eq!(report.prints, output.prints);
+                assert_eq!(report.startup_prints, 2);
+                assert_eq!(report.notes, output.notes);
+                assert_eq!(report.draws, warpspec_interp::Draws::Startup);
+                let draws = report
+                    .replay_inputs
+                    .as_ref()
+                    .unwrap()
+                    .draws
+                    .clone()
+                    .resolve()
+                    .unwrap();
+                assert_eq!(draws.len(), 2);
+                for (draw, line) in draws.iter().zip(&output.prints) {
+                    assert_eq!(line, std::slice::from_ref(&draw.result));
+                }
+                Ok(report)
+            },
+        );
+        assert!(matches!(report.verdict, Verdict::Violated { .. }));
+        assert_eq!(report.stats.generated, 3);
+        assert_eq!(report.stats.distinct, 3);
+        let trace = &report.trace.unwrap().json["trace"];
+        assert_eq!(trace[0]["vars"]["x"], 0);
+        assert_eq!(trace[1]["vars"]["x"], 2);
+        assert_eq!(trace[1]["action"], "Inc");
     }
 }

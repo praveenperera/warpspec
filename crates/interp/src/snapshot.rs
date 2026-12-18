@@ -9,14 +9,57 @@
 //! across threads for whatever reads the run's startup without its machine. A store that
 //! cannot be frozen faithfully is a [`CompileDecline`]: the run keeps its original machine and
 //! no other engine starts from a copy
+//!
+//! A caller cannot seal an arbitrary view, even one copied from a real projection:
+//!
+//! ```compile_fail,E0423
+//! use warpspec_sema::startup::{CompilerInput, CompilerView};
+//! fn forge(view: CompilerView<'_>) -> CompilerInput<'_> {
+//!     CompilerInput(view)
+//! }
+//! ```
+//!
+//! Safe code cannot register a producer that substitutes a different startup:
+//!
+//! ```compile_fail,E0200
+//! use warpspec_sema::startup::{CompileRequest, CompilerView, StartupSource};
+//! struct Foreign;
+//! impl StartupSource for Foreign {
+//!     type Decline = ();
+//!     fn project(&self, _: CompileRequest) -> Result<CompilerView<'_>, ()> {
+//!         unimplemented!()
+//!     }
+//! }
+//! ```
+//!
+//! Owning the input does not grant write access, even when both borrows have the same lifetime:
+//!
+//! ```compile_fail,E0594
+//! use warpspec_interp::CompilerInput;
+//! fn mix<'s>(mut input: CompilerInput<'s>, other: &CompilerInput<'s>) {
+//!     input.plan = other.plan;
+//! }
+//! ```
+//!
+//! A probe cannot be promoted to a verdict by replacing the request:
+//!
+//! ```compile_fail,E0594
+//! use warpspec_interp::{CompilerInput, CompileRequest, CompileTarget};
+//! fn promote(mut input: CompilerInput<'_>) {
+//!     input.request = CompileRequest::verdict(CompileTarget::Gpu);
+//! }
+//! ```
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use warpspec_sema::jvm::EnumerableRandom;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
     ProbePlatform, StartupOutput, StartupRegister,
 };
+use warpspec_sema::startup::{CompilerView, Permutation, StartupSource, UnderSymmetry};
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
 
@@ -48,6 +91,8 @@ pub enum CompileDecline {
     ActionSplit,
     /// An active check or action names an expression the frozen program does not hold
     UnresolvedCheck,
+    /// A member of the evaluated symmetry group has no canonical model-value mapping
+    Permutation(Decline),
 }
 
 impl std::fmt::Display for CompileDecline {
@@ -70,8 +115,9 @@ impl std::fmt::Display for CompileDecline {
             Self::StartupDraws => "startup drew random values a fresh evaluator cannot repeat",
             Self::ActionSplit => "startup could not split Next into its actions",
             Self::UnresolvedCheck => {
-                "an active check or action names an expression the frozen program does not hold"
+                "a check, temporal atom or action names an expression the frozen program does not hold"
             }
+            Self::Permutation(why) => return write!(f, "cannot project SYMMETRY: {why}"),
         })
     }
 }
@@ -108,6 +154,7 @@ pub(crate) struct FrozenSemanticStore {
     registers: Vec<(StartupRegister, Range<usize>)>,
     made_models: Vec<String>,
     rng: u64,
+    enumerable: EnumerableRandom,
     environment_loaded: bool,
     draws: Draws,
     had_effects: bool,
@@ -222,6 +269,7 @@ impl FrozenSemanticStore {
             registers,
             made_models: m.made_models_order.borrow().clone(),
             rng: m.rng_state(),
+            enumerable: m.enumerable.get(),
             environment_loaded: m.io_utils_initialized(),
             draws: m.draws.get(),
             had_effects,
@@ -322,6 +370,7 @@ impl FrozenSemanticStore {
             }
         }
         m.set_rng_state(self.rng);
+        m.enumerable.set(self.enumerable);
         m.thaw_io_utils(self.environment_loaded);
         Ok(())
     }
@@ -377,7 +426,45 @@ pub struct StartupSnapshot {
     /// The checks startup made active and Next's actions, as the check resolved them
     checks: FrozenChecks,
     config: CheckerOptions,
-    output: StartupOutput,
+    output: Arc<StartupOutput>,
+    permutations: Vec<FrozenPermutation>,
+    under_symmetry: Option<UnderSymmetry>,
+}
+
+/// The model names a group member moves, by rank in the frozen store
+struct FrozenPermutation(Vec<(usize, usize)>);
+
+impl FrozenPermutation {
+    fn freeze(moves: &HashMap<Atom, Value>, names: &[String]) -> Result<Self, CompileDecline> {
+        let rank = |a: &Atom| {
+            if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
+                return Err(CompileDecline::InternOrder);
+            }
+            Ok(a.rank())
+        };
+        let mut pairs = Vec::with_capacity(moves.len());
+        for (from, image) in moves {
+            let Value::Model(to) = image else {
+                return Err(CompileDecline::Permutation(Decline::Layout(
+                    "a symmetry image is not a model value".into(),
+                )));
+            };
+            pairs.push((rank(from)?, rank(to)?));
+        }
+        pairs.sort_unstable();
+        Ok(Self(pairs))
+    }
+
+    fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {
+        let model = |rank: usize| tree.model(tree.names().name(&names[rank]));
+        let moves = self
+            .0
+            .iter()
+            .map(|&(a, b)| Ok((model(a)?, model(b)?)))
+            .collect::<Result<_, Decline>>()
+            .map_err(CompileDecline::Permutation)?;
+        Ok(Permutation { moves })
+    }
 }
 
 // a snapshot crosses to other threads, so nothing of one machine may enter it
@@ -387,15 +474,20 @@ const _: () = {
 };
 
 impl StartupSnapshot {
-    /// The snapshot of `m` once its startup ended with `started`, which noted `notes`
+    /// The snapshot of `m` once startup ended, borrowing only the completed decisions
     pub(crate) fn freeze(
         m: &Machine<'_>,
         started: &Started<'_>,
-        notes: Vec<String>,
+        output: Arc<StartupOutput>,
     ) -> Result<Self, CompileDecline> {
         let prog = m.prog;
         let store = FrozenSemanticStore::freeze(m)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
+        let permutations = started
+            .perms
+            .iter()
+            .map(|p| FrozenPermutation::freeze(p, store.names()))
+            .collect::<Result<_, _>>()?;
         Ok(StartupSnapshot {
             program: Arc::clone(prog.frozen()),
             store,
@@ -407,10 +499,11 @@ impl StartupSnapshot {
                 check_deadlock: prog.check_deadlock,
                 max_set_size: prog.max_set_size,
             },
-            output: StartupOutput {
-                prints: m.prints.borrow().clone(),
-                notes,
-            },
+            output,
+            permutations,
+            under_symmetry: started.under_symmetry.as_ref().map(|s| UnderSymmetry {
+                tableau: s.tableau.clone(),
+            }),
         })
     }
 
@@ -435,6 +528,16 @@ impl StartupSnapshot {
         &self,
         request: CompileRequest,
     ) -> Result<CompilerInput<'_>, CompileDecline> {
+        CompilerInput::project(self, request)
+    }
+}
+
+// safety: only begin creates snapshots, from one completed startup. Every reference below
+// belongs to that snapshot and every value is admitted into the same projection's tree
+unsafe impl StartupSource for StartupSnapshot {
+    type Decline = CompileDecline;
+
+    fn project(&self, request: CompileRequest) -> Result<CompilerView<'_>, CompileDecline> {
         match self.store.draws {
             Draws::Startup => return Err(CompileDecline::StartupDraws),
             Draws::None | Draws::Other => {}
@@ -443,8 +546,13 @@ impl StartupSnapshot {
         let (startup, thawed) = self
             .store
             .canonicalize(|admit| self.checks.thaw(&exprs, admit));
-        let (checks, actions) = thawed?;
-        Ok(CompilerInput {
+        let (checks, actions, temporal) = thawed?;
+        let permutations = self
+            .permutations
+            .iter()
+            .map(|p| p.project(&startup.tree, self.store.names()))
+            .collect::<Result<_, _>>()?;
+        Ok(CompilerView {
             program: &self.program.hir,
             plan: &self.program.plan,
             names: self.store.names(),
@@ -454,6 +562,9 @@ impl StartupSnapshot {
             output: &self.output,
             checks,
             actions,
+            permutations,
+            under_symmetry: self.under_symmetry.as_ref(),
+            temporal,
             request,
         })
     }

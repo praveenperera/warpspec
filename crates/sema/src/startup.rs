@@ -3,6 +3,8 @@
 //! canonical startup values, checker options, and startup output, with no host handle,
 //! interner, evaluation cache, or TLC object-model type
 
+use std::ops::Deref;
+
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::Expr;
@@ -14,6 +16,36 @@ use crate::plan::{CheckPlan, ResolvedProgram};
 pub enum StartupRegister {
     Index(i64),
     Named(String),
+}
+
+/// One register and the result of admitting its startup value
+pub type RegisterEntry = (StartupRegister, Result<CanonValue, AdmissionError>);
+
+/// A read-only register file. A search takes its own entries for finalization without
+/// draining the startup that the compiler borrowed
+pub struct StartupRegisters(Box<[RegisterEntry]>);
+
+impl FromIterator<RegisterEntry> for StartupRegisters {
+    fn from_iter<T: IntoIterator<Item = RegisterEntry>>(entries: T) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+impl Deref for StartupRegisters {
+    type Target = [RegisterEntry];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a StartupRegisters {
+    type Item = RegisterEntry;
+    type IntoIter = std::iter::Cloned<std::slice::Iter<'a, RegisterEntry>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter().cloned()
+    }
 }
 
 /// Startup's constant values, operator memos, recursive domains and registers projected once
@@ -28,7 +60,7 @@ pub struct CanonStartup {
     /// Memoized recursive function domains, indexed by [`crate::hir::OpId`]
     pub rec_doms: Vec<Option<Vec<Result<CanonValue, AdmissionError>>>>,
     /// Registers left set by startup, in deterministic key order
-    pub registers: Vec<(StartupRegister, Result<CanonValue, AdmissionError>)>,
+    pub registers: StartupRegisters,
     /// Whether startup printed, wrote files, set registers, or drew random values
     pub had_effects: bool,
 }
@@ -57,11 +89,53 @@ pub struct CheckerOptions {
     pub max_set_size: u64,
 }
 
-/// What a compiler reads of a run's startup: the resolved program, the cfg's plan, startup's
-/// strings, model values and canonical values in TLC's order, the run's options and its output.
-/// It holds no host handle, interner, evaluation cache, or TLC object-model type
-pub struct CompilerInput<'s> {
+/// One immutable projection of a single startup. Only a shared view is exposed: even the
+/// owner of the input cannot replace a field, change the request or splice two runs together
+pub struct CompilerInput<'s>(CompilerView<'s>);
+
+impl<'s> Deref for CompilerInput<'s> {
+    type Target = CompilerView<'s>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// The producer of compiler inputs, implemented by the interpreter's frozen snapshot
+///
+/// # Safety
+/// Generated code relies on the correspondence between HIR slots, canonical values and
+/// the check and action scopes. All fields must come from the same completed startup,
+/// with one stable, unique output object per run, and the request must be passed unchanged
+pub unsafe trait StartupSource {
+    /// Why the startup cannot be projected
+    type Decline;
+
+    /// Project this snapshot without evaluating the spec
+    fn project(&self, request: CompileRequest) -> Result<CompilerView<'_>, Self::Decline>;
+}
+
+impl<'s> CompilerInput<'s> {
+    /// Seal a projection directly from its source, without accepting caller-supplied fields
+    pub fn project<S: StartupSource>(
+        source: &'s S,
+        request: CompileRequest,
+    ) -> Result<Self, S::Decline> {
+        source.project(request).map(Self)
+    }
+
+    /// Whether this projection belongs to the startup that owns `output`, not merely one
+    /// that happened to print the same lines
+    pub fn belongs_to(&self, output: &StartupOutput) -> bool {
+        std::ptr::eq(self.output, output)
+    }
+}
+
+/// What a compiler reads of a run's startup. A view alone is not a compiler input
+pub struct CompilerView<'s> {
+    /// The resolved spec
     pub program: &'s ResolvedProgram,
+    /// The cfg resolved against that spec
     pub plan: &'s CheckPlan,
     /// Every string startup left interned, in TLC's order
     pub names: &'s [String],
@@ -69,12 +143,20 @@ pub struct CompilerInput<'s> {
     pub made_models: &'s [String],
     /// Canonical startup constants, memos, recursive domains and registers
     pub startup: CanonStartup,
+    /// The options in effect during startup
     pub config: &'s CheckerOptions,
+    /// What the run printed and noted before search
     pub output: &'s StartupOutput,
     /// The checks startup made active, each set in TLC's order
     pub checks: ActiveChecks<'s>,
     /// Next's actions as startup split them, in TLC's order
     pub actions: Vec<StartupAction<'s>>,
+    /// The evaluated symmetry group, without the identity
+    pub permutations: Vec<Permutation>,
+    /// The properties checked under symmetry, when both symmetry and liveness are active
+    pub under_symmetry: Option<&'s UnderSymmetry>,
+    /// The prepared temporal checks, absent only when startup prepared none
+    pub temporal: Option<TemporalPlan<'s>>,
     /// What the compiled model is for and where it runs
     pub request: CompileRequest,
 }
@@ -295,4 +377,200 @@ pub struct StartupAction<'s> {
     pub expr: &'s Expr,
     /// The scope the predicate was resolved in
     pub scope: CapturedScope,
+}
+
+/// A non-identity member of the evaluated group, in the same tree as startup's constants
+#[derive(Debug, PartialEq, Eq)]
+pub struct Permutation {
+    /// Moved model values and their images in source rank order; all other values stay fixed
+    pub moves: Vec<(CanonValue, CanonValue)>,
+}
+
+/// The report's liveness annotation when a SYMMETRY is in force
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnderSymmetry {
+    /// Properties that need a tableau, in cfg order
+    pub tableau: Vec<String>,
+}
+
+/// What a liveness atom evaluates, with its original subscript and source-state guard
+#[derive(Clone, Copy, Debug)]
+pub enum TemporalTest<X> {
+    /// A state predicate
+    Pred(X),
+    /// ENABLED of the non-stuttering action
+    Enabled { act: X, sub: X },
+    /// A non-stuttering step, guarded by a state atom where required
+    Angle {
+        act: X,
+        sub: X,
+        enabled: Option<usize>,
+    },
+    /// An action or stuttering step inside a temporal formula
+    Square { act: X, sub: X },
+    /// An action property checked on each generated transition
+    Implied { act: X, sub: X },
+}
+
+/// One prepared atom in the lexical scope startup captured
+#[derive(Debug)]
+pub struct TemporalAtom<'s> {
+    /// The resolved HIR read by the atom
+    pub test: TemporalTest<&'s Expr>,
+    /// The bindings of both the body and its subscript
+    pub scope: CapturedScope,
+    /// The name used for diagnostics
+    pub label: &'s str,
+}
+
+/// A scheduled action check, preserving the short circuit of weak fairness
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionCheck {
+    /// Check a state predicate on the source
+    State(usize),
+    /// Check a predicate on the step
+    Step(usize),
+    /// Check the step only if its source enables it
+    Wf { enabled: usize, step: usize },
+}
+
+/// One fairness condition and the two atoms it reads
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fairness {
+    /// Strong fairness rather than weak fairness
+    pub strong: bool,
+    /// State atom for ENABLED
+    pub enabled: usize,
+    /// Non-stuttering action atom
+    pub step: usize,
+}
+
+/// A short-circuit compound over two state literals, left first
+#[derive(Debug, PartialEq, Eq)]
+pub struct Compound {
+    /// Conjunction rather than disjunction
+    pub and: bool,
+    /// State atom index shifted left once, with polarity in the low bit
+    pub parts: [u32; 2],
+}
+
+/// One of TLC's ordered solutions, including the repeated evaluations needed for effects
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemporalSolution {
+    /// Packed action atoms (step in the low bit)
+    pub action: Vec<u32>,
+    /// The guarded evaluation order
+    pub action_checks: Vec<ActionCheck>,
+    /// State atoms checked on expansion
+    pub state: Vec<u32>,
+    /// Number of initial nodes at the front of the node list
+    pub init_nodes: usize,
+    /// Ordered state literals per node (polarity in the low bit)
+    pub nodes: Vec<Vec<u32>>,
+    /// Number of particles before empty nodes are omitted
+    pub tableau_size: usize,
+    /// Number of initial nodes before deduplication
+    pub raw_init_nodes: usize,
+    /// Nonempty node predicates before deduplication
+    pub raw_nodes: Vec<Vec<u32>>,
+}
+
+/// A formula over the atom numbering of its check or replay
+#[derive(Debug, PartialEq, Eq)]
+pub enum TemporalFormula {
+    /// A folded Boolean
+    Bool(bool),
+    /// State atom and polarity
+    State(usize, bool),
+    /// Step atom and polarity
+    Step(usize, bool),
+    /// Conjunction in evaluation order
+    And(Vec<Self>),
+    /// Disjunction in evaluation order
+    Or(Vec<Self>),
+    /// Always
+    Always(Box<Self>),
+    /// Eventually
+    Eventually(Box<Self>),
+}
+
+/// One node of the accepting automaton
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemporalNode {
+    /// Whether a behavior can start here
+    pub init: bool,
+    /// Atom indices with step and polarity in the low two bits
+    pub lits: Vec<u32>,
+    /// Successor node indices
+    pub succ: Vec<usize>,
+}
+
+/// A prepared check of one disjunct of a negated property
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemporalCheck {
+    /// The cfg property
+    pub property: String,
+    /// Formula over the prepared atoms
+    pub formula: TemporalFormula,
+    /// Whether TLC checks this directly on graph nodes
+    pub tableau_free: bool,
+    /// State atoms checked when a node is reached
+    pub tableau_atoms: Vec<usize>,
+    /// State atoms checked on expansion
+    pub source_atoms: Vec<usize>,
+    /// Step atoms used by this check
+    pub step_atoms: Vec<usize>,
+    /// Automaton in traversal order
+    pub nodes: Vec<TemporalNode>,
+    /// Node sets an accepting run must visit infinitely often
+    pub accept: Vec<Vec<usize>>,
+    /// Accepting sink for a safety-temporal check
+    pub safety_sink: Option<usize>,
+}
+
+/// Startup's complete temporal evaluation order, shared by all projections
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemporalSchedule {
+    /// Every step atom the search records
+    pub used_step: Vec<usize>,
+    /// Fairness constraints of the specification
+    pub fair: Vec<Fairness>,
+    /// Checks in failure order
+    pub checks: Vec<TemporalCheck>,
+    /// Properties with tableaux in cfg order
+    pub tableau_props: Vec<String>,
+    /// State atoms tested on initial and newly kept states
+    pub tableau_atoms: Vec<usize>,
+    /// State atoms tested on expansion
+    pub source_atoms: Vec<usize>,
+    /// TLC's evaluation schedule
+    pub solutions: Vec<TemporalSolution>,
+    /// State atom number of the first compound
+    pub first_compound: usize,
+    /// Compound predicates in dependency order
+    pub compounds: Vec<Compound>,
+}
+
+/// Original atoms and formulas for effectful trace recovery, before renumbering
+#[derive(Debug)]
+pub struct TemporalReplay<'s> {
+    /// Original state atoms
+    pub state: Vec<TemporalAtom<'s>>,
+    /// Original step atoms
+    pub step: Vec<TemporalAtom<'s>>,
+    /// Formulas in evaluation order
+    pub formulas: &'s [TemporalFormula],
+}
+
+/// The prepared temporal checks and the exact atom numbering their schedule uses
+#[derive(Debug)]
+pub struct TemporalPlan<'s> {
+    /// State atoms in schedule order
+    pub state: Vec<TemporalAtom<'s>>,
+    /// Step atoms in schedule order, with guards in the state numbering above
+    pub step: Vec<TemporalAtom<'s>>,
+    /// The order and guards decided at startup
+    pub schedule: &'s TemporalSchedule,
+    /// Original formulas and atoms where startup enabled effectful replay
+    pub replay: Option<TemporalReplay<'s>>,
 }
