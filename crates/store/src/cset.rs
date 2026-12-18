@@ -38,8 +38,10 @@ pub const WIDE_BITS: u32 = 40;
 pub const WIDE_NB: u64 = 1 << 28;
 /// Bits below the count byte, where entries go
 const ENTRY_BITS: u32 = 7 * 64 + COUNT_SHIFT;
-/// Most entries that start in one word: every layout's entries are at least WIDE_BITS wide
-const PER_WORD: u32 = 64_u32.div_ceil(WIDE_BITS);
+/// Narrowest entry: `scan` takes at most two entries to start in one word
+const MIN_WBITS: u32 = 32;
+/// Most entries that start in one word: every layout's entries are at least MIN_WBITS wide
+const PER_WORD: u32 = 64_u32.div_ceil(MIN_WBITS);
 
 /// Sizes derived from the bucket count
 #[derive(Clone, Copy, Debug)]
@@ -48,16 +50,37 @@ pub struct Geo {
     pub rbits: u32,
     pub wbits: u32,
     pub per: u32,
+    /// Bits of a key the set tells apart: 64, or fewer for one shard of a set split by the
+    /// keys' top `64 - kbits` bits, whose every key shares them
+    pub kbits: u32,
 }
 
 impl Geo {
     /// The geometry for `nb` buckets, MIN_NB <= nb <= 2^32
     pub const fn new(nb: u64) -> Self {
+        Self::sub(nb, 64)
+    }
+
+    /// The geometry for `nb` buckets holding keys that agree in their top `64 - kbits` bits,
+    /// 33 <= kbits <= 64: the set reads and stores only the low `kbits`, so a shard of a set
+    /// split by its keys' top bits stores none of those bits. Its keys' first buckets come from
+    /// the 32 bits below them. A shard's remainder is the `kbits - k` bits exactness needs, no
+    /// fewer than 28, so the entries narrow as the set grows: 13 a bucket once the shards
+    /// together pass 2^30 buckets, 14 at 2^32, 15 at most
+    pub const fn sub(nb: u64, kbits: u32) -> Self {
         let k = 63 - nb.leading_zeros();
-        // a wide table stores 36 bits even where fewer would do, so its layout is fixed
-        let rbits = if nb >= WIDE_NB { WIDE_BITS - 4 } else { 64 - k };
+        // a whole-key table stores 36 bits from WIDE_NB buckets even where fewer would do, so
+        // its layout is fixed there, as the kernels expect
+        let rbits = if kbits == 64 && nb >= WIDE_NB {
+            WIDE_BITS - 4
+        } else if kbits - k < MIN_WBITS - 4 {
+            // more remainder than exactness needs, but no narrower than `scan` reads
+            MIN_WBITS - 4
+        } else {
+            kbits - k
+        };
         let wbits = rbits + 4;
-        Self { nb, rbits, wbits, per: ENTRY_BITS / wbits }
+        Self { nb, rbits, wbits, per: ENTRY_BITS / wbits, kbits }
     }
 
     /// Whether this is the fixed 40-bit, 12-entry layout
@@ -73,7 +96,7 @@ impl Geo {
     /// The key's first bucket
     #[inline(always)]
     pub fn home(&self, fp: u64) -> u64 {
-        ((fp >> 32) * self.nb) >> 32
+        (((fp << (64 - self.kbits)) >> 32) * self.nb) >> 32
     }
 
     #[inline(always)]
@@ -100,9 +123,10 @@ impl Geo {
     }
 
     /// The key stored as entry `e` in bucket `j`, the inverse of `add`. The bucket and the
-    /// entry's placement bits give the key's first bucket `h1`, which confines its top 32 bits
-    /// to the values whose multiply-shift lands on `h1`: a run of keys at most 2^(64-k) long
-    /// starting at `lo`, of which the remainder's `rbits >= 64 - k` low bits pick one
+    /// entry's placement bits give the key's first bucket `h1`, which confines the top 32 of
+    /// its `kbits` bits to the values whose multiply-shift lands on `h1`: a run of keys at
+    /// most 2^(kbits-k) long starting at `lo`, of which the remainder's `rbits >= kbits - k`
+    /// low bits pick one. A shard's key comes back as its low `kbits` bits
     pub fn key(&self, j: u64, e: u64) -> u64 {
         let (rem, c, d) = (e >> 4, (e >> 3) & 1, e & MAX_D);
         let h = self.back(j, d);
@@ -110,8 +134,8 @@ impl Geo {
         // the least top half t with (t * nb) >> 32 == h1; h1 < nb <= 2^32 keeps h1 << 32 in
         // range and t < 2^32
         let t = (h1 << 32).div_ceil(self.nb);
-        let lo = t << 32;
-        lo.wrapping_add(rem.wrapping_sub(lo) & mask(self.rbits))
+        let lo = t << (self.kbits - 32);
+        lo.wrapping_add(rem.wrapping_sub(lo) & mask(self.rbits)) & mask(self.kbits)
     }
 
     /// Calls `f` with every key bucket `j`, whose words are `w`, holds
@@ -321,6 +345,78 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn key_inverts_every_placement_of_a_shard() {
+        // a shard of a set split by its keys' top bits stores and gives back only the low
+        // kbits bits, narrow and wide, exact at every bucket count
+        for kbits in [64 - 11, 64 - 4, 36, 33] {
+            for nb in [MIN_NB, 17, 1000, 1 << 16, (1 << 17) + 5, 1 << 20, 1 << 28] {
+                let g = Geo::sub(nb, kbits);
+                let need = kbits - (63 - nb.leading_zeros());
+                assert_eq!(g.rbits, need.max(MIN_WBITS - 4), "kbits {kbits} nb {nb}");
+                assert!(g.wbits >= MIN_WBITS && g.rbits <= kbits, "kbits {kbits} nb {nb}");
+                for fp in keys(5_000, nb ^ kbits as u64).into_iter().chain([0, u64::MAX, 1 << 32, (1 << 32) - 1]) {
+                    let low = fp & mask(kbits);
+                    let rem = g.rem(fp);
+                    let h1 = g.home(fp);
+                    assert_eq!(h1, g.home(low));
+                    let h2 = g.alt(h1, rem);
+                    for c in 0..2 {
+                        for d in 0..=MAX_D {
+                            let j = g.step(if c == 0 { h1 } else { h2 }, d);
+                            assert_eq!(g.key(j, Geo::entry(rem, c, d)), low, "kbits {kbits} nb {nb} fp {fp:#x} c {c} d {d}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shard_finds_what_it_holds_in_every_layout() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // narrow layouts down to the narrowest, 32-bit entries, 15 a bucket: kbits 36 at 512
+        // buckets needs only 27 remainder bits, and 33 at 2^16 only 17
+        for (kbits, nb) in [(53, 64), (53, 1 << 12), (36, 512), (33, 1 << 16), (40, 1000)] {
+            let g = Geo::sub(nb, kbits);
+            let w: Vec<AtomicU64> = (0..nb as usize * WORDS).map(|_| AtomicU64::new(0)).collect();
+            let word = |j: u64, k: usize| &w[j as usize * WORDS + k];
+            let top = 0x5a5a_5a5a_5a5a_5a5au64 & !mask(kbits);
+            let mut held = std::collections::HashSet::new();
+            for fp in keys(nb as usize * g.per as usize * 4 / 5, nb ^ 3) {
+                let fp = top | (fp & mask(kbits));
+                if held.contains(&fp) {
+                    continue;
+                }
+                let ok = g.add(
+                    |j| count(word(j, 7).load(Ordering::Relaxed)),
+                    |j| {
+                        let n = count(word(j, 7).load(Ordering::Relaxed));
+                        (n < g.per).then(|| {
+                            word(j, 7).fetch_add(1 << COUNT_SHIFT, Ordering::Relaxed);
+                            n
+                        })
+                    },
+                    |j, k, bits| {
+                        word(j, k).fetch_or(bits, Ordering::Relaxed);
+                    },
+                    fp,
+                );
+                if ok {
+                    held.insert(fp);
+                }
+            }
+            let load = |j: u64| std::array::from_fn(|k| word(j, k).load(Ordering::Relaxed));
+            assert!(held.len() > nb as usize * g.per as usize / 2, "kbits {kbits} nb {nb}: {} held", held.len());
+            for &fp in &held {
+                assert!(g.has(load, fp), "kbits {kbits} nb {nb} wbits {}: lost {fp:#x}", g.wbits);
+            }
+            let absent = keys(20_000, nb ^ 99).into_iter().map(|k| top | (k & mask(kbits))).filter(|k| !held.contains(k) && g.has(load, *k)).count();
+            assert_eq!(absent, 0, "kbits {kbits} nb {nb} wbits {}", g.wbits);
         }
     }
 
