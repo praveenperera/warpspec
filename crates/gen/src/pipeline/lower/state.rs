@@ -17,7 +17,7 @@ use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal, Typ
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::rep::{Kind, Rep, Universes, graph};
+use super::rep::{Kind, Rep, Universes, graph, index};
 use super::stop::{LR, bug, carry};
 use warpspec_sema::hir::VarId;
 
@@ -90,7 +90,10 @@ impl Fields<'_> {
         let Some(pos) = self.placement.get(self.next) else {
             return bug("missing scalar position");
         };
-        self.next += 1;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| limit(self.var, "scalar position overflow"))?;
         if pos.width() != expected {
             return bug(format!(
                 "scalar position width {} disagrees with expected width {}",
@@ -618,7 +621,7 @@ impl Field {
             (Field::Tuple(fs), Rep::Tuple(rs)) if fs.len() == rs.len() => {
                 let mut all = StagedVal::bool(true);
                 for (i, (f, r)) in fs.iter().zip(rs).enumerate() {
-                    all = all.and(f.fits(&v.clone().field(i as u32)?, r, u)?)?;
+                    all = all.and(f.fits(&v.clone().field(index(i)?)?, r, u)?)?;
                 }
                 all
             }
@@ -626,7 +629,7 @@ impl Field {
                 let mut all = StagedVal::bool(true);
                 for (i, (n, r)) in rs.iter().enumerate() {
                     let f = named(fs, n)?;
-                    all = all.and(f.fits(&v.clone().field(i as u32)?, r, u)?)?;
+                    all = all.and(f.fits(&v.clone().field(index(i)?)?, r, u)?)?;
                 }
                 all
             }
@@ -667,7 +670,7 @@ impl Field {
                 v.clone()
                     .bit_and(StagedVal::u64(!allowed))?
                     .eq(StagedVal::u64(0))?
-                    .and(members.le(StagedVal::u32(elems.len() as u32))?)?
+                    .and(members.le(StagedVal::u32(index(elems.len())?))?)?
             }
             _ => return unmatched(),
         })
@@ -721,13 +724,13 @@ impl Field {
             }
             (Field::Tuple(fs), Rep::Tuple(rs)) if fs.len() == rs.len() => {
                 for (i, (f, r)) in fs.iter().zip(rs).enumerate() {
-                    f.store(b, place, &v.clone().field(i as u32)?, r, u)?;
+                    f.store(b, place, &v.clone().field(index(i)?)?, r, u)?;
                 }
                 Ok(())
             }
             (Field::Record(fs), Rep::Record(rs)) => {
                 for (i, (n, r)) in rs.iter().enumerate() {
-                    named(fs, n)?.store(b, place, &v.clone().field(i as u32)?, r, u)?;
+                    named(fs, n)?.store(b, place, &v.clone().field(index(i)?)?, r, u)?;
                 }
                 Ok(())
             }
@@ -941,7 +944,7 @@ pub fn eq(rep: &Rep, a: &StagedVal, b: &StagedVal, u: &Universes) -> BuildResult
         Rep::Tuple(rs) => {
             let mut all = StagedVal::bool(true);
             for (i, r) in rs.iter().enumerate() {
-                let i = i as u32;
+                let i = index(i)?;
                 all = all.and(eq(r, &a.clone().field(i)?, &b.clone().field(i)?, u)?)?;
             }
             Ok(all)
@@ -949,7 +952,7 @@ pub fn eq(rep: &Rep, a: &StagedVal, b: &StagedVal, u: &Universes) -> BuildResult
         Rep::Record(fs) => {
             let mut all = StagedVal::bool(true);
             for (i, (_, r)) in fs.iter().enumerate() {
-                let i = i as u32;
+                let i = index(i)?;
                 all = all.and(eq(r, &a.clone().field(i)?, &b.clone().field(i)?, u)?)?;
             }
             Ok(all)
