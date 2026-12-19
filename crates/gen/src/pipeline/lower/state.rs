@@ -32,7 +32,7 @@ pub enum Field {
     Int {
         leaf: Option<Leaf>,
         min: i64,
-        bits: u32,
+        max: i64,
     },
     /// The value's index among `values`, none for one value
     Enum {
@@ -148,11 +148,23 @@ impl Fields<'_> {
                 Some(l) => Field::Bool(l),
                 None => return bug("a boolean without a bit"),
             },
-            VarRepr::Int { min, bits } => Field::Int {
-                leaf: self.leaf(*bits)?,
-                min: *min,
-                bits: bits.bits(),
-            },
+            VarRepr::Int { min, max, bits } => {
+                if min > max
+                    || (bits.bits() < 64
+                        && i128::from(*max) - i128::from(*min) >= 1i128 << bits.bits())
+                {
+                    return bug(format!(
+                        "the layout of variable {} has invalid integer bounds {min}..={max} for {} bits",
+                        self.var.index(),
+                        bits.bits()
+                    ));
+                }
+                Field::Int {
+                    leaf: self.leaf(*bits)?,
+                    min: *min,
+                    max: *max,
+                }
+            }
             VarRepr::Enum { values, bits } => {
                 let Some(values) = EnumValues::new(values) else {
                     return bug(format!(
@@ -266,7 +278,7 @@ impl EnumValues {
     }
 
     /// Every value, in index order
-    fn all(&self) -> impl Iterator<Item = &CanonValue> {
+    pub(super) fn all(&self) -> impl Iterator<Item = &CanonValue> {
         self.init.iter().chain(std::iter::once(&self.last))
     }
 
@@ -582,13 +594,9 @@ impl Field {
     pub fn fits(&self, v: &StagedVal, rep: &Rep, u: &Universes) -> LR<StagedVal> {
         Ok(match (self, rep) {
             (Field::Bool(_), Rep::Bool) => StagedVal::bool(true),
-            (Field::Int { min, bits, .. }, Rep::Int) => {
+            (Field::Int { min, max, .. }, Rep::Int) => {
                 let lo = v.clone().ge(StagedVal::i64(*min))?;
-                if *bits >= 63 {
-                    return Ok(lo);
-                }
-                let hi = min.saturating_add((1i64 << bits) - 1);
-                lo.and(v.clone().le(StagedVal::i64(hi))?)?
+                lo.and(v.clone().le(StagedVal::i64(*max))?)?
             }
             (Field::Enum { values, .. }, r) => {
                 let mut any = StagedVal::bool(false);
@@ -805,13 +813,13 @@ impl Field {
                 }
                 _ => Err(format!("{v} is no Boolean")),
             },
-            Field::Int { leaf, min, bits } => match v.node() {
+            Field::Int { leaf, min, max } => match v.node() {
                 Node::Int(i) => {
-                    let raw = i64::from(i) - min;
-                    if raw < 0 || (*bits < 63 && raw >= 1i64 << bits) {
+                    let n = i64::from(i);
+                    if n < *min || n > *max {
                         return Err(format!("{v} is outside the variable's range"));
                     }
-                    put(out, leaf, raw as u64);
+                    put(out, leaf, n.wrapping_sub(*min) as u64);
                     Ok(())
                 }
                 _ => Err(format!("{v} is no integer")),
@@ -1010,6 +1018,7 @@ mod tests {
         let keys: Vec<_> = (0..16).map(|i| tree.int(i)).collect();
         let mut repr = VarRepr::Int {
             min: 0,
+            max: 0,
             bits: Width::ZERO,
         };
         for _ in 0..4 {
@@ -1031,11 +1040,13 @@ mod tests {
             "x",
             VarRepr::Int {
                 min: 0,
+                max: 15,
                 bits: Width::new(4),
             },
         );
         layout.repr = VarRepr::Int {
             min: 0,
+            max: 7,
             bits: Width::new(3),
         };
         assert!(matches!(Field::of(&layout, 1), Err(Stop::Bug(_))));

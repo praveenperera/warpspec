@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use warpspec_abi::FaultKind;
+use warpspec_lir::ir::LayoutId;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_trace::Layout;
 use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::error::ResourceStop;
 
@@ -309,6 +311,7 @@ pub enum VarRepr {
     Bool,
     Int {
         min: i64,
+        max: i64,
         bits: Width,
     },
     Enum {
@@ -480,6 +483,7 @@ pub struct CompiledPackage {
     artifact: CompiledArtifact,
     request: CompileRequest,
     plan: LayoutPlan,
+    decoder: Layout,
 }
 
 impl CompiledPackage {
@@ -491,6 +495,7 @@ impl CompiledPackage {
         artifact: CompiledArtifact,
         request: CompileRequest,
         plan: LayoutPlan,
+        decoder: Layout,
     ) -> Result<Self, LowerError> {
         let (module, purpose) = match &artifact {
             CompiledArtifact::Verdict(m) => (m.module(), ModelPurpose::VerdictReady),
@@ -507,11 +512,27 @@ impl CompiledPackage {
                 "the module calls the checker's runtime, and its request grants no effects".into(),
             ));
         }
+        if !module.meta.optimized
+            || module.meta.layout != Some(LayoutId::of(&decoder))
+            || module.meta.words != decoder.words() as u64
+            || module.meta.words != plan.schema.state_words
+            || module.meta.tlc_action_ids.len() != decoder.slot_names().len()
+        {
+            return Err(LowerError::Internal(
+                "inconsistent compiled state layout or artifact".into(),
+            ));
+        }
         Ok(CompiledPackage {
+            decoder,
             artifact,
             request,
             plan,
         })
+    }
+
+    /// The checked state decoder bound to the optimized module
+    pub fn layout(&self) -> &Layout {
+        &self.decoder
     }
 
     /// The verified module
@@ -546,7 +567,7 @@ mod tests {
         let plan = LayoutPlan {
             schema: StateSchema {
                 vars: Vec::new(),
-                state_words: 0,
+                state_words: 1,
                 total_bits: Width::ZERO,
                 uses_intern: false,
             },
@@ -557,7 +578,10 @@ mod tests {
             has_pruned_checks: false,
             has_liveness: false,
         };
-        let pure = width(1);
+        let decoder = super::Layout::new(1, vec![], vec!["Step".into()], vec![]).unwrap();
+        let mut m = width(1).into_module();
+        m.meta.layout = Some(super::LayoutId::of(&decoder));
+        let pure = verify(warpspec_lir::opt::optimize_lowered(&m)).unwrap();
         assert!(!pure.meta.runtime);
         let mut m = pure.clone().into_module();
         m.meta.runtime = true;
@@ -567,6 +591,7 @@ mod tests {
                 CompiledArtifact::Verdict(m.clone()),
                 CompileRequest::verdict(target),
                 plan.clone(),
+                decoder.clone(),
             )
         };
         for target in [
@@ -597,11 +622,13 @@ mod tests {
                 CompiledArtifact::Verdict(pure.clone()),
                 CompileRequest::probe(ProbePlatform::Cpu),
                 plan.clone(),
+                decoder.clone(),
             ),
             CompiledPackage::new(
                 CompiledArtifact::Probe(pure.clone().into()),
                 CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
                 plan.clone(),
+                decoder.clone(),
             ),
         ];
         let whys: Vec<String> = mismatched

@@ -209,6 +209,16 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     if m.meta.pruned_lowered && !m.meta.pruned_checks {
         return Err(err("meta.pruned_lowered without meta.pruned_checks".into()));
     }
+    if m.meta
+        .sites
+        .iter()
+        .enumerate()
+        .any(|(i, site)| site.id as usize != i)
+    {
+        return Err(err(
+            "fault site index disagrees with its table position".into()
+        ));
+    }
     if let Some(f) = m.all_funcs().find(|f| traced::is_generated(&f.name)) {
         return Err(malformed(&f.name)(
             "the name of a trace walk the verifier writes".into(),
@@ -226,6 +236,7 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     let shape = if m.func("enabled").is_some() || m.func("build").is_some() {
         Some(SlotShape::of(&m)?)
     } else {
+        m.check_action_slots().map_err(err)?;
         None
     };
     if let Some(shape) = &shape {
@@ -992,5 +1003,37 @@ impl Checker<'_> {
                 self.scoped(Scope::Labeled(label.0, Some(ty.clone())), body)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MODULE, VerifyError, verify, verify_probe};
+    use crate::build::ModuleBuilder;
+    use crate::ir::Ty;
+
+    #[test]
+    fn executable_slots_require_an_ordered_action_map() {
+        let mut builder = ModuleBuilder::new();
+        builder.add_u64_const("SLOTS", 2).unwrap();
+        builder
+            .func("instruction", Ty::Unit, false, |f| f.body().ret_unit())
+            .unwrap();
+        let mut m = builder.finish().unwrap();
+        let invalid = VerifyError::Malformed {
+            item: MODULE.into(),
+            reason: "expected one ordered TLC action index per slot".into(),
+        };
+        for ids in [vec![], vec![0], vec![1, 0]] {
+            m.meta.tlc_action_ids = ids;
+            assert_eq!(verify(m.clone()).err(), Some(invalid.clone()));
+            assert_eq!(verify_probe(m.clone()).err(), Some(invalid.clone()));
+        }
+        m.meta.tlc_action_ids = vec![0, 0];
+        assert_eq!(verify(m.clone()).unwrap().meta.tlc_action_ids, [0, 0]);
+        m.consts.retain(|c| c.name != "SLOTS");
+        m.meta.tlc_action_ids.clear();
+        m.funcs[0].name = "next_slot_0".into();
+        assert_eq!(verify(m).err(), Some(invalid));
     }
 }

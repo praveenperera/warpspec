@@ -54,6 +54,7 @@ pub fn slot() -> ModuleBuilder {
     for name in ["W", "SLOTS", "MASK_WORDS"] {
         m.add_u64_const(name, 1).unwrap();
     }
+    m.meta_mut().tlc_action_ids = vec![0];
     m.func("enabled", state(), false, |f| {
         f.param("s", state(), Pass::Ref)?;
         f.body().ret(V::fill(V::u64(1), 1))

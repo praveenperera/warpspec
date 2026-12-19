@@ -1,5 +1,5 @@
-//! The decoders of the states a CONSTRAINT or ACTION_CONSTRAINT prunes, which a counterexample
-//! ending at one prints ([`PrunedTrace`])
+//! Decoders for packed states and for states a CONSTRAINT or ACTION_CONSTRAINT prunes
+//! ([`PrunedTrace`])
 //!
 //! The walk stores every successor in its packed form before the constraint decides, so a
 //! pruned successor is one the layout holds: `pruned_var` rebuilds it from its parent through
@@ -11,15 +11,183 @@
 use std::collections::HashMap;
 
 use warpspec_lir::build::abi::build_outcome;
+use warpspec_lir::build::state::Leaf;
 use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{HostFn, Int, Pass, PrunedTrace, Ty, VisitOp};
+use warpspec_trace::{
+    Layout, Val,
+    layout::{Lay, Map, Pos, Ty as Packed, Var},
+};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
+use warpspec_value::text::is_name;
 
 use super::rep::{Kind, Rep};
+use super::state::Field;
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, Role, u64v};
-use super::{U32, slot_fn, words_ty};
-use crate::pipeline::core_ir::CoreProgram;
+use super::{ExecutableSlot, U32, slot_fn, words_ty};
+use crate::pipeline::StateSchema;
+
+/// Build the decoder from the exact leaves checked by [Field::of]
+pub(super) fn layout(
+    l: &Lowering<'_>,
+    schema: &StateSchema,
+    slots: &[ExecutableSlot<'_>],
+) -> LR<Layout> {
+    let mut decoder = Decoder {
+        univs: Vec::new(),
+        l,
+    };
+    let vars = schema
+        .vars
+        .iter()
+        .zip(l.fields)
+        .zip(l.var_reps)
+        .map(|((var, field), rep)| {
+            Ok(Var {
+                name: var.name.clone(),
+                lay: decoder.field(field, rep)?,
+            })
+        })
+        .collect::<LR<_>>()?;
+    let slots = slots.iter().map(|slot| slot.source.name.clone()).collect();
+    let words =
+        usize::try_from(schema.state_words).or_else(|_| bug("state too wide for decoder"))?;
+    Layout::new(words, vars, slots, decoder.univs).or_else(bug)
+}
+
+fn pos(leaf: Option<Leaf>) -> LR<Pos> {
+    // a constant at an exact word boundary need not address the next word
+    let Some(p) = leaf else {
+        return Ok(Pos {
+            word: 0,
+            off: 0,
+            width: 0,
+        });
+    };
+    Ok(Pos {
+        word: usize::try_from(p.word()).or_else(|_| bug("state word past usize"))?,
+        off: p.off(),
+        width: p.width(),
+    })
+}
+
+fn atom(v: &CanonValue) -> LR<Val> {
+    Ok(match v.node() {
+        Node::Int(i) => Val::Int(i64::from(i)),
+        Node::Bool(b) => Val::Bool(b),
+        Node::Str(_) => Val::Str(atom_text(v)),
+        Node::Model(_) => Val::Model(atom_text(v)),
+        _ => return bug("a non-scalar packed universe member"),
+    })
+}
+
+struct Decoder<'a, 'm> {
+    univs: Vec<Vec<Val>>,
+    l: &'a Lowering<'m>,
+}
+
+impl Decoder<'_, '_> {
+    fn universe<'v>(&mut self, values: impl Iterator<Item = &'v CanonValue>) -> LR<usize> {
+        let members = values.map(atom).collect::<LR<Vec<_>>>()?;
+        if let Some(i) = self.univs.iter().position(|u| *u == members) {
+            return Ok(i);
+        }
+        self.univs.push(members);
+        Ok(self.univs.len() - 1)
+    }
+
+    fn field(&mut self, f: &Field, rep: &Rep) -> LR<Lay> {
+        let leaf = |p, ty| Ok(Lay::Leaf { at: pos(p)?, ty });
+        match (f, rep) {
+            (Field::Bool(p), _) => leaf(Some(*p), Packed::Bool),
+            (Field::Int { leaf: p, min, max }, _) => leaf(*p, Packed::Range { lo: *min, hi: *max }),
+            (Field::Enum { leaf: p, values }, _) => leaf(
+                *p,
+                Packed::Enum {
+                    univ: self.universe(values.all())?,
+                },
+            ),
+            (Field::BitSet { leaf: p, universe }, _) => leaf(
+                *p,
+                Packed::Set {
+                    univ: self.universe(universe.iter())?,
+                    len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
+                },
+            ),
+            (Field::Tuple(fs), Rep::Tuple(rs)) => {
+                let xs = fs
+                    .iter()
+                    .zip(rs)
+                    .map(|(f, r)| self.field(f, r))
+                    .collect::<LR<Vec<_>>>()?;
+
+                Ok(Lay::Map(Map::Seq(xs)))
+            }
+            (Field::Record(fs), Rep::Record(rs)) => {
+                if fs.len() != rs.len() {
+                    return bug("record field count mismatch");
+                }
+                if rs.is_empty() {
+                    return Ok(Lay::Map(Map::Seq(Vec::new())));
+                }
+                let mut out = Vec::new();
+                for i in self.l.record_order(rs)? {
+                    let (name, r) = &rs[i];
+                    let Some((_, field)) = fs.iter().find(|(n, _)| n == name) else {
+                        return bug("missing record field");
+                    };
+                    out.push((name.clone(), self.field(field, r)?));
+                }
+                if out.iter().all(|(name, _)| is_name(name)) {
+                    Ok(Lay::Map(Map::Rec(out)))
+                } else {
+                    Ok(Lay::Map(Map::Fun(
+                        out.into_iter()
+                            .map(|(name, lay)| (Val::Str(name), lay))
+                            .collect(),
+                    )))
+                }
+            }
+            (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
+                let xs = range
+                    .iter()
+                    .map(|x| self.field(x, r))
+                    .collect::<LR<Vec<_>>>()?;
+                let map = if keys.iter().enumerate().all(
+                    |(i, key)| matches!(key.node(), Node::Int(n) if usize::try_from(n) == Ok(i + 1)),
+                ) {
+                    Map::Seq(xs)
+                } else if *k == Kind::Str
+                    && !keys.is_empty()
+                    && keys.iter().all(|key| is_name(&atom_text(key)))
+                {
+                    Map::Rec(keys.iter().map(atom_text).zip(xs).collect())
+                } else {
+                    Map::Fun(
+                        keys.iter()
+                            .zip(xs)
+                            .map(|(k, x)| Ok((atom(k)?, x)))
+                            .collect::<LR<_>>()?,
+                    )
+                };
+                Ok(Lay::Map(map))
+            }
+            (Field::Seq { len, elems }, Rep::Seq(r, _)) => Ok(Lay::Sequence {
+                len: pos(*len)?,
+                elems: elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?,
+            }),
+            (Field::Sparse { count, elems }, Rep::Set(k)) => {
+                let r = super::state::scalar_rep(*k);
+                Ok(Lay::Members {
+                    count: pos(*count)?,
+                    elems: elems.iter().map(|x| self.field(x, &r)).collect::<LR<_>>()?,
+                })
+            }
+            _ => bug("decoder field disagrees with its representation"),
+        }
+    }
+}
 
 /// The strings the visitor calls name, by index
 #[derive(Default)]
@@ -60,7 +228,7 @@ fn atom_text(v: &CanonValue) -> String {
 /// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
     l: &Lowering<'_>,
-    program: &CoreProgram,
+    slots: &[ExecutableSlot<'_>],
     words: u64,
     runtime: bool,
     init: &[&[CanonValue]],
@@ -83,7 +251,7 @@ pub fn pruned_trace(
     }
     let mut out = ModuleBuilder::new();
     out.meta_mut().words = words;
-    slot_fn(&mut out, l, program, words, Role::Build, "pruned_build")?;
+    slot_fn(&mut out, l, slots, words, Role::Build, "pruned_build")?;
     let visit = Visit {
         l,
         strings: &strings,
@@ -176,12 +344,27 @@ fn constant_ops(v: &CanonValue, out: &mut Vec<VisitOp>) {
             out.push(VisitOp::Close);
         }
         Node::Rec(fs) => {
-            out.push(VisitOp::Open(warpspec_abi::KIND_REC));
-            for (n, x) in fs {
-                out.push(VisitOp::Field(Reader.str_text(n).to_owned()));
-                constant_ops(x, out);
+            if fs.is_empty() {
+                out.push(VisitOp::Open(warpspec_abi::KIND_SEQ));
+                out.push(VisitOp::Close);
+            } else {
+                let as_rec = fs.iter().all(|(n, _)| is_name(Reader.str_text(n)));
+                out.push(VisitOp::Open(if as_rec {
+                    warpspec_abi::KIND_REC
+                } else {
+                    warpspec_abi::KIND_FUN
+                }));
+                for (n, x) in fs {
+                    let text = Reader.str_text(n).to_owned();
+                    if as_rec {
+                        out.push(VisitOp::Field(text));
+                    } else {
+                        out.push(VisitOp::String(text));
+                    }
+                    constant_ops(x, out);
+                }
+                out.push(VisitOp::Close);
             }
-            out.push(VisitOp::Close);
         }
         Node::Fun(kvs) => {
             out.push(VisitOp::Open(warpspec_abi::KIND_FUN));
@@ -286,12 +469,32 @@ impl Visit<'_> {
                 Self::close(b)
             }
             Rep::Record(fs) => {
+                if fs.is_empty() {
+                    Self::open(b, warpspec_abi::KIND_SEQ)?;
+                    return Self::close(b);
+                }
                 let order = self.l.record_order(fs)?;
-                Self::open(b, warpspec_abi::KIND_REC)?;
+                let as_rec = fs.iter().all(|(n, _)| is_name(n));
+                Self::open(
+                    b,
+                    if as_rec {
+                        warpspec_abi::KIND_REC
+                    } else {
+                        warpspec_abi::KIND_FUN
+                    },
+                )?;
                 for j in order {
                     let (n, r) = &fs[j];
                     let name = self.strings.get(n)?;
-                    Self::host(b, HostFn::VisitField, vec![name])?;
+                    Self::host(
+                        b,
+                        if as_rec {
+                            HostFn::VisitField
+                        } else {
+                            HostFn::VisitString
+                        },
+                        vec![name],
+                    )?;
                     self.rep(b, x.clone().field(j as u32)?, r)?;
                 }
                 Self::close(b)
@@ -342,8 +545,7 @@ impl Visit<'_> {
             }
             Self::close(b)
         };
-        let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
-            let record = k == Kind::Str;
+        let emit_keyed = |b: &mut BlockBuilder<'_, '_>, record: bool| -> LR<()> {
             Self::open(
                 b,
                 if record {
@@ -368,6 +570,30 @@ impl Visit<'_> {
                 })?;
             }
             Self::close(b)
+        };
+        let non_name_mask: u64 = if k == Kind::Str {
+            keys.iter()
+                .enumerate()
+                .filter(|(_, key)| !is_name(&atom_text(key)))
+                .fold(0u64, |acc, (j, _)| acc | (1u64 << j))
+        } else {
+            0
+        };
+        let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
+            if k != Kind::Str {
+                emit_keyed(b, false)
+            } else if non_name_mask == 0 {
+                emit_keyed(b, true)
+            } else {
+                let all_names = mask.get().bit_and(u64v(non_name_mask))?.eq(u64v(0))?;
+                carry(|held| {
+                    b.if_else(
+                        all_names,
+                        |b| held.hold(emit_keyed(b, true)),
+                        |b| held.hold(emit_keyed(b, false)),
+                    )
+                })
+            }
         };
         carry(|held| b.if_else(seq, |b| held.hold(as_seq(b)), |b| held.hold(as_keyed(b))))
     }

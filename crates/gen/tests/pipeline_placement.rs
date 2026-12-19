@@ -7,8 +7,14 @@ use warpspec_trace::Val;
 use warpspec_trace::layout::{Lay, Layout, Pos, Ty, Var};
 
 fn int(bits: u32) -> VarRepr {
+    let max = if bits < 63 {
+        (1i64 << bits) - 1
+    } else {
+        i64::MAX
+    };
     VarRepr::Int {
         min: 0,
+        max,
         bits: Width::new(bits),
     }
 }
@@ -264,10 +270,7 @@ fn constant_state_round_trips_through_one_zero_word() {
             assert_eq!((p.word(), p.offset(), p.width().bits()), (0, 0, 0));
             let init = &package.lir().unwrap().module().meta.init;
             assert_eq!(init, &[0]);
-            assert_eq!(
-                package.layout().unwrap().decode_var(init, 0),
-                Some(Val::Int(42))
-            );
+            assert_eq!(package.layout().decode_var(init, 0), Some(Val::Int(42)));
             Ok(())
         },
     )
@@ -320,7 +323,7 @@ fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
             assert_eq!((schema.total_bits.bits(), schema.state_words), (64, 1));
             let p = schema.vars[4].placement().get(0).unwrap();
             assert_eq!((p.word(), p.offset(), p.width().bits()), (1, 0, 0));
-            let decoder = package.layout().unwrap();
+            let decoder = package.layout();
             let init = &package.lir().unwrap().module().meta.init;
             assert!(!init.is_empty());
             assert_eq!(decoder.decode_var(&init[..1], 4), Some(Val::Int(42)));
@@ -371,6 +374,7 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
                     // keep bit_offset/bit_width/placement at 2 bits while mutating repr to 1 bit
                     p.schema.vars[0].repr = VarRepr::Int {
                         min: 0,
+                        max: 1,
                         bits: Width::new(1),
                     };
                 });

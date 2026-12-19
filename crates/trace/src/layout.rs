@@ -2,7 +2,7 @@
 //! they decode into TLA+ values, so a backend can print a state without compiling decoder
 //! code for its spec
 //!
-//! The generator writes one beside its lowering (`gen/src/layout.rs`), mirroring the
+//! The generator binds one to the verified model, mirroring the
 //! decoders emitted into the generated Rust (`crates/lir/src/rust_emit/decode.rs`), so a state
 //! decodes and prints here exactly as the CPU runner prints it
 
@@ -37,12 +37,20 @@ impl<T> Map<T> {
     }
 
     /// The value with each member decoded by `f`
-    fn decode(&self, mut f: impl FnMut(&T) -> Val) -> Val {
-        match self {
-            Map::Seq(xs) => Val::Seq(xs.iter().map(f).collect()),
-            Map::Rec(xs) => Val::Rec(xs.iter().map(|(n, x)| (n.clone(), f(x))).collect()),
-            Map::Fun(xs) => Val::Fun(xs.iter().map(|(k, x)| (k.clone(), f(x))).collect()),
-        }
+    fn decode(&self, mut f: impl FnMut(&T) -> Option<Val>) -> Option<Val> {
+        Some(match self {
+            Map::Seq(xs) => Val::Seq(xs.iter().map(f).collect::<Option<_>>()?),
+            Map::Rec(xs) => Val::Rec(
+                xs.iter()
+                    .map(|(n, x)| Some((n.clone(), f(x)?)))
+                    .collect::<Option<_>>()?,
+            ),
+            Map::Fun(xs) => Val::Fun(
+                xs.iter()
+                    .map(|(k, x)| Some((k.clone(), f(x)?)))
+                    .collect::<Option<_>>()?,
+            ),
+        })
     }
 }
 
@@ -52,6 +60,11 @@ pub enum Ty {
     /// The bits plus `lo`
     Int {
         lo: i64,
+    },
+    /// An integer with a closed upper bound, excluding unused bit patterns
+    Range {
+        lo: i64,
+        hi: i64,
     },
     Bool,
     /// An index into universe `univ`
@@ -148,6 +161,10 @@ pub enum Lay {
     },
     /// A record or function whose members are placed apart
     Map(Map<Lay>),
+    /// A length followed by independently placed sequence elements
+    Sequence { len: Pos, elems: Vec<Lay> },
+    /// A count followed by independently placed members in TLC order
+    Members { count: Pos, elems: Vec<Lay> },
     /// A function whose domain varies: its domain as bitset chunks over the universe, chunk
     /// `c` holding keys from `64 * c`, then one leaf of type `val` per key in universe order
     Dom {
@@ -175,6 +192,39 @@ pub struct Layout {
     pub(crate) vars: Vec<Var>,
     slots: Vec<String>,
     pub(crate) univs: Vec<Vec<Val>>,
+    #[serde(skip)]
+    masks: std::collections::BTreeMap<usize, u64>,
+}
+
+impl Pos {
+    fn mask(&self) -> u64 {
+        if self.width == 0 {
+            0
+        } else {
+            (u64::MAX >> (64 - self.width)) << self.off
+        }
+    }
+}
+
+impl Lay {
+    fn positions(&self, f: &mut impl FnMut(&Pos) -> Result<(), String>) -> Result<(), String> {
+        match self {
+            Self::Leaf { at, .. } => f(at),
+            Self::Wide { parts, .. } | Self::Set { chunks: parts, .. } => {
+                parts.iter().try_for_each(f)
+            }
+            Self::Sparse { count, slots, .. } => {
+                f(count)?;
+                slots.iter().try_for_each(f)
+            }
+            Self::Map(m) => m.members().try_for_each(|x| x.positions(f)),
+            Self::Sequence { len, elems } | Self::Members { count: len, elems } => {
+                f(len)?;
+                elems.iter().try_for_each(|x| x.positions(f))
+            }
+            Self::Dom { chunks, vals, .. } => chunks.iter().chain(vals).try_for_each(f),
+        }
+    }
 }
 
 /// A layout as read, before `Layout::new` checks it
@@ -184,11 +234,6 @@ struct Unchecked {
     vars: Vec<Var>,
     slots: Vec<String>,
     univs: Vec<Vec<Val>>,
-}
-
-/// A handle decoded without the model's arena, which states print as a placeholder
-fn unresolved(_: u32) -> Val {
-    Val::Model("?".into())
 }
 
 impl TryFrom<Unchecked> for Layout {
@@ -237,15 +282,28 @@ impl Layout {
         slots: Vec<String>,
         univs: Vec<Vec<Val>>,
     ) -> Result<Self, String> {
-        let l = Self {
+        let mut l = Self {
+            masks: Default::default(),
             words,
             vars,
             slots,
             univs,
         };
+        if words == 0 {
+            return Err("a state needs at least one word".into());
+        }
         for v in &l.vars {
             l.check_lay(&v.lay)
                 .map_err(|e| format!("variable {}: {e}", v.name))?;
+            v.lay.positions(&mut |p| {
+                let used = l.masks.entry(p.word).or_default();
+                let mask = p.mask();
+                if *used & mask != 0 {
+                    return Err(format!("overlapping bits in variable {}", v.name));
+                }
+                *used |= mask;
+                Ok(())
+            })?;
         }
         Ok(l)
     }
@@ -348,6 +406,10 @@ impl Layout {
                 }
                 self.check_ty(ty)
             }
+            Lay::Sequence { len, elems } | Lay::Members { count: len, elems } => {
+                self.check_pos(len)?;
+                elems.iter().try_for_each(|x| self.check_lay(x))
+            }
             Lay::Map(m) => m.members().try_for_each(|x| self.check_lay(x)),
             Lay::Dom { dom, chunks, vals } => {
                 self.check_dom(dom)?;
@@ -376,10 +438,27 @@ impl Layout {
         };
         match ty {
             Ty::Int { .. } | Ty::Bool | Ty::Handle => Ok(()),
-            Ty::Enum { univ } => self.check_univ(*univ),
+            Ty::Range { lo, hi } => {
+                if lo <= hi {
+                    Ok(())
+                } else {
+                    Err("empty integer range".into())
+                }
+            }
+            Ty::Enum { univ } => {
+                self.check_univ(*univ)?;
+                if self.univs[*univ].is_empty() {
+                    return Err("empty enumeration".into());
+                }
+                Ok(())
+            }
             Ty::Set { univ, len } => {
                 fits("a set", Some(u64::from(*len)))?;
-                self.check_univ(*univ)
+                self.check_univ(*univ)?;
+                if *len as usize > self.univs[*univ].len() {
+                    return Err("set exceeds its universe".into());
+                }
+                Ok(())
             }
             Ty::Seq {
                 elem,
@@ -444,45 +523,52 @@ impl Layout {
         &self.slots
     }
 
-    /// Variable `i` of `state` (`words` words), or `None` past the last variable
-    ///
-    /// # Panics
-    /// When `state` holds fewer than `words` words
+    /// Decode one variable, rejecting an invalid index, state or code
     pub fn decode_var(&self, state: &[u64], i: usize) -> Option<Val> {
-        self.decode_var_with(state, i, &unresolved)
+        self.check_state(state).ok()?;
+        self.lay(state, &self.vars.get(i)?.lay, None)
     }
 
-    /// [`Self::decode_var`], reading each handle into the model's arena with `handle`
-    ///
-    /// # Panics
-    /// When `state` holds fewer than `words` words
+    /// Decode one variable, resolving handles through the model's arena
     pub fn decode_var_with(
         &self,
         state: &[u64],
         i: usize,
         handle: &dyn Fn(u32) -> Val,
     ) -> Option<Val> {
-        assert!(
-            state.len() >= self.words,
-            "a state of {} words decoded as {}",
-            state.len(),
-            self.words
-        );
-        self.vars.get(i).map(|v| self.lay(state, &v.lay, handle))
+        self.check_state(state).ok()?;
+        self.lay(state, &self.vars.get(i)?.lay, Some(handle))
+    }
+
+    fn check_state(&self, state: &[u64]) -> Result<(), String> {
+        if state.len() != self.words {
+            return Err(format!(
+                "expected {} state words, got {}",
+                self.words,
+                state.len()
+            ));
+        }
+        for (i, word) in state.iter().enumerate() {
+            if word & !self.masks.get(&i).copied().unwrap_or(0) != 0 {
+                return Err(format!("nonzero padding in state word {i}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up a slot from an untrusted trace without inventing an action
+    pub fn try_slot_name(&self, k: u32) -> Option<&str> {
+        self.slots.get(k as usize).map(String::as_str)
     }
 
     /// The TLC action successor slot `k` belongs to, the name a trace gives its step
     pub fn slot_name(&self, k: u32) -> &str {
-        self.slots.get(k as usize).map_or("Next", String::as_str)
+        self.try_slot_name(k).unwrap_or("Next")
     }
 
     /// Member `i` of universe `u`; a code past the universe is no value the encoding writes
-    fn member(&self, u: usize, i: u128) -> Val {
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| self.univs[u].get(i))
-            .cloned()
-            .unwrap_or_else(|| Val::Model("?".into()))
+    fn member(&self, u: usize, i: u128) -> Option<Val> {
+        self.univs.get(u)?.get(usize::try_from(i).ok()?).cloned()
     }
 
     fn leaf(s: &[u64], p: &Pos) -> u128 {
@@ -490,7 +576,12 @@ impl Layout {
     }
 
     /// The sequence of type `ty` whose fields `get(off, width)` reads
-    fn seq(&self, ty: &Ty, get: impl Fn(u32, u32) -> u128, h: &dyn Fn(u32) -> Val) -> Val {
+    fn seq(
+        &self,
+        ty: &Ty,
+        get: impl Fn(u32, u32) -> u128,
+        h: Option<&dyn Fn(u32) -> Val>,
+    ) -> Option<Val> {
         let Ty::Seq {
             elem,
             cap,
@@ -500,8 +591,19 @@ impl Layout {
         else {
             unreachable!("only a sequence is decoded as one")
         };
-        let n = get(0, *len_bits).min(u128::from(*cap)) as u32;
-        Val::Seq(
+        let n = u32::try_from(get(0, *len_bits)).ok()?;
+        if u64::from(n) > *cap {
+            return None;
+        }
+        if *elem_bits != 0
+            && (u64::from(n)..*cap).any(|i| {
+                let at = u64::from(*len_bits) + i * u64::from(*elem_bits);
+                u32::try_from(at).map_or(true, |at| get(at, *elem_bits) != 0)
+            })
+        {
+            return None;
+        }
+        Some(Val::Seq(
             (0..n)
                 .map(|i| {
                     let at = elem_bits
@@ -510,24 +612,35 @@ impl Layout {
                         .unwrap_or(u32::MAX);
                     self.ty(elem, get(at, *elem_bits), h)
                 })
-                .collect(),
-        )
+                .collect::<Option<_>>()?,
+        ))
     }
 
-    fn ty(&self, ty: &Ty, raw: u128, h: &dyn Fn(u32) -> Val) -> Val {
-        match ty {
-            Ty::Handle => h(raw as u32),
+    fn ty(&self, ty: &Ty, raw: u128, h: Option<&dyn Fn(u32) -> Val>) -> Option<Val> {
+        Some(match ty {
+            Ty::Handle => h?(u32::try_from(raw).ok()?),
             // the generated decoder adds in i64, which wraps in a release build
             Ty::Int { lo } => Val::Int((raw as u64 as i64).wrapping_add(*lo)),
+            Ty::Range { lo, hi } => {
+                let i = i128::from(*lo)
+                    .checked_add(i128::try_from(raw).ok()?)
+                    .and_then(|n| i64::try_from(n).ok())?;
+                if i > *hi {
+                    return None;
+                }
+                Val::Int(i)
+            }
+            Ty::Bool if raw > 1 => return None,
             Ty::Bool => Val::Bool(raw != 0),
-            Ty::Enum { univ } => self.member(*univ, raw),
+            Ty::Enum { univ } => return self.member(*univ, raw),
+            Ty::Set { len, .. } if raw != bits(raw, 0, *len) => return None,
             Ty::Set { univ, len } => Val::Set(
                 (0..*len)
                     .filter(|&i| bits(raw, i, 1) != 0)
                     .map(|i| self.member(*univ, u128::from(i)))
-                    .collect(),
+                    .collect::<Option<_>>()?,
             ),
-            Ty::Seq { .. } => self.seq(ty, |off, width| bits(raw, off, width), h),
+            Ty::Seq { .. } => return self.seq(ty, |off, width| bits(raw, off, width), h),
             Ty::Var {
                 tag_bits,
                 fields,
@@ -535,29 +648,32 @@ impl Layout {
             } => {
                 let k = bits(raw, 0, *tag_bits);
                 if let Some((_, v)) = atoms.iter().find(|(i, _)| u128::from(*i) == k) {
-                    return v.clone();
+                    return Some(v.clone());
                 }
                 let mut off = *tag_bits;
                 let mut out = Vec::new();
                 for f in fields {
                     if f.shapes.iter().any(|&s| u128::from(s) == k) {
-                        out.push((f.name.clone(), self.ty(&f.ty, bits(raw, off, f.bits), h)));
+                        out.push((f.name.clone(), self.ty(&f.ty, bits(raw, off, f.bits), h)?));
                     }
                     off = off.saturating_add(f.bits);
+                }
+                if out.is_empty() && !fields.is_empty() {
+                    return None;
                 }
                 Val::Rec(out)
             }
             Ty::Map(m) => {
                 let mut off = 0u32;
-                m.decode(|f| {
+                return m.decode(|f| {
                     let v = self.ty(&f.ty, bits(raw, off, f.bits), h);
                     off = off.saturating_add(f.bits);
                     v
-                })
+                });
             }
             Ty::Dom(d) => {
                 let n = self.univs[d.univ].len() as u32;
-                self.dom(
+                return self.dom(
                     d.univ,
                     &d.names,
                     |i| bits(raw, i as u32, 1) != 0,
@@ -570,9 +686,9 @@ impl Layout {
                             .unwrap_or(u32::MAX);
                         self.ty(&d.val.ty, bits(raw, at, d.val.bits), h)
                     },
-                )
+                );
             }
-        }
+        })
     }
 
     /// The function with domain `{k \in univ : has(k)}` and values `val(k)`, keyed as the
@@ -582,8 +698,8 @@ impl Layout {
         univ: usize,
         names: &[bool],
         has: impl Fn(usize) -> bool,
-        mut val: impl FnMut(usize) -> Val,
-    ) -> Val {
+        mut val: impl FnMut(usize) -> Option<Val>,
+    ) -> Option<Val> {
         let keys = &self.univs[univ];
         // the universe positions of keys 1, 2, ..., as far as it holds them
         let mut pre = Vec::new();
@@ -595,10 +711,12 @@ impl Layout {
         }
         let n = (0..keys.len()).filter(|&i| has(i)).count();
         if n <= pre.len() && pre[..n].iter().all(|&i| has(i)) {
-            return Val::Seq(pre[..n].iter().map(|&i| val(i)).collect());
+            return Some(Val::Seq(
+                pre[..n].iter().map(|&i| val(i)).collect::<Option<_>>()?,
+            ));
         }
         let present: Vec<usize> = (0..keys.len()).filter(|&i| has(i)).collect();
-        if present.iter().all(|&i| names[i]) {
+        Some(if present.iter().all(|&i| names[i]) {
             Val::Rec(
                 present
                     .into_iter()
@@ -607,21 +725,21 @@ impl Layout {
                             Val::Str(n) => n.clone(),
                             other => other.to_string(),
                         };
-                        (name, val(i))
+                        Some((name, val(i)?))
                     })
-                    .collect(),
+                    .collect::<Option<_>>()?,
             )
         } else {
             Val::Fun(
                 present
                     .into_iter()
-                    .map(|i| (keys[i].clone(), val(i)))
-                    .collect(),
+                    .map(|i| Some((keys[i].clone(), val(i)?)))
+                    .collect::<Option<_>>()?,
             )
-        }
+        })
     }
 
-    fn lay(&self, s: &[u64], lay: &Lay, h: &dyn Fn(u32) -> Val) -> Val {
+    fn lay(&self, s: &[u64], lay: &Lay, h: Option<&dyn Fn(u32) -> Val>) -> Option<Val> {
         match lay {
             Lay::Leaf { at, ty } => self.ty(ty, Self::leaf(s, at), h),
             Lay::Wide { parts, ty } if parts.len() > 2 => {
@@ -638,10 +756,10 @@ impl Layout {
                 for (c, p) in chunks.iter().enumerate() {
                     let b = Self::leaf(s, p);
                     for i in (0..p.width).filter(|&i| bits(b, i, 1) != 0) {
-                        out.push(self.member(*univ, 64 * c as u128 + u128::from(i)));
+                        out.push(self.member(*univ, 64 * c as u128 + u128::from(i))?);
                     }
                 }
-                Val::Set(out)
+                Some(Val::Set(out))
             }
             Lay::Sparse {
                 count,
@@ -649,14 +767,76 @@ impl Layout {
                 key,
                 ty,
             } => {
-                let n = usize::try_from(Self::leaf(s, count)).unwrap_or(usize::MAX);
-                Val::Set(
-                    slots
+                let n = usize::try_from(Self::leaf(s, count)).ok()?;
+                if slots.get(n..)?.iter().any(|p| Self::leaf(s, p) != 0) {
+                    return None;
+                }
+                Some(Val::Set(
+                    slots[..n]
                         .iter()
-                        .take(n)
                         .map(|p| self.ty(ty, Self::member_bits(key, Self::leaf(s, p)), h))
-                        .collect(),
-                )
+                        .collect::<Option<_>>()?,
+                ))
+            }
+            Lay::Sequence { len, elems } | Lay::Members { count: len, elems } => {
+                let n = usize::try_from(Self::leaf(s, len)).ok()?;
+                for unused in elems.get(n..)? {
+                    unused
+                        .positions(&mut |p| {
+                            if Self::leaf(s, p) == 0 {
+                                Ok(())
+                            } else {
+                                Err("unused element".into())
+                            }
+                        })
+                        .ok()?;
+                }
+                let values = elems[..n]
+                    .iter()
+                    .map(|x| self.lay(s, x, h))
+                    .collect::<Option<Vec<_>>>()?;
+                if matches!(lay, Lay::Members { .. }) {
+                    let ordered = match elems[..n].first() {
+                        Some(Lay::Leaf {
+                            ty: Ty::Enum { univ },
+                            ..
+                        }) if elems[..n].iter().all(
+                            |x| matches!(x, Lay::Leaf { ty: Ty::Enum { univ: u }, .. } if u == univ),
+                        ) =>
+                        {
+                            elems[..n].windows(2).all(|w| match (&w[0], &w[1]) {
+                                (Lay::Leaf { at: a, .. }, Lay::Leaf { at: b, .. }) => {
+                                    Self::leaf(s, a) < Self::leaf(s, b)
+                                }
+                                _ => false,
+                            })
+                        }
+                        _ if values.iter().all(|v| matches!(v, Val::Bool(_))) => {
+                            values.windows(2).all(|w| match (&w[0], &w[1]) {
+                                (Val::Bool(a), Val::Bool(b)) => a < b,
+                                _ => false,
+                            })
+                        }
+                        _ if values.iter().all(|v| matches!(v, Val::Int(_))) => {
+                            values.windows(2).all(|w| match (&w[0], &w[1]) {
+                                (Val::Int(a), Val::Int(b)) => a < b,
+                                _ => false,
+                            })
+                        }
+                        _ => !values
+                            .iter()
+                            .enumerate()
+                            .any(|(i, v)| values[..i].contains(v)),
+                    };
+                    if !ordered {
+                        return None;
+                    }
+                }
+                Some(if matches!(lay, Lay::Sequence { .. }) {
+                    Val::Seq(values)
+                } else {
+                    Val::Set(values)
+                })
             }
             Lay::Map(m) => m.decode(|x| self.lay(s, x, h)),
             Lay::Dom { dom, chunks, vals } => self.dom(
@@ -686,21 +866,26 @@ impl Layout {
         })
     }
 
-    /// Every variable of `state` (`words` words), by name in order
-    ///
-    /// # Panics
-    /// When `state` holds fewer than `words` words
-    pub fn decode(&self, state: &[u64]) -> Vec<(&str, Val)> {
-        assert!(
-            state.len() >= self.words,
-            "a state of {} words decoded as {}",
-            state.len(),
-            self.words
-        );
+    /// Decode a complete state or identify the invalid word or variable
+    pub fn try_decode(&self, state: &[u64]) -> Result<Vec<(&str, Val)>, String> {
+        self.check_state(state)?;
         self.vars
             .iter()
-            .map(|v| (v.name.as_str(), self.lay(state, &v.lay, &unresolved)))
+            .map(|v| {
+                let value = self
+                    .lay(state, &v.lay, None)
+                    .ok_or_else(|| format!("invalid packed value for {}", v.name))?;
+                Ok((v.name.as_str(), value))
+            })
             .collect()
+    }
+
+    /// Decode a trusted state for trace rendering
+    ///
+    /// # Panics
+    /// If the state does not match the layout
+    pub fn decode(&self, state: &[u64]) -> Vec<(&str, Val)> {
+        self.try_decode(state).expect("invalid packed trace state")
     }
 
     /// `state` as TLC prints a state: one `/\ name = value` line per variable, or just
@@ -716,6 +901,47 @@ mod tests {
 
     fn pos(word: usize, off: u32, width: u32) -> Pos {
         Pos { word, off, width }
+    }
+
+    #[test]
+    fn placed_elements_reject_unused_storage_and_invalid_counts() {
+        let elems = [0, 2].map(|off| Lay::Leaf {
+            at: pos(1, off, 2),
+            ty: Ty::Range { lo: 1, hi: 3 },
+        });
+        let count = pos(0, 61, 2);
+        for (lay, expected) in [
+            (
+                Lay::Sequence {
+                    len: count,
+                    elems: elems.to_vec(),
+                },
+                Val::Seq(vec![Val::Int(2)]),
+            ),
+            (
+                Lay::Members {
+                    count,
+                    elems: elems.to_vec(),
+                },
+                Val::Set(vec![Val::Int(2)]),
+            ),
+        ] {
+            let layout = Layout::new(
+                2,
+                vec![Var {
+                    name: "x".into(),
+                    lay,
+                }],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            let one = 1 << 61;
+            assert_eq!(layout.try_decode(&[one, 1]).unwrap(), [("x", expected)]);
+            for state in [[one, 5], [one, 3], [3 << 61, 0], [one | (1 << 63), 1]] {
+                assert_eq!(layout.decode_var(&state, 0), None);
+            }
+        }
     }
 
     #[test]
@@ -1018,5 +1244,96 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("outside a 1-word state"), "{e}");
+    }
+
+    #[test]
+    fn wide_range_addition_overflow_returns_none() {
+        let layout = Layout::new(
+            2,
+            vec![Var {
+                name: "x".into(),
+                lay: Lay::Wide {
+                    parts: vec![pos(0, 0, 64), pos(1, 0, 64)],
+                    ty: Ty::Range { lo: 1, hi: 10 },
+                },
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(layout.try_decode(&[u64::MAX, i64::MAX as u64]).ok(), None);
+        assert_eq!(layout.try_decode(&[u64::MAX, u64::MAX]).ok(), None);
+        assert_eq!(layout.try_decode(&[0, 0]).unwrap(), [("x", Val::Int(1))]);
+    }
+
+    #[test]
+    fn members_rejects_duplicate_decoded_elements() {
+        let layout = Layout::new(
+            1,
+            vec![Var {
+                name: "s".into(),
+                lay: Lay::Members {
+                    count: pos(0, 0, 2),
+                    elems: vec![
+                        Lay::Leaf {
+                            at: pos(0, 2, 2),
+                            ty: Ty::Range { lo: 1, hi: 3 },
+                        },
+                        Lay::Leaf {
+                            at: pos(0, 4, 2),
+                            ty: Ty::Range { lo: 1, hi: 3 },
+                        },
+                    ],
+                },
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        // count = 2, elem0 = 1 (value 2), elem1 = 1 (value 2) -> duplicate member rejected
+        let dup = 2u64 | (1u64 << 2) | (1u64 << 4);
+        assert!(layout.try_decode(&[dup]).is_err());
+        // count = 2, elem0 = 2 (value 3), elem1 = 0 (value 1) -> out-of-order members rejected
+        let reversed = 2u64 | (2u64 << 2);
+        assert!(layout.try_decode(&[reversed]).is_err());
+        // count = 2, elem0 = 0 (value 1), elem1 = 2 (value 3) -> strictly ascending accepted
+        let distinct = 2u64 | (2u64 << 4);
+        assert_eq!(
+            layout.try_decode(&[distinct]).unwrap(),
+            [("s", Val::Set(vec![Val::Int(1), Val::Int(3)]))]
+        );
+
+        let enum_layout = Layout::new(
+            1,
+            vec![Var {
+                name: "s".into(),
+                lay: Lay::Members {
+                    count: pos(0, 0, 2),
+                    elems: vec![
+                        Lay::Leaf {
+                            at: pos(0, 2, 2),
+                            ty: Ty::Enum { univ: 0 },
+                        },
+                        Lay::Leaf {
+                            at: pos(0, 4, 2),
+                            ty: Ty::Enum { univ: 0 },
+                        },
+                    ],
+                },
+            }],
+            vec![],
+            vec![vec![Val::Model("a".into()), Val::Model("b".into())]],
+        )
+        .unwrap();
+        let reversed_enum = 2u64 | (1u64 << 2);
+        assert!(enum_layout.try_decode(&[reversed_enum]).is_err());
+        let ordered_enum = 2u64 | (1u64 << 4);
+        assert_eq!(
+            enum_layout.try_decode(&[ordered_enum]).unwrap(),
+            [(
+                "s",
+                Val::Set(vec![Val::Model("a".into()), Val::Model("b".into())])
+            )]
+        );
     }
 }

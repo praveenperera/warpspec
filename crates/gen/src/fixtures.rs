@@ -13,6 +13,7 @@ pub fn width(w: u64) -> VerifiedModule {
     let k = Ty::Int(Int::U32);
     m.set_init(w, vec![0; w as usize], 1)
         .set_invariants(vec!["Small".into()], true);
+    m.meta_mut().tlc_action_ids = (0..u32::try_from(w).unwrap()).collect();
     m.add_abi_model_consts().unwrap();
     for (name, n) in [("W", w), ("SLOTS", w), ("MASK_WORDS", 1)] {
         m.add_u64_const(name, n).unwrap();

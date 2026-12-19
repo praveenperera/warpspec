@@ -16,7 +16,6 @@ use warpspec_interp::{
     self as interp, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledSearchExit,
     CompiledSeenStates, Options, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
 };
-use warpspec_lir::ir::LayoutId;
 
 enum Refusal {
     Search(&'static str),
@@ -277,17 +276,10 @@ fn execute(
             return Err(Stop::Unsupported(format!("compiler defect: {e}")));
         }
     };
-    let m = package
+    let model = package
         .lir()
         .ok_or_else(|| Stop::Unsupported("probe in verdict search".into()))?;
-    let layout = package
-        .layout()
-        .map_err(|e| Stop::Unsupported(e.to_string()))?;
-    let model = warpspec_lir::verify(warpspec_lir::opt::optimize(&m.clone().into_module()))
-        .map_err(|e| Stop::Unsupported(e.to_string()))?;
-    if model.meta.layout != Some(LayoutId::of(&layout)) {
-        return Err(Stop::Unsupported("state layout mismatch".into()));
-    }
+    let layout = package.layout();
     if model.meta.view
         || model.meta.init.is_empty()
         || !model.meta.init_pruned.is_empty()
@@ -295,41 +287,45 @@ fn execute(
     {
         return fallback(ready, "unsupported initial states or VIEW".into());
     }
+    let registers = match ready.prove_unused() {
+        Some(proof) => CompiledRegisters::Unused(proof),
+        None => {
+            let Ok(entries) = input
+                .startup
+                .registers
+                .into_iter()
+                .map(|(k, v)| v.map(|v| (k, v)))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return fallback(ready, "noncanonical startup register".into());
+            };
+            CompiledRegisters::Supplied(entries)
+        }
+    };
     let seen = ready.prove_unused();
     let engine = match policy {
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
-    let found = zero_rustc::run(&model, matches!(engine, Engine::Rustc), seen.is_none())?;
+    let found = zero_rustc::run(model, matches!(engine, Engine::Rustc), seen.is_none())?;
     if policy.permits_fallback() && found.end == End::Fault {
         return fallback(ready, "fault requires interpreter evaluation".into());
     }
-    let outcome = match found.outcome(&model, &layout, &input.startup.tree) {
-        Ok(o) => o,
-        Err(Stop::Unsupported(why)) => return fallback(ready, why),
-        Err(e) => return Err(e),
+    // after execution, only a verified encoding limit may fall back; damaged or undecodable
+    // runner output must stop rather than retry
+    let outcome = match found.outcome(model, layout, &input.startup.tree)? {
+        zero_rustc::Outcome::Resolved(outcome) => outcome,
+        zero_rustc::Outcome::EncodingOverflow(why) if policy.permits_fallback() => {
+            return fallback(ready, why.into());
+        }
+        zero_rustc::Outcome::EncodingOverflow(why) => return Err(Stop::Unsupported(why.into())),
     };
     let result = {
-        let registers = match ready.prove_unused() {
-            Some(proof) => CompiledRegisters::Unused(proof),
-            None => {
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .into_iter()
-                    .map(|(k, v)| v.map(|v| (k, v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    return fallback(ready, "noncanonical startup register".into());
-                };
-                CompiledRegisters::Supplied(entries)
-            }
-        };
         let seen_states = match seen {
             None if found.end != End::Passed => CompiledSeenStates::Replay,
             Some(proof) => CompiledSeenStates::Unused(proof),
             None => {
-                CompiledSeenStates::Supplied(found.canonical_states(&layout, &input.startup.tree)?)
+                CompiledSeenStates::Supplied(found.canonical_states(layout, &input.startup.tree)?)
             }
         };
         let exit = CompiledSearchExit {

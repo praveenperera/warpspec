@@ -2148,7 +2148,7 @@ fn rust_model(name: &str) -> RustModel {
 }
 
 fn runner(name: &str, package: warpspec_gen::pipeline::CompiledPackage) -> RustModel {
-    let layout = package.layout().expect("compiled state layout");
+    let layout = package.layout().clone();
     let module = package.lir().expect("verdict artifact").clone();
     let src = emit_runner(
         &module,

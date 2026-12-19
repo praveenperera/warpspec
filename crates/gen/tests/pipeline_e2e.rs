@@ -223,3 +223,190 @@ fn initial_invariant_violation_omits_closing_totals() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!text.contains("states generated"), "{text}");
 }
+
+#[test]
+fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Non-scalar spec whose POSTCONDITION demands compiled SeenStates (PickSuccessor)
+    let seen_spec = dir.path().join("NonScalarSeen.tla");
+    std::fs::write(
+        &seen_spec,
+        "---- MODULE NonScalarSeen ----\n\
+         EXTENDS TLCExt\n\
+         VARIABLE s\n\
+         Init == s \\in {\"a\", \"b\"}\n\
+         Next == s' = s\n\
+         Post == IF FALSE THEN PickSuccessor(TRUE) ELSE TRUE\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        seen_spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    for (backend, expected_engine) in [
+        ("auto", "jit"),
+        ("jit", "jit"),
+        ("rustc", "rustc"),
+        ("interp", "interp"),
+    ] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&seen_spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 2, "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 4, "{backend}: {r}");
+    }
+
+    // Non-scalar invariant violation decodes through compiled trace replay
+    let inv_spec = dir.path().join("NonScalarInv.tla");
+    std::fs::write(
+        &inv_spec,
+        "---- MODULE NonScalarInv ----\n\
+         VARIABLES s, rec, flags\n\
+         Init == s = \"start\" /\\ rec = [count |-> 0, label |-> \"red\"] /\\ flags = {1, 3}\n\
+         Next == s' = \"bad\" /\\ rec' = [count |-> 1, label |-> \"blue\"] /\\ flags' = {2}\n\
+         Inv == s # \"bad\"\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        inv_spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let mut interp_trace: Option<Value> = None;
+    for (backend, expected_engine) in [
+        ("interp", "interp"),
+        ("auto", "jit"),
+        ("jit", "jit"),
+        ("rustc", "rustc"),
+    ] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&inv_spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 2, "{backend}: {r}");
+        let trace = r["trace"].clone();
+        assert_eq!(
+            trace.as_array().map(Vec::len),
+            Some(2),
+            "{backend}: expected 2-state trace, got {r}"
+        );
+        if let Some(expected) = &interp_trace {
+            assert_eq!(&trace, expected, "{backend}: trace diverged from interp");
+        } else {
+            interp_trace = Some(trace);
+        }
+    }
+
+    // Non-scalar pruned invariant violation decodes through compiled pruned replay on all engines
+    let pruned_spec = dir.path().join("NonScalarPruned.tla");
+    std::fs::write(
+        &pruned_spec,
+        "---- MODULE NonScalarPruned ----\n\
+         VARIABLES s, rec, flags\n\
+         Init == s = \"start\" /\\ rec = [count |-> 0, label |-> \"red\"] /\\ flags = {1, 3}\n\
+         Next == s' = \"bad\" /\\ rec' = [count |-> 1, label |-> \"blue\"] /\\ flags' = {2}\n\
+         C == s # \"bad\"\n\
+         Inv == s # \"bad\"\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pruned_spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let mut pruned_interp_trace: Option<Value> = None;
+    for (backend, expected_engine) in [
+        ("interp", "interp"),
+        ("auto", "jit"),
+        ("jit", "jit"),
+        ("rustc", "rustc"),
+    ] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&pruned_spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
+        let trace = r["trace"].clone();
+        assert_eq!(
+            trace.as_array().map(Vec::len),
+            Some(2),
+            "{backend}: expected 2-state pruned trace, got {r}"
+        );
+        if let Some(expected) = &pruned_interp_trace {
+            assert_eq!(
+                &trace, expected,
+                "{backend}: pruned trace diverged from interp"
+            );
+        } else {
+            pruned_interp_trace = Some(trace);
+        }
+    }
+}
+
+#[test]
+fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("InvOverflow.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE InvOverflow ----\n\
+         EXTENDS Sequences\n\
+         VARIABLE q\n\
+         Init == q = <<1, 2>>\n\
+         Next == q' = q\n\
+         Inv == Len(Append(q, 3)) = 3\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "auto"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_eq!(r["cpu_backend"], "interp", "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 2, "{backend}: {r}");
+    }
+
+    for backend in ["jit", "rustc"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "stopped", "{backend}: {r}");
+    }
+}

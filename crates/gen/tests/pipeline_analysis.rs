@@ -141,9 +141,10 @@ fn closed(min: i64, max: i64) -> Bounds {
     }
 }
 
-fn int(min: i64, bits: u32) -> VarRepr {
+fn int(min: i64, max: i64, bits: u32) -> VarRepr {
     VarRepr::Int {
         min,
+        max,
         bits: Width::new(bits),
     }
 }
@@ -181,7 +182,7 @@ fn hour_clock_is_value_pure_with_a_four_bit_hour() {
         let hr = var(&plan, "hr");
         assert_eq!(hr.sort, Sort::Int);
         assert_eq!(hr.bounds, closed(1, 12));
-        assert_eq!(hr.repr, int(1, 4));
+        assert_eq!(hr.repr, int(1, 12, 4));
         assert_eq!((hr.bit_offset, hr.bit_width), (Width::ZERO, Width::new(4)));
         assert_eq!(plan.schema.state_words, 1);
         assert_eq!(plan.schema.total_bits, Width::new(4));
@@ -226,10 +227,10 @@ fn die_hard_jugs_are_explored_exactly_and_never_overflow() {
         let big = var(&plan, "big");
         assert_eq!(big.sort, Sort::Int);
         assert_eq!(big.bounds, closed(0, 5));
-        assert_eq!(big.repr, int(0, 3));
+        assert_eq!(big.repr, int(0, 5, 3));
         let small = var(&plan, "small");
         assert_eq!(small.bounds, closed(0, 3));
-        assert_eq!(small.repr, int(0, 2));
+        assert_eq!(small.repr, int(0, 3, 2));
         assert_eq!(
             (small.bit_offset, small.bit_width),
             (Width::new(3), Width::new(2))
@@ -254,7 +255,7 @@ fn a_let_bound_tuple_applied_in_range_is_value_pure() {
         assert!(a.expr_classes.values().all(|c| *c == ExprClass::ValuePure));
         let y = var(&plan, "y");
         assert_eq!(y.bounds, closed(0, 1));
-        assert_eq!(y.repr, int(0, 1));
+        assert_eq!(y.repr, int(0, 1, 1));
     });
 }
 
@@ -279,7 +280,7 @@ fn reachable_tlc_errors_are_value_faults_the_compiler_keeps() {
             assert!(a.gpu_eligible);
             let x = var(&plan, "x");
             assert_eq!(x.bounds, closed(0, max));
-            assert_eq!(x.repr, int(0, 2));
+            assert_eq!(x.repr, int(0, max, 2));
         });
     }
 }
@@ -348,7 +349,7 @@ fn effects_compile_on_the_cpu_and_decline_elsewhere() {
         assert!(!effects.writes_files && !effects.reads_seen_states && !effects.unknown_call);
         assert!(a.uses_runtime_effects);
         assert!(!a.gpu_eligible);
-        assert_eq!(var(&plan, "x").repr, int(0, 2));
+        assert_eq!(var(&plan, "x").repr, int(0, 2, 2));
     });
     // the target comes from the input, so the same options decline where it grants no effect
     for request in [GPU, PURE] {
@@ -384,13 +385,13 @@ fn open_integers_take_room_from_the_integer_options() {
                 open_high: true
             }
         );
-        assert_eq!(x.repr, int(0, 9));
+        assert_eq!(x.repr, int(0, 292, 9));
         let (_, plan) = compile(input, &with(|o| o.int_bits = Some(3)));
-        assert_eq!(var(&plan, "x").repr, int(0, 9));
+        assert_eq!(var(&plan, "x").repr, int(0, 268, 9));
         // TLC's own range reaches i32::MAX
         let (a, plan) = compile(input, &with(|o| o.tlc_ints = true));
         assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
-        assert_eq!(var(&plan, "x").repr, int(0, 31));
+        assert_eq!(var(&plan, "x").repr, int(0, i64::from(i32::MAX), 31));
     });
 }
 
@@ -405,7 +406,7 @@ fn a_state_constraint_bounds_the_kept_states() {
         // a successor of a kept state reaches 10 before the constraint prunes it
         let x = var(&plan, "x");
         assert_eq!(x.bounds, closed(0, 10));
-        assert_eq!(x.repr, int(0, 4));
+        assert_eq!(x.repr, int(0, 10, 4));
         assert!(plan.has_constraints && plan.has_pruned_checks);
         assert!(!plan.has_action_constraints);
     });
@@ -433,7 +434,7 @@ fn sequences_take_their_guarded_or_optioned_length() {
             q.repr,
             VarRepr::Seq {
                 max_len: 3,
-                elem: Box::new(int(1, 2)),
+                elem: Box::new(int(1, 3, 2)),
                 word_bits: Width::new(2)
             }
         );
@@ -530,7 +531,7 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
         let VarRepr::Record(fields) = &r.repr else {
             panic!("expected a record, got {:?}", r.repr);
         };
-        assert_eq!(fields[0], ("a".to_string(), int(0, 2)));
+        assert_eq!(fields[0], ("a".to_string(), int(0, 2, 2)));
         let (b, VarRepr::Enum { values, bits }) = &fields[1] else {
             panic!("expected an enum field, got {:?}", fields[1]);
         };
@@ -564,7 +565,7 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
                 panic!("expected a function, got {:?}", f.repr);
             };
             assert_eq!(shown(keys), ["p1", "p2"]);
-            assert_eq!(**range, int(0, 1));
+            assert_eq!(**range, int(0, 1, 1));
             assert_eq!(f.bit_width, Width::new(2));
         },
     );
@@ -619,7 +620,7 @@ fn a_view_gets_its_own_schema_and_fairness_marks_liveness() {
     let cfg = "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nVIEW V\n";
     with_input(&tla, cfg, |input| {
         let (_, plan) = compile(input, &probe());
-        assert_eq!(var(&plan, "x").repr, int(0, 3));
+        assert_eq!(var(&plan, "x").repr, int(0, 4, 3));
         let y = var(&plan, "y");
         let VarRepr::Enum { values, bits } = &y.repr else {
             panic!("expected an enum, got {:?}", y.repr);
@@ -634,7 +635,7 @@ fn a_view_gets_its_own_schema_and_fairness_marks_liveness() {
         let VarRepr::Tuple(parts) = &key.repr else {
             panic!("expected a tuple, got {:?}", key.repr);
         };
-        assert_eq!(parts[0], int(0, 1));
+        assert_eq!(parts[0], int(0, 1, 1));
         assert_eq!(key.bit_width, Width::new(2));
         assert!(plan.has_liveness);
         assert!(!plan.has_symmetry && !plan.has_constraints);
@@ -668,7 +669,7 @@ fn recursion_compiles_only_in_the_shapes_that_end_where_tlc_ends() {
         // Init gives 2 - 2 and every step (2 + 6 + 2) % 4
         let x = var(&plan, "x");
         assert_eq!(x.bounds, closed(0, 2));
-        assert_eq!(x.repr, int(0, 2));
+        assert_eq!(x.repr, int(0, 2, 2));
     });
     let unbounded = module(
         "Unbounded",
@@ -1283,7 +1284,7 @@ fn layouts_keep_every_leaf_within_one_word() {
             s.repr,
             VarRepr::SparseSet {
                 cap: 65,
-                elem: Box::new(int(1, 7))
+                elem: Box::new(int(1, 65, 7))
             }
         );
         // a 7-bit count and 8 members fill 63 bits of the first word, 9 members fill each of

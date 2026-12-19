@@ -486,7 +486,14 @@ fn int_repr(
         }
     })?;
     let bits = Width::try_bits_for_count(count, var)?;
-    Ok((VarRepr::Int { min: lo, bits }, bits))
+    Ok((
+        VarRepr::Int {
+            min: lo,
+            max: hi,
+            bits,
+        },
+        bits,
+    ))
 }
 
 /// The members a set of this element sort and bounds can draw from, in TLC's order, when few
@@ -928,8 +935,14 @@ mod tests {
     }
 
     fn int(bits: u32) -> VarRepr {
+        let max = if bits < 63 {
+            (1i64 << bits) - 1
+        } else {
+            i64::MAX
+        };
         VarRepr::Int {
             min: 0,
+            max,
             bits: Width::new(bits),
         }
     }
@@ -1007,6 +1020,7 @@ mod tests {
             r,
             VarRepr::Int {
                 min: 0,
+                max: 34,
                 bits: Width::new(6)
             }
         );
@@ -1020,6 +1034,7 @@ mod tests {
             r,
             VarRepr::Int {
                 min: i64::from(i32::MIN),
+                max: i64::from(i32::MAX),
                 bits: Width::new(32)
             }
         );

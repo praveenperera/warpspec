@@ -1,5 +1,6 @@
 mod replay;
 pub mod search;
+pub use replay::Outcome;
 use search::{End, Event, Model};
 use std::fmt::Display;
 use std::{fs, process::Command};
@@ -207,20 +208,62 @@ impl Found {
         layout: &warpspec_trace::Layout,
         tree: &warpspec_value::canon::Tree,
     ) -> Result<Vec<Vec<warpspec_value::canon::CanonValue>>, Stop> {
-        use warpspec_trace::Val;
         states
             .iter()
             .map(|s| {
                 layout
-                    .decode(s)
+                    .try_decode(s)
+                    .map_err(error)?
                     .into_iter()
-                    .map(|(_, v)| match v {
-                        Val::Int(i) => Ok(tree.int(i.try_into().map_err(error)?)),
-                        Val::Bool(b) => Ok(tree.bool(b)),
-                        _ => Err(error("non-scalar compiled state")),
-                    })
+                    .map(|(_, v)| val_to_canon(v, tree))
                     .collect()
             })
             .collect()
+    }
+}
+
+pub(super) fn val_to_canon(
+    v: warpspec_trace::Val,
+    tree: &warpspec_value::canon::Tree,
+) -> Result<warpspec_value::canon::CanonValue, Stop> {
+    use warpspec_trace::Val;
+    let ranked = |s: &str| {
+        tree.names()
+            .get(s)
+            .ok_or_else(|| error(format!("unranked compiled name {s:?}")))
+    };
+    match v {
+        Val::Int(i) => Ok(tree.int(i.try_into().map_err(error)?)),
+        Val::Bool(b) => Ok(tree.bool(b)),
+        Val::Str(s) => tree.str(ranked(&s)?).map_err(error),
+        Val::Model(s) => tree.model(ranked(&s)?).map_err(error),
+        Val::Set(xs) => {
+            let members = xs
+                .into_iter()
+                .map(|x| val_to_canon(x, tree))
+                .collect::<Result<Vec<_>, _>>()?;
+            tree.set(members).map_err(error)
+        }
+        Val::Seq(xs) => {
+            let elems = xs
+                .into_iter()
+                .map(|x| val_to_canon(x, tree))
+                .collect::<Result<Vec<_>, _>>()?;
+            tree.seq(elems).map_err(error)
+        }
+        Val::Rec(fs) => {
+            let fields = fs
+                .into_iter()
+                .map(|(k, x)| Ok((ranked(&k)?, val_to_canon(x, tree)?)))
+                .collect::<Result<Vec<_>, Stop>>()?;
+            tree.record(fields).map_err(error)
+        }
+        Val::Fun(kvs) => {
+            let graph = kvs
+                .into_iter()
+                .map(|(k, x)| Ok((val_to_canon(k, tree)?, val_to_canon(x, tree)?)))
+                .collect::<Result<Vec<_>, Stop>>()?;
+            tree.function(graph).map_err(error)
+        }
     }
 }

@@ -30,6 +30,8 @@ mod walk;
 
 pub use self::stop::LowerError;
 
+use std::borrow::Cow;
+
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
@@ -46,7 +48,7 @@ use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
-    CoreProgram, Effect, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
+    Action, CoreProgram, Effect, Slot, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
 };
 use super::types::{
     CompiledArtifact, CompiledPackage, DeclineReason, LayoutPlan, ModelPurpose, StateSchema,
@@ -157,7 +159,8 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     } else {
         PrunedChecks::Dropped
     };
-    let mut m = module(&l, program, input, layout, &init, rt.as_ref(), &pruned)?;
+    let (mut m, decoder) = module(&l, program, input, layout, &init, rt.as_ref(), &pruned)?;
+    m.meta.layout = Some(warpspec_lir::ir::LayoutId::of(&decoder));
     // a probe may leave out an active check, which its module records so that no verdict
     // reader takes it; the analysis declined a verdict's compile of such a check already
     m.meta.dropped_checks = match uncompiled_checks(input) {
@@ -170,11 +173,67 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     let malformed = |e: warpspec_lir::VerifyError| {
         LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };
-    let artifact = match request.purpose() {
-        ModelPurpose::VerdictReady => CompiledArtifact::Verdict(verify(m).map_err(malformed)?),
-        ModelPurpose::Probe => CompiledArtifact::Probe(verify_probe(m).map_err(malformed)?),
+    let verify_for_request = |m| {
+        match request.purpose() {
+            ModelPurpose::VerdictReady => verify(m).map(CompiledArtifact::Verdict),
+            ModelPurpose::Probe => verify_probe(m).map(CompiledArtifact::Probe),
+        }
+        .map_err(malformed)
     };
-    CompiledPackage::new(artifact, request, layout.clone())
+    let raw = match verify_for_request(m)? {
+        CompiledArtifact::Verdict(m) => m.into_module(),
+        CompiledArtifact::Probe(m) => m.into_module(),
+    };
+    let artifact = verify_for_request(warpspec_lir::opt::optimize_lowered(&raw))?;
+    CompiledPackage::new(artifact, request, layout.clone(), decoder)
+}
+
+/// An executable slot retains the original action identity even when its body is split
+struct ExecutableSlot<'a> {
+    source: &'a Slot,
+    body: Cow<'a, Action>,
+}
+
+/// Split static alternatives under pure guards in TLC order. A runtime effect must
+/// execute only once, and a dynamic iteration must keep its cursor across alternatives
+fn executable_slots(program: &CoreProgram, runtime: bool) -> Vec<ExecutableSlot<'_>> {
+    fn choices(a: &Action) -> Option<Vec<Action>> {
+        match a {
+            Action::Choose(xs) if xs.len() > 1 => Some(xs.clone()),
+            Action::Do(stmts, rest) => Some(
+                choices(rest)?
+                    .into_iter()
+                    .map(|x| Action::Do(stmts.clone(), Box::new(x)))
+                    .collect(),
+            ),
+            Action::If { cond, then, els } if **els == Action::Disabled => Some(
+                choices(then)?
+                    .into_iter()
+                    .map(|x| Action::If {
+                        cond: cond.clone(),
+                        then: Box::new(x),
+                        els: els.clone(),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+    let mut slots = Vec::new();
+    for source in &program.next {
+        if !runtime && let Some(xs) = choices(&source.body) {
+            slots.extend(xs.into_iter().map(|body| ExecutableSlot {
+                source,
+                body: Cow::Owned(body),
+            }));
+        } else {
+            slots.push(ExecutableSlot {
+                source,
+                body: Cow::Borrowed(&source.body),
+            });
+        }
+    }
+    slots
 }
 
 /// Checks the layout contract on `schema`: every variable inside the state and apart from
@@ -383,11 +442,13 @@ fn module(
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
-) -> LR<warpspec_lir::ir::Module> {
+) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
+    let actions = executable_slots(program, rt.is_some());
+    let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
-    let Ok(slots) = u32::try_from(program.next.len()) else {
+    let Ok(slots) = u32::try_from(actions.len()) else {
         return l.no("more actions than a slot number holds");
     };
     if slots == 0 {
@@ -403,9 +464,17 @@ fn module(
         );
     {
         let meta = out.meta_mut();
-        meta.layout = super::decoder(layout)
-            .ok()
-            .map(|d| warpspec_lir::ir::LayoutId::of(&d));
+        meta.tlc_action_ids = actions.iter().map(|s| s.source.tlc_action_id).collect();
+        meta.sites = program
+            .sites
+            .iter()
+            .map(|s| warpspec_lir::ir::FaultSite {
+                id: s.id.0,
+                fault: s.fault,
+                label: s.label.clone(),
+                expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
+            })
+            .collect();
         meta.pruned_checks = pruned_checks;
         if !init.pruned.is_empty() {
             // the places of the kept states, then of the pruned ones that fail a check
@@ -445,7 +514,7 @@ fn module(
             )?;
         out.set_pruned_trace(decode::pruned_trace(
             l,
-            program,
+            &actions,
             words,
             rt.is_some(),
             &vals,
@@ -487,8 +556,8 @@ fn module(
         f.body()
             .ret(it.get().index(StagedVal::u64(0))?.eq(StagedVal::u64(0))?)
     })?;
-    slot_fn(&mut out, l, program, words, Role::Build, "build")?;
-    slot_fn(&mut out, l, program, words, Role::Fault, "fault")?;
+    slot_fn(&mut out, l, &actions, words, Role::Build, "build")?;
+    slot_fn(&mut out, l, &actions, words, Role::Fault, "fault")?;
     if checking {
         out.func("pruned", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -517,9 +586,9 @@ fn module(
             b.ret(code)
         })?;
     }
-    successors_fn(&mut out, l, program, words, checking, rt.is_some())?;
+    successors_fn(&mut out, l, &actions, words, checking, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
-    Ok(out.finish()?)
+    Ok((out.finish()?, decoder))
 }
 
 /// `build` or `fault` (by `role`) under `name`: slot `k`'s walk from `s` into `t`, returning at
@@ -527,7 +596,7 @@ fn module(
 fn slot_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
-    program: &CoreProgram,
+    slots: &[ExecutableSlot<'_>],
     words: u64,
     role: Role,
     name: &str,
@@ -539,7 +608,7 @@ fn slot_fn(
             let k = f.param("k", U32, Pass::Value)?;
             let it = f.param("it", words_ty(1), Pass::RefMut)?;
             f.body().switch(k.get(), |sw| {
-                for (i, slot) in program.next.iter().enumerate() {
+                for (i, slot) in slots.iter().enumerate() {
                     let (s, t, it) = (s.clone(), t.clone(), it.clone());
                     sw.arm(&[i as i128], |b| {
                         let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
@@ -612,7 +681,7 @@ fn invariants_fn(
 fn successors_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
-    program: &CoreProgram,
+    slots: &[ExecutableSlot<'_>],
     words: u64,
     checking: bool,
     runtime: bool,
@@ -626,7 +695,7 @@ fn successors_fn(
                 b.host_stmt(HostFn::ExpandBegin, vec![])?;
             }
             let count = b.let_typed("count", TypedVal::lit(0u32))?;
-            for slot in &program.next {
+            for slot in slots {
                 let s = s.clone();
                 let count = count.clone();
                 b.block(|b| {

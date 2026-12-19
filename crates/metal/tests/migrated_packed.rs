@@ -40,7 +40,7 @@ fn ring(config: &str) -> (Model, warpspec_trace::Layout) {
         defines: Vec::new(),
         pipeline_cache: None,
     };
-    (model, package.layout().unwrap())
+    (model, package.layout().clone())
 }
 
 #[test]

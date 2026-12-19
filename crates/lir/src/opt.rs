@@ -39,7 +39,10 @@ const ROUNDS: usize = 8;
 
 /// [`simplify`], then [`truth_tables`]
 pub fn optimize(m: &Module) -> Module {
-    truth_tables(&simplify(m))
+    let out = truth_tables(&simplify(m));
+    // dead checks still have externally visible site numbers and slot identities
+    debug_assert_eq!(out.meta, m.meta);
+    out
 }
 
 /// [`optimize`] over the functions `roots` call, directly or through others, alone: a backend
