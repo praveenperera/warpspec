@@ -44,10 +44,8 @@ fn verdict(m: &ProbeModule) -> GpuModule<VerdictReady> {
     gpu(&verify(m.clone().into_module()).expect("a verdict module"))
 }
 
-mod packed {
-    use crate as warpspec_ptx;
-    include!("../tests/migrated_packed.rs");
-}
+#[path = "../tests/support/packed.rs"]
+mod packed;
 
 fn model(name: &str) -> warpspec_lir::VerifiedModule {
     packed::recorded(name)
@@ -1793,7 +1791,7 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
 /// its `pruned` callback never verifies, and so never reaches an emitter
 #[test]
 fn trace_kernels_refuse_a_missing_pruned_callback() {
-    let mut model = packed::pair(5, 3).0.into_module();
+    let mut model = model("trace_pruned").into_module();
     model.funcs.retain(|f| f.name != "pruned");
     let err = verify(model).unwrap_err();
     assert!(

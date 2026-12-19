@@ -12,7 +12,8 @@ use std::process::Command;
 use warpspec_lir::{GpuModule, VerifiedModule, verify};
 use warpspec_ptx::{Target, emit, emit_simulation};
 
-mod migrated_packed;
+#[path = "support/packed.rs"]
+mod packed;
 
 fn ptxas() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("WARPSPEC_PTXAS") {
@@ -94,7 +95,7 @@ fn every_model_assembles() {
         return;
     };
     let dir = scratch("ptxas-models");
-    let failed: Vec<String> = migrated_packed::corpus()
+    let failed: Vec<String> = packed::corpus()
         .iter()
         .filter_map(|(name, m, _)| {
             assemble(&ptxas, &dir, name, m)
@@ -103,98 +104,6 @@ fn every_model_assembles() {
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
-}
-
-/// Construct a model with a runtime word index for each enabled slot
-fn wide_model(w: u64) -> VerifiedModule {
-    use warpspec_lir::{
-        build::{ModuleBuilder, StagedVal as V, TypedVal},
-        ir::{Int, Pass, Ty},
-    };
-    let mut m = ModuleBuilder::new();
-    let u = Ty::Int(Int::U64);
-    let state = Ty::Array(Box::new(u.clone()), w);
-    let k = Ty::Int(Int::U32);
-    m.set_init(w, vec![0; w as usize], 1)
-        .set_invariants(vec!["Small".into()], true);
-    m.add_abi_model_consts().unwrap();
-    for (name, n) in [("W", w), ("SLOTS", w), ("MASK_WORDS", 1)] {
-        m.add_u64_const(name, n).unwrap();
-    }
-    m.func("enabled", Ty::Array(Box::new(u.clone()), 1), false, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        let mut b = f.body();
-        let bits = b.let_val("bits", V::u64(0))?;
-        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(w), |b, i| {
-            let v = s
-                .get()
-                .index(i.clone().into_val())?
-                .lt(V::u64(2))?
-                .cast(Int::U64)?
-                .shift_left(i.into_val())?;
-            b.assign(bits.place(), bits.get().bit_or(v)?)
-        })?;
-        b.ret(V::fill(bits.get(), 1))
-    })
-    .unwrap();
-    m.func("build", k.clone(), false, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        let t = f.param("t", state.clone(), Pass::RefMut)?;
-        let i = f.param("k", k.clone(), Pass::Value)?.get().cast(Int::U64)?;
-        let mut b = f.body();
-        b.assign(
-            t.place().index(i.clone())?,
-            s.get().index(i)?.wrapping_add(V::u64(1))?,
-        )?;
-        b.ret(V::u32(
-            (1 << warpspec_abi::COUNT_SHIFT) | warpspec_abi::BUILT,
-        ))
-    })
-    .unwrap();
-    m.func("successors", k.clone(), true, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        let mut b = f.body();
-        let n = b.let_val("n", V::u32(0))?;
-        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(w), |b, i| {
-            let i = i.into_val();
-            let x = s.get().index(i.clone())?;
-            b.if_then(x.clone().lt(V::u64(2))?, |b| {
-                let t = b.let_val("t", s.get())?;
-                b.assign(t.place().index(i)?, x.wrapping_add(V::u64(1))?)?;
-                b.sink_generated()?;
-                b.sink_emit(t.get())?;
-                b.assign(n.place(), n.get().wrapping_add(V::u32(1))?)
-            })
-        })?;
-        b.ret(n.get())
-    })
-    .unwrap();
-    m.func("invariants_hold", k, false, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        f.body().ret(
-            s.get()
-                .index(V::u64(w - 1))?
-                .ge(V::u64(3))?
-                .cast(Int::U32)?,
-        )
-    })
-    .unwrap();
-    m.func("fingerprint", u, false, |f| {
-        let s = f.param("s", state, Pass::Ref)?;
-        let mut b = f.body();
-        let h = b.let_val("h", V::u64(0xcbf2_9ce4_8422_2325))?;
-        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(w), |b, i| {
-            b.assign(
-                h.place(),
-                h.get()
-                    .bit_xor(s.get().index(i.into_val())?)?
-                    .wrapping_mul(V::u64(0x0100_0000_01b3))?,
-            )
-        })?;
-        b.ret(h.get().bit_or(V::u64(1))?)
-    })
-    .unwrap();
-    verify(m.finish().unwrap()).unwrap()
 }
 
 #[test]
@@ -206,9 +115,14 @@ fn every_width_assembles() {
     let dir = scratch("ptxas-widths");
     let failed: Vec<String> = (1..=64)
         .filter_map(|w| {
-            assemble(&ptxas, &dir, &format!("w{w}"), &wide_model(w))
-                .err()
-                .map(|e| format!("W={w}: {e}"))
+            assemble(
+                &ptxas,
+                &dir,
+                &format!("w{w}"),
+                &warpspec_gen::fixtures::width(w),
+            )
+            .err()
+            .map(|e| format!("W={w}: {e}"))
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
@@ -218,7 +132,7 @@ fn every_width_assembles() {
 fn width_fixtures_emit_without_an_assembler() {
     let target = Target::new(89).unwrap();
     for words in [1, 12, 18, 64] {
-        let m = GpuModule::try_from(wide_model(words)).expect("a GPU module");
+        let m = GpuModule::try_from(warpspec_gen::fixtures::width(words)).expect("a GPU module");
         assert_eq!(m.meta.words, words);
         assert!(!emit(&m, target).unwrap().is_empty());
         assert!(!emit_simulation(&m, target).unwrap().is_empty());
@@ -238,7 +152,7 @@ fn kernels_with_recursive_calls_and_large_locals_assemble() {
     };
     let Some(ptxas) = ptxas() else { return };
     let dir = scratch("ptxas-calls");
-    let mut model = wide_model(1).into_module();
+    let mut model = warpspec_gen::fixtures::width(1).into_module();
     let mut m = ModuleBuilder::new();
     outlined::build(&mut m).unwrap();
     spill::build(&mut m).unwrap();

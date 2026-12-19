@@ -29,14 +29,14 @@ fn u32s(mc: &Machine, a: u64, n: u64) -> Vec<u32> {
 
 // ---- pruned checks in the search
 
-/// The walk's last choice fails Small past the constraint: the kernels of a
+/// trace_pruned's Inv fails only at x = 4, which CONSTRAINT x <= 3 prunes: the kernels of a
 /// module lowered with the checks stop on it as TLC does, one lowered without them is no
 /// verdict module and emits only as a probe, and every model that checks pruned states
 /// searches as the interpreter does
 #[test]
 fn pruned_checks_fold_into_the_search() {
     let target = Target::new(89).expect("sm_89");
-    let (m, dropped) = packed::pair(5, 3);
+    let (m, dropped) = packed::recorded("trace_pruned").expect("trace_pruned");
     assert_eq!(
         verify(dropped.clone().into_module()),
         Err(VerifyError::DroppedPrunedChecks)
@@ -177,10 +177,12 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             out.over = k;
             out.site = dec.overflow_site(t[0]);
         }
+        let mut pruned_stopped = false;
         if dec.outcome == warpspec_abi::BuildOutcome::Constrained && has("pruned") {
             let kv = Value::Int(Int::U32, i128::from(k));
             let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
             representative_failed = code != 0;
+            pruned_stopped = code != 0;
             if trunc != 0 && code == trunc {
                 if out.over == warpspec_abi::NO_SLOT {
                     out.over = k;
@@ -200,10 +202,12 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             || (dec.fork_overflow && !representative_failed);
         // the pipeline's search returns at the first failure, but trace kernels
         // enumerate the entire state, including the build that failed before generation
-        if stopped.is_none() && (sink_overflow || !out.pruned.is_empty()) {
+        if stopped.is_none() && (sink_overflow || pruned_stopped) {
             let mut prefix = out.clone();
+            let this_site = dec.overflow_site(t[0]);
             if dec.outcome == warpspec_abi::BuildOutcome::Overflow
-                && out.site != warpspec_abi::GENERATED_SITE
+                && this_site != warpspec_abi::GENERATED_SITE
+                && this_site != warpspec_abi::INCOMPLETE_SITE
             {
                 prefix.generated = before;
             }
@@ -437,12 +441,43 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     assert_eq!(pruned, [(1, 0), (1, 1)]);
 }
 
+/// Locate the cursor of the first build on `slot` that stops the search
+fn failing_cursor(m: &Module, it: &Interp, s: &[u64], slot: u32) -> Vec<u64> {
+    let famw = match it.constant("FAM") {
+        Some(Value::Int(_, v)) => (*v as usize).max(1),
+        _ => 1,
+    };
+    if m.func("cursor_done").is_none() {
+        return vec![0; famw];
+    }
+    let kv = Value::Int(Int::U32, i128::from(slot));
+    let mut cursor = vec![0u64; famw];
+    loop {
+        let mut args = [state(s), state(s), kv.clone(), state(&cursor)];
+        let r = scalar(&it.call("build", &mut args, None).expect("build runs")) as u32;
+        if warpspec_abi::decode_build(r).stops_search() {
+            return cursor;
+        }
+        cursor = words_of(&args[3]);
+        if it
+            .call("cursor_done", &mut [state(&cursor)], None)
+            .expect("cursor_done runs")
+            .bits()
+            .expect("bool")
+            != 0
+        {
+            return vec![0; famw];
+        }
+    }
+}
+
 /// Use the verifier's uniform fault ABI for scalar and cursor slots
-fn fault_code(it: &Interp, s: &[u64], slot: u32) -> u32 {
+fn fault_code(m: &Module, it: &Interp, s: &[u64], slot: u32) -> u32 {
+    let cursor = failing_cursor(m, it, s, slot);
     let mut args = [
         state(s),
         Value::Int(Int::U32, i128::from(slot)),
-        state(&[0]),
+        state(&cursor),
     ];
     scalar(
         &it.call(warpspec_lir::traced::TRACE_FAULT_FN, &mut args, None)
@@ -474,7 +509,7 @@ fn trace_kernels_cover_pruning_faults() {
     );
     assert_ne!(got0.over, u32::MAX);
     assert_eq!(
-        fault_code(&it, &s0, got0.over),
+        fault_code(&m, &it, &s0, got0.over),
         3 | 4,
         "FAULT_ASSERT | FAULT_CONSTRAINT"
     );
@@ -489,7 +524,7 @@ fn trace_kernels_cover_pruning_faults() {
     );
     assert_ne!(got1.over, u32::MAX);
     assert_eq!(
-        fault_code(&it, &s1, got1.over),
+        fault_code(&m, &it, &s1, got1.over),
         2 | 8 | 16,
         "FAULT_EVAL | FAULT_ACTION_CONSTRAINT | FAULT_MODULE"
     );
@@ -529,7 +564,7 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         assert_eq!(got, interp_traced(&m, &it, &s).unwrap());
         assert_eq!(got.generated, 1);
         assert!(got.kept.is_empty());
-        let code = fault_code(&it, &s, got.over);
+        let code = fault_code(&m, &it, &s, got.over);
         assert_eq!(FaultKind::from_code(code), Some(kind), "x = {x}");
     }
 }
@@ -577,7 +612,7 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
         let got = ptx_traced(&p, m.meta.words, 1, &s).expect("ptx");
         assert_eq!(got, want, "x = {x}");
         assert_ne!(got.over, NO_SLOT, "x = {x}");
-        let code = fault_code(&it, &s, got.over);
+        let code = fault_code(&m, &it, &s, got.over);
         assert_eq!(
             FaultKind::from_code(code),
             Some(expected_kind),
@@ -607,7 +642,7 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
     let want3 = interp_traced(&unk_m, &unk_it, &s3).expect("interp x = 3");
     let got3 = ptx_traced(&unk_p, unk_m.meta.words, 1, &s3).expect("ptx x = 3");
     assert_eq!(got3, want3);
-    let code3 = fault_code(&unk_it, &s3, got3.over);
+    let code3 = fault_code(&unk_m, &unk_it, &s3, got3.over);
     assert_eq!(FaultKind::from_code(code3), Some(FaultKind::UnknownError));
     assert_eq!(code3, FaultKind::UnknownError.to_code());
 }
@@ -644,7 +679,7 @@ fn unknown_fault(base: &VerifiedModule) -> VerifiedModule {
 /// `successors` emits one copy and reports overflow only if the representative passes
 #[test]
 fn trace_kernels_count_a_wide_fork_once_and_overflow() {
-    let m = packed::wide_fork();
+    let m = model("wide_fork");
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
     let x = |s: &[u64]| s[0] & 3;
