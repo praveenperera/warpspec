@@ -1,0 +1,37 @@
+//! End-to-end packed Walk model compiled from recorded startup into PTX search and simulation kernels
+
+#[path = "support/packed.rs"]
+mod packed;
+
+use warpspec_lir::GpuModule;
+use warpspec_ptx::{Target, emit, emit_simulation};
+
+#[test]
+fn packed_walk_emits_search_and_simulation_kernels() {
+    let (m, probe) = packed::pair(5, 3);
+    assert_eq!(m.meta.words, 1);
+    assert_eq!(m.meta.init, [0]);
+    assert!(m.meta.pruned_lowered && !probe.meta.pruned_lowered);
+    let gpu = GpuModule::try_from(m).unwrap();
+    let target = Target::new(89).unwrap();
+    let search = emit(&gpu, target).unwrap();
+    let simulation = emit_simulation(&gpu, target).unwrap();
+    assert!(search.contains(".target sm_89\n"));
+    for entry in [
+        "ws_seed",
+        "ws_expand",
+        "ws_tr_eval",
+        "ws_tr_count",
+        "ws_tr_emit",
+    ] {
+        assert!(search.contains(&format!(".entry {entry}(")), "{entry}");
+    }
+    for entry in [
+        "ws_sim_start",
+        "ws_sim_walk",
+        "ws_sim_replay",
+        "ws_sim_init",
+    ] {
+        assert!(simulation.contains(&format!(".entry {entry}(")), "{entry}");
+    }
+}

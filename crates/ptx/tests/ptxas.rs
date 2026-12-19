@@ -1,4 +1,4 @@
-//! Every checked-in model (model/gen and ptx/fixtures, and the directories of generated models
+//! Each compiled model (recorded startup, typed IR and the directories of verified models
 //! `WARPSPEC_PTX_MODELS` lists) and a synthetic model of each width 1..=64 words emits PTX
 //! that ptxas assembles for sm_75, sm_80, sm_89 and sm_120, the architectures the CUDA backend
 //! meets most: the search's module, its counterexample kernels included, and the
@@ -12,9 +12,8 @@ use std::process::Command;
 use warpspec_lir::{GpuModule, VerifiedModule, verify};
 use warpspec_ptx::{Target, emit, emit_simulation};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+#[path = "support/packed.rs"]
+mod packed;
 
 fn ptxas() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("WARPSPEC_PTXAS") {
@@ -96,35 +95,12 @@ fn every_model_assembles() {
         return;
     };
     let dir = scratch("ptxas-models");
-    let rs_in = |dir: &Path| -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .filter_map(|e| Some(e.ok()?.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .collect();
-        paths.sort();
-        paths
-    };
-    let mut paths = rs_in(&root().join("model/gen"));
-    assert!(paths.len() >= 30, "{paths:?}");
-    paths.extend(rs_in(&root().join("crates/ptx/fixtures")));
-    if let Some(dirs) = std::env::var_os("WARPSPEC_PTX_MODELS") {
-        for d in std::env::split_paths(&dirs) {
-            paths.extend(rs_in(&d));
-        }
-    }
-    let failed: Vec<String> = paths
+    let models = packed::corpus();
+    assert!(models.len() >= 30, "{} models", models.len());
+    let failed: Vec<String> = models
         .iter()
-        .filter_map(|path| {
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            let module = if path.starts_with(root().join("model/gen"))
-                || path.starts_with(root().join("crates/ptx/fixtures"))
-            {
-                warpspec_gen::fixtures::module(&name)
-            } else {
-                warpspec_lir::wire::read_gpu(path).unwrap()
-            };
-            assemble(&ptxas, &dir, &name, &module)
+        .filter_map(|(name, m, _)| {
+            assemble(&ptxas, &dir, name, m)
                 .err()
                 .map(|e| format!("{name}: {e}"))
         })
@@ -132,7 +108,6 @@ fn every_model_assembles() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
-use warpspec_gen::fixtures::width as wide_model;
 #[test]
 fn every_width_assembles() {
     let Some(ptxas) = ptxas() else {
@@ -142,9 +117,14 @@ fn every_width_assembles() {
     let dir = scratch("ptxas-widths");
     let failed: Vec<String> = (1..=64)
         .filter_map(|w| {
-            assemble(&ptxas, &dir, &format!("w{w}"), &wide_model(w))
-                .err()
-                .map(|e| format!("W={w}: {e}"))
+            assemble(
+                &ptxas,
+                &dir,
+                &format!("w{w}"),
+                &warpspec_gen::fixtures::width(w),
+            )
+            .err()
+            .map(|e| format!("W={w}: {e}"))
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
@@ -154,7 +134,7 @@ fn every_width_assembles() {
 fn width_fixtures_emit_without_an_assembler() {
     let target = Target::new(89).unwrap();
     for words in [1, 12, 18, 64] {
-        let m = GpuModule::try_from(wide_model(words)).expect("a GPU module");
+        let m = GpuModule::try_from(warpspec_gen::fixtures::width(words)).expect("a GPU module");
         assert_eq!(m.meta.words, words);
         assert!(!emit(&m, target).unwrap().is_empty());
         assert!(!emit_simulation(&m, target).unwrap().is_empty());
@@ -174,7 +154,7 @@ fn kernels_with_recursive_calls_and_large_locals_assemble() {
     };
     let Some(ptxas) = ptxas() else { return };
     let dir = scratch("ptxas-calls");
-    let mut model = wide_model(1).into_module();
+    let mut model = warpspec_gen::fixtures::width(1).into_module();
     let mut m = ModuleBuilder::new();
     outlined::build(&mut m).unwrap();
     spill::build(&mut m).unwrap();

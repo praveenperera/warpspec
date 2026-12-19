@@ -1,16 +1,14 @@
 //! The emitted PTX, run on the host simulator, against `warpspec_lir::interp`: the
-//! differential fuzz cases of warpspec-lir (lir/tests/diff_fuzz), and over every checked-in
-//! model (model/gen, and ptx/fixtures for what model/gen lacks, such as 128-bit integers and
-//! a VIEW)
-//! each entry point on reachable states and on those states with random bits flipped, then
-//! whole searches through the real kernels, with the exact visited table and with the compact
-//! set; [`trace_sim`] runs the pruned checks, the counterexample kernels and the
-//! simulation's. `WARPSPEC_PTX_MODELS`, directories of generated models separated as PATH is,
-//! adds models too large to check in, such as WideSeq's
+//! differential fuzz cases of warpspec-lir (`lir/tests/diff_fuzz`), and packed models
+//! compiled through recorded startup and verified LIR. Check each entry point on reachable
+//! states and on those states with random bits flipped, then whole searches through the real
+//! kernels, with the exact visited table and with the compact set; [`trace_sim`] runs the
+//! pruned checks, the counterexample kernels and simulation. `WARPSPEC_PTX_MODELS` adds
+//! external verified GPU wire modules separated as PATH is
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
@@ -46,44 +44,19 @@ fn verdict(m: &ProbeModule) -> GpuModule<VerdictReady> {
     gpu(&verify(m.clone().into_module()).expect("a verdict module"))
 }
 
+#[path = "../tests/support/packed.rs"]
+mod packed;
+
+fn model(name: &str) -> warpspec_lir::VerifiedModule {
+    packed::recorded(name)
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+        .0
+}
+
 fn models() -> Vec<(String, ProbeModule)> {
-    let rs_in = |dir: &Path| -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .map(|e| e.expect("an entry").path())
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .collect();
-        paths.sort();
-        paths
-    };
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut paths = rs_in(&here.join("../../model/gen"));
-    assert!(paths.len() >= 30, "{paths:?}");
-    paths.extend(rs_in(&here.join("fixtures")));
-    if let Some(dirs) = std::env::var_os("WARPSPEC_PTX_MODELS") {
-        for d in std::env::split_paths(&dirs) {
-            paths.extend(rs_in(&d));
-        }
-    }
-    paths
+    packed::corpus()
         .iter()
-        .map(|p| {
-            let name = p
-                .file_stem()
-                .expect("a name")
-                .to_string_lossy()
-                .into_owned();
-            let m = if p.starts_with(here.join("../../model/gen"))
-                || p.starts_with(here.join("fixtures"))
-            {
-                warpspec_gen::fixtures::probe(&name)
-            } else {
-                warpspec_lir::wire::read_gpu(p)
-                    .expect("external GPU module")
-                    .into()
-            };
-            (name, m)
-        })
+        .map(|(n, _, p)| (n.clone(), p.clone()))
         .collect()
 }
 
@@ -1017,7 +990,7 @@ fn targets_parse_to_the_nearest_known_arch() {
 /// through register pairs; the fixture keeps the model tests above covering them
 #[test]
 fn wide_integer_models_emit() {
-    let m = warpspec_gen::fixtures::module("variant_msgs");
+    let m = model("variant_msgs");
     assert_eq!(m.widest_int(), 128);
     let ptx = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
     assert!(ptx.contains("shl.b64"), "128-bit shifts of both halves");
@@ -1324,12 +1297,61 @@ fn assembles(p: &Ptx, tag: &str) {
     );
 }
 
+/// Dead writes and short-circuited reads whose indices fold to constants
+fn traps() -> warpspec_lir::VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    let ty = Ty::Int(Int::U64);
+    for name in [
+        "dead_oob",
+        "dead_oob_inner",
+        "dead_in_bounds",
+        "guarded_oob",
+        "tabled_oob",
+    ] {
+        m.func(name, ty.clone(), false, |f| {
+            let x = f.param("x", ty.clone(), Pass::Value)?.get();
+            let mut b = f.body();
+            let i = x
+                .clone()
+                .bit_and(V::u64(0))?
+                .wrapping_add(V::u64(if name == "dead_oob_inner" { 2 } else { 1 }))?;
+            let a = b.let_val("a", V::fill(V::u64(0), 1))?;
+            match name {
+                "guarded_oob" | "tabled_oob" => {
+                    let read = a.get().index(i)?.eq(V::u64(0))?;
+                    let cond = if name == "guarded_oob" {
+                        x.ne(V::u64(0))?.and(read)?
+                    } else {
+                        read.and(V::bool(false))?
+                    };
+                    b.ret(cond.cast(Int::U64)?)
+                }
+                "dead_oob" => {
+                    b.assign(a.place().index(i)?, V::u64(42))?;
+                    b.ret(V::u64(7))
+                }
+                _ => {
+                    let g = b.let_val("g", V::fill(V::fill(V::u64(0), 2), 1))?;
+                    b.assign(g.place().index(V::u64(0))?.index(i)?, x)?;
+                    b.ret(V::u64(7))
+                }
+            }
+        })
+        .unwrap();
+    }
+    verify(m.finish().unwrap()).unwrap()
+}
+
 /// A store nothing reads at an index out of its array's range still traps once the
 /// optimizer has folded the index to a literal, and one in range goes; a read out of range
 /// traps where Rust reaches it and nowhere else
 #[test]
 fn literal_indices_out_of_range_trap_where_reached() {
-    let m = warpspec_lir::opt::optimize(&warpspec_gen::fixtures::traps());
+    let m = warpspec_lir::opt::optimize(&traps());
     let cx = ModuleCx::new(&m).expect("a context");
     let mut data = DataSet::default();
     let names = [
@@ -1429,8 +1451,11 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     let (name, m, p) = models()
         .into_iter()
         .find_map(|(name, m)| {
-            let p = ptx(&m);
             let w = m.meta.words;
+            if m.meta.init.len() < w as usize {
+                return None;
+            }
+            let p = ptx(&m);
             let mut mc = Machine::new(&p);
             let cur = mc.mem.buffer(w);
             mc.mem.write_words(cur, &m.meta.init[..w as usize]);
@@ -1606,7 +1631,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
 /// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
 #[test]
 fn membership_guards_match_tlc_on_interp_and_ptx() {
-    let m = warpspec_gen::fixtures::module("membership_guards");
+    let m = model("membership_guards");
     let it = Interp::new(&m).expect("interpreter");
     let p = ptx(&m);
 
@@ -1634,7 +1659,7 @@ fn membership_guards_match_tlc_on_interp_and_ptx() {
 /// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
 #[test]
 fn normalized_fn_matches_tlc_on_interp_and_ptx() {
-    let m = warpspec_gen::fixtures::module("normalized_fn");
+    let m = model("normalized_fn");
     let it = Interp::new(&m).expect("interpreter");
     let p = ptx(&m);
 
@@ -1660,7 +1685,7 @@ fn normalized_fn_matches_tlc_on_interp_and_ptx() {
 /// winner selection, ordered frontier writes, and idempotent commit retry.
 #[test]
 fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
-    let m = warpspec_gen::fixtures::module("voting");
+    let m = model("voting");
     assert!(m.meta.symmetry, "voting.rs is a SYMMETRY model");
     let target = Target::parse("sm_89").expect("target");
     let p = crate::kernels::module(&warpspec_lir::opt::optimize(&m), target, true)
@@ -1777,7 +1802,7 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
 /// its `pruned` callback never verifies, and so never reaches an emitter
 #[test]
 fn trace_kernels_refuse_a_missing_pruned_callback() {
-    let mut model = warpspec_gen::fixtures::module("trace_pruned").into_module();
+    let mut model = model("trace_pruned").into_module();
     model.funcs.retain(|f| f.name != "pruned");
     let err = verify(model).unwrap_err();
     assert!(
@@ -1888,7 +1913,7 @@ fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
 
 #[test]
 fn nested_range_step_matches_the_interpreter() {
-    let m = warpspec_gen::fixtures::module("live_range");
+    let m = model("live_range");
     for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
         let gpu = warpspec_lir::lower_module(m.clone(), "live_range", dialect).unwrap();
         assert_eq!(gpu.live_off, None);
@@ -2002,7 +2027,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         ("QuantMaps", 1, 2),
         ("swap_keys", 7, 33),
     ] {
-        let m = warpspec_gen::fixtures::module(name);
+        let m = model(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {
             let low = lower_module(m.clone(), name, dialect).unwrap();
             assert!(!low.code.is_empty());
