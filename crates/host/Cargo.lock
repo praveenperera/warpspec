@@ -510,6 +510,7 @@ dependencies = [
  "warpspec-intern",
  "warpspec-store",
  "warpspec-tableau",
+ "warpspec-trace",
  "windows-sys",
 ]
 
@@ -531,6 +532,15 @@ dependencies = [
 [[package]]
 name = "warpspec-tableau"
 version = "0.5.0"
+
+[[package]]
+name = "warpspec-trace"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "warpspec-abi",
+]
 
 [[package]]
 name = "warpspec-value"

@@ -1,12 +1,18 @@
 [package]
 name = "warpspec-trace"
 description = "Backend-independent counterexample traces for warpspec: state layout descriptors, TLA+ value decoding and TLC formatting, and the shortest-trace search"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
+# spelled out rather than inherited from the workspace: the host runner crate, which builds
+# outside this workspace (`warpspec check` writes it under its cache), depends on it by path
+version = "0.5.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/praveenperera/warpspec"
+# build.rs reports this package's source directory, from which the warpspec CLI's build script
+# embeds these sources for the runners it builds
+links = "warpspec_trace"
+build = "build.rs"
 
 [dependencies]
-warpspec-abi = { workspace = true }
+warpspec-abi = { path = "../abi", version = "=0.5.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

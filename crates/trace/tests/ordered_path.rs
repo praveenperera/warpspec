@@ -17,6 +17,10 @@ struct Graph {
 
 impl Expand for Graph {
     type Error = &'static str;
+
+    fn check_deadlock(&self) -> bool {
+        true
+    }
     fn words(&self) -> usize {
         1
     }
@@ -98,11 +102,11 @@ fn equal_children_retain_the_first_build_and_all_copies() {
         10,
     );
     assert_eq!(
-        (p.initial, p.end, p.steps.as_slice()),
+        (p.initial(), p.end, p.steps()),
         (1, OrderedEnd::Deadlock, &[(0, 1)][..])
     );
     assert_eq!(
-        p.roots[1],
+        p.roots()[1],
         Initial {
             ordinal: 1,
             result: Kept {
@@ -129,8 +133,8 @@ fn equal_children_retain_the_first_build_and_all_copies() {
             }
         }]
     );
-    assert_eq!((p.rows[0][2].copy, p.rows[0][3].slot), (1, 2));
-    for edge in &p.rows[0][2..] {
+    assert_eq!((p.rows()[0][2].copy, p.rows()[0][3].slot), (1, 2));
+    for edge in &p.rows()[0][2..] {
         assert_eq!(
             edge.result,
             Kept {
@@ -156,11 +160,11 @@ fn equal_children_retain_the_first_build_and_all_copies() {
 fn init_stops_on_the_pruned_ordinal() {
     let p = run(vec![kept(3), prune(42, 7), kept(5)], vec![], 1);
     assert_eq!(
-        (p.end, p.initial, p.roots.len(), p.steps.len()),
+        (p.end, p.initial(), p.roots().len(), p.steps().len()),
         (OrderedEnd::Init, 1, 2, 0)
     );
     assert_eq!(
-        p.roots[1],
+        p.roots()[1],
         Initial {
             ordinal: 1,
             result: Pruned {
@@ -194,11 +198,11 @@ fn first_pruned_sibling_wins_even_when_both_fail_the_same_check() {
         1,
     );
     assert_eq!(
-        (p.end, p.steps.as_slice(), p.rows[0].len()),
+        (p.end, p.steps(), p.rows()[0].len()),
         (OrderedEnd::Successor, &[(0, 2)][..], 3)
     );
     assert_eq!(
-        p.rows[0][2],
+        p.rows()[0][2],
         Edge {
             parent: 0,
             occurrence: 2,
@@ -245,11 +249,11 @@ fn failed_build_and_deadlock_follow_dequeue_order() {
                 vec![],
             ];
             let p = run(vec![kept(0), kept(1)], rows.clone(), chunk);
-            let e = &p.rows[0][1];
+            let e = &p.rows()[0][1];
             assert_eq!(
                 (
                     p.end,
-                    p.rows.len(),
+                    p.rows().len(),
                     e.action,
                     e.slot,
                     e.occurrence,
@@ -279,7 +283,12 @@ fn failed_build_and_deadlock_follow_dequeue_order() {
             );
             let first = run(vec![kept(1), kept(0)], rows, chunk);
             assert_eq!(
-                (first.initial, first.end, first.rows, first.counts.generated),
+                (
+                    first.initial(),
+                    first.end,
+                    first.rows().to_vec(),
+                    first.counts.generated
+                ),
                 (0, OrderedEnd::Deadlock, vec![vec![]], 2)
             );
         }
@@ -322,7 +331,7 @@ fn graph(chunk: usize) -> OrderedPath {
 fn wide_keys_keep_both_parents_and_raw_view_duplicates() {
     let p = graph(2);
     assert_eq!(
-        p.rows[0][2].result,
+        p.rows()[0][2].result,
         Kept {
             state: vec![33],
             key: Seen(3),
@@ -330,7 +339,7 @@ fn wide_keys_keep_both_parents_and_raw_view_duplicates() {
         }
     );
     assert_eq!(
-        p.rows[1][0].result,
+        p.rows()[1][0].result,
         Kept {
             state: vec![4],
             key: New,
@@ -338,7 +347,7 @@ fn wide_keys_keep_both_parents_and_raw_view_duplicates() {
         }
     );
     assert_eq!(
-        (p.initial, p.steps, p.counts.distinct),
+        (p.initial(), p.steps().to_vec(), p.counts.distinct),
         (2, vec![(1, 0), (4, 0), (5, 0)], 6)
     );
 }
@@ -367,7 +376,7 @@ fn partial_and_whole_runs_have_identical_history_and_path() {
         ]
     );
     assert_eq!(
-        p.rows[5][0].result,
+        p.rows()[5][0].result,
         Pruned {
             state: vec![55],
             code: 6
@@ -397,17 +406,17 @@ fn failing_discovery_is_inserted_but_not_queued() {
         ]],
         10,
     );
-    assert_eq!(p.rows[0][0].replay_cursor(), &[] as &[u64]);
-    assert_eq!(p.rows[0][1].replay_cursor(), &[1]);
+    assert_eq!(p.rows()[0][0].replay_cursor(), &[] as &[u64]);
+    assert_eq!(p.rows()[0][1].replay_cursor(), &[1]);
     assert_eq!(
-        p.rows[0][1].result,
+        p.rows()[0][1].result,
         Kept {
             state: vec![52],
             key: New,
             code: 2
         }
     );
-    assert_eq!((p.rows[0].len(), p.steps), (2, vec![(0, 1)]));
+    assert_eq!((p.rows()[0].len(), p.steps().to_vec()), (2, vec![(0, 1)]));
     assert_eq!(
         p.counts,
         WorkerStop {
@@ -479,7 +488,7 @@ fn incomplete_init_counts_the_attempt_but_generation_failure_does_not() {
     ] {
         let p = run(vec![kept(0), last], vec![], 1);
         assert_eq!(
-            (p.end, p.initial, p.counts),
+            (p.end, p.initial(), p.counts),
             (
                 OrderedEnd::Init,
                 1,

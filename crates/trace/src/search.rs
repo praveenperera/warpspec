@@ -5,9 +5,10 @@
 //! each level's states with their parent and the slot that built them. The backend expands
 //! states in level order and reports each state's successors in the order Next emits them;
 //! the first occurrence of each fingerprint is kept, in that order, so the trace is the one
-//! the CPU runner's `host/src/trace.rs` finds, and the one TLC's single-worker search prints
-//! wherever the shortest path is unique. A path may end past its last state at a successor
-//! the CONSTRAINT prunes, or at a pruned initial state, which TLC checks but never explores
+//! every backend finds, the CPU runner's `host/src/trace.rs` included, and the one TLC's
+//! single-worker search prints wherever the shortest path is unique. A path may end past its
+//! last state at a successor the CONSTRAINT prunes, or at a pruned initial state, which TLC
+//! checks but never explores
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -138,17 +139,18 @@ pub enum OrderedEnd {
     Deadlock,
 }
 
-/// The checked BFS prefix and the exact path into it, including the failing emission
+/// The checked BFS prefix and the exact path into it, including the failing emission. Only
+/// the ordered search builds one, so its indices always point into its own rows
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderedPath {
     /// All checked Init occurrences, indexed by ordinal
-    pub roots: Vec<Initial>,
+    roots: Vec<Initial>,
     /// Dequeues indexed by discovery number, then by parent-local occurrence
-    pub rows: Vec<Vec<Edge>>,
+    rows: Vec<Vec<Edge>>,
     /// Index into roots
-    pub initial: usize,
+    initial: usize,
     /// (Parent discovery, emission index) pairs into rows
-    pub steps: Vec<(usize, usize)>,
+    steps: Vec<(usize, usize)>,
     /// First stop in serial order
     pub end: OrderedEnd,
     /// Search counts at the stop, excluding speculative work
@@ -159,6 +161,32 @@ impl OrderedPath {
     /// The exact transitions, including a pruned or failed last build
     pub fn edges(&self) -> impl Iterator<Item = &Edge> {
         self.steps.iter().map(|&(p, i)| &self.rows[p][i])
+    }
+
+    /// Every checked Init occurrence, indexed by ordinal
+    pub fn roots(&self) -> &[Initial] {
+        &self.roots
+    }
+
+    /// Every expanded state's checked emissions, indexed by discovery number, then by
+    /// parent-local occurrence
+    pub fn rows(&self) -> &[Vec<Edge>] {
+        &self.rows
+    }
+
+    /// The index into `roots` of the initial state the path starts at
+    pub fn initial(&self) -> usize {
+        self.initial
+    }
+
+    /// The initial state the path starts at
+    pub fn root(&self) -> &Initial {
+        &self.roots[self.initial]
+    }
+
+    /// The path's steps as (parent discovery, emission index) pairs into `rows`
+    pub fn steps(&self) -> &[(usize, usize)] {
+        &self.steps
     }
 }
 
@@ -179,7 +207,9 @@ pub enum Target {
 pub struct States {
     /// `words` words per state, back to back
     pub words: Vec<u64>,
-    pub fingerprints: Vec<u64>,
+    /// Each state's key: its 64-bit fingerprint, or its 128-bit one where the model keys on
+    /// 128 bits, never cut to 64
+    pub fingerprints: Vec<u128>,
     /// Each state's invariant code: 0, or the code of the first invariant that fails
     pub codes: Vec<u32>,
 }
@@ -200,7 +230,8 @@ impl States {
 pub struct PrunedKid {
     /// Its parent, by index into the run
     pub parent: u32,
-    /// The slot that built it
+    /// The slot that built it, or `NO_SLOT` from a backend that names slots only along a path
+    /// once it is found
     pub slot: u32,
     /// The invariant code it fails with
     pub code: u32,
@@ -208,7 +239,8 @@ pub struct PrunedKid {
     /// kept successor `j` (0-based within `parent`) precedes this pruned successor iff
     /// `j < after_kids`
     pub after_kids: u32,
-    /// The slot's family cursor before the build, which builds it again from the parent
+    /// The slot's family cursor before the build, which builds it again from the parent;
+    /// empty where `slot` is `NO_SLOT`
     pub it: Vec<u64>,
 }
 
@@ -233,7 +265,8 @@ pub struct Expansion {
     pub kids: States,
     /// Each kid's parent, by index into the run
     pub parents: Vec<u32>,
-    /// The slot that built each kid
+    /// The slot that built each kid, or `NO_SLOT` from a backend that names slots only along
+    /// a path once it is found
     pub slots: Vec<u32>,
 }
 
@@ -267,10 +300,9 @@ pub trait Expand {
         &[]
     }
 
-    /// Whether an empty row stops the ordered walk
-    fn check_deadlock(&self) -> bool {
-        true
-    }
+    /// Whether the model checks deadlock (`CHECK_DEADLOCK`), so an empty row stops the
+    /// ordered walk; no default, so no expander reports deadlocks the model does not check
+    fn check_deadlock(&self) -> bool;
 
     /// Trace recovery bounds when the backend counts builds before pruning
     fn recovery_counts(&self) -> Option<RecoveryCounts> {
@@ -286,6 +318,33 @@ pub trait Expand {
     /// The successors of `states` (`words` words each, at least one and at most `max_run`
     /// states), or of as many of its first states as fit at once
     fn expand(&mut self, states: &[u64]) -> Result<Expansion, Self::Error>;
+
+    /// `expand` for a display search, which holds the keys `seen` already: the backend may
+    /// leave out a successor whose key `seen` holds, counting only the successors it returns
+    /// in a pruned successor's `after_kids`, and may give such a successor any invariant code,
+    /// as the search never checks it again
+    fn expand_unseen(
+        &mut self,
+        states: &[u64],
+        seen: &(dyn Seen + Sync),
+    ) -> Result<Expansion, Self::Error> {
+        let _ = seen;
+        self.expand(states)
+    }
+
+    /// Called before a search expands the first state of each level, with the level's depth
+    /// from 0 for Init's states
+    fn level(&mut self, depth: usize) {
+        let _ = depth;
+    }
+
+    /// Every invariant code kept initial state `i` (by index into `init`'s states) fails, in
+    /// the cfg's order, where the backend checks each as TLC's `-continue` does on an initial
+    /// state; None where it knows only `codes[i]`, the first
+    fn init_failures(&self, i: usize) -> Option<&[u32]> {
+        let _ = i;
+        None
+    }
 
     /// The most states `expand` takes at once
     fn max_run(&self) -> usize;
@@ -497,9 +556,13 @@ pub fn reconstruct<X: Expand>(
     let goal = match target {
         Target::Deadlock => Goal::Deadlock,
         Target::Overflow => Goal::Overflow,
-        Target::Invariant(_) => Goal::Invariant(&want),
+        Target::Invariant(_) => Goal::Invariant {
+            kept: Some(&want),
+            pruned: Some(&want),
+        },
     };
-    search(x, goal, limit).map(|s| s.path)
+    let r = single(x, goal, limit)?;
+    Ok(r.path.expect("a search that keeps its paths has one"))
 }
 
 /// The first state, kept or pruned, that fails any invariant in TLC's order, with the code
@@ -520,24 +583,160 @@ pub fn reconstruct_first_invariant<X: Expand>(
     limit: u64,
 ) -> Result<FirstInvariant, Error<X::Error>> {
     let want = |code: u32| code != 0 && is_invariant(code);
-    let s = search(x, Goal::Invariant(&want), limit)?;
-    let code = s.code.expect("an invariant search ends at a failing state");
-    Ok(FirstInvariant { path: s.path, code })
+    let r = single(
+        x,
+        Goal::Invariant {
+            kept: Some(&want),
+            pruned: Some(&want),
+        },
+        limit,
+    )?;
+    let code = r.code.expect("an invariant search ends at a failing state");
+    let path = r.path.expect("a search that keeps its paths has one");
+    Ok(FirstInvariant { path, code })
 }
 
-/// What a search looks for
+/// `reconstruct_goals` for one goal under `Keep::Paths(limit)`
+fn single<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Reached, Error<X::Error>> {
+    let mut found = reconstruct_goals(x, &[goal], Keep::Paths(limit))?;
+    match found.pop().expect("one result per goal") {
+        Ok(r) => Ok(r),
+        Err(Missed::Limit(limit)) => Err(Error::Limit(limit)),
+        Err(Missed::Unreached(total)) => Err(Error::Unreached(total)),
+    }
+}
+
+/// What one goal of a display search looks for
 #[derive(Clone, Copy)]
-enum Goal<'a> {
+pub enum Goal<'a> {
+    /// The first state, in level order, from which Next generates nothing
     Deadlock,
+    /// The first state, in level order, one of whose successors holds a value outside the
+    /// encoding
     Overflow,
-    /// A state whose invariant code passes the test
-    Invariant(&'a dyn Fn(u32) -> bool),
+    /// The first state, in level and per-parent emission order, whose invariant code passes
+    /// `kept` where the search keeps it (an initial state included) or `pruned` where the
+    /// CONSTRAINT or ACTION_CONSTRAINT prunes it; None admits no state of that kind. A kept
+    /// initial state passes when any code [`Expand::init_failures`] lists for it does
+    Invariant {
+        kept: Option<&'a dyn Fn(u32) -> bool>,
+        pruned: Option<&'a dyn Fn(u32) -> bool>,
+    },
 }
 
-/// A search's path, with the invariant code it ends at for an invariant goal
-struct Searched {
-    path: Path,
-    code: Option<u32>,
+impl Goal<'_> {
+    fn scans(&self) -> bool {
+        !matches!(self, Goal::Invariant { .. })
+    }
+
+    fn kept(&self, code: u32) -> bool {
+        matches!(self, Goal::Invariant { kept: Some(want), .. } if want(code))
+    }
+
+    fn pruned(&self, code: u32) -> bool {
+        matches!(self, Goal::Invariant { pruned: Some(want), .. } if want(code))
+    }
+}
+
+/// How much of the explored model a display search keeps
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// Every level, for a path to each goal; a goal still open once the search holds more
+    /// than this many states, or buffers more successors of one level, misses with
+    /// [`Missed::Limit`]
+    Paths(u64),
+    /// Every level while the search holds at most this many states and buffers at most this
+    /// many successors of one level, then only the frontier: a goal reached after that has
+    /// no path but is still reached
+    Settle(u64),
+    /// Only the frontier: no goal has a path (but a pruned initial state's), and no limit
+    /// applies
+    Frontier,
+}
+
+/// The last state a search keeps on the way to a goal: the failing state, or the parent
+/// of the pruned or overflowing successor the goal ends at
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Last {
+    pub state: Vec<u64>,
+    /// Its level, from 0 for Init's states
+    pub depth: usize,
+    /// Its place in its level, in the search's order
+    pub place: usize,
+}
+
+/// A goal a display search reached
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// How the path ends, as [`Path::end`]
+    pub end: End,
+    /// The invariant code the goal ends at, for an invariant goal
+    pub code: Option<u32>,
+    /// Where it ends; None only for a pruned initial state, which no level holds
+    pub last: Option<Last>,
+    /// The path to it; None where [`Keep`] gave the levels up before the goal was reached
+    pub path: Option<Path>,
+}
+
+/// Why a goal of a display search was not reached
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missed {
+    /// The search needed more states than this limit
+    Limit(u64),
+    /// Every reachable state, this many, was explored without reaching the goal
+    Unreached(u64),
+}
+
+impl fmt::Display for Missed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Missed::Limit(limit) => Error::<String>::Limit(limit).fmt(f),
+            Missed::Unreached(total) => Error::<String>::Unreached(total).fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Missed {}
+
+/// The keys a display search holds, so a backend can skip work on a successor it has
+/// already seen, such as checking its invariants
+pub trait Seen {
+    /// Whether the search already holds a state with this key
+    fn contains(&self, key: u128) -> bool;
+}
+
+/// One breadth-first search for every goal in `goals` at once, which runs to the depth of
+/// the deepest; a result per goal, in order. Each goal's state is the first that
+/// [`reconstruct`] would find for it alone, under the same limits
+pub fn reconstruct_goals<X: Expand>(
+    x: &mut X,
+    goals: &[Goal<'_>],
+    keep: Keep,
+) -> Result<Vec<Result<Reached, Missed>>, Error<X::Error>> {
+    let limit = match keep {
+        Keep::Paths(limit) | Keep::Settle(limit) => limit,
+        Keep::Frontier => u64::MAX,
+    };
+    let mut visit = DisplaySearch {
+        goals,
+        found: vec![None; goals.len()],
+        done: vec![None; goals.len()],
+        keep,
+    };
+    match walk(x, limit, &mut visit) {
+        Ok(()) => {}
+        Err(Error::Unreached(total)) => {
+            for done in visit.done.iter_mut().filter(|d| d.is_none()) {
+                *done = Some(Err(Missed::Unreached(total)));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(visit
+        .done
+        .into_iter()
+        .map(|d| d.expect("a finished search settles every goal"))
+        .collect())
 }
 
 #[derive(Clone, Copy)]
@@ -571,15 +770,54 @@ impl Hasher for IdHash {
     }
 }
 
-type Keys = HashSet<u64, BuildHasherDefault<IdHash>>;
+type Keys = HashSet<u128, BuildHasherDefault<IdHash>>;
 
-#[derive(Default)]
 struct Display {
     seen: Keys,
     fresh: Keys,
+    /// Each discovered successor's parent and slot, while the search keeps its paths
     parents: Vec<usize>,
     slots: Vec<u32>,
+    /// Whether every level is kept, so `parents` and `slots` cover every successor
+    paths: bool,
     roots: usize,
+    /// States discovered so far, roots included
+    count: usize,
+    /// The discovery index of the first state `words` holds, past 0 once levels are dropped
+    base: usize,
+    /// The first discovery index of the level being expanded, and its depth
+    level_start: usize,
+    depth: usize,
+    /// Levels started so far
+    levels: usize,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            seen: Keys::default(),
+            fresh: Keys::default(),
+            parents: Vec::new(),
+            slots: Vec::new(),
+            paths: true,
+            roots: 0,
+            count: 0,
+            base: 0,
+            level_start: 0,
+            depth: 0,
+            levels: 0,
+        }
+    }
+}
+
+impl Display {
+    /// Gives up the paths: the levels before the one being expanded are dropped at the next
+    /// level
+    fn drop_paths(&mut self) {
+        self.paths = false;
+        self.parents = Vec::new();
+        self.slots = Vec::new();
+    }
 }
 
 #[derive(Default)]
@@ -600,7 +838,7 @@ struct Queue<H = Evidence> {
 }
 
 impl Queue<Display> {
-    fn discover(&mut self, key: u64, state: &[u64], parent: usize, slot: u32) -> bool {
+    fn discover(&mut self, key: u128, state: &[u64], parent: usize, slot: u32) -> bool {
         // same-level duplicates count against the limit but need no second parent
         if self.history.seen.contains(&key) {
             return false;
@@ -610,9 +848,31 @@ impl Queue<Display> {
             return false;
         }
         self.words.extend_from_slice(state);
-        self.history.parents.push(parent);
-        self.history.slots.push(slot);
+        if self.history.paths {
+            self.history.parents.push(parent);
+            self.history.slots.push(slot);
+        }
+        self.history.count += 1;
         true
+    }
+
+    /// The state at discovery index `id`, which must not be dropped
+    fn state(&self, id: usize) -> &[u64] {
+        let at = (id - self.history.base) * self.width;
+        &self.words[at..at + self.width]
+    }
+}
+
+/// The keys a display search holds as it expands a batch: earlier levels' and the level it
+/// is discovering
+struct SeenView<'a> {
+    seen: &'a Keys,
+    fresh: &'a Keys,
+}
+
+impl Seen for SeenView<'_> {
+    fn contains(&self, key: u128) -> bool {
+        self.seen.contains(&key) || self.fresh.contains(&key)
     }
 }
 
@@ -659,7 +919,7 @@ impl Queue {
     }
 }
 
-// display searches have a target and level-wide limits; verification stops at
+// display searches have goals and level-wide limits; verification stops at
 // the first serial failure and cannot consume the display buffers
 trait Visit<X: Expand> {
     type History: Default;
@@ -675,7 +935,7 @@ trait Visit<X: Expand> {
     ) -> Result<usize, Error<X::Error>>;
     fn finish(
         &mut self,
-        q: &Queue<Self::History>,
+        q: &mut Queue<Self::History>,
         level_done: bool,
     ) -> Result<Option<Self::Output>, Error<X::Error>>;
 }
@@ -683,7 +943,7 @@ trait Visit<X: Expand> {
 fn walk<X: Expand, V: Visit<X>>(
     x: &mut X,
     limit: u64,
-    mut visit: V,
+    visit: &mut V,
 ) -> Result<V::Output, Error<X::Error>> {
     let mut q = Queue {
         width: x.words().max(1),
@@ -695,9 +955,10 @@ fn walk<X: Expand, V: Visit<X>>(
     };
     visit.seed(x, &mut q)?;
     let mut start = 0;
+    let mut depth = 0;
     loop {
         let level_done = start == q.level_end;
-        if let Some(path) = visit.finish(&q, level_done)? {
+        if let Some(path) = visit.finish(&mut q, level_done)? {
             return Ok(path);
         }
         if level_done {
@@ -706,6 +967,8 @@ fn walk<X: Expand, V: Visit<X>>(
             if start == q.level_end {
                 return Err(Error::Unreached(start as u64));
             }
+            x.level(depth);
+            depth += 1;
         }
         let len = x.max_run().max(1).min(q.level_end - start);
         let done = visit.batch(x, &mut q, start, len)?;
@@ -716,32 +979,142 @@ fn walk<X: Expand, V: Visit<X>>(
     }
 }
 
-struct DisplaySearch<'a> {
-    goal: Goal<'a>,
-    found: Option<(usize, End, Option<u32>)>,
+/// Where a goal's state was met: the state (or the parent of the successor it ends at) by
+/// discovery index with its level and place there, how its path ends and its code
+#[derive(Clone)]
+struct Hit {
+    id: usize,
+    depth: usize,
+    place: usize,
+    end: End,
+    code: Option<u32>,
 }
 
-fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, Error<X::Error>> {
-    walk(x, limit, DisplaySearch { goal, found: None })
+/// What a goal's search does at the end of a batch
+enum Judged {
+    Wait,
+    OverLimit,
+    Resolve,
 }
 
-impl DisplaySearch<'_> {
-    fn hit(&self, code: u32) -> bool {
-        self.found.is_none() && matches!(self.goal, Goal::Invariant(want) if want(code))
+struct DisplaySearch<'a, 'g> {
+    goals: &'a [Goal<'g>],
+    found: Vec<Option<Hit>>,
+    done: Vec<Option<Result<Reached, Missed>>>,
+    keep: Keep,
+}
+
+impl DisplaySearch<'_, '_> {
+    /// Records `hit` for each open goal not yet met that `test` admits
+    fn meet(&mut self, test: impl Fn(&Goal<'_>) -> bool, hit: impl Fn() -> Hit) {
+        for (g, goal) in self.goals.iter().enumerate() {
+            if self.done[g].is_none() && self.found[g].is_none() && test(goal) {
+                self.found[g] = Some(hit());
+            }
+        }
+    }
+
+    fn reached(q: &Queue<Display>, hit: Hit, path: bool) -> Reached {
+        if let End::Pruned(PrunedEnd::Init(j)) = hit.end {
+            return Reached {
+                end: hit.end,
+                code: hit.code,
+                last: None,
+                path: Some(pruned_init(j)),
+            };
+        }
+        let last = Last {
+            state: q.state(hit.id).to_vec(),
+            depth: hit.depth,
+            place: hit.place,
+        };
+        let path = path.then(|| {
+            let mut at = hit.id;
+            let mut states = Vec::new();
+            let mut slots = Vec::new();
+            loop {
+                states.push(q.state(at).to_vec());
+                let Some(index) = at.checked_sub(q.history.roots) else {
+                    break;
+                };
+                slots.push(q.history.slots[index]);
+                at = q.history.parents[index];
+            }
+            states.reverse();
+            slots.reverse();
+            Path {
+                states,
+                slots,
+                end: hit.end.clone(),
+            }
+        });
+        Reached {
+            end: hit.end,
+            code: hit.code,
+            last: Some(last),
+            path,
+        }
+    }
+
+    /// What goal `g` does now, under the CPU runner's limits while the paths are kept
+    fn judge(&self, g: usize, q: &Queue<Display>, level_done: bool) -> Judged {
+        let found = self.found[g].as_ref();
+        if !q.history.paths {
+            return match found {
+                Some(_) => Judged::Resolve,
+                None => Judged::Wait,
+            };
+        }
+        let scan = self.goals[g].scans();
+        if scan && found.is_none() && !level_done {
+            return Judged::Wait;
+        }
+        if (!scan || found.is_none()) && q.held > q.limit {
+            return Judged::OverLimit;
+        }
+        if !level_done && !scan {
+            return Judged::Wait;
+        }
+        let pruned_end =
+            found.is_some_and(|h| matches!(h.end, End::Pruned(PrunedEnd::Successor { .. })));
+        if q.history.count as u64 > q.limit && !(pruned_end || scan && found.is_some()) {
+            return Judged::OverLimit;
+        }
+        match found {
+            Some(_) => Judged::Resolve,
+            None => Judged::Wait,
+        }
     }
 }
 
-impl<X: Expand> Visit<X> for DisplaySearch<'_> {
-    type Output = Searched;
+impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
+    type Output = ();
     type History = Display;
     fn advance(q: &mut Queue<Display>) -> usize {
         let h = &mut q.history;
         h.seen.extend(h.fresh.drain());
-        h.roots + h.parents.len()
+        if !h.paths {
+            // only the level about to be expanded is needed
+            let cut = (q.level_end - h.base) * q.width;
+            q.words.drain(..cut);
+            h.base = q.level_end;
+        }
+        if h.levels > 0 {
+            h.depth += 1;
+        }
+        h.levels += 1;
+        h.level_start = q.level_end;
+        h.count
     }
 
     fn seed(&mut self, x: &mut X, q: &mut Queue<Self::History>) -> Result<(), Error<X::Error>> {
+        if self.keep == Keep::Frontier {
+            q.history.drop_paths();
+        }
         let init = x.init().map_err(Error::Expand)?;
+        if init.words.len() != init.len() * q.width || init.codes.len() != init.len() {
+            return Err(Error::Evidence("invalid Init states"));
+        }
         let mut order: Vec<_> = (0..init.len() + x.init_pruned().len()).collect();
         if !x.init_at().is_empty() {
             if x.init_at().len() != order.len() {
@@ -753,19 +1126,41 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_> {
             if i >= init.len() {
                 let j = i - init.len();
                 let code = x.init_pruned()[j];
-                if self.hit(code) {
-                    self.found = Some((0, End::Pruned(PrunedEnd::Init(j)), Some(code)));
-                }
+                self.meet(
+                    |g| g.pruned(code),
+                    || Hit {
+                        id: 0,
+                        depth: 0,
+                        place: 0,
+                        end: End::Pruned(PrunedEnd::Init(j)),
+                        code: Some(code),
+                    },
+                );
             } else {
                 if !q.history.seen.insert(init.fingerprints[i]) {
                     continue;
                 }
                 let id = q.history.roots;
                 q.history.roots += 1;
+                q.history.count += 1;
                 q.words
                     .extend_from_slice(&init.words[i * q.width..(i + 1) * q.width]);
-                if self.hit(init.codes[i]) {
-                    self.found = Some((id, End::Last, Some(init.codes[i])));
+                let codes = x
+                    .init_failures(i)
+                    .unwrap_or(std::slice::from_ref(&init.codes[i]));
+                for (g, goal) in self.goals.iter().enumerate() {
+                    if self.done[g].is_none()
+                        && self.found[g].is_none()
+                        && let Some(&code) = codes.iter().find(|&&c| goal.kept(c))
+                    {
+                        self.found[g] = Some(Hit {
+                            id,
+                            depth: 0,
+                            place: id,
+                            end: End::Last,
+                            code: Some(code),
+                        });
+                    }
                 }
             }
         }
@@ -781,50 +1176,88 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_> {
         len: usize,
     ) -> Result<usize, Error<X::Error>> {
         let w = q.width;
+        let from = (start - q.history.base) * w;
+        let view = SeenView {
+            seen: &q.history.seen,
+            fresh: &q.history.fresh,
+        };
         let out = x
-            .expand(&q.words[start * w..(start + len) * w])
+            .expand_unseen(&q.words[from..from + len * w], &view)
             .map_err(Error::Expand)?;
-        match (self.goal, out.dead, out.over) {
-            (Goal::Deadlock, Some(i), _) => self.found = Some((start + i, End::Last, None)),
-            (Goal::Overflow, _, Some((i, k, site))) => {
-                self.found = Some((start + i, End::Overflow(k, site), None))
-            }
-            _ => {}
+        let n = out.kids.len();
+        if !(1..=len).contains(&out.done)
+            || out.kids.words.len() != n * w
+            || out.kids.codes.len() != n
+            || out.parents.len() != n
+            || out.slots.len() != n
+            || out.dead.is_some_and(|i| i >= out.done)
+            || out.over.is_some_and(|(i, ..)| i >= out.done)
+        {
+            return Err(Error::Evidence("invalid expansion"));
         }
+        let (level_start, depth) = (q.history.level_start, q.history.depth);
+        let parent_hit = |i: usize, end: End, code: Option<u32>| Hit {
+            id: start + i,
+            depth,
+            place: start + i - level_start,
+            end,
+            code,
+        };
+        if let Some(i) = out.dead {
+            self.meet(
+                |g| matches!(g, Goal::Deadlock),
+                || parent_hit(i, End::Last, None),
+            );
+        }
+        if let Some((i, k, site)) = out.over {
+            self.meet(
+                |g| matches!(g, Goal::Overflow),
+                || parent_hit(i, End::Overflow(k, site), None),
+            );
+        }
+        // past the limit a search that keeps its paths buffers no more of the level
+        let truncates = matches!(self.keep, Keep::Paths(_));
         let mut pruned = out.pruned.into_iter().peekable();
         let mut k = 0;
         for i in 0..out.done {
-            let parent = start + i;
             let first = k;
             loop {
-                if q.held > q.limit {
+                if truncates && q.held > q.limit {
                     return Ok(out.done);
                 }
                 if pruned
                     .peek()
                     .is_some_and(|p| p.parent as usize == i && p.after_kids as usize == k - first)
                 {
-                    let p = pruned.next().unwrap();
-                    if self.hit(p.code) {
-                        self.found = Some((
-                            parent,
-                            End::Pruned(PrunedEnd::Successor {
-                                slot: p.slot,
-                                it: p.it,
-                            }),
-                            Some(p.code),
-                        ));
-                    }
+                    let p = pruned.next().expect("peeked");
+                    let end = End::Pruned(PrunedEnd::Successor {
+                        slot: p.slot,
+                        it: p.it,
+                    });
+                    self.meet(
+                        |g| g.pruned(p.code),
+                        || parent_hit(i, end.clone(), Some(p.code)),
+                    );
                 } else if out.parents.get(k).is_some_and(|&p| p as usize == i) {
-                    let id = q.history.roots + q.history.parents.len();
+                    let id = q.history.count;
                     if q.discover(
                         out.kids.fingerprints[k],
                         &out.kids.words[k * w..(k + 1) * w],
-                        parent,
+                        start + i,
                         out.slots[k],
-                    ) && self.hit(out.kids.codes[k])
-                    {
-                        self.found = Some((id, End::Last, Some(out.kids.codes[k])));
+                    ) {
+                        let code = out.kids.codes[k];
+                        let place = id - q.level_end;
+                        self.meet(
+                            |g| g.kept(code),
+                            || Hit {
+                                id,
+                                depth: depth + 1,
+                                place,
+                                end: End::Last,
+                                code: Some(code),
+                            },
+                        );
                     }
                     k += 1;
                 } else {
@@ -835,59 +1268,45 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_> {
         if pruned.next().is_some() {
             return Err(Error::Evidence("invalid pruned position"));
         }
+        if k != n {
+            return Err(Error::Evidence("successors out of parent order"));
+        }
         Ok(out.done)
     }
 
     fn finish(
         &mut self,
-        q: &Queue<Display>,
+        q: &mut Queue<Display>,
         level_done: bool,
-    ) -> Result<Option<Searched>, Error<X::Error>> {
-        let scan = !matches!(self.goal, Goal::Invariant(_));
-        if scan && self.found.is_none() && !level_done {
-            return Ok(None);
+    ) -> Result<Option<()>, Error<X::Error>> {
+        let mut over = false;
+        for g in 0..self.goals.len() {
+            if self.done[g].is_some() {
+                continue;
+            }
+            match (self.judge(g, q, level_done), self.keep) {
+                (Judged::Wait, _) => {}
+                (Judged::Resolve, _) => {
+                    let hit = self.found[g].take().expect("a resolved goal was met");
+                    self.done[g] = Some(Ok(Self::reached(q, hit, q.history.paths)));
+                }
+                (Judged::OverLimit, Keep::Paths(limit)) => {
+                    self.done[g] = Some(Err(Missed::Limit(limit)));
+                }
+                (Judged::OverLimit, Keep::Settle(_) | Keep::Frontier) => {
+                    over = true;
+                    if let Some(hit) = self.found[g].take() {
+                        self.done[g] = Some(Ok(Self::reached(q, hit, false)));
+                    }
+                }
+            }
         }
-        if (!scan || self.found.is_none()) && q.held > q.limit {
-            return Err(Error::Limit(q.limit));
+        if over {
+            // the rest of the search keeps only its frontier, which no limit bounds
+            q.history.drop_paths();
+            q.limit = u64::MAX;
         }
-        if !level_done && !scan {
-            return Ok(None);
-        }
-        let pruned_end = matches!(
-            self.found,
-            Some((_, End::Pruned(PrunedEnd::Successor { .. }), _))
-        );
-        if (q.history.roots + q.history.parents.len()) as u64 > q.limit
-            && !(pruned_end || scan && self.found.is_some())
-        {
-            return Err(Error::Limit(q.limit));
-        }
-        let Some((id, end, code)) = self.found.take() else {
-            return Ok(None);
-        };
-        if let End::Pruned(PrunedEnd::Init(j)) = end {
-            return Ok(Some(Searched {
-                path: pruned_init(j),
-                code,
-            }));
-        }
-        let mut at = id;
-        let mut states = Vec::new();
-        let mut slots = Vec::new();
-        loop {
-            states.push(q.words[at * q.width..(at + 1) * q.width].to_vec());
-            let Some(index) = at.checked_sub(q.history.roots) else {
-                break;
-            };
-            slots.push(q.history.slots[index]);
-            at = q.history.parents[index];
-        }
-        states.reverse();
-        slots.reverse();
-        Ok(Some(Searched {
-            path: Path { states, slots, end },
-            code,
-        }))
+        Ok(self.done.iter().all(Option::is_some).then_some(()))
     }
 }
 
@@ -896,7 +1315,7 @@ pub fn reconstruct_ordered<X: Expand>(
     x: &mut X,
     limit: u64,
 ) -> Result<OrderedPath, Error<X::Error>> {
-    walk(x, limit, Recording::default())
+    walk(x, limit, &mut Recording::default())
 }
 
 #[derive(Default)]
@@ -1142,7 +1561,7 @@ impl<X: Expand> Visit<X> for Recording {
         Ok(done)
     }
 
-    fn finish(&mut self, q: &Queue, _: bool) -> Result<Option<OrderedPath>, Error<X::Error>> {
+    fn finish(&mut self, q: &mut Queue, _: bool) -> Result<Option<OrderedPath>, Error<X::Error>> {
         if q.history.origins.len() as u64 > q.limit {
             return Err(Error::Limit(q.limit));
         }
@@ -1186,6 +1605,10 @@ mod tests {
     impl Expand for Counter {
         type Error = String;
 
+        fn check_deadlock(&self) -> bool {
+            true
+        }
+
         fn words(&self) -> usize {
             1
         }
@@ -1193,7 +1616,7 @@ mod tests {
         fn init(&mut self) -> Result<States, String> {
             Ok(States {
                 words: self.init.clone(),
-                fingerprints: self.init.clone(),
+                fingerprints: self.init.iter().map(|&x| x.into()).collect(),
                 codes: self
                     .init
                     .iter()
@@ -1240,7 +1663,7 @@ mod tests {
                     }
                     kept_of_parent += 1;
                     e.kids.words.push(t);
-                    e.kids.fingerprints.push(t);
+                    e.kids.fingerprints.push(t.into());
                     e.kids.codes.push(u32::from(t == self.bad));
                     e.parents.push(i as u32);
                     e.slots.push(slot);
@@ -1357,6 +1780,10 @@ mod tests {
 
     impl Expand for TwoFailures {
         type Error = String;
+
+        fn check_deadlock(&self) -> bool {
+            true
+        }
 
         fn words(&self) -> usize {
             1
@@ -1570,6 +1997,10 @@ mod tests {
     impl Expand for SameParentOrder {
         type Error = String;
 
+        fn check_deadlock(&self) -> bool {
+            true
+        }
+
         fn words(&self) -> usize {
             1
         }
@@ -1637,6 +2068,10 @@ mod tests {
     impl Expand for MixedCodes {
         type Error = String;
 
+        fn check_deadlock(&self) -> bool {
+            true
+        }
+
         fn words(&self) -> usize {
             1
         }
@@ -1669,7 +2104,7 @@ mod tests {
                 }
                 for (t, code) in [(1, 2), (2, 1)] {
                     e.kids.words.push(t);
-                    e.kids.fingerprints.push(t);
+                    e.kids.fingerprints.push(t.into());
                     e.kids.codes.push(code);
                     e.parents.push(i as u32);
                     e.slots.push(t as u32);
@@ -1791,5 +2226,231 @@ mod tests {
                 "label kept_first same_slot={same_slot}"
             );
         }
+    }
+
+    fn one(code: u32) -> impl Fn(u32) -> bool {
+        move |c| c == code
+    }
+
+    #[test]
+    fn one_search_reaches_each_goal_as_its_own_search_does() {
+        let want = one(1);
+        let goals = [
+            Goal::Deadlock,
+            Goal::Invariant {
+                kept: Some(&want),
+                pruned: Some(&want),
+            },
+            Goal::Overflow,
+        ];
+        let found =
+            reconstruct_goals(&mut counter(&[0], 9, 3, 2), &goals, Keep::Paths(100)).unwrap();
+        let dead = reconstruct(&mut counter(&[0], 9, 3, 2), Target::Deadlock, 100).unwrap();
+        let inv = reconstruct(&mut counter(&[0], 9, 3, 2), Target::Invariant(1), 100).unwrap();
+        let [dead_r, inv_r, over_r] = <[_; 3]>::try_from(found).unwrap();
+        let (dead_r, inv_r) = (dead_r.unwrap(), inv_r.unwrap());
+        assert_eq!(dead_r.path.as_ref(), Some(&dead));
+        assert_eq!(dead.states.last(), Some(&vec![9]));
+        // 0 -> 1 -> 3 and 0 -> 2 -> 3 both reach x = 3 at depth 2; 1 comes first
+        assert_eq!(inv_r.path.as_ref(), Some(&inv));
+        assert_eq!(
+            (inv.states, inv.slots),
+            (vec![vec![0], vec![1], vec![3]], vec![0, 1])
+        );
+        assert_eq!((inv_r.code, inv_r.end), (Some(1), End::Last));
+        assert_eq!(
+            inv_r.last,
+            Some(Last {
+                state: vec![3],
+                depth: 2,
+                place: 0
+            })
+        );
+        // nothing overflows, which leaves the others their paths
+        assert_eq!(over_r, Err(Missed::Unreached(10)));
+    }
+
+    #[test]
+    fn settles_a_goal_past_the_limit_without_its_path() {
+        let want = one(1);
+        let goal = [Goal::Invariant {
+            kept: Some(&want),
+            pruned: Some(&want),
+        }];
+        let run = |keep| {
+            reconstruct_goals(&mut counter(&[0], 30, 7, 2), &goal, keep)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let whole = run(Keep::Paths(1000)).unwrap();
+        let last = Some(Last {
+            state: vec![7],
+            depth: 4,
+            place: 0,
+        });
+        assert_eq!((whole.code, &whole.last), (Some(1), &last));
+        assert_eq!(whole.path.as_ref().map(Path::len), Some(5));
+        // under the same limit Settle keeps the path
+        assert_eq!(run(Keep::Settle(1000)), Ok(whole.clone()));
+        // past a limit Paths misses the goal, while Settle and Frontier still reach it
+        assert_eq!(run(Keep::Paths(4)), Err(Missed::Limit(4)));
+        for keep in [Keep::Settle(4), Keep::Frontier] {
+            let r = run(keep).unwrap();
+            assert_eq!(
+                (r.code, r.last, r.path),
+                (Some(1), last.clone(), None),
+                "{keep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kept_and_pruned_goals_admit_only_their_own_states() {
+        // 3 is pruned wherever it is built, and fails
+        let pruned_three = || Counter {
+            prune: Some((3, None)),
+            ..counter(&[0], 9, 3, 2)
+        };
+        let want = one(1);
+        let kept_only = [Goal::Invariant {
+            kept: Some(&want),
+            pruned: None,
+        }];
+        let r = reconstruct_goals(&mut pruned_three(), &kept_only, Keep::Paths(100)).unwrap();
+        assert!(matches!(r[0], Err(Missed::Unreached(_))), "{r:?}");
+        let pruned_only = [Goal::Invariant {
+            kept: None,
+            pruned: Some(&want),
+        }];
+        let r = reconstruct_goals(&mut pruned_three(), &pruned_only, Keep::Paths(100))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let at = PrunedEnd::Successor {
+            slot: 1,
+            it: vec![1],
+        };
+        assert_eq!((r.end, r.code), (End::Pruned(at), Some(1)));
+        assert_eq!(r.last.map(|l| (l.state, l.depth)), Some((vec![1], 1)));
+    }
+
+    /// Two initial states whose keys share their low 64 bits, each with one successor, 3 from
+    /// 1 and 4 from 2, where 4 fails
+    struct WideKeys {
+        /// The batch hands back successors out of their parents' order
+        shuffled: bool,
+    }
+
+    impl Expand for WideKeys {
+        type Error = String;
+
+        fn check_deadlock(&self) -> bool {
+            false
+        }
+
+        fn words(&self) -> usize {
+            1
+        }
+
+        fn init(&mut self) -> Result<States, String> {
+            Ok(States {
+                words: vec![1, 2],
+                fingerprints: vec![(1 << 64) | 7, (2 << 64) | 7],
+                codes: vec![0, 0],
+            })
+        }
+
+        fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
+            let mut e = Expansion {
+                done: states.len(),
+                ..Expansion::default()
+            };
+            for (i, &x) in states.iter().enumerate() {
+                if x > 2 {
+                    continue;
+                }
+                e.kids.words.push(x + 2);
+                e.kids.fingerprints.push((u128::from(x + 2) << 64) | 7);
+                e.kids.codes.push(u32::from(x == 2));
+                e.parents.push(i as u32);
+                e.slots.push(0);
+            }
+            if self.shuffled {
+                e.parents.reverse();
+            }
+            Ok(e)
+        }
+
+        fn max_run(&self) -> usize {
+            8
+        }
+
+        fn init_pruned(&self) -> &[u32] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn keeps_every_bit_of_a_wide_key() {
+        let p = reconstruct(&mut WideKeys { shuffled: false }, Target::Invariant(1), 100).unwrap();
+        assert_eq!(p.states, vec![vec![2], vec![4]]);
+    }
+
+    #[test]
+    fn refuses_successors_out_of_their_parents_order() {
+        let e = reconstruct(&mut WideKeys { shuffled: true }, Target::Invariant(1), 100);
+        assert!(matches!(e, Err(Error::Evidence(_))), "{e:?}");
+    }
+
+    /// One initial state failing invariants 1 and 2, of which `codes` holds the first
+    struct EveryInitFailure;
+
+    impl Expand for EveryInitFailure {
+        type Error = String;
+
+        fn check_deadlock(&self) -> bool {
+            false
+        }
+
+        fn words(&self) -> usize {
+            1
+        }
+
+        fn init(&mut self) -> Result<States, String> {
+            Ok(States {
+                words: vec![5],
+                fingerprints: vec![5],
+                codes: vec![1],
+            })
+        }
+
+        fn init_failures(&self, i: usize) -> Option<&[u32]> {
+            (i == 0).then_some(&[1, 2])
+        }
+
+        fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
+            Ok(Expansion {
+                done: states.len(),
+                ..Expansion::default()
+            })
+        }
+
+        fn max_run(&self) -> usize {
+            1
+        }
+
+        fn init_pruned(&self) -> &[u32] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn an_initial_state_reaches_every_invariant_it_fails() {
+        let p = reconstruct(&mut EveryInitFailure, Target::Invariant(2), 100).unwrap();
+        assert_eq!((p.states, p.end), (vec![vec![5]], End::Last));
+        let e = reconstruct(&mut EveryInitFailure, Target::Invariant(3), 100);
+        assert!(matches!(e, Err(Error::Unreached(1))), "{e:?}");
     }
 }

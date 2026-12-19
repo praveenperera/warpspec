@@ -226,6 +226,10 @@ mod tests {
     impl Expand for Ring {
         type Error = String;
 
+        fn check_deadlock(&self) -> bool {
+            true
+        }
+
         fn words(&self) -> usize {
             1
         }
@@ -246,7 +250,7 @@ mod tests {
             for (i, &x) in states.iter().enumerate() {
                 let mut kid = |slot: u32, t: u64| {
                     e.kids.words.push(t);
-                    e.kids.fingerprints.push(t);
+                    e.kids.fingerprints.push(t.into());
                     e.kids.codes.push(0);
                     e.parents.push(i as u32);
                     e.slots.push(slot);

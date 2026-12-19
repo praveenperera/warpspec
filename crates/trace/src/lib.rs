@@ -32,8 +32,9 @@ pub use render::{
 };
 pub use search::{
     Admission, BeforeInsertion, Build, Candidate, DEFAULT_LIMIT, Edge, End, Expand, Expansion,
-    FirstInvariant, Initial, OrderedEnd, OrderedPath, Path, PrunedEnd, PrunedKid, Row, States,
-    Target, label, pruned_init, reconstruct, reconstruct_first_invariant, reconstruct_ordered,
+    FirstInvariant, Goal, Initial, Keep, Last, Missed, OrderedEnd, OrderedPath, Path, PrunedEnd,
+    PrunedKid, Reached, Row, Seen, States, Target, label, pruned_init, reconstruct,
+    reconstruct_first_invariant, reconstruct_goals, reconstruct_ordered,
 };
 pub use value::Val;
 
