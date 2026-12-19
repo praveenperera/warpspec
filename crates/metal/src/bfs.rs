@@ -907,7 +907,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     }
 
     #[test]
-    fn a_model_that_leaves_out_a_check_never_reaches_the_simulator() {
+    fn a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness() {
         let mut dropped = stepper();
         dropped.meta.dropped_checks = true;
         let mut skipped = stepper();
