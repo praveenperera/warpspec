@@ -1023,3 +1023,209 @@ fn rejects_out_of_range_ordinals_step_overflows_init_expansions_and_simulation_u
         ]}),
     );
 }
+
+#[test]
+fn enforces_step_order_path_depth_init_batch_mode_precedence_and_string_enum_labels() {
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let init_inv = |idx: u32, decision: Value| {
+        json!({
+            "phase":"initial",
+            "initial":init_at_0,
+            "failure":{"check":"invariant","which":{"index":idx,"name":"Safe"},"fate":"kept","predicate":decision}
+        })
+    };
+
+    // Continuation rejects earlier InitStep checks (Constraint, View) on the same initial ordinal
+    for backward in [
+        json!({"phase":"initial","initial":init_at_0,
+            "failure":{"check":"constraint","which":which(),"fault":fault()}}),
+        json!({"phase":"initial","initial":init_at_0,
+            "failure":{"check":"view","fault":fault()}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Continue,
+                json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                    {"ordinal":0,"failure":init_inv(1, json!({"decision":"violated"}))},
+                    {"ordinal":1,"failure":backward}
+                ]})
+            ),
+            ClaimError::Continuation
+        ));
+    }
+    // Forward InitStep (Invariant -> Property) and Invariant(1) -> Invariant(2, Raised) succeed
+    let one_init = json!({"provenance":"exact","totals":{
+        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":one_init,"witnesses":[
+            {"ordinal":0,"failure":init_inv(1, json!({"decision":"violated"}))},
+            {"ordinal":1,"failure":{"phase":"initial","initial":init_at_0,
+                "failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}
+        ]}),
+    );
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":one_init,"witnesses":[
+            {"ordinal":0,"failure":init_inv(1, json!({"decision":"violated"}))},
+            {"ordinal":1,"failure":init_inv(2, json!({"decision":"raised","fault":fault()}))}
+        ]}),
+    );
+
+    // Multi-step Path requires distinct >= steps + 1 and diameter >= steps + 1,
+    // and Exact Kept Successor requires distinct >= steps + 2 and diameter >= steps + 2
+    let three_step_path = json!({"initial":init_at_0,"steps":[
+        {"occurrence":occurrence(),"state":[11,12]},
+        {"occurrence":occurrence(),"state":[13,14]},
+        {"occurrence":occurrence(),"state":[15,16]}
+    ]});
+    let shallow_exact = json!({"provenance":"exact","totals":{
+        "generated":10,"initial":1,"distinct":3,"diameter":3,"queue":0,"duration":0
+    }});
+    let shallow_level = json!({"provenance":"level_start","progress":{
+        "generated":10,"initial":1,"distinct":3,"diameter":3,"queue":1,"duration":0
+    }});
+    for counts in [&shallow_exact, &shallow_level] {
+        for failure in [
+            json!({"phase":"deadlock","path":three_step_path}),
+            json!({"phase":"next","path":three_step_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"}),
+            json!({"phase":"successor","path":three_step_path,
+                "successor":{"occurrence":occurrence(),"state":[17,18]},
+                "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+        ] {
+            assert!(matches!(
+                reject(
+                    Bfs,
+                    json!({"kind":"ordered_failure","counts":counts,"failure":failure})
+                ),
+                ClaimError::Counts
+            ));
+        }
+    }
+    let four_deep = json!({"provenance":"exact","totals":{
+        "generated":10,"initial":1,"distinct":4,"diameter":4,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":four_deep,"failure":{
+                "phase":"successor","path":three_step_path,
+                "successor":{"occurrence":occurrence(),"state":[17,18]},
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+            }})
+        ),
+        ClaimError::Counts
+    ));
+
+    // LevelStart on Initial enforces proves_seen (distinct >= 1 for Kept / Atom)
+    let zero_distinct_level = json!({"provenance":"level_start","progress":{
+        "generated":1,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    for failure in [
+        init_inv(0, json!({"decision":"violated"})),
+        json!({"phase":"initial","initial":init_at_0,
+            "failure":{"check":"atom","which":which(),"fault":fault()}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":zero_distinct_level,"failure":failure})
+            ),
+            ClaimError::Counts
+        ));
+    }
+
+    // OrderedFailure::Init enforces InitBatch (Whole => initial == 0; Streamed => ordinal..=ordinal+1)
+    let five_init = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":5,"distinct":3,"diameter":1,"queue":0,"duration":0
+    }});
+    let zero_init = json!({"provenance":"exact","totals":{
+        "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Dfid,
+            json!({"kind":"ordered_failure","counts":five_init,
+                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Dfid,
+        json!({"kind":"ordered_failure","counts":zero_init,
+            "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
+    );
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":zero_init,
+                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
+        ),
+        ClaimError::Counts
+    ));
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":five_init,
+                "failure":{"phase":"init","ordinal":0,"fault":fault()}})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":five_init,
+            "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
+    );
+    // Streamed InitIncomplete counts ordinal + 1 generated initial states with distinct <= ordinal
+    let incomplete_init = json!({"provenance":"exact","totals":{
+        "generated":6,"initial":6,"distinct":5,"diameter":1,"queue":0,"duration":0
+    }});
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":incomplete_init,
+            "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
+    );
+
+    // distinct > initial requires diameter >= 2
+    let extra_distinct_diam_one = json!({"provenance":"exact","totals":{
+        "generated":3,"initial":1,"distinct":2,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"success","counts":extra_distinct_diam_one})
+        ),
+        ClaimError::Counts
+    ));
+
+    // decode reports WrongMode before validating the foreign mode's outcome
+    let bad_sim = record(
+        Simulate,
+        json!({"kind":"simulation","seed":1,"requested":5,"completed":99,"generated":0,"end":{"kind":"completed"}}),
+    );
+    assert!(matches!(decode(Bfs, &bad_sim), Err(ClaimError::WrongMode)));
+
+    // Simulation Stop rejects LevelStart counts
+    for mode in [Simulate, Generate] {
+        assert!(matches!(
+            reject(
+                mode,
+                json!({"kind":"stop","reason":{"kind":"refusal","reason":"unsupported"},"counts":level()})
+            ),
+            ClaimError::Counts
+        ));
+    }
+
+    // Nested enum fields reject numeric discriminants
+    for outcome in [
+        json!({"kind":"settled_startup","result":{"kind":"temporal_error","property":"Live","failure":0}}),
+        json!({"kind":"stop","reason":{"kind":"capacity","limit":0},"counts":unavailable()}),
+        ordered(json!({"phase":"init","ordinal":0,"fault":{"site":17,"raised":0}})),
+    ] {
+        assert!(
+            matches!(reject(Bfs, outcome), ClaimError::Malformed(_)),
+            "expected numeric enum discriminant to fail deserialization"
+        );
+    }
+}

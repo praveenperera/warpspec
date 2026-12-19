@@ -1389,7 +1389,9 @@ impl Continued {
 /// check model-specific facts (slot contents, check identities and acceptance)
 pub mod claim {
     use super::NonEmpty;
-    use crate::check_order::{CheckMode, Fate, InitStep, ParentStep, StepRole, SuccStep};
+    use crate::check_order::{
+        CheckMode, Fate, InitBatch, InitStep, InvariantScan, ParentStep, StepRole, SuccStep,
+    };
     use crate::finalization::{SearchCounts, StopCounts};
     use crate::{
         CapacityKind, DeadlockAfterError, ExpandedState, InvariantSite, RaisedKind,
@@ -1621,7 +1623,7 @@ pub mod claim {
 
         /// Reads exactly one JSON record for the requested search
         pub fn decode(bytes: &[u8], expected: CheckMode) -> Result<Self, ClaimError> {
-            let record: Named<Record> = match serde_json::from_slice(bytes) {
+            let Named(record): Named<Record> = match serde_json::from_slice(bytes) {
                 Ok(record) => record,
                 Err(e) if e.is_eof() => return Err(ClaimError::Truncated),
                 Err(e) => match peek_other_version(bytes) {
@@ -1630,11 +1632,14 @@ pub mod claim {
                     PeekVersion::None => return Err(ClaimError::Malformed(e)),
                 },
             };
-            let claim = Self::try_from(record)?;
-            if claim.mode() != expected {
+            if record.version != VERSION {
+                return Err(ClaimError::Version(record.version));
+            }
+            if record.mode != expected {
                 return Err(ClaimError::WrongMode);
             }
-            Ok(claim)
+            record.outcome.admit(record.mode)?;
+            Ok(Self(record))
         }
 
         /// The mode whose check order governs replay
@@ -1691,6 +1696,7 @@ pub mod claim {
         /// TLC rejected a temporal formula
         TemporalError {
             property: NonEmpty,
+            #[serde(deserialize_with = "label")]
             failure: TemporalFailureKind,
         },
     }
@@ -1700,7 +1706,10 @@ pub mod claim {
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
     pub enum Stop {
         /// A search buffer filled
-        Capacity { limit: CapacityKind },
+        Capacity {
+            #[serde(deserialize_with = "label")]
+            limit: CapacityKind,
+        },
         /// A value exceeded the compiled layout
         Encoding { site: NonZeroU64 },
         /// The engine failed
@@ -1726,6 +1735,7 @@ pub mod claim {
         /// One-based model site
         pub site: NonZeroU64,
         /// TLC exception class
+        #[serde(deserialize_with = "label")]
         pub raised: RaisedKind,
     }
 
@@ -2089,6 +2099,7 @@ pub mod claim {
                 || c.queue > c.distinct
                 || (c.generated > 0 && c.initial == 0)
                 || (c.distinct == 0 && c.generated > c.initial)
+                || (c.distinct > c.initial && c.diameter < 2)
                 || c.diameter == 0
                 || c.diameter > crate::finalization::reporting_diameter(c.distinct)
                 || c.diameter - 1 > c.generated - c.initial
@@ -2100,25 +2111,48 @@ pub mod claim {
 
         fn admit_failure(
             self,
+            mode: CheckMode,
             failure: &OrderedFailure,
             ends_search: bool,
         ) -> Result<(), ClaimError> {
             match (self, failure) {
                 (Self::Unavailable {}, _) => Ok(()),
-                (
-                    Self::Exact { totals: c } | Self::LevelStart { progress: c },
-                    OrderedFailure::Init { .. },
-                ) => {
+                (Self::Exact { totals: c }, OrderedFailure::Init { ordinal, .. }) => {
                     if c.generated != c.initial || c.diameter != 1 {
+                        return Err(ClaimError::Counts);
+                    }
+                    let ok = match mode.init_batch() {
+                        InitBatch::Whole => c.initial == 0,
+                        InitBatch::Streamed => {
+                            (c.initial == *ordinal || ordinal.checked_add(1) == Some(c.initial))
+                                && c.distinct <= *ordinal
+                        }
+                    };
+                    if !ok {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
                 }
-                (Self::Exact { totals }, OrderedFailure::Initial { initial, failure }) => {
-                    if totals.initial == 0
-                        || initial.ordinal >= totals.initial
-                        || ends_search
-                            && (totals.generated != totals.initial || totals.diameter != 1)
+                (Self::LevelStart { progress: c }, OrderedFailure::Init { ordinal, .. }) => {
+                    if c.generated != c.initial || c.diameter != 1 {
+                        return Err(ClaimError::Counts);
+                    }
+                    let ok = match mode.init_batch() {
+                        InitBatch::Whole => c.initial == 0,
+                        InitBatch::Streamed => c.initial <= *ordinal && c.distinct <= *ordinal,
+                    };
+                    if !ok {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (
+                    Self::Exact { totals: c } | Self::LevelStart { progress: c },
+                    OrderedFailure::Initial { initial, failure },
+                ) => {
+                    if c.initial == 0
+                        || initial.ordinal >= c.initial
+                        || ends_search && (c.generated != c.initial || c.diameter != 1)
                     {
                         return Err(ClaimError::Counts);
                     }
@@ -2128,27 +2162,18 @@ pub mod claim {
                         | InitialCheck::Property { fate, .. } => *fate == Fate::Kept,
                         InitialCheck::Constraint { .. } | InitialCheck::View { .. } => false,
                     };
-                    if proves_seen && totals.distinct == 0 {
-                        return Err(ClaimError::Counts);
-                    }
-                    Ok(())
-                }
-                (Self::LevelStart { progress }, OrderedFailure::Initial { initial, .. }) => {
-                    if progress.initial == 0
-                        || initial.ordinal >= progress.initial
-                        || ends_search
-                            && (progress.generated != progress.initial || progress.diameter != 1)
-                    {
+                    if proves_seen && c.distinct == 0 {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
                 }
                 (Self::Exact { totals }, OrderedFailure::Successor { path, failure, .. }) => {
                     let steps = path.steps.len() as u64;
+                    let path_states = steps.checked_add(1);
                     if totals.initial == 0
-                        || totals.distinct == 0
                         || path.initial.ordinal >= totals.initial
                         || totals.generated - totals.initial <= steps
+                        || path_states.is_none_or(|n| totals.distinct < n || totals.diameter < n)
                     {
                         return Err(ClaimError::Counts);
                     }
@@ -2159,7 +2184,11 @@ pub mod claim {
                         | SuccessorCheck::ActionConstraint { .. }
                         | SuccessorCheck::View { .. } => false,
                     };
-                    if proves_new_distinct && (totals.distinct < 2 || totals.diameter < 2) {
+                    if proves_new_distinct
+                        && steps
+                            .checked_add(2)
+                            .is_none_or(|n| totals.distinct < n || totals.diameter < n)
+                    {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
@@ -2172,10 +2201,11 @@ pub mod claim {
                     | OrderedFailure::TemporalNext { path, .. },
                 ) => {
                     let steps = path.steps.len() as u64;
+                    let path_states = steps.checked_add(1);
                     if c.initial == 0
-                        || c.distinct == 0
                         || path.initial.ordinal >= c.initial
                         || c.generated - c.initial < steps
+                        || path_states.is_none_or(|n| c.distinct < n || c.diameter < n)
                     {
                         return Err(ClaimError::Counts);
                     }
@@ -2229,6 +2259,24 @@ pub mod claim {
         }
     }
 
+    // only exhaustive search modes have BFS level boundaries and frontier queues
+    const fn allows_level_counts(mode: CheckMode) -> bool {
+        match mode {
+            CheckMode::Bfs | CheckMode::Dfid | CheckMode::Continue => true,
+            CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => false,
+        }
+    }
+
+    // post-error deadlock reporting occurs only in TLC's BFS workers
+    const fn allows_deadlock_after_error(mode: CheckMode) -> bool {
+        match mode {
+            CheckMode::Bfs | CheckMode::Continue => true,
+            CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => {
+                false
+            }
+        }
+    }
+
     impl Outcome {
         fn counts(&self) -> Counts {
             match self {
@@ -2279,30 +2327,36 @@ pub mod claim {
                     counts: Counts::LevelStart { progress },
                     ..
                 } if progress.queue >= 1 => Ok(()),
-                Self::Success { .. }
-                | Self::Pause { .. }
-                | Self::Stop {
-                    counts: Counts::Exact { .. },
-                    ..
-                } => Err(ClaimError::Counts),
-                Self::Stop { reason, .. } => match reason {
-                    Stop::Capacity { .. } | Stop::Internal { .. } | Stop::Refusal { .. } => Ok(()),
-                    Stop::Encoding { site } => match classify_site(site.get()) {
-                        SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated => Ok(()),
-                        SiteRef::EvalError
-                        | SiteRef::Generated
-                        | SiteRef::Composed
-                        | SiteRef::Incomplete
-                        | SiteRef::None => Err(ClaimError::Evidence),
-                    },
-                },
+                Self::Success { .. } | Self::Pause { .. } => Err(ClaimError::Counts),
+                Self::Stop { reason, counts } => {
+                    match counts {
+                        Counts::Unavailable {} => {}
+                        Counts::LevelStart { .. } if allows_level_counts(mode) => {}
+                        Counts::Exact { .. } | Counts::LevelStart { .. } => {
+                            return Err(ClaimError::Counts);
+                        }
+                    }
+                    match reason {
+                        Stop::Capacity { .. } | Stop::Internal { .. } | Stop::Refusal { .. } => {
+                            Ok(())
+                        }
+                        Stop::Encoding { site } => match classify_site(site.get()) {
+                            SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated => Ok(()),
+                            SiteRef::EvalError
+                            | SiteRef::Generated
+                            | SiteRef::Composed
+                            | SiteRef::Incomplete
+                            | SiteRef::None => Err(ClaimError::Evidence),
+                        },
+                    }
+                }
                 Self::OrderedFailure { counts, failure } => {
-                    counts.admit_failure(failure, true)?;
-                    evidence.failure(mode, failure).map(|_| ())
+                    evidence.failure(mode, failure)?;
+                    counts.admit_failure(mode, failure, true)
                 }
                 Self::Lasso { counts, lasso } => {
-                    counts.admit_lasso(lasso)?;
-                    evidence.lasso(lasso)
+                    evidence.lasso(lasso)?;
+                    counts.admit_lasso(lasso)
                 }
                 Self::Simulation {
                     requested,
@@ -2369,16 +2423,23 @@ pub mod claim {
                     struct LastInit<'a> {
                         ordinal: u64,
                         state: Option<&'a [u64]>,
+                        step_pos: Option<usize>,
                         fate: Option<Fate>,
                         inv_index: Option<u32>,
                     }
                     let mut last_init: Option<LastInit<'_>> = None;
                     fn check_init_order<'a>(
+                        mode: CheckMode,
                         failure: &'a OrderedFailure,
                         prev: &mut Option<LastInit<'a>>,
                     ) -> Result<(), ClaimError> {
                         match failure {
                             OrderedFailure::Initial { initial, failure } => {
+                                let step_pos = mode
+                                    .init_order()
+                                    .iter()
+                                    .position(|s| *s == failure.step())
+                                    .ok_or(ClaimError::WrongMode)?;
                                 let fate = match failure {
                                     InitialCheck::Invariant { fate, .. }
                                     | InitialCheck::Property { fate, .. } => Some(*fate),
@@ -2401,13 +2462,31 @@ pub mod claim {
                                         if p.state.is_some_and(|s| s != initial.state.as_slice()) {
                                             return Err(ClaimError::Continuation);
                                         }
+                                        if let Some(prev_pos) = p.step_pos {
+                                            if step_pos < prev_pos {
+                                                return Err(ClaimError::Continuation);
+                                            }
+                                            if step_pos == prev_pos {
+                                                let repeated_invariants = matches!(
+                                                    (failure.step(), mode.invariant_scan(true)),
+                                                    (
+                                                        InitStep::Invariant,
+                                                        InvariantScan::AllUntilFatal
+                                                    )
+                                                );
+                                                if !repeated_invariants {
+                                                    return Err(ClaimError::Continuation);
+                                                }
+                                                if let (Some(pi), Some(ci)) =
+                                                    (p.inv_index, inv_index)
+                                                    && ci <= pi
+                                                {
+                                                    return Err(ClaimError::Continuation);
+                                                }
+                                            }
+                                        }
                                         if let (Some(pf), Some(cf)) = (p.fate, fate)
                                             && pf != cf
-                                        {
-                                            return Err(ClaimError::Continuation);
-                                        }
-                                        if let (Some(pi), Some(ci)) = (p.inv_index, inv_index)
-                                            && ci <= pi
                                         {
                                             return Err(ClaimError::Continuation);
                                         }
@@ -2416,6 +2495,7 @@ pub mod claim {
                                 *prev = Some(LastInit {
                                     ordinal: initial.ordinal,
                                     state: Some(initial.state.as_slice()),
+                                    step_pos: Some(step_pos),
                                     fate,
                                     inv_index,
                                 });
@@ -2428,6 +2508,7 @@ pub mod claim {
                                 *prev = Some(LastInit {
                                     ordinal: *ordinal,
                                     state: None,
+                                    step_pos: None,
                                     fate: None,
                                     inv_index: None,
                                 });
@@ -2440,26 +2521,29 @@ pub mod claim {
                         }
                     }
                     for (w, next) in earlier.iter().zip(&witnesses[1..]) {
+                        let cont = evidence.failure(mode, &w.failure)?;
                         if seen_post_init && w.failure.is_init_phase() {
                             return Err(ClaimError::Continuation);
                         }
                         if !w.failure.is_init_phase() {
                             seen_post_init = true;
                         }
-                        check_init_order(&w.failure, &mut last_init)?;
-                        counts.admit_failure(&w.failure, false)?;
-                        if w.ordinal >= next.ordinal
-                            || evidence.failure(mode, &w.failure)? == SearchContinuation::Ending
-                        {
+                        check_init_order(mode, &w.failure, &mut last_init)?;
+                        counts.admit_failure(mode, &w.failure, false)?;
+                        if w.ordinal >= next.ordinal || cont == SearchContinuation::Ending {
                             return Err(ClaimError::Continuation);
                         }
                     }
+                    let tail = evidence.failure(mode, &last.failure)?;
                     if seen_post_init && last.failure.is_init_phase() {
                         return Err(ClaimError::Continuation);
                     }
-                    check_init_order(&last.failure, &mut last_init)?;
-                    let tail = evidence.failure(mode, &last.failure)?;
-                    counts.admit_failure(&last.failure, tail == SearchContinuation::Ending)?;
+                    check_init_order(mode, &last.failure, &mut last_init)?;
+                    counts.admit_failure(
+                        mode,
+                        &last.failure,
+                        tail == SearchContinuation::Ending,
+                    )?;
                     if tail == SearchContinuation::Continuing {
                         match counts {
                             Counts::Exact { totals } if totals.queue == 0 => {}
@@ -2581,7 +2665,7 @@ pub mod claim {
                     deadlock,
                 } => {
                     if *deadlock == DeadlockAfterError::Reported
-                        && !matches!(mode, CheckMode::Bfs | CheckMode::Continue)
+                        && !allows_deadlock_after_error(mode)
                     {
                         return Err(ClaimError::WrongMode);
                     }
