@@ -17,7 +17,7 @@ struct Case<'a> {
     trace_x: &'a [&'a str],
 }
 
-fn check(case: &Case<'_>, backend: &str, expected_backend: &str) {
+fn check(case: &Case<'_>, backend: &str, expected_backend: &str) -> Vec<Value> {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join(format!("{}.tla", case.name));
     let conf = dir.path().join(format!("{}.cfg", case.name));
@@ -85,6 +85,19 @@ fn check(case: &Case<'_>, backend: &str, expected_backend: &str) {
     let got_x: Vec<Value> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
     let want_x: Vec<Value> = case.trace_x.iter().map(|v| json!(v)).collect();
     assert_eq!(got_x, want_x, "{name} ({backend}): {report}");
+    trace.iter().map(|s| s["action"].clone()).collect()
+}
+
+fn check_all_backends(case: &Case<'_>) {
+    let want_actions = check(case, "interp", "interp");
+    for (req, actual) in [("jit", "jit"), ("rustc", "rustc"), ("auto", "jit")] {
+        let got_actions = check(case, req, actual);
+        assert_eq!(
+            got_actions, want_actions,
+            "{} ({req}) action labels differ from interp",
+            case.name
+        );
+    }
 }
 
 #[test]
@@ -107,14 +120,7 @@ PropLet == LET k == 1 IN [](x <= k)
         depth: 3,
         trace_x: &["0", "1", "2"],
     };
-    for (req, actual) in [
-        ("interp", "interp"),
-        ("jit", "jit"),
-        ("rustc", "rustc"),
-        ("auto", "jit"),
-    ] {
-        check(&case, req, actual);
-    }
+    check_all_backends(&case);
 }
 
 #[test]
@@ -137,14 +143,7 @@ Safe == x < 4
         depth: 3,
         trace_x: &["0", "2", "4"],
     };
-    for (req, actual) in [
-        ("interp", "interp"),
-        ("jit", "jit"),
-        ("rustc", "rustc"),
-        ("auto", "jit"),
-    ] {
-        check(&case, req, actual);
-    }
+    check_all_backends(&case);
 }
 
 #[test]
@@ -168,12 +167,5 @@ Safe == x <= 2
         depth: 4,
         trace_x: &["0", "1", "2", "3"],
     };
-    for (req, actual) in [
-        ("interp", "interp"),
-        ("jit", "jit"),
-        ("rustc", "rustc"),
-        ("auto", "jit"),
-    ] {
-        check(&case, req, actual);
-    }
+    check_all_backends(&case);
 }

@@ -152,7 +152,7 @@ pub struct CompilerView<'s> {
     pub checks: ActiveChecks<'s>,
     /// Next's actions as startup split them, in TLC's order
     pub actions: Vec<StartupAction<'s>>,
-    /// LET groups indexed by each definition body id, for resolving captured definitions
+    /// LET groups indexed by the first definition's body id, for resolving captured definitions
     pub let_groups: HashMap<ExprId, &'s LetGroup>,
     /// The evaluated symmetry group, without the identity
     pub permutations: Vec<Permutation>,

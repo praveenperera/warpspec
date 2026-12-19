@@ -8,8 +8,8 @@
 //! 1. An active check the verdict model cannot make, a missing initial predicate, a
 //!    capture the compiler cannot represent or a construct no engine evaluates
 //! 2. [`DeclineReason::StartupAdmission`]: a reachable cfg constant, kept definition,
-//!    recursive function domain or (when the search reads registers) register that startup
-//!    could not admit as a canonical value
+//!    captured action/invariant value, recursive function domain or (when the search reads
+//!    registers) register that startup could not admit as a canonical value
 //! 3. [`DeclineReason::UnsupportedFeature`]: a SYMMETRY, whose permuted states the solve does
 //!    not follow
 //! 4. [`DeclineReason::UnboundedRecursion`]: a reachable call cycle with no proven
@@ -441,7 +441,7 @@ pub fn analyze<'i, 's>(
         .iter()
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
-    effects(input, &graph, &op_effects, reached)?;
+    effects(input, &op_effects, reached)?;
     Ok(Solved {
         input,
         search,
@@ -614,19 +614,18 @@ fn recursive_lets(
 /// Declines effects the target cannot perform
 fn effects(
     input: &CompilerInput<'_>,
-    graph: &CallGraph<'_>,
     op_effects: &[EffectSummary],
     reached: EffectSummary,
 ) -> Result<(), DeclineReason> {
     let target = input.request.target();
     let denied = target.effects() == EffectGrant::Denied;
-    // the operator to name: the first reachable one whose own effects show the problem
+    // the operator to name: the first solver-proven one whose own effects show the problem
     let owner = |bad: &dyn Fn(EffectSummary) -> bool| {
         input
             .program
             .ops
             .iter()
-            .find(|(id, _)| graph.reachable[id.index()] && bad(op_effects[id.index()]))
+            .find(|(id, _)| bad(op_effects[id.index()]))
             .map(|(id, _)| id)
     };
     if !input.plan.fairness.is_empty() && denied {
