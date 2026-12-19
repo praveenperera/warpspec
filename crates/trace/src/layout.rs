@@ -6,9 +6,27 @@
 //! decoders emitted into the generated Rust (`crates/lir/src/rust_emit/decode.rs`), so a state
 //! decodes and prints here exactly as the CPU runner prints it
 
+use std::{borrow::Cow, cmp::Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::value::Val;
+
+fn function(v: &Val) -> Vec<(Cow<'_, Val>, &Val)> {
+    match v {
+        Val::Seq(xs) => xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (Cow::Owned(Val::Int(i as i64 + 1)), x))
+            .collect(),
+        Val::Rec(xs) => xs
+            .iter()
+            .map(|(k, x)| (Cow::Owned(Val::Str(k.clone())), x))
+            .collect(),
+        Val::Fun(xs) => xs.iter().map(|(k, x)| (Cow::Borrowed(k), x)).collect(),
+        _ => unreachable!("function-like value"),
+    }
+}
 
 /// Bits `off..off + width` of state word `word`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +757,64 @@ impl Layout {
         })
     }
 
+    // names follow TLC's intern order, not their spelling; without a common
+    // universe there is no evidence for the order of two different names
+    fn compare(&self, a: &Val, b: &Val) -> Option<Ordering> {
+        use Val::{Bool, Fun, Int, Model, Rec, Seq, Set, Str};
+        if a == b {
+            return Some(Ordering::Equal);
+        }
+        let typed = |s: &str| {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next(), chars.next()) {
+                (Some(c), Some('_'), Some(_)) => Some(c),
+                _ => None,
+            }
+        };
+        match (a, b) {
+            (Int(x), Int(y)) => Some(x.cmp(y)),
+            (Bool(x), Bool(y)) => Some(x.cmp(y)),
+            (Model(x), Model(y)) if matches!((typed(x),typed(y)), (Some(t),Some(u)) if t != u) => {
+                None
+            }
+            (Str(_), Str(_)) | (Model(_), Model(_)) => self.univs.iter().find_map(|u| {
+                let i = u.iter().position(|v| v == a)?;
+                let j = u.iter().position(|v| v == b)?;
+                Some(i.cmp(&j))
+            }),
+            (Model(x), _) => typed(x).is_none().then_some(Ordering::Less),
+            (_, Model(y)) => typed(y).is_none().then_some(Ordering::Greater),
+            (Set(x), Set(y)) | (Seq(x), Seq(y)) => {
+                if x.len() != y.len() {
+                    return Some(x.len().cmp(&y.len()));
+                }
+                self.lex(x.iter().zip(y))
+            }
+            (Seq(_) | Rec(_) | Fun(_), Seq(_) | Rec(_) | Fun(_)) => {
+                let (x, y) = (function(a), function(b));
+                if x.len() != y.len() {
+                    return Some(x.len().cmp(&y.len()));
+                }
+                let keys = self.lex(x.iter().zip(&y).map(|(l, r)| (l.0.as_ref(), r.0.as_ref())))?;
+                if keys.is_ne() {
+                    return Some(keys);
+                }
+                self.lex(x.iter().zip(&y).map(|(l, r)| (l.1, r.1)))
+            }
+            _ => None,
+        }
+    }
+
+    fn lex<'a>(&self, pairs: impl Iterator<Item = (&'a Val, &'a Val)>) -> Option<Ordering> {
+        for (a, b) in pairs {
+            let order = self.compare(a, b)?;
+            if order.is_ne() {
+                return Some(order);
+            }
+        }
+        Some(Ordering::Equal)
+    }
+
     fn lay(&self, s: &[u64], lay: &Lay, h: Option<&dyn Fn(u32) -> Val>) -> Option<Val> {
         match lay {
             Lay::Leaf { at, ty } => self.ty(ty, Self::leaf(s, at), h),
@@ -795,42 +871,12 @@ impl Layout {
                     .iter()
                     .map(|x| self.lay(s, x, h))
                     .collect::<Option<Vec<_>>>()?;
-                if matches!(lay, Lay::Members { .. }) {
-                    let ordered = match elems[..n].first() {
-                        Some(Lay::Leaf {
-                            ty: Ty::Enum { univ },
-                            ..
-                        }) if elems[..n].iter().all(
-                            |x| matches!(x, Lay::Leaf { ty: Ty::Enum { univ: u }, .. } if u == univ),
-                        ) =>
-                        {
-                            elems[..n].windows(2).all(|w| match (&w[0], &w[1]) {
-                                (Lay::Leaf { at: a, .. }, Lay::Leaf { at: b, .. }) => {
-                                    Self::leaf(s, a) < Self::leaf(s, b)
-                                }
-                                _ => false,
-                            })
-                        }
-                        _ if values.iter().all(|v| matches!(v, Val::Bool(_))) => {
-                            values.windows(2).all(|w| match (&w[0], &w[1]) {
-                                (Val::Bool(a), Val::Bool(b)) => a < b,
-                                _ => false,
-                            })
-                        }
-                        _ if values.iter().all(|v| matches!(v, Val::Int(_))) => {
-                            values.windows(2).all(|w| match (&w[0], &w[1]) {
-                                (Val::Int(a), Val::Int(b)) => a < b,
-                                _ => false,
-                            })
-                        }
-                        _ => !values
-                            .iter()
-                            .enumerate()
-                            .any(|(i, v)| values[..i].contains(v)),
-                    };
-                    if !ordered {
-                        return None;
-                    }
+                if matches!(lay, Lay::Members { .. })
+                    && !values
+                        .windows(2)
+                        .all(|v| self.compare(&v[0], &v[1]) == Some(Ordering::Less))
+                {
+                    return None;
                 }
                 Some(if matches!(lay, Lay::Sequence { .. }) {
                     Val::Seq(values)
@@ -898,6 +944,51 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_members_compare_size_then_values() {
+        let seq = |off| Lay::Sequence {
+            len: pos(0, off, 2),
+            elems: vec![
+                Lay::Leaf {
+                    at: pos(0, off + 2, 2),
+                    ty: Ty::Int { lo: 0 },
+                },
+                Lay::Leaf {
+                    at: pos(0, off + 4, 2),
+                    ty: Ty::Int { lo: 0 },
+                },
+            ],
+        };
+        let layout = Layout::new(
+            1,
+            vec![Var {
+                name: "s".into(),
+                lay: Lay::Members {
+                    count: pos(0, 0, 2),
+                    elems: vec![seq(2), seq(8)],
+                },
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let short = 1 | (2 << 2);
+        let long = 2 | (1 << 2) | (3 << 4);
+        let words = |a: u64, b: u64| [2 | (a << 2) | (b << 8)];
+        assert_eq!(
+            layout.try_decode(&words(short, long)).unwrap(),
+            [(
+                "s",
+                Val::Set(vec![
+                    Val::Seq(vec![Val::Int(2)]),
+                    Val::Seq(vec![Val::Int(1), Val::Int(3)])
+                ])
+            )]
+        );
+        assert!(layout.try_decode(&words(long, short)).is_err());
+        assert!(layout.try_decode(&words(short, 1 | (1 << 2))).is_err());
+    }
 
     fn pos(word: usize, off: u32, width: u32) -> Pos {
         Pos { word, off, width }
