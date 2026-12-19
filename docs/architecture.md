@@ -554,6 +554,24 @@ Run `cargo test --locked -p warpspec-gen --test direct_lir_parity` to compare ra
 
 Add `regression_corpus -- --ignored --nocapture` to compare metadata and the first initial state, when present, for each regression module with a same-name configuration. The sweep counts staging failures and refusals from each backend separately from matches.
 
+### Compiler pipeline targets
+
+`warpspec_gen::pipeline::compile` compiles one check for the target its request names: a CPU target with or without runtime effects, or a GPU target. A GPU target runs through the same passes as a CPU one, and each pass refuses what a GPU cannot run:
+
+- The analysis refuses any print, register or random effect the search reaches.
+- The layout refuses a value with no packed shape.
+- Lowering refuses a module whose kernels reach the checker's runtime, the interned-value arena or a CPU-only function, or whose metadata leaves out a check TLC makes.
+
+`CompiledPackage::runnable_gpu` turns a GPU verdict package into MSL or CUDA C++ with its host tables, and `CompiledPackage::gpu_module` gives the sealed module that direct PTX emission reads. Neither accepts a CPU package or a probe, so a GPU kernel never runs with fewer checks than a verdict needs. `cargo test --locked -p warpspec --test device_emission` compiles real specs for a GPU target and emits all three without a GPU.
+
+Lowering walks Init in TLC's order and keeps the whole evidence (`pipeline::lower::init_states`):
+
+- every state Init generates, kept or pruned, at its ordinal in Init's order
+- repeated states, which count as generated but not as distinct
+- how Init ended: complete, or stopped by an error, with the fault's site, kind and stage and the number of states generated before it
+
+TLC generates no initial state from a spec with no variables, so the layout refuses such a check (`StateShape::NoVariables`) rather than packing a single empty state. That case is kept apart from an Init that generates no state (`StateShape::Unassigned`). In a model's metadata, `ModelMeta::init_emission` marks an Init that generated nothing as `InitEmission::Empty`, never as a state of all-zero words. It refuses order tables that repeat an ordinal or name one past the generated count. An Init that stops partway is left to the interpreter, which reports TLC's counts at the error. `cargo test --locked -p warpspec-gen --test pipeline_init` checks each case against TLC's answer.
+
 ## One emit site
 
 Before checking assumptions, the interpreter and generator use `warpspec_sema::actions` to split `Next` in TLC order. Each action has an ID. Several slots can belong to one action, and two actions can have the same name. The ID determines where trace recovery resets its successor count. A constant existential domain can produce one action per binding. The generator checks its branch and statement limits after each action. A trace shows operator arguments as TLC prints them, for example `Do(<Operator K>)`. An uncaught error during the split stops startup with exit 255.

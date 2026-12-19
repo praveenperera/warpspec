@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 mod init;
-pub use init::{InitError, InitEvidence, PrunedFail, Seed};
+pub use init::{InitEmission, InitError, InitEvidence, PrunedFail, Seed};
 
 /// Why a model's metadata cannot support a verdict search, simulation, trace, or liveness pass
 #[derive(Debug, PartialEq, Eq)]

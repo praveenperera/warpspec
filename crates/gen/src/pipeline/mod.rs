@@ -14,6 +14,13 @@
 //! A later pass cannot be handed another check's layout or program, and what the model is for
 //! and where it runs comes only from the input's request. Every pass returns a typed value or
 //! [`DeclineReason`].
+//!
+//! A GPU target runs through the same passes: the analysis declines any effect the search
+//! reaches, the layout any value with no packed shape, and lowering any module whose kernels
+//! reach the checker's runtime, the interned-value arena or a CPU-only function, or whose
+//! metadata leaves out a check TLC makes. A GPU package is then sealed for emission through
+//! [`CompiledPackage::gpu_module`] and [`CompiledPackage::runnable_gpu`], never by a probe or
+//! a fallback that drops checks.
 //! Nothing in this module imports `warpspec-tlc-value`, tracks TLC heap history, emits raw
 //! Rust text, or retries through a feedback side channel
 
@@ -32,19 +39,15 @@ pub use types::{
 };
 
 use lower::LowerError;
+use warpspec_lir::{Blocker, Dialect, GpuModule, RunnableGpu, VerdictReady};
 use warpspec_sema::startup::CompilerInput;
 
-/// Compile one input without changing its target, checks or startup bindings
+/// Compile one input for its own target, without changing its target, checks or startup
+/// bindings
 pub fn compile(
     input: &CompilerInput<'_>,
     options: CompileOptions,
 ) -> Result<CompiledPackage, LowerError> {
-    if input.request.target() == CompileTarget::Gpu {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "GPU execution".into(),
-        }
-        .into());
-    }
     let solved = analysis::analyze(input, options)?;
     let layout = schema::infer_schema(solved)?;
     let specialized = specialize::specialize(layout)?;
@@ -60,5 +63,28 @@ impl CompiledPackage {
             CompiledArtifact::Verdict(m) => Some(m),
             CompiledArtifact::Probe(_) => None,
         }
+    }
+
+    /// The verdict module sealed for the GPU emitters, when the package was compiled for a
+    /// GPU verdict: lowering admitted it already, so a package compiled for the GPU always
+    /// has one, and a CPU or probe package never does
+    pub fn gpu_module(&self) -> Option<GpuModule<VerdictReady>> {
+        if !self.request().target().is_gpu() {
+            return None;
+        }
+        GpuModule::try_from(self.lir()?.clone()).ok()
+    }
+
+    /// The verdict kernel and host tables for `dialect`, named `name` in reports; a refusal
+    /// names why the GPU cannot run the package as compiled
+    pub fn runnable_gpu(&self, name: &str, dialect: Dialect) -> Result<RunnableGpu, Blocker> {
+        let not_gpu = |why: &str| Blocker::construct(dialect.backend(), why);
+        if self.request().target() != CompileTarget::Gpu {
+            return Err(not_gpu("the package was compiled for a CPU target"));
+        }
+        let Some(m) = self.lir() else {
+            return Err(not_gpu("a probe package carries no verdict"));
+        };
+        Ok(warpspec_lir::lower_module(m.clone(), name, dialect)?.into_runnable())
     }
 }
