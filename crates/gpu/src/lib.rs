@@ -27,7 +27,7 @@ use std::collections::HashMap;
 pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
-pub use error::{CapacityKind, CapacityLimit, Full, Limit, LiveError, SearchError};
+pub use error::{CapacityKind, CapacityLimit, Full, Inconsistency, Limit, LiveError, SearchError};
 
 /// Minimal core abstraction over a GPU device and its u64-word buffers.
 ///
@@ -120,13 +120,13 @@ impl Totals {
 
 impl From<InitError> for SearchError {
     fn from(error: InitError) -> Self {
-        Self::Load(error.to_string())
+        Self::Init(error)
     }
 }
 
 impl From<ChecksRefusal> for SearchError {
     fn from(error: ChecksRefusal) -> Self {
-        Self::Load(error.to_string())
+        Self::Checks(error)
     }
 }
 

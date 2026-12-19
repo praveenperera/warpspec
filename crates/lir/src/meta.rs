@@ -84,25 +84,36 @@ pub fn lowered_liveness_tables(live: &crate::ir::Live) -> Result<LiveMeta, Strin
     live.meta()
 }
 
-/// Validates that a verdict-ready GPU module has a lowered liveness pass that can run on GPU
+impl Liveness {
+    /// The one reading of a module's liveness pass that metadata and every GPU admission
+    /// share: none when the PROPERTIES need none, and unsupported when the atoms did not
+    /// lower or a lowered pass lacks an atom entry point or well-formed tables
+    pub fn of_module(live: &crate::ir::Liveness) -> Option<Self> {
+        match live {
+            crate::ir::Liveness::Off => None,
+            crate::ir::Liveness::Unsupported(why) => Some(Self::Unsupported(why.clone())),
+            crate::ir::Liveness::Lowered(live) => Some(match lowered_liveness_tables(live) {
+                Ok(tables) => Self::Lowered(tables),
+                Err(why) => Self::Unsupported(why),
+            }),
+        }
+    }
+}
+
+/// Validates that a verdict-ready GPU module has a lowered liveness pass that can run on GPU.
+/// It admits the module's metadata through the same check every verdict search makes
+/// ([`check_model_checks`]), so a pass the metadata would refuse is refused here alike
 pub fn check_liveness_module(
     module: &crate::GpuModule<crate::VerdictReady>,
 ) -> Result<LiveMeta, ChecksRefusal> {
-    match &module.live {
-        crate::ir::Liveness::Off => Err(ChecksRefusal::MissingLiveness(
+    let meta = ModelMeta::new("liveness", module, Liveness::of_module(&module.live));
+    gpu_checks::<crate::VerdictReady>(&meta)?;
+    match meta.liveness {
+        None => Err(ChecksRefusal::MissingLiveness(
             "the model has no lowered liveness pass".into(),
         )),
-        crate::ir::Liveness::Unsupported(why) => Err(ChecksRefusal::MissingLiveness(why.clone())),
-        crate::ir::Liveness::Lowered(live) => {
-            let tables = lowered_liveness_tables(live).map_err(ChecksRefusal::MissingLiveness)?;
-            if module.meta.symmetry {
-                return Err(ChecksRefusal::SymmetryLiveness);
-            }
-            if module.meta.pruned_checks {
-                return Err(ChecksRefusal::PrunedLiveness);
-            }
-            Ok(tables)
-        }
+        Some(Liveness::Unsupported(why)) => Err(ChecksRefusal::MissingLiveness(why)),
+        Some(Liveness::Lowered(tables)) => Ok(tables),
     }
 }
 
@@ -891,6 +902,29 @@ mod tests {
             dense_key_bits: 0,
             int_bits: 64,
         }
+    }
+
+    /// A lowered pass missing an atom entry point is the same liveness refusal wherever it
+    /// is admitted: in the metadata, by a verdict search, and as the blocker a front end reads
+    #[test]
+    fn a_lowered_pass_without_an_entry_point_is_a_liveness_refusal() {
+        let why = "the liveness pass lacks an atom entry point";
+        let live = crate::ir::Liveness::Lowered(crate::ir::Live {
+            state_atoms: 1,
+            step_atoms: 1,
+            funcs: Vec::new(),
+            tables: Default::default(),
+        });
+        let admitted = Liveness::of_module(&live);
+        assert_eq!(admitted, Some(Liveness::Unsupported(why.into())));
+        assert_eq!(Liveness::of_module(&crate::ir::Liveness::Off), None);
+        let mut m = meta();
+        m.liveness = admitted;
+        let refusal = check_model_checks(&m).unwrap_err();
+        assert_eq!(refusal, ChecksRefusal::MissingLiveness(why.into()));
+        let blocker = refusal.into_blocker("Metal");
+        assert_eq!(blocker.kind, crate::gpu::Kind::Liveness);
+        assert_eq!(blocker.reason, why);
     }
 
     /// A probe's mark that it left out a check survives the metadata's wire form, which omits

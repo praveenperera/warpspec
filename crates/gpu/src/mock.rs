@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
 use warpspec_lir::meta::{
-    Check, Fair, InitCutoff, InitItem, LiveMeta, ModelMeta, Node, Pruned, Stop,
+    Check, ChecksRefusal, Fair, InitCutoff, InitItem, LiveMeta, ModelMeta, Node, Pruned, Stop,
 };
 use warpspec_store::cset;
 use warpspec_store::spill::{Config as SpillConfig, Faults, Misses};
@@ -3339,7 +3339,10 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
         );
         assert!(matches!(
             crate::checks_pruned(&meta),
-            Err(SearchError::Load(_))
+            Err(SearchError::Checks(ChecksRefusal::Init(InitError::Code {
+                item: InitItem::Pruned(1),
+                ..
+            })))
         ));
     }
 }
@@ -3350,10 +3353,7 @@ fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
     assert!(crate::checks_pruned(&meta).is_ok());
     meta.dropped_checks = true;
     match crate::checks_pruned(&meta) {
-        Err(SearchError::Load(why)) => assert_eq!(
-            why,
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-        ),
+        Err(SearchError::Checks(ChecksRefusal::DroppedChecks)) => {}
         other => panic!("expected a refusal to load, got {other:?}"),
     }
 }
@@ -3387,10 +3387,7 @@ fn every_shared_search_refuses_a_model_that_left_out_a_check() {
         log_post_level: false,
     };
     match run_plain(&dev, &meta, &plain, Instant::now()) {
-        Err(SearchError::Stopped(why)) => assert_eq!(
-            why,
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-        ),
+        Err(SearchError::Checks(ChecksRefusal::DroppedChecks)) => {}
         other => panic!("run_plain: expected a refusal, got {:?}", other.err()),
     }
     let mut compact = MockDeviceCompact::new(|s| vec![s], |s| s + 1, |_| 0, 100, 100, 100);
@@ -3505,4 +3502,142 @@ fn seed_resolution_refuses_incomplete_device_results() {
             actual: 1
         })
     );
+}
+
+fn plain_cfg(slots: u64, max_slots: u64) -> PlainConfig {
+    PlainConfig {
+        slots,
+        max_slots,
+        frontier: 16,
+        max_frontier: 16,
+        batch: 4,
+        grow_load: 2.0,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    }
+}
+
+/// A drained search reads as its closing totals with Init's generated states, a full buffer
+/// as its capacity kind, and a failed check as the stop an ordered walk resolves
+#[test]
+fn a_plain_outcome_reads_as_one_typed_end() {
+    use crate::bfs::PlainEnd;
+    use warpspec_abi::search_counts::WorkerStop;
+
+    let chain = |bad: u32| MockBfsModel {
+        succ: |s| if s < 5 { vec![s + 1] } else { vec![s] },
+        fp: |s| s + 1,
+        inv: if bad == 0 {
+            |_| 0
+        } else {
+            |s| u32::from(s == 3)
+        },
+        deadlock: true,
+        mem_words: 0,
+    };
+    let mut meta = base_meta(vec![0, 0], vec!["Safe"]);
+    // a third initial state the CONSTRAINT pruned passes every check, so no table lists it
+    meta.init_generated = 3;
+    let out = run_plain(&chain(0), &meta, &plain_cfg(64, 64), Instant::now()).unwrap();
+    assert_eq!(
+        out.end(&meta).unwrap(),
+        PlainEnd::Finished {
+            totals: WorkerStop {
+                initial: 3,
+                generated: out.totals.gen_all,
+                distinct: 6,
+                queue: 0,
+                diameter: 6,
+            },
+            seeded: 2,
+        }
+    );
+    assert_eq!(out.totals.gen_all, 3 + 6);
+
+    let out = run_plain(&chain(1), &meta, &plain_cfg(64, 64), Instant::now()).unwrap();
+    match out.end(&meta).unwrap() {
+        PlainEnd::Failed { stop, partial } => {
+            assert_eq!((stop.err, stop.inv, stop.init), (ERR_INVARIANT, 1, None));
+            assert_eq!(partial.depth, out.totals.depth);
+        }
+        other => panic!("expected a failed check, got {other:?}"),
+    }
+
+    let out = run_plain(&chain(0), &meta, &plain_cfg(2, 2), Instant::now()).unwrap();
+    assert!(matches!(
+        out.end(&meta).unwrap(),
+        PlainEnd::Capacity {
+            kind: crate::CapacityKind::TableFull,
+            ..
+        }
+    ));
+}
+
+/// An Init that generated nothing is the empty search, never a search whose counts it
+/// contradicts, and stop words no kernel writes settle nothing
+#[test]
+fn empty_init_and_impossible_stops_are_typed() {
+    use crate::Inconsistency;
+    use crate::bfs::{PlainEnd, PlainOutcome};
+
+    let mut meta = base_meta(Vec::new(), vec!["Safe"]);
+    meta.init_generated = 0;
+    let outcome = |totals: crate::Totals, stop: Option<Stop>| PlainOutcome {
+        totals,
+        stop,
+        device: "mock".into(),
+        setup_s: 0.0,
+        seconds: 0.0,
+        gpu_s: 0.0,
+        slots: 0,
+        frontier: 0,
+        per_level: Vec::new(),
+        table_grows: Vec::new(),
+        frontier_grows: Vec::new(),
+        frontier_restarts: Vec::new(),
+    };
+    assert_eq!(
+        outcome(crate::Totals::default(), None).end(&meta).unwrap(),
+        PlainEnd::EmptyInit
+    );
+    let counted = crate::Totals {
+        distinct: 1,
+        gen_all: 1,
+        ..crate::Totals::default()
+    };
+    assert!(matches!(
+        outcome(counted, None).end(&meta),
+        Err(SearchError::Inconsistent(Inconsistency::EmptyInitCounted {
+            generated: 1,
+            distinct: 1
+        }))
+    ));
+    assert!(matches!(
+        outcome(counted, Some(Stop::new(0, 0))).end(&meta),
+        Err(SearchError::Inconsistent(Inconsistency::EmptyStop))
+    ));
+    assert!(matches!(
+        outcome(counted, Some(Stop::new(1 << 40 | ERR_INVARIANT, 1))).end(&meta),
+        Err(SearchError::Inconsistent(Inconsistency::UnknownBits(bits))) if bits == 1 << 40
+    ));
+    // a buffer that filled settles the level before the check failure it recorded
+    assert!(matches!(
+        outcome(counted, Some(Stop::new(ERR_SET_FULL | ERR_INVARIANT, 1))).end(&meta),
+        Ok(PlainEnd::Capacity {
+            kind: crate::CapacityKind::CompactSetFull,
+            ..
+        })
+    ));
+    meta.init_generated = 1;
+    meta.init = Vec::new();
+    meta.init_at = vec![3];
+    assert!(matches!(
+        outcome(counted, None).end(&meta),
+        Err(SearchError::Init(_))
+    ));
 }

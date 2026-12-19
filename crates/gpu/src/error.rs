@@ -3,6 +3,7 @@
 use std::fmt;
 
 pub use warpspec_abi::CapacityKind;
+use warpspec_lir::meta::{ChecksRefusal, InitError};
 
 /// Typed runtime capacity stop raised by GPU orchestration (frontier/candidate overflow or
 /// compact set exhaustion), carrying both the [`CapacityKind`] and human display message.
@@ -43,6 +44,12 @@ pub enum SearchError {
     CapacityLimit { kind: CapacityKind, message: String },
     /// The search stopped with a message, or the driver failed mid-search.
     Stopped(String),
+    /// The model's initial-state evidence is malformed or incomplete.
+    Init(InitError),
+    /// The model's metadata cannot support a verdict search.
+    Checks(ChecksRefusal),
+    /// The device's own words contradict each other, so they settle nothing.
+    Inconsistent(Inconsistency),
 }
 
 impl fmt::Display for SearchError {
@@ -53,6 +60,38 @@ impl fmt::Display for SearchError {
             | Self::Capacity(m)
             | Self::CapacityLimit { message: m, .. }
             | Self::Stopped(m) => f.write_str(m),
+            Self::Init(e) => write!(f, "{e}"),
+            Self::Checks(r) => write!(f, "{r}"),
+            Self::Inconsistent(i) => write!(f, "checker error: {i}"),
+        }
+    }
+}
+
+/// A plain search's control and stats words that no finished or stopped search can leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inconsistency {
+    /// A stop with none of the bits a kernel sets.
+    EmptyStop,
+    /// Error bits no plain search kernel sets.
+    UnknownBits(u64),
+    /// Init generated no state, yet the search counted states.
+    EmptyInitCounted { generated: u64, distinct: u64 },
+}
+
+impl fmt::Display for Inconsistency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyStop => f.write_str("the search stopped with no error bit"),
+            Self::UnknownBits(bits) => {
+                write!(f, "the search stopped with unknown error bits {bits:#x}")
+            }
+            Self::EmptyInitCounted {
+                generated,
+                distinct,
+            } => write!(
+                f,
+                "Init generated no state, yet the search counted {generated} generated and {distinct} distinct"
+            ),
         }
     }
 }

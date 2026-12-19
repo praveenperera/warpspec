@@ -12,9 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, emit, ir, meta, traced::TraceWalk,
-};
+use crate::{Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, emit, meta, traced::TraceWalk};
 
 /// The hint of a [`Kind::PrunedChecks`] blocker for a backend that skips the checks on pruned
 /// states
@@ -308,15 +306,7 @@ fn metadata<P: Purpose>(
     name: &str,
     dialect: Dialect,
 ) -> Result<ModelMeta, Blocker> {
-    let live = match &module.live {
-        ir::Liveness::Off => None,
-        ir::Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
-        ir::Liveness::Lowered(l) => match meta::lowered_liveness_tables(l) {
-            Ok(tables) => Some(meta::Liveness::Lowered(tables)),
-            Err(why) => Some(meta::Liveness::Unsupported(why)),
-        },
-    };
-    let meta = ModelMeta::new(name, module, live);
+    let meta = ModelMeta::new(name, module, meta::Liveness::of_module(&module.live));
     meta::gpu_checks::<P>(&meta).map_err(|e| e.into_blocker(dialect.backend()))?;
     Ok(meta)
 }

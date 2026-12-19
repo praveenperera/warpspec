@@ -9,9 +9,15 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use warpspec_lir::meta::{InitCutoff, ModelMeta, Stop};
+use warpspec_abi::search_counts::WorkerStop;
+use warpspec_lir::meta::{
+    ChecksRefusal, ERR_INIT_VIEW, InitCutoff, InitEmission, ModelMeta, Stop, check_model_checks,
+};
 
-use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, STOP_DONE, STOP_PAUSE};
+use crate::abi::{
+    ERR_FRONTIER_FULL, ERR_SET_FULL, ERR_TABLE_FULL, SPEC_ERRS, STOP_DONE, STOP_PAUSE,
+};
+use crate::error::{CapacityKind, Inconsistency, SearchError};
 use crate::{Progress, Totals, resolve_init_stop};
 
 /// Levels queued per batch by default.
@@ -240,13 +246,82 @@ pub struct PlainOutcome {
     pub frontier_restarts: Vec<Value>,
 }
 
+/// How a plain search ended, read once from its outcome so that no caller decodes stop bits
+/// or reads partial counts as totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlainEnd {
+    /// The queue drained with no error: the search's closing totals, Init's generated states
+    /// included, and the states its seed level held (every kept initial state with repeats,
+    /// or one per orbit under `SYMMETRY`)
+    Finished { totals: WorkerStop, seeded: u64 },
+    /// Init generated no state, so the search checked nothing
+    EmptyInit,
+    /// A buffer filled; the counts reach partway into the level the search stopped in
+    Capacity { kind: CapacityKind, partial: Totals },
+    /// A check failed in the level the search stopped in. The counts reach partway into that
+    /// level, and only an ordered walk names the failure TLC meets first
+    Failed { stop: Stop, partial: Totals },
+}
+
+/// The capacity bit a plain search sets, in the order a stop that set several reports them
+const CAPACITY_BITS: [(u64, CapacityKind); 3] = [
+    (ERR_TABLE_FULL, CapacityKind::TableFull),
+    (ERR_FRONTIER_FULL, CapacityKind::FrontierFull),
+    (ERR_SET_FULL, CapacityKind::CompactSetFull),
+];
+
+impl PlainOutcome {
+    /// How the search ended, against the Init evidence of `meta`, the model it ran. A buffer
+    /// that filled settles the search before any check failure the same level recorded,
+    /// since the kernels stop checking a level once a buffer fills
+    pub fn end(&self, meta: &ModelMeta) -> Result<PlainEnd, SearchError> {
+        let emission = meta.init_emission()?;
+        let t = self.totals;
+        let Some(stop) = self.stop else {
+            return match emission {
+                InitEmission::Empty if t.gen_all != 0 || t.distinct != 0 => {
+                    Err(SearchError::Inconsistent(Inconsistency::EmptyInitCounted {
+                        generated: t.gen_all,
+                        distinct: t.distinct,
+                    }))
+                }
+                InitEmission::Empty => Ok(PlainEnd::EmptyInit),
+                InitEmission::Emitted { generated } => Ok(PlainEnd::Finished {
+                    totals: WorkerStop {
+                        initial: generated.get(),
+                        generated: t.gen_all,
+                        distinct: t.distinct,
+                        queue: 0,
+                        diameter: t.depth,
+                    },
+                    seeded: t.init,
+                }),
+            };
+        };
+        let capacity = CAPACITY_BITS.iter().fold(0, |bits, &(bit, _)| bits | bit);
+        let unknown = stop.err & !(capacity | SPEC_ERRS | ERR_INIT_VIEW);
+        if unknown != 0 {
+            return Err(SearchError::Inconsistent(Inconsistency::UnknownBits(
+                unknown,
+            )));
+        }
+        if let Some(&(_, kind)) = CAPACITY_BITS.iter().find(|(bit, _)| stop.err & bit != 0) {
+            return Ok(PlainEnd::Capacity { kind, partial: t });
+        }
+        if stop.err == 0 {
+            return Err(SearchError::Inconsistent(Inconsistency::EmptyStop));
+        }
+        Ok(PlainEnd::Failed { stop, partial: t })
+    }
+}
+
 /// Backend operations needed by [`run_plain`].
 pub trait BfsDevice {
     /// Holds the backend's allocated search buffers (`front[2]`, `table`, `stats`, `ctl`, etc.).
     type State;
     /// Token representing one submitted batch (`()` on CUDA; `InFlight` command buffer on Metal).
     type InFlight;
-    type Error: From<warpspec_lir::meta::InitError>;
+    type Error: From<warpspec_lir::meta::InitError> + From<ChecksRefusal>;
 
     fn device_name(&self) -> String;
 
@@ -383,7 +458,7 @@ pub fn run_plain<D: BfsDevice>(
     cfg: &PlainConfig,
     t_setup: Instant,
 ) -> Result<PlainOutcome, D::Error> {
-    crate::checks_pruned(meta).map_err(|e| D::stopped_error(e.to_string()))?;
+    check_model_checks(meta).map_err(D::Error::from)?;
     if meta.symmetry {
         return run_plain_symmetry(dev, meta, cfg, t_setup);
     }
