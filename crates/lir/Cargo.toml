@@ -24,4 +24,6 @@ sha2 = "0.10"
 runner = ["dep:warpspec-trace"]
 
 [dev-dependencies]
+warpspec-interp.workspace = true
 warpspec-gen = { path = "../gen", features = ["fixtures"] }
+tempfile = "3"
