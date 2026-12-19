@@ -1,12 +1,14 @@
-//! Times the Metal search of a checked-in model (model/gen/<name>.rs) through warpspec-lir's
+//! Times the Metal search of a catalog model from its TLA+ source through warpspec-lir's
 //! MSL lowering: `cargo run --release -p warpspec-metal --example bench -- <name> [slots_log2]
 //! [frontier] [group] [runs] [levels] [batch] [max_slots_log2] [dense]`, a nonzero `dense`
 //! keeping a dense bitmap where the model allows one; prints one JSON line per run
 
 #[cfg(target_os = "macos")]
+#[path = "../tests/support/model.rs"]
+mod model;
+
+#[cfg(target_os = "macos")]
 fn main() {
-    use warpspec_lir::Dialect;
-    use warpspec_metal::Model;
     use warpspec_metal::bfs::{self, Options};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,13 +26,7 @@ fn main() {
         progress: None,
     };
     let runs = arg(4, 3);
-    let low = warpspec_gen::fixtures::gpu(name, Dialect::Msl).expect("lower");
-    let model = Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    };
+    let model = model::lowered(name);
     for _ in 0..runs {
         let out = bfs::run(&model, &opts).expect("search");
         let t = out.totals;

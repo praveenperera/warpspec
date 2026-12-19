@@ -2,22 +2,13 @@
 //! `warpspec_lir::lower_module`, against the CPU pass's verdicts (host/src/liveness.rs)
 #![cfg(target_os = "macos")]
 
-use warpspec_lir::Dialect;
+use warpspec_metal::Liveness;
 use warpspec_metal::bfs::{self, Options};
 use warpspec_metal::live::{self, Verdict};
-use warpspec_metal::{Liveness, Model};
 
-fn lowered(name: &str) -> Model {
-    let low =
-        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
-    assert_eq!(low.live_off, None, "{name}");
-    Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    }
-}
+#[path = "support/model.rs"]
+mod model;
+use model::lowered;
 
 /// The safety search, then the liveness pass sized by it
 fn check(name: &str) -> live::Outcome {

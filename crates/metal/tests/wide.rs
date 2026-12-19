@@ -6,7 +6,7 @@
 #![cfg(target_os = "macos")]
 
 use warpspec_lir::{
-    build::{BlockBuilder, BuildResult as R, ModuleBuilder, StagedVal as V},
+    build::{BlockBuilder, BuildResult as R, StagedVal as V},
     ir::{ConstVal, Intrinsic, Pass, Ty},
 };
 
@@ -336,8 +336,9 @@ fn wide_integers_match_rustc_and_the_interpreter_on_the_gpu() {
 }
 
 fn wide_module() -> GpuModule<Probe> {
-    let mut m = warpspec_gen::fixtures::probe("ewd998_n3").into_module();
-    let mut builder = ModuleBuilder::new();
+    #[path = "support/nested.rs"]
+    mod nested;
+    let mut builder = nested::nested_blocks(6);
     builder
         .add_const(
             "K_TABLE",
@@ -365,10 +366,7 @@ fn wide_module() -> GpuModule<Probe> {
             })
             .unwrap_or_else(|e| panic!("{}: {e}", case.name));
     }
-    let cases = builder.finish().unwrap();
-    m.consts.extend(cases.consts);
-    m.funcs.extend(cases.funcs);
-    let verified = verify_probe(m).expect("a verified module");
+    let verified = verify_probe(builder.finish().unwrap()).expect("a verified module");
     GpuModule::try_from(verified).expect("a GPU module")
 }
 

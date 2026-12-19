@@ -3,23 +3,14 @@
 //! are host/src/simulate.rs `seeded_counts_are_fixed`'s, whatever the chunk size
 #![cfg(target_os = "macos")]
 
-use warpspec_lir::Dialect;
 use warpspec_metal::Model;
 use warpspec_metal::sim::{CHUNK, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, Simulator};
 use warpspec_metal::trace::Tracer;
 use warpspec_trace::{End, Target, label};
 
-fn lowered(name: &str) -> Model {
-    // with the checks on the states a constraint prunes, as the CPU runner walks them
-    let low =
-        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
-    Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    }
-}
+#[path = "support/model.rs"]
+mod model;
+use model::lowered;
 
 fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
     Options {

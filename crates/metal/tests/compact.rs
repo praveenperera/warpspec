@@ -10,16 +10,9 @@ use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options as Plain};
 use warpspec_metal::compact::{self, Options, Outcome, SpillOptions};
 
-fn lowered(name: &str) -> Model {
-    let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Msl)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-    Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    }
-}
+#[path = "support/model.rs"]
+mod model;
+use model::lowered;
 
 fn spill_dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -180,14 +173,7 @@ fn forced_spills_stop_where_the_plain_search_stops() {
 /// themselves, in the CPU runner's words, whoever calls them
 #[test]
 fn a_view_model_is_refused_by_the_compact_search_and_the_simulator() {
-    let low =
-        warpspec_gen::fixtures::gpu("view_init_grow", warpspec_lir::Dialect::Msl).expect("lowers");
-    let model = Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    };
+    let model = lowered("view_init_grow");
     let dir = std::env::temp_dir();
     for spill in [None, Some((dir, 0))] {
         let err = compact::run(&model, &opts(1 << 14, 1 << 16, spill)).expect_err("refused");
