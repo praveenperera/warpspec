@@ -243,6 +243,7 @@ impl BfsFrontier {
                 self.generated == self.initial && self.distinct == width
             } else {
                 self.distinct.saturating_sub(width) >= prior
+                    && (prior != 1 || self.distinct - width <= self.initial)
                     && self.generated - self.initial >= width
                     && self.generated - self.initial - width >= prior - 1
             }
