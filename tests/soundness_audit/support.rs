@@ -116,6 +116,8 @@ impl Run {
     ];
 
     /// The backend and flags of this run, spilling under `spill`
+    /// Until cache flags and tier-0 fallback return to the CLI, `AutoCold` and `AutoWarm`
+    /// both run `--cpu-backend auto` on the compiled-first path
     fn args(self, spill: &Path) -> Vec<String> {
         let (backend, flags): (&str, &[&str]) = match self {
             Run::Interp => ("interp", &[]),
@@ -199,7 +201,7 @@ pub fn check_fixture_env(
 /// 0 searches, reports `want`, returning the report: the compiled tier runs first, and tier
 /// 0 takes over where the generator refuses the spec
 pub fn assert_promoted(module: &str, want: &Tlc) -> Value {
-    let args = ["--cpu-backend", "auto"].map(String::from);
+    let args = ["--cpu-backend", AUTO_COLD].map(String::from);
     let (code, v) = check_fixture_env(module, &args, &[("WARPSPEC_TIER0_MAX_STATES", "0")]);
     assert_report(&format!("{module} promoted"), code, v, want)
 }

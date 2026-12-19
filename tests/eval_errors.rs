@@ -553,7 +553,7 @@ Next ==
 fn div_and_mod_neg_one_reachable_semantics_match_tlc() {
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // normal `\div (-1)` negates values cleanly on JIT, rustc, and tier 0
+    // normal `\div (-1)` negates values cleanly on JIT, rustc, interpreter, and cold auto
     let ok_spec = dir.path().join("DivNegOneOk.tla");
     let ok_cfg = dir.path().join("DivNegOneOk.cfg");
     std::fs::write(
@@ -569,13 +569,20 @@ Inv == y = 0 \/ y = -x
     )
     .expect("write spec");
     std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
-    for (backend, tier0) in [("jit", "off"), ("rustc", "off"), ("auto", "on")] {
-        let mut cmd = if tier0 == "on" {
+    for (backend, tier0, want_engine) in [
+        ("jit", false, Some("jit")),
+        ("rustc", false, Some("rustc")),
+        ("interp", false, Some("interp")),
+        (harness::AUTO_COLD, true, None),
+    ] {
+        let mut cmd = if tier0 {
             harness::tier0(&[
                 "check",
                 ok_spec.to_str().expect("spec"),
                 ok_cfg.to_str().expect("cfg"),
                 "--cpu",
+                "--cpu-backend",
+                backend,
                 "--json",
             ])
         } else {
@@ -584,19 +591,26 @@ Inv == y = 0 \/ y = -x
                 ok_spec.to_str().expect("spec"),
                 ok_cfg.to_str().expect("cfg"),
                 "--cpu",
+                "--cpu-backend",
+                backend,
                 "--json",
             ])
         };
-        if backend != "auto" {
-            cmd.args(["--cpu-backend", backend]);
-        }
-        if tier0 == "off" {
+        if !tier0 {
             cmd.env("WARPSPEC_TIER0", "off");
         }
         let out = cmd.output().expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");
+        if let Some(engine) = want_engine {
+            assert_eq!(v["cpu_backend"], engine, "{backend}: {v}");
+        } else {
+            assert!(
+                matches!(v["cpu_backend"].as_str(), Some("interp" | "jit")),
+                "{backend}: {v}"
+            );
+        }
         assert_eq!(v["stats"]["distinct"], 9, "{backend}: {v}");
         assert_eq!(v["stats"]["generated"], 14, "{backend}: {v}");
     }

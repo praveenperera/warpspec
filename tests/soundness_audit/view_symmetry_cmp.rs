@@ -86,7 +86,7 @@ fn check_auto_and_compiled(
     let (code, v) = check_with(
         spec,
         conf,
-        &["--cpu-backend", "auto"],
+        &["--cpu-backend", AUTO_COLD],
         &[("WARPSPEC_TIER0_MAX_STATES", "0")],
     );
     assert_report(&format!("{name} auto-promoted"), code, v, promoted_want);
@@ -476,7 +476,7 @@ Next == x' = 1 /\ s' = {1, TRUE}
         ("auto-cold", &["--cpu-backend", AUTO_COLD][..], &[][..]),
         (
             "auto-promoted",
-            &["--cpu-backend", "auto"][..],
+            &["--cpu-backend", AUTO_COLD][..],
             &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
         ),
     ] {
@@ -692,7 +692,7 @@ PropPass == <>[](step \in {1, 2})
         ),
         (
             "auto-promoted",
-            &["--cpu-backend", "auto", "--unsafe-symmetry-liveness"][..],
+            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
             &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
         ),
     ] {
@@ -734,7 +734,7 @@ PropFail == <>(step = 3)
         ),
         (
             "auto-promoted",
-            &["--cpu-backend", "auto", "--unsafe-symmetry-liveness"][..],
+            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
             &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
         ),
     ] {
