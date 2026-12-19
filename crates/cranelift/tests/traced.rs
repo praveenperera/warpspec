@@ -290,6 +290,22 @@ fn a_value_past_its_encoding_stops_before_pruning() {
 /// The pure fault function returns zero for a successful build even if its count saturated
 #[test]
 fn a_wide_fork_has_a_nonzero_next_fault() {
+    let m = source::module("fork_violation");
+    let traced = TracedModel::compile(&m).expect("compile");
+    assert_eq!(
+        traced.first_failure_skipping(&[0], None, warpspec_abi::FAULT_PRUNING),
+        Some(FirstFailure::Overflow {
+            slot: 0,
+            fault: warpspec_abi::FaultKind::EncodingLimit,
+            site: warpspec_abi::FORK_SITE,
+            it: Vec::new(),
+        })
+    );
+}
+
+/// A saturated slot ABI fixture still reports a nonzero encoding-limit fault on `FORK_SITE`
+#[test]
+fn saturated_slot_has_a_nonzero_next_fault() {
     let traced = trace_slot(SlotResult::Saturated);
     assert_eq!(
         traced.first_failure_skipping(&[0], None, warpspec_abi::FAULT_PRUNING),

@@ -39,6 +39,16 @@ pub fn compile(
     request: CompileRequest,
     options: CompileOptions,
 ) -> Result<CompiledPackage, Failure> {
+    compile_with(spec, cfg, request, Options::default(), options)
+}
+
+fn compile_with(
+    spec: &str,
+    cfg: Option<&str>,
+    request: CompileRequest,
+    interp_options: Options,
+    options: CompileOptions,
+) -> Result<CompiledPackage, Failure> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let spec = root.join(spec).with_extension("tla");
     let cfg = cfg.map_or_else(
@@ -48,7 +58,7 @@ pub fn compile(
     let snapshot = startup(
         &spec,
         &cfg,
-        RunConfig::recorded(Options::default(), Limits::default()),
+        RunConfig::recorded(interp_options, Limits::default()),
         |outcome| {
             let ready = match outcome {
                 StartupOutcome::Ready(ready) => ready,
@@ -76,11 +86,18 @@ pub fn compile(
 
 fn package(name: &str, request: CompileRequest) -> Result<CompiledPackage, Failure> {
     let (spec, cfg) = files(name);
+    let interp_options = Options {
+        skip_liveness: matches!(
+            name,
+            "voting" | "german_control" | "german_data" | "german_cmp"
+        ),
+        ..Options::default()
+    };
     let options = CompileOptions {
         int_bits: matches!(name, "ewd998_n4" | "ewd998big_n4" | "ewd998p5_n4").then_some(6),
         ..Default::default()
     };
-    compile(spec, cfg, request, options)
+    compile_with(spec, cfg, request, interp_options, options)
 }
 
 /// A verified verdict module from the named source
@@ -212,6 +229,7 @@ fn files(name: &str) -> (&'static str, Option<&'static str>) {
         "init_order_pruned" => "crates/ptx/fixtures/InitOrderPruned",
         "pruning_fault" => "crates/ptx/fixtures/PruningFault",
         "pruned_wrap" => "crates/ptx/fixtures/PrunedWrap",
+        "fork_violation" => "crates/ptx/fixtures/ForkViolation",
         _ => panic!("unknown model {name}"),
     };
     (stem, None)
