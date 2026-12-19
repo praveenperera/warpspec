@@ -203,6 +203,34 @@ impl InitBatch {
     }
 }
 impl WorkerStop {
+    /// Whether the distinct roots and later discoveries fit the reported generations and depth
+    fn fits_roots(self, roots: u64) -> bool {
+        roots <= self.initial
+            && roots <= self.distinct
+            && (roots != 0 || self.distinct == 0)
+            && self.distinct - roots <= self.generated.saturating_sub(self.initial)
+            && self.diameter.saturating_sub(1) <= self.distinct - roots
+    }
+
+    /// A drained queue with known root count and worker deadlock policy
+    pub fn finished_with_roots(self, roots: u64, deadlock: bool) -> bool {
+        self.finished()
+            && self.fits_roots(roots)
+            && (self.diameter != 1 || self.distinct == roots)
+            && (!deadlock || self.generated - self.initial >= self.distinct)
+    }
+
+    /// A dispatcher stop with recorded level widths, on success or during expansion
+    pub fn matches_levels(self, roots: u64, widest: u64, passed: bool, deadlock: bool) -> bool {
+        (roots..=self.distinct).contains(&widest)
+            && if passed {
+                self.finished_with_roots(roots, deadlock)
+                    && widest.saturating_mul(self.diameter) >= self.distinct
+            } else {
+                self.reachable() && self.fits_roots(roots)
+            }
+    }
+
     /// Whether this can be an exhausted search before any replay
     pub fn finished(self) -> bool {
         self.queue == 0

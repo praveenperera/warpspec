@@ -98,7 +98,7 @@ pub struct Progress {
 /// up to and with the state that failed
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
-    /// Initial counts, absent before Init finishes or when a summary omits its distinct count
+    /// Initial counts, absent before Init finishes
     pub init: Option<InitCount>,
     pub distinct: u64,
     pub generated: u64,
@@ -975,16 +975,16 @@ impl Lookups {
         result
     }
 
-    fn verify(&self, s: &Search<'_, '_>) -> R<()> {
+    fn verify(self, s: &Search<'_, '_>) -> R<()> {
         if let Some(regs) = &self.registers {
             require(*regs == *s.m.regs.borrow())?;
         }
-        if let SeenInput::Supplied(seen) = &self.seen {
+        if let SeenInput::Supplied(seen) = self.seen {
             require(
                 seen.len() as u64 == s.stats.distinct
                     && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
             )?;
-            *s.m.seen_states.borrow_mut() = seen.clone();
+            *s.m.seen_states.borrow_mut() = seen;
         } else if matches!(self.seen, SeenInput::Reconstruct) {
             // a legacy path can supply the set only when it accounted for every discovery
             require(s.nodes.len() as u64 == s.stats.distinct)?;
@@ -997,7 +997,7 @@ pub(crate) enum ClaimReplay {
     Wire(WireReplay),
     Dispatcher {
         end: DispatchEnd,
-        lookups: Lookups,
+        lookups: Cell<Option<Lookups>>,
         verified: Cell<bool>,
     },
 }
@@ -1006,7 +1006,7 @@ impl ClaimReplay {
     pub(crate) fn dispatcher(end: DispatchEnd, lookups: Lookups) -> Self {
         Self::Dispatcher {
             end,
-            lookups,
+            lookups: Cell::new(Some(lookups)),
             verified: Cell::new(false),
         }
     }
@@ -1035,7 +1035,7 @@ impl ClaimReplay {
                 verified,
             } => {
                 end.failure(s, f, path)?;
-                lookups.verify(s)?;
+                lookups.take().ok_or_else(mismatch)?.verify(s)?;
                 verified.set(true);
                 Ok(())
             }
@@ -1125,7 +1125,7 @@ impl<'a> Terminal<'a> {
     fn of(exit: &'a claim::SearchExit) -> R<Self> {
         use claim::{BfsExit, ContinueExit, FatalEvent, FinishedCounts, SearchExit};
         match exit {
-            SearchExit::Bfs(BfsExit::Finished(_)) => Ok(Self::Pass(None)),
+            SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
             SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
             SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
             SearchExit::Bfs(BfsExit::Lasso(e)) => Ok(Self::Cycle(e)),
@@ -1162,7 +1162,7 @@ pub(crate) struct WireReplay {
     claim: Box<claim::ExitClaim>,
     expected: WorkerStop,
     atoms: Vec<Atom>,
-    lookups: Lookups,
+    lookups: Cell<Option<Lookups>>,
     emitted: usize,
     cursor: Cursor,
     verified: Cell<bool>,
@@ -1215,7 +1215,7 @@ impl WireReplay {
             claim: Box::new(claim),
             expected,
             atoms,
-            lookups,
+            lookups: Cell::new(None),
             emitted: 0,
             cursor: Cursor::default(),
             verified: Cell::new(false),
@@ -1227,7 +1227,7 @@ impl WireReplay {
             Terminal::Cycle(e) => Some(&e.history),
             Terminal::Init(_) => None,
         };
-        if let SeenInput::Supplied(seen) = &w.lookups.seen {
+        if let SeenInput::Supplied(seen) = &lookups.seen {
             require(seen.len() as u64 == expected.distinct)?;
             if let Some(h) = history {
                 for id in 0..seen.len() {
@@ -1246,9 +1246,10 @@ impl WireReplay {
             return Ok(BoundEvidence::Passed {
                 stats: w.stats(),
                 initial: expected.initial,
-                lookups: w.lookups,
+                lookups,
             });
         }
+        w.lookups.set(Some(lookups));
         Ok(BoundEvidence::Witness(Box::new(ClaimReplay::Wire(w))))
     }
 
@@ -1259,24 +1260,11 @@ impl WireReplay {
     fn stats(&self) -> Stats {
         let t = self.expected;
         let (initial, widest) = self.claim.history_widths();
-        let summary = matches!(
-            self.claim.outcome(),
-            claim::SearchExit::Bfs(claim::BfsExit::Finished(_))
-        );
         Stats {
-            // a summary has no discovery tape: retain only a provable Init width
-            init: if !summary || t.diameter == 1 || t.initial == 1 {
-                Some(InitCount {
-                    generated: t.initial,
-                    distinct: if summary {
-                        t.initial.min(t.distinct)
-                    } else {
-                        initial
-                    },
-                })
-            } else {
-                None
-            },
+            init: Some(InitCount {
+                generated: t.initial,
+                distinct: initial,
+            }),
             generated: t.generated,
             distinct: t.distinct,
             depth: t.diameter,
@@ -1360,7 +1348,7 @@ impl WireReplay {
                 && (t.initial, t.generated, t.distinct, t.queue, t.diameter)
                     == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
         )?;
-        self.lookups.verify(s)
+        self.lookups.take().ok_or_else(mismatch)?.verify(s)
     }
 
     fn generation(&mut self, split: Option<u64>) -> R<()> {
@@ -1655,7 +1643,7 @@ impl WireReplay {
                 }
             }
         }
-        self.lookups.verify(s)?;
+        self.lookups.take().ok_or_else(mismatch)?.verify(s)?;
         let mut cycle = walk.split_off(close);
         live::normalize_walk(&mut walk, &mut cycle);
         let stem = walk.len();

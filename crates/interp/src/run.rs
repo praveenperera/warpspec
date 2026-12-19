@@ -424,7 +424,7 @@ pub enum CompiledCounts {
     NotCounted,
 }
 
-/// The sequential dispatcher’s evidence at its stop point
+/// The sequential dispatcher's evidence at its stop point
 pub struct CompiledSearchExit<'run> {
     /// The search's counts and where it took them
     pub counts: CompiledCounts,
@@ -703,7 +703,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// The request for this run's immutable verdict projection. Each variable occupies
     /// one word: a sign-extended TLC integer, or a high half of 1 (Boolean), 2 (string)
-    /// or 3 (model value) and a low half of 0/1 or the startup name rank respectively
+    /// or 3 (model value) and a low half of 0/1 or the startup name rank respectively.
     /// Slots are startup action splits, with the first build at
     /// the empty cursor and later builds at their zero-based ordinal within that split
     pub fn claim_request(&self, input: &BoundInput<'run, '_>) -> Result<claim::Request, Stop> {
@@ -750,7 +750,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let lookups = self.decode_lookups(registers, seen, value)?;
         let atoms = if matches!(
             claim.outcome(),
-            claim::SearchExit::Bfs(claim::BfsExit::Finished(_))
+            claim::SearchExit::Bfs(claim::BfsExit::Finished { .. })
         ) {
             Vec::new()
         } else {
@@ -942,19 +942,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     diameter: c.depth,
                 };
                 if exit.diameter != Some(c.depth)
-                    || init.distinct > init.generated
-                    || init.distinct > c.distinct
-                    || (init.distinct == 0 && c.distinct != 0)
-                    || c.distinct - init.distinct > c.generated.saturating_sub(init.generated)
-                    || c.depth.saturating_sub(1) > c.distinct - init.distinct
-                    || c.widest_level > c.distinct
-                    || c.widest_level < init.distinct
-                    || (passed
-                        && (!totals.finished()
-                            || (self.prog.check_deadlock
-                                && c.generated - init.generated < c.distinct)
-                            || c.widest_level.saturating_mul(c.depth) < c.distinct))
-                    || (!passed && !totals.reachable())
+                    || !totals.matches_levels(
+                        init.distinct,
+                        c.widest_level,
+                        passed,
+                        self.prog.check_deadlock,
+                    )
                     || !lookups.seen.cardinality_matches(c.distinct)
                 {
                     return Err(self.rejected());
@@ -1137,13 +1130,16 @@ mod tests {
                     let bound = ready.bind_input(&input).unwrap();
                     let claim = ExitClaim::new(
                         ready.claim_request(&bound)?,
-                        SearchExit::Bfs(BfsExit::Finished(WorkerStop {
-                            initial: 1,
-                            generated: 2,
-                            distinct: 1,
-                            queue: 0,
-                            diameter: 1,
-                        })),
+                        SearchExit::Bfs(BfsExit::Finished {
+                            totals: WorkerStop {
+                                initial: 1,
+                                generated: 2,
+                                distinct: 1,
+                                queue: 0,
+                                diameter: 1,
+                            },
+                            roots: 1,
+                        }),
                     )
                     .unwrap();
                     let tree = &input.startup.tree;
@@ -1364,13 +1360,16 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         },
                     });
                     let outcome = if change == "pass" {
-                        BfsExit::Finished(warpspec_abi::search_counts::WorkerStop {
-                            initial: 1,
-                            generated: 4,
-                            distinct: 3,
-                            queue: 0,
-                            diameter: 3,
-                        })
+                        BfsExit::Finished {
+                            totals: warpspec_abi::search_counts::WorkerStop {
+                                initial: 1,
+                                generated: 4,
+                                distinct: 3,
+                                queue: 0,
+                                diameter: 3,
+                            },
+                            roots: 1,
+                        }
                     } else {
                         BfsExit::ExpansionFailure(ExpansionExit { history, failure })
                     };

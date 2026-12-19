@@ -1425,7 +1425,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 2;
+    pub const VERSION: u64 = 3;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -2161,7 +2161,12 @@ pub mod claim {
     )]
     pub enum BfsExit {
         /// Drained queue
-        Finished(WorkerStop),
+        Finished {
+            /// Closing worker totals, including all Init occurrences
+            totals: WorkerStop,
+            /// Distinct initial states after constraints and deduplication
+            roots: u64,
+        },
         /// During Init
         InitFailure(InitExit),
         /// During a worker expansion
@@ -2613,7 +2618,7 @@ pub mod claim {
             self.2.origins.get(id).copied()
         }
 
-        /// Distinct roots and widest expanded level when a history was supplied
+        /// Distinct roots and widest expanded level (zero width without a history)
         pub fn history_widths(&self) -> (u64, u64) {
             (self.2.initial, self.2.widest)
         }
@@ -3390,13 +3395,10 @@ pub mod claim {
                         return Err(ClaimError::WrongMode);
                     }
                     match b {
-                        BfsExit::Finished(t) => {
-                            counts(
-                                t.finished()
-                                    && (!self.request.deadlock
-                                        || t.generated - t.initial >= t.distinct),
-                            )?;
-                            Ok(ClosingTotals::Bfs(*t))
+                        BfsExit::Finished { totals, roots } => {
+                            counts(totals.finished_with_roots(*roots, self.request.deadlock))?;
+                            self.index.initial = *roots;
+                            Ok(ClosingTotals::Bfs(*totals))
                         }
                         BfsExit::Paused(p) => {
                             counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;

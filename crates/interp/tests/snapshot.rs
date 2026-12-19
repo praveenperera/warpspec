@@ -443,7 +443,10 @@ Post == TLCGet(1) = 42 /\ TLCGet("distinct") = 10000 /\ TLCGet("stats").generate
                 };
                 let claim = ExitClaim::new(
                     ready.claim_request(&bound)?,
-                    SearchExit::Bfs(BfsExit::Finished(counts)),
+                    SearchExit::Bfs(BfsExit::Finished {
+                        totals: counts,
+                        roots: 1,
+                    }),
                 )
                 .unwrap();
                 let exit = ready.bind_claim(&bound, claim, registers, seen_states)?;
@@ -1148,4 +1151,119 @@ fn dispatcher_pass_requires_consistent_counts_and_complete_seen_states() {
             );
         }
     }
+}
+
+fn finish_summary(
+    name: &str,
+    body: &str,
+    totals: warpspec_abi::search_counts::WorkerStop,
+    roots: u64,
+) -> FinalReport {
+    use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
+    use warpspec_interp::{CompiledRegisters, CompiledSeenStates};
+    let dir =
+        Dir(std::env::temp_dir().join(format!("warpspec_interp_{}_{name}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let spec = dir.0.join(format!("{name}.tla"));
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{body}\n====\n"),
+    )
+    .unwrap();
+    std::fs::write(&cfg, CFG).unwrap();
+    let limits = Limits {
+        max_distinct: Some(1),
+        ..Limits::default()
+    };
+    startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), limits),
+        |out| {
+            let StartupOutcome::Ready(ready) = out else {
+                panic!("expected search")
+            };
+            let snap = ready.snapshot().unwrap().clone();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Runtime,
+                )))
+                .unwrap();
+            let bound = ready.bind_input(&input).unwrap();
+            let claim = ExitClaim::new(
+                ready.claim_request(&bound)?,
+                SearchExit::Bfs(BfsExit::Finished { totals, roots }),
+            )
+            .unwrap();
+            let exit = ready.bind_claim(
+                &bound,
+                claim,
+                CompiledRegisters::Supplied(vec![]),
+                CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+            )?;
+            let (searched, verified) = ready.accept_claim(exit)?;
+            searched.finish(verified)
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn wire_pass_preserves_distinct_roots_beyond_the_first_level() {
+    let result = finish_summary(
+        "RootCounts",
+        r#"Init == x \in 0..1 \/ x = 1
+Next == x' = 2
+Post == TLCGet("stats").generated = 6"#,
+        warpspec_abi::search_counts::WorkerStop {
+            initial: 3,
+            generated: 6,
+            distinct: 3,
+            queue: 0,
+            diameter: 2,
+        },
+        2,
+    );
+    assert_eq!(result.report.verdict, Verdict::Passed);
+    assert_eq!(
+        result.report.stats.init,
+        Some(warpspec_interp::InitCount {
+            generated: 3,
+            distinct: 2
+        })
+    );
+    assert_eq!(result.report.stats.depth, 2);
+}
+
+#[test]
+fn compiled_exit_stats_overflow_narrows_to_minus_one_like_tlc() {
+    // one root and one successor per state, including the final self-loop
+    let n = i32::MAX as u64;
+    let result = finish_summary(
+        "StatsNarrow",
+        r#"Init == x = 0
+Next == x' = IF x < 2147483646 THEN x + 1 ELSE x
+Post == /\ TLCGet("stats").generated = -1
+        /\ TLCGet("stats").distinct = 2147483647
+        /\ LET s == TLCGet("stats") IN s.generated = -1 /\ s.distinct = 2147483647"#,
+        warpspec_abi::search_counts::WorkerStop {
+            initial: 1,
+            generated: n + 1,
+            distinct: n,
+            queue: 0,
+            diameter: n,
+        },
+        1,
+    );
+    assert_eq!(result.report.verdict, Verdict::Passed);
+    assert_eq!(
+        (result.report.stats.generated, result.report.stats.distinct),
+        (n + 1, n)
+    );
+    let Postconditions::Ran { outcomes } = result.finalized.postconditions else {
+        panic!("expected postcondition")
+    };
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
 }
