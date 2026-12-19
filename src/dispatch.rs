@@ -132,6 +132,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
 pub(super) const BOUNDED_REASON: &str = "fixed table capacity or parallel search";
 
 pub(crate) fn check(mut r: Request) -> ExitCode {
+    tier0::one_heap_under_an_address_limit();
     let mut output = report::Output::new(&r);
     let mut startup_prints = vec![];
     let plan = match preflight(&r) {
@@ -150,10 +151,11 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
         Ok(cache) => cache,
         Err(e) => return output.show(Err(Stop::Unsupported(e.to_string())), startup_prints),
     };
+    let mut race = tier0::Race::begin(&r);
     let run = interp::startup(
         &r.spec,
         &r.cfg,
-        RunConfig::recorded(r.options, Default::default()),
+        RunConfig::recorded(r.options, tier0::search_limits()),
         |outcome| match outcome {
             StartupOutcome::Settled(done) => {
                 if let Backend::Gpu { cuda } = r.backend {
@@ -171,14 +173,11 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
             }
             StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
-                eligibility::dispatch(
-                    ready,
-                    r.backend,
-                    bounded,
-                    r.compile,
-                    cache.as_ref(),
-                    &mut output,
-                )
+                let engines = Engines {
+                    cache: cache.as_ref(),
+                    tier0: &mut race,
+                };
+                eligibility::dispatch(ready, r.backend, bounded, r.compile, engines, &mut output)
             }
         },
     );
@@ -202,6 +201,15 @@ impl Engine {
 
 #[path = "device/eligibility.rs"]
 pub(crate) mod eligibility;
+
+#[path = "tier0.rs"]
+pub(crate) mod tier0;
+
+/// What the CPU engines of one check share: its code cache and tier 0's probe
+pub(crate) struct Engines<'a> {
+    pub(crate) cache: Option<&'a crate::cache::Store>,
+    pub(crate) tier0: &'a mut tier0::Race,
+}
 
 pub(crate) enum Path {
     Device(crate::device::Backend, String),
@@ -230,16 +238,23 @@ impl Policy {
         matches!(self, Self::PreferJit)
     }
 
+    /// The interpreter's answer where this policy lets it take a spec the compiled pipeline
+    /// declined: tier 0's probe if it proves complete, else the check's own run
     fn decline(
         &self,
         ready: ReadyRun<'_, Recorded>,
         reason: Stop,
+        tier0: &mut tier0::Race,
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
-        if self.permits_fallback() {
-            return interpret(ready, Some(reason.message().to_owned()), output);
+        if !self.permits_fallback() {
+            return Err(reason);
         }
-        Err(reason)
+        let why = reason.message().to_owned();
+        if let Some(answer) = tier0.fallback(&why, output) {
+            return Ok(answer);
+        }
+        interpret(ready, Some(why), output)
     }
 }
 
@@ -248,30 +263,33 @@ fn execute(
     cpu: Cpu,
     bounded: bool,
     opts: CompileOptions,
-    cache: Option<&crate::cache::Store>,
+    engines: Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
+    let Engines { cache, tier0 } = engines;
     let policy = match cpu {
         Cpu::Interp => return interpret(ready, None, output),
         Cpu::Auto => Policy::PreferJit,
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
-    let fallback = |ready, why, output| policy.decline(ready, Stop::Unsupported(why), output);
+    let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
+        policy.decline(ready, Stop::Unsupported(why), tier0, output)
+    };
     if bounded {
-        return fallback(ready, BOUNDED_REASON.into(), output);
+        return fallback(ready, BOUNDED_REASON.into(), tier0, output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
             let why = e.to_string();
-            return fallback(ready, why, output);
+            return fallback(ready, why, tier0, output);
         }
     };
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let input = match snap.compiler_input(request) {
         Ok(i) => i,
-        Err(e) => return fallback(ready, e.to_string(), output),
+        Err(e) => return fallback(ready, e.to_string(), tier0, output),
     };
     let package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
@@ -280,7 +298,7 @@ fn execute(
         {
             return Err(Stop::Limit(stop.to_string()));
         }
-        Err(LowerError::Declined(d)) => return fallback(ready, d.to_string(), output),
+        Err(LowerError::Declined(d)) => return fallback(ready, d.to_string(), tier0, output),
         Err(LowerError::Internal(e)) => {
             return Err(Stop::Unsupported(format!("compiler defect: {e}")));
         }
@@ -294,7 +312,12 @@ fn execute(
         || !model.meta.init_pruned.is_empty()
         || model.meta.init_stop.is_some()
     {
-        return fallback(ready, "unsupported initial states or VIEW".into(), output);
+        return fallback(
+            ready,
+            "unsupported initial states or VIEW".into(),
+            tier0,
+            output,
+        );
     }
     let bound = ready
         .bind_input(&input)
@@ -304,29 +327,41 @@ fn execute(
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
+    // a warm check searches at once; a cold one first gives tier 0 its head start
+    let image = match engine {
+        Engine::Jit => cache.and_then(|store| store.cached(&input, opts, &package)),
+        Engine::Rustc => None,
+    };
+    if image.is_some() {
+        tier0.warm();
+    } else if let Some(answer) = tier0.cold(output) {
+        return Ok(answer);
+    }
     // a package or request the runner refuses never ran any of the model's code
     let exit = match run(
         engine,
         &package,
         &request,
         cache,
-        || cache.and_then(|store| store.artifact(&input, opts, &package)),
+        || image.or_else(|| cache.and_then(|store| store.artifact(&input, opts, &package))),
+        tier0,
         output,
     ) {
         Ok(exit) => exit,
-        Err(Run::Declined(why)) => return fallback(ready, why, output),
+        Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
         Err(Run::Failed(why)) => return Err(Stop::Unsupported(why)),
+        Err(Run::Answered(answer)) => return Ok(*answer),
     };
     let (claim, registers, seen_states) = exit.into_parts();
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
         let why = format!("the {} runner stopped: {:?}", engine.name(), stop.reason);
-        return policy.decline(ready, Stop::Unsupported(why), output);
+        return policy.decline(ready, Stop::Unsupported(why), tier0, output);
     }
     if let Some((which, path)) = invariant_overflow(&claim, model)? {
         if policy.permits_fallback() {
-            return fallback(ready, "invariant encoding overflow".into(), output);
+            return fallback(ready, "invariant encoding overflow".into(), tier0, output);
         }
         return report::overflow(layout, which, path, stats_at(&claim)?);
     }
@@ -341,7 +376,7 @@ fn execute(
                 .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
                 .collect::<Result<Vec<_>, _>>()
             else {
-                return fallback(ready, "noncanonical startup register".into(), output);
+                return fallback(ready, "noncanonical startup register".into(), tier0, output);
             };
             CompiledRegisters::Supplied(entries)
         }
@@ -382,6 +417,8 @@ enum Run {
     Declined(String),
     /// The runner ran and failed, or gave evidence that cannot be admitted
     Failed(String),
+    /// Tier 0 answered before the runner ran any of the model's code
+    Answered(Box<report::Completion>),
 }
 
 /// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request
@@ -391,14 +428,19 @@ fn run(
     request: &ClaimRequest,
     cache: Option<&crate::cache::Store>,
     image: impl FnOnce() -> Option<warpspec_cranelift::wscode::Artifact>,
+    tier0: &mut tier0::Race,
     output: &mut report::Output,
 ) -> Result<HostExit, Run> {
+    let answered = |answer| Run::Answered(Box::new(answer));
     match engine {
         Engine::Jit => {
             let jit = JitRun::with_image(package, request, image).map_err(|e| match e {
                 JitError::Host(_) => Run::Failed(format!("the JIT runner failed: {e}")),
                 _ => Run::Declined(e.to_string()),
             })?;
+            if let Some(answer) = tier0.before_search(output) {
+                return Err(answered(answer));
+            }
             output.start(Path::Compiled(engine));
             jit.search()
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))
@@ -406,6 +448,9 @@ fn run(
         Engine::Rustc => {
             let source =
                 rustc::prepare(package, request).map_err(|e| Run::Declined(e.to_string()))?;
+            if let Some(answer) = tier0.before_search(output) {
+                return Err(answered(answer));
+            }
             output.start(Path::Compiled(engine));
             let failed =
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));

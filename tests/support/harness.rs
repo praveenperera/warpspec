@@ -114,10 +114,10 @@ fn guard_unfiltered_audit() {
 }
 
 /// The backend a test names for the default backend checked cold with tier 0 on, as a user's
-/// first check runs: [`warpspec`] passes it as `--cpu-backend auto` and leaves tier 0
-/// on, so a suite looping over its backends checks tier 0's verdicts against TLC's too.
-/// Until compiled-cache flags and tier-0 fallback return to the CLI, `AUTO_COLD` runs the
-/// same compiled-first `--cpu-backend auto` path as warm `auto`
+/// first check runs: [`warpspec`] passes it as `--cpu-backend auto`, leaves tier 0 on
+/// and keeps the native code cache out (`WARPSPEC_CODE_CACHE_MAX=0`), so an image an earlier
+/// run cached never makes the check warm, and a suite looping over its backends checks tier
+/// 0's verdicts against TLC's too
 pub const AUTO_COLD: &str = "auto-cold";
 
 /// The `--cpu-backend` value of a backend a test names, which is [`AUTO_COLD`]'s `auto`
@@ -148,7 +148,8 @@ pub fn warpspec(args: &[&str]) -> Command {
         .current_dir(repo());
     if cold {
         cmd.env_remove("WARPSPEC_TIER0")
-            .env_remove("WARPSPEC_NO_GPU");
+            .env_remove("WARPSPEC_NO_GPU")
+            .env("WARPSPEC_CODE_CACHE_MAX", "0");
     } else {
         // the tests check the compiled pipeline, which tier 0 would stand in for on a cold
         // check; tests of tier 0 turn it back on with `tier0` or `AUTO_COLD`

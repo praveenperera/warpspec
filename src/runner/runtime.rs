@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 use warpspec_abi::effect_gate::LiveGrant;
-use warpspec_abi::{EffectGate, EffectGateError, SpeculativeReuseProof};
+use warpspec_abi::{EffectGate, EffectGateError, ProbeLedger, SpeculativeReuseProof};
 use warpspec_interp::{NoEffects, ProbeAnswer, ProbeFailure, RunConfig};
 
 /// A completed probe whose answer stays private until this check selects it
@@ -25,14 +25,15 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// Evaluate without a live host or private writes. A refusal leaves no candidate
+    /// Evaluate without a live host or private writes, reporting refusals to `ledger`, which
+    /// the check's gate issued for one kind of speculative run. A refusal leaves no candidate
     pub fn run(
-        gate: &EffectGate,
+        ledger: ProbeLedger,
         spec: &Path,
         cfg: &Path,
         config: RunConfig<NoEffects>,
     ) -> Result<Self, ProbeFailure> {
-        let (proof, answer) = warpspec_interp::probe(gate, spec, cfg, config)?;
+        let (proof, answer) = warpspec_interp::probe(ledger, spec, cfg, config)?;
         Ok(Self { proof, answer })
     }
 

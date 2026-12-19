@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use warpspec_abi::effect_gate::EffectCount;
 pub(crate) use warpspec_sema::evaluation::Defer;
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
 use warpspec_tlc_value::RuntimeClass;
@@ -890,6 +891,40 @@ pub(crate) const NAMED_PREFIX: &str = "s:";
 /// Cache key for `TLCExt!TLCCache` constant-level entries: `(expression, closure_val)`.
 pub(crate) type TlcCacheKey = (ExprId, Value);
 
+/// Startup's random calls in evaluation order, the one owner of how many it recorded
+struct StartupDraws {
+    /// `Err` with why once a call could not be recorded, after which none is
+    record: Result<DrawRecorder, String>,
+    /// Calls the record holds; it stays where the record stopped once recording fails
+    position: EffectCount,
+}
+
+impl Default for StartupDraws {
+    fn default() -> Self {
+        Self {
+            record: Ok(DrawRecorder::default()),
+            position: EffectCount::ZERO,
+        }
+    }
+}
+
+impl StartupDraws {
+    fn recording(&self) -> bool {
+        self.record.is_ok()
+    }
+
+    fn push(&mut self, draw: Result<StartupDraw, String>) {
+        match (&mut self.record, draw) {
+            (Ok(draws), Ok(draw)) => {
+                draws.push(draw);
+                self.position = self.position.incremented();
+            }
+            (Ok(_), Err(why)) => self.record = Err(why),
+            (Err(_), _) => {}
+        }
+    }
+}
+
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
     pub(crate) actions: std::cell::OnceCell<Vec<crate::action::split::Planned<'p>>>,
@@ -995,7 +1030,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) enumerable: Cell<warpspec_sema::jvm::EnumerableRandom>,
     pub(crate) init_diagnostic: RefCell<Option<crate::check::InitDiagnostic>>,
     pub(crate) stack_prints: RefCell<Vec<Vec<String>>>,
-    startup_draws: RefCell<Result<DrawRecorder, String>>,
+    startup_draws: RefCell<StartupDraws>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
     /// TLC carries KeepLazy into expressions nested in the target of an application
@@ -1233,7 +1268,7 @@ impl<'p> Machine<'p> {
             enumerable: Cell::new(warpspec_sema::jvm::EnumerableRandom::new(run_seed)),
             init_diagnostic: RefCell::default(),
             stack_prints: RefCell::default(),
-            startup_draws: RefCell::new(Ok(DrawRecorder::default())),
+            startup_draws: RefCell::default(),
             lazy_depth: Cell::new(0),
             keep_lazy: Cell::new(false),
             cyclic_frames: RefCell::new(Vec::new()),
@@ -1279,41 +1314,39 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn record_draw(&self, call: DrawCall<&Value>, value: Value) -> R<Value> {
-        // a recording failure belongs to replay, never to the spec's ASSUME
-        if self.stage.get() == Stage::Startup && self.startup_draws.borrow().is_ok() {
-            let draw = call
-                .try_map(|v| Input::new(v, self.budget()))
-                .and_then(|call| {
-                    value::check_replay_text(&value)?;
-                    value
-                        .to_tla_string(self.budget())
-                        .map(|result| StartupDraw { call, result })
-                });
-            let mut record = self.startup_draws.borrow_mut();
-            match (record.as_mut(), draw) {
-                (Ok(draws), Ok(draw)) => draws.push(draw),
-                (Ok(_), Err(e)) => {
-                    *record = Err(format!("cannot record startup draw {}: {e}", call.name()))
-                }
-                (Err(_), _) => {}
-            }
-        }
         use warpspec_abi::effect_gate::{EffectEvent, Observation};
-        let observation =
-            if self.stage.get() == Stage::Startup && self.startup_draws.borrow().is_ok() {
-                Observation::RecordedDraw
-            } else {
-                Observation::Nondeterministic
-            };
+        // a recording failure belongs to replay, never to the spec's ASSUME
+        let draw = (self.stage.get() == Stage::Startup && self.startup_draws.borrow().recording())
+            .then(|| {
+                call.try_map(|v| Input::new(v, self.budget()))
+                    .and_then(|call| {
+                        value::check_replay_text(&value)?;
+                        value
+                            .to_tla_string(self.budget())
+                            .map(|result| StartupDraw { call, result })
+                    })
+                    .map_err(|e| format!("cannot record startup draw {}: {e}", call.name()))
+            });
+        let observation = match draw {
+            Some(Ok(_)) => Observation::RecordedDraw,
+            Some(Err(_)) | None => Observation::Nondeterministic,
+        };
+        // a refused draw returns no value, so the record never holds it
         self.observe(EffectEvent::Observe(observation))?;
+        if let Some(draw) = draw {
+            self.startup_draws.borrow_mut().push(draw);
+        }
         Ok(value)
     }
 
+    /// Startup's recorded draws: the calls a replay checks by position, including seeded
+    /// ones that do not make the run random
+    pub(crate) fn draw_position(&self) -> EffectCount {
+        self.startup_draws.borrow().position
+    }
+
     pub(crate) fn take_replay_inputs(&self) -> Result<crate::ReplayInputs, String> {
-        let draws = self
-            .startup_draws
-            .replace(Ok(DrawRecorder::default()))?
-            .finish();
+        let draws = self.startup_draws.take().record?.finish();
         for (key, v) in self.regs.borrow().iter() {
             if matches!(key, Register::Index(_)) {
                 value::check_replay_text(v).map_err(|e| e.to_string())?;

@@ -327,7 +327,7 @@ Next == x' = x"#,
 
 #[test]
 fn captured_environment_replaces_the_host_and_a_probe_cannot_skip_it() {
-    use warpspec_abi::effect_gate::Observation;
+    use warpspec_abi::effect_gate::{Observation, SpeculativeRun};
     use warpspec_abi::{AfterSearch, DeniedEffect, EffectGate, ReuseBlockedReason};
     use warpspec_interp::{CapturedInputs, ProbeFailure, probe};
 
@@ -340,7 +340,13 @@ Next == x' = x"#,
     );
     let gate = EffectGate::new(AfterSearch::Nothing).unwrap();
     assert_eq!(
-        probe(&gate, &dir.tla(), &dir.cfg(), config(NoEffects)).unwrap_err(),
+        probe(
+            gate.probe_ledger(SpeculativeRun::Tier0),
+            &dir.tla(),
+            &dir.cfg(),
+            config(NoEffects)
+        )
+        .unwrap_err(),
         ProbeFailure::Reuse(ReuseBlockedReason::Denied(DeniedEffect::Observation(
             Observation::World
         )))

@@ -1480,6 +1480,8 @@ struct WorkerInit {
     limits: Limits,
     deadline: Option<Instant>,
     has_live: bool,
+    /// Where each worker reports an effect it refuses: the coordinator's own probe, if any
+    denials: crate::capability::Denials,
 }
 
 enum Job {
@@ -1629,6 +1631,10 @@ impl ParPool {
         if workers <= 1 || !prog.interner.can_snapshot_order() {
             return None;
         }
+        // a run its caller gave up starts no workers; its next limit check stops it
+        if limits.cancel.as_ref().is_some_and(crate::Cancel::cancelled) {
+            return None;
+        }
         // a worker may not read the host, so one would refuse to initialize IOUtils where the
         // coordinator's startup left that to the search
         let environment_loaded = m.io_utils_initialized();
@@ -1651,6 +1657,7 @@ impl ParPool {
             limits: limits.clone(),
             deadline,
             has_live,
+            denials: m.authority.worker_denials(),
         });
         let shared = Arc::new(Shared {
             mu: Mutex::new(PoolState {
@@ -1919,7 +1926,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         &prog,
         // a worker reaches no host: the search it runs has no effect, and what IOUtils read
         // at startup comes to it with the coordinator's names
-        crate::capability::grant(crate::capability::NoEffects),
+        init.denials.clone().worker_authority(),
         cutoff,
         init.limits.memory,
         WORKER_STACK,

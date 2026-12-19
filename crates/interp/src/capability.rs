@@ -22,13 +22,12 @@
 //! }
 //! ```
 
-use std::cell::{Cell, OnceCell, RefCell, RefMut};
+use std::cell::{OnceCell, RefCell, RefMut};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use warpspec_abi::effect_gate::{
-    AfterSearch, EffectCount, EffectEvent, EffectGate, Observation, SpeculativeEffect,
-    SpeculativeRun,
+    AfterSearch, EffectEvent, EffectGate, Observation, SpeculativeEffect, SpeculativeRun,
 };
 use warpspec_abi::{DeniedEffect, ProbeLedger, SpeculativeLedger};
 use warpspec_sema::startup::EffectGrant;
@@ -70,8 +69,8 @@ pub(crate) enum HeldBy {
 
 /// A machine's authority over effects, as one of the [`Capability`] types grants it
 pub(crate) enum Authority<'run> {
-    /// Every effect fails the evaluation that reaches it
-    NoEffects(Probe),
+    /// Every effect fails the evaluation that reaches it, and lands in its denials
+    NoEffects(Denials),
     /// Prints and register writes stay in a private ledger; reads see only `inputs`
     Recorded {
         ledger: RefCell<SpeculativeLedger>,
@@ -81,8 +80,35 @@ pub(crate) enum Authority<'run> {
     Live {
         host: &'run HostServices,
         environment: OnceCell<Arc<EnvironmentValues>>,
-        draws: Cell<EffectCount>,
     },
+}
+
+/// Where an effect-free machine reports what it refused
+#[derive(Clone)]
+pub(crate) enum Denials {
+    /// No caller can adopt this machine's result, so a refusal only fails the evaluation
+    Unrecorded,
+    /// A probe, whose candidate the first refusal disqualifies
+    Probe(Probe),
+}
+
+impl Denials {
+    fn skip(&self, effect: DeniedEffect) {
+        match self {
+            Self::Unrecorded => {}
+            Self::Probe(probe) => probe.skip(effect),
+        }
+    }
+
+    fn deny<T>(&self, effect: DeniedEffect) -> Option<T> {
+        self.skip(effect);
+        None
+    }
+
+    /// The authority of a parallel search worker, which reaches no host
+    pub(crate) fn worker_authority(self) -> Authority<'static> {
+        Authority::NoEffects(self)
+    }
 }
 
 /// Where a run's IOUtils reads the environment: the live host's, or the one a recorded run's
@@ -135,12 +161,12 @@ impl<'run> Authority<'run> {
         }
     }
 
-    /// Successful startup draws, including seeded calls which do not mark the run random
-    pub(crate) fn draw_position(&self) -> EffectCount {
+    /// Where a parallel search worker this machine starts reports what it refuses: a worker
+    /// reaches no host, and a probe's worker disqualifies the probe's own candidate
+    pub(crate) fn worker_denials(&self) -> Denials {
         match self {
-            Self::NoEffects(_) => EffectCount::ZERO,
-            Self::Recorded { ledger, .. } => ledger.borrow().summary().recorded_draws(),
-            Self::Live { draws, .. } => draws.get(),
+            Self::NoEffects(denials) => denials.clone(),
+            Self::Recorded { .. } | Self::Live { .. } => Denials::Unrecorded,
         }
     }
 
@@ -204,30 +230,15 @@ impl<'run> Authority<'run> {
                     event_name(event)
                 ))
             }
-            Authority::Recorded { ledger, .. } => {
-                // a recorded run has no host; a permitted world read came from its inputs
-                let event = match event {
-                    EffectEvent::Observe(Observation::World) => {
-                        EffectEvent::Observe(Observation::Recorded)
-                    }
-                    other => other,
-                };
-                match recording(ledger, startup).record(event) {
-                    SpeculativeEffect::PrivateRegisterWrite | SpeculativeEffect::Observed(_) => {
-                        Ok(())
-                    }
-                    SpeculativeEffect::Skipped(_) | SpeculativeEffect::Withheld(_) => {
-                        Err("an external effect needs its own permit".into())
-                    }
+            // an environment read keeps the label a live run gives it, though its value came
+            // from the captured inputs
+            Authority::Recorded { ledger, .. } => match recording(ledger, startup).record(event) {
+                SpeculativeEffect::PrivateRegisterWrite | SpeculativeEffect::Observed(_) => Ok(()),
+                SpeculativeEffect::Skipped(_) | SpeculativeEffect::Withheld(_) => {
+                    Err("an external effect needs its own permit".into())
                 }
-            }
-            Authority::Live { host, draws, .. } => {
-                host.record(event, startup)?;
-                if startup && event == EffectEvent::Observe(Observation::RecordedDraw) {
-                    draws.set(draws.get().incremented());
-                }
-                Ok(())
-            }
+            },
+            Authority::Live { host, .. } => host.record(event, startup),
         }
     }
 
@@ -364,7 +375,7 @@ impl LiveEffects {
 
 impl sealed::Host for NoEffects {
     fn host(self) -> sealed::Hosted {
-        sealed::Hosted(RunHost::NoEffects(Probe::private()))
+        sealed::Hosted(RunHost::NoEffects(Denials::Unrecorded))
     }
 }
 
@@ -399,27 +410,17 @@ pub trait Capability<'run>: sealed::Grant<'run> {}
 pub struct NoEffects;
 
 /// Only the probe driver retains the other end of this stream across the interpreter thread
+/// and its parallel workers, so the ledger's gate and speculative run are the caller's
 #[derive(Clone)]
 pub(crate) struct Probe(Arc<Mutex<ProbeLedger>>);
 
 impl Probe {
-    pub(crate) fn new(gate: &EffectGate) -> Self {
-        Self(Arc::new(Mutex::new(
-            gate.probe_ledger(SpeculativeRun::Tier0),
-        )))
-    }
-
-    fn private() -> Self {
-        Self::new(&EffectGate::new(AfterSearch::Nothing).expect("a private gate needs no owner"))
+    pub(crate) fn new(ledger: ProbeLedger) -> Self {
+        Self(Arc::new(Mutex::new(ledger)))
     }
 
     fn skip(&self, effect: DeniedEffect) {
         self.0.lock().expect("probe ledger").deny(effect);
-    }
-
-    fn deny<T>(&self, effect: DeniedEffect) -> Option<T> {
-        self.skip(effect);
-        None
     }
 
     pub(crate) fn into_ledger(self) -> ProbeLedger {
@@ -432,7 +433,7 @@ impl Probe {
 
 impl sealed::Host for Probe {
     fn host(self) -> sealed::Hosted {
-        sealed::Hosted(RunHost::NoEffects(self))
+        sealed::Hosted(RunHost::NoEffects(Denials::Probe(self)))
     }
 }
 
@@ -468,7 +469,7 @@ impl<'run> Live<'run> {
 
 impl<'run> sealed::Grant<'run> for NoEffects {
     fn authority(self) -> sealed::Granted<'run> {
-        sealed::Granted(Authority::NoEffects(Probe::private()))
+        sealed::Granted(Authority::NoEffects(Denials::Unrecorded))
     }
 }
 
@@ -490,7 +491,6 @@ impl<'run> sealed::Grant<'run> for Live<'run> {
         sealed::Granted(Authority::Live {
             host: self.host,
             environment: OnceCell::new(),
-            draws: Cell::new(EffectCount::ZERO),
         })
     }
 }
@@ -502,7 +502,7 @@ impl<'run> Capability<'run> for Live<'run> {}
 /// The host a run owns, made once from its [`RunGrant`]: the caller's gate owner, which the
 /// run lends its machine as [`Live`], or the inputs a recorded run reads in its place
 pub(crate) enum RunHost {
-    NoEffects(Probe),
+    NoEffects(Denials),
     Live(HostServices),
     Recorded(CapturedInputs),
 }
@@ -511,7 +511,7 @@ impl RunHost {
     /// The authority this run's one machine holds
     pub(crate) fn authority(&self) -> Authority<'_> {
         match self {
-            RunHost::NoEffects(probe) => Authority::NoEffects(probe.clone()),
+            RunHost::NoEffects(denials) => Authority::NoEffects(denials.clone()),
             RunHost::Live(host) => grant(Live::lend(host)),
             RunHost::Recorded(inputs) => grant(Recorded::with_inputs(inputs.clone())),
         }
