@@ -38,7 +38,7 @@ fn opts(buckets: u64, cands: u64, spill: Option<(PathBuf, u64)>) -> Options {
 }
 
 fn run(model: &Model, o: &Options) -> Outcome {
-    let name = &model.meta.name;
+    let name = &model.meta().name;
     let out = compact::run(model, o).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!(
         "{name} buckets {} cands {}: {:?} search {:.3} s gpu {:.3} s spill {}",
@@ -161,11 +161,11 @@ fn forced_spills_stop_where_the_plain_search_stops() {
             out.stop.expect("spill stops"),
         );
         assert_eq!(
-            model.meta.stop_message(&b),
-            model.meta.stop_message(&a),
+            model.meta().stop_message(&b),
+            model.meta().stop_message(&a),
             "{name}"
         );
-        assert!(model.meta.stop_message(&b).contains(want), "{name}");
+        assert!(model.meta().stop_message(&b).contains(want), "{name}");
     }
 }
 

@@ -188,10 +188,10 @@ impl Tracer {
 
     /// `new`, expanding at most `max_run` states at once
     pub fn with_run(model: &Model, max_run: usize) -> Result<Self> {
-        warpspec_gpu::checks_pruned(&model.meta).map_err(|e| eyre!("{e}"))?;
+        warpspec_gpu::checks_pruned(model.meta()).map_err(|e| eyre!("{e}"))?;
         let gpu = Gpu::new()?;
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache.as_ref())?;
+        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache())?;
         let dev = MetalTraceDev {
             count: gpu.kernel(&lib, "ws_tr_count")?,
             emit: gpu.kernel(&lib, "ws_tr_emit")?,
@@ -200,7 +200,7 @@ impl Tracer {
             gpu_s: 0.0,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, &model.meta, max_run)?,
+            inner: SharedTracer::new(dev, model.meta(), max_run)?,
             compile_s: t.elapsed().as_secs_f64(),
             gpu_s: 0.0,
         })

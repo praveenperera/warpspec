@@ -230,6 +230,6 @@ pub fn gpu(name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
 }
 
 /// Emit a non-verdict probe for a host dialect test
-pub fn gpu_probe(name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
+pub fn gpu_probe(name: &str, dialect: Dialect) -> Result<Lowered<warpspec_lir::Probe>, Blocker> {
     warpspec_lir::lower_module_skipping_pruned_checks(probe(name), name, dialect)
 }

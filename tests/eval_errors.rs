@@ -492,16 +492,13 @@ Next ==
         let lir = package.lir().expect("verdict module");
         let rust = warpspec_lir::rust_emit::emit_rust(lir).expect("Rust code generation");
         assert!(!rust.trim().is_empty(), "{name}: empty Rust source");
-        let gpu = warpspec_lir::GpuModule::try_from(lir.clone()).expect("a GPU module");
         let lower = |dialect| warpspec_lir::lower_module(lir.clone(), name, dialect).unwrap();
         let cuda_lowered = lower(warpspec_lir::Dialect::Cuda);
         let msl = lower(warpspec_lir::Dialect::Msl);
-        assert_eq!(msl.meta.words as u64, lir.meta.words);
-        let cuda_model = warpspec_cuda::Model {
-            meta: cuda_lowered.meta,
-            cu: cuda_lowered.code,
-        };
-        let kernels = warpspec_cuda::compile_direct(&cuda_model, &gpu, "sm_89", None)
+        assert_eq!(msl.meta().words as u64, lir.meta.words);
+        let cuda_model =
+            warpspec_cuda::Model::from_runnable(&cuda_lowered.into_runnable()).unwrap();
+        let kernels = warpspec_cuda::compile_direct(&cuda_model, "sm_89", None)
             .unwrap_or_else(|e| panic!("{name}: direct PTX lowering failed: {e}"));
         assert!(kernels.ptx().is_some());
 

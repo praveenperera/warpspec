@@ -2,7 +2,7 @@
 //! same way: what blocks it, the TLA+ name or setting it concerns, where that is in the spec
 //! when known, and what to change so the model runs on the GPU
 //!
-//! The lowering produces the blockers it finds itself ([`crate::lower`] and [`crate::emit`]);
+//! The lowering produces the blockers it finds itself ([`crate::lower_module`] and [`crate::emit`]);
 //! the generator adds the ones only it can see (liveness PROPERTIES, the constraints that
 //! prune checked states) and the checker CLI those of the machine and the command line (no
 //! device, a flag the backend lacks). The JSON form, `{"kind": "liveness", "subject": ...}`, is what
@@ -11,6 +11,10 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, emit, ir, meta, traced::TraceWalk,
+};
 
 /// The hint of a [`Kind::PrunedChecks`] blocker for a backend that skips the checks on pruned
 /// states
@@ -188,6 +192,154 @@ impl fmt::Display for Blocker {
         }
         Ok(())
     }
+}
+
+/// GPU source and host tables for export, sealed with the purpose of their verified input
+#[derive(Clone, Debug)]
+pub struct Lowered<P: Purpose = VerdictReady> {
+    code: String,
+    meta: ModelMeta,
+    module: GpuModule<P>,
+    dialect: Dialect,
+}
+
+impl<P: Purpose> Lowered<P> {
+    /// Source emitted for the selected dialect
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Host tables bound to this source
+    pub fn meta(&self) -> &ModelMeta {
+        &self.meta
+    }
+
+    /// Verified GPU module that produced this source and metadata
+    pub fn module(&self) -> &GpuModule<P> {
+        &self.module
+    }
+
+    /// Target dialect of the emitted source
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+}
+
+/// A sealed [`RunnableGpu`] artifact was passed to a backend for a different [`Dialect`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialectMismatch {
+    pub expected: Dialect,
+    pub actual: Dialect,
+}
+
+impl fmt::Display for DialectMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "expected {} runnable artifact, got {}",
+            self.expected.backend(),
+            self.actual.backend()
+        )
+    }
+}
+
+impl std::error::Error for DialectMismatch {}
+
+/// A verdict kernel and its matching host tables, immutable after admission
+#[derive(Clone, Debug)]
+pub struct RunnableGpu(Lowered<VerdictReady>);
+
+impl RunnableGpu {
+    /// Source for the device compiler
+    pub fn code(&self) -> &str {
+        &self.0.code
+    }
+
+    /// Host tables bound to the kernel: `dropped_checks` is false, `pruned` is never
+    /// `Pruned::Skipped`, `liveness` is never `Some(Liveness::Unsupported(_))`, a lowered
+    /// liveness pass never accompanies `symmetry`, and a lowered liveness pass never accompanies
+    /// checked pruned states
+    pub fn meta(&self) -> &ModelMeta {
+        &self.0.meta
+    }
+
+    /// The verified module for direct device compilation
+    pub fn module(&self) -> &GpuModule<VerdictReady> {
+        &self.0.module
+    }
+
+    /// The target of the kernel
+    pub fn dialect(&self) -> Dialect {
+        self.0.dialect
+    }
+
+    /// Ensure this artifact was lowered for `expected`, returning [`DialectMismatch`] otherwise
+    pub fn require_dialect(&self, expected: Dialect) -> Result<(), DialectMismatch> {
+        if self.0.dialect != expected {
+            return Err(DialectMismatch {
+                expected,
+                actual: self.0.dialect,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl From<Lowered<VerdictReady>> for Lowered<crate::Probe> {
+    fn from(output: Lowered<VerdictReady>) -> Self {
+        Self {
+            module: output.module.into(),
+            code: output.code,
+            meta: output.meta,
+            dialect: output.dialect,
+        }
+    }
+}
+
+impl Lowered<VerdictReady> {
+    /// Seal this verdict-ready lowering into a runnable GPU artifact
+    pub fn into_runnable(self) -> RunnableGpu {
+        RunnableGpu(self)
+    }
+}
+
+fn metadata<P: Purpose>(
+    module: &GpuModule<P>,
+    name: &str,
+    dialect: Dialect,
+) -> Result<ModelMeta, Blocker> {
+    let live = match &module.live {
+        ir::Liveness::Off => None,
+        ir::Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
+        ir::Liveness::Lowered(l) => match meta::lowered_liveness_tables(l) {
+            Ok(tables) => Some(meta::Liveness::Lowered(tables)),
+            Err(why) => Some(meta::Liveness::Unsupported(why)),
+        },
+    };
+    let meta = ModelMeta::new(name, module, live);
+    meta::gpu_checks::<P>(&meta).map_err(|e| e.into_blocker(dialect.backend()))?;
+    Ok(meta)
+}
+
+pub(crate) fn lower<P: Purpose>(
+    module: GpuModule<P>,
+    name: &str,
+    dialect: Dialect,
+) -> Result<Lowered<P>, Blocker> {
+    if module.func(TraceWalk::Full.name()).is_none() {
+        return Err(Blocker::construct(
+            dialect.backend(),
+            "the model has no slot functions to walk",
+        ));
+    }
+    let meta = metadata(&module, name, dialect)?;
+    let code = emit(&module, dialect)?;
+    Ok(Lowered {
+        code,
+        meta,
+        module,
+        dialect,
+    })
 }
 
 #[cfg(test)]

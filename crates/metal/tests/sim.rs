@@ -17,7 +17,7 @@ fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
         traces,
         depth,
         seed,
-        deadlock: model.meta.check_deadlock,
+        deadlock: model.meta().check_deadlock,
         chunk: CHUNK,
         group: 256,
     }
@@ -33,7 +33,7 @@ fn walks_the_cpu_s_behaviors() {
     assert_eq!(failed.id, 141);
     assert_eq!(failed.err, ERR_INVARIANT);
     assert_eq!(out.totals.completed, 141);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 25537);
+    assert_eq!(out.totals.generated + model.meta().init_generated, 25537);
     // the chunk size changes nothing, not even with the failure in a later chunk
     for chunk in [7, 64, 141, 142] {
         let again = sim.run(&Options { chunk, ..o }).expect("the walks run");
@@ -68,7 +68,7 @@ fn a_safe_model_walks_every_behavior() {
     let out = sim.run(&o).expect("the walks run");
     assert_eq!(out.failed, None);
     assert_eq!(out.totals.completed, 500);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 146148);
+    assert_eq!(out.totals.generated + model.meta().init_generated, 146148);
     assert_eq!((out.totals.steps, out.totals.max_depth), (23548, 100));
     let small = sim.run(&Options { chunk: 33, ..o }).expect("the walks run");
     assert_eq!(small.totals, out.totals);
@@ -158,7 +158,7 @@ fn a_replay_spans_dispatches_as_the_run_walks() {
     }
     // the totals the run counts over the same behaviors
     assert_eq!((steps, max_depth), (23548, 100));
-    assert_eq!(generated + model.meta.init_generated, 146148);
+    assert_eq!(generated + model.meta().init_generated, 146148);
     let mut tracer = Tracer::new(&model).unwrap();
     // a walk that ran to its depth ends at its last state, as a deadlocked one does
     let path = warpspec_trace::label(&mut tracer, deepest.unwrap(), Target::Deadlock)
@@ -175,8 +175,15 @@ fn a_replay_spans_dispatches_as_the_run_walks() {
 /// Init's buffer
 #[test]
 fn no_initial_state_walks_nothing() {
-    let mut model = lowered("trace_diehard");
-    model.meta.init.clear();
+    let mut raw = warpspec_gen::fixtures::width(1).into_module();
+    raw.meta.init.clear();
+    raw.meta.init_generated = 0;
+    raw.meta.init_at.clear();
+    let verified = warpspec_lir::verify(raw).expect("verified");
+    let runnable = warpspec_lir::lower_module(verified, "empty_init", warpspec_lir::Dialect::Msl)
+        .expect("Metal lower")
+        .into_runnable();
+    let model = Model::from_runnable(&runnable).expect("sealed Metal model");
     let sim = Simulator::new(&model).unwrap();
     let o = opts(&model, 10, 5, 1);
     let Err(run) = sim.run(&o) else {

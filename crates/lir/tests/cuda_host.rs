@@ -68,7 +68,7 @@ fn cuda_tu(code: &str, meta: &ModelMeta) -> String {
 fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta) {
     // the walks check the states the CONSTRAINT prunes, as the CPU's do
     let low = gpu(name, d).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let meta = low.meta;
+    let meta = low.meta().clone();
     let words = meta.words as u64;
     let init: Vec<String> = meta.init.iter().map(|w| format!("{w}ull")).collect();
     let pruned = meta
@@ -81,7 +81,7 @@ fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String
             format!(
                 "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n#include \"{sim}\"\n",
                 prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
-                code = low.code,
+                code = low.code(),
                 sim = root().join("crates/cuda/cu/sim.cuh").display(),
             ),
             "sim.h",
@@ -94,7 +94,7 @@ fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String
                 .find("/// The generator of behavior `id`")
                 .expect("ws_sim_begin in sim.metal");
             (
-                format!("{}{}\n", msl_head(&low.code, &meta), &sim[..cut]),
+                format!("{}{}\n", msl_head(low.code(), &meta), &sim[..cut]),
                 "msl_sim.h",
             )
         }
@@ -174,9 +174,9 @@ fn build_run(tag: &str, tu: &str, flags: &[&str]) -> Result<String, String> {
 /// The `d` lowering of model/gen/`name` the CUDA and MSL host builds compare: with the checks
 /// on pruned states where both dialects keep them, else (Metal's liveness pass refuses them)
 /// without, so both search the same way
-fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered, String> {
+fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered<warpspec_lir::Probe>, String> {
     let low = if gpu(name, Dialect::Msl).is_ok() {
-        gpu(name, d)
+        gpu(name, d).map(Into::into)
     } else {
         gpu_probe(name, d)
     };
@@ -186,7 +186,11 @@ fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered, String> {
 /// The CUDA host build's search of model/gen/`name`
 fn cuda_search(name: &str) -> Result<String, String> {
     let low = lowering(name, Dialect::Cuda)?;
-    build_run(&format!("{name}.cuda"), &cuda_tu(&low.code, &low.meta), &[])
+    build_run(
+        &format!("{name}.cuda"),
+        &cuda_tu(low.code(), low.meta()),
+        &[],
+    )
 }
 
 /// The MSL host build's search of model/gen/`name`
@@ -195,7 +199,7 @@ fn msl_search(name: &str) -> Result<String, String> {
     // MSL's char is signed, which AArch64 Linux's C++ char is not
     build_run(
         &format!("{name}.msl"),
-        &msl_tu(&low.code, &low.meta),
+        &msl_tu(low.code(), low.meta()),
         &["-fsigned-char"],
     )
 }
@@ -258,7 +262,7 @@ fn cuda_stops_where_tlc_does_on_the_host() {
     let low = gpu("trace_values", Dialect::Cuda).unwrap();
     // invariants_hold numbers the cfg's invariants from 1
     let code = 1 + low
-        .meta
+        .meta()
         .invariant_names
         .iter()
         .position(|n| n == "Inv")
@@ -278,10 +282,10 @@ fn pruned_states_fail_their_checks_on_the_host() {
     for dialect in [Dialect::Cuda, Dialect::Msl] {
         let search = |name: &str| {
             let low = gpu(name, dialect).unwrap_or_else(|b| panic!("{b}"));
-            assert!(low.meta.pruned.codes().is_some(), "{name}");
+            assert!(low.meta().pruned.codes().is_some(), "{name}");
             let (tu, flags): (String, &[&str]) = match dialect {
-                Dialect::Cuda => (cuda_tu(&low.code, &low.meta), &[]),
-                Dialect::Msl => (msl_tu(&low.code, &low.meta), &["-fsigned-char"]),
+                Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
+                Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
             };
             build_run(&format!("{name}.{dialect:?}.pruned"), &tu, flags)
                 .unwrap_or_else(|e| panic!("{e}"))
@@ -299,7 +303,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
         );
         // the same models with those checks left out pass
         let low = gpu_probe("trace_pruned", dialect).expect("lowers");
-        assert!(!low.code.contains("sink.pruned"), "{dialect:?}");
+        assert!(!low.code().contains("sink.pruned"), "{dialect:?}");
     }
 }
 

@@ -247,9 +247,9 @@ impl Simulator {
         }
         let t = Instant::now();
         let model: &Model = kernels.model();
-        warpspec_gpu::checks_pruned(&model.meta)?;
+        warpspec_gpu::checks_pruned(model.meta())?;
         model
-            .meta
+            .meta()
             .refuse_under_view(ViewMode::Simulate)
             .map_err(|why| SearchError::Stopped(why.into()))?;
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
@@ -276,8 +276,9 @@ impl Simulator {
             f("ws_sim_replay")?,
             f("ws_sim_init")?,
         );
-        let mut init = dev.alloc(model.meta.init.len().max(1)).map_err(drv_err)?;
-        init.upload(&model.meta.init).map_err(drv_err)?;
+        let meta = model.meta();
+        let mut init = dev.alloc(meta.init.len().max(1)).map_err(drv_err)?;
+        init.upload(&meta.init).map_err(drv_err)?;
         Ok(Self {
             dev,
             start,
@@ -285,8 +286,8 @@ impl Simulator {
             replay,
             init_codes,
             init,
-            n_init: model.meta.init_states() as u64,
-            words: model.meta.words,
+            n_init: meta.init_states() as u64,
+            words: meta.words,
             setup_s: t.elapsed().as_secs_f64(),
         })
     }

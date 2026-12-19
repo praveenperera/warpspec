@@ -1916,8 +1916,7 @@ fn nested_range_step_matches_the_interpreter() {
     let m = model("live_range");
     for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
         let gpu = warpspec_lir::lower_module(m.clone(), "live_range", dialect).unwrap();
-        assert_eq!(gpu.live_off, None);
-        assert!(gpu.meta.liveness.is_some());
+        assert!(gpu.meta().liveness.is_some());
     }
     let interp = Interp::new(&m).unwrap();
     let p = crate::live::module(&m, Target::new(89).unwrap()).unwrap();
@@ -2030,7 +2029,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         let m = model(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {
             let low = lower_module(m.clone(), name, dialect).unwrap();
-            assert!(!low.code.is_empty());
+            assert!(!low.code().is_empty());
         }
         let it = Interp::new(&m).unwrap();
         let levels = interp_search(&m, &it, 16, false);

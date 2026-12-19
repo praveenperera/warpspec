@@ -678,7 +678,7 @@ impl BfsDevice for MetalBfs<'_> {
 
 /// Compiles `model` and searches its state space
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    checks_pruned(&model.meta)?;
+    checks_pruned(model.meta())?;
     let range = MIN_SLOTS_LOG2..=MAX_SLOTS_LOG2;
     if !range.contains(&opts.slots_log2) || !range.contains(&opts.max_slots_log2) {
         bail!(
@@ -703,7 +703,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 
     let gpu = Gpu::new()?;
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.source(), model.pipeline_cache.as_ref())?;
+    let lib = gpu.compile_cached(&model.source(), model.pipeline_cache())?;
     let seed = gpu.kernel(&lib, "ws_seed")?;
     let seed_ordered = gpu.kernel(&lib, "ws_seed_ordered")?;
     let expand = gpu.kernel(&lib, "ws_expand")?;
@@ -719,7 +719,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     // a dense bitmap is a fixed table of 2^k slots, 2^(k+6) bits, which no state the model
     // reaches fills; the table's smallest size may hold more bits than the model's keys
     let dense =
-        warpspec_gpu::dense::plain_key(&model.meta, opts.dense, 8u64 << opts.max_slots_log2);
+        warpspec_gpu::dense::plain_key(model.meta(), opts.dense, 8u64 << opts.max_slots_log2);
     let (slots_log2, max_slots_log2) = match dense {
         Some(key) => {
             let k = key.bits().saturating_sub(6).max(MIN_SLOTS_LOG2);
@@ -739,10 +739,10 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         step,
         zero,
         rehash,
-        words: model.meta.words,
+        words: model.meta().words,
         group,
         group_u32,
-        deadlock: model.meta.check_deadlock,
+        deadlock: model.meta().check_deadlock,
         dense: dense.is_some(),
     };
     let cfg = PlainConfig {
@@ -761,7 +761,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         log2_grows: true,
         log_post_level: true,
     };
-    let out = run_plain(&dev, &model.meta, &cfg, t_setup)?;
+    let out = run_plain(&dev, model.meta(), &cfg, t_setup)?;
 
     Ok(Outcome {
         totals: out.totals,
@@ -810,8 +810,8 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
 ";
 
     fn stepper() -> Model {
-        Model {
-            meta: ModelMeta {
+        Model::raw_for_test(
+            ModelMeta {
                 dropped_checks: false,
                 name: "stepper".into(),
                 words: 1,
@@ -834,10 +834,8 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 dense_key_bits: 0,
                 int_bits: 64,
             },
-            msl: STEPPER.to_string(),
-            defines: Vec::new(),
-            pipeline_cache: None,
-        }
+            STEPPER.to_string(),
+        )
     }
 
     fn expand_after(gpu: &Gpu, lib: &crate::runtime::Library, err: u32) -> (Stats, u32, usize) {
@@ -896,7 +894,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     #[test]
     fn a_model_that_left_out_a_check_never_reaches_the_search() {
         let mut m = stepper();
-        m.meta.dropped_checks = true;
+        m.meta_mut_for_test().dropped_checks = true;
         let Err(err) = run(&m, &Options::fixed(MIN_SLOTS_LOG2, 64)) else {
             panic!("a verdict search of a probe's model");
         };
@@ -909,9 +907,9 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     #[test]
     fn a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness() {
         let mut dropped = stepper();
-        dropped.meta.dropped_checks = true;
+        dropped.meta_mut_for_test().dropped_checks = true;
         let mut skipped = stepper();
-        skipped.meta.pruned = warpspec_lir::meta::Pruned::Skipped;
+        skipped.meta_mut_for_test().pruned = warpspec_lir::meta::Pruned::Skipped;
         for (m, why) in [
             (
                 dropped,

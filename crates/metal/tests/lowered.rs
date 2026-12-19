@@ -54,6 +54,7 @@ fn every_model_lowers_and_compiles() {
         // without those checks, which is the MSL it would otherwise run
         let module = model::source::compile(name);
         let res = warpspec_lir::lower_module(module.clone(), name, Dialect::Msl)
+            .map(Into::into)
             .or_else(|b| match b.kind {
                 Kind::PrunedChecks => warpspec_lir::lower_module_skipping_pruned_checks(
                     module.into(),
@@ -64,15 +65,12 @@ fn every_model_lowers_and_compiles() {
             })
             .map_err(|b| b.to_string())
             .and_then(|low| {
-                let m = Model {
-                    meta: low.meta,
-                    msl: low.code,
-                    defines: Vec::new(),
-                    pipeline_cache: None,
-                };
-                gpu.compile(&m.source())
-                    .map(|_| ())
-                    .map_err(|e| format!("{e}"))
+                let src = warpspec_metal::format_program_source(
+                    low.meta().words,
+                    low.code(),
+                    warpspec_metal::KERNELS,
+                );
+                gpu.compile(&src).map(|_| ()).map_err(|e| format!("{e}"))
             });
         if let Err(e) = res {
             failed.push(format!("{name}: {e}"));
@@ -169,13 +167,8 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
                 Err(b) if matches!(b.kind, Kind::PrunedChecks) => continue,
                 Err(b) => panic!("{name}: {b}"),
             };
-        let model = Model {
-            meta: low.meta,
-            msl: low.code,
-            defines: Vec::new(),
-            pipeline_cache: None,
-        };
-        let m = &model.meta;
+        let model = Model::from_runnable(&low.into_runnable()).unwrap();
+        let m = model.meta();
         if !(1..=28).contains(&m.dense_key_bits) || m.words != 1 || m.live() {
             continue;
         }
@@ -218,7 +211,7 @@ fn gpu_trace(model: &Model, target: Target, run: usize) -> warpspec_trace::Path 
 /// The invariant code of `name` in `model`
 fn code_of(model: &Model, name: &str) -> u32 {
     1 + model
-        .meta
+        .meta()
         .invariant_names
         .iter()
         .position(|n| n == name)
@@ -247,13 +240,13 @@ fn gpu_traces_have_tlc_lengths() {
         assert_eq!(path.states.len(), len, "{name}");
         assert_eq!(path.slots.len(), len - 1, "{name}");
         assert!(
-            path.states.iter().all(|s| s.len() == model.meta.words),
+            path.states.iter().all(|s| s.len() == model.meta().words),
             "{name}"
         );
         // the first state is an initial one
-        let w = model.meta.words;
+        let w = model.meta().words;
         assert!(
-            model.meta.init.chunks(w).any(|s| s == path.states[0]),
+            model.meta().init.chunks(w).any(|s| s == path.states[0]),
             "{name}"
         );
         for run in [1, 3] {
@@ -286,7 +279,7 @@ fn gpu_trace_takes_tlc_actions() {
 #[test]
 fn init_error_stops_after_inits_level_through_a_growth() {
     let model = lowered("view_init_grow");
-    assert!(model.meta.view && model.meta.view_init_error);
+    assert!(model.meta().view && model.meta().view_init_error);
     // 2^18 slots at a load of 1e-4 grow past 26 states, so Init's 41 pause the step to grow
     for (slots_log2, max, grow_load) in [(18, 20, 1e-4), (18, 18, 0.5)] {
         let opts = Options {
@@ -306,7 +299,7 @@ fn init_error_stops_after_inits_level_through_a_growth() {
             "2^{slots_log2} slots"
         );
         assert_eq!(
-            model.meta.init_totals(&out.stop.expect("a stop")),
+            model.meta().init_totals(&out.stop.expect("a stop")),
             Some(cut),
             "2^{slots_log2} slots"
         );
@@ -317,7 +310,7 @@ fn init_error_stops_after_inits_level_through_a_growth() {
             "2^{slots_log2} slots"
         );
         assert_eq!(
-            model.meta.stop_message(&out.stop.expect("a stop")),
+            model.meta().stop_message(&out.stop.expect("a stop")),
             "checker error: error evaluating the cfg's VIEW on an initial state"
         );
     }
@@ -330,23 +323,20 @@ fn init_error_stops_after_inits_level_through_a_growth() {
 fn nested_expression_blocks_compile_and_run_on_metal() {
     #[path = "support/nested.rs"]
     mod nested;
-    let (m, meta) = nested::nested_blocks(6)
+    let (m, _) = nested::nested_blocks(6)
         .finish_with_meta("nested_blocks_metal")
         .unwrap();
-    let m = warpspec_lir::GpuModule::try_from(m).expect("a GPU module");
-    let msl = warpspec_lir::emit(&m, Dialect::Msl).expect("emit MSL");
+    let runnable = warpspec_lir::lower_module(m, "nested_blocks_metal", Dialect::Msl)
+        .expect("lower MSL")
+        .into_runnable();
+    let msl = runnable.code();
     assert!(!msl.contains("[&]"), "MSL must not contain lambdas:\n{msl}");
     assert!(
         !msl.contains("({"),
         "MSL must not contain GNU statement expressions:\n{msl}"
     );
 
-    let model = Model {
-        meta,
-        msl,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    };
+    let model = Model::from_runnable(&runnable).expect("sealed Metal model");
     let out = bfs::run(&model, &Options::fixed(18, 64)).expect("Metal BFS runs");
     assert_eq!(out.stop, None);
     // States 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 (7 distinct, 7 generated: 1 init + 6 steps, depth 7)

@@ -194,10 +194,10 @@ impl<'g> Metal<'g> {
         let group = [&seed, &expand, &expand_sym, &filter, &insert, &check]
             .iter()
             .fold(opts.group, |g, k| g.min(k.max_threads()));
-        let words = model.meta.words;
+        let words = model.meta().words;
         let g = cset::Geo::new(opts.buckets);
         let cands_fp = usize::try_from(opts.cands)? * 8;
-        let sym = if model.meta.symmetry {
+        let sym = if model.meta().symmetry {
             Some(MetalCompactSym {
                 cand_key: gpu.buffer(cands_fp, "symmetry candidate keys")?,
                 init_code: gpu
@@ -247,8 +247,8 @@ impl<'g> Metal<'g> {
             chunk: opts.chunk,
             cands: opts.cands,
             group,
-            ordered: model.meta.symmetry,
-            deadlock: model.meta.check_deadlock,
+            ordered: model.meta().symmetry,
+            deadlock: model.meta().check_deadlock,
             threads,
             gpu_s: 0.0,
             sym,
@@ -683,9 +683,9 @@ impl SpillDevice for Metal<'_> {
 
 /// Compiles `model` with the compact kernels and searches it
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    checks_pruned(&model.meta)?;
+    checks_pruned(model.meta())?;
     model
-        .meta
+        .meta()
         .refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre!(why))?;
     if !(cset::MIN_NB..=1 << 32).contains(&opts.buckets) {
@@ -709,7 +709,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             opts.cands
         );
     }
-    let words = model.meta.words;
+    let words = model.meta().words;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let avail = crate::memory::available();
     let spill = match &opts.spill {
@@ -732,7 +732,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 
     let gpu = Gpu::new()?;
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.compact_source(), model.pipeline_cache.as_ref())?;
+    let lib = gpu.compile_cached(&model.compact_source(), model.pipeline_cache())?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let t_setup = Instant::now();
     let eng = Metal::new(&gpu, &lib, model, opts, threads)?;
@@ -743,7 +743,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let mut adapter = SpillAdapter::new(eng);
     let start = Instant::now();
     let (totals, spill_report, per_level, stop) = match &spill {
-        Some(cfg) => match run_spill(&mut adapter, &model.meta, cfg, threads, opts.levels)? {
+        Some(cfg) => match run_spill(&mut adapter, model.meta(), cfg, threads, opts.levels)? {
             SpillOutcome::Done { totals, mut spill } => {
                 let levels = spill
                     .as_object_mut()
@@ -755,7 +755,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             SpillOutcome::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
             SpillOutcome::SpanLimit(limit) => return Err(limit.into()),
         },
-        None => match run_host_compact(&mut adapter, &model.meta, threads, opts.levels)? {
+        None => match run_host_compact(&mut adapter, model.meta(), threads, opts.levels)? {
             HostCompactOutcome::Done { totals, levels } => (totals, None, levels, None),
             HostCompactOutcome::Stopped { stop } => {
                 (Totals::default(), None, Vec::new(), Some(stop))
@@ -789,8 +789,8 @@ mod tests {
     use crate::{GOLDEN_EWD998, ModelMeta};
 
     fn model() -> Model {
-        Model {
-            meta: ModelMeta {
+        Model::raw_for_test(
+            ModelMeta {
                 dropped_checks: false,
                 name: "golden".into(),
                 words: 1,
@@ -813,10 +813,8 @@ mod tests {
                 dense_key_bits: 0,
                 int_bits: 64,
             },
-            msl: GOLDEN_EWD998.to_string(),
-            defines: vec![("EWD_N".into(), "3".into())],
-            pipeline_cache: None,
-        }
+            GOLDEN_EWD998.to_string(),
+        )
     }
 
     #[test]
@@ -833,7 +831,7 @@ mod tests {
     #[test]
     fn a_model_that_left_out_a_check_never_reaches_the_compact_search() {
         let mut m = model();
-        m.meta.dropped_checks = true;
+        m.meta_mut_for_test().dropped_checks = true;
         let opts = Options {
             buckets: 1000,
             level_slots_log2: MIN_SLOTS_LOG2,

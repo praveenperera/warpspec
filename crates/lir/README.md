@@ -19,9 +19,20 @@ that calls a host or arena function only the CPU provides. The MSL, CUDA C++
 and PTX emitters take only that type.
 
 Use `lower_cpu_module` to check CPU eligibility and `lower_module` to emit GPU
-code with its metadata. Both take a `VerifiedModule`. Use
+code with its metadata as a sealed `Lowered<VerdictReady>` whose fields are
+private so code and host tables cannot be swapped, then call `into_runnable` to
+produce a `RunnableGpu` for backend constructors (`warpspec_cuda::Model::from_runnable`,
+`warpspec_metal::Model::from_runnable`), which keep the sealed artifact intact
+through compilation and direct PTX emission (`compile_direct`, `compile_direct_program`,
+`live::compile_direct_live`). Both take a `VerifiedModule`. Models
+whose required liveness pass is unsupported (`Liveness::Unsupported`) or
+incompatible with GPU liveness (`SYMMETRY` with a lowered liveness pass, or
+checked pruned states with a lowered liveness pass on verdict runs) are refused
+outright rather than falling back to safety-only checking. Use
 `lower_module_skipping_pruned_checks` with a `ProbeModule` only for a probe
-that gives no verdict (including probes that omit pruned-state or active checks).
+(`Lowered<Probe>`) that gives no verdict and may omit pruned-state checks while
+still keeping every active `INVARIANT` and `PROPERTY` check and refusing
+unsupported or `SYMMETRY`-paired liveness passes.
 
 `wire` serializes the module, including liveness tables, arena seeds and trace
 decoders, without the trace walks. A reader rejects an incompatible IR version

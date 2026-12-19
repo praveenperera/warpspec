@@ -2,60 +2,11 @@
 //! TLC gives for EWD998_N3_safety.cfg: exact distinct, generated and depth
 #![cfg(target_os = "macos")]
 
+use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options};
-use warpspec_metal::{GOLDEN_EWD998, Model, ModelMeta};
-
-/// Init's states of host/src/shared/ewd998.rs for `n` nodes: every active and color map and token
-/// position, counters 0 and a black token with q = 0
-fn ewd998_init(n: u32) -> Vec<u64> {
-    let put = |s: u64, off: u32, width: u32, v: u64| {
-        let m = ((1u64 << width) - 1) << off;
-        (s & !m) | ((v << off) & m)
-    };
-    let mask = (1u64 << n) - 1;
-    (0..(1u64 << n) * (1u64 << n) * u64::from(n))
-        .map(|k| {
-            let mut s = (k & mask) | (((k >> n) & mask) << 5);
-            for i in 0..n {
-                s = put(s, 10 + 5 * i, 5, 16);
-            }
-            s = put(s, 50, 3, k >> (2 * n));
-            s = put(s, 53, 7, 64);
-            put(s, 60, 1, 1)
-        })
-        .collect()
-}
 
 fn golden(n: u32) -> Model {
-    let init = ewd998_init(n);
-    Model {
-        meta: ModelMeta {
-            dropped_checks: false,
-            name: format!("golden_ewd998_n{n}"),
-            words: 1,
-            init_generated: init.len() as u64,
-            init,
-            check_deadlock: false,
-            invariant_names: vec!["Inv".into()],
-            inv_eval_error: 1 << 30,
-            inv_overflow: 1 << 29,
-            liveness: None,
-            runtime: None,
-            invariant_failed: false,
-            pruned: Default::default(),
-            init_at: Vec::new(),
-            tlc_action_ids: Vec::new(),
-            symmetry: false,
-            view: false,
-            view_init_error: false,
-            inv_one_code: false,
-            dense_key_bits: 0,
-            int_bits: 64,
-        },
-        msl: GOLDEN_EWD998.to_string(),
-        defines: vec![("EWD_N".into(), n.to_string())],
-        pipeline_cache: None,
-    }
+    Model::golden_ewd998(n).expect("valid golden_ewd998 node count")
 }
 
 #[test]

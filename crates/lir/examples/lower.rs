@@ -50,8 +50,8 @@ fn main() {
         };
         match warpspec_lir::lower_module(warpspec_lir::wire::read_gpu(path).unwrap(), &stem, d) {
             Ok(low) => {
-                std::fs::write(out.join(format!("{stem}.{ext}")), low.code).expect("write");
-                let meta = serde_json::to_string(&low.meta).expect("metadata as JSON");
+                std::fs::write(out.join(format!("{stem}.{ext}")), low.code()).expect("write");
+                let meta = serde_json::to_string(low.meta()).expect("metadata as JSON");
                 std::fs::write(out.join(format!("{stem}.json")), meta).expect("write");
                 ok += 1;
             }

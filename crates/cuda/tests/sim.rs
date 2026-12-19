@@ -49,18 +49,15 @@ fn compile_file(name: &str, spec: &std::path::Path, cfg: &std::path::Path) -> Mo
                 Ok(p) => p,
                 Err(e) => return Ok(Err(format!("{name}: compile: {e:?}"))),
             };
-            let low = match warpspec_lir::lower_module(
+            let runnable = match warpspec_lir::lower_module(
                 package.lir().expect("verdict module").clone(),
                 name,
                 Dialect::Cuda,
             ) {
-                Ok(l) => l,
+                Ok(l) => l.into_runnable(),
                 Err(e) => return Ok(Err(format!("{name}: lower: {e}"))),
             };
-            Ok(Ok(Model {
-                meta: low.meta,
-                cu: low.code,
-            }))
+            Ok(Model::from_runnable(&runnable).map_err(|e| format!("{name}: {e}")))
         },
     )
     .unwrap_or_else(|e| panic!("{name}: startup: {e:?}"));
@@ -150,7 +147,7 @@ fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
         traces,
         depth,
         seed,
-        deadlock: model.meta.check_deadlock,
+        deadlock: model.meta().check_deadlock,
         chunk: CHUNK,
     }
 }
@@ -166,7 +163,7 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     let failed = out.failed.expect("the jugs reach 4 gallons");
     assert_eq!((failed.id, failed.err), (141, ERR_INVARIANT));
     assert_eq!(out.totals.completed, 141);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 25537);
+    assert_eq!(out.totals.generated + model.meta().init_generated, 25537);
     for chunk in [7, 64, 141, 142] {
         let again = sim.run(&Options { chunk, ..o }).expect("the walks run");
         assert_eq!(
@@ -185,7 +182,7 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     };
     let out = sim.run(&opts(&model, 500, 100, 1)).unwrap();
     assert_eq!(out.failed, None);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 146148);
+    assert_eq!(out.totals.generated + model.meta().init_generated, 146148);
     assert_eq!(
         (out.totals.completed, out.totals.steps, out.totals.max_depth),
         (500, 23548, 100)
@@ -203,8 +200,15 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
 #[test]
 fn no_initial_state_walks_nothing() {
     let Some(nvrtc) = nvrtc() else { return };
-    let mut model = lowered("trace_diehard");
-    model.meta.init.clear();
+    let mut raw = warpspec_gen::fixtures::width(1).into_module();
+    raw.meta.init.clear();
+    raw.meta.init_generated = 0;
+    raw.meta.init_at.clear();
+    let verified = warpspec_lir::verify(raw).expect("verified");
+    let runnable = warpspec_lir::lower_module(verified, "empty_init", warpspec_lir::Dialect::Cuda)
+        .expect("CUDA lower")
+        .into_runnable();
+    let model = Model::from_runnable(&runnable).expect("sealed model");
     let Some((model, sim)) = simulator_of(&nvrtc, model) else {
         return;
     };

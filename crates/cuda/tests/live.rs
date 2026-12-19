@@ -157,18 +157,15 @@ fn source(name: &str) -> GpuModule<VerdictReady> {
 }
 
 fn lowered(name: &str, src: &GpuModule<VerdictReady>) -> Model {
-    let low = warpspec_lir::lower_module(src.clone().into_verified(), name, Dialect::Cuda)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-    assert_eq!(low.live_off, None, "{name}");
+    let runnable = warpspec_lir::lower_module(src.clone().into_verified(), name, Dialect::Cuda)
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+        .into_runnable();
     assert!(
-        matches!(low.meta.liveness, Some(Liveness::Lowered(_))),
+        matches!(runnable.meta().liveness, Some(Liveness::Lowered(_))),
         "{name}: {:?}",
-        low.meta.liveness
+        runnable.meta().liveness
     );
-    Model {
-        meta: low.meta,
-        cu: low.code,
-    }
+    Model::from_runnable(&runnable).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn state(s: &[u64]) -> Value {
@@ -258,12 +255,8 @@ fn safety(meta: &ModelMeta, src: &Module) -> (Totals, u64) {
     (tot, edges)
 }
 
-/// The safety search, then the liveness pass sized by it on `dev`, checking deadlock as the
-/// cfg says
-fn check_on<D: Device>(dev: &D, name: &str, model: &Model, src: &Module) -> live::Outcome {
-    check_on_with(dev, name, model, src, model.meta.check_deadlock)
-}
-
+/// The safety search, then the liveness pass sized by it on `dev`, checking deadlock as
+/// requested
 fn check_on_with<D: Device>(
     dev: &D,
     name: &str,
@@ -271,7 +264,7 @@ fn check_on_with<D: Device>(
     src: &Module,
     deadlock: bool,
 ) -> live::Outcome {
-    let (pre, edges) = safety(&model.meta, src);
+    let (pre, edges) = safety(model.meta(), src);
     let opts = Options {
         states: pre.distinct,
         edges,
@@ -302,7 +295,7 @@ fn check_with(name: &str, deadlock: Option<bool>) -> live::Outcome {
     let prog = Program::live(&m, Target::new(89).expect("sm_89"))
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let sim = Sim(RefCell::new(prog.machine()));
-    let deadlock = deadlock.unwrap_or(model.meta.check_deadlock);
+    let deadlock = deadlock.unwrap_or(model.meta().check_deadlock);
     check_on_with(&sim, name, &model, &src, deadlock)
 }
 
@@ -360,7 +353,7 @@ fn strong_fairness_prunes_the_cycle_weak_fairness_keeps() {
 fn deadlock_is_a_run_time_flag() {
     assert!(
         !lowered("live_eachdone", &source("live_eachdone"))
-            .meta
+            .meta()
             .check_deadlock
     );
     assert_eq!(
@@ -498,10 +491,21 @@ fn live_models_on_the_gpu() {
     ] {
         let src = source(name);
         let model = lowered(name, &src);
-        let k = live::compile_direct_live(&model, &src, &arch, None)
+        let k = live::compile_direct_live(&model, &arch, None)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let gpu = live::Cuda::open(&k, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let out = check_on(&gpu, name, &model, &src);
+        let (pre, edges) = safety(model.meta(), &src);
+        let opts = Options {
+            states: pre.distinct,
+            edges,
+            deadlock: model.meta().check_deadlock,
+            device: 0,
+        };
+        let out = gpu.run(&opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if matches!(out.verdict, Verdict::Holds | Verdict::Temporal { .. }) {
+            assert_eq!(out.totals, pre, "{name}");
+            assert_eq!(out.steps, edges, "{name}");
+        }
         match want {
             Some(p) => assert_eq!(violated(&out).0, p, "{name}"),
             None => assert_eq!(out.verdict, Verdict::Holds, "{name}"),
@@ -519,61 +523,46 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
     let model = lowered(name, &src);
     let dir = tempfile::tempdir().expect("a cache directory");
     let cache = warpspec_cuda::CacheDir::root(dir.path());
-    let fresh = live::compile_direct_live(&model, &src, "sm_89", Some(&cache))
-        .expect("the liveness kernels");
-    assert!(!fresh.cached);
+    let fresh =
+        live::compile_direct_live(&model, "sm_89", Some(&cache)).expect("the liveness kernels");
+    assert!(!fresh.cached());
     assert!(
         fresh
-            .ptx
-            .starts_with(&format!("// warpspec liveness tables {}\n", fresh.key)),
+            .ptx()
+            .starts_with(&format!("// warpspec liveness tables {}\n", fresh.key())),
         "{}",
-        &fresh.ptx[..80]
+        &fresh.ptx()[..80]
     );
-    let hit = live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("a hit");
-    assert!(hit.cached);
-    assert_eq!(
-        (hit.key.as_str(), hit.ptx.as_str()),
-        (fresh.key.as_str(), fresh.ptx.as_str())
-    );
+    let hit = live::compile_direct_live(&model, "sm_89", Some(&cache)).expect("a hit");
+    assert!(hit.cached());
+    assert_eq!((hit.key(), hit.ptx()), (fresh.key(), fresh.ptx()));
 
     // warpspec's own PTX under the key without the tables' line is written again
-    let file = dir.path().join(format!("{}.ptx", fresh.key));
+    let file = dir.path().join(format!("{}.ptx", fresh.key()));
     let stamped = std::fs::read_to_string(&file).expect("the entry");
     assert_eq!(
         stamped,
-        format!("{}{}", warpspec_cuda::compile::PTX_CACHE_HEADER, fresh.ptx)
+        format!(
+            "{}{}",
+            warpspec_cuda::compile::PTX_CACHE_HEADER,
+            fresh.ptx()
+        )
     );
-    let body = fresh.ptx.split_once('\n').expect("the header line").1;
+    let body = fresh.ptx().split_once('\n').expect("the header line").1;
     let untabled = format!("{}{body}", warpspec_cuda::compile::PTX_CACHE_HEADER);
     std::fs::write(&file, &untabled).expect("overwrite the entry");
-    let rewritten =
-        live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("a rewrite");
-    assert!(!rewritten.cached && rewritten.cache_written);
-    assert_eq!(rewritten.ptx, fresh.ptx);
+    let rewritten = live::compile_direct_live(&model, "sm_89", Some(&cache)).expect("a rewrite");
+    assert!(!rewritten.cached() && rewritten.cache_written());
+    assert_eq!(rewritten.ptx(), fresh.ptx());
     assert_eq!(std::fs::read_to_string(&file).expect("the entry"), stamped);
 
     // PTX without warpspec's cache header, as another tool may leave, is never read or
     // replaced: the kernels compile in memory and the file stays
     std::fs::write(&file, body).expect("plant foreign PTX");
-    let foreign =
-        live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("the kernels");
-    assert!(!foreign.cached && !foreign.cache_written);
-    assert_eq!(foreign.ptx, fresh.ptx);
+    let foreign = live::compile_direct_live(&model, "sm_89", Some(&cache)).expect("the kernels");
+    assert!(!foreign.cached() && !foreign.cache_written());
+    assert_eq!(foreign.ptx(), fresh.ptx());
     assert_eq!(std::fs::read_to_string(&file).expect("the entry"), body);
-
-    // other tables are another key, and the IR does not have them
-    let mut other = model.clone();
-    let Some(Liveness::Lowered(t)) = &mut other.meta.liveness else {
-        unreachable!("lowered above")
-    };
-    t.fair.clear();
-    let err = live::compile_direct_live(&other, &src, "sm_89", Some(&cache))
-        .expect_err("tables the IR does not have");
-    assert!(
-        err.to_string()
-            .contains("not the ones in the model's metadata"),
-        "{err}"
-    );
 }
 
 /// The driver reads one argument per parameter a kernel declares, so the counts the CUDA
@@ -583,16 +572,16 @@ fn launch_parameter_counts_are_the_kernels() {
     for name in ["live_weak", "live_eachdone", "live_review_mixed"] {
         let src = source(name);
         let model = lowered(name, &src);
-        let k = live::compile_direct_live(&model, &src, "sm_89", None).expect("the kernels");
+        let k = live::compile_direct_live(&model, "sm_89", None).expect("the kernels");
         let want = live::kernel_params(model.live_meta().expect("tables"));
         assert!(want.len() > 3, "{name}");
         for (kernel, params) in want {
             let decl = format!(".entry {kernel}(");
             let at = k
-                .ptx
+                .ptx()
                 .find(&decl)
                 .unwrap_or_else(|| panic!("{name}: no {kernel}"));
-            let list = &k.ptx[at + decl.len()..];
+            let list = &k.ptx()[at + decl.len()..];
             let list = &list[..list.find(')').expect("the parameter list")];
             assert_eq!(list.matches(".param").count(), params, "{name} {kernel}");
         }
@@ -672,9 +661,9 @@ fn init_order_and_initial_properties_match_tlc() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let sim = Sim(RefCell::new(prog.machine()));
         let opts = Options {
-            states: model.meta.init_states().max(4) as u64,
+            states: model.meta().init_states().max(4) as u64,
             edges: 16,
-            deadlock: model.meta.check_deadlock,
+            deadlock: model.meta().check_deadlock,
             device: 0,
         };
         live::run(&sim, &model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"))

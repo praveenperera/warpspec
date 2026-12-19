@@ -191,7 +191,7 @@ impl Tracer {
         }
         let t = Instant::now();
         let model: &Model = kernels.model();
-        warpspec_gpu::checks_pruned(&model.meta)?;
+        warpspec_gpu::checks_pruned(model.meta())?;
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
         let dev = drv
             .device(device)
@@ -217,7 +217,7 @@ impl Tracer {
             eval: f("ws_tr_eval")?,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, &model.meta, max_run)?,
+            inner: SharedTracer::new(dev, model.meta(), max_run)?,
             setup_s: t.elapsed().as_secs_f64(),
         })
     }

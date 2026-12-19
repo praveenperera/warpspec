@@ -49,14 +49,98 @@ pub enum Program {
     Simulate,
 }
 
-/// A model ready to compile: its metadata and its CUDA C++
+/// Wrap CUDA C++ model source with its word-count macros, prelude, and kernel definitions for
+/// raw NVRTC compilation checks outside verdict execution
+pub fn format_program_source(words: usize, symmetry: bool, cu: &str, program: Program) -> String {
+    let kernels = match program {
+        Program::Search => KERNELS,
+        Program::Simulate => SIM_KERNELS,
+    };
+    format!(
+        "#define WS_W {words}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{cu}\n{kernels}",
+        u8::from(symmetry),
+    )
+}
+
+#[derive(Clone, Debug)]
+enum ModelInner {
+    Runnable(Box<warpspec_lir::RunnableGpu>),
+    #[cfg(test)]
+    Raw {
+        meta: Box<ModelMeta>,
+        cu: String,
+    },
+}
+
+/// A verdict-ready CUDA model sealed from a verified [`warpspec_lir::RunnableGpu`]. Code,
+/// host metadata, and verified LIR remain bound together and read-only.
+///
+/// ```compile_fail
+/// use warpspec_cuda::{Model, ModelMeta};
+/// fn forge(meta: ModelMeta, cu: String) -> Model {
+///     Model { meta, cu }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use warpspec_cuda::Model;
+/// fn mutate(mut model: Model, probe: String) {
+///     model.cu = probe;
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Model {
-    pub meta: ModelMeta,
-    pub cu: String,
+    inner: ModelInner,
 }
 
 impl Model {
+    /// Build a CUDA model from a sealed verdict-ready GPU artifact, refusing any other dialect
+    pub fn from_runnable(
+        gpu: &warpspec_lir::RunnableGpu,
+    ) -> Result<Self, warpspec_lir::DialectMismatch> {
+        gpu.require_dialect(warpspec_lir::Dialect::Cuda)?;
+        Ok(Self {
+            inner: ModelInner::Runnable(Box::new(gpu.clone())),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_for_test(meta: ModelMeta, cu: String) -> Self {
+        Self {
+            inner: ModelInner::Raw {
+                meta: Box::new(meta),
+                cu,
+            },
+        }
+    }
+
+    /// Host tables bound to this sealed model
+    pub fn meta(&self) -> &ModelMeta {
+        match &self.inner {
+            ModelInner::Runnable(gpu) => gpu.meta(),
+            #[cfg(test)]
+            ModelInner::Raw { meta, .. } => meta,
+        }
+    }
+
+    /// CUDA C++ source bound to this sealed model
+    pub fn cu(&self) -> &str {
+        match &self.inner {
+            ModelInner::Runnable(gpu) => gpu.code(),
+            #[cfg(test)]
+            ModelInner::Raw { cu, .. } => cu,
+        }
+    }
+
+    /// Verified GPU LIR module bound to this sealed model
+    pub(crate) fn module(&self) -> Option<&warpspec_lir::GpuModule<warpspec_lir::VerdictReady>> {
+        match &self.inner {
+            ModelInner::Runnable(gpu) => Some(gpu.module()),
+            #[cfg(test)]
+            ModelInner::Raw { .. } => None,
+        }
+    }
+
     /// The whole program NVRTC compiles: the word count and seed order, prelude, model and
     /// kernels. Under SYMMETRY the seed kernel inserts Init's states in order (`ws_seed` on one
     /// thread), as TLC keeps the first state Init lists for an orbit
@@ -66,21 +150,13 @@ impl Model {
 
     /// The whole program for `program`'s kernels
     pub fn program_source(&self, program: Program) -> String {
-        let kernels = match program {
-            Program::Search => KERNELS,
-            Program::Simulate => SIM_KERNELS,
-        };
-        format!(
-            "#define WS_W {}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{}\n{kernels}",
-            self.meta.words,
-            u8::from(self.meta.symmetry),
-            self.cu
-        )
+        let meta = self.meta();
+        format_program_source(meta.words, meta.symmetry, self.cu(), program)
     }
 
     /// The tables of the liveness pass the PROPERTIES need, when its atoms lowered
     pub fn live_meta(&self) -> Option<&warpspec_lir::meta::LiveMeta> {
-        match &self.meta.liveness {
+        match &self.meta().liveness {
             Some(warpspec_lir::meta::Liveness::Lowered(m)) => Some(m),
             _ => None,
         }

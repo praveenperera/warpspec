@@ -52,7 +52,7 @@ fn main() {
             "model": name, "distinct": t.distinct, "generated": t.gen_all, "depth": t.depth,
             "stop": out.stop.map(|s| s.err), "search_s": out.seconds, "gpu_s": out.gpu_s,
             "setup_s": out.setup_s, "compile_s": out.compile_s, "buckets": opts.buckets,
-            "compact_bytes": out.geo.bytes(), "device_bytes": opts.device_bytes(model.meta.words),
+            "compact_bytes": out.geo.bytes(), "device_bytes": opts.device_bytes(model.meta().words),
             "cands": opts.cands, "chunk": opts.chunk, "level_slots_log2": opts.level_slots_log2,
             "peak_rss": peak_rss(), "spill": out.spill, "levels": out.per_level,
         })

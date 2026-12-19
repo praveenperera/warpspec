@@ -10,7 +10,7 @@ use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
-use warpspec_cuda::{Model, ModelMeta, Program};
+use warpspec_cuda::{Model, Program};
 use warpspec_lir::Dialect;
 
 /// Two counters that each step up to 3, the shape of the generator's CUDA output
@@ -94,33 +94,8 @@ fn targets(nvrtc: &Nvrtc) -> (String, String) {
     (format!("sm_{cap}"), format!("compute_{cap}"))
 }
 
-fn toy() -> Model {
-    Model {
-        meta: ModelMeta {
-            dropped_checks: false,
-            name: "toy".into(),
-            words: 2,
-            init: vec![0, 0],
-            init_generated: 1,
-            check_deadlock: true,
-            invariant_names: vec!["Bounded".into()],
-            inv_eval_error: 0,
-            inv_overflow: 0,
-            liveness: None,
-            runtime: None,
-            invariant_failed: false,
-            pruned: Default::default(),
-            init_at: Vec::new(),
-            tlc_action_ids: Vec::new(),
-            symmetry: false,
-            view: false,
-            view_init_error: false,
-            inv_one_code: false,
-            dense_key_bits: 0,
-            int_bits: 64,
-        },
-        cu: TOY.into(),
-    }
+fn toy_source(symmetry: bool, cu: &str) -> String {
+    warpspec_cuda::format_program_source(2, symmetry, cu, Program::Search)
 }
 
 fn assert_no_calls(ptx: &str) {
@@ -156,7 +131,7 @@ fn compiles_a_bare_kernel_to_ptx_and_cubin() {
 fn compiles_the_bfs_program_around_a_model() {
     let Some(nvrtc) = nvrtc() else { return };
     let (real, virt) = targets(&nvrtc);
-    let src = toy().source();
+    let src = toy_source(false, TOY);
 
     let compiled = nvrtc
         .compile(&src, "toy.cu", &options(&virt))
@@ -185,9 +160,7 @@ fn compiles_the_bfs_program_around_a_model() {
     }
 
     // With SYMMETRY enabled, NVRTC also compiles and inlines ws_expand_sym and ws_sym_commit.
-    let mut sym_model = toy();
-    sym_model.meta.symmetry = true;
-    let sym_src = sym_model.source();
+    let sym_src = toy_source(true, TOY);
     let sym_ptx = nvrtc
         .compile(&sym_src, "toy_sym.cu", &options(&virt))
         .unwrap_or_else(|e| panic!("NVRTC symmetry compile failed: {e}"))
@@ -268,13 +241,14 @@ fn compiles_a_generated_model_with_a_view() {
     let low = warpspec_lir::lower_module(view_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
     let plain_low =
         warpspec_lir::lower_module(plain_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
-    assert!(low.meta.view && !low.meta.view_init_error);
-    assert!(!plain_low.meta.view);
-    assert_ne!(low.code, plain_low.code, "VIEW reaches emitted CUDA code");
-    let model = Model {
-        meta: low.meta,
-        cu: low.code,
-    };
+    assert!(low.meta().view && !low.meta().view_init_error);
+    assert!(!plain_low.meta().view);
+    assert_ne!(
+        low.code(),
+        plain_low.code(),
+        "VIEW reaches emitted CUDA code"
+    );
+    let model = Model::from_runnable(&low.into_runnable()).unwrap();
     let src = model.source();
 
     let Some(nvrtc) = nvrtc() else { return };
@@ -300,9 +274,8 @@ fn compiles_a_generated_model_with_a_view() {
 fn reports_the_log_when_the_model_does_not_compile() {
     let Some(nvrtc) = nvrtc() else { return };
     let (_, virt) = targets(&nvrtc);
-    let mut model = toy();
-    model.cu = model.cu.replace("return n;", "return m;");
-    match nvrtc.compile(&model.source(), "broken.cu", &options(&virt)) {
+    let broken_cu = TOY.replace("return n;", "return m;");
+    match nvrtc.compile(&toy_source(false, &broken_cu), "broken.cu", &options(&virt)) {
         Err(NvrtcError::Compile { log }) => assert!(log.contains("\"m\""), "{log}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("a model using an undefined name compiled"),
@@ -319,7 +292,7 @@ fn compiles_a_64_bit_model_without_128_bit_integers() {
         .filter(|o| o != "--device-int128")
         .collect();
     let compiled = nvrtc
-        .compile(&toy().source(), "toy.cu", &opts)
+        .compile(&toy_source(false, TOY), "toy.cu", &opts)
         .unwrap_or_else(|e| panic!("{e}"));
     let ptx = compiled.ptx.expect("PTX");
     for k in KERNELS {
@@ -334,8 +307,7 @@ fn compiles_a_64_bit_model_without_128_bit_integers() {
 fn compiles_the_wide_and_narrow_integer_helpers() {
     let Some(nvrtc) = nvrtc() else { return };
     let (real, _) = targets(&nvrtc);
-    let mut model = toy();
-    model.cu = model.cu.replace(
+    let wide_cu = TOY.replace(
         "// what the trace kernels expand with: the same successors, each with the slot that built it
 template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
     ws_u32 n = 0;
@@ -376,9 +348,9 @@ WS_FN ws_u32 invariants_hold(const State& s) {
     return bits + (ws_u32)(ws_u16)p <= 1000 ? 0u : 1u;
 }",
     );
-    assert!(model.cu.contains("ws_u128 x"), "the toy's invariant moved");
+    assert!(wide_cu.contains("ws_u128 x"), "the toy's invariant moved");
     let compiled = nvrtc
-        .compile(&model.source(), "wide.cu", &options(&real))
+        .compile(&toy_source(false, &wide_cu), "wide.cu", &options(&real))
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(compiled.cubin.is_some());
 }
@@ -389,7 +361,11 @@ WS_FN ws_u32 invariants_hold(const State& s) {
 fn refuses_a_target_nvrtc_does_not_support() {
     let Some(nvrtc) = nvrtc() else { return };
     let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
-    match compile(&nvrtc, &toy(), "sm_10", None) {
+    let low = warpspec_lir::lower_module(warpspec_gen::fixtures::width(1), "width1", Dialect::Cuda)
+        .unwrap()
+        .into_runnable();
+    let model = Model::from_runnable(&low).unwrap();
+    match compile(&nvrtc, &model, "sm_10", None) {
         Err(e @ CompileError::UnsupportedArch { .. }) => {
             let CompileError::UnsupportedArch {
                 arch, supported, ..
@@ -441,15 +417,12 @@ fn compiles_a_model_that_checks_its_pruned_states() {
             Dialect::Cuda,
         )
         .unwrap_or_else(|b| panic!("{name}: {b}"));
-        let codes = low.meta.pruned.codes().expect("checked pruned states");
+        let codes = low.meta().pruned.codes().expect("checked pruned states");
         assert_eq!(codes.init, init_codes, "{name}");
-        assert!(low.code.contains(".pruned("), "{name}");
+        assert!(low.code().contains(".pruned("), "{name}");
         let Some(nvrtc) = &compiler else { continue };
         let (_, virt) = targets(nvrtc);
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
+        let model = Model::from_runnable(&low.into_runnable()).unwrap();
         for program in [Program::Search, Program::Simulate] {
             let compiled = nvrtc
                 .compile(&model.program_source(program), "m.cu", &options(&virt))

@@ -93,26 +93,100 @@ pub unsafe trait Device {
     unsafe fn launch(&self, name: &str, args: &[Arg<'_, Self::Buf>], n: u64) -> R<()>;
 }
 
-/// The liveness module of a model, written as PTX by warpspec-ptx
+/// The sealed liveness PTX module of a model, bound to the [`Model`] it was compiled from.
+/// Only [`compile_direct_live`] constructs one, so the PTX kernels and host metadata cannot
+/// be mismatched.
+///
+/// ```compile_fail
+/// use warpspec_cuda::Model;
+/// use warpspec_cuda::live::LiveKernels;
+/// fn forge(model: Model, ptx: String) -> LiveKernels {
+///     LiveKernels {
+///         model,
+///         ptx,
+///         arch: String::new(),
+///         key: String::new(),
+///         cached: false,
+///         cache_written: false,
+///         compile_s: 0.0,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use warpspec_cuda::live::LiveKernels;
+/// fn mutate(mut kernels: LiveKernels, other_ptx: String) {
+///     kernels.ptx = other_ptx;
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct LiveKernels {
-    pub model: Model,
-    pub ptx: String,
-    pub arch: String,
+    model: Model,
+    ptx: String,
+    arch: String,
     /// The cache key the PTX is stored under
-    pub key: String,
+    key: String,
     /// Whether the PTX came from the cache
-    pub cached: bool,
+    cached: bool,
     /// Whether this compile actually wrote a new cache file on disk
-    pub cache_written: bool,
-    pub compile_s: f64,
+    cache_written: bool,
+    compile_s: f64,
 }
 
-/// The liveness kernels of `model` for `arch` compiled directly from a verified
+impl LiveKernels {
+    /// The sealed model these liveness kernels were compiled from
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The compiled liveness PTX source
+    pub fn ptx(&self) -> &str {
+        &self.ptx
+    }
+
+    /// The target architecture they were compiled for, such as `sm_120`
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// The cache key the PTX is stored under
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Whether the PTX came from the cache
+    pub fn cached(&self) -> bool {
+        self.cached
+    }
+
+    /// Whether this compile actually wrote a new cache file on disk
+    pub fn cache_written(&self) -> bool {
+        self.cache_written
+    }
+
+    /// Seconds spent compiling, or reading the cache
+    pub fn compile_s(&self) -> f64 {
+        self.compile_s
+    }
+}
+
+/// The liveness kernels of a sealed [`Model`] for `arch`, compiled directly from its verified
 /// [`warpspec_lir::GpuModule`].
-/// Validates the IR against `model`'s metadata before checking
-/// the cache, which is keyed on a deterministic digest of `lir` in a dedicated IR namespace.
 pub fn compile_direct_live(
+    model: &Model,
+    arch: &str,
+    cache: Option<&CacheDir>,
+) -> Result<LiveKernels, CompileError> {
+    let lir = model.module().ok_or_else(|| {
+        CompileError::Direct(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the model has no sealed GPU module",
+        ))
+    })?;
+    compile_direct_live_parts(model, lir, arch, cache)
+}
+
+fn compile_direct_live_parts(
     model: &Model,
     lir: &GpuModule<VerdictReady>,
     arch: &str,
@@ -120,47 +194,41 @@ pub fn compile_direct_live(
 ) -> Result<LiveKernels, CompileError> {
     let start = Instant::now();
     let target = crate::compile::target(arch)?;
+    let meta = model.meta();
     let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
-    warpspec_gpu::check_model_checks(&model.meta).map_err(|refusal| match refusal {
+    warpspec_gpu::check_model_checks(meta).map_err(|refusal| match refusal {
         ChecksRefusal::SkippedPruned if lir.meta.pruned_checks => {
             CompileError::Direct(Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND))
         }
-        ChecksRefusal::SkippedPruned => {
-            CompileError::Direct(Blocker::pruned_checks(warpspec_ptx::BACKEND))
+        ChecksRefusal::SkippedPruned
+        | ChecksRefusal::Init(_)
+        | ChecksRefusal::DroppedChecks
+        | ChecksRefusal::MissingLiveness(_)
+        | ChecksRefusal::PrunedLiveness
+        | ChecksRefusal::SymmetryLiveness => {
+            CompileError::Direct(refusal.into_blocker(warpspec_ptx::BACKEND))
         }
-        other => refuse(other.to_string()),
     })?;
     let Some(live) = model.live_meta() else {
         return Err(refuse(
             "the model's metadata has no lowered liveness pass".into(),
         ));
     };
-    if lir.meta.words != model.meta.words as u64 {
+    if lir.meta.words != meta.words as u64 {
         return Err(refuse(format!(
             "the IR has {} words per state and the metadata {}",
-            lir.meta.words, model.meta.words
+            lir.meta.words, meta.words
         )));
     }
-    if lir.meta.pruned_checks {
-        return Err(CompileError::Direct(Blocker::pruned_checks_in_liveness(
-            warpspec_ptx::BACKEND,
-        )));
-    }
-    if lir.meta.symmetry {
+    let ir_tables = warpspec_lir::meta::check_liveness_module(lir)
+        .map_err(|e| CompileError::Direct(e.into_blocker(warpspec_ptx::BACKEND)))?;
+    if &ir_tables != live {
         return Err(refuse(
-            "the liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state".into(),
+            "the IR's liveness tables are not the ones in the model's metadata".into(),
         ));
     }
-    match &lir.live {
-        warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
-        _ => {
-            return Err(refuse(
-                "the IR's liveness tables are not the ones in the model's metadata".into(),
-            ));
-        }
-    }
     let ir_digest = warpspec_lir::wire::module_digest(lir).map_err(refuse)?;
-    let words = model.meta.words.to_string();
+    let words = meta.words.to_string();
     let tables = serde_json::to_string(live).expect("liveness tables serialize");
     let key = {
         let mut h = Sha256::new();
@@ -226,14 +294,26 @@ fn live_header(key: &str) -> String {
     format!("// warpspec liveness tables {key}\n")
 }
 
-/// A CUDA device with a liveness module loaded
+/// A CUDA device with a liveness module loaded, bound to the [`Model`] its kernels were
+/// compiled from.
+///
+/// ```compile_fail
+/// use warpspec_cuda::Model;
+/// use warpspec_cuda::live::{self, Cuda, Options};
+/// fn mix_models(gpu: &Cuda, other: &Model, opts: &Options) {
+///     let _ = live::run(gpu, other, opts);
+/// }
+/// ```
 pub struct Cuda {
     dev: driver::Device,
+    model: Model,
     fns: HashMap<String, (Function, usize)>,
 }
 
+struct BoundCuda<'a>(&'a Cuda);
+
 fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
-    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| LiveError::Load(e.to_string()))?;
+    warpspec_gpu::checks_pruned(model.meta()).map_err(|e| LiveError::Load(e.to_string()))?;
     model
         .live_meta()
         .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))
@@ -242,12 +322,12 @@ fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
 impl Cuda {
     /// Opens CUDA device `device` and loads `kernels`' module, every kernel of its checks
     pub fn open(kernels: &LiveKernels, device: usize) -> R<Self> {
-        let live = checked_live_meta(&kernels.model)?;
+        let live = checked_live_meta(kernels.model())?;
         let drv = Driver::load().map_err(|e| LiveError::Device(e.to_string()))?;
         let dev = drv
             .device(device)
             .map_err(|e| LiveError::Device(e.to_string()))?;
-        let image = Image::ptx(&kernels.ptx).map_err(|e| LiveError::Load(e.to_string()))?;
+        let image = Image::ptx(kernels.ptx()).map_err(|e| LiveError::Load(e.to_string()))?;
         let module = dev
             .load_module(image)
             .map_err(|e| LiveError::Load(e.to_string()))?;
@@ -260,27 +340,42 @@ impl Cuda {
                 Ok((n, (f, params)))
             })
             .collect::<R<_>>()?;
-        Ok(Cuda { dev, fns })
+        Ok(Cuda {
+            dev,
+            model: kernels.model().clone(),
+            fns,
+        })
+    }
+
+    /// The sealed model bound to this loaded CUDA liveness module
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Records the state graph of the bound model on this CUDA device and checks its liveness
+    /// properties
+    pub fn run(&self, opts: &Options) -> R<Outcome> {
+        run(&BoundCuda(self), &self.model, opts)
     }
 }
 
 // SAFETY: buffers are the driver's allocations of the words asked for, on this device, and
-// the kernels are the liveness module `open` loaded
-unsafe impl Device for Cuda {
+// the kernels are the liveness module `open` loaded for `self.0.model`
+unsafe impl Device for BoundCuda<'_> {
     type Buf = Buffer;
 
     fn name(&self) -> String {
-        self.dev.name().to_string()
+        self.0.dev.name().to_string()
     }
 
     fn free_bytes(&self) -> R<u64> {
-        Ok(self.dev.mem_info().map_err(drv_live_err)?.0 as u64)
+        Ok(self.0.dev.mem_info().map_err(drv_live_err)?.0 as u64)
     }
 
     fn alloc(&self, words: u64) -> R<Buffer> {
         let words = usize::try_from(words)
             .map_err(|_| LiveError::TooLarge(format!("a buffer of {words} words")))?;
-        self.dev.alloc(words).map_err(drv_live_err)
+        self.0.dev.alloc(words).map_err(drv_live_err)
     }
 
     fn zero(&self, b: &mut Buffer) -> R<()> {
@@ -299,6 +394,7 @@ unsafe impl Device for Cuda {
 
     unsafe fn launch(&self, name: &str, args: &[Arg<'_, Buffer>], n: u64) -> R<()> {
         let (f, params) = self
+            .0
             .fns
             .get(name)
             .ok_or_else(|| LiveError::Load(format!("no kernel {name}")))?;
@@ -317,7 +413,7 @@ unsafe impl Device for Cuda {
             .collect();
         let grid = n.div_ceil(u64::from(BLOCK)).clamp(1, u64::from(u32::MAX)) as u32;
         // SAFETY: every kernel takes u64 parameters only, checked against `params` above
-        unsafe { self.dev.launch(f, grid, BLOCK, &args) }.map_err(drv_live_err)
+        unsafe { self.0.dev.launch(f, grid, BLOCK, &args) }.map_err(drv_live_err)
     }
 }
 
@@ -708,9 +804,9 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     let live = checked_live_meta(model)?;
     let t_setup = Instant::now();
-    let w = model.meta.words as u64;
+    let w = model.meta().words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let (init, kept_id) = distinct_init(&model.meta);
+    let (init, kept_id) = distinct_init(model.meta());
     let n_init = init.len() as u64;
     let sz = graph_sizes(live, n_init, opts.states, opts.edges, "CUDA")?;
     let slots = opts.slots();
@@ -784,7 +880,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
 
     let out = run_shared(
         &mut adapter,
-        &model.meta,
+        model.meta(),
         live,
         RunParams {
             cap_states: sz.cap_states,
@@ -811,8 +907,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
 
 /// [`run`] on CUDA device `opts.device` with `kernels`.
 pub fn run_cuda(kernels: &LiveKernels, opts: &Options) -> R<Outcome> {
-    let dev = Cuda::open(kernels, opts.device)?;
-    run(&dev, &kernels.model, opts)
+    Cuda::open(kernels, opts.device)?.run(opts)
 }
 
 #[cfg(test)]
@@ -822,7 +917,7 @@ mod tests {
 
     use super::{
         Arg, Blocker, ChecksRefusal, CompileError, Device, GpuModule, LiveError, LiveKernels,
-        Model, Options, R, VerdictReady, compile_direct_live, run, run_cuda,
+        Model, Options, R, VerdictReady, compile_direct_live_parts, run, run_cuda,
     };
 
     struct Untouched;
@@ -876,10 +971,7 @@ mod tests {
                 .expect_err("incomplete checks")
                 .to_string();
             let kernels = LiveKernels {
-                model: Model {
-                    meta,
-                    cu: String::new(),
-                },
+                model: Model::raw_for_test(meta, String::new()),
                 ptx: String::new(),
                 arch: String::new(),
                 key: String::new(),
@@ -947,12 +1039,9 @@ mod tests {
 
         let mut dropped = base_meta.clone();
         dropped.dropped_checks = true;
-        let dropped_model = Model {
-            meta: dropped,
-            cu: String::new(),
-        };
+        let dropped_model = Model::raw_for_test(dropped, String::new());
         let Err(CompileError::Direct(blocker)) =
-            compile_direct_live(&dropped_model, &plain_ir, "sm_89", None)
+            compile_direct_live_parts(&dropped_model, &plain_ir, "sm_89", None)
         else {
             panic!("expected direct blocker for dropped checks");
         };
@@ -968,12 +1057,9 @@ mod tests {
 
         let mut skipped = base_meta;
         skipped.pruned = Pruned::Skipped;
-        let skipped_model = Model {
-            meta: skipped,
-            cu: String::new(),
-        };
+        let skipped_model = Model::raw_for_test(skipped, String::new());
         let Err(CompileError::Direct(blocker)) =
-            compile_direct_live(&skipped_model, &plain_ir, "sm_89", None)
+            compile_direct_live_parts(&skipped_model, &plain_ir, "sm_89", None)
         else {
             panic!("expected direct blocker for skipped pruned checks");
         };
@@ -984,7 +1070,7 @@ mod tests {
         );
 
         let Err(CompileError::Direct(blocker)) =
-            compile_direct_live(&skipped_model, &pruned_ir, "sm_89", None)
+            compile_direct_live_parts(&skipped_model, &pruned_ir, "sm_89", None)
         else {
             panic!("expected direct blocker for skipped pruned checks in liveness");
         };
