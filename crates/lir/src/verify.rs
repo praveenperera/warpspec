@@ -302,6 +302,7 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
     }
     for (name, n) in [
         ("W", shape.words),
+        ("SLOTS", m.meta.tlc_action_ids.len() as u64),
         ("FAM", shape.famw),
         ("MASK_WORDS", shape.mask_words),
     ] {
@@ -321,8 +322,15 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
     {
         return Err(err("invariant flags disagree with the runner ABI".into()));
     }
-    let kept = m.meta.init.len() as u64 / shape.words;
-    let initial = kept
+    if m.meta.pruned_lowered
+        && (m.meta.pruned_property != warpspec_abi::PRUNED_PROPERTY
+            || m.meta.pruned_truncated != warpspec_abi::PRUNED_TRUNCATED)
+    {
+        return Err(err("pruned flags disagree with the runner ABI".into()));
+    }
+    let kept = usize::try_from(m.meta.init.len() as u64 / shape.words)
+        .map_err(|_| err("initial state count overflow".into()))?;
+    let initial = (kept as u64)
         .checked_add(m.meta.init_pruned.len() as u64)
         .ok_or_else(|| err("initial state count overflow".into()))?;
     if initial > m.meta.init_generated
@@ -336,6 +344,17 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         return Err(err(
             "initial state counts disagree with their positions".into()
         ));
+    }
+    if !m.meta.init_pruned.is_empty() {
+        let positions = (!m.meta.init_at.is_empty()).then_some(m.meta.init_at.as_slice());
+        crate::meta::InitEvidence::parse(
+            kept,
+            positions,
+            &m.meta.init_pruned,
+            warpspec_abi::PrunedCodes::CANONICAL,
+            m.meta.invariant_names.len(),
+        )
+        .map_err(|e| err(e.to_string()))?;
     }
     let word = Ty::Int(Int::U64);
     let code = Ty::Int(Int::U32);
@@ -372,41 +391,176 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         false,
         &code,
     )?;
-    // both dispatchers must call the same checks, once each, in configuration order
-    for name in ["invariants_hold", "invariant_failed"] {
-        let f = m
-            .func(name)
-            .ok_or_else(|| malformed(name)("missing dispatcher".into()))?;
-        let mut calls = Vec::new();
-        visit_block(&f.body, &mut |expr| {
-            if let ExprKind::Call { func, .. } = &expr.kind {
-                calls.push(func.as_str());
-            }
-        });
-        let expected = (1..=m.meta.invariant_names.len()).map(crate::build::invariant_entry);
-        if !calls.into_iter().eq(expected) {
-            return Err(malformed(name)(
-                "invariant calls disagree with the check order".into(),
-            ));
-        }
+    for i in 1..=m.meta.invariant_names.len() {
+        let check_name = crate::build::invariant_entry(i);
+        entry(
+            &check_name,
+            &m.funcs,
+            std::slice::from_ref(&state),
+            false,
+            &code,
+        )?;
     }
+    // both dispatchers must call the same checks, once each, in configuration order
+    let hold = m
+        .func("invariants_hold")
+        .ok_or_else(|| malformed("invariants_hold")("missing dispatcher".into()))?;
+    let hold_state = hold.params[0].local;
+    let mut hold_calls = Vec::new();
+    let mut hold_args_ok = true;
+    visit_block(&hold.body, &mut |expr| {
+        if let ExprKind::Call { func, args, .. } = &expr.kind {
+            hold_calls.push(func.as_str());
+            if args != &[Arg::Place(Place::Local(hold_state))] {
+                hold_args_ok = false;
+            }
+        }
+    });
+    let expected = (1..=m.meta.invariant_names.len()).map(crate::build::invariant_entry);
+    if !hold_args_ok || !hold_calls.into_iter().eq(expected) {
+        return Err(malformed("invariants_hold")(
+            "invariant calls disagree with the check order".into(),
+        ));
+    }
+    let failed = m
+        .func("invariant_failed")
+        .ok_or_else(|| malformed("invariant_failed")("missing dispatcher".into()))?;
+    check_invariant_failed_dispatch(failed, m.meta.invariant_names.len())?;
     if m.meta.runtime {
         entry("rt_start", &m.funcs, &[], false, &word)?;
     }
     if m.meta.pruned_lowered {
-        let Some(Ok(trace)) = &m.pruned_trace else {
-            return Err(err("missing pruned decoder".into()));
-        };
-        let cursor = (Pass::Ref, Ty::Array(Box::new(word.clone()), shape.famw));
-        entry(
-            "pruned_var",
-            &trace.funcs,
-            &[state, index, cursor, (Pass::Value, word)],
-            false,
-            &Ty::Unit,
-        )?;
+        match &m.pruned_trace {
+            Some(Ok(trace)) => {
+                let cursor = (Pass::Ref, Ty::Array(Box::new(word.clone()), shape.famw));
+                entry(
+                    "pruned_var",
+                    &trace.funcs,
+                    &[state, index, cursor, (Pass::Value, word)],
+                    false,
+                    &Ty::Unit,
+                )?;
+            }
+            // rebuilding a pruned successor in a runtime model would repeat its effects
+            Some(Err(why)) if m.meta.runtime && !why.is_empty() => {}
+            Some(Err(_)) | None => return Err(err("missing pruned decoder".into())),
+        }
     } else if m.pruned_trace.is_some() || !m.meta.init_pruned.is_empty() {
         return Err(err("pruned decoding metadata without pruned checks".into()));
+    }
+    Ok(())
+}
+
+// every 1-based index k in invariant_failed must route directly to check_invariant_<k>(s)
+fn check_invariant_failed_dispatch(f: &Func, count: usize) -> Result<(), VerifyError> {
+    let err =
+        || malformed("invariant_failed")("invariant calls disagree with the check order".into());
+    let state = f.params[0].local;
+    let index = f.params[1].local;
+    let returns_check = |block: &Block, check: &str| -> bool {
+        let is_call = |expr: &Expr| {
+            matches!(
+                &expr.kind,
+                ExprKind::Call { func, args, sink: false }
+                    if func == check && args == &[Arg::Place(Place::Local(state))]
+            )
+        };
+        match block.stmts.as_slice() {
+            [Stmt::Return(Some(expr))] => is_call(expr),
+            [
+                Stmt::Let { local, init },
+                Stmt::Return(Some(Expr {
+                    kind: ExprKind::Local(ret),
+                    ..
+                })),
+            ] => ret == local && is_call(init),
+            _ => false,
+        }
+    };
+    let matches_index = |cond: &Expr, want: i128| -> bool {
+        matches!(
+            &cond.kind,
+            ExprKind::Binary(BinOp::Eq, a, b)
+                if (matches!(a.kind, ExprKind::Local(l) if l == index)
+                    && matches!(b.kind, ExprKind::Int(v) if v == want))
+                    || (matches!(b.kind, ExprKind::Local(l) if l == index)
+                        && matches!(a.kind, ExprKind::Int(v) if v == want))
+        )
+    };
+    let returns_zero = |stmt: &Stmt| {
+        matches!(
+            stmt,
+            Stmt::Return(Some(Expr {
+                kind: ExprKind::Int(0),
+                ..
+            }))
+        )
+    };
+    if let [
+        Stmt::Switch {
+            scrutinee:
+                Expr {
+                    kind: ExprKind::Local(scrut),
+                    ..
+                },
+            arms,
+        },
+    ] = f.body.stmts.as_slice()
+    {
+        if *scrut != index {
+            return Err(err());
+        }
+        let mut seen = vec![false; count];
+        let mut has_default = false;
+        for arm in arms {
+            if arm.default {
+                if !arm.cases.is_empty()
+                    || !matches!(arm.body.stmts.as_slice(), [stmt] if returns_zero(stmt))
+                {
+                    return Err(err());
+                }
+                has_default = true;
+            } else {
+                let [case] = arm.cases.as_slice() else {
+                    return Err(err());
+                };
+                let Ok(idx) = usize::try_from(*case) else {
+                    return Err(err());
+                };
+                if idx == 0 || idx > count || seen[idx - 1] {
+                    return Err(err());
+                }
+                let check = crate::build::invariant_entry(idx);
+                if !returns_check(&arm.body, &check) {
+                    return Err(err());
+                }
+                seen[idx - 1] = true;
+            }
+        }
+        if has_default && seen.into_iter().all(|s| s) {
+            return Ok(());
+        }
+        return Err(err());
+    }
+    let Some((last, branches)) = f.body.stmts.split_last() else {
+        return Err(err());
+    };
+    if !returns_zero(last) || branches.len() != count {
+        return Err(err());
+    }
+    for (idx, stmt) in (1..=count).zip(branches) {
+        let Stmt::If {
+            cond,
+            then,
+            els: None,
+        } = stmt
+        else {
+            return Err(err());
+        };
+        let check = crate::build::invariant_entry(idx);
+        if !matches_index(cond, idx as i128) || !returns_check(then, &check) {
+            return Err(err());
+        }
     }
     Ok(())
 }

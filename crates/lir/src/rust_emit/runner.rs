@@ -91,7 +91,7 @@ fn runner(m: &Module, shape: &SlotShape, src: &RunnerSource<'_>) -> R<EmittedRus
         emit_meta_consts: false,
         emit_sink_trait: true,
         emit_live_module: true,
-        emit_pruned_trace: m.meta.pruned_lowered,
+        emit_pruned_trace: matches!(m.pruned_trace, Some(Ok(_))),
         detach_pruned_trace: true,
         allow_omitted_intern: true,
         emit_abi_helpers: true,

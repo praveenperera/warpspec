@@ -2284,6 +2284,36 @@ fn runner_rejects_incomplete_models_before_execution() {
                 .unwrap()
                 .body = body;
         },
+        |m| {
+            // swapping the k == 1 and k == 2 guards breaks indexed dispatch while keeping call order
+            let failed = m
+                .funcs
+                .iter_mut()
+                .find(|f| f.name == "invariant_failed")
+                .unwrap();
+            let [
+                warpspec_lir::ir::Stmt::If { cond: c1, .. },
+                warpspec_lir::ir::Stmt::If { cond: c2, .. },
+                ..,
+            ] = failed.body.stmts.as_mut_slice()
+            else {
+                panic!("expected if branches in invariant_failed");
+            };
+            std::mem::swap(c1, c2);
+        },
+        |m| {
+            // SLOTS must be u64
+            m.consts.iter_mut().find(|c| c.name == "SLOTS").unwrap().ty =
+                warpspec_lir::ir::Ty::Int(warpspec_lir::ir::Int::U32);
+        },
+        |m| {
+            // check_invariant_1 must take (&State) -> u32 without sink
+            m.funcs
+                .iter_mut()
+                .find(|f| f.name == "check_invariant_1")
+                .unwrap()
+                .sink = true;
+        },
     ];
     for (i, corrupt) in corruptions.iter().enumerate() {
         let mut m = original.clone();
@@ -2293,8 +2323,49 @@ fn runner_rejects_incomplete_models_before_execution() {
     let mut pruned = ordered_model("A B Fault\nCONSTRAINT Keep")
         .module
         .into_module();
+    let mut pruned_err = pruned.clone();
+    pruned_err.pruned_trace = Some(Err("omitted".into()));
+    assert!(verify(pruned_err).is_err());
+    let mut bad_flag = pruned.clone();
+    bad_flag.meta.pruned_truncated = 0;
+    assert!(verify(bad_flag).is_err());
+    let mut bad_init_pruned = pruned.clone();
+    bad_init_pruned.meta.init_pruned.push(99);
+    bad_init_pruned.meta.init_at = vec![0, 1];
+    bad_init_pruned.meta.init_generated = 2;
+    assert!(verify(bad_init_pruned).is_err());
     assert!(pruned.pruned_trace.take().is_some());
     assert!(verify(pruned).is_err());
+    // runtime models with pruned checks omit pruned decoders so effects are not repeated
+    let runtime_fixture = pipeline::Fixture::load(
+        "Swap",
+        r"---- MODULE Swap ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \/ (PrintT(99) /\ x' = 0)
+I == x = 0
+Keep == x = 0
+====",
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n",
+    )
+    .unwrap();
+    let runtime_pruned = runner(
+        "Swap",
+        runtime_fixture
+            .compile(
+                warpspec_gen::pipeline::CompileRequest::verdict(
+                    warpspec_gen::pipeline::CompileTarget::Cpu(
+                        warpspec_gen::pipeline::EffectGrant::Runtime,
+                    ),
+                ),
+                Default::default(),
+            )
+            .unwrap(),
+    );
+    assert!(runtime_pruned.module.meta.runtime);
+    assert!(runtime_pruned.module.meta.pruned_lowered);
+    assert!(matches!(runtime_pruned.module.pruned_trace, Some(Err(_))));
     let mut dropped = original;
     dropped.meta.dropped_checks = true;
     assert_eq!(
