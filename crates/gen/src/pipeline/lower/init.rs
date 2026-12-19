@@ -1,5 +1,4 @@
-//! Init's states, enumerated at compile time: the specializer leaves Init with every value
-//! known, so its action region is walked here in TLC's order and each state it generates packed
+//! Pack the verified Init event stream in TLC order, without filtering out duplicates
 //!
 //! The walk keeps the whole of Init's evidence, in TLC's order: every state it generates, kept
 //! or pruned, at its ordinal ([`InitStates::order`]), repeats included as TLC generates them
@@ -15,18 +14,15 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use warpspec_abi::{FaultKind, InitEffect};
 pub use warpspec_lir::meta::InitEmission;
-use warpspec_sema::startup::StartupRegister;
-use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
+use warpspec_value::canon::CanonValue;
 
 use super::rep::Universes;
 use super::state::Field;
-use crate::pipeline::core_ir::{
-    Action, CoreExpr, CoreVal, Def, Effect, EffectPhase, EffectSite, Generated, Judge, Stmt, TempId,
-};
+use crate::pipeline::core_ir::{InitAction, InitDecision, InitEvent, VerifiedProgram};
 use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
 
 /// Init's states, packed, with how many TLC generates and how the walk ended
@@ -36,11 +32,9 @@ pub struct InitStates {
     pub words: Vec<u64>,
     /// Every state Init generated before it ended, pruned, repeated and constraint-faulted ones too
     pub generated: u64,
-    /// Whether Init writes a register, which only a later read could observe
-    pub writes_registers: bool,
     /// Init's prints and register writes in TLC's order, each numbered by how many initial
     /// states Init generated before it, which is when a run does it again
-    pub start: Vec<(u64, Start)>,
+    pub start: Vec<(InitEffect, InitAction)>,
     /// The place in Init's order of each kept state: how many states Init generated before it
     pub at: Vec<u32>,
     /// The states the CONSTRAINT prunes, which TLC counts as generated and still checks the
@@ -105,6 +99,13 @@ impl InitEntry {
 }
 
 impl InitStates {
+    /// Whether a later register read could observe a write in the generated prefix
+    pub fn writes_registers(&self) -> bool {
+        self.start
+            .iter()
+            .any(|(_, action)| matches!(action, InitAction::WriteRegister { .. }))
+    }
+
     /// Whether Init generated any state
     pub fn emission(&self) -> InitEmission {
         InitEmission::of(self.generated)
@@ -150,84 +151,60 @@ pub struct PrunedInit {
     pub vals: Vec<CanonValue>,
 }
 
-/// One of Init's effects, as a run does it again
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Start {
-    /// `TLCSet(i, v)`
-    Set(StartupRegister, CanonValue),
-    /// A print: the one-line text of each value, `Print`'s two or `PrintT`'s one
-    Print(Vec<String>),
-}
-
-/// Whether the walk goes on after a step, or Init stopped with an error
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Go {
-    On,
-    Stopped,
-}
-
-/// Which stage of Init the walk is evaluating and, inside CONSTRAINT, the ordinal already counted
-/// for the candidate state
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvalStage {
-    Init,
-    Constraint { at: u32 },
-}
-
-struct Walk<'a> {
+struct Packer<'a> {
     fields: &'a [Field],
     u: &'a Universes,
     sites: &'a [FaultSite],
     out: InitStates,
 }
 
-fn unsupported(why: impl Into<String>) -> DeclineReason {
-    DeclineReason::UnsupportedFeature { why: why.into() }
-}
-
-/// The temporaries one path through Init bound
-type Temps = HashMap<TempId, CanonValue>;
-
-impl Walk<'_> {
-    fn val(&self, p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
-        match v {
-            CoreVal::Static(c) => Ok(c.clone()),
-            CoreVal::Dynamic(t, _) => p
-                .get(t)
-                .cloned()
-                .ok_or_else(|| unsupported("an Init value known only at run time")),
+impl Packer<'_> {
+    fn event(&mut self, event: InitEvent) -> Result<(), DeclineReason> {
+        let at = u32::try_from(self.out.generated).map_err(|_| DeclineReason::LayoutLimit {
+            var: None,
+            why: "more initial states than a place holds".into(),
+        })?;
+        match event {
+            InitEvent::Effect(action) => self.out.start.push((InitEffect::Own(at), action)),
+            InitEvent::Raise(site) => self.raise(site, at, InitStage::Init),
+            InitEvent::Generated {
+                values,
+                checks,
+                decision,
+            } => {
+                // TLC counts the occurrence before checking its constraint, even on a fault
+                self.out.generated = u64::from(at) + 1;
+                self.out
+                    .start
+                    .extend(checks.into_iter().map(|e| (InitEffect::Check(at), e)));
+                match decision {
+                    InitDecision::Keep => {
+                        let words =
+                            self.pack(&values)?
+                                .map_err(|why| DeclineReason::LayoutLimit {
+                                    var: None,
+                                    why: format!("an initial state does not fit the layout: {why}"),
+                                })?;
+                        self.out.words.extend(words);
+                        self.out.at.push(at);
+                    }
+                    InitDecision::Prune => {
+                        let words = self.pack(&values)?.ok();
+                        self.out.pruned.push(PrunedInit {
+                            at,
+                            words,
+                            vals: values,
+                        });
+                    }
+                    InitDecision::Raise(site) => self.raise(site, at, InitStage::Constraint),
+                }
+            }
         }
+        Ok(())
     }
 
-    /// `v` as TLC prints it on one line
-    fn text(&self, p: &Temps, v: &CoreVal) -> Result<String, DeclineReason> {
-        Ok(to_tlc_string(&Reader, &self.val(p, v)?))
-    }
-
-    fn truth(&self, p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
-        match self.val(p, v)?.node() {
-            Node::Bool(b) => Ok(b),
-            Node::Int(_)
-            | Node::Str(_)
-            | Node::Model(_)
-            | Node::Set(_)
-            | Node::Seq(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => Err(unsupported("an Init condition that is no Boolean")),
-        }
-    }
-
-    /// Init stops with the error `site` raises: the walk records it and goes no further
-    fn raise(&mut self, site: FaultSiteId, stage: EvalStage) -> Result<Go, DeclineReason> {
-        let Some(s) = self.sites.iter().find(|s| s.id == site) else {
-            return Err(unsupported(
-                "an Init error at a fault site the program does not name",
-            ));
-        };
-        let (after, stage) = match stage {
-            EvalStage::Init => (self.place()?, InitStage::Init),
-            EvalStage::Constraint { at } => (at, InitStage::Constraint),
-        };
+    fn raise(&mut self, site: FaultSiteId, after: u32, stage: InitStage) {
+        let s = &self.sites[site.0 as usize];
         self.out.end = InitEnd::Fault(InitFault {
             after,
             site,
@@ -235,162 +212,12 @@ impl Walk<'_> {
             label: s.label.clone(),
             stage,
         });
-        Ok(Go::Stopped)
-    }
-
-    /// Does `stmts` on path `p`, evaluating `stage`
-    fn stmts(
-        &mut self,
-        stmts: &[Stmt],
-        p: &mut Temps,
-        stage: EvalStage,
-    ) -> Result<Go, DeclineReason> {
-        for s in stmts {
-            match s {
-                Stmt::Let {
-                    dst,
-                    def: Def::Expr(CoreExpr::Val(v)),
-                    ..
-                } => {
-                    let v = self.val(p, v)?;
-                    p.insert(*dst, v);
-                }
-                Stmt::Let {
-                    def: Def::Expr(_), ..
-                }
-                | Stmt::If { .. }
-                | Stmt::Fold { .. } => {
-                    return Err(unsupported("an Init value known only at run time"));
-                }
-                Stmt::Let {
-                    def: Def::ReadRegister { .. },
-                    ..
-                } => {
-                    return Err(DeclineReason::UnsupportedEffect {
-                        op: None,
-                        why: "an Init that reads a register as it runs".into(),
-                    });
-                }
-                Stmt::Check { cond, site } => {
-                    if !self.truth(p, cond)? {
-                        return self.raise(*site, stage);
-                    }
-                }
-                Stmt::Effect { effect, site } => self.effect(effect, site, p, stage)?,
-            }
-        }
-        Ok(Go::On)
-    }
-
-    /// Keeps one of Init's effects at its place in Init's order
-    fn effect(
-        &mut self,
-        effect: &Effect,
-        site: &EffectSite,
-        p: &Temps,
-        stage: EvalStage,
-    ) -> Result<(), DeclineReason> {
-        let (place, check) = match (site.phase, stage) {
-            (EffectPhase::Init, EvalStage::Init) => (self.out.generated, false),
-            // the CONSTRAINT's effect on the state already counted at `at`
-            (EffectPhase::InitCheck, EvalStage::Constraint { at }) => (u64::from(at), true),
-            (EffectPhase::Init, EvalStage::Constraint { .. })
-            | (EffectPhase::InitCheck, EvalStage::Init)
-            | (EffectPhase::Successor | EffectPhase::State, _) => {
-                return Err(unsupported("an effect of another phase in Init"));
-            }
-        };
-        let at = InitEffect::at(place, check)
-            .ok_or_else(|| DeclineReason::LayoutLimit {
-                var: None,
-                why: format!(
-                    "an effect after {place} initial states, past the places the runtime numbers",
-                ),
-            })?
-            .number();
-        let e = match effect {
-            Effect::WriteRegister { key, value } => {
-                self.out.writes_registers = true;
-                Start::Set(key.clone(), self.val(p, value)?)
-            }
-            Effect::Print { label, value } => {
-                Start::Print(vec![self.text(p, label)?, self.text(p, value)?])
-            }
-            Effect::PrintT { value } => Start::Print(vec![self.text(p, value)?]),
-        };
-        self.out.start.push((at, e));
-        Ok(())
-    }
-
-    /// Walks the action `a` from path `p`
-    fn action(&mut self, a: &Action, mut p: Temps) -> Result<Go, DeclineReason> {
-        match a {
-            Action::Disabled => Ok(Go::On),
-            Action::Raise(site) => self.raise(*site, EvalStage::Init),
-            Action::Do(stmts, rest) => match self.stmts(stmts, &mut p, EvalStage::Init)? {
-                Go::On => self.action(rest, p),
-                Go::Stopped => Ok(Go::Stopped),
-            },
-            Action::Choose(xs) => {
-                for x in xs {
-                    if self.action(x, p.clone())? == Go::Stopped {
-                        return Ok(Go::Stopped);
-                    }
-                }
-                Ok(Go::On)
-            }
-            Action::If { cond, then, els } => {
-                let arm = if self.truth(&p, cond)? { then } else { els };
-                self.action(arm, p)
-            }
-            Action::ForEach { .. } => Err(unsupported(
-                "an Init loop over a set known only at run time",
-            )),
-            Action::Generate(Generated::Incomplete { site, .. }) => {
-                self.raise(*site, EvalStage::Init)
-            }
-            Action::Generate(Generated::Complete { state, judge }) => {
-                let vals = state
-                    .iter()
-                    .map(|v| self.val(&p, v))
-                    .collect::<Result<Vec<_>, _>>()?;
-                // TLC counts each generated initial candidate before checking CONSTRAINT
-                let at = self.place()?;
-                self.out.generated = self.out.generated.saturating_add(1);
-                self.judge(judge, &vals, at, p)
-            }
-        }
-    }
-
-    /// The constraints on the initial state `vals`, already counted at ordinal `at`
-    fn judge(
-        &mut self,
-        j: &Judge,
-        vals: &[CanonValue],
-        at: u32,
-        mut p: Temps,
-    ) -> Result<Go, DeclineReason> {
-        match j {
-            Judge::Keep => self.emit(vals, at).map(|()| Go::On),
-            Judge::Prune => self.prune(vals, at).map(|()| Go::On),
-            Judge::Raise(site) => self.raise(*site, EvalStage::Constraint { at }),
-            Judge::Do(stmts, rest) => {
-                match self.stmts(stmts, &mut p, EvalStage::Constraint { at })? {
-                    Go::On => self.judge(rest, vals, at, p),
-                    Go::Stopped => Ok(Go::Stopped),
-                }
-            }
-            Judge::If { cond, then, els } => {
-                let arm = if self.truth(&p, cond)? { then } else { els };
-                self.judge(arm, vals, at, p)
-            }
-        }
     }
 
     /// The state `vals` packed, or why the layout does not hold it
     fn pack(&self, vals: &[CanonValue]) -> Result<Result<Vec<u64>, String>, DeclineReason> {
         if vals.len() != self.fields.len() {
-            return Err(unsupported(
+            return Err(super::unsupported(
                 "an initial state of another number of variables than the layout's",
             ));
         }
@@ -402,52 +229,22 @@ impl Walk<'_> {
         }
         Ok(Ok(words))
     }
-
-    /// How many states Init generated so far, as a place in its order
-    fn place(&self) -> Result<u32, DeclineReason> {
-        u32::try_from(self.out.generated)
-            .map_err(|_| unsupported("more initial states than a place holds"))
-    }
-
-    fn emit(&mut self, vals: &[CanonValue], at: u32) -> Result<(), DeclineReason> {
-        let words = self.pack(vals)?.map_err(|why| DeclineReason::LayoutLimit {
-            var: None,
-            why: format!("an initial state does not fit the layout: {why}"),
-        })?;
-        self.out.words.extend(words);
-        self.out.at.push(at);
-        Ok(())
-    }
-
-    /// A state the CONSTRAINT prunes: generated, never kept
-    fn prune(&mut self, vals: &[CanonValue], at: u32) -> Result<(), DeclineReason> {
-        let words = self.pack(vals)?.ok();
-        self.out.pruned.push(PrunedInit {
-            at,
-            words,
-            vals: vals.to_vec(),
-        });
-        Ok(())
-    }
 }
 
-/// Enumerates the states the static Init region `init` generates in TLC's order, packing each
-/// with `fields`, until Init ends or stops with an error at one of `sites`
+/// Pack every occurrence of the verified Init, through its first fault
 pub(crate) fn states(
-    init: &Action,
+    program: &VerifiedProgram,
     fields: &[Field],
     u: &Universes,
-    sites: &[FaultSite],
     state_words: usize,
 ) -> Result<InitStates, DeclineReason> {
-    let mut w = Walk {
+    let mut packer = Packer {
         fields,
         u,
-        sites,
+        sites: &program.program().sites,
         out: InitStates {
             words: Vec::new(),
             generated: 0,
-            writes_registers: false,
             start: Vec::new(),
             at: Vec::new(),
             pruned: Vec::new(),
@@ -455,6 +252,6 @@ pub(crate) fn states(
             state_words,
         },
     };
-    w.action(init, Temps::new())?;
-    Ok(w.out)
+    program.init_events(|event| packer.event(event))?;
+    Ok(packer.out)
 }

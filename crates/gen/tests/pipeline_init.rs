@@ -11,9 +11,9 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect};
 use warpspec_gen::pipeline::analysis::analyze;
-use warpspec_gen::pipeline::core_ir::verify_core;
+use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
 use warpspec_gen::pipeline::lower::init::{
-    InitEmission, InitEnd, InitEntry, InitStage, InitStates, Start,
+    InitEmission, InitEnd, InitEntry, InitStage, InitStates,
 };
 use warpspec_gen::pipeline::lower::{LowerError, init_states};
 use warpspec_gen::pipeline::schema::{StateShape, infer_schema, state_shape};
@@ -27,6 +27,8 @@ use warpspec_lir::ModelMeta;
 use warpspec_lir::interp::{Interp, Value as LirValue};
 use warpspec_lir::ir::Int;
 use warpspec_lir::meta::{InitCutoff, InitError, InitItem, InitStop, Stop};
+use warpspec_sema::startup::StartupRegister;
+use warpspec_value::canon::{Reader, ops::as_int};
 
 /// Both targets a verdict compiles for: each must give the same evidence
 const TARGETS: [CompileTarget; 2] = [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu];
@@ -283,6 +285,55 @@ fn repeated_initial_states_are_generated_twice_and_counted_once() {
 }
 
 #[test]
+fn a_duplicate_keeps_its_own_write_and_constraint() {
+    let case = Case {
+        name: "RepeatedWrites",
+        body: r"VARIABLE x
+ASSUME TLCSet(1, 2)
+Init == (TLCSet(1, 3) \/ TLCSet(1, 4)) /\ x = 0
+Keep == TLCSet(2, x)
+Next == UNCHANGED x",
+        cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
+    };
+    let target = CompileTarget::Cpu(EffectGrant::Runtime);
+    let init = evidence(&case, target).1.unwrap();
+    assert_eq!(init.end, InitEnd::Complete);
+    assert_eq!(init.generated, 2);
+    assert_eq!(init.at, [0, 1]);
+    assert_eq!(init.distinct(), 1);
+    assert_eq!(
+        init.start
+            .iter()
+            .map(|(place, action)| {
+                let InitAction::WriteRegister {
+                    key: StartupRegister::Index(i),
+                    value,
+                } = action
+                else {
+                    panic!("expected a register write")
+                };
+                (*place, *i, as_int(&Reader, value).unwrap())
+            })
+            .collect::<Vec<_>>(),
+        [
+            (InitEffect::Own(0), 1, 3),
+            (InitEffect::Check(0), 2, 0),
+            (InitEffect::Own(1), 1, 4),
+            (InitEffect::Check(1), 2, 0),
+        ]
+    );
+    let pkg = package(&case, target).unwrap();
+    let m = &pkg.lir().unwrap().meta;
+    assert!(m.runtime && m.one_worker && !m.prints);
+    assert_eq!(m.recovery.as_ref().unwrap().seeds, 1);
+    assert_eq!(m.init_generated, 2);
+    assert_eq!(m.init, init.words);
+    let fps = fingerprints(&pkg);
+    assert_eq!(fps.len(), 2);
+    assert_eq!(fps[0], fps[1]);
+}
+
+#[test]
 fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
     for target in TARGETS {
         let (_, init) = evidence(&LATE_FAULT, target);
@@ -365,20 +416,20 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
     let printed = printed.unwrap();
     assert_eq!(printed.generated, 3);
     assert_eq!(
-        printed.start,
+        printed
+            .start
+            .iter()
+            .map(|(place, action)| {
+                let InitAction::PrintT { value } = action else {
+                    panic!("expected PrintT")
+                };
+                (*place, as_int(&Reader, value).unwrap())
+            })
+            .collect::<Vec<_>>(),
         [
-            (
-                InitEffect::Check(0).number(),
-                Start::Print(vec!["0".into()])
-            ),
-            (
-                InitEffect::Check(1).number(),
-                Start::Print(vec!["1".into()])
-            ),
-            (
-                InitEffect::Check(2).number(),
-                Start::Print(vec!["2".into()])
-            ),
+            (InitEffect::Check(0), 0),
+            (InitEffect::Check(1), 1),
+            (InitEffect::Check(2), 2),
         ]
     );
     let InitEnd::Fault(fault) = &printed.end else {

@@ -35,11 +35,14 @@ mod verify;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::ControlFlow;
 
 use warpspec_abi::FaultKind;
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::startup::{ActionArgs, CapturedScope, StartupRegister};
+use warpspec_value::canon::{CanonValue, Node};
 
+use super::types::DeclineReason;
 pub use super::types::{
     CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, Sort, TempId,
 };
@@ -66,18 +69,15 @@ pub struct EffectSite {
     pub number: Option<u64>,
 }
 
-/// An ordered effect with no result
+/// An ordered effect with no result, over Core operands or their frozen values
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Effect {
+pub enum Effect<V = CoreVal> {
     /// `Print(value, label)`: the label's text, then the value's
-    Print { label: CoreVal, value: CoreVal },
+    Print { label: V, value: V },
     /// `PrintT(value)`
-    PrintT { value: CoreVal },
+    PrintT { value: V },
     /// `TLCSet(key, value)`
-    WriteRegister {
-        key: StartupRegister,
-        value: CoreVal,
-    },
+    WriteRegister { key: StartupRegister, value: V },
 }
 
 /// What a [`Stmt::Let`] binds
@@ -205,6 +205,195 @@ pub enum Judge {
         then: Box<Judge>,
         els: Box<Judge>,
     },
+}
+
+/// An Init effect whose operands all have their frozen values
+pub type InitAction = Effect<CanonValue>;
+
+/// One occurrence in the static Init walk. A constraint runs on the candidate
+/// that owns it, even when the search has seen the same values before
+pub(crate) enum InitEvent {
+    Effect(InitAction),
+    Generated {
+        values: Vec<CanonValue>,
+        checks: Vec<InitAction>,
+        decision: InitDecision,
+    },
+    Raise(FaultSiteId),
+}
+
+pub(crate) enum InitDecision {
+    Keep,
+    Prune,
+    Raise(FaultSiteId),
+}
+
+type Temps = HashMap<TempId, CanonValue>;
+type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
+
+fn dynamic_init() -> DeclineReason {
+    DeclineReason::UnsupportedFeature {
+        why: "an Init value known only at run time".into(),
+    }
+}
+
+fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
+    match v {
+        CoreVal::Static(c) => Ok(c.clone()),
+        CoreVal::Dynamic(t, _) => p.get(t).cloned().ok_or_else(dynamic_init),
+    }
+}
+
+fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
+    let Node::Bool(b) = value(p, v)?.node() else {
+        return Err(DeclineReason::UnsupportedFeature {
+            why: "an Init condition that is no Boolean".into(),
+        });
+    };
+    Ok(b)
+}
+
+fn init_stmts(
+    stmts: &[Stmt],
+    p: &mut Temps,
+    mut emit: impl FnMut(InitAction) -> Result<(), DeclineReason>,
+) -> Step {
+    for s in stmts {
+        match s {
+            Stmt::Let {
+                dst,
+                def: Def::Expr(CoreExpr::Val(v)),
+                ..
+            } => {
+                p.insert(*dst, value(p, v)?);
+            }
+            Stmt::Let {
+                def: Def::Expr(_), ..
+            }
+            | Stmt::If { .. }
+            | Stmt::Fold { .. } => {
+                return Err(dynamic_init());
+            }
+            Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            } => {
+                return Err(DeclineReason::UnsupportedEffect {
+                    op: None,
+                    why: "an Init that reads a register as it runs".into(),
+                });
+            }
+            Stmt::Check { cond, site } => {
+                if !truth(p, cond)? {
+                    return Ok(ControlFlow::Break(*site));
+                }
+            }
+            Stmt::Effect { effect, .. } => emit(match effect {
+                Effect::WriteRegister { key, value: v } => InitAction::WriteRegister {
+                    key: key.clone(),
+                    value: value(p, v)?,
+                },
+                Effect::Print { label, value: v } => InitAction::Print {
+                    label: value(p, label)?,
+                    value: value(p, v)?,
+                },
+                Effect::PrintT { value: v } => InitAction::PrintT {
+                    value: value(p, v)?,
+                },
+            })?,
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+fn init_judge(
+    mut judge: &Judge,
+    p: &mut Temps,
+    checks: &mut Vec<InitAction>,
+) -> Result<InitDecision, DeclineReason> {
+    loop {
+        judge = match judge {
+            Judge::Keep => return Ok(InitDecision::Keep),
+            Judge::Prune => return Ok(InitDecision::Prune),
+            Judge::Raise(site) => return Ok(InitDecision::Raise(*site)),
+            Judge::Do(stmts, rest) => {
+                if let ControlFlow::Break(site) = init_stmts(stmts, p, |e| {
+                    checks.push(e);
+                    Ok(())
+                })? {
+                    return Ok(InitDecision::Raise(site));
+                }
+                rest
+            }
+            Judge::If { cond, then, els } => {
+                if truth(p, cond)? {
+                    then
+                } else {
+                    els
+                }
+            }
+        };
+    }
+}
+
+/// Stream each occurrence to the packer without materializing a second copy
+/// of the initial state space
+fn walk_init(
+    a: &Action,
+    mut p: Temps,
+    emit: &mut impl FnMut(InitEvent) -> Result<(), DeclineReason>,
+) -> Result<ControlFlow<()>, DeclineReason> {
+    let event = match a {
+        Action::Disabled => return Ok(ControlFlow::Continue(())),
+        Action::Raise(site) | Action::Generate(Generated::Incomplete { site, .. }) => {
+            InitEvent::Raise(*site)
+        }
+        Action::Do(stmts, rest) => {
+            match init_stmts(stmts, &mut p, |e| emit(InitEvent::Effect(e)))? {
+                ControlFlow::Continue(()) => return walk_init(rest, p, emit),
+                ControlFlow::Break(site) => InitEvent::Raise(site),
+            }
+        }
+        Action::Choose(xs) => {
+            for x in xs {
+                if walk_init(x, p.clone(), emit)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        Action::If { cond, then, els } => {
+            return walk_init(if truth(&p, cond)? { then } else { els }, p, emit);
+        }
+        Action::ForEach { .. } => return Err(dynamic_init()),
+        Action::Generate(Generated::Complete { state, judge }) => {
+            let values = state
+                .iter()
+                .map(|v| value(&p, v))
+                .collect::<Result<_, _>>()?;
+            let mut checks = Vec::new();
+            let decision = init_judge(judge, &mut p, &mut checks)?;
+            InitEvent::Generated {
+                values,
+                checks,
+                decision,
+            }
+        }
+    };
+    let stop = matches!(
+        event,
+        InitEvent::Raise(_)
+            | InitEvent::Generated {
+                decision: InitDecision::Raise(_),
+                ..
+            }
+    );
+    emit(event)?;
+    Ok(if stop {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    })
 }
 
 /// One startup action, even when several actions share a name or predicate
@@ -567,10 +756,7 @@ pub fn prunes(a: &Action) -> bool {
     }
 }
 
-/// Whether the program calls the checker's runtime as the search runs: an effect or register
-/// read anywhere past Init, or a print in Init or its constraints, which the run does again
-/// where TLC printed it. Init's register writes alone need none, as nothing the search
-/// evaluates reads them back
+/// Whether the run must replay an Init effect or call the runtime during search
 pub fn needs_runtime(p: &CoreProgram) -> bool {
     let mut found = false;
     let mut any = |s: &Stmt| {
@@ -592,15 +778,7 @@ pub fn needs_runtime(p: &CoreProgram) -> bool {
     if let Some(v) = &p.view {
         each_block_stmt(v, &mut any);
     }
-    each_action_stmt(&p.init, &mut |s| {
-        found |= matches!(
-            s,
-            Stmt::Effect {
-                effect: Effect::Print { .. } | Effect::PrintT { .. },
-                ..
-            }
-        );
-    });
+    each_action_stmt(&p.init, &mut any);
     found
 }
 

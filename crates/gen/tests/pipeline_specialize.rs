@@ -1220,6 +1220,8 @@ fn init_disjunction_of_register_writes_forks_in_tlc_order() {
         |_| vec![(Sort::Int, int(0, 1))],
         ModelPurpose::VerdictReady,
     );
+    let m = verdict(&ran);
+    assert!(m.meta.runtime && m.meta.one_worker);
     // TLC generates both initial states, one distinct, and the one successor of it
     assert_eq!(passed(&ran), (1, 3));
     assert_eq!(
@@ -1235,6 +1237,26 @@ fn init_disjunction_of_register_writes_forks_in_tlc_order() {
             stop: None
         }
     );
+    assert_eq!(RT.with_borrow(|rt| rt.regs.get(&1).copied()), Some(4));
+
+    let read = TLCGET_KEY.replace("UNCHANGED x", r"PrintT(TLCGet(1)) /\ UNCHANGED x");
+    let observed = run(
+        "read_duplicate",
+        &read,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    let (found, prints) = both_printing(&observed);
+    assert_eq!(
+        found,
+        Found {
+            distinct: 1,
+            generated: 3,
+            stop: None
+        }
+    );
+    assert_eq!(prints, [["4"]]);
 }
 
 #[test]

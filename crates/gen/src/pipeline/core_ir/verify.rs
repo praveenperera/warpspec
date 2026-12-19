@@ -110,6 +110,15 @@ impl VerifiedProgram {
         &self.program
     }
 
+    /// Visit Init in TLC order after verification has established effect phases,
+    /// candidate widths and fault sites for every branch
+    pub(crate) fn init_events(
+        &self,
+        mut emit: impl FnMut(super::InitEvent) -> Result<(), super::DeclineReason>,
+    ) -> Result<(), super::DeclineReason> {
+        super::walk_init(&self.program.init, HashMap::new(), &mut emit).map(|_| ())
+    }
+
     /// The number of the last successor effect through each slot, in slot order, 0 before
     /// any
     pub fn effect_cuts(&self) -> &[u64] {
