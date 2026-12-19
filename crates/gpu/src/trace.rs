@@ -238,28 +238,43 @@ impl OrderedRecords {
 /// A failed build's candidate: an encoding limit overflows and a TLC error raises in Next,
 /// with no word of the successor known
 fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, OrderedRecordError> {
-    match classify_site(site) {
-        SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => {}
-        SiteRef::Incomplete => return Err(OrderedRecordError::Unassigned { at }),
-        // an error on a successor already generated counts it, which a fault before
-        // generation does not; the other sentinels belong to a fork or a pruned record
-        site @ (SiteRef::Generated | SiteRef::Fork | SiteRef::Truncated | SiteRef::None) => {
-            return Err(OrderedRecordError::Site { at, site });
-        }
-    }
     let kind = FaultKind::from_code(fault).ok_or(OrderedRecordError::Fault { at, code: fault })?;
     if kind.is_pruning() {
         return Err(OrderedRecordError::Constraint { at });
     }
+    let classified = classify_site(site);
+    if matches!(classified, SiteRef::Incomplete) {
+        return Err(OrderedRecordError::Unassigned { at });
+    }
     let state = vec![None; words];
-    Ok(match kind.raised() {
-        None => Candidate::Overflow { state, site },
-        Some(raised) => Candidate::Fault {
-            state,
-            site,
-            raised,
+    match kind.raised() {
+        None => match classified {
+            SiteRef::Table(_) | SiteRef::None => Ok(Candidate::Overflow { state, site }),
+            // encoding limits carry a table site or NO_SITE; EvalError, Composed and other
+            // sentinels belong to raised faults, forks or pruned records
+            site @ (SiteRef::EvalError
+            | SiteRef::Composed
+            | SiteRef::Generated
+            | SiteRef::Fork
+            | SiteRef::Truncated
+            | SiteRef::Incomplete) => Err(OrderedRecordError::Site { at, site }),
         },
-    })
+        Some(raised) => match classified {
+            SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => Ok(Candidate::Fault {
+                state,
+                site,
+                raised,
+            }),
+            // an error on a successor already generated counts it, which a fault before
+            // generation does not; NO_SITE, fork and truncated belong to encoding limits or
+            // other records
+            site @ (SiteRef::Generated
+            | SiteRef::None
+            | SiteRef::Fork
+            | SiteRef::Truncated
+            | SiteRef::Incomplete) => Err(OrderedRecordError::Site { at, site }),
+        },
+    }
 }
 
 /// Whether the count pass counts a pruned successor's `code` among its failed ones: an
@@ -847,31 +862,53 @@ mod tests {
 
     #[test]
     fn ordered_records_refuse_failures_outside_next() {
-        // a TLC error past generation (a VIEW raising) and every sentinel no failure in Next
-        // writes, on the fault record and the encoding-limit record alike
+        // a raised fault in Next accepts EvalError, a table site, or Composed, and refuses
+        // post-generation (VIEW) and non-Next sentinels including NO_SITE
         for (site, named) in [
             (warpspec_abi::GENERATED_SITE, SiteRef::Generated),
             (warpspec_abi::NO_SITE, SiteRef::None),
             (TraceSlots::FORK_SITE, SiteRef::Fork),
             (TRUNCATED_SITE, SiteRef::Truncated),
         ] {
-            for at in [4, 5] {
-                let mut r = records();
-                r.site[at] = site;
-                assert_eq!(
-                    r.builds(2, 1).unwrap_err(),
-                    OrderedRecordError::Site { at, site: named },
-                    "{named:?} at {at}"
-                );
-            }
+            let mut r = records();
+            r.site[4] = site;
+            assert_eq!(
+                r.builds(2, 1).unwrap_err(),
+                OrderedRecordError::Site { at: 4, site: named },
+                "raised fault {named:?}"
+            );
         }
-        // a table site, an untabled error and a composition error stay faults in Next
         for site in [0, 7, warpspec_abi::COMPOSED_SITE] {
             let mut r = records();
             r.site[4] = site;
             assert!(matches!(
                 r.builds(2, 1).unwrap()[4].result,
                 Candidate::Fault { site: s, .. } if s == site
+            ));
+        }
+        // an encoding limit accepts a table site or NO_SITE (what the lowerer writes) and
+        // refuses EvalError, Composed and unrelated sentinels
+        for (site, named) in [
+            (0, SiteRef::EvalError),
+            (warpspec_abi::COMPOSED_SITE, SiteRef::Composed),
+            (warpspec_abi::GENERATED_SITE, SiteRef::Generated),
+            (TraceSlots::FORK_SITE, SiteRef::Fork),
+            (TRUNCATED_SITE, SiteRef::Truncated),
+        ] {
+            let mut r = records();
+            r.site[5] = site;
+            assert_eq!(
+                r.builds(2, 1).unwrap_err(),
+                OrderedRecordError::Site { at: 5, site: named },
+                "encoding limit {named:?}"
+            );
+        }
+        for site in [7, warpspec_abi::NO_SITE] {
+            let mut r = records();
+            r.site[5] = site;
+            assert!(matches!(
+                r.builds(2, 1).unwrap()[5].result,
+                Candidate::Overflow { site: s, .. } if s == site
             ));
         }
     }
