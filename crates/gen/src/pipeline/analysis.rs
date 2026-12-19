@@ -88,8 +88,25 @@ pub(super) struct SearchPlan<'a> {
     pub invariants: Vec<Scoped<'a, ActiveCheck<'a>>>,
 }
 
-impl<'a> SearchPlan<'a> {
-    fn new(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
+/// A frame whose deferred LET definitions are resolved, before value admission runs
+enum PreparedFrame<'a> {
+    Values {
+        depth: usize,
+        bindings: &'a [CapturedBinding],
+    },
+    Definitions(&'a LetGroup),
+}
+
+/// Startup actions and invariants with deferred bindings resolved, ready for call-graph
+/// construction and step-2 admission
+struct PreparedPlan<'a> {
+    init: &'a Expr,
+    actions: Vec<(&'a StartupAction<'a>, Vec<PreparedFrame<'a>>)>,
+    invariants: Vec<(&'a ActiveCheck<'a>, Vec<PreparedFrame<'a>>)>,
+}
+
+impl<'a> PreparedPlan<'a> {
+    fn prepare(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
         if input.request.purpose() == ModelPurpose::VerdictReady {
             uncompiled_checks(input)?;
         }
@@ -100,17 +117,16 @@ impl<'a> SearchPlan<'a> {
         };
         let mut actions = Vec::with_capacity(input.actions.len());
         for a in &input.actions {
-            let frames = captures(input, a.expr, &a.scope, || {
+            let frames = resolve_deferred(input, &a.scope, || {
                 format!("action {} at split {}", a.name, a.split)
             })?;
-            actions.push(Scoped { root: a, frames });
+            actions.push((a, frames));
         }
         let mut invariants = Vec::with_capacity(input.checks.invariants.len());
         for c in &input.checks.invariants {
-            let frames = captures(input, c.expr, &c.scope, || {
-                format!("invariant {}", c.source.name)
-            })?;
-            invariants.push(Scoped { root: c, frames });
+            let frames =
+                resolve_deferred(input, &c.scope, || format!("invariant {}", c.source.name))?;
+            invariants.push((c, frames));
         }
         Ok(Self {
             init,
@@ -125,12 +141,12 @@ impl<'a> SearchPlan<'a> {
         for (expr, frames) in self
             .actions
             .iter()
-            .map(|a| (a.root.expr, &a.frames))
-            .chain(self.invariants.iter().map(|c| (c.root.expr, &c.frames)))
+            .map(|(a, fs)| (a.expr, fs))
+            .chain(self.invariants.iter().map(|(c, fs)| (c.expr, fs)))
         {
             roots.push(expr);
             for frame in frames {
-                if let Capture::Definitions(group) = frame {
+                if let PreparedFrame::Definitions(group) = frame {
                     roots.extend(group.defs.iter().map(|d| &d.body));
                 }
             }
@@ -142,77 +158,125 @@ impl<'a> SearchPlan<'a> {
         roots.extend(&plan.fairness);
         roots
     }
-}
 
-/// A deferred LET slot has a lexical definition in the resolved tree. Unlike an operator
-/// argument, its identity follows from the predicate site alone, without running the split
-fn enclosing_lets<'a>(expr: &'a Expr, site: ExprId, groups: &mut Vec<&'a LetGroup>) -> bool {
-    if expr.id() == site {
-        return true;
-    }
-    let mut found = false;
-    expr.each_child(&mut |child| found = found || enclosing_lets(child, site, groups));
-    if found && let ExprKind::Let(group, _) = &expr.kind {
-        groups.push(group);
-    }
-    found
-}
-
-fn captures<'a>(
-    input: &'a CompilerInput<'_>,
-    expr: &Expr,
-    scope: &'a CapturedScope,
-    label: impl Fn() -> String,
-) -> Result<Vec<Capture<'a>>, DeclineReason> {
-    let mut groups = Vec::new();
-    if scope
-        .frames
-        .iter()
-        .flatten()
-        .any(|b| matches!(b, CapturedBinding::Deferred(DeferredBinding::Definition)))
-    {
-        input
-            .program
-            .ops
-            .iter()
-            .map(|(_, op)| &op.body)
-            .chain([&input.plan.next])
-            .any(|root| enclosing_lets(root, expr.id(), &mut groups));
-    }
-    let mut groups = groups.into_iter();
-    let mut frames = Vec::with_capacity(scope.frames.len());
-    for (depth, frame) in scope.frames.iter().enumerate() {
-        if !frame.is_empty()
-            && frame
-                .iter()
-                .all(|b| matches!(b, CapturedBinding::Deferred(DeferredBinding::Definition)))
-            && let Some(group) = groups.next().filter(|g| g.defs.len() == frame.len())
-        {
-            nonrecursive(group)?;
-            frames.push(Capture::Definitions(group));
-            continue;
+    fn admit(self) -> Result<SearchPlan<'a>, DeclineReason> {
+        let mut actions = Vec::with_capacity(self.actions.len());
+        for (a, frames) in self.actions {
+            let frames =
+                admit_frames(frames, || format!("action {} at split {}", a.name, a.split))?;
+            actions.push(Scoped { root: a, frames });
         }
-        let mut values = Vec::with_capacity(frame.len());
-        for (index, binding) in frame.iter().enumerate() {
-            let slot = || format!("{} capture {depth}:{index}", label());
-            match binding {
-                CapturedBinding::Value(Ok(value)) => values.push(value),
-                CapturedBinding::Value(Err(err)) => {
-                    return Err(DeclineReason::StartupAdmission {
-                        slot: slot(),
-                        err: err.clone(),
-                    });
-                }
-                CapturedBinding::Deferred(kind) => {
-                    return Err(DeclineReason::UnsupportedFeature {
-                        why: format!("{} is a deferred {kind:?}", slot()),
-                    });
+        let mut invariants = Vec::with_capacity(self.invariants.len());
+        for (c, frames) in self.invariants {
+            let frames = admit_frames(frames, || format!("invariant {}", c.source.name))?;
+            invariants.push(Scoped { root: c, frames });
+        }
+        Ok(SearchPlan {
+            init: self.init,
+            actions,
+            invariants,
+        })
+    }
+}
+
+impl<'a> SearchPlan<'a> {
+    #[cfg(feature = "fixtures")]
+    fn new(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
+        let plan = PreparedPlan::prepare(input)?.admit()?;
+        plan.check_nonrecursive_captures()?;
+        Ok(plan)
+    }
+
+    fn check_nonrecursive_captures(&self) -> Result<(), DeclineReason> {
+        for frames in self
+            .actions
+            .iter()
+            .map(|a| &a.frames)
+            .chain(self.invariants.iter().map(|c| &c.frames))
+        {
+            for frame in frames {
+                if let Capture::Definitions(group) = frame {
+                    nonrecursive(group)?;
                 }
             }
         }
-        frames.push(Capture::Values(values));
+        Ok(())
+    }
+}
+
+/// Resolve each captured frame's deferred bindings against the frozen program's LET groups
+/// without inspecting startup value admission yet
+fn resolve_deferred<'a>(
+    input: &'a CompilerInput<'_>,
+    scope: &'a CapturedScope,
+    label: impl Fn() -> String,
+) -> Result<Vec<PreparedFrame<'a>>, DeclineReason> {
+    let mut frames = Vec::with_capacity(scope.frames.len());
+    for (depth, frame) in scope.frames.iter().enumerate() {
+        if let Some(CapturedBinding::Deferred(DeferredBinding::Definition(first_id))) =
+            frame.first()
+            && let Some(&group) = input.let_groups.get(first_id)
+            && group.defs.len() == frame.len()
+            && frame.iter().zip(&group.defs).all(|(binding, def)| {
+                matches!(
+                    binding,
+                    CapturedBinding::Deferred(DeferredBinding::Definition(id))
+                        if *id == def.body.id()
+                )
+            })
+        {
+            frames.push(PreparedFrame::Definitions(group));
+            continue;
+        }
+        for (index, binding) in frame.iter().enumerate() {
+            if let CapturedBinding::Deferred(kind) = binding {
+                return Err(DeclineReason::UnsupportedFeature {
+                    why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
+                });
+            }
+        }
+        frames.push(PreparedFrame::Values {
+            depth,
+            bindings: frame,
+        });
     }
     frames.reverse();
+    Ok(frames)
+}
+
+fn admit_frames<'a>(
+    prepared: Vec<PreparedFrame<'a>>,
+    label: impl Fn() -> String,
+) -> Result<Vec<Capture<'a>>, DeclineReason> {
+    let mut frames = Vec::with_capacity(prepared.len());
+    for frame in prepared {
+        match frame {
+            PreparedFrame::Definitions(group) => frames.push(Capture::Definitions(group)),
+            PreparedFrame::Values { depth, bindings } => {
+                let mut values = Vec::with_capacity(bindings.len());
+                for (index, binding) in bindings.iter().enumerate() {
+                    match binding {
+                        CapturedBinding::Value(Ok(value)) => values.push(value),
+                        CapturedBinding::Value(Err(err)) => {
+                            return Err(DeclineReason::StartupAdmission {
+                                slot: format!("{} capture {depth}:{index}", label()),
+                                err: err.clone(),
+                            });
+                        }
+                        CapturedBinding::Deferred(kind) => {
+                            return Err(DeclineReason::UnsupportedFeature {
+                                why: format!(
+                                    "{} capture {depth}:{index} is a deferred {kind:?}",
+                                    label()
+                                ),
+                            });
+                        }
+                    }
+                }
+                frames.push(Capture::Values(values));
+            }
+        }
+    }
     Ok(frames)
 }
 
@@ -222,8 +286,7 @@ fn captures<'a>(
 /// covers without evaluating anything again
 pub struct Solved<'i, 's> {
     input: &'i CompilerInput<'s>,
-    // only a layout fixture can skip analysis and pass its decline on to specialization
-    pub(super) search: Result<SearchPlan<'i>, DeclineReason>,
+    pub(super) search: SearchPlan<'i>,
     opts: CompileOptions,
     analysis: Analysis,
     proofs: HashMap<ExprId, Summary>,
@@ -278,16 +341,16 @@ impl<'i, 's> Solved<'i, 's> {
         input: &'i CompilerInput<'s>,
         opts: CompileOptions,
         analysis: Analysis,
-    ) -> Self {
-        Solved {
+    ) -> Result<Self, DeclineReason> {
+        Ok(Solved {
             input,
-            search: SearchPlan::new(input),
+            search: SearchPlan::new(input)?,
             opts,
             analysis,
             proofs: HashMap::new(),
             generated: Vec::new(),
             view: None,
-        }
+        })
     }
 }
 
@@ -306,10 +369,11 @@ pub fn analyze<'i, 's>(
     opts: CompileOptions,
 ) -> Result<Solved<'i, 's>, DeclineReason> {
     let plan = input.plan;
-    let search = SearchPlan::new(input)?;
-    let graph = CallGraph::new(input, search.roots(input));
+    let prepared = PreparedPlan::prepare(input)?;
+    let graph = CallGraph::new(input, prepared.roots(input));
     unsupported(input, &graph)?;
     admission(input, &graph)?;
+    let search = prepared.admit()?;
     if plan.symmetry.is_some() {
         return Err(DeclineReason::UnsupportedFeature {
             why: "SYMMETRY keeps permuted states the analysis does not follow".into(),
@@ -344,7 +408,7 @@ pub fn analyze<'i, 's>(
             scc,
         });
     }
-    recursive_lets(input, &graph)?;
+    recursive_lets(input, &graph, &search)?;
 
     let reach = solve::solve(input, &search).map_err(|h| halted(input, h))?;
 
@@ -384,7 +448,7 @@ pub fn analyze<'i, 's>(
     effects(input, &op_effects, reached)?;
     Ok(Solved {
         input,
-        search: Ok(search),
+        search,
         opts,
         analysis: Analysis {
             op_classes,
@@ -534,7 +598,12 @@ fn nonrecursive(group: &LetGroup) -> Result<(), DeclineReason> {
     Ok(())
 }
 
-fn recursive_lets(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
+fn recursive_lets(
+    input: &CompilerInput<'_>,
+    graph: &CallGraph,
+    search: &SearchPlan<'_>,
+) -> Result<(), DeclineReason> {
+    search.check_nonrecursive_captures()?;
     let mut result = Ok(());
     each_reached(input, graph, &mut |_, e| {
         if result.is_ok()

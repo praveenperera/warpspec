@@ -114,7 +114,7 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
             why: "the search performs effects this target does not allow".into(),
         });
     }
-    let search = layout.solved().search.as_ref().map_err(Clone::clone)?;
+    let search = &layout.solved().search;
     let mut s = Spec::new(input, analysis, plan);
     let init = s.init(search.init)?;
     let next = s.next(search)?;

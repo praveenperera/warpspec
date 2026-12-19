@@ -67,7 +67,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Draws, Machine, Register};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
-use crate::startup::{FrozenChecks, Started, program_exprs};
+use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::value::{self, Budget, Value, visit_lazy_values};
 
 /// Why startup's state cannot leave the machine that computed it, so nothing but that machine
@@ -542,7 +542,7 @@ unsafe impl StartupSource for StartupSnapshot {
             Draws::Startup => return Err(CompileDecline::StartupDraws),
             Draws::None | Draws::Other => {}
         }
-        let exprs = program_exprs(&self.program);
+        let (exprs, let_groups) = program_nodes(&self.program);
         let (startup, thawed) = self
             .store
             .canonicalize(|admit| self.checks.thaw(&exprs, admit));
@@ -565,6 +565,7 @@ unsafe impl StartupSource for StartupSnapshot {
             permutations,
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
+            let_groups,
             request,
         })
     }

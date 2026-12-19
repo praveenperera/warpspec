@@ -216,7 +216,7 @@ pub struct Slot {
     pub split: u64,
     /// The resolved predicate site in the frozen program
     pub source: ExprId,
-    /// The label and arguments as recorded by startup
+    /// The action label name as recorded by startup
     pub name: String,
     /// Arguments on the trace label, distinct from local bindings
     pub args: ActionArgs,

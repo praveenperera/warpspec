@@ -303,3 +303,52 @@ Next == Use(Inc)",
         Err(DeclineReason::UnsupportedFeature { .. })
     ));
 }
+
+#[test]
+fn promoted_property_with_let_capture_compiles_and_checks() {
+    let snap = frozen(
+        r"Init == x = 0
+Next == x < 3 /\ x' = x + 1
+PropLet == LET k == 1 IN [](x <= k)
+PropQuantLet == \A i \in 1..2 : LET k == i * 2 IN [](x <= k)",
+        "PROPERTY PropLet\nPROPERTY PropQuantLet",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    let verified = core(&input);
+    let package = lower(verified).unwrap();
+    let module = package.lir().unwrap();
+    let it = Interp::new(module).unwrap();
+    let check = |x| {
+        it.call(
+            "invariants_hold",
+            &mut [Value::Array(vec![Value::int(Int::U64, x)])],
+            None,
+        )
+        .unwrap()
+        .bits()
+        .unwrap()
+    };
+    // x = 0, 1 satisfy k = 1, 2, 4; x = 2 violates PropLet (invariant index 1)
+    assert_eq!((check(0), check(1), check(2)), (0, 0, 1));
+}
+
+#[test]
+fn verify_startup_rejects_probe_program_for_verdict_input() {
+    let snap = frozen(
+        r"Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Live == <>(x = 1)",
+        "PROPERTY Live",
+    );
+    let probe_input = snap
+        .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+        .unwrap();
+    let verdict_input = snap.compiler_input(VERDICT).unwrap();
+    let probe_core = core(&probe_input);
+    assert_eq!(
+        probe_core.program().verify_startup(&verdict_input),
+        Err(CoreVerifyError::CheckPlan(
+            verdict_input.checks.invariants.len()
+        ))
+    );
+}
