@@ -36,13 +36,14 @@ mod value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
-use warpspec_sema::hir::{ExprId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
     AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
 };
 
+use super::analysis::{Capture, SearchPlan};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
     Stmt, needs_runtime,
@@ -113,10 +114,11 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
             why: "the search performs effects this target does not allow".into(),
         });
     }
+    let search = &layout.solved().search;
     let mut s = Spec::new(input, analysis, plan);
-    let init = s.init()?;
-    let next = s.next()?;
-    let invariants = s.invariants()?;
+    let init = s.init(search.init)?;
+    let next = s.next(search)?;
+    let invariants = s.invariants(search)?;
     let view = s.view()?;
     let init_reads = s.init_reads;
     let program = s.b.finish(CoreParts {
@@ -345,19 +347,14 @@ impl<'a> Spec<'a> {
         self.layout.schema.vars[v.index()].sort.clone()
     }
 
-    fn init(&mut self) -> Result<Action, DeclineReason> {
-        let Some(init) = &self.input.plan.init else {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "the SPECIFICATION has no initial predicate".into(),
-            });
-        };
+    fn init(&mut self, init: &'a Expr) -> Result<Action, DeclineReason> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
         self.phase = EffectPhase::Init;
         let st = St {
             mode: Mode::Init,
             primed: vec![None; self.vars()],
         };
-        let r = self.action_root(init, st, false);
+        let r = self.action_root(init, &None, st);
         let left = self.regs.take().unwrap_or_default();
         self.int_registers = left
             .into_iter()
@@ -367,40 +364,50 @@ impl<'a> Spec<'a> {
         r
     }
 
-    fn next(&mut self) -> Result<Vec<Slot>, DeclineReason> {
+    fn next(&mut self, search: &SearchPlan<'a>) -> Result<Vec<Slot>, DeclineReason> {
         self.phase = EffectPhase::Successor;
-        let st = St {
-            mode: Mode::Next,
-            primed: vec![None; self.vars()],
-        };
-        let actions = &self.input.actions;
-        let body = if !actions.is_empty() && actions.iter().all(|a| a.scope.frames.is_empty()) {
-            let mut choices = Vec::with_capacity(actions.len());
-            for a in actions {
-                choices.push(self.action_root(a.expr, st.clone(), false)?)
-            }
-            action::choose(choices)
-        } else {
-            self.action_root(&self.input.plan.next, st, true)?
-        };
-        Ok(vec![Slot {
-            name: "Next".into(),
-            body,
-        }])
+        let mut slots = Vec::with_capacity(search.actions.len());
+        for action in &search.actions {
+            let a = action.root;
+            let tlc_action_id = u32::try_from(a.split).map_err(|_| DeclineReason::LayoutLimit {
+                var: None,
+                why: "a TLC action index past the ABI's range".into(),
+            })?;
+            let st = St {
+                mode: Mode::Next,
+                primed: vec![None; self.vars()],
+            };
+            let env = environment(&action.frames);
+            slots.push(Slot {
+                tlc_action_id,
+                split: a.split,
+                source: a.expr.id(),
+                name: a.name.clone(),
+                args: a.args.clone(),
+                scope: a.scope.clone(),
+                body: self.action_root(a.expr, &env, st)?,
+            });
+        }
+        Ok(slots)
     }
 
-    fn invariants(&mut self) -> Result<Vec<Invariant>, DeclineReason> {
+    fn invariants(&mut self, search: &SearchPlan<'a>) -> Result<Vec<Invariant>, DeclineReason> {
         self.phase = EffectPhase::State;
-        let mut out = Vec::with_capacity(self.input.checks.invariants.len());
-        for check in &self.input.checks.invariants {
-            let (name, e) = (&check.source.name, check.expr);
+        let mut out = Vec::with_capacity(search.invariants.len());
+        for (index, check) in search.invariants.iter().enumerate() {
+            let c = check.root;
             let st = St {
                 mode: Mode::State,
                 primed: vec![None; self.vars()],
             };
-            let body = self.block(|s| s.truth(e, &None, &st, "an invariant"))?;
+            let env = environment(&check.frames);
+            let body = self.block(|s| s.truth(c.expr, &env, &st, "an invariant"))?;
             out.push(Invariant {
-                name: name.clone(),
+                index,
+                name: c.source.name.clone(),
+                property: c.source.property.clone(),
+                source: c.expr.id(),
+                scope: c.scope.clone(),
                 body,
             });
         }
@@ -495,6 +502,20 @@ impl<'a> Spec<'a> {
         }
         Ok(())
     }
+}
+
+/// Bind the same frames the solver used, without evaluating startup expressions again
+fn environment<'a>(frames: &[Capture<'a>]) -> Env<'a> {
+    frames.iter().fold(None, |env, frame| match frame {
+        Capture::Values(values) => env::push(
+            &env,
+            values
+                .iter()
+                .map(|&v| env::Bound::Val(CoreVal::Static(v.clone())))
+                .collect(),
+        ),
+        Capture::Definitions(group) => env::let_frame(group, &env),
+    })
 }
 
 /// The Boolean `v` certainly is, if known

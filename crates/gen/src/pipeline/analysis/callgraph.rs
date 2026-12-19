@@ -8,7 +8,9 @@ use warpspec_sema::hir::{Expr, ExprKind, OpId};
 use warpspec_sema::startup::CompilerInput;
 
 /// Which operators each operator's body names, and which the search reaches
-pub(crate) struct CallGraph {
+pub(crate) struct CallGraph<'p> {
+    /// The executable roots, including definitions from captured frames
+    pub roots: Vec<&'p Expr>,
     /// The operators each operator's body calls or passes, by [`OpId`]
     pub edges: Vec<Vec<OpId>>,
     /// Whether the search evaluates the operator, by [`OpId`]
@@ -33,9 +35,9 @@ pub(crate) fn refs(e: &Expr, out: &mut BTreeSet<OpId>) {
     e.each_child(&mut |c| refs(c, out));
 }
 
-impl CallGraph {
+impl<'p> CallGraph<'p> {
     /// The call graph of `input`'s program, reached from the expressions its search evaluates
-    pub fn new(input: &CompilerInput<'_>) -> Self {
+    pub fn new(input: &CompilerInput<'_>, roots: Vec<&'p Expr>) -> Self {
         let ops = &input.program.ops;
         let edges: Vec<Vec<OpId>> = ops
             .iter()
@@ -50,11 +52,11 @@ impl CallGraph {
             .collect();
         let mut reachable = vec![false; ops.len()];
         let mut work: Vec<OpId> = {
-            let mut roots = BTreeSet::new();
-            for e in super::roots(input) {
-                refs(e, &mut roots);
+            let mut calls = BTreeSet::new();
+            for e in &roots {
+                refs(e, &mut calls);
             }
-            roots.into_iter().collect()
+            calls.into_iter().collect()
         };
         while let Some(id) = work.pop() {
             if std::mem::replace(&mut reachable[id.index()], true) {
@@ -62,7 +64,11 @@ impl CallGraph {
             }
             work.extend(edges[id.index()].iter().copied());
         }
-        Self { edges, reachable }
+        Self {
+            roots,
+            edges,
+            reachable,
+        }
     }
 
     /// The strongly connected components, callees before their callers
@@ -137,8 +143,9 @@ mod tests {
     use super::CallGraph;
     use warpspec_sema::hir::OpId;
 
-    fn graph(edges: &[&[usize]]) -> CallGraph {
+    fn graph(edges: &[&[usize]]) -> CallGraph<'static> {
         CallGraph {
+            roots: Vec::new(),
             edges: edges
                 .iter()
                 .map(|es| es.iter().map(|&i| OpId::from_index(i)).collect())

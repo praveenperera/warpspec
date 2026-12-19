@@ -5,12 +5,11 @@
 //! and either returns the [`Solved`] check or declines with one typed reason, checked in this
 //! order:
 //!
-//! 1. [`DeclineReason::UnsupportedFeature`]: a verdict-bearing compilation, which needs the
-//!    checks startup made active that the compiler input does not carry yet; no initial
-//!    predicate; or a reachable construct no engine evaluates
+//! 1. An active check the verdict model cannot make, a missing initial predicate, a
+//!    capture the compiler cannot represent or a construct no engine evaluates
 //! 2. [`DeclineReason::StartupAdmission`]: a reachable cfg constant, kept definition,
-//!    recursive function domain or (when the search reads registers) register that startup
-//!    could not admit as a canonical value
+//!    captured action/invariant value, recursive function domain or (when the search reads
+//!    registers) register that startup could not admit as a canonical value
 //! 3. [`DeclineReason::UnsupportedFeature`]: a SYMMETRY, whose permuted states the solve does
 //!    not follow
 //! 4. [`DeclineReason::UnboundedRecursion`]: a reachable call cycle with no proven
@@ -42,8 +41,11 @@ mod transfer;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpId};
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LetGroup, OpId};
+use warpspec_sema::startup::{
+    ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
+};
+use warpspec_value::canon::CanonValue;
 
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::domain::{Cover, Iv};
@@ -67,12 +69,220 @@ pub enum Proof {
     },
 }
 
+/// One lexical frame, with no deferred argument or failed admission left to interpret
+pub(super) enum Capture<'a> {
+    Values(Vec<&'a CanonValue>),
+    Definitions(&'a LetGroup),
+}
+
+/// The predicate and its frames, in the order in which to push them
+pub(super) struct Scoped<'a, T> {
+    pub root: &'a T,
+    pub frames: Vec<Capture<'a>>,
+}
+
+/// The executable part of startup, shared by the solver and the specializer
+pub(super) struct SearchPlan<'a> {
+    pub init: &'a Expr,
+    pub actions: Vec<Scoped<'a, StartupAction<'a>>>,
+    pub invariants: Vec<Scoped<'a, ActiveCheck<'a>>>,
+}
+
+/// A frame whose deferred LET definitions are resolved, before value admission runs
+enum PreparedFrame<'a> {
+    Values {
+        depth: usize,
+        bindings: Vec<&'a Result<CanonValue, warpspec_value::canon::AdmissionError>>,
+    },
+    Definitions(&'a LetGroup),
+}
+
+/// Startup actions and invariants with deferred bindings resolved, ready for call-graph
+/// construction and step-2 admission
+struct PreparedPlan<'a> {
+    init: &'a Expr,
+    actions: Vec<(&'a StartupAction<'a>, Vec<PreparedFrame<'a>>)>,
+    invariants: Vec<(&'a ActiveCheck<'a>, Vec<PreparedFrame<'a>>)>,
+}
+
+impl<'a> PreparedPlan<'a> {
+    fn prepare(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
+        if input.request.purpose() == ModelPurpose::VerdictReady {
+            uncompiled_checks(input)?;
+        }
+        let Some(init) = &input.plan.init else {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "the specification states no initial predicate".into(),
+            });
+        };
+        let mut actions = Vec::with_capacity(input.actions.len());
+        for a in &input.actions {
+            let frames = resolve_deferred(input, &a.scope, || {
+                format!("action {} at split {}", a.name, a.split)
+            })?;
+            actions.push((a, frames));
+        }
+        let mut invariants = Vec::with_capacity(input.checks.invariants.len());
+        for c in &input.checks.invariants {
+            let frames =
+                resolve_deferred(input, &c.scope, || format!("invariant {}", c.source.name))?;
+            invariants.push((c, frames));
+        }
+        Ok(Self {
+            init,
+            actions,
+            invariants,
+        })
+    }
+
+    fn roots(&self, input: &'a CompilerInput<'_>) -> Vec<&'a Expr> {
+        let plan = input.plan;
+        let mut roots = vec![self.init];
+        for (expr, frames) in self
+            .actions
+            .iter()
+            .map(|(a, fs)| (a.expr, fs))
+            .chain(self.invariants.iter().map(|(c, fs)| (c.expr, fs)))
+        {
+            roots.push(expr);
+            for frame in frames {
+                if let PreparedFrame::Definitions(group) = frame {
+                    roots.extend(group.defs.iter().map(|d| &d.body));
+                }
+            }
+        }
+        roots.extend(&plan.constraints);
+        roots.extend(&plan.action_constraints);
+        roots.extend(&plan.view);
+        roots.extend(&plan.symmetry);
+        roots.extend(&plan.fairness);
+        roots
+    }
+
+    fn admit(self) -> Result<SearchPlan<'a>, DeclineReason> {
+        let mut actions = Vec::with_capacity(self.actions.len());
+        for (a, frames) in self.actions {
+            let frames =
+                admit_frames(frames, || format!("action {} at split {}", a.name, a.split))?;
+            actions.push(Scoped { root: a, frames });
+        }
+        let mut invariants = Vec::with_capacity(self.invariants.len());
+        for (c, frames) in self.invariants {
+            let frames = admit_frames(frames, || format!("invariant {}", c.source.name))?;
+            invariants.push(Scoped { root: c, frames });
+        }
+        Ok(SearchPlan {
+            init: self.init,
+            actions,
+            invariants,
+        })
+    }
+}
+
+impl<'a> SearchPlan<'a> {
+    #[cfg(feature = "fixtures")]
+    fn new(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
+        let plan = PreparedPlan::prepare(input)?.admit()?;
+        plan.check_nonrecursive_captures()?;
+        Ok(plan)
+    }
+
+    fn check_nonrecursive_captures(&self) -> Result<(), DeclineReason> {
+        for frames in self
+            .actions
+            .iter()
+            .map(|a| &a.frames)
+            .chain(self.invariants.iter().map(|c| &c.frames))
+        {
+            for frame in frames {
+                if let Capture::Definitions(group) = frame {
+                    nonrecursive(group)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve each captured frame's deferred bindings against the frozen program's LET groups
+/// without inspecting startup value admission yet
+fn resolve_deferred<'a>(
+    input: &'a CompilerInput<'_>,
+    scope: &'a CapturedScope,
+    label: impl Fn() -> String,
+) -> Result<Vec<PreparedFrame<'a>>, DeclineReason> {
+    let mut frames = Vec::with_capacity(scope.frames.len());
+    for (depth, frame) in scope.frames.iter().enumerate() {
+        if let Some(CapturedBinding::Deferred(DeferredBinding::Definition(first_id))) =
+            frame.first()
+            && let Some(&group) = input.let_groups.get(first_id)
+            && group.defs.len() == frame.len()
+            && frame.iter().zip(&group.defs).all(|(binding, def)| {
+                matches!(
+                    binding,
+                    CapturedBinding::Deferred(DeferredBinding::Definition(id))
+                        if *id == def.body.id()
+                )
+            })
+        {
+            frames.push(PreparedFrame::Definitions(group));
+            continue;
+        }
+        let mut values = Vec::with_capacity(frame.len());
+        for (index, binding) in frame.iter().enumerate() {
+            match binding {
+                CapturedBinding::Value(value) => values.push(value),
+                CapturedBinding::Deferred(kind) => {
+                    return Err(DeclineReason::UnsupportedFeature {
+                        why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
+                    });
+                }
+            }
+        }
+        frames.push(PreparedFrame::Values {
+            depth,
+            bindings: values,
+        });
+    }
+    frames.reverse();
+    Ok(frames)
+}
+
+fn admit_frames<'a>(
+    prepared: Vec<PreparedFrame<'a>>,
+    label: impl Fn() -> String,
+) -> Result<Vec<Capture<'a>>, DeclineReason> {
+    let mut frames = Vec::with_capacity(prepared.len());
+    for frame in prepared {
+        match frame {
+            PreparedFrame::Definitions(group) => frames.push(Capture::Definitions(group)),
+            PreparedFrame::Values { depth, bindings } => {
+                let mut values = Vec::with_capacity(bindings.len());
+                for (index, binding) in bindings.into_iter().enumerate() {
+                    match binding {
+                        Ok(value) => values.push(value),
+                        Err(err) => {
+                            return Err(DeclineReason::StartupAdmission {
+                                slot: format!("{} capture {depth}:{index}", label()),
+                                err: err.clone(),
+                            });
+                        }
+                    }
+                }
+                frames.push(Capture::Values(values));
+            }
+        }
+    }
+    Ok(frames)
+}
+
 /// A check the analysis accepted: its classes and the reachable states, solved once
 ///
 /// Only [`analyze`] builds one, and [`crate::pipeline::schema::infer_schema`] encodes its
 /// covers without evaluating anything again
 pub struct Solved<'i, 's> {
     input: &'i CompilerInput<'s>,
+    pub(super) search: SearchPlan<'i>,
     opts: CompileOptions,
     analysis: Analysis,
     proofs: HashMap<ExprId, Summary>,
@@ -127,15 +337,16 @@ impl<'i, 's> Solved<'i, 's> {
         input: &'i CompilerInput<'s>,
         opts: CompileOptions,
         analysis: Analysis,
-    ) -> Self {
-        Solved {
+    ) -> Result<Self, DeclineReason> {
+        Ok(Solved {
             input,
+            search: SearchPlan::new(input)?,
             opts,
             analysis,
             proofs: HashMap::new(),
             generated: Vec::new(),
             view: None,
-        }
+        })
     }
 }
 
@@ -154,19 +365,11 @@ pub fn analyze<'i, 's>(
     opts: CompileOptions,
 ) -> Result<Solved<'i, 's>, DeclineReason> {
     let plan = input.plan;
-    match input.request.purpose() {
-        ModelPurpose::VerdictReady => uncompiled_checks(input)?,
-        // a probe reports no verdict, so the checks it leaves out change no answer
-        ModelPurpose::Probe => {}
-    }
-    let Some(init) = &plan.init else {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "the specification states no initial predicate".into(),
-        });
-    };
-    let graph = CallGraph::new(input);
+    let prepared = PreparedPlan::prepare(input)?;
+    let graph = CallGraph::new(input, prepared.roots(input));
     unsupported(input, &graph)?;
     admission(input, &graph)?;
+    let search = prepared.admit()?;
     if plan.symmetry.is_some() {
         return Err(DeclineReason::UnsupportedFeature {
             why: "SYMMETRY keeps permuted states the analysis does not follow".into(),
@@ -201,9 +404,9 @@ pub fn analyze<'i, 's>(
             scc,
         });
     }
-    recursive_lets(input, &graph)?;
+    recursive_lets(input, &graph, &search)?;
 
-    let reach = solve::solve(input, init).map_err(|h| halted(input, h))?;
+    let reach = solve::solve(input, &search).map_err(|h| halted(input, h))?;
 
     let class_of = |s: Summary| match (s.effects.any(), s.may_fault) {
         (true, _) => ExprClass::Effectful,
@@ -233,12 +436,15 @@ pub fn analyze<'i, 's>(
         unknown_call: !plan.fairness.is_empty(),
         ..EffectSummary::default()
     };
-    let reached = roots(input)
+    let reached = graph
+        .roots
+        .iter()
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
-    effects(input, &graph, &op_effects, reached)?;
+    effects(input, &op_effects, reached)?;
     Ok(Solved {
         input,
+        search,
         opts,
         analysis: Analysis {
             op_classes,
@@ -298,14 +504,14 @@ fn owner(input: &CompilerInput<'_>, id: ExprId) -> Option<OpId> {
 /// Calls `f` on every expression the search evaluates, with the operator whose body holds it
 fn each_reached<'p>(
     input: &'p CompilerInput<'_>,
-    graph: &CallGraph,
+    graph: &CallGraph<'p>,
     f: &mut dyn FnMut(Option<OpId>, &'p Expr),
 ) {
     fn walk<'p>(owner: Option<OpId>, e: &'p Expr, f: &mut dyn FnMut(Option<OpId>, &'p Expr)) {
         f(owner, e);
         e.each_child(&mut |c| walk(owner, c, f));
     }
-    for root in roots(input) {
+    for root in &graph.roots {
         walk(None, root, f);
     }
     for (id, op) in input.program.ops.iter() {
@@ -378,41 +584,48 @@ fn admission(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decline
     Ok(())
 }
 
-fn recursive_lets(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
-    let mut found = None;
+fn nonrecursive(group: &LetGroup) -> Result<(), DeclineReason> {
+    if let Some(d) = group.defs.iter().find(|d| d.recursive) {
+        return Err(DeclineReason::UnboundedRecursion {
+            scc: Vec::new(),
+            why: format!("LET definition {} is recursive", d.name),
+        });
+    }
+    Ok(())
+}
+
+fn recursive_lets(
+    input: &CompilerInput<'_>,
+    graph: &CallGraph,
+    search: &SearchPlan<'_>,
+) -> Result<(), DeclineReason> {
+    search.check_nonrecursive_captures()?;
+    let mut result = Ok(());
     each_reached(input, graph, &mut |_, e| {
-        if found.is_none()
+        if result.is_ok()
             && let ExprKind::Let(g, _) = &e.kind
-            && let Some(d) = g.defs.iter().find(|d| d.recursive)
         {
-            found = Some(d.name.clone());
+            result = nonrecursive(g);
         }
     });
-    match found {
-        Some(name) => Err(DeclineReason::UnboundedRecursion {
-            scc: Vec::new(),
-            why: format!("LET definition {name} is recursive"),
-        }),
-        None => Ok(()),
-    }
+    result
 }
 
 /// Declines effects the target cannot perform
 fn effects(
     input: &CompilerInput<'_>,
-    graph: &CallGraph,
     op_effects: &[EffectSummary],
     reached: EffectSummary,
 ) -> Result<(), DeclineReason> {
     let target = input.request.target();
     let denied = target.effects() == EffectGrant::Denied;
-    // the operator to name: the first reachable one whose own effects show the problem
+    // the operator to name: the first solver-proven one whose own effects show the problem
     let owner = |bad: &dyn Fn(EffectSummary) -> bool| {
         input
             .program
             .ops
             .iter()
-            .find(|(id, _)| graph.reachable[id.index()] && bad(op_effects[id.index()]))
+            .find(|(id, _)| bad(op_effects[id.index()]))
             .map(|(id, _)| id)
     };
     if !input.plan.fairness.is_empty() && denied {
@@ -438,12 +651,12 @@ fn effects(
     Ok(())
 }
 
-/// Only unscoped state predicates have a compiled evaluator
+/// Only state invariants have a compiled evaluator
 pub(super) fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
     if let Some((kind, check)) = input
         .checks
         .all()
-        .find(|(kind, c)| *kind != CheckKind::Invariant || !c.scope.frames.is_empty())
+        .find(|(kind, _)| *kind != CheckKind::Invariant)
     {
         return Err(DeclineReason::UncompiledCheck {
             kind,
@@ -451,12 +664,4 @@ pub(super) fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), Decline
         });
     }
     Ok(())
-}
-
-fn roots<'a>(input: &'a CompilerInput<'_>) -> impl Iterator<Item = &'a Expr> {
-    input
-        .plan
-        .recovery_reads()
-        .chain(input.checks.invariants.iter().map(|c| c.expr))
-        .chain(&input.plan.fairness)
 }

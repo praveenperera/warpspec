@@ -20,13 +20,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use warpspec_sema::hir::{Expr, ExprId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
 use super::domain::{Cover, Lost, Val};
 use super::rules::Rules;
-use super::transfer::{Cx, Flow, Halt, R, Summary, gap};
+use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
+use super::{Capture, SearchPlan};
 
 /// States the walk visits one by one before it keeps covers instead
 const STATE_LIMIT: usize = 20_000;
@@ -79,19 +80,19 @@ fn exact(st: &[Val]) -> Option<Vec<CanonValue>> {
 struct Solver<'p> {
     rules: Rules<'p>,
     input: &'p CompilerInput<'p>,
-    init: &'p Expr,
+    search: &'p SearchPlan<'p>,
     nvars: usize,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
 }
 
 /// The reachable states of `input`'s check and the proofs made evaluating them
-pub(crate) fn solve<'p>(input: &'p CompilerInput<'p>, init: &'p Expr) -> R<Reach> {
+pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &'p SearchPlan<'p>) -> R<Reach> {
     let nvars = input.program.vars.len();
     let mut s = Solver {
         rules: Rules::new(input),
         input,
-        init,
+        search,
         nvars,
         generated: vec![None; nvars],
         view: None,
@@ -105,10 +106,25 @@ pub(crate) fn solve<'p>(input: &'p CompilerInput<'p>, init: &'p Expr) -> R<Reach
     })
 }
 
+/// A fresh frame for each evaluation keeps LET memos local to that state
+fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
+    frames.iter().fold(Env::default(), |env, frame| {
+        env.push(match frame {
+            Capture::Values(values) => values
+                .iter()
+                .map(|&v| Binding::Val(Val::Canon(v.clone())))
+                .collect(),
+            Capture::Definitions(group) => (0..group.defs.len())
+                .map(|idx| Binding::Def { group, idx })
+                .collect(),
+        })
+    })
+}
+
 impl<'p> Solver<'p> {
     /// The states `Init` assigns in full
     fn initial(&mut self) -> R<Vec<Vec<Val>>> {
-        let init = self.init;
+        let init = self.search.init;
         let f = self.rules.act(init, Cx::init(self.nvars))?.complete(init);
         self.rules.prove(init, f.summary());
         let states: Vec<Vec<Val>> = f.returns().map(|(st, _)| st).collect();
@@ -120,12 +136,26 @@ impl<'p> Solver<'p> {
 
     /// The states `Next` assigns in full from `pre`
     fn successors(&mut self, pre: &[Val]) -> R<Vec<Vec<Val>>> {
+        let mut states = Vec::new();
+        let mut summary = Summary::default();
+        for action in &self.search.actions {
+            let expr = action.root.expr;
+            let mut cx = Cx::next(pre.to_vec());
+            cx.env = environment(&action.frames);
+            let f = self.rules.act(expr, cx)?.complete(expr);
+            let proof = f.summary();
+            self.rules.prove(expr, proof);
+            summary = summary.join(proof);
+            for (st, _) in f.returns() {
+                join_into(expr, &mut self.generated, &st)?;
+                states.push(st);
+            }
+        }
+        // attribute the joined proof to the relation without evaluating its startup calls
         let next = &self.input.plan.next;
-        let f = self.rules.act(next, Cx::next(pre.to_vec()))?.complete(next);
-        self.rules.prove(next, f.summary());
-        let states: Vec<Vec<Val>> = f.returns().map(|(st, _)| st).collect();
-        for st in &states {
-            join_into(next, &mut self.generated, st)?;
+        self.rules.prove(next, summary);
+        if let ExprKind::Call(id, _) = &next.kind {
+            self.rules.prove(&self.input.program.ops[*id].body, summary);
         }
         Ok(states)
     }
@@ -159,9 +189,10 @@ impl<'p> Solver<'p> {
     /// The invariants of a state TLC checks them on, in order, each where those before it
     /// may hold
     fn invariants(&mut self, st: &[Val]) -> R<()> {
-        for check in &self.input.checks.invariants {
-            let inv = check.expr;
-            let f = self.rules.predicate(inv, Cx::state(st.to_vec()))?;
+        for check in &self.search.invariants {
+            let mut cx = Cx::state(st.to_vec());
+            cx.env = environment(&check.frames);
+            let f = self.rules.predicate(check.root.expr, cx)?;
             if !holds_somewhere(f) {
                 break;
             }
@@ -239,7 +270,7 @@ impl<'p> Solver<'p> {
                     let fate = Fate::of(keep, || kept_set.insert(key.clone()));
                     self.settle_exact(&mut checked, &key, &st, fate)?;
                     if fate.explored() {
-                        join_into(self.init, &mut kept, &st)?;
+                        join_into(self.search.init, &mut kept, &st)?;
                         frontier.push_back(st);
                     }
                 }
@@ -247,7 +278,7 @@ impl<'p> Solver<'p> {
                     exact_mode = false;
                     if self.constrained(&st)? {
                         // the rounds over covers check the kept states
-                        join_into(self.init, &mut kept, &st)?;
+                        join_into(self.search.init, &mut kept, &st)?;
                     } else {
                         self.settle(&st, Fate::Discarded)?;
                     }

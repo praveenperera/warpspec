@@ -48,7 +48,7 @@ fn halted(h: Halt) -> A {
 }
 
 /// One alternative, none, or a choice between several in order
-pub(super) fn choose(mut alts: Vec<Action>) -> Action {
+fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),
@@ -62,19 +62,10 @@ enum Cont<'a> {
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
 }
 
-/// Whether a walk stands where TLC splits Next into its actions at startup: through
-/// disjunctions, labels, LETs, operator calls and existentials, before any conjunction
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Split {
-    Startup,
-    Inside,
-}
-
 impl<'a> Spec<'a> {
-    /// Walks the action `e` from the root of Init (`next` false) or Next
-    pub(super) fn action_root(&mut self, e: &'a Expr, st: St, next: bool) -> A {
-        let split = if next { Split::Startup } else { Split::Inside };
-        self.region(|s| s.act(e, &None, Rc::new(Cont::Done), st, split))
+    /// Init or one predicate in the scope frozen when startup split Next
+    pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
+        self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
     }
 
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
@@ -100,7 +91,7 @@ impl<'a> Spec<'a> {
         }
         match &*k {
             Cont::Done => self.candidate(st),
-            Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st, Split::Inside),
+            Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
         }
     }
 
@@ -131,7 +122,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Specializes the action `e` in `env`, then the conjuncts of `k`, on the path `st`
-    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St, split: Split) -> A {
+    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
         let id = Some(e.id());
         if st.mode == Mode::Next && st.complete() && walks_apart(e) {
             return unsupported(
@@ -150,14 +141,14 @@ impl<'a> Spec<'a> {
             ExprKind::Or(xs) => {
                 let mut alts = Vec::with_capacity(xs.len());
                 for x in xs {
-                    alts.push(self.region(|s| s.act(x, env, k.clone(), st.clone(), split))?);
+                    alts.push(self.region(|s| s.act(x, env, k.clone(), st.clone()))?);
                 }
                 Ok(choose(alts))
             }
-            ExprKind::Label(x) => self.act(x, env, k, st, split),
+            ExprKind::Label(x) => self.act(x, env, k, st),
             ExprKind::Let(g, body) => {
                 let env = let_frame(g, env);
-                self.act(body, &env, k, st, split)
+                self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {
                 let c = match self.truth(c, env, &st, "an IF condition") {
@@ -165,12 +156,11 @@ impl<'a> Spec<'a> {
                     Err(h) => return halted(h),
                 };
                 match static_bool(&c) {
-                    Some(true) => self.act(a, env, k, st, Split::Inside),
-                    Some(false) => self.act(b, env, k, st, Split::Inside),
+                    Some(true) => self.act(a, env, k, st),
+                    Some(false) => self.act(b, env, k, st),
                     None => {
-                        let then =
-                            self.region(|s| s.act(a, env, k.clone(), st.clone(), Split::Inside))?;
-                        let els = self.region(|s| s.act(b, env, k, st, Split::Inside))?;
+                        let then = self.region(|s| s.act(a, env, k.clone(), st.clone()))?;
+                        let els = self.region(|s| s.act(b, env, k, st))?;
                         Ok(Action::If {
                             cond: c,
                             then: Box::new(then),
@@ -188,11 +178,10 @@ impl<'a> Spec<'a> {
                     Err(h) => return halted(h),
                 };
                 match static_bool(&c) {
-                    Some(true) => self.act(b, env, k, st, Split::Inside),
+                    Some(true) => self.act(b, env, k, st),
                     Some(false) => self.next_conj(k, st),
                     None => {
-                        let then =
-                            self.region(|s| s.act(b, env, k.clone(), st.clone(), Split::Inside))?;
+                        let then = self.region(|s| s.act(b, env, k.clone(), st.clone()))?;
                         let els = self.region(|s| s.next_conj(k, st))?;
                         Ok(Action::If {
                             cond: c,
@@ -202,7 +191,7 @@ impl<'a> Spec<'a> {
                     }
                 }
             }
-            ExprKind::Quant(false, binds, body) => self.exists(binds, body, env, k, st, split, e),
+            ExprKind::Quant(false, binds, body) => self.exists(binds, body, env, k, st, e),
             ExprKind::Quant(true, binds, body) => self.forall(binds, body, env, k, st, e),
             ExprKind::Call(op, args) => {
                 if args.is_empty()
@@ -216,43 +205,41 @@ impl<'a> Spec<'a> {
                     Ok(f) => f,
                     Err(h) => return halted(h),
                 };
-                self.unfold_act(|s| s.act(body, &fenv, k, st, split))
+                self.unfold_act(|s| s.act(body, &fenv, k, st))
             }
             ExprKind::CallLocal(slot, args) => match lookup(env, *slot) {
                 Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
                     if let Err(h) = self.no_let_effects(def, &at) {
                         return halted(h);
                     }
-                    self.unfold_act(|s| s.act(&def.body, &at, k, st, split))
+                    self.unfold_act(|s| s.act(&def.body, &at, k, st))
                 }
                 Some((Bound::Let(def), at)) => {
                     let (body, fenv) = match self.call_frame(&Callable::Let(def, at), args, env) {
                         Ok(f) => f,
                         Err(h) => return halted(h),
                     };
-                    self.unfold_act(|s| s.act(body, &fenv, k, st, split))
+                    self.unfold_act(|s| s.act(body, &fenv, k, st))
                 }
                 Some((Bound::Op(c), _)) => {
                     let (body, fenv) = match self.call_frame(&c, args, env) {
                         Ok(f) => f,
                         Err(h) => return halted(h),
                     };
-                    self.unfold_act(|s| s.act(body, &fenv, k, st, split))
+                    self.unfold_act(|s| s.act(body, &fenv, k, st))
                 }
-                Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => {
-                    self.act(x, &xenv, k, st, split)
-                }
+                Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => self.act(x, &xenv, k, st),
                 Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
                     self.guard_value(e, env, k, st)
                 }
             },
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st, split),
+                Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     if let Err(h) = self.no_let_effects(def, &at) {
                         return halted(h);
                     }
-                    self.unfold_act(|s| s.act(&def.body, &at, k, st, split))
+                    self.unfold_act(|s| s.act(&def.body, &at, k, st))
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
                     self.guard_value(e, env, k, st)
@@ -312,7 +299,7 @@ impl<'a> Spec<'a> {
                     Ok(v) => v,
                     Err(h) => return halted(h),
                 };
-                let first = self.region(|s| s.act(a, env, k.clone(), st.clone(), Split::Inside))?;
+                let first = self.region(|s| s.act(a, env, k.clone(), st.clone()))?;
                 let second = self.region(|s| s.unchanged(vars, k, st, e))?;
                 Ok(Action::Choose(vec![first, second]))
             }
@@ -428,7 +415,7 @@ impl<'a> Spec<'a> {
     ) -> A {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
-                Some(o) => self.act(o, env, k, st, Split::Inside),
+                Some(o) => self.act(o, env, k, st),
                 None => halted(self.raise(
                     FaultCause::EvalError,
                     "Attempted to evaluate a CASE with no conditions true".into(),
@@ -441,10 +428,10 @@ impl<'a> Spec<'a> {
             Err(h) => return halted(h),
         };
         match static_bool(&c) {
-            Some(true) => self.act(x, env, k, st, Split::Inside),
+            Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
             None => {
-                let then = self.region(|s| s.act(x, env, k.clone(), st.clone(), Split::Inside))?;
+                let then = self.region(|s| s.act(x, env, k.clone(), st.clone()))?;
                 let els = self.region(|s| s.act_case(rest, other, env, k, st, e))?;
                 Ok(Action::If {
                     cond: c,
@@ -520,7 +507,6 @@ impl<'a> Spec<'a> {
 
     /// `\E` in an action: each context of the bounds walks the body in TLC's order, its
     /// tuple bounds bound only as it is reached
-    #[expect(clippy::too_many_arguments, reason = "one walk's whole position")]
     fn exists(
         &mut self,
         binds: &'a [Bind],
@@ -528,27 +514,11 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
         st: St,
-        split: Split,
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        // TLC evaluates the domain of an existential it splits Next at once, at startup
-        if split == Split::Startup && binds.iter().any(|b| self.has_effects(&b.set, env)) {
-            return Err(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: "an existential whose domain has effects, which TLC evaluates once as it \
-                      splits Next at startup"
-                    .into(),
-            });
-        }
         let sets = match self.bind_sets(binds, env, &st, id) {
             Ok(s) => s,
-            Err(Halt::Fails(_)) if split == Split::Startup => {
-                return unsupported(
-                    "an existential whose domain fails, which TLC reports as it splits Next at \
-                     startup",
-                );
-            }
             Err(h) => return halted(h),
         };
         match super::value::all_static(&sets) {
@@ -565,7 +535,7 @@ impl<'a> Spec<'a> {
                             Err(h) => return halted(h),
                         };
                         let benv = push_frames(env, frames);
-                        s.act(body, &benv, k.clone(), st.clone(), split)
+                        s.act(body, &benv, k.clone(), st.clone())
                     })?);
                 }
                 Ok(choose(alts))
@@ -576,7 +546,7 @@ impl<'a> Spec<'a> {
                 }
                 let (plan, benv) = self.plan(binds, sets, env);
                 self.loops += 1;
-                let r = self.region(|s| s.act(body, &benv, k, st, split));
+                let r = self.region(|s| s.act(body, &benv, k, st));
                 self.loops -= 1;
                 Ok(Action::ForEach {
                     plan,
@@ -645,7 +615,7 @@ impl<'a> Spec<'a> {
             Ok(b) => b,
             Err(h) => return halted(h),
         };
-        self.act(body, &benv, k, st, Split::Inside)
+        self.act(body, &benv, k, st)
     }
 
     /// The variables `UNCHANGED x` names, through tuples and the definitions that name them

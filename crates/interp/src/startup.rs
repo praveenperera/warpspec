@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use warpspec_sema::evaluation::DefinitionSlot;
-use warpspec_sema::hir::{Expr, ExprId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
 use warpspec_sema::plan::{StartupKind, SubstituteFailure};
 use warpspec_sema::startup::{
     ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
@@ -554,26 +554,38 @@ fn opaque() -> AdmissionError {
     ))
 }
 
-/// Every expression of the frozen program an active check or a split action may resolve to,
-/// by id: the operators' bodies, Init, Next, the cfg's INVARIANTs and the PROPERTIES' parts,
-/// with everything they hold
-pub(crate) fn program_exprs(program: &FrozenProgram) -> HashMap<ExprId, &Expr> {
+/// Every expression and LET group of the frozen program an active check or a split action may
+/// resolve to, by id: the operators' bodies, Init, Next, the cfg's INVARIANTs and the
+/// PROPERTIES' parts, with everything they hold
+pub(crate) fn program_nodes(
+    program: &FrozenProgram,
+) -> (HashMap<ExprId, &Expr>, HashMap<ExprId, &LetGroup>) {
     let (hir, plan) = (&program.hir, &program.plan);
-    fn walk<'s>(e: &'s Expr, out: &mut HashMap<ExprId, &'s Expr>) {
-        out.insert(e.id(), e);
-        e.each_child(&mut |c| walk(c, out));
+    fn walk<'s>(
+        e: &'s Expr,
+        exprs: &mut HashMap<ExprId, &'s Expr>,
+        lets: &mut HashMap<ExprId, &'s LetGroup>,
+    ) {
+        exprs.insert(e.id(), e);
+        if let ExprKind::Let(group, _) = &e.kind
+            && let Some(first) = group.defs.first()
+        {
+            lets.insert(first.body.id(), group);
+        }
+        e.each_child(&mut |c| walk(c, exprs, lets));
     }
-    let mut out = HashMap::new();
+    let mut exprs = HashMap::new();
+    let mut lets = HashMap::new();
     for (_, op) in hir.ops.iter() {
-        walk(&op.body, &mut out);
+        walk(&op.body, &mut exprs, &mut lets);
     }
     let roots = plan
         .checked_exprs()
         .chain(program.prop_parts.iter().map(PropPart::expr));
     for e in roots {
-        walk(e, &mut out);
+        walk(e, &mut exprs, &mut lets);
     }
-    out
+    (exprs, lets)
 }
 
 /// Encodes the values of checks and actions into one buffer against the strings startup
@@ -610,7 +622,9 @@ impl Freezer {
                         FrozenBinding::Deferred(DeferredBinding::Argument)
                     }
                     Binding::Op(_) => FrozenBinding::Deferred(DeferredBinding::Operator),
-                    Binding::Let(..) => FrozenBinding::Deferred(DeferredBinding::Definition),
+                    Binding::Let(d, ..) => {
+                        FrozenBinding::Deferred(DeferredBinding::Definition(d.body.id()))
+                    }
                 })
                 .collect();
             frames.push(slots);
