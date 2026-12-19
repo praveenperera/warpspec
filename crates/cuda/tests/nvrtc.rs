@@ -208,37 +208,27 @@ fn compiles_the_bfs_program_around_a_model() {
     Image::cubin(&sym_cubin).unwrap();
 }
 
-/// The identity VIEW accepts exactly the reachable counter values
+/// A compiled model with a VIEW lowers to CUDA with `meta.view` set and compiles under NVRTC
 #[test]
 fn compiles_a_generated_model_with_a_view() {
-    use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal as V};
-    use warpspec_lir::ir::{Int, Pass, Ty};
-
-    let mut m = warpspec_gen::fixtures::width(1).into_module();
-    let mut view = ModuleBuilder::new();
-    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-    view.func("view_ok", Ty::Bool, false, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        f.body().ret(s.get().index(V::u64(0))?.lt(V::u64(3))?)
-    })
+    let fixture = pipeline::Fixture::load(
+        "CounterView",
+        "---- MODULE CounterView ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x, y\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == x < 2 /\\ x' = x + 1 /\\ y' = (y + 1) % 2\n\
+         View == x\n\
+         ====\n",
+        "INIT Init\nNEXT Next\nVIEW View\n",
+    )
     .unwrap();
-    view.func("successors", Ty::Int(Int::U32), true, |f| {
-        let s = f.param("s", state, Pass::Ref)?;
-        let x = s.get().index(V::u64(0))?;
-        let mut b = f.body();
-        b.if_then(x.clone().ge(V::u64(2))?, |b| b.ret(V::u32(0)))?;
-        let t = b.let_val("t", V::fill(x.wrapping_add(V::u64(1))?, 1))?;
-        b.sink_generated()?;
-        let valid = b.call("view_ok", vec![StagedArg::local_ref(&t)])?;
-        b.if_else(valid, |b| b.sink_emit(t.get()), |b| b.sink_overflow())?;
-        b.ret(V::u32(1))
-    })
-    .unwrap();
-    m.meta.view = true;
-    m.funcs.retain(|f| f.name != "successors");
-    m.funcs.extend(view.finish().unwrap().funcs);
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let package = fixture
+        .compile(request, Default::default())
+        .unwrap_or_else(|e| panic!("CounterView: {e}"));
     let low = warpspec_lir::lower_module(
-        warpspec_lir::verify(m).unwrap(),
+        package.lir().expect("verdict module").clone(),
         "counter_view",
         Dialect::Cuda,
     )
@@ -248,7 +238,6 @@ fn compiles_a_generated_model_with_a_view() {
         meta: low.meta,
         cu: low.code,
     };
-    assert!(model.cu.contains("m_view_ok(t)"));
     let src = model.source();
 
     let Some(nvrtc) = nvrtc() else { return };
