@@ -1,7 +1,7 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
     report,
-    request::{Backend, Cache, Cpu, Effects, Features, Mode, Output, Request, Storage, Table},
+    request::{Backend, Cpu, Features, Mode, Request, Table},
     runner::{
         canonical,
         jit::{JitError, JitRun},
@@ -21,7 +21,7 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, Options, ReadyRun, Recorded,
+    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, ReadyRun, Recorded,
     RunConfig, StartupOutcome, Stats, Stop,
 };
 use warpspec_lir::VerifiedModule;
@@ -123,8 +123,12 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
 
 pub(super) const BOUNDED_REASON: &str = "fixed table capacity or parallel search";
 
-pub(crate) fn check(mut r: Request) -> ExitCode {
-    let mut output = report::Output::new(&r);
+pub(crate) fn check(r: Request) -> ExitCode {
+    let output = report::Output::new(&r);
+    check_with_output(r, output)
+}
+
+pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> ExitCode {
     // held for the whole check, so an upgrade waits for it and one that finished first stops it
     // before it reads or writes the cache or runs compiled code
     let pinned = match crate::install::Pinned::acquire() {
@@ -575,47 +579,5 @@ fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         queue: t.queue,
         widest_level: widest,
         seconds: 0.0,
-    })
-}
-
-// the TLC entry point already resolved module paths and JVM properties
-pub(crate) fn tlc_check(
-    spec: PathBuf,
-    cfg: Option<PathBuf>,
-    options: Options,
-    cpu: Cpu,
-    gpu: bool,
-    (json, no_trace): (bool, bool),
-    compile: CompileOptions,
-) -> ExitCode {
-    debug_assert!(options.slots.is_none());
-    let cache = match Cache::parse(None, None, false, &|key| std::env::var_os(key)) {
-        Ok(cache) => cache,
-        Err(message) => {
-            return crate::request::show_usage_error(&crate::request::UsageError { message, json });
-        }
-    };
-    check(Request {
-        cfg: cfg.unwrap_or_else(|| spec.with_extension("cfg")),
-        spec,
-        mode: Mode::Bfs,
-        storage: Storage {
-            table: Table::Growing,
-            spill: None,
-            live_spill_ram: None,
-        },
-        backend: if gpu {
-            Backend::Gpu { cuda: None }
-        } else {
-            Backend::Cpu(cpu)
-        },
-        effects: Effects {
-            output: Output::new(json, false),
-            no_trace,
-            cache,
-        },
-        options,
-        compile,
-        features: Features::default(),
     })
 }

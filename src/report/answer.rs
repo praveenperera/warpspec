@@ -380,6 +380,17 @@ impl Answer {
             return refuse(why, post);
         }
         let no_trace = output.no_trace;
+        if let Some(tlc) = &output.tlc {
+            return tlc.answer(crate::tlc::tool::Answer {
+                verdict: &a.verdict,
+                stats: a.stats.as_ref(),
+                trace: a.trace.as_ref(),
+                prints: &a.prints,
+                post_prints: a.post_prints.len(),
+                message: &message,
+                code,
+            });
+        }
         if output.json {
             let mut out = output.envelope(result, code, &a.prints);
             out["cache"] = output.cache_entry();

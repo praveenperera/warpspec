@@ -30,6 +30,7 @@ struct Invocation {
 
 #[derive(Default)]
 pub(crate) struct Output {
+    pub(crate) tlc: Option<crate::tlc::tool::Printer>,
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     path: Option<(Path, Instant)>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
@@ -82,6 +83,7 @@ impl Output {
         };
         Self {
             decline: None,
+            tlc: None,
             path: None,
             cache: None,
             request: Some(Invocation {

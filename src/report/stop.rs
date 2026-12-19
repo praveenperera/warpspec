@@ -82,6 +82,9 @@ fn publish(
     prints: &[Vec<String>],
     evidence: Evidence,
 ) -> ExitCode {
+    if let Some(tlc) = &output.tlc {
+        return tlc.stop(kind, message, prints);
+    }
     if output.json {
         let mut out = output.envelope("stopped", kind.exit_code(), prints);
         out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
@@ -202,7 +205,7 @@ pub(crate) fn overflow(
 impl Overflow {
     pub(super) fn publish(self, output: &Output, startup: Vec<Vec<String>>) -> ExitCode {
         let message = format!("Encoding overflow evaluating invariant {}", self.name);
-        if !output.json && !output.no_trace {
+        if output.tlc.is_none() && !output.json && !output.no_trace {
             for p in startup {
                 println!("{}", warpspec_interp::print_text(&p));
             }
