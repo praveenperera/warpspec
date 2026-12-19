@@ -142,6 +142,8 @@ pub trait Spec: 'static {
     fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> Result<()>;
     /// Calls `f` with each successor of `s` and the slot that built it
     fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St));
+    /// Visit original scalar builds until the callback stops, or None for missing evidence
+    fn original_builds(_: &Self::St, _: &mut dyn FnMut(u32, u32, &Self::St) -> bool) -> Option<u32> { None }
     /// Calls `f` with the slot, failure code and starting cursor of each successor of `s` that
     /// CONSTRAINT or ACTION_CONSTRAINT prunes and that fails a check TLC still makes on it
     fn traced_pruned(s: &Self::St, f: &mut dyn FnMut(u32, u32, &[u64]));
@@ -2201,6 +2203,34 @@ macro_rules! models {
 
                 fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> $crate::ModelResult<()> {
                     Ok($name::trace::fmt_var(s, i, out)?)
+                }
+
+                fn original_builds(s: &Self::St, visit: &mut dyn FnMut(u32, u32, &Self::St) -> bool) -> Option<u32> {
+                    // the trace callback for a family omits its starting cursor
+                    #[allow(dead_code)]
+                    const FAM: u64 = 0;
+                    let families = { #[allow(unused_imports)] use $name::*; FAM };
+                    if families != 0 { return None; }
+                    struct Builds<'a> {
+                        visit: &'a mut dyn FnMut(u32, u32, &$name::State) -> bool,
+                        complete: bool,
+                    }
+                    impl $name::TraceSink for Builds<'_> {
+                        fn trace_kept(&mut self, slot: u32, copies: u32, state: &$name::State) -> bool {
+                            (self.visit)(slot, copies, state)
+                        }
+                        fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
+                            self.complete = false;
+                            true
+                        }
+                        fn trace_overflow(&mut self, _: u32, _: u64, _: bool, _: &[u64]) -> bool {
+                            self.complete = false;
+                            true
+                        }
+                    }
+                    let mut builds = Builds { visit, complete: true };
+                    let count = $name::traced_successors(s, &mut builds);
+                    builds.complete.then_some(count)
                 }
 
                 fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
@@ -6549,6 +6579,48 @@ pub mod gpu {
         let levels_s = start_levels.elapsed().as_secs_f64();
         let dev = ctx.name()?;
         Ok(summary::<P>("gpu", &tot, secs, json!({"device": dev, "inline": inline, "slots": slots, "frontier": frontier, "setup_s": setup_s, "levels_s": levels_s, "levels": per_level})))
+    }
+}
+
+pub(crate) fn claim_refusal(
+    why: &'static str,
+    progress: warpspec_abi::wire::claim::Progress,
+) -> warpspec_abi::wire::claim::SearchExit {
+    use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop};
+    SearchExit::Stopped(EngineStop {
+        reason: Stop::Refusal {
+            reason: why.to_owned().try_into().expect("nonempty refusal"),
+        },
+        progress,
+    })
+}
+
+/// Original generated search, without the standalone driver's diagnostic passes
+pub struct ClaimSearch<'a>(pub &'a warpspec_abi::wire::claim::Request);
+
+impl WithModel for ClaimSearch<'_> {
+    type Out = Result<warpspec_abi::wire::claim::SearchExit>;
+
+    fn run<P: Spec>(self) -> Self::Out {
+        use warpspec_abi::wire::claim::Progress;
+
+        let request = self.0;
+        let meta = P::meta();
+        if request.words.get() != P::words() as u64 || request.model.as_str() != meta.name {
+            bail!("request does not identify the installed model");
+        }
+        if request.liveness
+            || writes_registers::<P>()
+            || meta.runtime.is_some_and(|rt| rt.prints)
+            || meta.intern.is_some()
+            || matches!(meta.init_replay, InitReplay::AllBeforeFirstCheck)
+        {
+            return Ok(claim_refusal(
+                "missing temporal, runtime, arena or Init order evidence",
+                Progress::BeforeInit,
+            ));
+        }
+        crate::check_order::original_search::<P>(request)
     }
 }
 

@@ -221,3 +221,156 @@ fn an_initial_states_failing_view_stops_after_inits_level() {
         assert_eq!(t["trace"].as_array().map(|s| s.iter().map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()), Some(vec![Value::from(1)]), "{threads} threads: {t}");
     }
 }
+
+use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, WorkerStop};
+use warpspec_abi::wire::claim::{
+    BfsExit, ContinueExit, DfidExit, ExitClaim, ExpansionFault, FatalEvent, Request, Search,
+    SearchExit, WalkEnd, WalkInit, WalkRequest,
+};
+
+fn both(model: &str, search: Search) -> ExitClaim {
+    let request = Request {
+        model: model.to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search,
+    };
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(request.clone())
+        .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        .env(
+            "WARPSPEC_EXIT_REQUEST",
+            serde_json::to_string(&request).unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
+    assert!(child.stderr.is_empty());
+    assert_eq!(child.stdout, bytes);
+    ExitClaim::decode(&bytes, &request).unwrap()
+}
+
+#[test]
+fn original_init_stops_before_the_next_check() {
+    let claim = both("trace_initinv", Search::Bfs);
+    let SearchExit::Bfs(BfsExit::InitFailure(init)) = claim.outcome() else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(init.checked.len(), 1);
+    assert_eq!(init.checked[0].state, [0]);
+    assert_eq!(
+        claim.unverified_totals(),
+        ClosingTotals::Bfs(WorkerStop {
+            initial: 1,
+            generated: 1,
+            distinct: 1,
+            queue: 1,
+            diameter: 1
+        })
+    );
+    let dfid = both(
+        "trace_initinv",
+        Search::Dfid {
+            bound: 3.try_into().unwrap(),
+        },
+    );
+    assert!(matches!(
+        dfid.outcome(),
+        SearchExit::Dfid(DfidExit::InitFailure(_))
+    ));
+    assert_eq!(
+        dfid.unverified_totals(),
+        ClosingTotals::Dfid(DfidCounts {
+            generated: 2,
+            distinct: 1
+        })
+    );
+    let walks = WalkRequest {
+        requested: 2.try_into().unwrap(),
+        selected_walk: None,
+    };
+    for search in [Search::Simulate(walks.clone()), Search::Generate(walks)] {
+        let claim = both("trace_initinv", search);
+        let SearchExit::Simulate(sim) = claim.outcome() else {
+            panic!("{claim:?}")
+        };
+        assert_eq!(sim.stats.initial, 2);
+        assert!(
+            matches!(&sim.end,WalkEnd::Init(WalkInit::Check{initial,..}) if initial.ordinal==0 && initial.state==[0])
+        );
+    }
+}
+
+#[test]
+fn deadlock_ends_the_original_dequeue_even_under_continue() {
+    for search in [Search::Bfs, Search::Continue] {
+        let claim = both("trace_deadinv", search);
+        let expansion = match claim.outcome() {
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => e,
+            SearchExit::Continue(ContinueExit::Interrupted { earlier, terminal }) => {
+                assert!(earlier.is_empty());
+                let FatalEvent::Expansion(e) = terminal.as_ref() else {
+                    panic!("{terminal:?}")
+                };
+                e
+            }
+            _ => panic!("{claim:?}"),
+        };
+        assert_eq!(expansion.failure, ExpansionFault::Deadlock);
+        assert_eq!(expansion.history.rows.len(), 2);
+        assert_eq!(expansion.history.rows[0].emissions[1].candidate.state, [2]);
+        assert_eq!(
+            claim.unverified_totals(),
+            ClosingTotals::Bfs(WorkerStop {
+                initial: 1,
+                generated: 3,
+                distinct: 3,
+                queue: 1,
+                diameter: 2
+            })
+        );
+    }
+}
+
+#[test]
+fn continued_history_preserves_checks_and_seen_discovery() {
+    use warpspec_abi::wire::claim::{Admission, Event, FinishedCounts, InitialCheck};
+    let claim = both("continue_all", Search::Continue);
+    let SearchExit::Continue(ContinueExit::Finished {
+        violations,
+        counts: FinishedCounts::Recorded(history),
+    }) = claim.outcome()
+    else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(violations.len(), 2);
+    for (event, name) in violations.iter().zip(["Inv1", "Inv2"]) {
+        assert!(
+            matches!(event,Event::Initial{ordinal:0,failure:InitialCheck::Invariant{which,..}} if which.name.as_str()==name)
+        );
+    }
+    assert_eq!(
+        history.rows[0].emissions[0].candidate.admission,
+        Admission::Seen { discovery: 0 }
+    );
+    assert_eq!(
+        claim.unverified_totals(),
+        ClosingTotals::Bfs(WorkerStop {
+            initial: 1,
+            generated: 2,
+            distinct: 1,
+            queue: 0,
+            diameter: 1
+        })
+    );
+}
+
+#[test]
+fn missing_pruned_words_stop_at_the_original_init_position() {
+    use warpspec_abi::search_counts::{InitPrefix, Progress};
+    let claim = both("init_prop_error_pruned", Search::Bfs);
+    let SearchExit::Stopped(stop) = claim.outcome() else { panic!("{claim:?}") };
+    assert_eq!(stop.progress, Progress::InitPrefix(InitPrefix { emitted: 1, inserted: 1 }));
+    assert_eq!(claim.unverified_totals(), ClosingTotals::Unavailable);
+}

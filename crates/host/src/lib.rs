@@ -1023,6 +1023,12 @@ mod gpu {
 /// The runner's whole run: parses the command line, runs the command with the generated
 /// models `M` lists, and prints its JSON
 pub fn main<M: Registry>() -> Result<()> {
+    if let Some(request) = std::env::var_os("WARPSPEC_EXIT_REQUEST") {
+        use std::io::Write;
+        let request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
+        std::io::stdout().lock().write_all(&generated_claim::<M>(request)?)?;
+        return Ok(());
+    }
     color_eyre::install()?;
     exit_on(run_cli::<M>(Cli::parse())?)
 }
@@ -1355,4 +1361,16 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         #[cfg(not(feature = "gpu"))]
         Cmd::GpuBfs { .. } | Cmd::FpBench { .. } | Cmd::LmGpuBfs { .. } | Cmd::GenGpuBfs { .. } | Cmd::PcieBench { .. } => unreachable!("validate refuses GPU commands without the gpu feature"),
     })
+}
+
+/// Encode original search evidence without calling any diagnostic or report code
+pub fn claim_bytes(request: warpspec_abi::wire::claim::Request, outcome: warpspec_abi::wire::claim::SearchExit) -> Result<Vec<u8>> {
+    let claim = warpspec_abi::wire::claim::ExitClaim::new(request, outcome)?;
+    Ok(serde_json::to_vec(&claim)?)
+}
+
+/// Run the requested model and return the same bytes as the child protocol
+pub fn generated_claim<M: Registry>(request: warpspec_abi::wire::claim::Request) -> Result<Vec<u8>> {
+    let outcome = M::with(request.model.as_str(), generated::ClaimSearch(&request))??;
+    claim_bytes(request, outcome)
 }
