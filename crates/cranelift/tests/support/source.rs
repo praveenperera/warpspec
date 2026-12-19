@@ -258,6 +258,7 @@ fn files(name: &str) -> (&'static str, Option<&'static str>) {
         "pruning_fault" => "crates/ptx/fixtures/PruningFault",
         "pruned_wrap" => "crates/ptx/fixtures/PrunedWrap",
         "fork_violation" => "crates/ptx/fixtures/ForkViolation",
+        "ordered_trace" => "crates/ptx/fixtures/OrderedTrace",
         _ => panic!("unknown model {name}"),
     };
     (stem, None)

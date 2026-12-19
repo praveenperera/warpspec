@@ -217,6 +217,57 @@ Keep == x < 2
         );
     }
 
+    /// A request for another model, and a Metal model whose metadata has a liveness pass or
+    /// maps no slot to a TLC action, are refused at admission, so the Metal runner never gets
+    /// a request to run them
+    #[test]
+    fn another_model_a_liveness_pass_and_no_slots_are_refused_before_a_kernel() {
+        use warpspec_lir::meta::{LiveMeta, Liveness};
+
+        use super::device::Metadata;
+        let ring = runnable("Ring", RING, RING_PASS);
+        let mut claim = claim_request(&ring);
+        claim.model = "Other".to_owned().try_into().unwrap();
+        assert!(matches!(
+            DeviceRequest::for_runnable(claim, &ring, constraints(&[]), trace_limit()),
+            Err(DeviceStop::Request(Mismatch::Model))
+        ));
+        let admit = |meta: &warpspec_lir::ModelMeta| {
+            DeviceRequest::new(
+                Backend::Metal,
+                claim_request(&ring),
+                meta,
+                constraints(&[]),
+                trace_limit(),
+            )
+            .map(|_| ())
+        };
+        assert!(admit(ring.meta()).is_ok());
+        let mut live = ring.meta().clone();
+        live.liveness = Some(Liveness::Lowered(LiveMeta {
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: Vec::new(),
+            fair: Vec::new(),
+            init: Vec::new(),
+            action: Vec::new(),
+            checks: Vec::new(),
+            solutions: Vec::new(),
+            tableau_atoms: Vec::new(),
+            safety_sinks: Vec::new(),
+        }));
+        assert!(matches!(
+            admit(&live),
+            Err(DeviceStop::Request(Mismatch::Liveness))
+        ));
+        let mut unmapped = ring.meta().clone();
+        unmapped.tlc_action_ids.clear();
+        assert!(matches!(
+            admit(&unmapped),
+            Err(DeviceStop::Metadata(Metadata::NoSlots))
+        ));
+    }
+
     /// The checked-in golden fixture, which no compiler verified, settles nothing
     #[test]
     fn the_golden_fixture_is_refused() {
@@ -338,12 +389,17 @@ Inv == x \\in {0, 1}
                 let input = snapshot.compiler_input(GPU).unwrap();
                 let pkg = warpspec_gen::pipeline::compile(&input, Default::default())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let gpu = pkg.runnable_gpu(name, Dialect::Msl).unwrap();
+                let bound = ready.bind_input(&input).unwrap();
+                let claim = ready.claim_request(&bound)?;
+                // the artifact carries the name the run's request gives the model, as
+                // admission requires
+                let gpu = pkg
+                    .runnable_gpu(claim.model.as_str(), Dialect::Msl)
+                    .unwrap();
                 let mut model = Model::from_runnable(&gpu).unwrap();
                 model.set_pipeline_cache(cache.map(CacheDir::root));
-                let bound = ready.bind_input(&input).unwrap();
                 let request = DeviceRequest::for_runnable(
-                    ready.claim_request(&bound)?,
+                    claim,
                     &gpu,
                     constraints(state_constraints),
                     trace_limit(),
@@ -503,16 +559,15 @@ Inv == x \\in {0, 1}
                 let snapshot = ready.snapshot().unwrap().clone();
                 let input = snapshot.compiler_input(GPU).unwrap();
                 let pkg = warpspec_gen::pipeline::compile(&input, Default::default()).unwrap();
-                let gpu = pkg.runnable_gpu("Fan", Dialect::Msl).unwrap();
-                let model = Model::from_runnable(&gpu).unwrap();
                 let bound = ready.bind_input(&input).unwrap();
-                let request = DeviceRequest::for_runnable(
-                    ready.claim_request(&bound)?,
-                    &gpu,
-                    constraints(&[]),
-                    trace_limit(),
-                )
-                .unwrap();
+                let claim = ready.claim_request(&bound)?;
+                let gpu = pkg
+                    .runnable_gpu(claim.model.as_str(), Dialect::Msl)
+                    .unwrap();
+                let model = Model::from_runnable(&gpu).unwrap();
+                let request =
+                    DeviceRequest::for_runnable(claim, &gpu, constraints(&[]), trace_limit())
+                        .unwrap();
                 let exit = run_reporting(&request, &model, &small()).exit.unwrap();
                 Ok((exit.claim().clone(), exit.progress().copied()))
             },

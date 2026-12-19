@@ -267,10 +267,11 @@ impl<'m> DeviceRequest<'m> {
     }
 
     /// Admits `claim` on `backend` for the model `meta`, before any kernel runs: the model
-    /// must keep every check TLC makes, name each invariant, and match the request's width
-    /// and deadlock setting, and the request must be a breadth-first search without temporal
-    /// checks. `trace_limit` bounds the states an ordered trace walk keeps. Metadata alone
-    /// settles a device's report, but no GPU runner admits it: see [`Self::for_runnable`]
+    /// must keep every check TLC makes, map its slots to TLC actions, name each invariant,
+    /// carry the request's name, width and deadlock setting and no liveness pass, and the
+    /// request must be a breadth-first search without temporal checks. `trace_limit` bounds
+    /// the states an ordered trace walk keeps. Metadata alone settles a device's report, but
+    /// no GPU runner admits it: see [`Self::for_runnable`]
     pub fn new(
         backend: Backend,
         claim: Request,
@@ -296,6 +297,10 @@ impl<'m> DeviceRequest<'m> {
     ) -> Result<Self, DeviceStop> {
         let meta = admitted.meta();
         check_model_checks(meta).map_err(|r| DeviceStop::Metadata(r.into()))?;
+        // the ordered trace walk names each build's TLC action through this table
+        if meta.tlc_action_ids.is_empty() {
+            return Err(DeviceStop::Metadata(Metadata::NoSlots));
+        }
         let invariants = meta
             .invariant_names
             .iter()
@@ -312,6 +317,7 @@ impl<'m> DeviceRequest<'m> {
             | Search::Simulate(_)
             | Search::Generate(_)) => Some(Mismatch::Search(other.clone())),
         }
+        .or_else(|| (claim.model.as_str() != meta.name).then_some(Mismatch::Model))
         .or_else(|| {
             (claim.words.get() != meta.words as u64).then_some(Mismatch::Words {
                 request: claim.words.get(),
@@ -324,7 +330,9 @@ impl<'m> DeviceRequest<'m> {
                 model: meta.check_deadlock,
             })
         })
-        .or_else(|| claim.liveness.then_some(Mismatch::Liveness));
+        // a model with a liveness pass needs a temporal verdict whether or not the request
+        // asks for one, and none crosses this boundary
+        .or_else(|| (claim.liveness || meta.live()).then_some(Mismatch::Liveness));
         if let Some(m) = mismatch {
             return Err(DeviceStop::Request(m));
         }

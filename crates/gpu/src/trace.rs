@@ -123,6 +123,10 @@ pub enum OrderedRecordError {
     /// The record at `at` is a successor that left a variable unassigned, which its words do
     /// not show
     Unassigned { at: usize },
+    /// The record at `at` is a failed build whose site is no error Next raises before the
+    /// successor is generated: an error after generation (such as a VIEW raising), or a
+    /// sentinel only another outcome carries
+    Site { at: usize, site: SiteRef },
 }
 
 impl fmt::Display for OrderedRecordError {
@@ -144,6 +148,10 @@ impl fmt::Display for OrderedRecordError {
             Self::Unassigned { at } => write!(
                 f,
                 "ordered record {at} left a variable unassigned that its words do not show"
+            ),
+            Self::Site { at, site } => write!(
+                f,
+                "ordered record {at} failed at {site:?}, which no error in Next names"
             ),
         }
     }
@@ -230,8 +238,14 @@ impl OrderedRecords {
 /// A failed build's candidate: an encoding limit overflows and a TLC error raises in Next,
 /// with no word of the successor known
 fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, OrderedRecordError> {
-    if classify_site(site) == SiteRef::Incomplete {
-        return Err(OrderedRecordError::Unassigned { at });
+    match classify_site(site) {
+        SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => {}
+        SiteRef::Incomplete => return Err(OrderedRecordError::Unassigned { at }),
+        // an error on a successor already generated counts it, which a fault before
+        // generation does not; the other sentinels belong to a fork or a pruned record
+        site @ (SiteRef::Generated | SiteRef::Fork | SiteRef::Truncated | SiteRef::None) => {
+            return Err(OrderedRecordError::Site { at, site });
+        }
     }
     let kind = FaultKind::from_code(fault).ok_or(OrderedRecordError::Fault { at, code: fault })?;
     if kind.is_pruning() {
@@ -309,7 +323,6 @@ impl<D: TraceDevice> Tracer<D> {
         let init = meta
             .init_evidence()
             .map_err(|e| D::stopped_error(e.to_string()))?;
-        let codes = meta.pruned.codes();
         Ok(Self {
             dev,
             recovery: RecoveryCounts::default(),
@@ -327,7 +340,8 @@ impl<D: TraceDevice> Tracer<D> {
             evidence: init,
             actions: meta.tlc_action_ids.clone(),
             init_generated: meta.init_generated,
-            cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
+            // every ordered record carries the whole cursor, pruned or not
+            cursor_words: meta.cursor_words.max(1),
             check_deadlock: meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
             flags: meta.check_flags(),
@@ -412,8 +426,11 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 .iter()
                 .filter(|b| matches!(b.result, Candidate::Kept { .. }))
                 .count();
+            // the full walk reports a failed pruned build once, where the ordered walk writes
+            // each of its copies
             let failed_prunes = row
                 .iter()
+                .filter(|b| b.copy == 0)
                 .filter(|b| match b.result {
                     Candidate::Pruned { code, .. } => counted_prune(flags, code),
                     _ => false,
@@ -825,6 +842,193 @@ mod tests {
         assert_eq!(
             with(|r| r.site[5] = warpspec_abi::INCOMPLETE_SITE),
             OrderedRecordError::Unassigned { at: 5 }
+        );
+    }
+
+    #[test]
+    fn ordered_records_refuse_failures_outside_next() {
+        // a TLC error past generation (a VIEW raising) and every sentinel no failure in Next
+        // writes, on the fault record and the encoding-limit record alike
+        for (site, named) in [
+            (warpspec_abi::GENERATED_SITE, SiteRef::Generated),
+            (warpspec_abi::NO_SITE, SiteRef::None),
+            (TraceSlots::FORK_SITE, SiteRef::Fork),
+            (TRUNCATED_SITE, SiteRef::Truncated),
+        ] {
+            for at in [4, 5] {
+                let mut r = records();
+                r.site[at] = site;
+                assert_eq!(
+                    r.builds(2, 1).unwrap_err(),
+                    OrderedRecordError::Site { at, site: named },
+                    "{named:?} at {at}"
+                );
+            }
+        }
+        // a table site, an untabled error and a composition error stay faults in Next
+        for site in [0, 7, warpspec_abi::COMPOSED_SITE] {
+            let mut r = records();
+            r.site[4] = site;
+            assert!(matches!(
+                r.builds(2, 1).unwrap()[4].result,
+                Candidate::Fault { site: s, .. } if s == site
+            ));
+        }
+    }
+
+    use warpspec_abi::TracedBuild;
+
+    /// One build a [`Kernel`] makes of a parent: its slot, copies, outcome and code
+    type Script = fn(u64) -> Vec<(u32, u32, TracedBuild, u32)>;
+
+    /// A device that lays its records out as `ws_tr_ordered` does: every record carries the
+    /// whole `fam`-word cursor whatever the model prunes, and the count pass counts a failed
+    /// pruned build once as the full walk reports it
+    struct Kernel {
+        fam: usize,
+        script: Script,
+    }
+
+    impl TraceDevice for Kernel {
+        type Uploaded = Vec<u64>;
+        type Error = String;
+        fn stopped_error(msg: String) -> String {
+            msg
+        }
+        fn wide_keys(&self) -> bool {
+            false
+        }
+        fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
+            Ok(None)
+        }
+        fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), String> {
+            Ok((states.to_vec(), vec![0; n]))
+        }
+        fn count(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, TraceCounts), String> {
+            let script: Vec<_> = states.iter().map(|&s| (self.script)(s)).collect();
+            let sum = |pick: fn(&(u32, u32, TracedBuild, u32)) -> u32| {
+                script
+                    .iter()
+                    .map(|b| b.iter().map(pick).sum())
+                    .collect::<Vec<u32>>()
+            };
+            Ok((
+                states.to_vec(),
+                TraceCounts {
+                    generated: sum(|b| b.1),
+                    kids: sum(|b| if b.2 == TracedBuild::Kept { b.1 } else { 0 }),
+                    npruned: sum(|b| u32::from(b.2 == TracedBuild::Pruned && b.3 != 0)),
+                    over: vec![NO_SLOT; n],
+                    site: vec![NO_SITE; n],
+                },
+            ))
+        }
+        fn emit(
+            &mut self,
+            _: &Vec<u64>,
+            _: &Offsets,
+            _: usize,
+            _: usize,
+        ) -> Result<Emitted, String> {
+            Err("display-only buffers".into())
+        }
+        fn emit_ordered(
+            &mut self,
+            states: &Vec<u64>,
+            o: &OrderedOffsets,
+            words: usize,
+            cursor_words: usize,
+        ) -> Result<Vec<Build>, String> {
+            let mut r = OrderedRecords::zeroed(o.total(), words, cursor_words);
+            let mut at = 0;
+            for &s in &states[..o.ends().len()] {
+                for (b, (slot, copies, outcome, code)) in (self.script)(s).into_iter().enumerate() {
+                    for copy in 0..copies {
+                        r.slot[at] = slot;
+                        r.copy[at] = copy;
+                        r.outcome[at] = outcome.as_wire();
+                        r.code[at] = code;
+                        r.site[at] = NO_SITE;
+                        // the kernel's stride is its own cursor width, not the host's
+                        for i in 0..self.fam {
+                            r.cursor[at * self.fam + i] = s * 100 + b as u64 * 10 + i as u64;
+                        }
+                        r.words[at * words] = s + 1;
+                        r.key[at] = s + 1;
+                        at += 1;
+                    }
+                }
+            }
+            r.builds(words, cursor_words).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn unpruned_family_sizes_every_record_for_its_whole_cursor() {
+        let mut meta = base_meta(vec![0], vec!["Inv"]);
+        meta.cursor_words = 3;
+        assert!(meta.pruned.is_none());
+        let kernel = Kernel {
+            fam: 3,
+            script: |_| vec![(0, 1, TracedBuild::Kept, 0), (0, 2, TracedBuild::Kept, 0)],
+        };
+        let mut tracer = Tracer::new(kernel, &meta, 1).unwrap();
+        assert_eq!(tracer.cursor_words, 3);
+        let rows = tracer.ordered_expand(&[4]).unwrap().unwrap();
+        assert_eq!(
+            rows[0]
+                .iter()
+                .map(|b| (b.copy, b.cursor.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (0, vec![400, 401, 402]),
+                (0, vec![410, 411, 412]),
+                (1, vec![410, 411, 412]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_pruned_build_counts_once_for_all_its_copies() {
+        let meta = base_meta(vec![0], vec!["Inv"]);
+        let kernel = Kernel {
+            fam: 1,
+            script: |_| vec![(0, 2, TracedBuild::Pruned, 1), (1, 1, TracedBuild::Kept, 0)],
+        };
+        let mut tracer = Tracer::new(kernel, &meta, 1).unwrap();
+        let rows = tracer.ordered_expand(&[4]).unwrap().unwrap();
+        assert_eq!(
+            rows[0]
+                .iter()
+                .map(|b| (b.slot, b.copy, b.result.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    0,
+                    0,
+                    Candidate::Pruned {
+                        state: vec![5],
+                        code: 1
+                    }
+                ),
+                (
+                    0,
+                    1,
+                    Candidate::Pruned {
+                        state: vec![5],
+                        code: 1
+                    }
+                ),
+                (
+                    1,
+                    0,
+                    Candidate::Kept {
+                        state: vec![5],
+                        key: 5,
+                        code: 0
+                    }
+                ),
+            ]
         );
     }
 }

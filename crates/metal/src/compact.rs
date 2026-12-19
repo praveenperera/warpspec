@@ -812,6 +812,7 @@ mod tests {
                 pruned: Default::default(),
                 init_at: Vec::new(),
                 tlc_action_ids: Vec::new(),
+                cursor_words: 1,
                 symmetry: false,
                 view: false,
                 view_init_error: false,

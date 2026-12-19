@@ -145,6 +145,7 @@ pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         pruned: Pruned::None,
         init_at: Vec::new(),
         tlc_action_ids: Vec::new(),
+        cursor_words: 1,
         symmetry: false,
         view: false,
         view_init_error: false,
@@ -3390,7 +3391,6 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
             init: vec![1, code],
             property: PRUNED_PROPERTY,
             truncated: PRUNED_TRUNCATED,
-            cursor_words: 1,
         });
         assert_eq!(
             crate::init_pruned_stats(&meta),

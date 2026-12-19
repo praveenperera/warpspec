@@ -106,7 +106,7 @@ fn pruned_state_checks_lower_for_the_gpu() {
                 panic!("{name} {d:?}: {:?}", low.meta().pruned)
             };
             assert_eq!(codes.init, init, "{name} {d:?}");
-            assert_eq!((codes.property, codes.cursor_words), (1 << 28, 1));
+            assert_eq!((codes.property, low.meta().cursor_words), (1 << 28, 1));
             // the model reports its pruned successors, and the trace kernels' successors too
             assert!(low.code().contains(".pruned("), "{name} {d:?}");
             let skipped = gpu_probe(name, d).unwrap();

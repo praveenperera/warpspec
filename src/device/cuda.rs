@@ -77,17 +77,11 @@ pub fn run(
         },
     };
     request.binds(artifact).map_err(DeviceStop::Request)?;
-    if request.claim().model.as_str() != model.meta().name {
-        return Err(DeviceStop::Request(Mismatch::Model));
-    }
     if opts.deadlock != request.claim().deadlock {
         return Err(DeviceStop::Request(Mismatch::Deadlock {
             request: request.claim().deadlock,
             model: opts.deadlock,
         }));
-    }
-    if model.meta().live() {
-        return Err(DeviceStop::Request(Mismatch::Liveness));
     }
     if opts.compact.is_some() || opts.spill.is_some() {
         return Err(DeviceStop::Request(Mismatch::Storage));

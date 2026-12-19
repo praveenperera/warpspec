@@ -223,6 +223,11 @@ pub struct ModelMeta {
     /// Ordered TLC action index per slot, absent in older models
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlc_action_ids: Vec<u32>,
+    /// The u64 words of the family cursor every trace record carries (the slot shape's
+    /// `famw`), whether or not the model prunes: the ordered walk writes that many for each
+    /// build, so a host sizes its cursor buffers from this alone
+    #[serde(default = "one")]
+    pub cursor_words: usize,
 }
 
 /// The checks a model makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, as the
@@ -263,9 +268,6 @@ pub struct PrunedCodes {
     pub property: u32,
     /// The code of a successor whose sequence its slot cut short, 0 when no slot does
     pub truncated: u32,
-    /// The words of the family cursor a pruned successor's trace record carries
-    #[serde(default = "one")]
-    pub cursor_words: usize,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -738,12 +740,12 @@ impl ModelMeta {
                     init: m.init_pruned.clone(),
                     property: m.pruned_property,
                     truncated: m.pruned_truncated,
-                    cursor_words: module.shape().map_or(1, |s| s.famw as usize),
                 }),
             },
             dropped_checks: m.dropped_checks,
             init_at: m.init_at.clone(),
             tlc_action_ids: m.tlc_action_ids.clone(),
+            cursor_words: module.shape().map_or(1, |s| s.famw as usize),
         }
     }
 
@@ -895,6 +897,7 @@ mod tests {
             pruned: Pruned::None,
             init_at: Vec::new(),
             tlc_action_ids: Vec::new(),
+            cursor_words: 1,
             symmetry: false,
             view: false,
             view_init_error: false,
@@ -1094,7 +1097,6 @@ mod tests {
             init: vec![1],
             property: warpspec_abi::PRUNED_PROPERTY,
             truncated: warpspec_abi::PRUNED_TRUNCATED,
-            cursor_words: 1,
         });
         let mut json = serde_json::to_value(&m).unwrap();
         let legacy = ModelMeta::parse(json.clone()).unwrap();
@@ -1209,7 +1211,6 @@ mod tests {
             init: vec![2],
             property: 1 << 28,
             truncated: 1 << 27,
-            cursor_words: 1,
         };
         m.init = vec![1, 2];
         m.init_generated = 3;

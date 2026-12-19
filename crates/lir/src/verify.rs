@@ -565,9 +565,11 @@ fn check_invariant_failed_dispatch(f: &Func, count: usize) -> Result<(), VerifyE
     Ok(())
 }
 
-/// The model's functions only the CPU calls: for its traces, its replay of Init, its liveness
-/// pass under a VIEW and the second hash `--fp128` keys on; a kernel reaches none of them
-/// unless a function it runs calls one
+/// The model's functions no kernel starts from: the CPU's traces, its replay of Init, its
+/// liveness pass under a VIEW and the second hash `--fp128` keys on. They are not roots of
+/// the reachability check, but a function a kernel runs may still reach them: the ordered
+/// walk (`traced_ordered`), which the GPU trace kernels run, calls `trace_fault` and through
+/// it `fault`, so those are checked as any function a kernel reaches
 pub const CPU_ONLY_FNS: &[&str] = &[
     "fingerprint_hi",
     "fmix_hi",
