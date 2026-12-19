@@ -146,7 +146,10 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
     };
     r.options.slots = plan.slots;
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
-    let cache = crate::cache::Store::for_check(&r);
+    let cache = match crate::cache::Store::for_check(&r) {
+        Ok(cache) => cache,
+        Err(e) => return output.show(Err(Stop::Unsupported(e.to_string())), startup_prints),
+    };
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -306,6 +309,7 @@ fn execute(
         engine,
         &package,
         &request,
+        cache,
         || cache.and_then(|store| store.artifact(&input, opts, &package)),
         output,
     ) {
@@ -385,6 +389,7 @@ fn run(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
+    cache: Option<&crate::cache::Store>,
     image: impl FnOnce() -> Option<warpspec_cranelift::wscode::Artifact>,
     output: &mut report::Output,
 ) -> Result<HostExit, Run> {
@@ -404,8 +409,8 @@ fn run(
             output.start(Path::Compiled(engine));
             let failed =
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
-            let work = runner_dir().map_err(failed)?;
-            let runner = source.build(&work).map_err(failed)?;
+            let work = crate::cache::RunnerDir::open(cache).map_err(failed)?;
+            let runner = source.build(work.path()).map_err(failed)?;
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             let exit = runner.run(&cwd);
             // the runner answers only this run's random identity, so no other check, now or
@@ -416,19 +421,6 @@ fn run(
             exit.map_err(failed)
         }
     }
-}
-
-/// Where standalone runners build: the user's cache directory, so the embedded runtime and
-/// its dependencies compile once and each model recompiles alone
-fn runner_dir() -> color_eyre::Result<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("warpspec").join("runner");
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }
 
 /// The invariant whose evaluation left the compiled encoding, and the claim's path to the
@@ -570,6 +562,12 @@ pub(crate) fn tlc_check(
     compile: CompileOptions,
 ) -> ExitCode {
     debug_assert!(options.slots.is_none());
+    let cache = match Cache::parse(None, None, false, &|key| std::env::var_os(key)) {
+        Ok(cache) => cache,
+        Err(message) => {
+            return crate::request::show_usage_error(&crate::request::UsageError { message, json });
+        }
+    };
     check(Request {
         cfg: cfg.unwrap_or_else(|| spec.with_extension("cfg")),
         spec,
@@ -587,7 +585,7 @@ pub(crate) fn tlc_check(
         effects: Effects {
             output: Output::new(json, false),
             no_trace,
-            cache: Cache::default(),
+            cache,
         },
         options,
         compile,

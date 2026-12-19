@@ -592,7 +592,7 @@ An `\E m \in msgs` over a runtime bitset whose universe holds more than 256 memb
 
 `ENABLED` used to unroll its whole action into the enabled mask once per slot, and each liveness atom restaged its actions; the enabled mask now shares one block across slots, starting a new scope after 512 `let`s (each `let` nests the debug info's lexical scope a level deeper, and rustc overflows its stack on a chain of a few thousand), and the liveness pass's state and step functions share one, in which a pure temporary that repeats one already defined reads it instead (`plan::Block`). MCWriteThroughCache, MCLiveWriteThroughCache and AllocatorImplementation, over 16 MB before, generate 6.1, 5.8 and 13.0 MB and match TLC's counts with their liveness properties.
 
-The obvious design, with an emit at every action, was instruction-cache bound on the GPU and 7× slower on LamportMutex. `--inline` runs that design for comparison: the generator writes it as `successors_inline` only with `warpspec-gen --inline` (as `cargo xtask gen models` does for `model/gen`), and otherwise that name runs `successors`, since a second copy of every slot was 41% of `SimplifiedFastPaxos`'s 39,794-line model and no check runs it.
+The obvious design, with an emit at every action, was instruction-cache bound on the GPU and 7× slower on LamportMutex. `--inline` runs that design for comparison: the generator writes it as `successors_inline` only with `warpspec-gen --inline`, and otherwise that name runs `successors`, since a second copy of every slot was 41% of `SimplifiedFastPaxos`'s 39,794-line model and no check runs it.
 
 ## Runtime builtins
 
@@ -1207,7 +1207,7 @@ On the GPU, every sanitizer gate of `cargo xtask verify gpu-suite` (the `check`,
 | `syntax/` | `warpspec-syntax`, a Rust port of SANY's parser and semantic checks, plus the lowered tree and TLC config parser `gen/` reads specs with ([docs/syntax.md](syntax.md)) |
 | `pcal/` | `warpspec-pcal`, a Rust port of the PlusCal translator pcal.trans 1.12 that `warpspec pcal` runs ([docs/pcal.md](pcal.md)) |
 | `intern/` | `warpspec-intern`, the CPU arena of hash-consed TLA+ values with TLC's semantics, for values with no fixed shape ([Interned values](#interned-values)); the generated Rust model links it for the state variables and temporaries it interns |
-| `model/gen/` | Generated models; `cargo xtask gen models` rewrites them |
+| `model/gen/` | Built-in kernel snapshots; `cargo xtask gen models` verifies their inputs and contents |
 | `store/` | `warpspec-store`: the compact visited set (`store/src/cset.rs`, which the kernels include by path), the spill tier (`store/src/spill.rs`) and the memory probe, shared by `host/`, `cuda/` and `metal/` |
 | `tableau/` | `warpspec-tableau`, the one TLC property and liveness front end the generator (`gen/src/liveness.rs`) and the interpreter (`interp/src/live/formula.rs`) share: the translation of temporal PROPERTY conjuncts and fairness into formulas over atoms (`frontend.rs`, through each engine's `PropertyHost`), the formulas in negation normal form (`tf.rs`), their tableaux (`gba.rs`) and TLC's evaluation schedule (`tlc_schedule.rs`) |
 | `interp/` | `warpspec-interp`, the tier-0 interpreter that checks a cold CPU check in process and takes the specs the generator refuses ([Tier 0](#tier-0-the-interpreter)) |

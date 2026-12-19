@@ -7,6 +7,9 @@ pub(crate) enum Target {
     #[value(alias = "rs")]
     Rust,
     Lir,
+    /// GPU-target LIR with its companion Rust source
+    #[serde(rename = "gpu-lir")]
+    GpuLir,
     #[value(alias = "metal")]
     Msl,
     Cuda,

@@ -149,13 +149,17 @@ pub(crate) fn trim(entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Result<(
     Ok((count, bytes))
 }
 
+pub(super) fn target_stamp(name: &str) -> (&'static str, String) {
+    (
+        ".warpspec-target",
+        format!("warpspec-host-target\n{name}\n"),
+    )
+}
+
 fn stamped(path: &Path, area: Area, name: &str) -> bool {
     let (marker, expected) = match area {
         Area::Models => (".warpspec-model", format!("warpspec-model\n{name}\n")),
-        Area::Target => (
-            ".warpspec-target",
-            format!("warpspec-host-target\n{name}\n"),
-        ),
+        Area::Target => target_stamp(name),
         Area::Nvrtc => (
             ".warpspec-nvrtc",
             format!("warpspec-tree-v1\nnvrtc {name}\n"),

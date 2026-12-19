@@ -115,3 +115,122 @@ fn explicit_destinations_are_recorded_and_cannot_collide() {
     .unwrap();
     assert_eq!(module.meta.init, [0]);
 }
+
+#[test]
+fn lir_always_has_a_companion_and_gpu_lir_uses_the_cuda_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n",
+    )
+    .unwrap();
+    fs::write(root.join("M.cfg"), "INIT Init NEXT Next\n").unwrap();
+    for (out, targets) in [("cpu.rs", "lir"), ("gpu.rs", "gpu-lir,cuda")] {
+        let result = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .args([
+                "gen",
+                "M.tla",
+                "M.cfg",
+                out,
+                "--target",
+                targets,
+                "--skip-liveness",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        let path = root.join(out);
+        let module = warpspec_lir::wire::read_gpu(&path).unwrap();
+        assert_eq!(module.meta.init, [0]);
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["skip_liveness"], true);
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files[0]["target"], "rust");
+        assert_eq!(files[0]["key"], files[1]["key"]);
+        if out == "gpu.rs" {
+            assert_eq!(files[1]["target"], "gpu-lir");
+            assert_eq!(files[2]["target"], "cuda");
+            assert_eq!(files[1]["key"], files[2]["key"]);
+            assert!(warpspec_lir::GpuModule::try_from(module).is_ok());
+        } else {
+            assert_eq!(files[1]["target"], "lir");
+        }
+    }
+}
+
+#[test]
+fn null_output_keeps_explicit_files_and_trims_native_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n",
+    )
+    .unwrap();
+    fs::write(root.join("M.cfg"), "INIT Init NEXT Next\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env("WARPSPEC_CODE_CACHE_MAX", "1")
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .args([
+            "gen",
+            "M.tla",
+            "M.cfg",
+            "/dev/null",
+            "--cache-dir",
+            "cache",
+            "--emit-wscode",
+            "out.wscode",
+            "--emit-lir",
+            "out.gpu.lir",
+            "--emit-cuda",
+            "out.cu",
+            "--emit-msl",
+            "out.metal",
+            "--manifest",
+            "outputs.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(root.join("outputs.json")).unwrap()).unwrap();
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        warpspec_lir::wire::read_gpu(&root.join("out.rs"))
+            .unwrap()
+            .meta
+            .init,
+        [0]
+    );
+    for file in ["out.wscode", "out.cu", "out.metal"] {
+        assert!(root.join(file).metadata().unwrap().len() > 0);
+    }
+    assert_eq!(fs::read_dir(root.join("cache/v1/code")).unwrap().count(), 0);
+}
+
+#[test]
+fn output_staging_failure_keeps_previous_files_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n",
+    )
+    .unwrap();
+    fs::write(root.join("M.cfg"), "INIT Init NEXT Next\n").unwrap();
+    fs::write(root.join("model.rs"), "prior").unwrap();
+    fs::create_dir(root.join("model.gpu.lir")).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .args(["gen", "M.tla", "M.cfg", "model.rs", "--target", "lir"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(fs::read(root.join("model.rs")).unwrap(), b"prior");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+}

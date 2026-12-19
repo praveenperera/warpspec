@@ -5,6 +5,8 @@ use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
 use warpspec_interp::{CompilerInput, Options};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
+include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
+
 pub(crate) struct Sources(Sha256);
 
 #[derive(Clone)]
@@ -98,12 +100,28 @@ impl Sources {
             &mut hash,
             warpspec_lir::wire::module_digest(m.module()).map_err(|e| eyre!(e))?,
         );
-        field(&mut hash, env!("CARGO_PKG_VERSION"));
-        field(&mut hash, include_bytes!("../../Cargo.lock"));
         field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
         field(&mut hash, warpspec_cranelift::target_id()?);
-        Ok(Key(format!("{:x}", hash.finalize())))
+        Ok(finish(hash, CODE_BUILD))
+    }
+}
+
+fn finish(mut hash: Sha256, compiler: &str) -> Key {
+    field(&mut hash, compiler);
+    Key(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_inputs_require_the_same_compiler() {
+        let inputs = Sha256::new_with_prefix(b"same verified model");
+        let key = finish(inputs.clone(), CODE_BUILD);
+        assert_eq!(key.bytes(), finish(inputs.clone(), CODE_BUILD).bytes());
+        assert_ne!(key.bytes(), finish(inputs, "different compiler").bytes());
     }
 }

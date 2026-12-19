@@ -239,14 +239,14 @@ The interpreter generates about 0.3 to 1.1 million states a second, and a cold c
 
 ## Reproducing
 
-Benchmark models on the CPU, and their regeneration:
+Verify the built-in model snapshots and run a CPU benchmark:
 
 ```bash
 cargo xtask gen models --check
 cargo run --release --manifest-path crates/host/Cargo.toml -- gen-cpu-bfs --model pc_r3 --slots 1800000000 --threads 24
 ```
 
-For the Hanoi trace, regeneration copies only `MC.tla`, `MC.cfg`, `Hanoi.tla` and `Bits.tla` from the pinned example into a temporary directory. Running the generator directly in the original directory still fails because it contains the local Java override `Bits.class`.
+For the Hanoi trace, verification copies only `MC.tla`, `MC.cfg`, `Hanoi.tla` and `Bits.tla` from the pinned example into a temporary directory. Running the generator directly in the original directory still fails because it contains the local Java override `Bits.class`.
 
 The tlaplus/Examples sweep, which needs `corpus/examples` and, for new TLC references, `tla2tools.jar` and CommunityModules (the generator has its own copy of CommunityModules):
 

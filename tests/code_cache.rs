@@ -15,6 +15,9 @@ fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
     let check = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
             .env("WARPSPEC_CACHE_DIR", root.join("cache"))
             .args(["check", "M.tla", "M.cfg", "--cpu-backend", "jit", "--json"])
             .args(args)
@@ -68,6 +71,9 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
     let run = |budget: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
             .args([
                 "check",
                 "Ring.tla",
@@ -106,4 +112,52 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
         .unwrap();
     run("128M");
     assert!(modified() >= before);
+}
+
+#[test]
+fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n",
+    )
+    .unwrap();
+    fs::write(root.join("M.cfg"), "INIT Init NEXT Next\n").unwrap();
+    // a missing toolchain stops only after the runner has prepared its work tree
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", "unused")
+            .env_remove("CARGO")
+            .env("PATH", "")
+            .args(args)
+            .args(["--cache-dir", "selected", "--json"])
+            .output()
+            .unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!root.join("unused").exists());
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(args[0] == "check")),
+            "{json}"
+        );
+        json
+    };
+    let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
+    assert_eq!(bypass["cpu_backend"], "rustc");
+    assert_eq!(bypass["error"]["kind"], "runner");
+    assert!(!root.join("selected").exists());
+    let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
+    assert_eq!(failed["error"]["kind"], "runner");
+    let status = run(&["cache", "status"]);
+    let entries = status["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["area"], "target");
+    assert_eq!(entries[0]["old"], false);
+    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
+    assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
 }

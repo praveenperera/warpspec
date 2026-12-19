@@ -334,8 +334,8 @@ fn main() {
         Layout::Packaged { manifest } => {
             // a registry's crates never change under one version, which Cargo.lock pins, so
             // the lock file and this crate's own glue name the compiled code
-            let mut files = vec![PathBuf::from("Cargo.lock"), PathBuf::from("src/runner.rs")];
-            files.extend(walk(&manifest, "src/runner", true, "rs"));
+            let mut files = vec![PathBuf::from("Cargo.lock"), PathBuf::from("Cargo.toml")];
+            files.extend(walk(&manifest, "src", true, "rs"));
             files.retain(|f| manifest.join(f).is_file());
             code_build(&manifest, &files, &out_dir);
         }
@@ -425,13 +425,14 @@ fn runtime_files(mut files: Vec<Entry>, kernels: bool, out_dir: &Path) {
 /// The repository's source directories whose code names a build's compiled code: the
 /// Cranelift backend and the IR it compiles, the arena whose seeded handles that code names as
 /// constants, the value core that orders and builds the arena's values, and the CPU runners
-const CODE_BUILD_DIRS: [&str; 6] = [
+const CODE_BUILD_DIRS: [&str; 7] = [
     "crates/abi/src",
     "crates/cranelift/src",
     "crates/lir/src",
     "crates/intern/src",
     "crates/value/src",
-    "src/runner",
+    "crates/gen/src",
+    "src",
 ];
 
 /// The repository files, relative to its root, whose contents name a build's compiled code
@@ -443,7 +444,9 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("crates/lir/Cargo.toml"),
         PathBuf::from("crates/intern/Cargo.toml"),
         PathBuf::from("crates/value/Cargo.toml"),
-        PathBuf::from("src/runner.rs"),
+        PathBuf::from("Cargo.toml"),
+        PathBuf::from("crates/gen/Cargo.toml"),
+        PathBuf::from("crates/lir/build.rs"),
         PathBuf::from("crates/host/src/model_abi.rs"),
         PathBuf::from("crates/host/src/rt.rs"),
     ];
@@ -497,14 +500,9 @@ fn code_build(root: &Path, files: &[PathBuf], out_dir: &Path) {
         hash.update(part);
     }
     let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    write_if_changed(
-        out_dir.join("code_build.rs"),
-        format!(
-            "/// The first 16 hex digits of the SHA-256 naming this build's compiled code\npub const CODE_BUILD: &str = {:?};\n",
-            &digest[..16]
-        ),
-    )
-    .expect("write code_build.rs");
+    write_if_changed(out_dir.join("code_build.rs"), format!(
+        "/// SHA-256 identity of the compiler and its cache contract\npub const CODE_BUILD: &str = {digest:?};\n"
+    )).expect("write code_build.rs");
 }
 
 /// Paths relative to `root` of the files with extension `ext` under `root/dir`

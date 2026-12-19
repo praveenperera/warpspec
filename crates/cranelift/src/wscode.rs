@@ -54,7 +54,23 @@ pub struct Artifact {
     pub live: Option<LiveImage>,
 }
 
+/// Whether this host can use a well-formed verdict image
+#[derive(Debug, PartialEq, Eq)]
+pub enum Compatibility {
+    /// Compiled for this CPU
+    Native,
+    /// Compiled for another target or CPU feature set
+    OtherTarget,
+}
+
 impl Artifact {
+    /// Check a cache entry without making its machine code available to run
+    pub fn inspect(bytes: &[u8], key: &[u8]) -> Result<Compatibility, String> {
+        let (body, target) = checked_frame(bytes, key, ImagePurpose::Verdict)?;
+        Self::parse(body)?;
+        Ok(target)
+    }
+
     /// Whether all host-visible state agrees with the freshly verified program
     pub fn matches_module(&self, module: &warpspec_lir::VerifiedModule) -> bool {
         let parts = self.model.parts();
@@ -93,7 +109,10 @@ impl Artifact {
     /// name. Bytes from anyone the caller does not trust as it trusts its own executable may
     /// run anything
     pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
-        let mut r = unframe(bytes, key, ImagePurpose::Verdict)?;
+        Self::parse(unframe(bytes, key, ImagePurpose::Verdict)?)
+    }
+
+    fn parse(mut r: Reader<'_>) -> Result<Self, String> {
         let parts = parts(&mut r)?;
         // a verdict keeps the checks TLC makes on pruned states, as verification required of
         // the module the image was compiled from
@@ -161,7 +180,7 @@ fn body(parts: &ImageParts) -> Vec<u8> {
     let init = std::mem::take(&mut bare.init);
     put_bytes(
         &mut body,
-        &serde_json::to_vec(&warpspec_lir::wire::stored_meta(&bare)).expect("Meta serializes"),
+        &serde_json::to_vec(&bare).expect("Meta serializes"),
     );
     put_u32(&mut body, init.len() as u32);
     for w in &init {
@@ -178,8 +197,7 @@ fn body(parts: &ImageParts) -> Vec<u8> {
 
 /// The image [`body`] wrote
 fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
-    let mut meta = serde_json::from_slice::<warpspec_lir::wire::RequiredMeta>(r.bytes()?)
-        .map(warpspec_lir::wire::RequiredMeta::into_meta)
+    let mut meta = serde_json::from_slice::<warpspec_lir::ir::Meta>(r.bytes()?)
         .map_err(|e| format!("the .wscode file's metadata: {e}"))?;
     let n = r.u32()? as usize;
     let init = r.take(n.checked_mul(8).ok_or("too many initial words")?)?;
@@ -218,6 +236,19 @@ fn frame(purpose: ImagePurpose, key: &[u8], body: &[u8]) -> Result<Vec<u8>, Stri
 
 /// The body of a file [`frame`] wrote for `want` under `key`, its header checked
 fn unframe<'a>(bytes: &'a [u8], key: &[u8], want: ImagePurpose) -> Result<Reader<'a>, String> {
+    match checked_frame(bytes, key, want)? {
+        (body, Compatibility::Native) => Ok(body),
+        (_, Compatibility::OtherTarget) => {
+            Err("a .wscode file compiled for another CPU target, not this host's".into())
+        }
+    }
+}
+
+fn checked_frame<'a>(
+    bytes: &'a [u8],
+    key: &[u8],
+    want: ImagePurpose,
+) -> Result<(Reader<'a>, Compatibility), String> {
     let mut r = Reader(bytes);
     if r.take(MAGIC.len())? != MAGIC {
         return Err("not a .wscode file".into());
@@ -232,13 +263,12 @@ fn unframe<'a>(bytes: &'a [u8], key: &[u8], want: ImagePurpose) -> Result<Reader
     if r.u64()? != crate::image::IMPORT_HASH {
         return Err("incompatible .wscode import table".into());
     }
-    let theirs = r.bytes()?;
-    if theirs != target.as_bytes() {
-        return Err(format!(
-            "a .wscode file compiled for {}, not this host's {target}",
-            String::from_utf8_lossy(theirs)
-        ));
-    }
+    let theirs = std::str::from_utf8(r.bytes()?).map_err(|_| "invalid CPU target")?;
+    let compatibility = if theirs == target {
+        Compatibility::Native
+    } else {
+        Compatibility::OtherTarget
+    };
     if r.bytes()? != key {
         return Err("a .wscode file of another key".into());
     }
@@ -256,7 +286,7 @@ fn unframe<'a>(bytes: &'a [u8], key: &[u8], want: ImagePurpose) -> Result<Reader
     if checksum(r.0) != sum {
         return Err("a corrupted .wscode file".into());
     }
-    Ok(r)
+    Ok((r, compatibility))
 }
 
 fn flag(r: &mut Reader<'_>) -> Result<bool, String> {
@@ -300,20 +330,31 @@ mod tests {
 
     #[test]
     fn a_missing_check_policy_is_not_a_verdict_even_with_a_valid_checksum() {
+        rejects_bad_meta(|meta| {
+            assert_eq!(
+                meta.as_object_mut().unwrap().remove("dropped_checks"),
+                Some(false.into())
+            );
+        });
+    }
+
+    #[test]
+    fn a_misspelled_metadata_field_is_refused_even_with_a_valid_checksum() {
+        rejects_bad_meta(|meta| meta["droped_checks"] = true.into());
+    }
+
+    fn rejects_bad_meta(change: impl FnOnce(&mut serde_json::Value)) {
         let image = ModelImage::compile(&width(1), false).unwrap();
         let mut bytes = body(image.parts());
         let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         let mut meta: serde_json::Value = serde_json::from_slice(&bytes[4..4 + size]).unwrap();
-        assert_eq!(
-            meta.as_object_mut().unwrap().remove("dropped_checks"),
-            Some(false.into())
-        );
+        change(&mut meta);
         let mut changed = vec![];
         super::put_bytes(&mut changed, &serde_json::to_vec(&meta).unwrap());
         changed.extend_from_slice(&bytes.split_off(4 + size));
         changed.push(0);
         let file = frame(ImagePurpose::Verdict, b"key", &changed).unwrap();
-        // SAFETY: only the check declaration was removed from an image this test compiled
+        // SAFETY: only the metadata changed from an image this test compiled
         assert!(unsafe { Artifact::decode(&file, b"key") }.is_err());
     }
 

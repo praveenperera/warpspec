@@ -194,18 +194,18 @@ pub enum BuildCmd {
 /// `cargo xtask gen`
 #[derive(Debug, Subcommand)]
 pub enum GenCmd {
-    /// Regenerate every model/gen/*.rs from the specs and cfgs
+    /// Verify built-in kernel snapshots against their specs and cfgs
     Models {
-        /// Use this warpspec CLI instead of building it
+        /// External warpspec-gen with --inline support, for --out or --check
         #[arg(long)]
         gen_bin: Option<PathBuf>,
         /// The generator's cargo target directory
         #[arg(long, env = "GEN_TARGET")]
         target_dir: Option<PathBuf>,
-        /// Write into this directory instead of model/gen
+        /// Export the fixtures or external generator output to a separate directory
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Generate into a scratch directory and fail on any file that differs from model/gen
+        /// With --gen-bin, compare generated files against model/gen in scratch space
         #[arg(long)]
         check: bool,
     },

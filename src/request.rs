@@ -486,6 +486,23 @@ pub(crate) enum CacheOrigin {
     Env,
 }
 
+pub(crate) fn cache_directory(
+    flag: Option<PathBuf>,
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<(PathBuf, CacheOrigin)>, String> {
+    let dir = flag.map(|p| (p, CacheOrigin::Flag)).or_else(|| {
+        env("WARPSPEC_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|p| (PathBuf::from(p), CacheOrigin::Env))
+    });
+    if let Some((path, _)) = &dir
+        && path.as_os_str().to_string_lossy().trim().is_empty()
+    {
+        return Err("WARPSPEC_CACHE_DIR or --cache-dir must not be blank".into());
+    }
+    Ok(dir)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cache {
     pub policy: CachePolicy,
@@ -506,6 +523,39 @@ pub(crate) enum CachePolicy {
         limit: CacheLimit,
         origin: CacheOrigin,
     },
+}
+
+impl Cache {
+    pub(crate) fn parse(
+        dir: Option<PathBuf>,
+        max: Option<CacheLimit>,
+        bypass: bool,
+        env: &impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, String> {
+        let dir = cache_directory(dir, env)?;
+        let limit = match max {
+            Some(limit) => Some((limit, CacheOrigin::Flag)),
+            None => {
+                env_cache_limit(env, "WARPSPEC_CACHE_MAX")?.map(|limit| (limit, CacheOrigin::Env))
+            }
+        };
+        let code_limit = env_cache_limit(env, "WARPSPEC_CODE_CACHE_MAX")?;
+        let policy = if bypass {
+            CachePolicy::Bypass
+        } else if let Some((dir, dir_origin)) = dir {
+            CachePolicy::Directory {
+                dir,
+                dir_origin,
+                limit,
+            }
+        } else {
+            match limit {
+                Some((limit, origin)) => CachePolicy::Limit { limit, origin },
+                None => CachePolicy::Default,
+            }
+        };
+        Ok(Self { policy, code_limit })
+    }
 }
 
 pub(crate) struct Request {
@@ -576,40 +626,8 @@ impl Check {
             (None, None) => Table::Growing,
         };
         let live_spill_ram = env_bytes(&env, "WARPSPEC_LIVE_SPILL_RAM").map_err(&err)?;
-        let dir = match self.cache_dir {
-            Some(dir) => Some((dir, CacheOrigin::Flag)),
-            None => env("WARPSPEC_CACHE_DIR")
-                .filter(|v| !v.is_empty())
-                .map(|v| (PathBuf::from(v), CacheOrigin::Env)),
-        };
-        if let Some((path, _)) = &dir
-            && path.as_os_str().to_string_lossy().trim().is_empty()
-        {
-            return Err(err(
-                "WARPSPEC_CACHE_DIR or --cache-dir must not be blank".into()
-            ));
-        }
-        let limit = match self.cache_max {
-            Some(limit) => Some((limit, CacheOrigin::Flag)),
-            None => env_cache_limit(&env, "WARPSPEC_CACHE_MAX")
-                .map_err(&err)?
-                .map(|limit| (limit, CacheOrigin::Env)),
-        };
-        let code_limit = env_cache_limit(&env, "WARPSPEC_CODE_CACHE_MAX").map_err(&err)?;
-        let policy = if self.no_cache {
-            CachePolicy::Bypass
-        } else if let Some((dir, dir_origin)) = dir {
-            CachePolicy::Directory {
-                dir,
-                dir_origin,
-                limit,
-            }
-        } else {
-            match limit {
-                Some((limit, origin)) => CachePolicy::Limit { limit, origin },
-                None => CachePolicy::Default,
-            }
-        };
+        let cache =
+            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(&err)?;
         let g = self.generator;
         Ok(Request {
             cfg: self.cfg.unwrap_or_else(|| self.spec.with_extension("cfg")),
@@ -627,7 +645,7 @@ impl Check {
             effects: Effects {
                 output: Output::new(self.json, self.quiet),
                 no_trace: self.no_trace,
-                cache: Cache { policy, code_limit },
+                cache,
             },
             options: Options {
                 libs: g.libs,
