@@ -102,21 +102,21 @@ fn pruned_state_checks_lower_for_the_gpu() {
         assert!(module(name).meta.pruned_checks);
         for d in [Dialect::Msl, Dialect::Cuda] {
             let low = gpu(name, d).expect(name);
-            let Pruned::Checked(codes) = &low.meta.pruned else {
-                panic!("{name} {d:?}: {:?}", low.meta.pruned)
+            let Pruned::Checked(codes) = &low.meta().pruned else {
+                panic!("{name} {d:?}: {:?}", low.meta().pruned)
             };
             assert_eq!(codes.init, init, "{name} {d:?}");
             assert_eq!((codes.property, codes.cursor_words), (1 << 28, 1));
             // the model reports its pruned successors, and the trace kernels' successors too
-            assert!(low.code.contains(".pruned("), "{name} {d:?}");
+            assert!(low.code().contains(".pruned("), "{name} {d:?}");
             let skipped = gpu_probe(name, d).unwrap();
-            assert!(!skipped.code.contains(".pruned("), "{name} {d:?}");
+            assert!(!skipped.code().contains(".pruned("), "{name} {d:?}");
         }
     }
     // without a constraint nothing is pruned, and the model lowers as before
     assert!(!module("trace_diehard").meta.pruned_checks);
     let low = gpu("trace_diehard", Dialect::Cuda).expect("lowers");
-    assert_eq!(low.meta.pruned, Pruned::None);
+    assert_eq!(low.meta().pruned, Pruned::None);
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both

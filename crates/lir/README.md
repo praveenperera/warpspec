@@ -19,12 +19,13 @@ that calls a host or arena function only the CPU provides. The MSL, CUDA C++
 and PTX emitters take only that type.
 
 Use `lower_cpu_module` to check CPU eligibility and `lower_module` to emit GPU
-code with its metadata as a `Lowered<VerdictReady>`, then call `into_runnable`
-to seal matching code and host tables as a `RunnableGpu`. Both take a
-`VerifiedModule`. Use `lower_module_skipping_pruned_checks` with a `ProbeModule`
-only for a probe (`Lowered<Probe>`) that gives no verdict and may omit
-pruned-state checks while still keeping every active `INVARIANT` and `PROPERTY`
-check.
+code with its metadata as a sealed `Lowered<VerdictReady>` whose fields are
+private so code and host tables cannot be swapped, then call `into_runnable` to
+produce a `RunnableGpu` for backend constructors (`warpspec_cuda::Model::from_runnable`,
+`warpspec_metal::Model::from_runnable`). Both take a `VerifiedModule`. Use
+`lower_module_skipping_pruned_checks` with a `ProbeModule` only for a probe
+(`Lowered<Probe>`) that gives no verdict and may omit pruned-state checks while
+still keeping every active `INVARIANT` and `PROPERTY` check.
 
 `wire` serializes the module, including liveness tables, arena seeds and trace
 decoders, without the trace walks. A reader rejects an incompatible IR version

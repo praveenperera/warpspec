@@ -33,13 +33,10 @@ fn ring(config: &str) -> (Model, warpspec_trace::Layout) {
         )
         .unwrap();
     assert_eq!(package.plan().schema.state_words, 1);
-    let low = lower_module(package.lir().unwrap().clone(), "Ring", Dialect::Msl).unwrap();
-    let model = Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    };
+    let runnable = lower_module(package.lir().unwrap().clone(), "Ring", Dialect::Msl)
+        .unwrap()
+        .into_runnable();
+    let model = Model::from_runnable(&runnable).unwrap();
     (model, package.layout().clone())
 }
 

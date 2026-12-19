@@ -12,6 +12,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, emit, ir, meta, traced::TraceWalk,
+};
+
 /// The hint of a [`Kind::PrunedChecks`] blocker for a backend that skips the checks on pruned
 /// states
 pub const PRUNED_HINT: &str = "check it on the CPU (--cpu), where the Cranelift JIT and the rustc runner check the states a constraint prunes, as TLC does";
@@ -190,23 +194,35 @@ impl fmt::Display for Blocker {
     }
 }
 
-use crate::{
-    Dialect, GpuModule, LiveOff, ModelMeta, Purpose, VerdictReady, emit, has_liveness_pass, ir,
-    meta, traced::TraceWalk,
-};
-use sha2::{Digest, Sha256};
-
-/// GPU source and host tables for export, with the purpose of their verified input
+/// GPU source and host tables for export, sealed with the purpose of their verified input
 #[derive(Clone, Debug)]
 pub struct Lowered<P: Purpose = VerdictReady> {
-    /// Source for the selected dialect
-    pub code: String,
-    /// Host tables for this source
-    pub meta: ModelMeta,
+    code: String,
+    meta: ModelMeta,
     module: GpuModule<P>,
     dialect: Dialect,
-    name: String,
-    source_digest: [u8; 32],
+}
+
+impl<P: Purpose> Lowered<P> {
+    /// Source emitted for the selected dialect
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Host tables bound to this source
+    pub fn meta(&self) -> &ModelMeta {
+        &self.meta
+    }
+
+    /// Verified GPU module that produced this source and metadata
+    pub fn module(&self) -> &GpuModule<P> {
+        &self.module
+    }
+
+    /// Target dialect of the emitted source
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
 }
 
 /// A verdict kernel and its matching host tables, immutable after admission
@@ -219,7 +235,8 @@ impl RunnableGpu {
         &self.0.code
     }
 
-    /// Host tables bound to the kernel
+    /// Host tables bound to the kernel: `dropped_checks` is false, `pruned` is never
+    /// `Pruned::Skipped`, and `liveness` is never `Some(Liveness::Unsupported(_))`
     pub fn meta(&self) -> &ModelMeta {
         &self.0.meta
     }
@@ -238,28 +255,18 @@ impl RunnableGpu {
 impl From<Lowered<VerdictReady>> for Lowered<crate::Probe> {
     fn from(output: Lowered<VerdictReady>) -> Self {
         Self {
-            name: output.name,
             module: output.module.into(),
             code: output.code,
             meta: output.meta,
             dialect: output.dialect,
-            source_digest: output.source_digest,
         }
     }
 }
 
 impl Lowered<VerdictReady> {
-    /// Refuse substituted source or tables before a backend takes ownership
-    pub fn into_runnable(self) -> Result<RunnableGpu, Blocker> {
-        if self.meta != metadata(&self.module, &self.name, self.dialect)?
-            || self.source_digest != <[u8; 32]>::from(Sha256::digest(&self.code))
-        {
-            return Err(Blocker::construct(
-                self.dialect.backend(),
-                "GPU code and metadata disagree",
-            ));
-        }
-        Ok(RunnableGpu(self))
+    /// Seal this verdict-ready lowering into a runnable GPU artifact
+    pub fn into_runnable(self) -> RunnableGpu {
+        RunnableGpu(self)
     }
 }
 
@@ -268,31 +275,22 @@ fn metadata<P: Purpose>(
     name: &str,
     dialect: Dialect,
 ) -> Result<ModelMeta, Blocker> {
-    let refuse = |off: LiveOff| {
-        Blocker::new(
-            Kind::Liveness,
-            off.why(dialect),
-            "check liveness on the CPU",
-        )
-    };
     let live = match &module.live {
         ir::Liveness::Off => None,
-        ir::Liveness::Unsupported(why) => return Err(refuse(LiveOff::Atoms(why.clone()))),
-        ir::Liveness::Lowered(_) if !has_liveness_pass(dialect) => {
-            return Err(refuse(LiveOff::Backend));
-        }
+        ir::Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
         ir::Liveness::Lowered(l)
             if ["live_state", "live_step"]
                 .iter()
                 .any(|name| !l.funcs.iter().any(|f| f.name == *name)) =>
         {
-            return Err(refuse(LiveOff::Atoms(
+            Some(meta::Liveness::Unsupported(
                 "the liveness pass lacks an atom entry point".into(),
-            )));
+            ))
         }
-        ir::Liveness::Lowered(l) => Some(meta::Liveness::Lowered(
-            l.meta().map_err(|why| refuse(LiveOff::Atoms(why)))?,
-        )),
+        ir::Liveness::Lowered(l) => match l.meta() {
+            Ok(tables) => Some(meta::Liveness::Lowered(tables)),
+            Err(why) => Some(meta::Liveness::Unsupported(why)),
+        },
     };
     let meta = ModelMeta::new(name, module, live);
     meta::gpu_checks::<P>(&meta).map_err(|e| e.into_blocker(dialect.backend()))?;
@@ -313,8 +311,6 @@ pub(crate) fn lower<P: Purpose>(
     let meta = metadata(&module, name, dialect)?;
     let code = emit(&module, dialect)?;
     Ok(Lowered {
-        name: name.into(),
-        source_digest: Sha256::digest(&code).into(),
         code,
         meta,
         module,

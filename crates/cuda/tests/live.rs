@@ -157,17 +157,15 @@ fn source(name: &str) -> GpuModule<VerdictReady> {
 }
 
 fn lowered(name: &str, src: &GpuModule<VerdictReady>) -> Model {
-    let low = warpspec_lir::lower_module(src.clone().into_verified(), name, Dialect::Cuda)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let runnable = warpspec_lir::lower_module(src.clone().into_verified(), name, Dialect::Cuda)
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+        .into_runnable();
     assert!(
-        matches!(low.meta.liveness, Some(Liveness::Lowered(_))),
+        matches!(runnable.meta().liveness, Some(Liveness::Lowered(_))),
         "{name}: {:?}",
-        low.meta.liveness
+        runnable.meta().liveness
     );
-    Model {
-        meta: low.meta,
-        cu: low.code,
-    }
+    Model::from_runnable(&runnable).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn state(s: &[u64]) -> Value {

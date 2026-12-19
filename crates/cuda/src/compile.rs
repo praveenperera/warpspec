@@ -760,13 +760,11 @@ mod tests {
         name: &str,
         ir: warpspec_lir::VerifiedModule,
     ) -> (Model, GpuModule<VerdictReady>) {
-        let low = warpspec_lir::lower_module(ir.clone(), name, warpspec_lir::Dialect::Cuda)
-            .expect("CUDA lowering");
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
-        (model, GpuModule::try_from(ir).expect("GPU module"))
+        let runnable = warpspec_lir::lower_module(ir, name, warpspec_lir::Dialect::Cuda)
+            .expect("CUDA lowering")
+            .into_runnable();
+        let model = Model::from_runnable(&runnable).expect("CUDA runnable artifact");
+        (model, runnable.module().clone())
     }
 
     /// A counter whose invariant compares a 128-bit product

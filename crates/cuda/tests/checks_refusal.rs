@@ -119,8 +119,40 @@ fn direct_ptx_compile_preserves_pruned_and_dropped_refusal_kinds() {
             panic!("expected direct blocker for missing liveness");
         };
         assert_eq!(blocker.kind, Kind::Liveness);
-        assert_eq!(blocker.reason, ChecksRefusal::MissingLiveness.to_string());
+        assert_eq!(
+            blocker.reason,
+            ChecksRefusal::MissingLiveness("missing atoms".into()).to_string()
+        );
     }
+}
+
+#[test]
+fn runnable_artifact_requires_cuda_dialect() {
+    let cuda_runnable = warpspec_lir::lower_module(
+        warpspec_gen::fixtures::width(1),
+        "width1",
+        warpspec_lir::Dialect::Cuda,
+    )
+    .expect("CUDA lower")
+    .into_runnable();
+    let model = Model::from_runnable(&cuda_runnable).expect("CUDA runnable artifact");
+    assert_eq!(model.meta.name, "width1");
+    assert_eq!(model.cu, cuda_runnable.code());
+
+    let metal_runnable = warpspec_lir::lower_module(
+        warpspec_gen::fixtures::width(1),
+        "width1",
+        warpspec_lir::Dialect::Msl,
+    )
+    .expect("Metal lower")
+    .into_runnable();
+    let blocker = Model::from_runnable(&metal_runnable).expect_err("Metal artifact rejected");
+    assert_eq!(blocker.kind, Kind::UnsupportedConstruct);
+    assert!(
+        blocker.reason.contains("expected CUDA runnable artifact"),
+        "{}",
+        blocker.reason
+    );
 }
 
 #[test]
@@ -189,7 +221,10 @@ fn direct_live_compile_and_run_preserve_refusal_kinds_without_device() {
         panic!("expected direct blocker for missing liveness");
     };
     assert_eq!(blocker.kind, Kind::Liveness);
-    assert_eq!(blocker.reason, ChecksRefusal::MissingLiveness.to_string());
+    assert_eq!(
+        blocker.reason,
+        ChecksRefusal::MissingLiveness("missing atoms".into()).to_string()
+    );
 
     let opts = LiveOptions {
         states: 1,
@@ -200,7 +235,10 @@ fn direct_live_compile_and_run_preserve_refusal_kinds_without_device() {
     for (meta, expected) in [
         (dropped, ChecksRefusal::DroppedChecks.to_string()),
         (skipped, ChecksRefusal::SkippedPruned.to_string()),
-        (missing_live, ChecksRefusal::MissingLiveness.to_string()),
+        (
+            missing_live,
+            ChecksRefusal::MissingLiveness("missing atoms".into()).to_string(),
+        ),
     ] {
         let kernels = LiveKernels {
             model: Model {

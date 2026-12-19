@@ -128,7 +128,7 @@ pub fn compile_direct_live(
         ChecksRefusal::SkippedPruned
         | ChecksRefusal::Init(_)
         | ChecksRefusal::DroppedChecks
-        | ChecksRefusal::MissingLiveness
+        | ChecksRefusal::MissingLiveness(_)
         | ChecksRefusal::PrunedLiveness
         | ChecksRefusal::SymmetryLiveness => {
             CompileError::Direct(refusal.into_blocker(warpspec_ptx::BACKEND))
@@ -146,13 +146,13 @@ pub fn compile_direct_live(
         )));
     }
     if lir.meta.pruned_checks {
-        return Err(CompileError::Direct(Blocker::pruned_checks_in_liveness(
-            warpspec_ptx::BACKEND,
-        )));
+        return Err(CompileError::Direct(
+            ChecksRefusal::PrunedLiveness.into_blocker(warpspec_ptx::BACKEND),
+        ));
     }
     if lir.meta.symmetry {
-        return Err(refuse(
-            "the liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state".into(),
+        return Err(CompileError::Direct(
+            ChecksRefusal::SymmetryLiveness.into_blocker(warpspec_ptx::BACKEND),
         ));
     }
     match &lir.live {

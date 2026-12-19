@@ -66,6 +66,25 @@ pub struct Model {
 }
 
 impl Model {
+    /// Build a Metal model from a sealed verdict-ready GPU artifact, refusing any other dialect
+    pub fn from_runnable(gpu: &warpspec_lir::RunnableGpu) -> Result<Self, warpspec_lir::Blocker> {
+        if gpu.dialect() != warpspec_lir::Dialect::Msl {
+            return Err(warpspec_lir::Blocker::construct(
+                "Metal",
+                format!(
+                    "expected Metal runnable artifact, got {}",
+                    gpu.dialect().backend()
+                ),
+            ));
+        }
+        Ok(Self {
+            meta: gpu.meta().clone(),
+            msl: gpu.code().to_owned(),
+            defines: Vec::new(),
+            pipeline_cache: None,
+        })
+    }
+
     pub fn init_states(&self) -> usize {
         self.meta.init.len() / self.meta.words.max(1)
     }
@@ -165,6 +184,35 @@ mod tests {
                 "live.metal missing {name} = {v}"
             );
         }
+    }
+
+    #[test]
+    fn runnable_artifact_requires_metal_dialect() {
+        let metal_runnable = warpspec_lir::lower_module(
+            warpspec_gen::fixtures::width(1),
+            "width1",
+            warpspec_lir::Dialect::Msl,
+        )
+        .expect("Metal lower")
+        .into_runnable();
+        let model = Model::from_runnable(&metal_runnable).expect("Metal runnable artifact");
+        assert_eq!(model.meta.name, "width1");
+        assert_eq!(model.msl, metal_runnable.code());
+
+        let cuda_runnable = warpspec_lir::lower_module(
+            warpspec_gen::fixtures::width(1),
+            "width1",
+            warpspec_lir::Dialect::Cuda,
+        )
+        .expect("CUDA lower")
+        .into_runnable();
+        let blocker = Model::from_runnable(&cuda_runnable).expect_err("CUDA artifact rejected");
+        assert_eq!(blocker.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
+        assert!(
+            blocker.reason.contains("expected Metal runnable artifact"),
+            "{}",
+            blocker.reason
+        );
     }
 
     /// `DevSink::ws_flush` and `LiveSink::lv_flush` preserve 64-bit counter totals on both the

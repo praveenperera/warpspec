@@ -17,8 +17,8 @@ pub enum ChecksRefusal {
     SkippedPruned,
     /// Lowering omitted an `INVARIANT` or `PROPERTY` TLC checks
     DroppedChecks,
-    /// A requested liveness pass is not available
-    MissingLiveness,
+    /// A requested liveness pass is not available, with the underlying reason when known
+    MissingLiveness(String),
     /// The GPU liveness pass cannot check states pruned by `CONSTRAINT` or `ACTION_CONSTRAINT`
     PrunedLiveness,
     /// The GPU liveness pass cannot check temporal properties under `SYMMETRY`
@@ -32,9 +32,13 @@ impl ChecksRefusal {
             Self::Init(error) => crate::gpu::Blocker::construct(backend, error.to_string()),
             Self::SkippedPruned => crate::gpu::Blocker::pruned_checks(backend),
             Self::DroppedChecks => crate::gpu::Blocker::construct(backend, self.to_string()),
-            Self::MissingLiveness => crate::gpu::Blocker::new(
+            Self::MissingLiveness(why) => crate::gpu::Blocker::new(
                 crate::gpu::Kind::Liveness,
-                self.to_string(),
+                if why.is_empty() {
+                    "the model requires a liveness pass that the GPU cannot run".to_owned()
+                } else {
+                    why
+                },
                 "check liveness on the CPU",
             ),
             Self::PrunedLiveness => crate::gpu::Blocker::pruned_checks_in_liveness(backend),
@@ -56,7 +60,8 @@ impl fmt::Display for ChecksRefusal {
             Self::SkippedPruned => f.write_str(
                 "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
             ),
-            Self::MissingLiveness => {
+            Self::MissingLiveness(why) if !why.is_empty() => f.write_str(why),
+            Self::MissingLiveness(_) => {
                 f.write_str("the model requires a liveness pass that the GPU cannot run")
             }
             Self::PrunedLiveness => f.write_str(
@@ -96,7 +101,9 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
     }
     match &meta.liveness {
         None => {}
-        Some(Liveness::Unsupported(_)) => return Err(ChecksRefusal::MissingLiveness),
+        Some(Liveness::Unsupported(why)) => {
+            return Err(ChecksRefusal::MissingLiveness(why.clone()));
+        }
         Some(Liveness::Lowered(_)) if meta.symmetry => {
             return Err(ChecksRefusal::SymmetryLiveness);
         }

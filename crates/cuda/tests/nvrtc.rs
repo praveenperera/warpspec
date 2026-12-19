@@ -268,13 +268,14 @@ fn compiles_a_generated_model_with_a_view() {
     let low = warpspec_lir::lower_module(view_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
     let plain_low =
         warpspec_lir::lower_module(plain_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
-    assert!(low.meta.view && !low.meta.view_init_error);
-    assert!(!plain_low.meta.view);
-    assert_ne!(low.code, plain_low.code, "VIEW reaches emitted CUDA code");
-    let model = Model {
-        meta: low.meta,
-        cu: low.code,
-    };
+    assert!(low.meta().view && !low.meta().view_init_error);
+    assert!(!plain_low.meta().view);
+    assert_ne!(
+        low.code(),
+        plain_low.code(),
+        "VIEW reaches emitted CUDA code"
+    );
+    let model = Model::from_runnable(&low.into_runnable()).unwrap();
     let src = model.source();
 
     let Some(nvrtc) = nvrtc() else { return };
@@ -441,15 +442,12 @@ fn compiles_a_model_that_checks_its_pruned_states() {
             Dialect::Cuda,
         )
         .unwrap_or_else(|b| panic!("{name}: {b}"));
-        let codes = low.meta.pruned.codes().expect("checked pruned states");
+        let codes = low.meta().pruned.codes().expect("checked pruned states");
         assert_eq!(codes.init, init_codes, "{name}");
-        assert!(low.code.contains(".pruned("), "{name}");
+        assert!(low.code().contains(".pruned("), "{name}");
         let Some(nvrtc) = &compiler else { continue };
         let (_, virt) = targets(nvrtc);
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
+        let model = Model::from_runnable(&low.into_runnable()).unwrap();
         for program in [Program::Search, Program::Simulate] {
             let compiled = nvrtc
                 .compile(&model.program_source(program), "m.cu", &options(&virt))

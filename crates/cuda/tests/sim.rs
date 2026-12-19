@@ -49,18 +49,15 @@ fn compile_file(name: &str, spec: &std::path::Path, cfg: &std::path::Path) -> Mo
                 Ok(p) => p,
                 Err(e) => return Ok(Err(format!("{name}: compile: {e:?}"))),
             };
-            let low = match warpspec_lir::lower_module(
+            let runnable = match warpspec_lir::lower_module(
                 package.lir().expect("verdict module").clone(),
                 name,
                 Dialect::Cuda,
             ) {
-                Ok(l) => l,
+                Ok(l) => l.into_runnable(),
                 Err(e) => return Ok(Err(format!("{name}: lower: {e}"))),
             };
-            Ok(Ok(Model {
-                meta: low.meta,
-                cu: low.code,
-            }))
+            Ok(Model::from_runnable(&runnable).map_err(|e| format!("{name}: {e}")))
         },
     )
     .unwrap_or_else(|e| panic!("{name}: startup: {e:?}"));

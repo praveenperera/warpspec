@@ -29,39 +29,6 @@ pub use verify::{
     verify, verify_probe,
 };
 
-/// Why a backend cannot run a model's liveness pass
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LiveOff {
-    /// The backend has no liveness pass (cuda-oxide, whose checks hand liveness to the CPU)
-    Backend,
-    /// The atoms are outside what the lowering translates, for the reason given
-    Atoms(String),
-    /// The cfg has a SYMMETRY: the GPU passes do not search twice, by orbits for the counts and
-    /// by states for the temporal checks, as the CPU's does
-    Symmetry,
-}
-
-impl LiveOff {
-    /// The reason, as the metadata gives it, for the backend `dialect` targets
-    pub fn why(&self, dialect: Dialect) -> String {
-        match self {
-            LiveOff::Backend => format!("the {} backend has no liveness pass", dialect.backend()),
-            LiveOff::Atoms(why) => why.clone(),
-            LiveOff::Symmetry => format!(
-                "the {} liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state",
-                dialect.backend()
-            ),
-        }
-    }
-}
-
-/// Whether `dialect`'s backend runs the liveness pass: Metal's runs msl/live.metal, and
-/// CUDA's the liveness kernels warpspec-ptx writes from typed IR (NVRTC's kernels have
-/// none, so a model with liveness PROPERTIES that NVRTC compiles checks on the CPU)
-pub fn has_liveness_pass(dialect: Dialect) -> bool {
-    matches!(dialect, Dialect::Msl | Dialect::Cuda)
-}
-
 pub use gpu::{Lowered, RunnableGpu};
 
 /// Emit a model with all required checks and trace entry points for a verdict

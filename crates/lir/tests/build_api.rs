@@ -2192,8 +2192,8 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
     let ok_mod = verify(build_base(false, false)).expect("a verdict module");
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = lower_module(ok_mod.clone(), "direct_ok", d).expect("direct GPU lower");
-        assert_eq!(low.meta.name, "direct_ok");
-        assert!(low.code.contains("traced_successors"));
+        assert_eq!(low.meta().name, "direct_ok");
+        assert!(low.code().contains("traced_successors"));
     }
     let cpu = lower_cpu_module(ok_mod, "direct_ok").expect("direct CPU lower");
     assert_eq!(cpu.meta.name, "direct_ok");
@@ -2211,7 +2211,7 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
         let low =
             warpspec_lir::lower_module_skipping_pruned_checks(probe.clone(), "direct_skipped", d)
                 .expect("a probe lowering");
-        assert_eq!(low.meta.name, "direct_skipped");
+        assert_eq!(low.meta().name, "direct_skipped");
     }
 
     // Soundness guard: the CPU lowering's width check refuses states wider than MAX_WORDS.

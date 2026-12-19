@@ -4,7 +4,7 @@ use warpspec_gen::fixtures::width;
 use warpspec_lir::{
     Dialect, Lowered, Probe, VerifyError,
     build::{ModuleBuilder, StagedVal},
-    gpu::Kind,
+    gpu::{Blocker, Kind},
     ir::{ArenaFn, Expr, ExprKind, HostFn, Int, Pass, Stmt, Ty},
     lower_module, lower_module_skipping_pruned_checks,
     meta::{ChecksRefusal, check_model_checks},
@@ -19,16 +19,13 @@ fn purpose_survives_emission_even_when_the_code_is_identical() {
         let m = width(2);
         let probe: Lowered<Probe> =
             lower_module_skipping_pruned_checks(m.clone().into(), "pair", target).unwrap();
-        let run = lower_module(m, "pair", target)
-            .unwrap()
-            .into_runnable()
-            .unwrap();
+        let run = lower_module(m, "pair", target).unwrap().into_runnable();
         assert_eq!(run.dialect(), target);
         assert_eq!(run.module().shape().unwrap().words, 2);
         assert_eq!(run.meta().tlc_action_ids, [0, 1]);
-        assert_eq!(probe.meta.init, [0, 0]);
+        assert_eq!(probe.meta().init, [0, 0]);
         assert!(!run.code().is_empty());
-        assert_eq!(probe.code, run.code());
+        assert_eq!(probe.code(), run.code());
     }
 }
 
@@ -39,40 +36,38 @@ fn refused_checks_cannot_be_recovered_by_changing_purpose() {
     assert_eq!(verify(raw.clone()).unwrap_err(), VerifyError::DroppedChecks);
     let probe = verify_probe(raw).unwrap();
     for target in TARGETS {
+        let err =
+            lower_module_skipping_pruned_checks(probe.clone(), "missing", target).unwrap_err();
+        assert_eq!(err.kind, Kind::UnsupportedConstruct);
         assert_eq!(
-            lower_module_skipping_pruned_checks(probe.clone(), "missing", target)
-                .unwrap_err()
-                .kind,
-            Kind::UnsupportedConstruct
+            err.reason,
+            Blocker::construct(target.backend(), ChecksRefusal::DroppedChecks.to_string()).reason
         );
         let missing = width(1).without_liveness("missing atoms".into());
-        assert_eq!(
-            lower_module(missing.clone(), "live", target)
-                .unwrap_err()
-                .kind,
-            Kind::Liveness
-        );
-        assert_eq!(
-            lower_module_skipping_pruned_checks(missing.into(), "live", target)
-                .unwrap_err()
-                .kind,
-            Kind::Liveness
-        );
+        let verdict_err = lower_module(missing.clone(), "live", target).unwrap_err();
+        assert_eq!(verdict_err.kind, Kind::Liveness);
+        assert_eq!(verdict_err.reason, "missing atoms");
+        let probe_err =
+            lower_module_skipping_pruned_checks(missing.into(), "live", target).unwrap_err();
+        assert_eq!(probe_err.kind, Kind::Liveness);
+        assert_eq!(probe_err.reason, "missing atoms");
     }
 }
 
 #[test]
 fn gpu_calls_cannot_reach_cpu_services() {
-    for (ty, value, kind) in [
+    for (ty, value, kind, expected_reason) in [
         (
             Int::I64,
             StagedVal::host(HostFn::Level, vec![]).unwrap(),
             Kind::CpuOnlyBuiltin,
+            "fmix_hi calls rt::level, which only the CPU backends provide",
         ),
         (
             Int::U32,
             StagedVal::arena(ArenaFn::Boolean, vec![StagedVal::bool(true)]).unwrap(),
             Kind::InternedHandle,
+            "fmix_hi calls gm::boolean, the interned-value arena only the CPU keeps",
         ),
     ] {
         let mut builder = ModuleBuilder::new();
@@ -99,43 +94,17 @@ fn gpu_calls_cannot_reach_cpu_services() {
         );
         let m = verify(raw).unwrap();
         for target in TARGETS {
-            assert_eq!(
-                lower_module(m.clone(), "service", target).unwrap_err().kind,
-                kind
-            );
-            assert_eq!(
+            let err = lower_module(m.clone(), "service", target).unwrap_err();
+            assert_eq!(err.kind, kind);
+            assert!(err.reason.contains(expected_reason), "{}", err.reason);
+            let probe_err =
                 lower_module_skipping_pruned_checks(m.clone().into(), "service", target)
-                    .unwrap_err()
-                    .kind,
-                kind
-            );
-        }
-    }
-}
-
-#[test]
-fn substitution_of_source_layout_checks_or_actions_is_refused() {
-    for target in TARGETS {
-        let original = lower_module(width(2), "pair", target).unwrap();
-        let mut changed = original.clone();
-        changed.code = lower_module(width(1), "pair", target).unwrap().code;
-        assert_eq!(
-            changed.into_runnable().unwrap_err().kind,
-            Kind::UnsupportedConstruct
-        );
-        let changes: [fn(&mut warpspec_lir::ModelMeta); 5] = [
-            |m| m.words = 1,
-            |m| m.invariant_names.clear(),
-            |m| m.tlc_action_ids.swap(0, 1),
-            |m| m.dropped_checks = true,
-            |m| m.init[0] = 1,
-        ];
-        for alter in changes {
-            let mut changed = original.clone();
-            alter(&mut changed.meta);
-            assert_eq!(
-                changed.into_runnable().unwrap_err().kind,
-                Kind::UnsupportedConstruct
+                    .unwrap_err();
+            assert_eq!(probe_err.kind, kind);
+            assert!(
+                probe_err.reason.contains(expected_reason),
+                "{}",
+                probe_err.reason
             );
         }
     }
@@ -145,19 +114,15 @@ fn substitution_of_source_layout_checks_or_actions_is_refused() {
 pub mod fixtures;
 
 #[test]
-fn a_required_pass_cannot_disappear_from_the_host_tables() {
+fn runnable_preserves_lowered_liveness_tables() {
     for target in TARGETS {
-        let mut low = lower_module(fixtures::live_increment(), "increment", target).unwrap();
-        let run = low.clone().into_runnable().unwrap();
+        let run = lower_module(fixtures::live_increment(), "increment", target)
+            .unwrap()
+            .into_runnable();
         assert!(matches!(
             run.meta().liveness,
             Some(warpspec_lir::meta::Liveness::Lowered(_))
         ));
-        low.meta.liveness = None;
-        assert_eq!(
-            low.into_runnable().unwrap_err().kind,
-            Kind::UnsupportedConstruct
-        );
     }
 }
 
@@ -171,12 +136,9 @@ fn liveness_tables_alone_are_not_a_pass() {
         live.funcs.retain(|f| f.name != hook);
         let m = verify(raw).unwrap();
         for target in TARGETS {
-            assert_eq!(
-                lower_module(m.clone(), "incomplete", target)
-                    .unwrap_err()
-                    .kind,
-                Kind::Liveness
-            );
+            let err = lower_module(m.clone(), "incomplete", target).unwrap_err();
+            assert_eq!(err.kind, Kind::Liveness);
+            assert_eq!(err.reason, "the liveness pass lacks an atom entry point");
         }
     }
 }
@@ -202,11 +164,13 @@ fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check(
     pruned_live.meta.pruned_lowered = true;
     let verified = verify(pruned_live).unwrap();
     for target in TARGETS {
+        let err = lower_module(verified.clone(), "pruned_live", target).unwrap_err();
+        assert_eq!(err.kind, Kind::PrunedChecks);
         assert_eq!(
-            lower_module(verified.clone(), "pruned_live", target)
-                .unwrap_err()
-                .kind,
-            Kind::PrunedChecks
+            err.reason,
+            ChecksRefusal::PrunedLiveness
+                .into_blocker(target.backend())
+                .reason
         );
         // Probe lowering skips verdict-only pruned-liveness refusal, but verdict admission
         // (`check_model_checks`) must still reject the resulting metadata.
@@ -214,7 +178,7 @@ fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check(
             lower_module_skipping_pruned_checks(verified.clone().into(), "pruned_live", target)
                 .unwrap();
         assert_eq!(
-            check_model_checks(&probe.meta),
+            check_model_checks(probe.meta()),
             Err(ChecksRefusal::PrunedLiveness)
         );
     }
@@ -223,22 +187,22 @@ fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check(
     sym_live.meta.symmetry = true;
     let verified = verify(sym_live).unwrap();
     for target in TARGETS {
-        assert_eq!(
-            lower_module(verified.clone(), "sym_live", target)
-                .unwrap_err()
-                .kind,
-            Kind::Liveness
-        );
-        assert_eq!(
+        let expected = ChecksRefusal::SymmetryLiveness
+            .into_blocker(target.backend())
+            .reason;
+        let err = lower_module(verified.clone(), "sym_live", target).unwrap_err();
+        assert_eq!(err.kind, Kind::Liveness);
+        assert_eq!(err.reason, expected);
+        let probe_err =
             lower_module_skipping_pruned_checks(verified.clone().into(), "sym_live", target)
-                .unwrap_err()
-                .kind,
-            Kind::Liveness
-        );
+                .unwrap_err();
+        assert_eq!(probe_err.kind, Kind::Liveness);
+        assert_eq!(probe_err.reason, expected);
     }
     let mut meta = lower_module(fixtures::live_increment(), "sym_meta", Dialect::Msl)
         .unwrap()
-        .meta;
+        .meta()
+        .clone();
     meta.symmetry = true;
     assert_eq!(
         check_model_checks(&meta),

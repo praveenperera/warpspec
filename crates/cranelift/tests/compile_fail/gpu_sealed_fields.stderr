@@ -1,0 +1,11 @@
+error[E0616]: field `code` of struct `warpspec_lir::Lowered` is private
+ --> tests/compile_fail/gpu_sealed_fields.rs:4:9
+  |
+4 |     low.code = code;
+  |         ^^^^ private field
+
+error[E0616]: field `meta` of struct `warpspec_lir::Lowered` is private
+ --> tests/compile_fail/gpu_sealed_fields.rs:8:9
+  |
+8 |     low.meta = meta;
+  |         ^^^^ private field

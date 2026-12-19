@@ -110,8 +110,8 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let low = warpspec_lir::lower_module(m.clone(), "LazyUnion", dialect)
             .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
-        assert_eq!(low.meta.init_generated, 3, "{dialect:?}");
-        assert_eq!(low.meta.init, [0, 66], "{dialect:?}");
+        assert_eq!(low.meta().init_generated, 3, "{dialect:?}");
+        assert_eq!(low.meta().init, [0, 66], "{dialect:?}");
     }
 }
 
@@ -147,7 +147,7 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let low = warpspec_lir::lower_module(m.clone(), "PrunedCup", dialect)
             .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
-        assert_eq!(low.meta.init_generated, 1, "{dialect:?}");
-        assert_eq!(low.meta.init, [0], "{dialect:?}");
+        assert_eq!(low.meta().init_generated, 1, "{dialect:?}");
+        assert_eq!(low.meta().init, [0], "{dialect:?}");
     }
 }

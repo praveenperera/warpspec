@@ -66,8 +66,8 @@ fn every_model_lowers_and_compiles() {
             .map_err(|b| b.to_string())
             .and_then(|low| {
                 let m = Model {
-                    meta: low.meta,
-                    msl: low.code,
+                    meta: low.meta().clone(),
+                    msl: low.code().to_owned(),
                     defines: Vec::new(),
                     pipeline_cache: None,
                 };
@@ -170,12 +170,7 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
                 Err(b) if matches!(b.kind, Kind::PrunedChecks) => continue,
                 Err(b) => panic!("{name}: {b}"),
             };
-        let model = Model {
-            meta: low.meta,
-            msl: low.code,
-            defines: Vec::new(),
-            pipeline_cache: None,
-        };
+        let model = Model::from_runnable(&low.into_runnable()).unwrap();
         let m = &model.meta;
         if !(1..=28).contains(&m.dense_key_bits) || m.words != 1 || m.live() {
             continue;
