@@ -26,17 +26,26 @@ struct Invocation {
 
 #[derive(Default)]
 pub(crate) struct Output {
+    pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     path: Option<(Path, Instant)>,
     request: Option<Invocation>,
     json: bool,
+    quiet: bool,
     no_trace: bool,
 }
 
 impl Output {
     pub(crate) fn start(&mut self, path: Path) {
-        self.path = Some((path, Instant::now()));
+        self.start_at(path, Instant::now());
     }
-    pub(crate) fn new(r: &Request, json: bool) -> Self {
+    pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
+        self.path = Some((path, started));
+    }
+    pub(crate) fn new(r: &Request) -> Self {
+        let (json, quiet) = match r.effects.output {
+            crate::request::Output::Json => (true, false),
+            crate::request::Output::Text { quiet } => (false, quiet),
+        };
         let mode = match r.mode {
             Mode::Bfs | Mode::Continue => "exhaustive",
             Mode::Dfid(_) => "dfid",
@@ -54,6 +63,7 @@ impl Output {
             Backend::Gpu { .. } => "GPU".into(),
         };
         Self {
+            decline: None,
             path: None,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
@@ -64,6 +74,7 @@ impl Output {
                 started: Instant::now(),
             }),
             json,
+            quiet,
             no_trace: r.effects.no_trace,
         }
     }
@@ -76,13 +87,21 @@ impl Output {
         }
     }
 
+    pub(super) fn emit_fallback_note(&self) {
+        if !self.quiet
+            && let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback())
+        {
+            eprintln!("{}", decline.note());
+        }
+    }
+
     fn envelope(&self, result: &str, code: u8, prints: &[Vec<String>]) -> Value {
         let mut out = json!({
             "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
             "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
             "backend":null,"cpu_backend":null,"threads":null,"device":null,
             "stats":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
-            "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":null,"model":null,
+            "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":self.decline,"model":null,
             "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":null,
             "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
             "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
@@ -92,9 +111,23 @@ impl Output {
             out["cfg"] = json!(r.cfg);
             out["mode"] = json!(r.mode);
             out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
+            if let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback()) {
+                out["notes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(decline.note()));
+            }
             if let Some((path, started)) = &self.path {
                 out["timings"]["run_s"] = json!(started.elapsed().as_secs_f64());
                 let cpu = match path {
+                    Path::Device(backend, name) => {
+                        out["backend"] = json!(match backend {
+                            crate::device::Backend::Metal => "metal",
+                            crate::device::Backend::Cuda(_) => "gpu",
+                        });
+                        out["device"] = json!(name);
+                        return out;
+                    }
                     Path::Compiled(Engine::Jit) => "jit",
                     Path::Compiled(Engine::Rustc) => "rustc",
                     Path::Interpreter => "interp",

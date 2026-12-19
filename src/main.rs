@@ -1,4 +1,5 @@
 //! Check a specification from a single interpreter startup
+pub mod device;
 mod dispatch;
 mod download;
 mod java;

@@ -30,10 +30,16 @@ fn binary() -> &'static PathBuf {
     })
 }
 
+fn cut(extra: &str) -> String {
+    format!(
+        "---- MODULE Cut ----\nEXTENDS Naturals, TLC, TLCExt\n{extra}\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP == [](x < 2)\nKeep == x < 2\nStep == x' < 2\nInv == x < 2\nLive == <> (x = 2)\nShow == [count |-> x]\nPost == PrintT(TLCGet(\"distinct\"))\n====\n"
+    )
+}
+
 fn run(extra: &str, cfg: &str, backend: &str, exit: i32) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Cut.tla");
-    std::fs::write(&spec,format!("---- MODULE Cut ----\nEXTENDS Naturals, TLC, TLCExt\n{extra}\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP == [](x < 2)\nKeep == x < 2\nStep == x' < 2\nInv == x < 2\nLive == <> (x = 2)\nShow == [count |-> x]\nPost == PrintT(TLCGet(\"distinct\"))\n====\n")).unwrap();
+    std::fs::write(&spec, cut(extra)).unwrap();
     std::fs::write(
         spec.with_extension("cfg"),
         format!("INIT Init\nNEXT Next\n{cfg}\n"),
@@ -44,7 +50,7 @@ fn run(extra: &str, cfg: &str, backend: &str, exit: i32) -> Value {
     if backend == "gpu" {
         cmd.arg("--gpu");
     } else {
-        cmd.args(["--cpu-backend", backend]);
+        cmd.args(["--cpu", "--cpu-backend", backend]);
     }
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(exit), "{backend} {cfg}: {out:?}");
@@ -110,7 +116,7 @@ Next == x' \in Z \cup {1}"#,
         .unwrap();
         for backend in ["jit", "rustc", "auto", "interp"] {
             let out = Command::new(binary())
-                .args(["check", "--json", "--cpu-backend", backend])
+                .args(["check", "--json", "--cpu", "--cpu-backend", backend])
                 .arg(&spec)
                 .output()
                 .unwrap();
@@ -147,7 +153,7 @@ Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
     .unwrap();
     for backend in ["jit", "rustc", "auto"] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
             .unwrap();
@@ -249,7 +255,7 @@ fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
     .unwrap();
     let run_backend = |backend: &str, exit: i32| -> Value {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
             .unwrap();
@@ -289,7 +295,7 @@ fn initial_invariant_violation_omits_closing_totals() {
     .unwrap();
     for backend in ["auto", "jit", "rustc", "interp"] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
             .unwrap();
@@ -337,7 +343,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         ("interp", "interp"),
     ] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&seen_spec)
             .output()
             .unwrap();
@@ -374,7 +380,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         ("rustc", "rustc"),
     ] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&inv_spec)
             .output()
             .unwrap();
@@ -422,7 +428,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         ("rustc", "rustc"),
     ] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&pruned_spec)
             .output()
             .unwrap();
@@ -471,7 +477,7 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
 
     for backend in ["interp", "auto"] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
             .unwrap();
@@ -485,7 +491,7 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
 
     for backend in ["jit", "rustc"] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu-backend", backend])
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
             .unwrap();
@@ -505,4 +511,133 @@ fn assert_counts(report: &Value, generated: u64, distinct: u64, depth: u64) {
     assert_eq!(stats["generated"], generated);
     assert_eq!(stats["distinct"], distinct);
     assert_eq!(stats["depth"], depth);
+}
+
+#[test]
+fn cut_before_and_after_optimization() {
+    use warpspec_gen::pipeline::{
+        CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
+        analysis::analyze,
+        core_ir::verify_core,
+        lower::{lower, lower_raw},
+        schema::infer_schema,
+        specialize::specialize,
+    };
+    use warpspec_interp::{RunConfig, StartupOutcome, startup};
+    use warpspec_lir::{
+        interp::{Error, Interp, Sink, Value},
+        ir::Int,
+        traced::{Event, Outcome, TraceWalk},
+    };
+
+    #[derive(Default)]
+    struct Edge(Option<(u64, Outcome)>);
+    impl Sink for Edge {
+        fn generated(&mut self) {
+            panic!()
+        }
+        fn overflow(&mut self) {
+            panic!()
+        }
+        fn emit(&mut self, _: Value) {
+            panic!()
+        }
+        fn pruned(&mut self, _: u32) {
+            panic!()
+        }
+        fn trace(&mut self, event: Event<'_>) -> Result<bool, Error> {
+            let Event::Build {
+                slot: 0,
+                copies: 1,
+                state: [x],
+                outcome,
+                ..
+            } = event
+            else {
+                panic!("{event:?}")
+            };
+            assert!(self.0.replace((*x, outcome)).is_none());
+            Ok(false)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Cut.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(&spec, cut("")).unwrap();
+    for (checks, expected) in [
+        ("", (0, 4, 3, false)),
+        ("PROPERTY P", (12, 3, 3, false)),
+        ("CONSTRAINT Keep\nINVARIANT Inv", (12, 3, 2, true)),
+        ("ACTION_CONSTRAINT Step\nINVARIANT Inv", (12, 3, 2, true)),
+    ] {
+        std::fs::write(&cfg, format!("INIT Init\nNEXT Next\n{checks}\n")).unwrap();
+        let snapshot = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Default::default(), Default::default()),
+            |out| {
+                let StartupOutcome::Ready(ready) = out else {
+                    panic!()
+                };
+                Ok(ready.snapshot().unwrap().clone())
+            },
+        )
+        .unwrap();
+        let input = snapshot
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                EffectGrant::Denied,
+            )))
+            .unwrap();
+        let schema = infer_schema(analyze(&input, Default::default()).unwrap()).unwrap();
+        let core = verify_core(specialize(schema).unwrap()).unwrap();
+        let (CompiledArtifact::Verdict(raw), _) = lower_raw(&core).unwrap() else {
+            panic!()
+        };
+        let package = lower(core).unwrap();
+        let opt = package.lir().unwrap();
+        assert!(!raw.meta.optimized && opt.meta.optimized);
+        for model in [&raw, opt] {
+            let it = Interp::new(model).unwrap();
+            let state = |x: u64| Value::Array(vec![Value::int(Int::U64, x.into())]);
+            let mut path = model.meta.init.clone();
+            assert_eq!(path, [0]);
+            let mut generated = model.meta.init_generated;
+            let mut distinct = path.len();
+            let (exit, pruned) = loop {
+                let mut edge = Edge::default();
+                it.call(
+                    TraceWalk::Ordered.name(),
+                    &mut [state(*path.last().unwrap())],
+                    Some(&mut edge),
+                )
+                .unwrap();
+                let (x, outcome) = edge.0.unwrap();
+                generated += 1;
+                if path.contains(&x) {
+                    assert_eq!(outcome, Outcome::Kept);
+                    break (0, false);
+                }
+                path.push(x);
+                assert!(path.len() <= 3);
+                match outcome {
+                    Outcome::Kept => {
+                        distinct += 1;
+                        let code = it
+                            .call("invariants_hold", &mut [state(x)], None)
+                            .unwrap()
+                            .bits()
+                            .unwrap();
+                        if code != 0 {
+                            assert_eq!(code, 1);
+                            break (12, false);
+                        }
+                    }
+                    Outcome::Pruned { code: 1 } => break (12, true),
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!(path, [0, 1, 2]);
+            assert_eq!((exit, generated, distinct, pruned), expected, "{checks}");
+        }
+    }
 }

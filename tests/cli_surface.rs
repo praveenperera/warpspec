@@ -52,7 +52,8 @@ fn run(cmd: &mut Command, code: i32) -> Value {
 fn backend_selection() {
     let dir = model();
     // default automatic selection without --cpu or --cpu-backend
-    let default_run = run(&mut check(&dir), 0);
+    let default_run = run(check(&dir).env("WARPSPEC_CUDA_BACKEND", "oxide"), 0);
+    assert_eq!(default_run["gpu_ineligible"]["outcome"], "cpu_fallback");
     assert_eq!(default_run["result"], "ok");
     assert_eq!(default_run["cpu_backend"], "jit");
     assert_eq!(default_run["stats"]["generated"], 4);
@@ -84,7 +85,6 @@ fn unsupported_requests_stop_without_search_results() {
         &["--dfid", "3"],
         &["--simulate"],
         &["--continue"],
-        &["--gpu"],
         &[
             "--generate",
             "--traces",
@@ -217,12 +217,14 @@ fn backend_environment_and_precedence() {
         ("INTERPRETER", "interp"),
         ("interp", "interp"),
     ] {
-        let r = run(check(&dir).env(key, value), 0);
+        let r = run(check(&dir).arg("--cpu").env(key, value), 0);
         assert_eq!(r["cpu_backend"], actual, "value={value:?}: {r}");
         assert_eq!(r["stats"]["distinct"], 3);
     }
     let r = run(
-        check(&dir).env(key, "bogus").args(["--cpu-backend", "jit"]),
+        check(&dir)
+            .env(key, "bogus")
+            .args(["--cpu", "--cpu-backend", "jit"]),
         0,
     );
     assert_eq!(r["cpu_backend"], "jit");
@@ -255,10 +257,10 @@ fn check_options_reach_the_search_and_report() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
-    let r = run(check(&dir).args(["Inv.cfg", "--threads", "1"]), 12);
+    let r = run(check(&dir).args(["Inv.cfg", "--cpu", "--threads", "1"]), 12);
     assert_eq!(r["violation"]["property"], "Inv");
     assert_eq!(r["trace"].as_array().unwrap().len(), 3);
-    let r = run(check(&dir).args(["Inv.cfg", "--no-trace"]), 12);
+    let r = run(check(&dir).args(["Inv.cfg", "--cpu", "--no-trace"]), 12);
     assert_eq!(r["violation"]["property"], "Inv");
     assert_eq!(r.get("trace"), Some(&Value::Null));
 
@@ -271,7 +273,7 @@ fn check_options_reach_the_search_and_report() {
     fs::write(dir.path().join("Dead.cfg"), "INIT Init\nNEXT Next\n").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.current_dir(dir.path())
-        .args(["check", "Dead.tla", "--json"])
+        .args(["check", "Dead.tla", "--json", "--cpu"])
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CACHE_MAX")
@@ -297,7 +299,7 @@ fn check_options_reach_the_search_and_report() {
     let lib_cmd = || {
         let mut c = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         c.current_dir(dir.path())
-            .args(["check", "UsesLib.tla", "--json"])
+            .args(["check", "UsesLib.tla", "--json", "--cpu"])
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_CACHE_MAX")
@@ -326,7 +328,7 @@ fn check_options_reach_the_search_and_report() {
     let live_cmd = || {
         let mut c = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         c.current_dir(dir.path())
-            .args(["check", "Live.tla", "--json"])
+            .args(["check", "Live.tla", "--json", "--cpu"])
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_CACHE_MAX")
@@ -341,6 +343,7 @@ fn check_options_reach_the_search_and_report() {
     // compile options (--tlc-ints, --int-bits, --seq-words, --set-cap) reach compilation cleanly
     let r = run(
         check(&dir).args([
+            "--cpu",
             "--cpu-backend",
             "jit",
             "--tlc-ints",
@@ -353,7 +356,7 @@ fn check_options_reach_the_search_and_report() {
     );
     assert_eq!(r["cpu_backend"], "jit");
     let r = run(
-        check(&dir).args(["--cpu-backend", "jit", "--int-bits", "8"]),
+        check(&dir).args(["--cpu", "--cpu-backend", "jit", "--int-bits", "8"]),
         0,
     );
     assert_eq!(r["cpu_backend"], "jit");
@@ -417,9 +420,6 @@ fn environment_policies_cannot_be_silently_ignored() {
         ("WARPSPEC_CACHE_MAX", "2GiB"),
         ("WARPSPEC_CODE_CACHE_MAX", "0"),
         ("WARPSPEC_LIVE_SPILL_RAM", "512M"),
-        ("WARPSPEC_CUDA_BACKEND", "ptx"),
-        ("WARPSPEC_CUDA_BACKEND", "nvrtc"),
-        ("WARPSPEC_CUDA_BACKEND", "oxide"),
     ] {
         let r = run(check(&dir).env(key, value), 1);
         assert_eq!(r["result"], "stopped", "{key}={value}: {r}");
@@ -437,7 +437,12 @@ fn environment_policies_cannot_be_silently_ignored() {
         "WARPSPEC_LIVE_SPILL_RAM",
         "WARPSPEC_CUDA_BACKEND",
     ] {
-        let r = run(check(&dir).env(key, "   "), 0);
+        let r = run(
+            check(&dir)
+                .args(["--cpu", "--cpu-backend", "jit"])
+                .env(key, "   "),
+            0,
+        );
         assert_eq!(r["result"], "ok", "{key}: {r}");
     }
     // --cpu ignores WARPSPEC_CUDA_BACKEND

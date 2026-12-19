@@ -132,6 +132,19 @@ impl<'s> CompilerInput<'s> {
     pub fn belongs_to(&self, output: &StartupOutput) -> bool {
         std::ptr::eq(self.output, output)
     }
+
+    /// Names of the cfg's state and action constraints in plan order, `None` for any
+    /// synthetic constraint that does not name a single operator
+    pub fn constraint_names(&self) -> (Vec<Option<&str>>, Vec<Option<&str>>) {
+        let name = |expr: &Expr| match expr.kind {
+            crate::hir::ExprKind::Call(id, _) => self.program.ops.get(id).map(|o| o.name.as_str()),
+            _ => None,
+        };
+        (
+            self.plan.constraints.iter().map(name).collect(),
+            self.plan.action_constraints.iter().map(name).collect(),
+        )
+    }
 }
 
 /// What a compiler reads of a run's startup. A view alone is not a compiler input

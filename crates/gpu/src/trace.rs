@@ -129,6 +129,38 @@ pub enum OrderedRecordError {
     Site { at: usize, site: SiteRef },
 }
 
+impl OrderedRecordError {
+    /// Whether this record describes a valid TLC failure whose details the GPU's ordered
+    /// trace format cannot carry, rather than malformed or contradictory device output
+    pub const fn is_unsupported(self) -> bool {
+        match self {
+            Self::Constraint { .. }
+            | Self::Unassigned { .. }
+            | Self::Site {
+                site: SiteRef::Generated,
+                ..
+            } => true,
+            Self::Length
+            | Self::Outcome { .. }
+            | Self::Copy { .. }
+            | Self::Fault { .. }
+            | Self::Site {
+                site:
+                    SiteRef::Table(_)
+                    | SiteRef::EvalError
+                    | SiteRef::Composed
+                    | SiteRef::None
+                    | SiteRef::Fork
+                    | SiteRef::Truncated
+                    | SiteRef::Incomplete,
+                ..
+            } => false,
+        }
+    }
+}
+
+impl std::error::Error for OrderedRecordError {}
+
 impl fmt::Display for OrderedRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -1067,5 +1099,43 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn ordered_record_error_separates_format_gaps_from_malformed_records() {
+        for unsupported in [
+            OrderedRecordError::Constraint { at: 0 },
+            OrderedRecordError::Unassigned { at: 0 },
+            OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::Generated,
+            },
+        ] {
+            assert!(unsupported.is_unsupported(), "{unsupported:?}");
+        }
+        for damaged in [
+            OrderedRecordError::Length,
+            OrderedRecordError::Outcome { at: 0 },
+            OrderedRecordError::Copy { at: 0 },
+            OrderedRecordError::Fault { at: 0, code: 0 },
+            OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::None,
+            },
+            OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::Fork,
+            },
+            OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::Truncated,
+            },
+            OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::EvalError,
+            },
+        ] {
+            assert!(!damaged.is_unsupported(), "{damaged:?}");
+        }
     }
 }

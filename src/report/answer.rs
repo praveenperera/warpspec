@@ -421,6 +421,7 @@ impl Answer {
             }
             println!("{out}");
         } else {
+            output.emit_fallback_note();
             for p in a.prints {
                 println!("{}", warpspec_interp::print_text(&p))
             }
