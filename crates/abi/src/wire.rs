@@ -2098,14 +2098,28 @@ pub mod claim {
             Ok(())
         }
 
-        fn admit_failure(self, failure: &OrderedFailure) -> Result<(), ClaimError> {
+        fn admit_failure(
+            self,
+            failure: &OrderedFailure,
+            ends_search: bool,
+        ) -> Result<(), ClaimError> {
             match (self, failure) {
                 (Self::Unavailable {}, _) => Ok(()),
-                (Self::Exact { .. } | Self::LevelStart { .. }, OrderedFailure::Init { .. }) => {
+                (
+                    Self::Exact { totals: c } | Self::LevelStart { progress: c },
+                    OrderedFailure::Init { .. },
+                ) => {
+                    if c.generated != c.initial || c.diameter != 1 {
+                        return Err(ClaimError::Counts);
+                    }
                     Ok(())
                 }
                 (Self::Exact { totals }, OrderedFailure::Initial { initial, failure }) => {
-                    if totals.initial == 0 || initial.ordinal >= totals.initial {
+                    if totals.initial == 0
+                        || initial.ordinal >= totals.initial
+                        || ends_search
+                            && (totals.generated != totals.initial || totals.diameter != 1)
+                    {
                         return Err(ClaimError::Counts);
                     }
                     let proves_seen = match failure {
@@ -2119,11 +2133,22 @@ pub mod claim {
                     }
                     Ok(())
                 }
-                (Self::LevelStart { .. }, OrderedFailure::Initial { .. }) => Ok(()),
-                (Self::Exact { totals }, OrderedFailure::Successor { failure, .. }) => {
+                (Self::LevelStart { progress }, OrderedFailure::Initial { initial, .. }) => {
+                    if progress.initial == 0
+                        || initial.ordinal >= progress.initial
+                        || ends_search
+                            && (progress.generated != progress.initial || progress.diameter != 1)
+                    {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (Self::Exact { totals }, OrderedFailure::Successor { path, failure, .. }) => {
+                    let steps = path.steps.len() as u64;
                     if totals.initial == 0
                         || totals.distinct == 0
-                        || totals.generated <= totals.initial
+                        || path.initial.ordinal >= totals.initial
+                        || totals.generated - totals.initial <= steps
                     {
                         return Err(ClaimError::Counts);
                     }
@@ -2134,19 +2159,24 @@ pub mod claim {
                         | SuccessorCheck::ActionConstraint { .. }
                         | SuccessorCheck::View { .. } => false,
                     };
-                    if proves_new_distinct && totals.distinct < 2 {
+                    if proves_new_distinct && (totals.distinct < 2 || totals.diameter < 2) {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
                 }
-                (Self::LevelStart { progress: c }, OrderedFailure::Successor { .. })
+                (Self::LevelStart { progress: c }, OrderedFailure::Successor { path, .. })
                 | (
                     Self::Exact { totals: c } | Self::LevelStart { progress: c },
-                    OrderedFailure::Next { .. }
-                    | OrderedFailure::Deadlock { .. }
-                    | OrderedFailure::TemporalNext { .. },
+                    OrderedFailure::Next { path, .. }
+                    | OrderedFailure::Deadlock { path, .. }
+                    | OrderedFailure::TemporalNext { path, .. },
                 ) => {
-                    if c.initial == 0 || c.distinct == 0 {
+                    let steps = path.steps.len() as u64;
+                    if c.initial == 0
+                        || c.distinct == 0
+                        || path.initial.ordinal >= c.initial
+                        || c.generated - c.initial < steps
+                    {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
@@ -2154,11 +2184,18 @@ pub mod claim {
             }
         }
 
-        fn admit_reachable(self) -> Result<(), ClaimError> {
+        fn admit_lasso(self, lasso: &Lasso) -> Result<(), ClaimError> {
             match self {
                 Self::Unavailable {} => Ok(()),
                 Self::Exact { totals: c } | Self::LevelStart { progress: c } => {
-                    if c.initial == 0 || c.distinct == 0 {
+                    if c.initial == 0 || c.distinct == 0 || lasso.initial >= c.initial {
+                        return Err(ClaimError::Counts);
+                    }
+                    let has_real = lasso
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n.edge, Edge::Real { .. }));
+                    if matches!(self, Self::Exact { .. }) && has_real && c.generated <= c.initial {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
@@ -2260,11 +2297,11 @@ pub mod claim {
                     },
                 },
                 Self::OrderedFailure { counts, failure } => {
-                    counts.admit_failure(failure)?;
+                    counts.admit_failure(failure, true)?;
                     evidence.failure(mode, failure).map(|_| ())
                 }
                 Self::Lasso { counts, lasso } => {
-                    counts.admit_reachable()?;
+                    counts.admit_lasso(lasso)?;
                     evidence.lasso(lasso)
                 }
                 Self::Simulation {
@@ -2280,16 +2317,43 @@ pub mod claim {
                             failure: OrderedFailure::Init { .. } | OrderedFailure::Initial { .. }
                         }
                     );
+                    let min_generated = match end {
+                        WalkEnd::Completed {} => Some(1),
+                        WalkEnd::Failure {
+                            failure: OrderedFailure::Init { .. },
+                        } => Some(0),
+                        WalkEnd::Failure {
+                            failure: OrderedFailure::Initial { initial, .. },
+                        } => initial.ordinal.checked_add(1),
+                        WalkEnd::Failure {
+                            failure:
+                                OrderedFailure::Next { path, .. }
+                                | OrderedFailure::Deadlock { path, .. }
+                                | OrderedFailure::TemporalNext { path, .. },
+                        } => path
+                            .initial
+                            .ordinal
+                            .checked_add(1)
+                            .and_then(|n| n.checked_add(path.steps.len() as u64)),
+                        WalkEnd::Failure {
+                            failure: OrderedFailure::Successor { path, .. },
+                        } => path
+                            .initial
+                            .ordinal
+                            .checked_add(2)
+                            .and_then(|n| n.checked_add(path.steps.len() as u64)),
+                        WalkEnd::Lasso { lasso } => {
+                            let has_real = lasso
+                                .nodes
+                                .iter()
+                                .any(|n| matches!(n.edge, Edge::Real { .. }));
+                            lasso.initial.checked_add(if has_real { 2 } else { 1 })
+                        }
+                    };
                     if *completed > requested.get()
                         || (*completed == requested.get()) != matches!(end, WalkEnd::Completed {})
                         || in_init && *completed != 0
-                        || *generated == 0
-                            && !matches!(
-                                end,
-                                WalkEnd::Failure {
-                                    failure: OrderedFailure::Init { .. }
-                                }
-                            )
+                        || min_generated.is_none_or(|min| *generated < min)
                     {
                         return Err(ClaimError::Simulation);
                     }
@@ -2302,28 +2366,79 @@ pub mod claim {
                 Self::Continuation { counts, witnesses } => {
                     let (last, earlier) = witnesses.split_last().ok_or(ClaimError::Continuation)?;
                     let mut seen_post_init = false;
-                    let mut last_init_ordinal: Option<u64> = None;
-                    let check_init_order =
-                        |failure: &OrderedFailure, last_ord: &mut Option<u64>| match failure {
-                            OrderedFailure::Initial { initial, .. } => {
-                                if last_ord.is_some_and(|prev| initial.ordinal < prev) {
-                                    return Err(ClaimError::Continuation);
+                    struct LastInit<'a> {
+                        ordinal: u64,
+                        state: Option<&'a [u64]>,
+                        fate: Option<Fate>,
+                        inv_index: Option<u32>,
+                    }
+                    let mut last_init: Option<LastInit<'_>> = None;
+                    fn check_init_order<'a>(
+                        failure: &'a OrderedFailure,
+                        prev: &mut Option<LastInit<'a>>,
+                    ) -> Result<(), ClaimError> {
+                        match failure {
+                            OrderedFailure::Initial { initial, failure } => {
+                                let fate = match failure {
+                                    InitialCheck::Invariant { fate, .. }
+                                    | InitialCheck::Property { fate, .. } => Some(*fate),
+                                    InitialCheck::Constraint { .. }
+                                    | InitialCheck::View { .. }
+                                    | InitialCheck::Atom { .. } => None,
+                                };
+                                let inv_index = match failure {
+                                    InitialCheck::Invariant { which, .. } => Some(which.index),
+                                    InitialCheck::Constraint { .. }
+                                    | InitialCheck::View { .. }
+                                    | InitialCheck::Atom { .. }
+                                    | InitialCheck::Property { .. } => None,
+                                };
+                                if let Some(p) = prev.as_ref() {
+                                    if initial.ordinal < p.ordinal {
+                                        return Err(ClaimError::Continuation);
+                                    }
+                                    if initial.ordinal == p.ordinal {
+                                        if p.state.is_some_and(|s| s != initial.state.as_slice()) {
+                                            return Err(ClaimError::Continuation);
+                                        }
+                                        if let (Some(pf), Some(cf)) = (p.fate, fate)
+                                            && pf != cf
+                                        {
+                                            return Err(ClaimError::Continuation);
+                                        }
+                                        if let (Some(pi), Some(ci)) = (p.inv_index, inv_index)
+                                            && ci <= pi
+                                        {
+                                            return Err(ClaimError::Continuation);
+                                        }
+                                    }
                                 }
-                                *last_ord = Some(initial.ordinal);
+                                *prev = Some(LastInit {
+                                    ordinal: initial.ordinal,
+                                    state: Some(initial.state.as_slice()),
+                                    fate,
+                                    inv_index,
+                                });
                                 Ok(())
                             }
                             OrderedFailure::Init { ordinal, .. } => {
-                                if last_ord.is_some_and(|prev| *ordinal <= prev) {
+                                if prev.as_ref().is_some_and(|p| *ordinal <= p.ordinal) {
                                     return Err(ClaimError::Continuation);
                                 }
-                                *last_ord = Some(*ordinal);
+                                *prev = Some(LastInit {
+                                    ordinal: *ordinal,
+                                    state: None,
+                                    fate: None,
+                                    inv_index: None,
+                                });
                                 Ok(())
                             }
                             OrderedFailure::Next { .. }
                             | OrderedFailure::Successor { .. }
                             | OrderedFailure::Deadlock { .. }
                             | OrderedFailure::TemporalNext { .. } => Ok(()),
-                        };
+                        }
+                    }
                     for (w, next) in earlier.iter().zip(&witnesses[1..]) {
                         if seen_post_init && w.failure.is_init_phase() {
                             return Err(ClaimError::Continuation);
@@ -2331,8 +2446,8 @@ pub mod claim {
                         if !w.failure.is_init_phase() {
                             seen_post_init = true;
                         }
-                        check_init_order(&w.failure, &mut last_init_ordinal)?;
-                        counts.admit_failure(&w.failure)?;
+                        check_init_order(&w.failure, &mut last_init)?;
+                        counts.admit_failure(&w.failure, false)?;
                         if w.ordinal >= next.ordinal
                             || evidence.failure(mode, &w.failure)? == SearchContinuation::Ending
                         {
@@ -2342,9 +2457,9 @@ pub mod claim {
                     if seen_post_init && last.failure.is_init_phase() {
                         return Err(ClaimError::Continuation);
                     }
-                    check_init_order(&last.failure, &mut last_init_ordinal)?;
-                    counts.admit_failure(&last.failure)?;
+                    check_init_order(&last.failure, &mut last_init)?;
                     let tail = evidence.failure(mode, &last.failure)?;
+                    counts.admit_failure(&last.failure, tail == SearchContinuation::Ending)?;
                     if tail == SearchContinuation::Continuing {
                         match counts {
                             Counts::Exact { totals } if totals.queue == 0 => {}

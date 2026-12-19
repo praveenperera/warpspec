@@ -822,3 +822,204 @@ fn rejects_contradictory_counts_empty_pause_wrong_deadlock_mode_and_init_order()
         ClaimError::Continuation
     ));
 }
+
+#[test]
+fn rejects_out_of_range_ordinals_step_overflows_init_expansions_and_simulation_underbounds() {
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let init_at_2 = json!({"ordinal":2,"state":[10,11]});
+
+    // Out-of-range path.initial.ordinal and lasso.initial rejected under Exact and LevelStart
+    let two_init_exact = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":2,"distinct":4,"diameter":3,"queue":0,"duration":0
+    }});
+    let two_init_level = json!({"provenance":"level_start","progress":{
+        "generated":5,"initial":2,"distinct":4,"diameter":3,"queue":1,"duration":0
+    }});
+    let bad_path = json!({"initial":init_at_2,"steps":[]});
+    for counts in [&two_init_exact, &two_init_level] {
+        for failure in [
+            json!({"phase":"next","path":bad_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"}),
+            json!({"phase":"deadlock","path":bad_path}),
+            json!({"phase":"successor","path":bad_path,"successor":{"occurrence":occurrence(),"state":[17,19]},
+                "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+        ] {
+            assert!(matches!(
+                reject(
+                    Bfs,
+                    json!({"kind":"ordered_failure","counts":counts,"failure":failure})
+                ),
+                ClaimError::Counts
+            ));
+        }
+        let mut bad_lasso = lasso();
+        bad_lasso["initial"] = json!(2);
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"lasso","counts":counts,"lasso":bad_lasso})
+            ),
+            ClaimError::Counts
+        ));
+    }
+
+    // Init and search-ending Initial reject post-init generated states or diameter > 1
+    let expanded = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":2,"distinct":4,"diameter":2,"queue":0,"duration":0
+    }});
+    let expanded_level = json!({"provenance":"level_start","progress":{
+        "generated":5,"initial":2,"distinct":4,"diameter":2,"queue":1,"duration":0
+    }});
+    for counts in [&expanded, &expanded_level] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":counts,"failure":{"phase":"init","ordinal":0,"fault":fault()}})
+            ),
+            ClaimError::Counts
+        ));
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":counts,"failure":{
+                    "phase":"initial","initial":init_at_0,
+                    "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+                }})
+            ),
+            ClaimError::Counts
+        ));
+    }
+    // Fatal Initial tail in Continuation rejects post-init expansion, while non-fatal Initial allows it
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":expanded,"witnesses":[
+                {"ordinal":0,"failure":{"phase":"initial","initial":init_at_0,
+                    "failure":{"check":"view","fault":fault()}}}
+            ]})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":expanded,"witnesses":[
+            {"ordinal":0,"failure":{"phase":"initial","initial":init_at_0,
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}
+        ]}),
+    );
+
+    // path.steps.len() bounded by generated - initial; Kept Successor requires diameter >= 2
+    let two_step_path = json!({"initial":init_at_0,"steps":[
+        {"occurrence":occurrence(),"state":[13,15]},
+        {"occurrence":occurrence(),"state":[14,16]}
+    ]});
+    let one_succ_exact = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":one_succ_exact,"failure":{
+                "phase":"deadlock","path":two_step_path
+            }})
+        ),
+        ClaimError::Counts
+    ));
+    let two_succ_exact = json!({"provenance":"exact","totals":{
+        "generated":3,"initial":1,"distinct":3,"diameter":3,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":two_succ_exact,"failure":{
+                "phase":"successor","path":two_step_path,
+                "successor":{"occurrence":occurrence(),"state":[17,19]},
+                "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
+            }})
+        ),
+        ClaimError::Counts
+    ));
+    let kept_diam_one = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":2,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":kept_diam_one,"failure":{
+                "phase":"successor","path":{"initial":init_at_0,"steps":[]},
+                "successor":{"occurrence":occurrence(),"state":[17,19]},
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+            }})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Lasso with a real edge under Exact requires generated > initial
+    let no_succ_exact = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":2,"distinct":2,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"lasso","counts":no_succ_exact,"lasso":lasso()})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Simulation generated count must cover initial ordinal, path steps, successor, and real lasso edges
+    for (completed, generated, end) in [
+        (
+            0,
+            1,
+            json!({"kind":"failure","failure":{"phase":"initial","initial":initial(),
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}),
+        ),
+        (
+            1,
+            2,
+            json!({"kind":"failure","failure":{"phase":"deadlock","path":path()}}),
+        ),
+        (1, 3, json!({"kind":"failure","failure":successor()})),
+        (1, 1, json!({"kind":"lasso","lasso":lasso()})),
+    ] {
+        assert!(matches!(
+            reject(
+                Simulate,
+                json!({"kind":"simulation","seed":42,"requested":5,"completed":completed,"generated":generated,"end":end})
+            ),
+            ClaimError::Simulation
+        ));
+    }
+
+    // Continuation rejects contradictory consecutive Initial witnesses on the same ordinal
+    let init_inv = |state: [u64; 2], fate: &str, idx: u32| {
+        json!({
+            "phase":"initial",
+            "initial":{"ordinal":0,"state":state},
+            "failure":{"check":"invariant","which":{"index":idx,"name":"Safe"},"fate":fate,"predicate":{"decision":"violated"}}
+        })
+    };
+    for second in [
+        init_inv([99, 99], "kept", 3),
+        init_inv([10, 11], "pruned", 3),
+        init_inv([10, 11], "kept", 2),
+    ] {
+        assert!(matches!(
+            reject(
+                Continue,
+                json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                    {"ordinal":0,"failure":init_inv([10, 11], "kept", 2)},
+                    {"ordinal":1,"failure":second}
+                ]})
+            ),
+            ClaimError::Continuation
+        ));
+    }
+    // Same initial ordinal with equal state, equal fate, and strictly increasing invariant index succeeds
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":exact(),"witnesses":[
+            {"ordinal":0,"failure":init_inv([10, 11], "kept", 1)},
+            {"ordinal":1,"failure":init_inv([10, 11], "kept", 2)}
+        ]}),
+    );
+}
