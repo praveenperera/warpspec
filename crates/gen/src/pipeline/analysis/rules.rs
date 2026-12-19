@@ -225,7 +225,7 @@ impl<'p> Rules<'p> {
             self.prove_application(at, entry, Application::EagerFunction(f, args))?;
             return values
                 .bind(|fv, c| {
-                    let ks = self.each(args, c)?;
+                    let ks = self.without_target(|this| this.each(args, c))?;
                     ks.bind(|ks, c| match <[Val; 1]>::try_from(ks) {
                         Ok([k]) => self.kit.apply(at, &fv, &k, c),
                         Err(ks) => {
@@ -251,6 +251,14 @@ impl<'p> Rules<'p> {
         let values = self.eval(e, cx);
         self.target = outer;
         values
+    }
+
+    /// Evaluate a subexpression outside any enclosing function-target control
+    fn without_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = self.target.take();
+        let result = f(self);
+        self.target = outer;
+        result
     }
 
     fn prove_application(&mut self, at: &Expr, entry: Entry, plan: Application<'p>) -> R<()> {
@@ -375,7 +383,7 @@ impl<'p> Rules<'p> {
     }
 
     fn truth(&mut self, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
-        let f = self.eval(x, cx)?;
+        let f = self.without_target(|this| this.eval(x, cx))?;
         f.bind(|v, c| Ok(self.kit.as_bool(x, &v, c)))
     }
 
@@ -395,8 +403,10 @@ impl<'p> Rules<'p> {
     }
 
     fn pair(&mut self, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, (Val, Val)>> {
-        let fa = self.eval(a, cx)?;
-        fa.bind(|x, c| Ok(self.eval(b, c)?.map(|y| (x.clone(), y))))
+        self.without_target(|this| {
+            let fa = this.eval(a, cx)?;
+            fa.bind(|x, c| Ok(this.eval(b, c)?.map(|y| (x.clone(), y))))
+        })
     }
 
     fn negate(&self, f: Flow<'p, Val>, at: &'p Expr) -> R<Flow<'p, Val>> {
@@ -457,7 +467,7 @@ impl<'p> Rules<'p> {
             ExprKind::And(xs) => self.junction(xs, true, cx),
             ExprKind::Or(xs) => self.junction(xs, false, cx),
             ExprKind::Not(x) => {
-                let f = self.eval(x, cx)?;
+                let f = self.without_target(|this| this.eval(x, cx))?;
                 self.negate(f, x)
             }
             ExprKind::Implies(a, b) => {
@@ -508,14 +518,18 @@ impl<'p> Rules<'p> {
                 let env = let_frame(g, &caller);
                 Ok(self.eval(body, cx.with_env(env))?.rescope(&caller))
             }
-            ExprKind::Quant(forall, binds, body) => self.quant_value(e, *forall, binds, body, cx),
-            ExprKind::Choose(b, body) => self.choose(e, b, body, cx),
+            ExprKind::Quant(forall, binds, body) => {
+                self.without_target(|this| this.quant_value(e, *forall, binds, body, cx))
+            }
+            ExprKind::Choose(b, body) => self.without_target(|this| this.choose(e, b, body, cx)),
             ExprKind::SetEnum(xs) => {
-                let f = self.each(xs, cx)?;
+                let f = self.without_target(|this| this.each(xs, cx))?;
                 f.bind(|vs, c| self.kit.set_enum(e, vs, c))
             }
-            ExprKind::SetFilter(b, body) => self.filter(e, b, body, cx),
-            ExprKind::SetMap(body, binds) => self.set_map(e, body, binds, cx),
+            ExprKind::SetFilter(b, body) => self.without_target(|this| this.filter(e, b, body, cx)),
+            ExprKind::SetMap(body, binds) => {
+                self.without_target(|this| this.set_map(e, body, binds, cx))
+            }
             ExprKind::FuncCons(binds, body) => self.func_cons(e, binds, body, cx),
             ExprKind::FuncSet(a, b) => {
                 let f = self.pair(a, b, cx)?;
@@ -526,7 +540,7 @@ impl<'p> Rules<'p> {
                 f.bind(|fs, c| self.kit.record(e, fs, c))
             }
             ExprKind::RecordSet(fields) => {
-                let f = self.fields(fields, cx)?;
+                let f = self.without_target(|this| this.fields(fields, cx))?;
                 f.bind(|fs, c| self.kit.record_set(e, fs, c))
             }
             ExprKind::Except(f, ups) => {
@@ -546,7 +560,7 @@ impl<'p> Rules<'p> {
                 f.bind(|vs, c| self.kit.tuple(e, vs, c))
             }
             ExprKind::Product(xs) => {
-                let f = self.each(xs, cx)?;
+                let f = self.without_target(|this| this.each(xs, cx))?;
                 f.bind(|vs, c| self.kit.product(e, vs, c))
             }
             ExprKind::Unchanged(x) => self.same_value(e, x, cx),
@@ -598,11 +612,13 @@ impl<'p> Rules<'p> {
 
     /// `v = v'`, as UNCHANGED or the stuttering half of `[A]_v` reads where it assigns nothing
     fn same_value(&mut self, at: &'p Expr, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let now = self.eval(x, cx)?;
-        now.bind(|a, c| {
-            let next = c.primed(at)?;
-            let then = self.eval(x, next)?.unprime(&c);
-            then.bind(|b, c| self.kit.equal(at, &a, &b, c))
+        self.without_target(|this| {
+            let now = this.eval(x, cx)?;
+            now.bind(|a, c| {
+                let next = c.primed(at)?;
+                let then = this.eval(x, next)?.unprime(&c);
+                then.bind(|b, c| this.kit.equal(at, &a, &b, c))
+            })
         })
     }
 
@@ -660,7 +676,7 @@ impl<'p> Rules<'p> {
             return gap(at, "a LET operator used as a value");
         }
         let caller = cx.env.clone();
-        if d.memo && cx.fixed() {
+        if d.memo && cx.fixed() && self.target.is_none() {
             if let Some(m) = frame.memo(idx) {
                 return Ok(Flow::replay(&m, &cx));
             }
@@ -701,7 +717,7 @@ impl<'p> Rules<'p> {
                 body,
             } => {
                 let base = cx.env.clone();
-                let domains = self.target_value(&bind.set, cx, FunctionTarget::KeepLazy)?;
+                let domains = self.without_target(|this| this.eval(&bind.set, cx))?;
                 self.record(target, domains.summary());
                 (domains, key, body, base, None)
             }
@@ -730,7 +746,7 @@ impl<'p> Rules<'p> {
             {
                 return gap(at, "an application without a finite set domain");
             }
-            self.eval(arg, c)?.bind(|a, c| {
+            self.without_target(|this| this.eval(arg, c))?.bind(|a, c| {
                 let (c, before) = c.split();
                 let inside = self.kit.member(at, &a, &dom, c)?;
                 let f = inside.bind(|t, c| {
@@ -916,11 +932,13 @@ impl<'p> Rules<'p> {
                         s.push(prev.clone());
                         s
                     })),
-                    (true, None) | (false, _) => Ok(self.eval(&b.set, c)?.map(|v| {
-                        let mut s = sets.clone();
-                        s.push(v);
-                        s
-                    })),
+                    (true, None) | (false, _) => {
+                        Ok(self.without_target(|this| this.eval(&b.set, c))?.map(|v| {
+                            let mut s = sets.clone();
+                            s.push(v);
+                            s
+                        }))
+                    }
                 },
             )?;
         }
@@ -1095,7 +1113,7 @@ impl<'p> Rules<'p> {
             let [bind] = binds else {
                 return gap(at, "a target constructor with multiple bounds");
             };
-            self.eval(&bind.set, cx)?
+            self.without_target(|this| this.eval(&bind.set, cx))?
                 .constructor_domain(at, control)?
                 .map(|set| vec![set])
         } else {
@@ -1130,7 +1148,9 @@ impl<'p> Rules<'p> {
                 let mut parts = Vec::new();
                 for combo in &all {
                     let envs = self.frames(at, binds, combo, c.clone())?;
-                    parts.push(envs.bind(|env, c| self.eval(body, c.with_env(env)))?);
+                    parts.push(envs.bind(|env, c| {
+                        self.without_target(|this| this.eval(body, c.with_env(env)))
+                    })?);
                 }
                 self.kit.each_member(at, true, parts, c, |vals, c| {
                     let graph = keys
@@ -1162,7 +1182,7 @@ impl<'p> Rules<'p> {
                 let k = match el {
                     PathEl::Field(n) => self.kit.str_lit(at, program.names.text(*n), c)?,
                     PathEl::Idx(ix) => {
-                        let vs = self.each(ix, c)?;
+                        let vs = self.without_target(|this| this.each(ix, c))?;
                         vs.bind(|vs, c| match <[Val; 1]>::try_from(vs) {
                             Ok([k]) => Ok(self.kit.bound(&k, c)),
                             Err(vs) => self.kit.tuple(at, vs, c),

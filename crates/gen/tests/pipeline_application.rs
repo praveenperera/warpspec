@@ -547,3 +547,19 @@ fn init_reduction_depends_on_the_evaluated_domain() {
     declines(&spec("Nat", "0"));
     declines(&spec("SUBSET {0,1}", "{}"));
 }
+
+#[test]
+fn nested_application_keys_and_conditions_do_not_inherit_outer_target_control() {
+    for body in [
+        r"Init == x = 0
+Next == x' = << <<7>> >>[IF [i \in {1} |-> i] = [i \in {1} |-> i] THEN 1 ELSE 1][1]",
+        r"Init == x = 0
+Next == x' = [a \in {1} |-> <<7>>][IF [i \in {1} |-> i] = [i \in {1} |-> i] THEN 1 ELSE 1][1]",
+    ] {
+        let snap = frozen(body, AfterAssigned::Test);
+        let input = snap.compiler_input(REQUEST).unwrap();
+        let s = solved(&input);
+        let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+        generates(&input, &core.program().next[0].body, 7);
+    }
+}

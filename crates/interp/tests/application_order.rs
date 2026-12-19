@@ -2,7 +2,8 @@
 
 use std::fs;
 use warpspec_interp::{
-    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, Report, Verdict, check,
+    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, Report, Stop, Verdict,
+    check,
 };
 
 fn run(body: &str, after_assigned: AfterAssigned) -> Report {
@@ -297,4 +298,65 @@ Next == UNCHANGED x",
         r.init_diagnostic,
         Some(InitDiagnostic::Predicate { nested: true, .. })
     ));
+}
+
+fn check_raw(body: &str) -> Result<Report, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_order_raw_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("Order.tla");
+    let cfg = spec.with_extension("cfg");
+    fs::write(
+        &spec,
+        format!(
+            "---- MODULE Order ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n{body}\n====\n"
+        ),
+    )
+    .unwrap();
+    fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    let result = check(&spec, &cfg, &Options::default(), Limits::default());
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+#[test]
+fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
+    for body in [
+        r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
+Init == F[{}] /\ x = 0
+Next == UNCHANGED x",
+        r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
+Init == x = 0
+Next == F[{}] /\ x' = 0",
+        r"F == [i \in [a : {0, 1}] |-> TRUE \/ TRUE]
+Init == x = 0
+Next == F[[a |-> 0]] /\ x' = 0",
+        r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
+Next == TLCGet(0)[{}] /\ x' = 0",
+    ] {
+        let err = check_raw(body).expect_err(body);
+        assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
+    }
+}
+
+#[test]
+fn overlong_tuple_key_on_action_lambda_refuses_instead_of_domain_error() {
+    let err = check_raw(
+        r"Init == x = 0
+Next == [i, j \in {0, 1} |-> x' = i + j][<<0, 1, 2>>]",
+    )
+    .expect_err("over-long tuple key must refuse rather than raise a false domain error");
+    assert!(matches!(err, Stop::Unsupported(_)), "{err:?}");
+}
+
+#[test]
+fn labeled_function_constructor_walks_as_action_target() {
+    passed(
+        r"Init == x = 0
+Next == (L :: [i \in {0} |-> x' = i])[0]",
+    );
 }

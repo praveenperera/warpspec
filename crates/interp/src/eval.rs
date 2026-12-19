@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 pub(crate) use warpspec_sema::evaluation::Defer;
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
+use warpspec_tlc_value::RuntimeClass;
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
 
@@ -2836,6 +2837,7 @@ impl<'p> Machine<'p> {
                     env: env.clone(),
                 })
             }
+            ExprKind::Label(x) => self.eval_lazy_mode(x, env, cx, mode),
             ExprKind::If(c, t, f) => {
                 if self.bool(c, env, cx)? {
                     self.eval_lazy_mode(t, env, cx, mode)
@@ -3287,34 +3289,7 @@ impl<'p> Machine<'p> {
                 ))
             }
         };
-        // the key's part for each bound: the key itself for one, else its components
-        // TLC takes one component of the key for each name, or tuple, it binds
-        let names: usize = binds
-            .iter()
-            .map(|b| if b.tuple { 1 } else { b.n as usize })
-            .sum();
-        let key = self.argument_tuple(&key, names > 1)?;
-        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
-            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
-                return Err(Fault::unsupported(format!(
-                    "applying a function constructor of {names} bounds at the longer tuple \
-                     {key}, whose first components TLC binds"
-                )));
-            }
-            (1, k) => vec![k.clone()],
-            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
-            _ => return Err(domain_miss(&key)),
-        };
-        let mut inner = fenv.clone();
-        for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
-            if !value::member(part, set, self.budget())? {
-                return Err(domain_miss(&key));
-            }
-            inner = push(
-                &inner,
-                destructure_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
-            );
-        }
+        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
@@ -4570,6 +4545,47 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys
+    /// whose prefix TLC binds silently
+    fn bind_lambda_key(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        fenv: &Env<'p>,
+        key: &Value,
+        domain_miss: impl FnOnce(&Value) -> Fault,
+    ) -> R<(Value, Env<'p>)> {
+        // the key's part for each bound: the key itself for one, else its components
+        // TLC takes one component of the key for each name, or tuple, it binds
+        let names: usize = binds
+            .iter()
+            .map(|b| if b.tuple { 1 } else { b.n as usize })
+            .sum();
+        let key = self.argument_tuple(key, names > 1)?;
+        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
+            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
+                return Err(Fault::unsupported(format!(
+                    "applying a function constructor of {names} bounds at the longer tuple \
+                     {key}, whose first components TLC binds"
+                )));
+            }
+            (1, k) => vec![k.clone()],
+            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
+            _ => return Err(domain_miss(&key)),
+        };
+        let mut inner = fenv.clone();
+        for ((b, part), set) in binds.iter().zip(&parts).zip(sets) {
+            if !value::member(part, set, self.budget())? {
+                return Err(domain_miss(&key));
+            }
+            inner = push(
+                &inner,
+                destructure_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
+            );
+        }
+        Ok((key.into_owned(), inner))
+    }
+
     /// Tool.getInitStatesAppl builds reducible constructors before the key
     /// while getNextStatesApplSwitch requests KeepLazy on the target alone
     pub(crate) fn action_application(
@@ -4592,7 +4608,10 @@ impl<'p> Machine<'p> {
             env: fenv,
         } = target
         else {
-            if matches!(target, Callable::Val(Value::LazyFun(_))) {
+            if matches!(
+                target,
+                Callable::Val(ref v) if v.runtime_class() == RuntimeClass::FcnLambda
+            ) {
                 return Err(Fault::unsupported(
                     "an action through a stored unbuilt function",
                 ));
@@ -4603,30 +4622,11 @@ impl<'p> Machine<'p> {
             return Ok(ActionApplication::Value(v));
         };
         let arg = self.function_key(args, env, cx)?;
-        let arg = self.argument_tuple(&arg, binds.len() > 1)?;
-        let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {
-            (1, k) => vec![k.clone()],
-            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
-            _ => Vec::new(),
-        };
-        let outside = || {
+        let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
             Fault::eval(format!(
-                "In applying a function, the argument {arg} is not in its domain"
+                "In applying a function, the argument {k} is not in its domain"
             ))
-        };
-        if keys.is_empty() {
-            return Err(outside());
-        }
-        let mut out = fenv;
-        for ((b, set), key) in binds.iter().zip(&sets).zip(&keys) {
-            if !value::member(key, set, self.budget())? {
-                return Err(outside());
-            }
-            out = push(
-                &out,
-                destructure_slots(b, self.argument_tuple(key, b.tuple)?.as_ref())?,
-            );
-        }
+        })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
     }
