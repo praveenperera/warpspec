@@ -159,6 +159,11 @@ impl JitRun {
     /// Runs the host's claim search over the compiled model and returns its exit as the child
     /// runner's decoder admits it
     pub fn search(&self) -> Result<HostExit, JitError> {
+        self.search_with(&warpspec_host::Storage::default())
+    }
+
+    /// Search with this run's explicit storage policy
+    pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, JitError> {
         let extras = self.extras();
         // SAFETY: the table and everything it points at live in `self`, which outlives the
         // call, and its callbacks keep the ABI's contract over the model's own states
@@ -178,7 +183,7 @@ impl JitRun {
             )
         }
         .map_err(JitError::Refused)?;
-        Ok(admitted.search()?)
+        Ok(admitted.search_with(storage)?)
     }
 
     /// What the host knows of the model beside its table

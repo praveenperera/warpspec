@@ -236,7 +236,7 @@ fn both(model: &str, search: Search) -> ExitClaim {
         liveness: false,
         search,
     };
-    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(request.clone())
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(request.clone(), &Default::default())
         .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
         .env(
@@ -461,7 +461,7 @@ fn recorded_registers_and_invalid_state_sets() {
     assert_eq!(wire["seen_states"]["kind"], "verify");
 }
 
-warpspec_host::models!(register_model => "fixtures/register_model.rs" [runtime]);
+warpspec_host::models!(register_model => "fixtures/register_model.rs" [runtime], missing_walk => "fixtures/missing_walk.rs");
 
 fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) -> warpspec_host::HostExit {
     let request = Request {
@@ -471,7 +471,7 @@ fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) 
         liveness: false,
         search: Search::Bfs,
     };
-    M::with(model, warpspec_host::generated::ClaimSearch(&request)).unwrap().unwrap()
+    M::with(model, warpspec_host::generated::ClaimSearch { request: &request, storage: &Default::default() }).unwrap().unwrap()
 }
 
 #[test]
@@ -530,7 +530,7 @@ fn a_string_named_model_binds_to_its_claim_name() {
     // the claim names the model by that string, and the run settles without rewriting it
     let run = ordered_claim("1:0123abcd");
     assert_eq!(run.claim().request().model.as_str(), "1:0123abcd");
-    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch(run.claim().request())).is_err());
+    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { request: run.claim().request(), storage: &Default::default() }).is_err());
 }
 
 #[test]
@@ -620,4 +620,45 @@ fn a_raising_constraint_is_refused() {
     let run = ordered_claim("ordered_constraint_fault");
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
     assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing constraint fault evidence"), "{stop:?}");
+}
+
+
+#[test]
+fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
+    use warpspec_abi::wire::claim::Stop;
+    use warpspec_host::generated::{ClaimSearch, Registry};
+    let request = Request {
+        model: "missing_walk".to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() };
+    let run = Models::with("missing_walk", ClaimSearch { request: &request, storage: &storage }).unwrap().unwrap();
+    let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
+    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing original build evidence"), "{stop:?}");
+    assert_eq!(run.claim().unverified_totals(), ClosingTotals::Unavailable);
+}
+
+#[test]
+fn depth_limits_on_branching_models_match_tlc() {
+    use warpspec_abi::wire::claim::Completion;
+    use warpspec_host::generated::{ClaimSearch, Models as Builtins, Registry};
+    for (model, depth, generated, distinct) in [
+        ("trace_hanoi", 6, 125, 15),
+        ("ewd998_n3", 3, 6912, 3064),
+    ] {
+        let request = Request {
+            model: model.to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: true,
+            liveness: false,
+            search: Search::Dfid { bound: depth.try_into().unwrap() },
+        };
+        let exit = Builtins::with(model, ClaimSearch { request: &request, storage: &Default::default() }).unwrap().unwrap();
+        let claim = exit.claim();
+        assert_eq!(claim.unverified_totals(), ClosingTotals::Dfid(DfidCounts { generated, distinct }), "{model}: {:?}", claim.outcome());
+        assert!(matches!(claim.outcome(), SearchExit::Dfid(DfidExit::Finished { completion: Completion::BoundReached, .. })));
+    }
 }

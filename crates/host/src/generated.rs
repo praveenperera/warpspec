@@ -175,6 +175,8 @@ pub trait Spec: 'static {
     /// The 64-bit fingerprint, never 0: the key of a 64-bit run, and the low word of a 128-bit
     /// run's. Every set that tells states apart keys on [`Spec::fp`] instead
     fn fingerprint(s: &Self::St) -> u64;
+    /// Refuse a wide search before it calls a missing second hash
+    fn fp128_support() -> Result<()> { Ok(()) }
     /// A second 64-bit hash of what `fingerprint` hashes, independent of it and never 0, which
     /// a `--fp128` run pairs with it
     fn fingerprint_hi(s: &Self::St) -> u64;
@@ -311,6 +313,8 @@ impl<P: Spec> Spec for Wide<P> {
     fn fingerprint(s: &Self::St) -> u64 {
         P::fingerprint(s)
     }
+
+    fn fp128_support() -> Result<()> { P::fp128_support() }
 
     #[inline(always)]
     fn fingerprint_hi(s: &Self::St) -> u64 {
@@ -3131,10 +3135,11 @@ pub(crate) struct CSet {
 // the drivers call these once a state from a runner, another crate, so they carry #[inline]
 impl CSet {
     pub(crate) fn new(nb: u64) -> Result<Self> {
-        if !(cset::MIN_NB..=1 << 32).contains(&nb) {
-            bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
-        }
+        Self::from_buckets(crate::BucketCount::try_from(nb)?)
+    }
 
+    pub(crate) fn from_buckets(count: crate::BucketCount) -> Result<Self> {
+        let nb = count.get();
         let w = zeroed_atomics(nb, cset::WORDS as u64, "the --compact set")?;
         Ok(Self { g: cset::Geo::new(nb), w })
     }
@@ -6745,14 +6750,19 @@ pub(crate) fn claim_refusal(
 }
 
 /// Original generated search, without the standalone driver's diagnostic passes
-pub struct ClaimSearch<'a>(pub &'a warpspec_abi::wire::claim::Request);
+pub struct ClaimSearch<'a> {
+    /// The model and search to run
+    pub request: &'a warpspec_abi::wire::claim::Request,
+    /// Limits and key representation for this run
+    pub storage: &'a crate::Storage,
+}
 impl WithModel for ClaimSearch<'_> {
     type Out = Result<crate::HostExit>;
 
     fn run<P: Spec>(self) -> Self::Out {
         use crate::{HostExit, Registers, SeenStates, check_order::Discoveries};
         use warpspec_abi::wire::claim::{ExitClaim, Progress, SearchExit};
-        let request = self.0;
+        let request = self.request;
         let meta = P::meta();
         if request.words.get() != P::words() as u64 || request.model.as_str() != meta.name {
             bail!("request does not identify the installed model");
@@ -6768,7 +6778,7 @@ impl WithModel for ClaimSearch<'_> {
                 Progress::BeforeInit,
             )
         } else {
-            crate::check_order::original_search::<P>(&mut seen, request)?
+            crate::check_order::original_search::<P>(&mut seen, request, self.storage)?
         };
         let claim = ExitClaim::new(request.clone(), outcome)?;
         if matches!(claim.outcome(), SearchExit::Stopped(_)) {

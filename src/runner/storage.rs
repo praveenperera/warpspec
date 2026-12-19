@@ -7,12 +7,12 @@ use warpspec_host::HostExit;
 
 /// Search the installed entry table with the same policy as the generated child
 pub fn search(run: &JitRun, storage: &Storage) -> Result<HostExit, JitError> {
-    storage.scope(|| run.search())
+    run.search_with(storage)
 }
 
 /// Memory limit for the visited index, with a separate choice of spill directory
 pub enum Memory {
-    /// Use the host's automatic limit
+    /// Keep the visited index in memory without a fixed byte limit
     Automatic,
     /// Spill under the system temporary directory at this byte limit
     AutoRam(u64),

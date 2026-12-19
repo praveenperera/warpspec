@@ -937,7 +937,7 @@ fn fresh_runtime() {
 /// # Safety
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
 /// callbacks run must stay valid until this returns, and are never called after
-pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request) -> Result<crate::HostExit> {
+pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> Result<crate::HostExit> {
     use crate::generated::WithModel;
     let _alone = alone();
     // a model installed for good is another run's, which this one must not replace
@@ -949,7 +949,7 @@ pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode,
     let loaded = unsafe { parse_checked(vt, None, code, extras, Some(width.words))? };
     installed.0 = Box::into_raw(Box::new(loaded));
     CURRENT.store(installed.0, Ordering::Release);
-    crate::model_abi::with_width!(width.driver, P, crate::generated::ClaimSearch(request).run::<P>())
+    crate::model_abi::with_width!(width.driver, P, (crate::generated::ClaimSearch { request, storage }).run::<P>())
 }
 
 /// `len` items at `ptr`, which may be null only when `len` is 0
@@ -1920,6 +1920,8 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             }
         }
     }
+
+    fn fp128_support() -> Result<()> { fp128_support::<W>() }
 
     #[inline]
     fn fingerprint(s: &[u64; W]) -> u64 {
@@ -2918,6 +2920,9 @@ mod tests {
                     unsafe { install(vt, None, P::meta().code) }.unwrap();
                     let got = outcome(generated::cpu_run::<generated::Models>(&wide, 4, 1 << 23, None, &spill, &CheckpointArgs::default()));
                     assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
+                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() };
+                    let refusal = with_dynamic!(D, crate::explore::ClaimIndex::new::<D>(&policy)).err().expect("no wide key");
+                    assert_eq!(format!("error: {refusal}"), got);
                     unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
                 }
             }
@@ -3612,6 +3617,7 @@ mod tests {
                 ModelCode::Library(0),
                 Extras::default(),
                 &req,
+                &crate::Storage::default(),
             )
         }
         .expect_err("claim_alone must refuse while another model is installed");

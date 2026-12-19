@@ -1559,6 +1559,38 @@ mod tests {
     use crate::spill::SpillArgs;
 
     #[test]
+    fn automatic_storage_stays_in_memory_and_respects_the_model_key() {
+        let storage = Storage::default();
+        let dense = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage).unwrap();
+        assert!(matches!(dense.index, Index::Bitmap(_)));
+        assert_eq!(dense.policy.spill, None);
+        let storage = Storage { table: Table::Exact, ..storage };
+        let exact = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage).unwrap();
+        assert!(matches!(exact.index, Index::Narrow(_)));
+        assert_eq!(exact.policy.spill, None);
+    }
+
+    #[test]
+    fn generated_child_round_trips_every_storage_option() {
+        use std::process::Command;
+        for table in [Table::Automatic, Table::Exact, Table::Wide, Table::Compact(16.try_into().unwrap())] {
+            for spill in [None, Some((PathBuf::from("spill files"), 0))] {
+                let storage = Storage {
+                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()),
+                };
+                let mut cmd = Command::new("runner");
+                storage.configure(&mut cmd);
+                let args = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(ToOwned::to_owned);
+                assert_eq!(Storage::child(args).unwrap(), storage);
+            }
+        }
+        for (text, valid) in [("0", false), ("15", false), ("16", true), ("4294967296", true), ("4294967297", false)] {
+            let parsed = Storage::child(["runner", "--compact", text].map(Into::into));
+            assert_eq!(parsed.is_ok(), valid, "{text}");
+        }
+    }
+
+    #[test]
     fn copies_pruned_across_actions_can_hide_a_cap_failure() {
         type P = crate::generated::trace_diehard::Params;
         let successor = Succ { slot: 0, at: 0, mult: 2, before_failure: 2, t: (), fp: (), inv: 0 };
@@ -1875,8 +1907,34 @@ mod tests {
     }
 }
 
+/// A bucket count representable by the compact set geometry
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketCount(u64);
+
+impl BucketCount {
+    /// Number of buckets to allocate
+    pub fn get(self) -> u64 { self.0 }
+}
+
+impl TryFrom<u64> for BucketCount {
+    type Error = Report;
+
+    fn try_from(n: u64) -> Result<Self> {
+        if !(crate::cset::MIN_NB..=1 << 32).contains(&n) {
+            return Err(eyre!("--compact takes {}..=2^32 buckets", crate::cset::MIN_NB));
+        }
+        Ok(Self(n))
+    }
+}
+
+impl std::str::FromStr for BucketCount {
+    type Err = Report;
+
+    fn from_str(s: &str) -> Result<Self> { s.parse::<u64>()?.try_into() }
+}
+
 /// Visited keys for an ordered host search
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Table {
     /// Use a bitmap when the model proves that each state is its key
     #[default]
@@ -1886,11 +1944,11 @@ pub enum Table {
     /// Use both independent fingerprint words
     Wide,
     /// Keep narrow keys in fixed-size buckets
-    Compact(std::num::NonZeroU64),
+    Compact(BucketCount),
 }
 
 /// Resource limits for a single ordered search, independent of its verdict request
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Storage {
     /// Key representation
     pub table: Table,
@@ -1904,30 +1962,14 @@ pub struct Storage {
     pub spill: Option<(PathBuf, u64)>,
 }
 
-thread_local! {
-    static POLICY: std::cell::RefCell<Storage> = std::cell::RefCell::default();
-}
-
 impl Storage {
-    /// Bind the policy to the synchronous model callback and restore it even on unwind
-    pub fn scope<T>(&self, run: impl FnOnce() -> T) -> T {
-        struct Restore(Storage);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                POLICY.replace(std::mem::take(&mut self.0));
-            }
-        }
-        let _restore = Restore(POLICY.replace(self.clone()));
-        run()
-    }
-
     /// Pass this search's policy to an isolated generated runner
     pub fn configure(&self, cmd: &mut std::process::Command) {
         match self.table {
             Table::Automatic => {}
             Table::Exact => { cmd.arg("--no-dense-bitmap"); }
             Table::Wide => { cmd.arg("--fp128"); }
-            Table::Compact(n) => { cmd.arg("--compact").arg(n.to_string()); }
+            Table::Compact(n) => { cmd.arg("--compact").arg(n.get().to_string()); }
         }
         if let Some(n) = self.slots { cmd.arg("--slots").arg(n.to_string()); }
         if let Some(n) = self.frontier { cmd.arg("--frontier").arg(n.to_string()); }
@@ -1937,7 +1979,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn child() -> Result<Self> {
+    pub(crate) fn child(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self> {
         use clap::Parser;
         use std::num::{NonZeroU64, NonZeroUsize};
         #[derive(Parser)]
@@ -1947,7 +1989,7 @@ impl Storage {
             #[arg(long, conflicts_with = "compact")]
             no_dense_bitmap: bool,
             #[arg(long)]
-            compact: Option<NonZeroU64>,
+            compact: Option<BucketCount>,
             #[arg(long)]
             slots: Option<NonZeroU64>,
             #[arg(long)]
@@ -1959,7 +2001,7 @@ impl Storage {
             #[arg(long, requires = "spill")]
             spill_ram: Option<u64>,
         }
-        let args = Args::try_parse()?;
+        let args = Args::try_parse_from(args)?;
         let table = if let Some(n) = args.compact { Table::Compact(n) }
             else if args.fp128 { Table::Wide }
             else if args.no_dense_bitmap { Table::Exact }
@@ -1969,7 +2011,8 @@ impl Storage {
     }
 }
 
-use crate::generated::{CSet, Fp128};
+use crate::generated::{CSet, Fp128, FpKey, Wide};
+use warpspec_store::spill::{Config, DiscoveryRuns};
 use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
 use warpspec_abi::CapacityKind;
 
@@ -1978,7 +2021,7 @@ enum Index {
     Wide(std::collections::HashMap<Fp128, u64>),
     Bitmap(AtomicBitmap),
     Compact(CSet),
-    Disk(crate::spill::cpu::DiskIndex),
+    Disk(Box<DiscoveryRuns<Fp128>>),
 }
 
 pub(crate) enum IndexStop {
@@ -2000,67 +2043,63 @@ pub(crate) struct ClaimIndex {
 }
 
 impl ClaimIndex {
-    pub(crate) fn new<P: Spec>() -> Result<Self> {
-        let mut policy = POLICY.with_borrow(Clone::clone);
+    pub(crate) fn new<P: Spec>(policy: &Storage) -> Result<Self> {
         let meta = P::meta();
-        if policy.slots.is_none() && policy.spill.is_none() && !matches!(policy.table, Table::Compact(_)) {
-            let auto = crate::generated::AutoArgs::default().config()?;
-            policy.spill = Some((auto.dir, auto.ram));
-        }
-        let dense = DenseKey::new(meta.dense_key_bits).filter(|key| {
-            policy.slots.is_none() && policy.spill.as_ref().is_some_and(|(_, ram)| key.bytes() <= ram / 4)
+        let dense = || DenseKey::new(meta.dense_key_bits).filter(|key| {
+            policy.slots.is_none() && policy.spill.as_ref().is_none_or(|(_, ram)| key.bytes() <= ram / 4)
                 && P::words() == 1 && !meta.symmetry && !meta.view && meta.intern.is_none()
-                && P::init().iter().all(|s| key.fingerprints(s.as_ref()[0], P::fingerprint(s)))
+                && P::init().iter().all(|s| key.fingerprints(s.as_ref()[0], P::fp(s).lo()))
         });
         let index = match policy.table {
-            Table::Automatic => match dense {
+            Table::Automatic => match dense() {
                 Some(key) => Index::Bitmap(AtomicBitmap::new(key)),
                 None => Index::Narrow(Default::default()),
             },
             Table::Exact => Index::Narrow(Default::default()),
-            Table::Wide => Index::Wide(Default::default()),
-            Table::Compact(n) => {
-                color_eyre::eyre::ensure!((crate::cset::MIN_NB..=1 << 32).contains(&n.get()), "invalid compact bucket count");
-                match &policy.spill {
-                    Some((dir, ram)) if n.get() * 64 >= *ram => Index::Disk(crate::spill::cpu::DiskIndex::create(dir)?),
-                    _ => Index::Compact(CSet::new(n.get())?),
-                }
+            Table::Wide => {
+                P::fp128_support()?;
+                Index::Wide(Default::default())
             }
+            Table::Compact(n) => match &policy.spill {
+                Some((dir, ram)) if crate::cset::Geo::new(n.get()).bytes() >= *ram => {
+                    Self::disk::<P>(policy.table, &[], Config { dir: dir.clone(), ram: *ram })?
+                }
+                _ => Index::Compact(CSet::from_buckets(n)?),
+            },
         };
-        Ok(Self { policy, index, level_start: 0, representatives: Vec::new() })
+        Ok(Self { policy: policy.clone(), index, level_start: 0, representatives: Vec::new() })
     }
 
     pub(crate) fn start_level(&mut self, start: usize) { self.level_start = start as u64; }
 
-    fn key<P: Spec>(&self, state: &P::St) -> Fp128 {
-        let hi = if matches!(self.policy.table, Table::Wide) { P::fingerprint_hi(state).max(1) } else { 0 };
-        Fp128 { lo: P::fingerprint(state), hi }
+    fn key<P: Spec>(table: Table, state: &P::St) -> Fp128 {
+        match table {
+            Table::Wide => Wide::<P>::fp(state),
+            Table::Automatic | Table::Exact | Table::Compact(_) => Fp128 { lo: P::fp(state).lo(), hi: 0 },
+        }
+    }
+
+    fn disk<P: Spec>(table: Table, states: &[P::St], config: Config) -> Result<Index> {
+        let runs = DiscoveryRuns::new(&config, states.len() as u64, |id| Self::key::<P>(table, &states[id as usize]))?;
+        Ok(Index::Disk(Box::new(runs)))
     }
 
     fn spill<P: Spec>(&mut self, states: &[P::St]) -> Result<(), IndexStop> {
-        let Some((dir, _)) = &self.policy.spill else {
+        let Some((dir, ram)) = &self.policy.spill else {
             return Err(IndexStop::Full(CapacityKind::CompactSetFull));
         };
-        let mut disk = crate::spill::cpu::DiskIndex::create(dir)?;
-        for (id, s) in states.iter().enumerate() {
-            if disk.admit(self.key::<P>(s), id as u64)?.is_some() {
-                return Err(IndexStop::Error(eyre!("duplicate discovery during spill")));
-            }
-        }
+        self.index = Self::disk::<P>(self.policy.table, states, Config { dir: dir.clone(), ram: *ram })?;
         self.representatives = Vec::new();
-        self.index = Index::Disk(disk);
         Ok(())
     }
 
     pub(crate) fn admit<P: Spec>(&mut self, states: &[P::St], state: &P::St) -> Result<Option<u64>, IndexStop> {
-        let key = self.key::<P>(state);
+        let table = self.policy.table;
+        let key = Self::key::<P>(table, state);
         let id = states.len() as u64;
         let resident = match &self.index {
             Index::Bitmap(bits) => bits.bytes(),
-            Index::Compact(_) => match self.policy.table {
-                Table::Compact(n) => n.get().saturating_mul(64),
-                _ => unreachable!(),
-            },
+            Index::Compact(set) => set.g.bytes(),
             Index::Narrow(map) => (map.capacity() as u64).saturating_mul(16),
             Index::Wide(map) => (map.capacity() as u64).saturating_mul(24),
             Index::Disk(_) => 0,
@@ -2071,7 +2110,7 @@ impl ClaimIndex {
         let prior = match &mut self.index {
             Index::Narrow(ids) => if let Some(&old) = ids.get(&key.lo) { Some(old) } else { ids.insert(key.lo, id) },
             Index::Wide(ids) => if let Some(&old) = ids.get(&key) { Some(old) } else { ids.insert(key, id) },
-            Index::Disk(disk) => disk.admit(key, id)?,
+            Index::Disk(disk) => disk.admit(key, id, |i| Self::key::<P>(table, &states[i as usize]))?,
             Index::Bitmap(bits) => {
                 if !bits.key().fingerprints(state.as_ref()[0], key.lo) {
                     return Err(IndexStop::Error(eyre!("invalid dense key")));
@@ -2103,7 +2142,7 @@ impl ClaimIndex {
                     let size = self.representatives.len().saturating_mul(2).max(1);
                     self.representatives = vec![Vec::new(); size];
                     for (i, s) in states.iter().enumerate() {
-                        self.representatives[Self::bucket(P::fingerprint(s), size)].push(i);
+                        self.representatives[Self::bucket(P::fp(s).lo(), size)].push(i);
                     }
                 }
                 let bucket = Self::bucket(key.lo, self.representatives.len());
@@ -2120,7 +2159,7 @@ impl ClaimIndex {
     fn representative<P: Spec>(&self, states: &[P::St], key: Fp128) -> Result<u64> {
         let bucket = Self::bucket(key.lo, self.representatives.len());
         self.representatives[bucket].iter().copied()
-            .find(|&i| P::fingerprint(&states[i]) == key.lo)
+            .find(|&i| P::fp(&states[i]).lo() == key.lo)
             .map(|id| id as u64).ok_or_else(|| eyre!("missing discovery for visited key"))
     }
 }
@@ -2138,8 +2177,18 @@ struct RecordedRow<St> {
 }
 
 impl<St: Copy + Sync + Send> OrderedRows<St> {
-    pub(crate) fn new(parallel: bool) -> Self {
-        let workers = if parallel { POLICY.with_borrow(|p| p.workers.map_or(1, |n| n.get())) } else { 1 };
+    pub(crate) fn new<P: Spec<St = St>>(storage: &Storage, mode: crate::check_order::CheckMode) -> Self {
+        use warpspec_abi::{AfterSearch, EffectGate, SpeculativeRun};
+        let requested = storage.workers.map_or(1, |n| n.get());
+        let workers = if requested > 1 && mode != crate::check_order::CheckMode::Dfid
+            && EffectGate::new(AfterSearch::Nothing).is_ok_and(|gate| {
+                let mut probe = gate.probe_ledger(SpeculativeRun::Generation);
+                if let Some(runtime) = P::meta().runtime {
+                    runtime.check_probe(&mut probe);
+                }
+                probe.refusal().is_none()
+            })
+        { requested } else { 1 };
         Self { workers, ready: Default::default() }
     }
 
@@ -2165,6 +2214,9 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
         let Some(row) = self.ready.pop_front() else {
             return P::ordered_builds(parent, visit);
         };
+        if !matches!(row.end, OrderedWalk::Walked(_)) {
+            return row.end;
+        }
         let count = row.builds.iter().fold(0u32, |n, b| n.saturating_add(b.1));
         if row.end != OrderedWalk::Walked(count) || count == u32::MAX {
             return OrderedWalk::Malformed;

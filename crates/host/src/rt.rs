@@ -53,6 +53,21 @@ pub struct RuntimeMeta {
     pub start: fn(),
 }
 
+impl RuntimeMeta {
+    /// Refuse speculative callbacks before entry. The model ABI cannot
+    /// intercept a register access or unrecorded observation once it starts
+    pub(crate) fn check_probe(self, probe: &mut warpspec_abi::ProbeLedger) {
+        use warpspec_abi::{DeniedEffect, effect_gate::Observation};
+        probe.deny(if self.one_worker {
+            DeniedEffect::RegisterWrite
+        } else if self.prints {
+            DeniedEffect::Print
+        } else {
+            DeniedEffect::Observation(Observation::Nondeterministic)
+        });
+    }
+}
+
 /// How many prints and register writes have happened, so a driver can tell whether a state's
 /// expansion did any
 pub fn effects() -> u64 {

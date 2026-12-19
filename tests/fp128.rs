@@ -245,7 +245,7 @@ Next == x' = (x + 1) % 3
             Some((dir.path().to_owned(), 32)),
         ] {
             let policy = Storage {
-                table: table.clone(),
+                table,
                 spill,
                 workers: std::num::NonZeroUsize::new(2),
                 ..Default::default()

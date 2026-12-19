@@ -453,3 +453,146 @@ Inv == x < 2
         }
     }
 }
+
+#[test]
+fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
+    use runner::{
+        jit::JitRun,
+        storage::{Storage, Table},
+    };
+    use warpspec_abi::{
+        CapacityKind,
+        search_counts::{ClosingTotals, DfidCounts},
+        wire::claim::{
+            Completion, DfidExit, ExpansionFault, Request, Search, SearchExit, Stop, Visit,
+        },
+    };
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_host::SeenStates;
+
+    for (name, depth, generated, distinct, path, deadlock) in [
+        ("Countdown", 4, 7, 4, &[][..], true),
+        ("Countdown", 5, 10, 4, &[3, 2, 1, 0], true),
+        ("Countdown", 6, 10, 4, &[], false),
+        ("Shortcut", 3, 7, 5, &[0, 3, 10], true),
+    ] {
+        let read = |extension: &str| {
+            std::fs::read_to_string(repo().join(format!("tests/specs/{name}.{extension}"))).unwrap()
+        };
+        let mut cfg = read("cfg");
+        if !deadlock {
+            cfg.push_str("\nCHECK_DEADLOCK FALSE\n");
+        }
+        let package = pipeline::Fixture::load(name, &read("tla"), &cfg)
+            .unwrap()
+            .compile(
+                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
+                Default::default(),
+            )
+            .unwrap();
+        let request = Request {
+            model: name.to_owned().try_into().unwrap(),
+            words: package.lir().unwrap().meta.words.try_into().unwrap(),
+            deadlock,
+            liveness: false,
+            search: Search::Dfid {
+                bound: depth.try_into().unwrap(),
+            },
+        };
+        let run = JitRun::new(&package, &request).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let width = if name == "Shortcut" { 2 } else { 1 };
+        for table in [
+            Table::Exact,
+            Table::Compact(16.try_into().unwrap()),
+            Table::Wide,
+        ] {
+            for spill in [None, Some((dir.path().to_owned(), 0))] {
+                let storage = Storage {
+                    table,
+                    slots: matches!(table, Table::Compact(_)).then(|| width.try_into().unwrap()),
+                    frontier: Some(width.try_into().unwrap()),
+                    spill,
+                    ..Default::default()
+                };
+                let (claim, _, states) = run.search_with(&storage).unwrap().into_parts();
+                assert_eq!(
+                    claim.unverified_totals(),
+                    ClosingTotals::Dfid(DfidCounts {
+                        generated,
+                        distinct
+                    }),
+                    "{name}: {claim:?}"
+                );
+                match claim.outcome() {
+                    SearchExit::Dfid(DfidExit::Finished { completion, .. }) if path.is_empty() => {
+                        assert_eq!(
+                            *completion,
+                            if depth == 4 {
+                                Completion::BoundReached
+                            } else {
+                                Completion::Exhausted
+                            }
+                        );
+                    }
+                    SearchExit::Dfid(DfidExit::ExpansionFailure(exit)) => {
+                        let SeenStates::Recorded { states } = states else {
+                            panic!("missing discoveries")
+                        };
+                        let mut steps = vec![];
+                        for row in &exit.history.rows {
+                            let Visit::Iteration { depth, .. } = row.visit else {
+                                panic!("not a depth-first visit")
+                            };
+                            steps.truncate(depth.get() as usize - 1);
+                            steps.push(states[row.parent as usize][0]);
+                        }
+                        match exit.failure {
+                            ExpansionFault::Deadlock => assert_eq!(name, "Countdown"),
+                            ExpansionFault::Check(_) => {
+                                assert_eq!(name, "Shortcut");
+                                steps.push(
+                                    exit.history
+                                        .rows
+                                        .last()
+                                        .unwrap()
+                                        .emissions
+                                        .last()
+                                        .unwrap()
+                                        .candidate
+                                        .state[0],
+                                );
+                            }
+                            ref other => panic!("{other:?}"),
+                        }
+                        assert_eq!(steps, path);
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            }
+        }
+        if width == 2 {
+            let one = Some(std::num::NonZeroU64::MIN);
+            for (slots, frontier, limit) in [
+                (one, None, CapacityKind::TableFull),
+                (None, one, CapacityKind::FrontierFull),
+            ] {
+                let storage = Storage {
+                    table: Table::Compact(16.try_into().unwrap()),
+                    slots,
+                    frontier,
+                    ..Default::default()
+                };
+                let stopped = run.search_with(&storage).unwrap();
+                assert!(
+                    matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit })
+                );
+                assert_eq!(
+                    stopped.claim().unverified_totals(),
+                    ClosingTotals::Unavailable
+                );
+            }
+        }
+    }
+}

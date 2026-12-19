@@ -1401,18 +1401,15 @@ pub(crate) enum DfidInitStop<St> {
     InitStop(Report),
 }
 
-/// Kept distinct initial states paired with their keys for DFID.
-pub(crate) type DfidRoots<St, K> = Vec<(St, K)>;
-
 /// What DFID's walk over Init gives: its roots, or the stop Init met
-pub(crate) type DfidInit<St, K> = std::result::Result<DfidRoots<St, K>, DfidInitStop<St>>;
+pub(crate) type DfidInit<St> = std::result::Result<Vec<St>, DfidInitStop<St>>;
 
 /// Walks Init in TLC's order for DFID (`InitFirst` effects, distinct states via `discover`,
 /// invariants on kept and pruned states, then remaining effects and post-Init stop check).
 pub(crate) fn walk_init_dfid<P: Spec>(
     mut discover: impl FnMut(P::Fp) -> bool,
     mut on_kept: impl FnMut(),
-) -> DfidInit<P::St, P::Fp> {
+) -> DfidInit<P::St> {
     let mut roots = Vec::new();
     for (at, item) in init_items::<P>() {
         start_through::<P>(at);
@@ -1426,7 +1423,7 @@ pub(crate) fn walk_init_dfid<P: Spec>(
                     if code != 0 {
                         return Err(DfidInitStop::Invariant { code, state: *s });
                     }
-                    roots.push((*s, fp));
+                    roots.push(*s);
                 }
             }
             Item::Pruned(j) => {
@@ -2811,6 +2808,7 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
 pub(crate) fn original_search<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &warpspec_abi::wire::claim::Request,
+    storage: &crate::Storage,
 ) -> Result<warpspec_abi::wire::claim::SearchExit> {
     use crate::generated::{InitEffects, rt_begin};
     use color_eyre::eyre::eyre;
@@ -2827,7 +2825,7 @@ pub(crate) fn original_search<P: Spec>(
     use crate::generated::{BuildOutcome, OrderedWalk};
     let mode = request.search.mode();
     let meta = P::meta();
-    let mut table = crate::explore::ClaimIndex::new::<P>()?;
+    let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
     let capacity = |stop| match stop {
         crate::explore::IndexStop::Error(e) => Err(e),
         crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
@@ -2976,10 +2974,11 @@ pub(crate) fn original_search<P: Spec>(
         _ => None,
     };
     table.start_level(level_end);
-    let mut rows = crate::explore::OrderedRows::new(dfid.is_none() && meta.runtime.is_none());
+    let mut rows = crate::explore::OrderedRows::new::<P>(storage, mode);
     loop {
         let (index, visit) = if let Some(iterations) = &mut dfid {
             let Some(next) = iterations.next() else { break };
+            table.start_level(iterations.level_start());
             next
         } else if history.rows.len() < seen.states.len() {
             (history.rows.len(), Visit::Dequeue)
@@ -4153,14 +4152,14 @@ mod tests {
             static SCRIPT: RefCell<Script> = const { RefCell::new(Script { builds: Vec::new(), count: Count::Exact, malformed: false }) };
         }
 
-        struct Scripted;
+        struct Scripted<const DENSE: bool = false>;
 
-        impl Spec for Scripted {
+        impl<const DENSE: bool> Spec for Scripted<DENSE> {
             const W: usize = 1;
             type St = [u64; 1];
 
             fn meta() -> &'static SpecMeta {
-                static META: SpecMeta = SpecMeta {
+                const META: SpecMeta = SpecMeta {
                     name: "scripted",
                     code: ModelCode::Generated(b"scripted"),
                     check_deadlock: true,
@@ -4170,7 +4169,7 @@ mod tests {
                     view: false,
                     invariant_names: &["Inv"],
                     inv_one_code: false,
-                    dense_key_bits: 8,
+                    dense_key_bits: 0,
                     var_names: &["x"],
                     slot_names: &["A", "B", "Hidden"],
                     // slot 2 names no TLC action
@@ -4195,7 +4194,8 @@ mod tests {
                     runtime: None,
                     labels_each_copy: true,
                 };
-                &META
+                static DENSE_META: SpecMeta = SpecMeta { dense_key_bits: 8, ..META };
+                if DENSE { &DENSE_META } else { &META }
             }
 
             fn init() -> &'static [Self::St] {
@@ -4224,7 +4224,7 @@ mod tests {
             }
 
             fn fingerprint(s: &Self::St) -> u64 {
-                warpspec_store::dense::DenseKey::fingerprint(s[0] & 255)
+                if DENSE { warpspec_store::dense::DenseKey::fingerprint(s[0] & 255) } else { s[0] + 1 }
             }
 
             fn fingerprint_hi(s: &Self::St) -> u64 {
@@ -4340,7 +4340,7 @@ mod tests {
                 liveness: false,
                 search,
             };
-            original_search::<Scripted>(&mut Discoveries::new(), &request).unwrap()
+            original_search::<Scripted>(&mut Discoveries::new(), &request, &Default::default()).unwrap()
         }
 
         fn settle(builds: Vec<(u32, u32, BuildOutcome, u64)>) -> SearchExit {
@@ -4396,6 +4396,29 @@ mod tests {
             assert_eq!(refusal(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
         }
 
+        fn indexed_claim(storage: &crate::Storage, word: u64) -> SearchExit {
+            SCRIPT.with_borrow_mut(|s| *s = Script {
+                builds: vec![(0, 2, KEPT, word), (1, 1, KEPT, 9)], count: Count::Exact, malformed: false,
+            });
+            let request = Request {
+                model: "scripted".to_owned().try_into().unwrap(),
+                words: 1.try_into().unwrap(),
+                deadlock: false,
+                liveness: false,
+                search: Search::Bfs,
+            };
+            original_search::<Scripted<true>>(&mut Discoveries::new(), &request, storage).unwrap()
+        }
+
+        #[test]
+        fn bitmap_returns_the_original_discovery() {
+            let exit = indexed_claim(&Default::default(), 255);
+            let row = &expansion(&exit).history.rows[0];
+            assert_eq!(row.emissions[0].candidate.admission, Admission::New);
+            assert_eq!(row.emissions[1].candidate.admission, Admission::Seen { discovery: 1 });
+            assert_eq!(row.emissions[2].candidate.state, [9]);
+        }
+
         #[test]
         fn wide_claims_keep_colliding_low_words_after_the_index_moves_to_disk() {
             use crate::{Storage, StorageTable};
@@ -4403,7 +4426,7 @@ mod tests {
             // x = 256 has the same low hash as the root but a different high word
             for spill in [None, Some((dir.clone(), 32))] {
                 let storage = Storage { table: StorageTable::Wide, spill, ..Default::default() };
-                let exit = storage.scope(|| settle(vec![(0, 2, KEPT, 256), (1, 1, KEPT, 9)]));
+                let exit = indexed_claim(&storage, 256);
                 let row = &expansion(&exit).history.rows[0];
                 assert_eq!(row.emissions[0].candidate.admission, Admission::New);
                 assert_eq!(row.emissions[1].candidate.admission, Admission::Seen { discovery: 1 });
@@ -4513,7 +4536,7 @@ mod tests {
                 liveness: false,
                 search: Search::Bfs,
             };
-            let exit = original_search::<Scripted>(&mut Discoveries::new(), &request).unwrap();
+            let exit = original_search::<Scripted>(&mut Discoveries::new(), &request, &Default::default()).unwrap();
             assert_eq!(refusal(&exit), "malformed original build evidence");
         }
 
