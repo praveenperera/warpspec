@@ -808,10 +808,107 @@ pub struct Extras {
 /// As [`install`], and `extras.live_init` and `extras.live_atom_fault`, where set, must follow
 /// their contracts over states of the table's width, for as long as the model stays installed
 pub unsafe fn install_with(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<()> {
+    // a model installed for good waits for any claim search running alone to end
+    let _alone = alone();
     // SAFETY: the caller's contract
     let loaded = unsafe { parse(vt, lib, code, extras)? };
     CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
     Ok(())
+}
+
+/// Held while a model is installed for one claim search ([`claim_alone`]), and while any other
+/// install replaces the model, so no search ever runs a model another thread installed
+static SESSION: Mutex<()> = Mutex::new(());
+
+/// This process's one claim session; a panicked session left nothing installed, so its lock
+/// is taken over
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    SESSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A state width the drivers run: `words` from 1 to [`MAX_WORDS`], and the width of the
+/// `DynamicSpec` that runs it ([`width_for`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Width {
+    words: usize,
+    driver: usize,
+}
+
+/// A state width no driver runs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidthRefusal {
+    /// The words of the refused state
+    pub words: usize,
+}
+
+impl Display for WidthRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a state of {} words; the CPU drivers take 1 to {MAX_WORDS}", self.words)
+    }
+}
+
+impl std::error::Error for WidthRefusal {}
+
+impl Width {
+    /// The width of a `words`-word state, or the refusal of one no driver runs
+    pub fn of(words: usize) -> std::result::Result<Self, WidthRefusal> {
+        match width_for(words) {
+            Some(driver) if words > 0 => Ok(Self { words, driver }),
+            _ => Err(WidthRefusal { words }),
+        }
+    }
+
+    /// The model's own words per state
+    pub fn words(self) -> usize {
+        self.words
+    }
+
+    /// The width of the driver that runs it, one of [`WIDTHS`]
+    pub fn driver(self) -> usize {
+        self.driver
+    }
+}
+
+/// Uninstalls the session's model and clears the checker's runtime as the session ends, a
+/// panic included, so nothing of one run reaches the next
+struct Installed;
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        // the model stays leaked, as every installed model is: a `&'static` borrow of it may
+        // outlive the swap, but nothing reaches it once it is no longer current
+        CURRENT.store(std::ptr::null_mut(), Ordering::Release);
+        fresh_runtime();
+    }
+}
+
+/// The checker's runtime as a new process has it: no register set, no Init effect pending,
+/// level 0 and nothing muted
+fn fresh_runtime() {
+    crate::rt::begin();
+    crate::rt::set_level(0);
+}
+
+/// Runs the claim search `request` over the model at `vt`, of `width`, installed for this call
+/// alone: no other claim search or install runs in this process meanwhile, and the model is
+/// uninstalled and the checker's runtime cleared once it ends, so two calls share nothing but
+/// the interned names. Refuses a table whose states are not `width`'s words, before any
+/// callback but the table's `init` and `runtime.install` runs, and runs it at exactly
+/// `width`'s driver, never a narrower one
+///
+/// # Safety
+/// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
+/// callbacks run must stay valid until this returns, and are never called after
+pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request) -> Result<crate::HostExit> {
+    use crate::generated::WithModel;
+    let _alone = alone();
+    fresh_runtime();
+    // SAFETY: the caller's contract
+    let loaded = unsafe { parse(vt, None, code, extras)? };
+    ensure!(loaded.words == width.words, "the table's states are {} words, not the {} its run was admitted for", loaded.words, width.words);
+    let _installed = Installed;
+    CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
+    crate::model_abi::with_width!(width.driver, P, crate::generated::ClaimSearch(request).run::<P>())
 }
 
 /// `len` items at `ptr`, which may be null only when `len` is 0
@@ -2732,6 +2829,18 @@ mod tests {
         }
         assert_eq!(width_for(65), Some(80));
         assert_eq!(width_for(MAX_WORDS + 1), None);
+    }
+
+    /// A run admits only a width some driver holds whole, and names the driver that holds it
+    #[test]
+    fn a_run_admits_only_driven_widths() {
+        for words in [0, MAX_WORDS + 1, usize::MAX] {
+            assert_eq!(Width::of(words), Err(WidthRefusal { words }));
+        }
+        for (words, driver) in [(1, 1), (65, 80), (MAX_WORDS, MAX_WORDS)] {
+            let width = Width::of(words).unwrap();
+            assert_eq!((width.words(), width.driver()), (words, driver));
+        }
     }
 
     #[test]
