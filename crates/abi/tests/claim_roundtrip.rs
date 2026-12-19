@@ -2,7 +2,9 @@
 #![cfg(feature = "wire")]
 
 use serde_json::{Value, json};
-use warpspec_abi::check_order::CheckMode::{self, Bfs, Continue, Dfid, Generate, Simulate};
+use warpspec_abi::check_order::CheckMode::{
+    self, Bfs, Conform, Continue, Dfid, Generate, Simulate,
+};
 use warpspec_abi::finalization::{
     Executor, SearchCounts, Stat, StopCounts, Totals, TotalsUnavailable,
 };
@@ -276,6 +278,16 @@ fn rejects_all_truncations_wrong_versions_and_conflicting_envelopes() {
         assert!(matches!(decode(Bfs,&value), Err(ClaimError::Version(v)) if v == version));
         assert!(serde_json::from_value::<ExitClaim>(value.clone()).is_err());
     }
+    let future_schema = json!({"version":2,"future_field":{"nested":[1,2,3]}});
+    assert!(matches!(
+        decode(Bfs, &future_schema),
+        Err(ClaimError::Version(2))
+    ));
+    let duplicate_future = br#"{"version":2,"version":2,"future_field":true}"#;
+    assert!(matches!(
+        ExitClaim::decode(duplicate_future, Bfs),
+        Err(ClaimError::Malformed(_))
+    ));
     value.as_object_mut().unwrap().remove("version");
     assert!(matches!(decode(Bfs, &value), Err(ClaimError::Malformed(_))));
     let duplicate = br#"{"version":1,"version":1,"mode":"bfs","outcome":{"kind":"settled_startup","result":{"kind":"assumption","message":"false"}}}"#;
@@ -330,6 +342,7 @@ fn fields_cannot_be_replaced_by_positional_arrays_or_aliases() {
     let mut check = record(Bfs, ordered(successor()));
     check["outcome"]["failure"]["failure"]["which"] = json!([2, "Safe"]);
     let numeric_tag = record(Bfs, json!({"kind":1,"counts":exact()}));
+    let array_outcome = record(Bfs, json!(["success", exact()]));
     let mut numeric_counts = record(Bfs, success.clone());
     numeric_counts["outcome"]["counts"]["provenance"] = json!(0);
     for value in [
@@ -338,6 +351,7 @@ fn fields_cannot_be_replaced_by_positional_arrays_or_aliases() {
         check,
         mode_alias,
         numeric_tag,
+        array_outcome,
         numeric_counts,
     ] {
         assert!(
@@ -369,8 +383,41 @@ fn mode_controls_the_exit_and_the_checks_that_run() {
             json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
         ),
         (Simulate, init),
+        (
+            Conform,
+            json!({"kind":"settled_startup","result":{"kind":"assumption","message":"false"}}),
+        ),
+        (
+            Conform,
+            json!({"kind":"stop","reason":{"kind":"refusal","reason":"no"},"counts":unavailable()}),
+        ),
+        (Conform, json!({"kind":"success","counts":exact()})),
     ] {
         assert!(matches!(reject(mode, outcome), ClaimError::WrongMode));
+    }
+
+    // In Simulate and Generate, Constraint/ActionConstraint run after Invariant/ActionProperty,
+    // so Fate::Pruned is impossible on those checks
+    let mut sim_init_pruned = simulation(json!({
+        "kind":"failure",
+        "failure":{
+            "phase":"initial",
+            "initial":initial(),
+            "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
+        }
+    }));
+    sim_init_pruned["completed"] = json!(0);
+    let sim_succ_pruned = simulation(json!({"kind":"failure","failure":successor()}));
+    let mut sim_action_pruned = successor();
+    sim_action_pruned["failure"]["check"] = json!("action_property");
+    let sim_action_pruned = simulation(json!({"kind":"failure","failure":sim_action_pruned}));
+    for mode in [Simulate, Generate] {
+        for outcome in [&sim_init_pruned, &sim_succ_pruned, &sim_action_pruned] {
+            assert!(matches!(
+                reject(mode, outcome.clone()),
+                ClaimError::Evidence
+            ));
+        }
     }
 }
 
@@ -497,17 +544,55 @@ fn partial_and_unavailable_counts_never_become_exact() {
             ClaimError::Malformed(_)
         ));
     }
+    let empty_init = json!({"provenance":"exact","totals":{
+        "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    roundtrip(Bfs, json!({"kind":"success","counts":empty_init}));
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":empty_init,"failure":{"phase":"init","ordinal":0,"fault":fault()}}),
+    );
     for counts in [
         unavailable(),
         level(),
         json!({"provenance":"exact","totals":{
-            "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
+            "generated":1,"initial":0,"distinct":1,"diameter":1,"queue":0,"duration":0
+        }}),
+        json!({"provenance":"exact","totals":{
+            "generated":2,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
         }}),
     ] {
         assert!(matches!(
             reject(Bfs, json!({"kind":"success","counts":counts})),
             ClaimError::Counts
         ));
+    }
+    for bad_level in [
+        json!({"provenance":"level_start","progress":{
+            "generated":1,"initial":0,"distinct":1,"diameter":1,"queue":0,"duration":0
+        }}),
+        json!({"provenance":"level_start","progress":{
+            "generated":2,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
+        }}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"stop","reason":{"kind":"capacity","limit":"table_full"},"counts":bad_level})
+            ),
+            ClaimError::Counts
+        ));
+    }
+    for outcome in [
+        json!({"kind":"ordered_failure","counts":empty_init,"failure":{
+            "phase":"initial","initial":initial(),
+            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+        }}),
+        json!({"kind":"ordered_failure","counts":empty_init,"failure":next()}),
+        json!({"kind":"ordered_failure","counts":empty_init,"failure":successor()}),
+        json!({"kind":"lasso","counts":empty_init,"lasso":lasso()}),
+    ] {
+        assert!(matches!(reject(Bfs, outcome), ClaimError::Counts));
     }
     assert!(matches!(
         reject(
@@ -554,9 +639,28 @@ fn rejects_incomplete_walks_empty_continuations_and_witnesses_after_a_fatal_erro
         ("/witnesses", json!([])),
         ("/witnesses/1/ordinal", json!(3)),
         ("/witnesses/0/failure", next()),
+        (
+            "/witnesses/1/failure",
+            json!({
+                "phase":"initial",
+                "initial":initial(),
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+            }),
+        ),
     ] {
         let mut bad = continuation();
         *bad.pointer_mut(key).unwrap() = value;
         assert!(matches!(reject(Continue, bad), ClaimError::Continuation));
     }
+    // A continued search whose last witness was non-fatal ran to completion: queue must be 0
+    let completed_cont = json!({"kind":"continuation","counts":exact(),"witnesses":[
+        {"ordinal":3,"failure":successor()}
+    ]});
+    roundtrip(Continue, completed_cont.clone());
+    let mut queued = completed_cont.clone();
+    queued["counts"]["totals"]["queue"] = json!(1);
+    assert!(matches!(reject(Continue, queued), ClaimError::Counts));
+    let mut partial_cont = completed_cont;
+    partial_cont["counts"] = level();
+    assert!(matches!(reject(Continue, partial_cont), ClaimError::Counts));
 }

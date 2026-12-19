@@ -1401,6 +1401,7 @@ pub mod claim {
         DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
     };
     use serde::{Deserialize, Deserializer, Serialize};
+    use std::collections::BTreeSet;
     use std::string::String;
     use std::vec::Vec;
 
@@ -1512,6 +1513,65 @@ pub mod claim {
         T::deserialize(String::deserialize(d)?.into_deserializer())
     }
 
+    fn outcome_object<'de, D: Deserializer<'de>>(d: D) -> Result<Outcome, D::Error> {
+        struct Fields;
+
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Outcome;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a claim outcome object with named fields")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Outcome, A::Error> {
+                Outcome::deserialize(MapAccessDeserializer::new(Tagged { map, tag: false }))
+            }
+        }
+        d.deserialize_map(Fields)
+    }
+
+    // inspects only the outer envelope version when v1 decode fails, rejecting duplicate
+    // top-level keys and malformed JSON so future schema versions report ClaimError::Version
+    struct VersionPeek(Option<u64>);
+
+    impl<'de> Deserialize<'de> for VersionPeek {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Peek;
+
+            impl<'de> Visitor<'de> for Peek {
+                type Value = VersionPeek;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a claim envelope object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<VersionPeek, A::Error> {
+                    let mut seen = BTreeSet::new();
+                    let mut version = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom("duplicate field"));
+                        }
+                        if key == "version" {
+                            version = Some(map.next_value::<u64>()?);
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(VersionPeek(version))
+                }
+            }
+            d.deserialize_map(Peek)
+        }
+    }
+
+    fn peek_other_version(bytes: &[u8]) -> Option<u64> {
+        serde_json::from_slice::<VersionPeek>(bytes)
+            .ok()?
+            .0
+            .filter(|&v| v != VERSION)
+    }
+
     /// A claim bound to one search mode, with no mutable access to the evidence
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(try_from = "Named<Record>")]
@@ -1523,7 +1583,10 @@ pub mod claim {
         version: u64,
         #[serde(deserialize_with = "label")]
         mode: CheckMode,
-        #[serde(with = "Outcome")]
+        #[serde(
+            serialize_with = "Outcome::serialize",
+            deserialize_with = "outcome_object"
+        )]
         outcome: Outcome,
     }
 
@@ -1551,13 +1614,16 @@ pub mod claim {
 
         /// Reads exactly one JSON record for the requested search
         pub fn decode(bytes: &[u8], expected: CheckMode) -> Result<Self, ClaimError> {
-            let record: Named<Record> = serde_json::from_slice(bytes).map_err(|e| {
-                if e.is_eof() {
-                    ClaimError::Truncated
-                } else {
-                    ClaimError::Malformed(e)
+            let record: Named<Record> = match serde_json::from_slice(bytes) {
+                Ok(record) => record,
+                Err(e) if e.is_eof() => return Err(ClaimError::Truncated),
+                Err(e) => {
+                    if let Some(version) = peek_other_version(bytes) {
+                        return Err(ClaimError::Version(version));
+                    }
+                    return Err(ClaimError::Malformed(e));
                 }
-            })?;
+            };
             let claim = Self::try_from(record)?;
             if claim.mode() != expected {
                 return Err(ClaimError::WrongMode);
@@ -1889,7 +1955,7 @@ pub mod claim {
         /// The tableau has no acceptance sets
         Unconditional {},
         /// One zero-based node index in the cycle per set
-        Sets { witnesses: Vec<usize> },
+        Sets { witnesses: Vec<u64> },
     }
 
     /// A temporal counterexample, without a duplicate copy of the closing state
@@ -1905,7 +1971,7 @@ pub mod claim {
         #[serde(deserialize_with = "objects")]
         pub nodes: Vec<Node>,
         /// First cycle node and target of the closing edge
-        pub close_to: usize,
+        pub close_to: u64,
         /// Acceptance witnesses on this turn
         #[serde(deserialize_with = "object")]
         pub acceptance: Acceptance,
@@ -2009,23 +2075,72 @@ pub mod claim {
         fn admit(self) -> Result<(), ClaimError> {
             let c = match self {
                 Self::Unavailable {} => return Ok(()),
-                Self::Exact { totals } => {
-                    if totals.generated == 0 || totals.initial == 0 {
-                        return Err(ClaimError::Counts);
-                    }
-                    totals
-                }
+                Self::Exact { totals } => totals,
                 Self::LevelStart { progress } => progress,
             };
             if c.initial > c.generated
                 || c.distinct > c.generated
                 || c.queue > c.distinct
+                || (c.generated > 0 && c.initial == 0)
+                || (c.distinct == 0 && c.generated > c.initial)
                 || c.diameter == 0
                 || c.diameter > crate::finalization::reporting_diameter(c.distinct)
             {
                 return Err(ClaimError::Counts);
             }
             Ok(())
+        }
+
+        fn admit_failure(self, failure: &OrderedFailure) -> Result<(), ClaimError> {
+            match (self, failure) {
+                (Self::Unavailable {}, _) => Ok(()),
+                (Self::Exact { .. } | Self::LevelStart { .. }, OrderedFailure::Init { .. }) => {
+                    Ok(())
+                }
+                (Self::Exact { totals }, OrderedFailure::Initial { .. }) => {
+                    if totals.initial == 0 {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (Self::LevelStart { .. }, OrderedFailure::Initial { .. }) => Ok(()),
+                (
+                    Self::Exact { totals: c } | Self::LevelStart { progress: c },
+                    OrderedFailure::Next { .. }
+                    | OrderedFailure::Successor { .. }
+                    | OrderedFailure::Deadlock { .. }
+                    | OrderedFailure::TemporalNext { .. },
+                ) => {
+                    if c.initial == 0 || c.distinct == 0 {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn admit_reachable(self) -> Result<(), ClaimError> {
+            match self {
+                Self::Unavailable {} => Ok(()),
+                Self::Exact { totals: c } | Self::LevelStart { progress: c } => {
+                    if c.initial == 0 || c.distinct == 0 {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    impl OrderedFailure {
+        fn is_init_phase(&self) -> bool {
+            match self {
+                Self::Init { .. } | Self::Initial { .. } => true,
+                Self::Next { .. }
+                | Self::Successor { .. }
+                | Self::Deadlock { .. }
+                | Self::TemporalNext { .. } => false,
+            }
         }
     }
 
@@ -2043,15 +2158,28 @@ pub mod claim {
         }
 
         fn admit(&self, mode: CheckMode) -> Result<(), ClaimError> {
-            use CheckMode::{Bfs, Continue, Dfid, Generate, Simulate};
-            let allowed = match self {
-                Self::SettledStartup { .. } | Self::Stop { .. } => true,
-                Self::Success { .. } => matches!(mode, Bfs | Dfid | Continue),
-                Self::OrderedFailure { .. } => matches!(mode, Bfs | Dfid),
-                Self::Lasso { .. } => matches!(mode, Bfs | Continue),
-                Self::Simulation { .. } => matches!(mode, Simulate | Generate),
-                Self::Continuation { .. } => mode == Continue,
-                Self::Pause { .. } => mode == Bfs,
+            use CheckMode::{Bfs, Conform, Continue, Dfid, Generate, Simulate};
+            let allowed = match (self, mode) {
+                (_, Conform) => false,
+                (
+                    Self::SettledStartup { .. } | Self::Stop { .. },
+                    Bfs | Dfid | Continue | Simulate | Generate,
+                ) => true,
+                (Self::Success { .. }, Bfs | Dfid | Continue) => true,
+                (Self::OrderedFailure { .. }, Bfs | Dfid) => true,
+                (Self::Lasso { .. }, Bfs | Continue) => true,
+                (Self::Simulation { .. }, Simulate | Generate) => true,
+                (Self::Continuation { .. }, Continue) => true,
+                (Self::Pause { .. }, Bfs) => true,
+                (
+                    Self::Success { .. }
+                    | Self::OrderedFailure { .. }
+                    | Self::Lasso { .. }
+                    | Self::Simulation { .. }
+                    | Self::Continuation { .. }
+                    | Self::Pause { .. },
+                    Bfs | Dfid | Continue | Simulate | Generate,
+                ) => false,
             };
             if !allowed {
                 return Err(ClaimError::WrongMode);
@@ -2073,19 +2201,25 @@ pub mod claim {
                     counts: Counts::Exact { .. },
                     ..
                 } => Err(ClaimError::Counts),
-                Self::Stop { reason, .. } => {
-                    if let Stop::Encoding { site } = reason
-                        && !matches!(
-                            classify_site(site.get()),
-                            SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated
-                        )
-                    {
-                        return Err(ClaimError::Evidence);
-                    }
-                    Ok(())
+                Self::Stop { reason, .. } => match reason {
+                    Stop::Capacity { .. } | Stop::Internal { .. } | Stop::Refusal { .. } => Ok(()),
+                    Stop::Encoding { site } => match classify_site(site.get()) {
+                        SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated => Ok(()),
+                        SiteRef::EvalError
+                        | SiteRef::Generated
+                        | SiteRef::Composed
+                        | SiteRef::Incomplete
+                        | SiteRef::None => Err(ClaimError::Evidence),
+                    },
+                },
+                Self::OrderedFailure { counts, failure } => {
+                    counts.admit_failure(failure)?;
+                    evidence.failure(mode, failure).map(|_| ())
                 }
-                Self::OrderedFailure { failure, .. } => evidence.failure(mode, failure).map(|_| ()),
-                Self::Lasso { lasso, .. } => evidence.lasso(lasso),
+                Self::Lasso { counts, lasso } => {
+                    counts.admit_reachable()?;
+                    evidence.lasso(lasso)
+                }
                 Self::Simulation {
                     requested,
                     completed,
@@ -2118,16 +2252,38 @@ pub mod claim {
                         WalkEnd::Lasso { lasso } => evidence.lasso(lasso),
                     }
                 }
-                Self::Continuation { witnesses, .. } => {
+                Self::Continuation { counts, witnesses } => {
                     let (last, earlier) = witnesses.split_last().ok_or(ClaimError::Continuation)?;
+                    let mut seen_post_init = false;
                     for (w, next) in earlier.iter().zip(&witnesses[1..]) {
+                        if seen_post_init && w.failure.is_init_phase() {
+                            return Err(ClaimError::Continuation);
+                        }
+                        if !w.failure.is_init_phase() {
+                            seen_post_init = true;
+                        }
+                        counts.admit_failure(&w.failure)?;
                         if w.ordinal >= next.ordinal
                             || evidence.failure(mode, &w.failure)? == SearchContinuation::Ending
                         {
                             return Err(ClaimError::Continuation);
                         }
                     }
-                    evidence.failure(mode, &last.failure).map(|_| ())
+                    if seen_post_init && last.failure.is_init_phase() {
+                        return Err(ClaimError::Continuation);
+                    }
+                    counts.admit_failure(&last.failure)?;
+                    let tail = evidence.failure(mode, &last.failure)?;
+                    if tail == SearchContinuation::Continuing {
+                        match counts {
+                            Counts::Exact { totals } if totals.queue == 0 => {}
+                            Counts::Unavailable {} => {}
+                            Counts::Exact { .. } | Counts::LevelStart { .. } => {
+                                return Err(ClaimError::Counts);
+                            }
+                        }
+                    }
+                    Ok(())
                 }
             }
         }
@@ -2135,12 +2291,17 @@ pub mod claim {
 
     impl Fault {
         fn admit(self) -> Result<(), ClaimError> {
-            if self.raised == RaisedKind::Unknown
-                || !matches!(classify_site(self.site.get()), SiteRef::Table(_))
-            {
-                return Err(ClaimError::Evidence);
+            match classify_site(self.site.get()) {
+                SiteRef::Table(_) if self.raised != RaisedKind::Unknown => Ok(()),
+                SiteRef::Table(_)
+                | SiteRef::EvalError
+                | SiteRef::Generated
+                | SiteRef::Composed
+                | SiteRef::Incomplete
+                | SiteRef::Fork
+                | SiteRef::Truncated
+                | SiteRef::None => Err(ClaimError::Evidence),
             }
-            Ok(())
         }
     }
 
@@ -2191,14 +2352,16 @@ pub mod claim {
 
         fn lasso(&mut self, lasso: &Lasso) -> Result<(), ClaimError> {
             let nodes = &lasso.nodes;
-            let cycle = lasso.close_to..nodes.len();
-            if cycle.is_empty() {
+            let len = u64::try_from(nodes.len()).map_err(|_| ClaimError::Lasso)?;
+            let close_to = usize::try_from(lasso.close_to).map_err(|_| ClaimError::Lasso)?;
+            if lasso.close_to >= len {
                 return Err(ClaimError::Lasso);
             }
+            let cycle = lasso.close_to..len;
             for (i, node) in nodes.iter().enumerate() {
                 self.state(&node.state)?;
                 node.edge.admit()?;
-                let next = nodes.get(i + 1).unwrap_or(&nodes[lasso.close_to]);
+                let next = nodes.get(i + 1).unwrap_or(&nodes[close_to]);
                 if matches!(node.edge, Edge::Stutter {}) && node.state != next.state {
                     return Err(ClaimError::Lasso);
                 }
@@ -2269,15 +2432,36 @@ pub mod claim {
         }
     }
 
+    fn fate_admissible(fate: Fate, before: impl Iterator<Item = StepRole>, role: StepRole) -> bool {
+        if !fate.runs(role) {
+            return false;
+        }
+        let mut can_prune = false;
+        let mut can_see = false;
+        for prior in before {
+            match prior {
+                StepRole::Prune | StepRole::PruneKept => can_prune = true,
+                StepRole::Seen => can_see = true,
+                StepRole::New | StepRole::Unseen | StepRole::Every => {}
+            }
+        }
+        match fate {
+            Fate::Kept => true,
+            Fate::Pruned => can_prune,
+            Fate::Seen => can_see,
+        }
+    }
+
     impl Predicate {
         fn admit(
             self,
             mode: CheckMode,
             fate: Fate,
+            before: impl Iterator<Item = StepRole>,
             role: StepRole,
             violation: TraceFailure,
         ) -> Result<SearchContinuation, ClaimError> {
-            if !fate.runs(role) {
+            if !fate_admissible(fate, before, role) {
                 return Err(ClaimError::Evidence);
             }
             match self {
@@ -2301,9 +2485,12 @@ pub mod claim {
 
         fn admit(&self, mode: CheckMode) -> Result<SearchContinuation, ClaimError> {
             let step = self.step();
-            if !mode.init_order().contains(&step) {
-                return Err(ClaimError::WrongMode);
-            }
+            let order = mode.init_order();
+            let pos = order
+                .iter()
+                .position(|s| *s == step)
+                .ok_or(ClaimError::WrongMode)?;
+            let before = order[..pos].iter().map(|s| s.role());
             match self {
                 Self::Constraint { fault, .. }
                 | Self::View { fault }
@@ -2313,12 +2500,19 @@ pub mod claim {
                 } => predicate.admit(
                     mode,
                     *fate,
+                    before,
                     step.role(),
                     TraceFailure::Invariant(InvariantSite::InitialState),
                 ),
                 Self::Property {
                     fate, predicate, ..
-                } => predicate.admit(mode, *fate, step.role(), TraceFailure::InitialProperty),
+                } => predicate.admit(
+                    mode,
+                    *fate,
+                    before,
+                    step.role(),
+                    TraceFailure::InitialProperty,
+                ),
             }
         }
     }
@@ -2341,9 +2535,12 @@ pub mod claim {
             from: ExpandedState,
         ) -> Result<SearchContinuation, ClaimError> {
             let step = self.step();
-            if !mode.succ_order().contains(&step) {
-                return Err(ClaimError::WrongMode);
-            }
+            let order = mode.succ_order();
+            let pos = order
+                .iter()
+                .position(|s| *s == step)
+                .ok_or(ClaimError::WrongMode)?;
+            let before = order[..pos].iter().map(|s| s.role());
             match self {
                 Self::Constraint { fault, .. }
                 | Self::ActionConstraint { fault, .. }
@@ -2353,17 +2550,19 @@ pub mod claim {
                 } => predicate.admit(
                     mode,
                     *fate,
+                    before,
                     step.role(),
                     TraceFailure::Invariant(InvariantSite::Successor(from)),
                 ),
                 Self::ActionProperty {
                     fate, predicate, ..
-                } => {
-                    if *fate == Fate::Seen && !mode.succ_order().contains(&SuccStep::Seen) {
-                        return Err(ClaimError::Evidence);
-                    }
-                    predicate.admit(mode, *fate, step.role(), TraceFailure::ActionProperty(from))
-                }
+                } => predicate.admit(
+                    mode,
+                    *fate,
+                    before,
+                    step.role(),
+                    TraceFailure::ActionProperty(from),
+                ),
             }
         }
     }
