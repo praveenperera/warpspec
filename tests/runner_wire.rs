@@ -8,7 +8,7 @@ use std::process::Command;
 use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{
     Completion, DfidExit, EngineStop, ExitClaim, Progress, Request, Search, SearchExit,
-    SimulationExit, Stop, WalkEnd, WalkRequest,
+    SimulationExit, Stop, VERSION as CLAIM_VERSION, WalkEnd, WalkRequest,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 
@@ -142,12 +142,11 @@ fn both_transports_reject_corruption_and_noncanonical_options() {
         ("claim", json!(inner.to_string())),
         (
             "claim",
-            json!(
-                original["claim"]
-                    .as_str()
-                    .unwrap()
-                    .replacen("{", "{\"version\":2,", 1)
-            ),
+            json!(original["claim"].as_str().unwrap().replacen(
+                "{",
+                &format!("{{\"version\":{CLAIM_VERSION},"),
+                1
+            )),
         ),
         ("version", json!(99)),
         ("report", json!("passed")),

@@ -1428,7 +1428,7 @@ fn recorded_discoveries(outcome: &warpspec_abi::wire::claim::SearchExit) -> Opti
             FatalEvent::SafetyTemporal(e) => parts(&e.history),
             FatalEvent::Lasso(e) => parts(&e.history),
         },
-        SearchExit::Bfs(BfsExit::Finished(_) | BfsExit::Paused(_))
+        SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Paused(_))
         | SearchExit::Dfid(DfidExit::Finished { .. })
         | SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Simulate(_) => return None,
     };

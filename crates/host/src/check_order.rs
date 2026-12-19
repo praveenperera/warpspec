@@ -2933,7 +2933,10 @@ pub(crate) fn original_search<P: Spec>(
             counts: FinishedCounts::Recorded(history),
         })
     } else {
-        SearchExit::Bfs(BfsExit::Finished(totals))
+        SearchExit::Bfs(BfsExit::Finished {
+            totals,
+            roots: prefix.inserted,
+        })
     })
 }
 
