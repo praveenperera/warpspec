@@ -215,16 +215,18 @@ pub fn check_fixture(module: &str, backend: &str) -> (Option<i32>, Value) {
 /// backend, with tier 0 enabled for the default backend. Its exit
 /// code and what it printed
 pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
+    let cpu = crate::harness::cpu_backend(backend);
+    assert_eq!(
+        cpu, "auto",
+        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
+    );
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .args(["tlc", "-workers", "1", "-config", &c, &s])
+    let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c, &s])
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
-        .env_remove("WARPSPEC_TIER0")
-        .current_dir(crate::harness::repo())
+        .env_remove("WARPSPEC_CPU_BACKEND")
         .output()
         .expect("run warpspec tlc");
     (out.status.code(), crate::harness::stdout(&out))
@@ -398,14 +400,17 @@ pub fn write_module(dir: &Path, name: &str, text: &str) {
 /// `backend`, with no GPU; [`AUTO_COLD`] runs the default backend, so
 /// tier 0 checks first
 pub fn tlc(dir: &Path, backend: &str, args: &[&str]) -> (Option<i32>, String) {
+    let cpu = crate::harness::cpu_backend(backend);
+    assert_eq!(
+        cpu, "auto",
+        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
+    );
     let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
     full.extend_from_slice(args);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    let out = crate::harness::tier0(&full)
         .current_dir(dir)
-        .args(&full)
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
-        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_CPU_BACKEND")
         .output()
         .expect("warpspec tlc runs");
     let text = format!(
@@ -844,12 +849,7 @@ pub fn assert_spill_refuses_prints(at: &str, code: Option<i32>, v: &Value) {
     );
 }
 
-/// Direct runner-protocol entry point for `print_order` and `trace_rebuild`
-///
-/// The legacy `gen-cpu-bfs` runner protocol was retired; callers that require
-/// raw `--auto-spill-dir`/`--auto-start` stderr or `runner_stop`/`trace_recovery`
-/// payloads must migrate to the replacement host runner boundary instead of
-/// `warpspec check --json`
+/// Direct host runner entry point for `print_order` and `trace_rebuild`
 pub fn run_bfs_files(
     spec: &Path,
     conf: &Path,
@@ -857,7 +857,7 @@ pub fn run_bfs_files(
     extra: &[&str],
 ) -> std::process::Output {
     panic!(
-        "run_bfs_files needs migration to the replacement host runner boundary \
+        "run_bfs_files has no host runner protocol implementation \
          (backend={backend}, spec={}, conf={}, extra={extra:?})",
         spec.display(),
         conf.display()

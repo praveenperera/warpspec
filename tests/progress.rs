@@ -523,7 +523,7 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
         .unwrap();
         let path = dir.path().join("output");
         let out = File::create(&path).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = harness::tier0(args);
         // a shared file records the order of check's stderr notices and stdout totals
         if args[0] == "check" {
             cmd.stderr(out.try_clone().unwrap());
@@ -531,11 +531,9 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
             cmd.stderr(std::process::Stdio::null());
         }
         let mut child = cmd
-            .args(args)
             .arg(spec)
             .stdout(out)
             .env("WARPSPEC_NO_GPU", "1")
-            .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env("WARPSPEC_TIER0_RACE", "off")
             .env("WARPSPEC_TIER0_MAX_MS", "550")
@@ -827,7 +825,7 @@ mod interrupted {
     #[test]
     fn speculative_startup_keeps_the_print_private_on_decline() {
         use warpspec_gen::pipeline::{
-            self, CompileRequest, CompileTarget, EffectGrant, lower::LowerError,
+            self, CompileRequest, CompileTarget, DeclineReason, EffectGrant, lower::LowerError,
         };
         use warpspec_interp::{
             Limits, NoEffects, Options, RunConfig, StartupOutcome, Stop, startup,
@@ -859,8 +857,12 @@ mod interrupted {
                 let err = pipeline::compile(&input, Default::default())
                     .expect_err("SymView with symmetry declines compilation");
                 assert!(
-                    matches!(err, LowerError::Declined(_)),
-                    "expected compiler decline, got {err:?}"
+                    matches!(
+                        &err,
+                        LowerError::Declined(DeclineReason::StartupAdmission { slot, .. })
+                            if slot == "definition Sym"
+                    ),
+                    "expected StartupAdmission decline for definition Sym, got {err:?}"
                 );
                 assert_eq!(ready.startup_prints(), [vec![r#""startup""#]]);
                 Ok(())
