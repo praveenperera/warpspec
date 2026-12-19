@@ -18,8 +18,8 @@ use crate::eval::{
     lookup, push,
 };
 use crate::list::List;
-use crate::load::AfterAssigned;
 use crate::value::{self, Value};
+use warpspec_sema::evaluation::{AfterAssigned, Walk};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
 
 /// TLC prints operator arguments as part of the call but they are not state values
@@ -220,29 +220,6 @@ pub(crate) struct FannedState {
     pub invariants_hold: bool,
 }
 
-/// A function constructor's bounds and body, with the frames it is evaluated in
-type Lambda<'p> = (&'p [warpspec_sema::hir::Bind], &'p Expr, Env<'p>);
-
-/// Whether walking `e` as an action may fork, or reach what does
-fn may_fork(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Or(_)
-        | ExprKind::Quant(false, ..)
-        | ExprKind::Implies(..)
-        | ExprKind::In(..)
-        | ExprKind::Builtin(BuiltinId::Subseteq, _)
-        | ExprKind::Call(..)
-        | ExprKind::CallLocal(..)
-        | ExprKind::App(..)
-        | ExprKind::Compose(..) => true,
-        _ => {
-            let mut any = false;
-            e.each_child(&mut |c| any = any || may_fork(c));
-            any
-        }
-    }
-}
-
 /// The conjuncts still to take
 enum Cont<'c, 'p> {
     Exprs {
@@ -272,9 +249,7 @@ struct Enum<'m, 'p, 's, 'k> {
     s: St<'m>,
     next: &'m mut Vec<Option<Value>>,
     sink: &'k mut Sink<'s>,
-    /// Enumerating initial states: unprimed variables are the ones assigned, and read from
-    /// the state being built
-    init: bool,
+    walk: Walk,
     /// The action being evaluated where an error was raised, innermost first
     failed_in: Option<Rc<str>>,
     failed_split: Option<u64>,
@@ -369,7 +344,7 @@ fn enumerate_actions(
         s: St::Full(s),
         next,
         sink,
-        init: false,
+        walk: Walk::Next(m.prog.after_assigned),
         failed_in: None,
         failed_split: None,
         partial: None,
@@ -427,7 +402,7 @@ pub(crate) fn compose_states<'p>(
         s,
         next: &mut t_buf,
         sink: &mut sink,
-        init: false,
+        walk: Walk::Next(m.prog.after_assigned),
         failed_in: None,
         failed_split: None,
         partial: None,
@@ -458,7 +433,7 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
         s: St::None,
         next,
         sink,
-        init: true,
+        walk: Walk::Init,
         failed_in: None,
         failed_split: None,
         partial: None,
@@ -501,7 +476,7 @@ pub(crate) fn witnesses<'p>(
         s,
         next: &mut next,
         sink: &mut Sink::Witness(found),
-        init: false,
+        walk: Walk::Next(AfterAssigned::Walk),
         failed_in: None,
         failed_split: None,
         partial: None,
@@ -541,7 +516,7 @@ pub(crate) fn witnesses_changed<'p>(
         s,
         next: &mut next,
         sink: &mut sink,
-        init: false,
+        walk: Walk::Next(AfterAssigned::Walk),
         failed_in: None,
         failed_split: None,
         partial: None,
@@ -575,7 +550,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     fn cx(&self) -> Ctx<'_> {
-        if self.init {
+        if self.walk == Walk::Init {
             return Ctx {
                 cur: St::Partial(self.next),
                 next: St::None,
@@ -712,45 +687,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let Some((i, primed)) = self.var_of(lhs, env, false)? else {
             return Ok(None);
         };
-        let i = match (primed, self.init) {
-            (true, false) | (false, true) => i,
+        let i = match (primed, self.walk) {
+            (true, Walk::Next(_)) | (false, Walk::Init) => i,
             _ => return Ok(None),
         };
         Ok(self.next[i as usize].is_none().then_some(i))
-    }
-
-    /// The function constructor `f` evaluates to, with the frames it is evaluated in, when TLC
-    /// holds its value unbuilt: applying one in an action, TLC walks its body as an action,
-    /// forking where it forks. A constant definition TLC keeps may have been built by then,
-    /// so one whose body could fork is refused
-    fn lambda_of(&self, f: &'p Expr, env: &Env<'p>, fuel: u32) -> R<Option<Lambda<'p>>> {
-        if fuel > 8 {
-            return Ok(None);
-        }
-        Ok(match &f.kind {
-            ExprKind::FuncCons(binds, body) => Some((binds, body, env.clone())),
-            ExprKind::Local(s) => match lookup(env, *s) {
-                (Binding::Let(d, ..), frame) if d.params.is_empty() => {
-                    self.lambda_of(&d.body, &Some(frame.clone()), fuel + 1)?
-                }
-                _ => None,
-            },
-            ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.hir.ops[*id];
-                match self.lambda_of(&op.body, &None, fuel + 1)? {
-                    Some((_, body, _)) if self.m.kept(*id) && may_fork(body) => {
-                        return Err(Fault::unsupported(format!(
-                            "applying the constant function {} in an action, which TLC walks \
-                             as an action only until it builds it",
-                            op.name
-                        )));
-                    }
-                    Some(_) if self.m.kept(*id) => None,
-                    l => l,
-                }
-            }
-            _ => None,
-        })
     }
 
     /// Follows zero-argument definitions, local LET aliases, `LET ... IN` wrappers, and
@@ -800,7 +741,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// Whether `v` is a variable this walk primes apart: it searches an ENABLED's witness,
     /// which holds a slot for it
     fn apart(&self, v: &warpspec_sema::hir::FreshVar) -> bool {
-        !self.init && (v.slot as usize) < self.next.len()
+        self.walk != Walk::Init && (v.slot as usize) < self.next.len()
     }
 
     /// The variable `e` names, and whether primed: through zero-argument definitions (such as
@@ -874,7 +815,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let b = {
             let cx = self.cx();
             let value = self.m.eval(e, env, &cx)?;
-            if self.init
+            if self.walk == Walk::Init
                 && !matches!(value, Value::Bool(_))
                 && let Some(source) = self.init_source(e)
             {
@@ -1016,7 +957,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 vars: self.next.clone(),
                 label: act.label(),
             });
-            if self.init {
+            if self.walk == Walk::Init {
                 return Err(Fault::eval("current state is not a legal state"));
             }
             let (noun, verb) = match missing.len() {
@@ -1077,11 +1018,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return Ok(false);
         }
         // only initial predicates entered before allAssigned are on CallStackTool’s stack
-        let building = self.init
+        let building = self.walk == Walk::Init
             && !self.m.prog.init_sources.is_empty()
             && self.next.iter().any(Option::is_none);
         let r = self.step(e, env, k, act);
-        if self.init
+        if self.walk == Walk::Init
             && r.is_err()
             && let Some(source) = self.init_source(e)
         {
@@ -1105,17 +1046,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn step(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         let _g = self.m.enter()?;
-        // once every variable is assigned TLC evaluates the rest as a Boolean rather than
-        // walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` gives one initial state and
-        // `x' = x /\ (TRUE \/ TRUE)` one successor, and a disjunct after one that holds is
-        // never evaluated (with no variables TLC gives no initial state at all). Under
-        // -nowarning Next keeps walking, so that action generates two successors
-        // (Tool.java getInitStates and getNextStates0, allAssigned). ENABLED keeps walking
-        // too, so a disjunct whose witness a later conjunct rejects gives way to the next
-        // (Tool.java enabled has no allAssigned)
-        let tests = self.init
-            || (!self.sink.witness() && self.m.prog.after_assigned == AfterAssigned::Test);
-        if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
+        let entry = self.walk.entry(self.next, Option::is_some);
+        if entry.evaluates_value() {
             return self.guard(e, env, k, act);
         }
         if let Some((result, inner)) = self.m.recursive_entry(e, env, &self.cx())? {
@@ -1318,7 +1250,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.unchanged(&parts, k, act)
             }
             ExprKind::AngleAct(a, v) => {
-                if self.init {
+                if self.walk == Walk::Init {
                     return Err(Fault::unsupported("<<A>>_v in Init"));
                 }
                 let node = Cont::Changed {
@@ -1330,25 +1262,25 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.go(a, env, Some(&node), act)
             }
             ExprKind::Compose(a, b) => {
-                if self.init {
+                if self.walk == Walk::Init {
                     self.guard(e, env, k, act)
                 } else {
                     self.compose(a, b, env, k, act)
                 }
             }
-            ExprKind::App(f, args) => match self.lambda_of(f, env, 0)? {
-                Some(lambda) => {
-                    match self
-                        .m
-                        .action_application(lambda, self.init, args, env, &self.cx())?
-                    {
-                        ActionApplication::Guard(true) => self.proceed(k, act),
-                        ActionApplication::Guard(false) => Ok(true),
-                        ActionApplication::Walk(body, env2) => self.go(body, &env2, k, act),
-                    }
+            ExprKind::App(f, args) => {
+                match self.m.action_application(
+                    f,
+                    entry.function_target(),
+                    args,
+                    env,
+                    &self.cx(),
+                )? {
+                    ActionApplication::Guard(true) => self.proceed(k, act),
+                    ActionApplication::Guard(false) => Ok(true),
+                    ActionApplication::Walk(body, inner) => self.go(body, &inner, k, act),
                 }
-                None => self.guard(e, env, k, act),
-            },
+            }
             ExprKind::Lit(_) | ExprKind::Const(_)
                 if let Some(Value::Bool(b)) = self.m.prog.literal_value(e) =>
             {
@@ -1377,10 +1309,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .map(|(i, a)| {
                 let k = arities.and_then(|ar| ar.get(i).copied()).unwrap_or(0);
                 // a constant argument is evaluated once rather than at each use
-                let defer = match self.m.prog.is_constant(a, env) {
-                    true => Defer::FirstUse,
-                    false => Defer::EachUse,
-                };
+                let defer = Defer::action(self.m.prog.is_constant(a, env));
                 self.m.arg_binding(a, k, env, &cx, defer)
             })
             .collect()
@@ -1409,6 +1338,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         act: &Act,
     ) -> R<bool> {
         let op = &self.m.prog.hir.ops[id];
+        if let Some(owner) = self.m.prog.hir.ops.saved_domain_owner(id) {
+            let (body, inner) = self.m.saved_entry(op, owner, args, env, &self.cx())?;
+            return self.go(body, &inner, k, act);
+        }
         if op.params.is_empty() {
             return self.go(&op.body, &None, k, act);
         }
@@ -1547,7 +1480,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 s: self.s,
                 next: &mut t_buf,
                 sink: &mut collect_sink,
-                init: false,
+                walk: Walk::Next(self.m.prog.after_assigned),
                 failed_in: None,
                 failed_split: None,
                 partial: None,
@@ -1592,7 +1525,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 s: St::Partial(t),
                 next: &mut u_buf,
                 sink: &mut *self.sink,
-                init: false,
+                walk: self.walk,
                 failed_in: None,
                 failed_split: None,
                 partial: None,

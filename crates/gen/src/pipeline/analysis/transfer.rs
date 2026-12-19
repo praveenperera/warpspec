@@ -24,6 +24,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use warpspec_sema::evaluation::{AfterAssigned, Entry, JavaOperator, Walk};
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{CanonValue, CheckError, Decline, Name, Node, OpError, Tree, ops};
@@ -272,6 +273,16 @@ impl<'p> Cx<'p> {
             env,
             ..self.clone()
         }
+    }
+
+    /// Select the action continuation from the actual slots on this path
+    pub fn entry(&self, after: AfterAssigned) -> Entry {
+        let (walk, slots) = match self.target {
+            Target::Init => (Walk::Init, &self.cur),
+            Target::Next => (Walk::Next(after), self.next.as_ref().expect("next slots")),
+            Target::Neither => return Entry::Value,
+        };
+        walk.entry(slots, |s| matches!(s, Slot::Assigned(_)))
     }
 
     /// What `x = e` or `x' = e` assigns here
@@ -1000,18 +1011,6 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// `c` as an operator of arity `N`: a gap where its arity differs, or where TLC resolved
-    /// the definition to a literal, which it never applies
-    pub fn callable<'p, const N: usize>(&self, at: &Expr, c: Closure<'p>) -> R<Callable<'p, N>> {
-        match self.operand::<N>(at, c)? {
-            Operand::Applicable(c) => Ok(c),
-            Operand::Literal => gap(
-                at,
-                "an operator argument TLC resolves to a literal before applying it",
-            ),
-        }
-    }
-
     /// The operator a method is about to apply, and TLC's error where it was handed a literal
     pub fn apply_operand<'p, const N: usize>(
         &self,
@@ -1045,9 +1044,9 @@ impl<'a> Kit<'a> {
                 format!("an operator of arity {arity} where {N} is needed"),
             );
         }
-        Ok(match literal {
-            true => Operand::Literal,
-            false => Operand::Applicable(Callable(c)),
+        Ok(match JavaOperator::of(literal) {
+            JavaOperator::Literal => Operand::Literal,
+            JavaOperator::Callable => Operand::Applicable(Callable(c)),
         })
     }
 
@@ -2080,6 +2079,17 @@ impl<'a> Kit<'a> {
     }
 
     // ---- functions and records ----
+
+    /// Tool checks that a built target is applicable before evaluating the key
+    pub fn built_function(&self, at: &Expr, f: &Val) -> R<()> {
+        if matches!(f, Val::Seq { .. })
+            || matches!(f, Val::Canon(v) if matches!(v.node(), Node::Seq(_) | Node::Fun(_) | Node::Rec(_)))
+        {
+            Ok(())
+        } else {
+            gap(at, "an application without a proven function value")
+        }
+    }
 
     /// `f[x]`
     pub fn apply<'p>(&self, at: &Expr, f: &Val, x: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {

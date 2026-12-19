@@ -1,7 +1,195 @@
-//! TLC constant processing and reuse of evaluated values
+//! TLC evaluation entry, application order and reuse of evaluated values
 
 use crate::Level;
+use crate::hir::{Expr, ExprKind, Lambda, LocalSlot, OpId, Ops};
 use crate::overrides::{JavaOverride, OverrideEffect};
+
+/// How TLC handles the conjuncts after the last assignment in Next
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AfterAssigned {
+    /// Test each remaining predicate once, short-circuiting alternatives
+    #[default]
+    Test,
+    /// Keep enumerating alternatives, as under `-nowarning` or in ENABLED
+    Walk,
+}
+
+/// The state being constructed by an action walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walk {
+    /// Assign unprimed variables
+    Init,
+    /// Assign primed variables
+    Next(AfterAssigned),
+}
+
+/// How Tool enters an expression, independent of its syntactic level
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Entry {
+    /// An initial predicate that can still assign variables
+    Init,
+    /// A successor predicate that can still assign variables
+    PartialNext,
+    /// A complete successor still enumerated under `-nowarning`
+    EnumerateNext,
+    /// An initial predicate after the last assignment
+    BoundInit,
+    /// A successor predicate after the last assignment
+    BoundNext,
+    /// A value, including an assignment's right side or a checked predicate
+    Value,
+}
+
+impl Walk {
+    /// Selects the continuation rule of Tool.getInitStates and Tool.getNextStates0
+    pub fn entry<T>(self, slots: &[T], assigned: impl Fn(&T) -> bool) -> Entry {
+        let complete = !slots.is_empty() && slots.iter().all(assigned);
+        match (self, complete) {
+            (Self::Init, false) => Entry::Init,
+            (Self::Init, true) => Entry::BoundInit,
+            (Self::Next(_), false) => Entry::PartialNext,
+            (Self::Next(AfterAssigned::Test), true) => Entry::BoundNext,
+            (Self::Next(AfterAssigned::Walk), true) => Entry::EnumerateNext,
+        }
+    }
+}
+
+impl Entry {
+    /// Whether the expression must return a value rather than extend a state
+    pub fn evaluates_value(self) -> bool {
+        matches!(self, Self::Value | Self::BoundInit | Self::BoundNext)
+    }
+
+    /// Tool.getInitStatesAppl alone omits KeepLazy on a function target
+    pub fn function_target(self) -> FunctionTarget {
+        match self {
+            Self::Init => FunctionTarget::Reduce,
+            Self::PartialNext
+            | Self::EnumerateNext
+            | Self::BoundInit
+            | Self::BoundNext
+            | Self::Value => FunctionTarget::KeepLazy,
+        }
+    }
+}
+
+/// The control TLC passes to the function operand, not to its key
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionTarget {
+    /// Build a nonrecursive function on reducible domains before the key
+    Reduce,
+    /// Enter only the selected body of an unbuilt function
+    KeepLazy,
+}
+
+/// Whether TLC can materialize a function before application
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Constructor {
+    /// A recursive function retains its parameter domains
+    Recursive,
+    /// All bounds are reducible sets
+    Reducible,
+    /// A bound prevents eager construction
+    Unreduced,
+}
+
+/// A resolved operator actual, retaining the lexical scope needed for capture
+#[derive(Clone, Copy, Debug)]
+pub enum OperatorSource<'p> {
+    /// A module definition
+    Global(OpId),
+    /// An anonymous operator in the caller's scope
+    Lambda(&'p Lambda),
+    /// An operator parameter or a local definition
+    Local(LocalSlot),
+}
+
+impl<'p> OperatorSource<'p> {
+    /// Resolve an operator argument before any value evaluation
+    pub fn of(a: &'p Expr) -> Option<Self> {
+        match &a.kind {
+            ExprKind::OpRef(id) => Some(Self::Global(*id)),
+            ExprKind::Lambda(l) => Some(Self::Lambda(l)),
+            ExprKind::Local(s) => Some(Self::Local(*s)),
+            ExprKind::CallLocal(s, args) if args.is_empty() => Some(Self::Local(*s)),
+            _ => None,
+        }
+    }
+}
+
+/// When an ordinary operator or LAMBDA evaluates a value argument
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defer {
+    /// Substitute on each use in the changing action state
+    EachUse,
+    /// Evaluate on first demand and keep the result in this frame
+    FirstUse,
+    /// Substitute a value read at most once
+    Once,
+}
+
+impl Defer {
+    /// Action arguments keep only values independent of the partial state
+    pub fn action(constant: bool) -> Self {
+        if constant {
+            Self::FirstUse
+        } else {
+            Self::EachUse
+        }
+    }
+
+    /// Value evaluation can omit storage for an argument read at most once
+    pub fn value(read_once: bool) -> Self {
+        if read_once {
+            Self::Once
+        } else {
+            Self::FirstUse
+        }
+    }
+}
+
+/// What Tool.evalImplOpArgKind hands a Java method in an operator position
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JavaOperator {
+    /// The operator or lambda, applied only when the method calls it
+    Callable,
+    /// Lookup replaced the definition by its numeral or string body
+    Literal,
+}
+
+impl JavaOperator {
+    /// Classifies the resolved definition, not the spelling of its use
+    pub fn of(literal_body: bool) -> Self {
+        if literal_body {
+            Self::Literal
+        } else {
+            Self::Callable
+        }
+    }
+}
+
+impl Expr {
+    /// The result of the lowered function helper after a successful domain check
+    pub fn function_result(&self) -> Option<&Expr> {
+        let ExprKind::Case(arms, None) = &self.kind else {
+            return None;
+        };
+        let [(_, result)] = arms.as_slice() else {
+            return None;
+        };
+        Some(result)
+    }
+}
+
+/// The source of a recursive application helper's domain
+impl Ops {
+    /// The function whose startup domain the helper must reuse, if any
+    pub fn saved_domain_owner(&self, helper: OpId) -> Option<OpId> {
+        self[helper]
+            .rec_dom_owner
+            .filter(|&id| self[id].startup.keeps_domain())
+    }
+}
 
 /// How SpecProcessor resolves a definition in the module's startup walk
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

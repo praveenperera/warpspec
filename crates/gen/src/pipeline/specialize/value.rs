@@ -13,7 +13,9 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use crate::pipeline::analysis::{Application, OperatorCall, Selection};
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId};
 use warpspec_value::canon::{CanonValue, CheckError, OpError, ops};
 
@@ -104,8 +106,30 @@ impl<'a> Spec<'a> {
                 return self.case(arms, other.as_deref(), env, st, e, d);
             }
             ExprKind::Local(slot) => return self.local(*slot, env, st, d),
-            ExprKind::Call(op, args) => return self.call(Callable::Global(*op), args, env, st, d),
-            ExprKind::CallLocal(slot, args) => return self.call_local(*slot, args, env, st, d),
+            ExprKind::Call(..)
+            | ExprKind::CallLocal(..)
+            | ExprKind::App(..)
+            | ExprKind::Builtin(..) => match self.applications.get(e.id(), Entry::Value)? {
+                Application::Kept(v) => CoreVal::Static((*v).clone()),
+                Application::Selected(selection) => {
+                    let (body, inner) = self.selected(e, selection, env, st)?;
+                    return self.unfold(|s| s.value_by(body, &inner, st, d));
+                }
+                Application::EagerFunction(f, args) => self.eager_function(f, args, env, st, id)?,
+                Application::SelectSeq(seq, operand, test) => {
+                    self.select_sequence(seq, *operand, test, env, st, id)?
+                }
+                Application::LazyOperator(OperatorCall::Global(op, args)) => {
+                    return self.call(Callable::Global(*op), args, env, st, d);
+                }
+                Application::LazyOperator(OperatorCall::Local(slot, args)) => {
+                    return self.call_local(*slot, args, env, st, d);
+                }
+                Application::EagerOperands(b, args) => self.builtin(*b, args, env, st, e)?,
+                Application::Walk | Application::Predicate | Application::Value => {
+                    return unsupported("call without a value application proof");
+                }
+            },
             // values
             ExprKind::Lit(Literal::Bool(b)) => self.bool(*b),
             ExprKind::Lit(Literal::Int(i)) => match i32::try_from(*i) {
@@ -140,7 +164,6 @@ impl<'a> Spec<'a> {
                     return unsupported("a primed expression outside an action");
                 }
             },
-            ExprKind::Builtin(b, args) => self.builtin(*b, args, env, st, e)?,
             ExprKind::And(xs) => self.junction(true, xs, env, st)?,
             ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
             ExprKind::Not(x) => {
@@ -204,7 +227,6 @@ impl<'a> Spec<'a> {
                 self.make_record(vs, id)?
             }
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e)?,
-            ExprKind::App(f, args) => self.apply_expr(f, args, env, st, e)?,
             ExprKind::Field(r, n) => {
                 let r = self.value(r, env, st)?;
                 let k = CoreVal::Static(self.string(*n)?);
@@ -375,9 +397,6 @@ impl<'a> Spec<'a> {
         let (params, body, outer): (&[u32], &'a Expr, Env<'a>) = match c {
             Callable::Global(id) => {
                 let op = &self.input.program.ops[*id];
-                if op.rec_fn || op.rec_dom_owner.is_some() {
-                    return unsupported(format!("the recursive function {}", op.name));
-                }
                 (&op.params, &op.body, None)
             }
             Callable::Lambda(l, lenv) => {
@@ -407,7 +426,7 @@ impl<'a> Spec<'a> {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
             }
-            if self.has_effects(a, env) {
+            if self.applications.demanded(a.id()) && self.has_effects(a, env) {
                 return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                     op: None,
                     why: "an argument with effects, which TLC evaluates at each use".into(),
@@ -420,61 +439,11 @@ impl<'a> Spec<'a> {
 
     /// The operator an argument of an operator parameter stands for
     fn callable(&mut self, a: &'a Expr, env: &Env<'a>) -> R<Callable<'a>> {
-        if let ExprKind::OpRef(id) = &a.kind {
-            return Ok(Callable::Global(*id));
-        }
-        if let ExprKind::Lambda(l) = &a.kind {
-            return Ok(Callable::Lambda(l, env.clone()));
-        }
-        let slot = match &a.kind {
-            ExprKind::Local(slot) | ExprKind::CallLocal(slot, _) => *slot,
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Label(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Call(..)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Case(..)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::Record(_)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Tuple(_)
-            | ExprKind::Product(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => {
-                return unsupported("an operator argument that is no operator");
-            }
+        let slot = match self.applications.operators.get(&a.id()) {
+            Some(OperatorSource::Global(id)) => return Ok(Callable::Global(*id)),
+            Some(OperatorSource::Lambda(l)) => return Ok(Callable::Lambda(l, env.clone())),
+            Some(OperatorSource::Local(s)) => *s,
+            None => return unsupported("operator argument without a resolution proof"),
         };
         match lookup(env, slot) {
             Some((Bound::Op(c), _)) => Ok(c),
@@ -494,18 +463,6 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<CoreVal> {
-        if let Callable::Global(id) = c
-            && args.is_empty()
-        {
-            match self.input.startup.memos.get(id.index()) {
-                // startup kept the definition's value, which TLC's lookup finds first
-                Some(Some(Ok(v))) => return self.demand(CoreVal::Static(v.clone()), d, None),
-                Some(Some(Err(err))) => {
-                    return Err(admission(self.input.program.ops[id].name.clone(), err));
-                }
-                Some(None) | None => {}
-            }
-        }
         let (body, fenv) = self.call_frame(&c, args, env)?;
         self.unfold(|s| s.value_by(body, &fenv, st, d))
     }
@@ -1092,24 +1049,101 @@ impl<'a> Spec<'a> {
         Ok(self.b.bind(CoreExpr::Binary(CoreBinOp::Apply, f, k), sort))
     }
 
-    /// `f[args]`: a function constructor TLC applies without building it, its domains, key
-    /// and body evaluated at the one argument; any other function evaluated, then applied
-    fn apply_expr(
+    /// The proven target is a built value, not a constructor whose body can assign
+    pub(super) fn eager_function(
         &mut self,
         f: &'a Expr,
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let id = Some(e.id());
-        if let Some((binds, body, fenv)) = self.lambda_of(f, env).map_err(Halt::Decline)? {
-            let benv = self.lambda_frames(binds, &fenv, args, env, st, id)?;
-            return self.value(body, &benv, st);
-        }
         let fv = self.value(f, env, st)?;
+        if !is_function(&sorts::of(&fv)) {
+            return unsupported("a function target without a proven function sort");
+        }
         let k = self.key(args, env, st, id)?;
         self.apply(fv, k, id)
+    }
+
+    /// The selected entry and its lexical frame, shared by value and action lowering
+    pub(super) fn selected(
+        &mut self,
+        e: &'a Expr,
+        plan: &Selection<'a>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<(&'a Expr, Env<'a>)> {
+        let id = Some(e.id());
+        match plan {
+            Selection::Constructor {
+                bind, key, body, ..
+            } => {
+                let inner = self.lambda_frames(
+                    std::slice::from_ref(*bind),
+                    env,
+                    std::slice::from_ref(*key),
+                    env,
+                    st,
+                    id,
+                )?;
+                Ok((body, inner))
+            }
+            Selection::SavedDomain {
+                domain, key, body, ..
+            } => {
+                let key = self.value(key, env, st)?;
+                let ok = self.contains(key.clone(), CoreVal::Static(domain.clone()), id)?;
+                self.check(
+                    ok,
+                    FaultCause::EvalError,
+                    "Attempted to apply a function to an argument not in its domain".into(),
+                    id,
+                )?;
+                Ok((body, push(&None, vec![Bound::Val(key)])))
+            }
+        }
+    }
+
+    /// SelectSeq returns its empty argument before checking the operator
+    fn select_sequence(
+        &mut self,
+        seq: &'a Expr,
+        operand: JavaOperator,
+        test: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let value = self.value(seq, env, st)?;
+        let CoreVal::Static(v) = &value else {
+            return unsupported("SelectSeq on a run-time sequence");
+        };
+        let Some(xs) = super::tuple_parts(v) else {
+            return unsupported("SelectSeq without a known sequence");
+        };
+        if xs.is_empty() {
+            return Ok(value);
+        }
+        if operand == JavaOperator::Literal {
+            return unsupported("SelectSeq with a literal instead of an operator");
+        }
+        let (body, outer) = match self.callable(test, env)? {
+            Callable::Global(id) => (&self.input.program.ops[id].body, None),
+            Callable::Lambda(l, outer) => (&l.body, outer),
+            Callable::Let(def, outer) => (&def.body, outer),
+        };
+        let mut kept = Vec::new();
+        for x in xs {
+            let inner = push(&outer, vec![Bound::Val(CoreVal::Static(x.clone()))]);
+            let ok = self.unfold(|s| s.truth(body, &inner, st, "a sequence predicate"))?;
+            match static_bool(&ok) {
+                Some(true) => kept.push(CoreVal::Static(x)),
+                Some(false) => {}
+                None => return unsupported("SelectSeq with a run-time predicate"),
+            }
+        }
+        self.make_seq(kept, id)
     }
 
     /// The argument `args` give a function: the one value, or the tuple of several

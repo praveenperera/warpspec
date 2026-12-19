@@ -8,7 +8,8 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use warpspec_sema::evaluation::DefinitionSlot;
+pub(crate) use warpspec_sema::evaluation::Defer;
+use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
 
@@ -688,18 +689,6 @@ pub(crate) enum LetFrom {
     Expression,
     /// Walked as part of Init or an action: TLC evaluates a definition again at each use
     Action,
-}
-
-/// When an operator's argument is evaluated
-#[derive(Clone, Copy)]
-pub(crate) enum Defer {
-    /// At each use, as an action's argument may read primed variables later conjuncts assign
-    EachUse,
-    /// At its first use, kept after
-    FirstUse,
-    /// Where the body reads it, which evaluating the body does at most once
-    /// ([`crate::compile::read_once`]), so a kept value would never be read again
-    Once,
 }
 
 /// An operator value
@@ -2968,10 +2957,9 @@ impl<'p> Machine<'p> {
         let ExprKind::Call(id, _) = &body.kind else {
             return None;
         };
-        let owner = self.prog.hir.ops[*id].rec_dom_owner?;
-        let op = &self.prog.hir.ops[owner];
+        let owner = self.prog.hir.ops.saved_domain_owner(*id)?;
         let cache = self.prog.cache(owner);
-        if !op.startup.keeps_domain() || cache.rec_dom.borrow().is_some() {
+        if cache.rec_dom.borrow().is_some() {
             return None;
         }
         self.early_domains.borrow_mut().push((owner, sets.to_vec()));
@@ -3173,11 +3161,9 @@ impl<'p> Machine<'p> {
             }
             return self.eval_lazy_mode(&op.body, &None, cx, body_mode);
         }
-        if let Some(owner_id) = op.rec_dom_owner {
-            let owner = &self.prog.hir.ops[owner_id];
-            if owner.startup.keeps_domain() {
-                return self.eval_rec_fn_app(op, owner_id, args, env, cx, Some(mode));
-            }
+        if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
+            let (body, inner) = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval_lazy_mode(body, &inner, cx, mode);
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -3191,7 +3177,7 @@ impl<'p> Machine<'p> {
             .zip(&op.params)
             .zip(&op.read_once)
             .map(|((a, &k), &once)| {
-                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                let defer = Defer::value(once);
                 self.arg_binding(a, k, env, cx, defer)
             })
             .collect::<R<Vec<_>>>()?;
@@ -3255,16 +3241,7 @@ impl<'p> Machine<'p> {
                         fv.describe()
                     )));
                 }
-                let k = if args.len() == 1 {
-                    self.eval(&args[0], env, cx)?
-                } else {
-                    Value::seq(
-                        args.iter()
-                            .map(|a| self.eval(a, env, cx))
-                            .collect::<R<Vec<_>>>()?,
-                        self.budget(),
-                    )?
-                };
+                let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
                     return self.lazy_fun_apply(id, &k).map(Callable::Val);
                 }
@@ -3277,16 +3254,7 @@ impl<'p> Machine<'p> {
                 env,
             } => (binds, sets, body, env),
         };
-        let key = if args.len() == 1 {
-            self.eval(&args[0], env, cx)?
-        } else {
-            Value::seq(
-                args.iter()
-                    .map(|a| self.eval(a, env, cx))
-                    .collect::<R<Vec<_>>>()?,
-                self.budget(),
-            )?
-        };
+        let key = self.function_key(args, env, cx)?;
         let _domain = self.early_domain(body, &sets);
         let domain_miss = |key: &Value| -> Fault {
             let mut ks = String::new();
@@ -3349,30 +3317,12 @@ impl<'p> Machine<'p> {
         a: &'p Expr,
         arity: u32,
         env: &Env<'p>,
-        cx: &Ctx,
+        _cx: &Ctx,
         defer: Defer,
     ) -> R<Binding<'p>> {
-        match &a.kind {
-            ExprKind::Lambda(l) => return Ok(Binding::Op(Closure::Lambda(l, env.clone()))),
-            ExprKind::OpRef(id) => return Ok(Binding::Op(Closure::Global(*id))),
-            ExprKind::Local(s) if arity > 0 => {
-                let (b, frame) = lookup(env, *s);
-                return match b {
-                    Binding::Op(c) => Ok(Binding::Op(c.clone())),
-                    Binding::Let(d, ..) => Ok(Binding::Op(Closure::Let(d, frame.clone()))),
-                    _ => Err(Fault::unsupported("a value passed for an operator")),
-                };
-            }
-            // an operator argument the compiler refused, with its reason
-            ExprKind::Unsupported(why) if arity > 0 => {
-                return Err(Fault::unsupported(why.to_string()));
-            }
-            _ => {}
-        }
         if arity > 0 {
-            return Err(Fault::unsupported("an expression passed for an operator"));
+            return self.closure_of(a, env).map(Binding::Op);
         }
-        let _ = cx;
         Ok(match (defer, &a.kind) {
             (Defer::EachUse | Defer::Once, _) => Binding::Thunk(a, env.clone()),
             // a literal or a variable reads the same value at each use as the one a kept
@@ -3480,14 +3430,9 @@ impl<'p> Machine<'p> {
             }
             return self.eval(&op.body, &None, cx);
         }
-        if let Some(owner_id) = op.rec_dom_owner {
-            let owner = &self.prog.hir.ops[owner_id];
-            if owner.startup.keeps_domain() {
-                return match self.eval_rec_fn_app(op, owner_id, args, env, cx, None)? {
-                    Callable::Val(v) => Ok(v),
-                    Callable::Lambda { .. } => unreachable!("non-lazy rec_fn_app returns Val"),
-                };
-            }
+        if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
+            let (body, inner) = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval(body, &inner, cx);
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -3501,7 +3446,7 @@ impl<'p> Machine<'p> {
             .zip(&op.params)
             .zip(&op.read_once)
             .map(|((a, &k), &once)| {
-                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                let defer = Defer::value(once);
                 self.arg_binding(a, k, env, cx, defer)
             })
             .collect::<R<Vec<_>>>()?;
@@ -3512,32 +3457,18 @@ impl<'p> Machine<'p> {
     /// Evaluates a constant recursive function's `f!app($arg)` helper by checking membership
     /// against `owner`'s cached domain (`owner.rec_dom`) rather than re-evaluating the domain
     /// expressions on every recursive step
-    fn eval_rec_fn_app(
+    pub(crate) fn saved_entry(
         &self,
         op: &'p OpDef,
         owner_id: OpId,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        lazy: Option<LazyMode>,
-    ) -> R<Callable<'p>> {
+    ) -> R<(&'p Expr, Env<'p>)> {
         let owner = &self.prog.hir.ops[owner_id];
-        let (ExprKind::Case(arms, None), ExprKind::FuncCons(binds, _)) =
-            (&op.body.kind, &owner.body.kind)
-        else {
-            return Err(Fault::unsupported(format!(
-                "unexpected recursive function body for {}",
-                op.name
-            )));
+        let (ExprKind::FuncCons(binds, _), [arg]) = (&owner.body.kind, args) else {
+            return Err(Fault::unsupported("unexpected saved function application"));
         };
-        if args.len() != 1 || arms.len() != 1 {
-            return Err(Fault::unsupported(format!(
-                "{} applied to {} arguments",
-                op.name,
-                args.len()
-            )));
-        }
-        let arg = self.eval(&args[0], env, cx)?;
         // only the lowered recursive call uses this activation's domain. A cfg
         // substitution that reads the function again constructs a fresh lambda
         let active = self
@@ -3551,12 +3482,9 @@ impl<'p> Machine<'p> {
             Some(sets) => sets,
             None => self.get_or_eval_rec_dom(owner_id, binds, cx)?,
         };
-        self.check_function_key(&arg, &sets)?;
-        let fenv = push(&None, vec![Binding::Val(arg)]);
-        match lazy {
-            Some(mode) => self.eval_lazy_mode(&arms[0].1, &fenv, cx, mode),
-            None => self.eval(&arms[0].1, &fenv, cx).map(Callable::Val),
-        }
+        let key = self.eval(arg, env, cx)?;
+        self.check_function_key(&key, &sets)?;
+        function_entry(&op.body, None, key, None)
     }
 
     fn check_function_key(&self, arg: &Value, sets: &[Value]) -> R<()> {
@@ -3575,9 +3503,9 @@ impl<'p> Machine<'p> {
             ok
         };
         if !in_dom {
-            return Err(Fault::eval(
-                "Attempted to evaluate a CASE with no conditions true",
-            ));
+            return Err(Fault::eval(format!(
+                "In applying a function, the argument {arg} is not in its domain"
+            )));
         }
         Ok(())
     }
@@ -4602,12 +4530,9 @@ fn function_entry<'p>(
     key: Value,
     activation: Option<Rc<Activation<'p>>>,
 ) -> R<(&'p Expr, Env<'p>)> {
-    let ExprKind::Case(arms, None) = &helper.kind else {
-        return Err(Fault::unsupported("unexpected function lowering"));
-    };
-    let [(_, result)] = arms.as_slice() else {
-        return Err(Fault::unsupported("unexpected function guard"));
-    };
+    let result = helper
+        .function_result()
+        .ok_or_else(|| Fault::unsupported("unexpected function guard"))?;
     let mut frame = Frame::new(vec![Binding::Val(key)], scope);
     frame.activation = activation;
     Ok((result, Some(Rc::new(frame))))
@@ -4620,50 +4545,76 @@ pub(crate) enum ActionApplication<'p> {
 }
 
 impl<'p> Machine<'p> {
-    /// The frames the body of the function constructor `binds` (in `fenv`) is evaluated in
-    /// at the argument `args` (in `env`), as TLC's `getFcnContext` binds them: an argument
-    /// outside the domain is an error
+    /// Function keys are eager, in order, unlike operator arguments
+    fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        match args {
+            [a] => self.eval(a, env, cx),
+            _ => Value::seq(
+                args.iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<_>>()?,
+                self.budget(),
+            ),
+        }
+    }
+
+    /// Tool.getInitStatesAppl builds reducible constructors before the key
+    /// while getNextStatesApplSwitch requests KeepLazy on the target alone
     pub(crate) fn action_application(
         &self,
-        (binds, body, fenv): (&'p [Bind], &'p Expr, Env<'p>),
-        init: bool,
+        f: &'p Expr,
+        control: FunctionTarget,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<ActionApplication<'p>> {
-        let sets = self.bind_sets(binds, &fenv, cx)?;
-        // getInitStates evaluates a reducible constructor before the key.
-        // getNextStates keeps it lazy so its body can assign primed variables
-        let recursive = matches!(
+        let _lazy = self.enter_lazy();
+        let target = match control {
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, LazyMode::KeepAll)?,
+            FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
+        };
+        let Callable::Lambda {
+            binds,
+            sets,
+            body,
+            env: fenv,
+        } = target
+        else {
+            if matches!(target, Callable::Val(Value::LazyFun(_))) {
+                return Err(Fault::unsupported(
+                    "an action through a stored unbuilt function",
+                ));
+            }
+            let Callable::Val(v) = self.apply_callable(target, args, env, cx, None)? else {
+                unreachable!("a built function returns a value")
+            };
+            return Ok(ActionApplication::Guard(v.as_bool()?));
+        };
+        let kind = if matches!(
             self.function_helper(body, &fenv, binds.len()),
             Some((_, _, true))
-        );
-        let built = if init && !recursive && sets.iter().all(value::is_reducible) {
-            Some(self.build_func_cons_eager(
+        ) {
+            Constructor::Recursive
+        } else if sets.iter().all(value::is_reducible) {
+            Constructor::Reducible
+        } else {
+            Constructor::Unreduced
+        };
+        if control == FunctionTarget::Reduce && kind == Constructor::Reducible {
+            let f = self.build_func_cons_eager(
                 binds,
                 &sets,
                 body,
                 &fenv,
                 cx,
                 FunctionBuild::Construct(self.effects.get()),
-            )?)
-        } else {
-            None
-        };
-        let arg = match args {
-            [a] => self.eval(a, env, cx)?,
-            _ => Value::seq(
-                args.iter()
-                    .map(|a| self.eval(a, env, cx))
-                    .collect::<R<_>>()?,
-                self.budget(),
-            )?,
-        };
-        if let Some(f) = built {
+            )?;
+            let arg = self.function_key(args, env, cx)?;
             return Ok(ActionApplication::Guard(
                 apply(&f, &arg, self.budget())?.as_bool()?,
             ));
         }
+        let arg = self.function_key(args, env, cx)?;
         let arg = self.argument_tuple(&arg, binds.len() > 1)?;
         let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {
             (1, k) => vec![k.clone()],

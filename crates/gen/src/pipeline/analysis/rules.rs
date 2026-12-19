@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use warpspec_sema::evaluation::{Entry, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
@@ -34,8 +35,10 @@ use super::callgraph::kept;
 use super::domain::{Lazy, Val};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
-    MEMBER_LIMIT, NormalizedMembers, R, SetOp, SetUnary, Summary, Target, gap, identity, too_large,
+    MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, gap, identity,
+    too_large,
 };
+use super::{Application, Applications, OperatorCall, OperatorSource, Selection, application};
 
 /// Calls nested in one another before the analysis stops following a recursion
 const CALL_DEPTH: usize = 200;
@@ -92,8 +95,7 @@ pub(crate) struct Rules<'p> {
     input: &'p CompilerInput<'p>,
     program: &'p ResolvedProgram,
     proofs: HashMap<ExprId, Summary>,
-    /// Each recursive function's kept domain, read once
-    domains: HashMap<OpId, Option<CanonValue>>,
+    applications: Applications<'p>,
     depth: usize,
     steps: u64,
 }
@@ -108,7 +110,7 @@ impl<'p> Rules<'p> {
             input,
             program: input.program,
             proofs: HashMap::new(),
-            domains: HashMap::new(),
+            applications: Applications::default(),
             depth: 0,
             steps: 0,
         }
@@ -120,8 +122,23 @@ impl<'p> Rules<'p> {
     }
 
     /// What every evaluated expression was proven to do
-    pub fn into_proofs(self) -> HashMap<ExprId, Summary> {
-        self.proofs
+    pub fn into_proofs(self) -> (HashMap<ExprId, Summary>, Applications<'p>) {
+        (self.proofs, self.applications)
+    }
+
+    fn plan(&mut self, e: &'p Expr, entry: Entry) -> R<Application<'p>> {
+        let slot = self.applications.sites.entry((e.id(), entry));
+        Ok(match slot {
+            std::collections::hash_map::Entry::Occupied(p) => p.get().clone(),
+            std::collections::hash_map::Entry::Vacant(p) => p
+                .insert(application(
+                    self.input,
+                    &mut self.applications.domains,
+                    e,
+                    entry,
+                )?)
+                .clone(),
+        })
     }
 
     fn record(&mut self, e: &Expr, s: Summary) {
@@ -163,7 +180,12 @@ impl<'p> Rules<'p> {
     pub fn eval(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         self.tick(e)?;
         let (cx, before) = cx.split();
-        let f = self.value(e, cx)?;
+        let f = if let ExprKind::Builtin(BuiltinId::SelectSeq, args) = &e.kind {
+            self.select_seq(e, args, cx)?
+        } else {
+            let plan = self.plan(e, Entry::Value)?;
+            self.value(e, cx, plan)?
+        };
         Self::bounded(e, &f)?;
         self.record(e, f.summary());
         Ok(f.after(before))
@@ -173,7 +195,28 @@ impl<'p> Rules<'p> {
     pub fn act(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, ()>> {
         self.tick(e)?;
         let (cx, before) = cx.split();
-        let f = self.action(e, cx)?;
+        let entry = cx.entry(self.input.config.after_assigned);
+        let plan = self.plan(e, entry)?;
+        let f = match plan {
+            Application::Predicate | Application::Kept(_) => self.test(e, cx)?,
+            Application::Selected(selection) => self.selected(e, selection, cx, Self::act)?,
+            Application::EagerFunction(..) => {
+                let f = self.value(e, cx, plan)?;
+                f.bind(|v, c| Ok(self.kit.as_bool(e, &v, c)))?
+                    .bind(|t, c| Ok(self.kit.guard(t, c)))?
+            }
+            Application::Walk => self.action(e, cx)?,
+            Application::LazyOperator(OperatorCall::Global(id, args)) => {
+                let binds = self.bind_args(e, &self.program.ops[id].params, args, &cx)?;
+                self.apply_action(e, Closure::Global(id), binds, cx)?
+            }
+            Application::LazyOperator(OperatorCall::Local(slot, args)) => {
+                self.call_local_action(e, slot, args, cx)?
+            }
+            Application::Value | Application::EagerOperands(..) | Application::SelectSeq(..) => {
+                return gap(e, "value in an action walk");
+            }
+        };
         Self::bounded(e, &f)?;
         self.record(e, f.summary());
         Ok(f.after(before))
@@ -223,7 +266,50 @@ impl<'p> Rules<'p> {
 
     // ---- value mode ----
 
-    fn value(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    fn value(&mut self, e: &'p Expr, cx: Cx<'p>, plan: Application<'p>) -> R<Flow<'p, Val>> {
+        match plan {
+            Application::Kept(v) => return Ok(self.kit.startup(v, cx)),
+            Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
+            Application::LazyOperator(OperatorCall::Global(id, args)) => {
+                return self.call(e, id, args, cx);
+            }
+            Application::LazyOperator(OperatorCall::Local(slot, args)) => {
+                return self.call_local(e, slot, args, cx);
+            }
+            Application::EagerOperands(b, args) => return self.builtin(e, b, args, cx),
+            Application::Value => {}
+            Application::EagerFunction(f, args) => {
+                if let ExprKind::Local(_) = &f.kind {
+                    let (target, _) = self.alias(e, f, cx.env.clone())?;
+                    if !matches!(
+                        target.kind,
+                        ExprKind::Tuple(_)
+                            | ExprKind::Record(_)
+                            | ExprKind::Local(_)
+                            | ExprKind::Var(_)
+                            | ExprKind::Primed(_)
+                            | ExprKind::Const(_)
+                    ) {
+                        return gap(e, "a local function whose construction is not proven eager");
+                    }
+                }
+                let ff = self.eval(f, cx)?;
+                return ff.bind(|fv, c| {
+                    self.kit.built_function(e, &fv)?;
+                    let ks = self.each(args, c)?;
+                    ks.bind(|ks, c| match <[Val; 1]>::try_from(ks) {
+                        Ok([k]) => self.kit.apply(e, &fv, &k, c),
+                        Err(ks) => {
+                            let key = self.kit.tuple(e, ks, c)?;
+                            key.bind(|k, c| self.kit.apply(e, &fv, &k, c))
+                        }
+                    })
+                });
+            }
+            Application::Walk | Application::Predicate | Application::SelectSeq(..) => {
+                return gap(e, "invalid value entry");
+            }
+        }
         let program = self.program;
         match &e.kind {
             ExprKind::Lit(Literal::Int(i)) => self.kit.int_lit(e, *i, cx),
@@ -244,12 +330,12 @@ impl<'p> Rules<'p> {
                 Ok(self.eval(x, next)?.unprime(&cx))
             }
             ExprKind::Fresh(_) => gap(e, "a variable an ENABLED primes apart"),
-            ExprKind::Call(id, args) => self.call(e, *id, args, cx),
-            ExprKind::CallLocal(s, args) => self.call_local(e, *s, args, cx),
+            ExprKind::Call(..) | ExprKind::CallLocal(..) | ExprKind::Builtin(..) => {
+                gap(e, "missing call proof")
+            }
             ExprKind::Lambda(_) | ExprKind::OpRef(_) => {
                 gap(e, "an operator where a value is needed")
             }
-            ExprKind::Builtin(b, args) => self.builtin(e, *b, args, cx),
             ExprKind::And(xs) => self.junction(xs, true, cx),
             ExprKind::Or(xs) => self.junction(xs, false, cx),
             ExprKind::Not(x) => {
@@ -332,25 +418,7 @@ impl<'p> Rules<'p> {
                 }
                 Ok(flow)
             }
-            ExprKind::App(f, args) => {
-                if let ExprKind::Call(id, none) = &f.kind
-                    && none.is_empty()
-                    && program.ops[*id].rec_fn
-                {
-                    return self.rec_fn_app(e, f, *id, args, cx);
-                }
-                let ff = self.eval(f, cx)?;
-                ff.bind(|fv, c| {
-                    let ks = self.each(args, c)?;
-                    ks.bind(|ks, c| match <[Val; 1]>::try_from(ks) {
-                        Ok([k]) => self.kit.apply(e, &fv, &k, c),
-                        Err(ks) => {
-                            let key = self.kit.tuple(e, ks, c)?;
-                            key.bind(|k, c| self.kit.apply(e, &fv, &k, c))
-                        }
-                    })
-                })
-            }
+            ExprKind::App(..) => gap(e, "function without a call proof"),
             ExprKind::Field(r, n) => {
                 let f = self.eval(r, cx)?;
                 f.bind(|v, c| self.kit.field(e, &v, program.names.text(*n), c))
@@ -495,215 +563,76 @@ impl<'p> Rules<'p> {
     /// `id(args)` for a global operator
     fn call(&mut self, at: &'p Expr, id: OpId, args: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Val>> {
         let op = &self.program.ops[id];
-        if args.is_empty()
-            && let Some(Some(m)) = self.input.startup.memos.get(id.index())
-        {
-            return match m {
-                Ok(v) => Ok(self.kit.startup(v, cx)),
-                Err(_) => gap(at, "a definition startup did not admit"),
-            };
-        }
-        if op.rec_fn {
-            return gap(at, "a recursive function used as a whole value");
-        }
-        if let Some(owner) = op.rec_dom_owner
-            && self.program.ops[owner].startup.keeps_domain()
-        {
-            return self.rec_app(at, id, owner, args, cx);
-        }
         let binds = self.bind_args(at, &op.params, args, &cx)?;
         self.apply_value(at, Closure::Global(id), binds, cx)
     }
 
-    /// `f[x]` of a recursive function TLC keeps the domain of: the argument tested against
-    /// the kept domain, then the body in a frame of the argument
-    fn rec_app(
+    /// A function's key is a value even when the selected body is an action
+    fn selected<T>(
         &mut self,
         at: &'p Expr,
-        id: OpId,
-        owner: OpId,
-        args: &'p [Expr],
+        plan: Selection<'p>,
         cx: Cx<'p>,
-    ) -> R<Flow<'p, Val>> {
-        let body = match &self.program.ops[id].body.kind {
-            ExprKind::Case(arms, None) => match arms.as_slice() {
-                [(_, body)] => body,
-                _ => return gap(at, "a recursive function application of another form"),
-            },
-            ExprKind::Case(_, Some(_))
-            | ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Local(_)
-            | ExprKind::Label(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Call(..)
-            | ExprKind::CallLocal(..)
-            | ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::Record(_)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Tuple(_)
-            | ExprKind::Product(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => {
-                return gap(at, "a recursive function application of another form");
+        run: fn(&mut Self, &'p Expr, Cx<'p>) -> R<Flow<'p, T>>,
+    ) -> R<Flow<'p, T>> {
+        let (domains, arg, body, base, root) = match plan {
+            Selection::Constructor {
+                target,
+                key,
+                bind,
+                body,
+            } => {
+                let base = cx.env.clone();
+                let domains = self.eval(&bind.set, cx)?;
+                self.record(target, domains.summary());
+                (domains, key, body, base, None)
+            }
+            Selection::SavedDomain {
+                key,
+                domain,
+                body,
+                root,
+                ..
+            } => {
+                if let ExprKind::App(f, _) = &at.kind {
+                    self.record(f, Summary::default());
+                }
+                (
+                    self.kit.startup(&domain, cx),
+                    key,
+                    body,
+                    Env::default(),
+                    Some(root),
+                )
             }
         };
-        let root = &self.program.ops[id].body;
-        self.kept_apply(at, owner, args, body, Some(root), cx)
-    }
-
-    /// `f[x]` of the recursive function `id` itself, which TLC holds as a lazy function over
-    /// its kept domain and applies one entry at a time
-    fn rec_fn_app(
-        &mut self,
-        at: &'p Expr,
-        f: &'p Expr,
-        id: OpId,
-        args: &'p [Expr],
-        cx: Cx<'p>,
-    ) -> R<Flow<'p, Val>> {
-        let op = &self.program.ops[id];
-        if !op.startup.keeps_domain() {
-            return gap(at, "a recursive function whose domain TLC does not keep");
-        }
-        let body = match &op.body.kind {
-            ExprKind::FuncCons(binds, body) => match binds.as_slice() {
-                [b] if b.n == 1 && !b.tuple => &**body,
-                _ => return gap(at, "a recursive function of several bounds"),
-            },
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Local(_)
-            | ExprKind::Label(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Call(..)
-            | ExprKind::CallLocal(..)
-            | ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Case(..)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::Record(_)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Tuple(_)
-            | ExprKind::Product(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => {
-                return gap(at, "a recursive function of another form");
+        domains.bind(|dom, c| {
+            if !matches!(&dom, Val::Set { .. })
+                && !matches!(&dom, Val::Canon(v) if matches!(v.node(), Node::Set(_)))
+            {
+                return gap(at, "an application without a finite set domain");
             }
-        };
-        // building the lazy function evaluates nothing past the kept domain; applying it
-        // evaluates the definition's body, so the application is the definition's proof
-        self.record(f, Summary::default());
-        self.kept_apply(at, id, args, body, Some(&op.body), cx)
-    }
-
-    /// `body` in a frame of the one argument, where the argument lies in the domain TLC kept
-    /// for `owner`, and TLC's error where it does not; the test and the body are `root`'s
-    /// proof, the helper's own body, where the call goes through one
-    fn kept_apply(
-        &mut self,
-        at: &'p Expr,
-        owner: OpId,
-        args: &'p [Expr],
-        body: &'p Expr,
-        root: Option<&'p Expr>,
-        cx: Cx<'p>,
-    ) -> R<Flow<'p, Val>> {
-        let [arg] = args else {
-            return gap(at, "a recursive function applied to several arguments");
-        };
-        let input = self.input;
-        let kept = self
-            .domains
-            .entry(owner)
-            .or_insert_with(|| kept_domain(input, owner))
-            .clone();
-        let Some(dom) = kept.map(Val::Canon) else {
-            return gap(at, "a recursive function without one domain TLC keeps");
-        };
-        let fa = self.eval(arg, cx)?;
-        fa.bind(|a, c| {
-            let (c, before) = c.split();
-            let inside = self.kit.member(at, &a, &dom, c)?;
-            let f = inside.bind(|t, c| {
-                let tb = self.kit.as_bool(at, &t, c);
-                tb.bind(|t, c| match t.holds() {
-                    false => Ok(self.kit.case_exhausted(at, &c)),
-                    true => {
+            self.eval(arg, c)?.bind(|a, c| {
+                let (c, before) = c.split();
+                let inside = self.kit.member(at, &a, &dom, c)?;
+                let f = inside.bind(|t, c| {
+                    self.kit.as_bool(at, &t, c).bind(|t, c| {
+                        if !t.holds() {
+                            return Ok(self.kit.case_exhausted(at, &c));
+                        }
                         self.enter(at)?;
                         let caller = c.env.clone();
-                        let env = Env::default().push(vec![Binding::Val(a.clone())]);
-                        let f = self.eval(body, c.with_env(env))?;
+                        let env = base.push(vec![Binding::Val(a.clone())]);
+                        let f = run(self, body, c.with_env(env))?;
                         self.leave();
                         Ok(f.rescope(&caller))
-                    }
-                })
-            })?;
-            if let Some(root) = root {
-                self.record(root, f.summary());
-            }
-            Ok(f.after(before))
+                    })
+                })?;
+                if let Some(root) = root {
+                    self.record(root, f.summary());
+                }
+                Ok(f.after(before))
+            })
         })
     }
 
@@ -737,20 +666,12 @@ impl<'p> Rules<'p> {
         }
     }
 
-    /// An operator handed to a parameter, proven to be applied as a definition with `n`
-    /// arguments
+    /// Ordinary operator substitution does not perform Java's literal conversion
     fn applied(&self, at: &Expr, c: Closure<'p>, n: usize) -> R<Closure<'p>> {
-        match n {
-            0 => Ok(self.kit.callable::<0>(at, c)?.closure().clone()),
-            1 => Ok(self.kit.callable::<1>(at, c)?.closure().clone()),
-            2 => Ok(self.kit.callable::<2>(at, c)?.closure().clone()),
-            3 => Ok(self.kit.callable::<3>(at, c)?.closure().clone()),
-            4 => Ok(self.kit.callable::<4>(at, c)?.closure().clone()),
-            _ => gap(
-                at,
-                "an operator parameter applied to more than four arguments",
-            ),
+        if self.params_of(&c).len() != n {
+            return gap(at, "an operator parameter applied at the wrong arity");
         }
+        Ok(c)
     }
 
     fn params_of(&self, c: &Closure<'p>) -> Vec<u32> {
@@ -764,7 +685,7 @@ impl<'p> Rules<'p> {
     /// The bindings of `args` for parameters of arities `params`: a value argument evaluated
     /// where it is used, an operator argument as the operator it names
     fn bind_args(
-        &self,
+        &mut self,
         at: &Expr,
         params: &[u32],
         args: &'p [Expr],
@@ -787,61 +708,15 @@ impl<'p> Rules<'p> {
     }
 
     /// The operator an argument for an operator parameter names
-    fn operator(&self, a: &'p Expr, cx: &Cx<'p>) -> R<Closure<'p>> {
-        let slot = match &a.kind {
-            ExprKind::Lambda(l) => return Ok(Closure::Lambda(l, cx.env.clone())),
-            ExprKind::OpRef(id) => return Ok(Closure::Global(*id)),
-            ExprKind::Local(s) => *s,
-            ExprKind::CallLocal(s, args) if args.is_empty() => *s,
-            ExprKind::CallLocal(..)
-            | ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Label(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Call(..)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Case(..)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::Record(_)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Tuple(_)
-            | ExprKind::Product(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => {
-                return gap(
-                    a,
-                    "an operator argument of a form the analysis does not follow",
-                );
-            }
+    fn operator(&mut self, a: &'p Expr, cx: &Cx<'p>) -> R<Closure<'p>> {
+        let Some(source) = OperatorSource::of(a) else {
+            return gap(a, "an argument without an operator binding");
+        };
+        self.applications.operators.insert(a.id(), source);
+        let slot = match source {
+            OperatorSource::Global(id) => return Ok(Closure::Global(id)),
+            OperatorSource::Lambda(l) => return Ok(Closure::Lambda(l, cx.env.clone())),
+            OperatorSource::Local(s) => s,
         };
         match cx.env.lookup(slot) {
             Some((Binding::Op(c), _)) => Ok(c),
@@ -1243,7 +1118,7 @@ impl<'p> Rules<'p> {
             BuiltinId::Head => Prim::Head,
             BuiltinId::Tail => Prim::Tail,
             BuiltinId::SubSeq => Prim::SubSeq,
-            BuiltinId::SelectSeq => return self.select_seq(at, args, cx),
+            BuiltinId::SelectSeq => return gap(at, "SelectSeq without an operand proof"),
             BuiltinId::IsFiniteSet => Prim::IsFinite,
             BuiltinId::Cardinality => Prim::Cardinality,
             BuiltinId::Print => Prim::Print,
@@ -1432,8 +1307,22 @@ impl<'p> Rules<'p> {
         let [s, test] = args else {
             return gap(at, "SelectSeq of another number of operands");
         };
+        let source = test;
         let op = self.operator(test, &cx)?;
         let test = self.kit.operand::<1>(at, op)?;
+        let kind = match test {
+            Operand::Applicable(_) => JavaOperator::Callable,
+            Operand::Literal => JavaOperator::Literal,
+        };
+        let key = (at.id(), Entry::Value);
+        if let Some(Application::SelectSeq(_, previous, _)) = self
+            .applications
+            .sites
+            .insert(key, Application::SelectSeq(s, kind, source))
+            && previous != kind
+        {
+            return gap(at, "a Java operand with conflicting call contexts");
+        }
         let fs = self.eval(s, cx)?;
         fs.bind(|sv, c| {
             let seq = self.kit.as_seq(at, &sv, c)?;
@@ -1481,15 +1370,7 @@ impl<'p> Rules<'p> {
         match &e.kind {
             ExprKind::Label(x) => self.act(x, cx),
             ExprKind::Local(s) => self.local_action(e, *s, cx),
-            ExprKind::Call(id, args) => {
-                let op = &self.program.ops[*id];
-                if kept(self.input, *id) || op.rec_fn || op.rec_dom_owner.is_some() {
-                    return self.test(e, cx);
-                }
-                let binds = self.bind_args(e, &op.params, args, &cx)?;
-                self.apply_action(e, Closure::Global(*id), binds, cx)
-            }
-            ExprKind::CallLocal(s, args) => self.call_local_action(e, *s, args, cx),
+            ExprKind::Call(..) | ExprKind::CallLocal(..) => gap(e, "operator without a call proof"),
             ExprKind::And(xs) => {
                 let mut f = self.kit.pass(cx);
                 for x in xs {
@@ -1594,7 +1475,7 @@ impl<'p> Rules<'p> {
             | ExprKind::App(..)
             | ExprKind::Field(..)
             | ExprKind::Tuple(_)
-            | ExprKind::Product(_) => self.test(e, cx),
+            | ExprKind::Product(_) => gap(e, "a predicate without a value entry"),
         }
     }
 
@@ -2009,7 +1890,6 @@ impl<'p> Rules<'p> {
     }
 }
 
-/// The frame of a LET's definitions
 /// The one domain TLC keeps for the recursive function `owner`: the set startup kept, or,
 /// where startup never applied the function, the set its constant bound evaluates to with no
 /// error, pruned path or effect, as TLC's constant processing would keep it
@@ -2102,6 +1982,7 @@ pub(crate) fn kept_domain<'p>(input: &'p CompilerInput<'p>, owner: OpId) -> Opti
     }
 }
 
+/// The frame of a LET's definitions
 fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>) -> Env<'p> {
     env.push(
         (0..g.defs.len())

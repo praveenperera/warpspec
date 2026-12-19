@@ -78,6 +78,8 @@ pub struct StartupOutput {
 /// The checker options the run was loaded with, as TLC's command line gives them
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckerOptions {
+    /// How Next enters predicates after every variable is assigned
+    pub after_assigned: crate::evaluation::AfterAssigned,
     /// TLC's `-workers`
     pub workers: u32,
     /// TLC's `-fp`, none where the run picks the polynomial

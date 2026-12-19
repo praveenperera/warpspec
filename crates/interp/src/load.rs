@@ -581,18 +581,7 @@ impl Default for Options {
     }
 }
 
-/// What TLC's successor walk does with the conjuncts left once every variable is assigned,
-/// which its `-nowarning` flag decides (Tool.java `getNextStates0`, `TLCGlobals.warn`)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AfterAssigned {
-    /// Evaluates each as a Boolean, as TLC does by default: a disjunction or `\E` there
-    /// yields one successor, and a disjunct after one that holds is never evaluated
-    #[default]
-    Test,
-    /// Keeps walking them as an action, as TLC does under `-nowarning`: each disjunct that
-    /// holds yields a successor of its own
-    Walk,
-}
+pub use warpspec_sema::evaluation::AfterAssigned;
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
