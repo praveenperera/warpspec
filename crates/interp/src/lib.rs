@@ -66,7 +66,7 @@ use std::path::Path;
 
 use config::AdmittedStack;
 use warpspec_abi::effect_gate::StartupOutcome as StartupStatus;
-use warpspec_abi::{EffectGate, ReuseBlockedReason, SpeculativeReuseProof, can_reuse_speculative};
+use warpspec_abi::{ProbeLedger, ReuseBlockedReason, SpeculativeReuseProof, can_reuse_speculative};
 
 pub use capability::ProcessGrant;
 pub use capability::{
@@ -157,6 +157,9 @@ impl ReplayInputs {
 pub enum ProbeFailure {
     /// An operation the authoritative run must perform was refused
     Reuse(ReuseBlockedReason),
+    /// Its caller gave it up through [`Limits::cancel`]: before startup, between startup and
+    /// the search, or during either
+    Cancelled,
     /// Evaluation stopped for another reason
     Stopped(Stop),
 }
@@ -170,32 +173,43 @@ pub enum ProbeAnswer {
     Finished(Box<FinalReport>),
 }
 
-/// Run an effect-free check for `gate`. A denied operation disqualifies even a completed
-/// report. A stopped or cancelled evaluation never receives a proof
+/// Run an effect-free check whose refusals go to `ledger`, which names the check's gate and
+/// the kind of speculative run. A denied operation disqualifies even a completed report. A
+/// stopped or cancelled evaluation never receives a proof
 pub fn probe(
-    gate: &EffectGate,
+    ledger: ProbeLedger,
     spec: &Path,
     cfg: &Path,
     config: RunConfig<NoEffects>,
 ) -> Result<(SpeculativeReuseProof, ProbeAnswer), ProbeFailure> {
-    let probe = capability::Probe::new(gate);
+    let cancel = config.limits.cancel.clone();
+    let cancelled = || cancel.as_ref().is_some_and(Cancel::cancelled);
+    if cancelled() {
+        return Err(ProbeFailure::Cancelled);
+    }
+    let probe = capability::Probe::new(ledger);
     let config = RunConfig {
         grant: probe.clone(),
         options: config.options,
         limits: config.limits,
     };
     let result = startup(spec, cfg, config, |outcome| match outcome {
-        StartupOutcome::Settled(report) => Ok(ProbeAnswer::Settled(report)),
+        StartupOutcome::Settled(report) => Ok(Some(ProbeAnswer::Settled(report))),
+        // a probe given up during startup starts no search
+        StartupOutcome::Ready(_) if cancelled() => Ok(None),
         StartupOutcome::Ready(ready) => {
             let (run, exit) = ready.search()?;
-            Ok(ProbeAnswer::Finished(Box::new(run.finish(exit)?)))
+            Ok(Some(ProbeAnswer::Finished(Box::new(run.finish(exit)?))))
         }
     });
     let ledger = probe.into_ledger();
-    let answer = result.map_err(|stop| match ledger.refusal() {
-        Some(reason) => ProbeFailure::Reuse(reason),
-        None => ProbeFailure::Stopped(stop),
-    })?;
+    let answer = match (result, ledger.refusal()) {
+        (Ok(Some(answer)), _) => answer,
+        (_, Some(reason)) => return Err(ProbeFailure::Reuse(reason)),
+        (Ok(None), None) => return Err(ProbeFailure::Cancelled),
+        (Err(_), None) if cancelled() => return Err(ProbeFailure::Cancelled),
+        (Err(stop), None) => return Err(ProbeFailure::Stopped(stop)),
+    };
     let status = match answer {
         ProbeAnswer::Settled(_) => StartupStatus::Failed,
         ProbeAnswer::Finished(_) => StartupStatus::Evaluated,
@@ -313,4 +327,136 @@ pub fn conform<C: RunGrant + Send>(
         },
         ConformStop::Stop,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use warpspec_abi::DeniedEffect;
+    use warpspec_abi::effect_gate::{AfterSearch, EffectGate, SpeculativeRun};
+
+    use super::*;
+
+    /// The module `M` with `body` after its one variable `x`, in a directory of its own
+    struct Spec(PathBuf);
+
+    impl Spec {
+        fn new(test: &str, body: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "warpspec_interp_probe_{}_{test}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("M.tla"),
+                format!("---- MODULE M ----\nEXTENDS TLC, Naturals\nVARIABLE x\n{body}\n====\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("M.cfg"), "INIT Init NEXT Next").unwrap();
+            Self(dir)
+        }
+
+        /// The probe's result once `cancel` is set `after` it starts, and how long it ran
+        fn probe(
+            &self,
+            workers: u32,
+            after: Option<Duration>,
+        ) -> (
+            Result<(SpeculativeReuseProof, ProbeAnswer), ProbeFailure>,
+            Duration,
+        ) {
+            let gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+            let cancel = Cancel::default();
+            let config = RunConfig {
+                grant: NoEffects,
+                options: Options {
+                    workers,
+                    ..Options::default()
+                },
+                limits: Limits {
+                    cancel: Some(cancel.clone()),
+                    ..Limits::default()
+                },
+            };
+            match after {
+                None => cancel.cancel(),
+                Some(after) => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(after);
+                        cancel.cancel();
+                    });
+                }
+            }
+            let started = Instant::now();
+            let ledger = gate.probe_ledger(SpeculativeRun::Tier0);
+            let result = probe(ledger, &self.0.join("M.tla"), &self.0.join("M.cfg"), config);
+            (result, started.elapsed())
+        }
+    }
+
+    impl Drop for Spec {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A search with no end whose levels pass the size at which workers take them
+    const ENDLESS: &str = "Init == x = 0\nNext == \\E i \\in 1..64 : x' = x + i";
+
+    #[test]
+    fn a_probe_given_up_before_it_starts_loads_nothing() {
+        let spec = Spec::new("before", ENDLESS);
+        let gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let config = RunConfig {
+            grant: NoEffects,
+            options: Options::default(),
+            limits: Limits {
+                cancel: Some(cancel),
+                ..Limits::default()
+            },
+        };
+        // a missing module would stop a probe that loaded it
+        let missing = spec.0.join("Missing.tla");
+        let ledger = gate.probe_ledger(SpeculativeRun::Tier0);
+        let result = probe(ledger, &missing, &spec.0.join("M.cfg"), config);
+        assert!(matches!(result, Err(ProbeFailure::Cancelled)));
+        assert!(matches!(
+            spec.probe(1, None).0,
+            Err(ProbeFailure::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn a_probe_given_up_during_its_search_stops_with_no_answer() {
+        let spec = Spec::new("during", ENDLESS);
+        for workers in [1, 4] {
+            let (result, took) = spec.probe(workers, Some(Duration::from_millis(200)));
+            assert!(
+                matches!(result, Err(ProbeFailure::Cancelled)),
+                "{workers} workers: {:?}",
+                result.err()
+            );
+            assert!(
+                took < Duration::from_secs(30),
+                "{workers} workers: {took:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_effect_outranks_being_given_up() {
+        let spec = Spec::new("refused", &format!("ASSUME PrintT(\"start\")\n{ENDLESS}"));
+        let (result, _) = spec.probe(1, Some(Duration::from_millis(200)));
+        assert_eq!(
+            result.err(),
+            Some(ProbeFailure::Reuse(ReuseBlockedReason::Denied(
+                DeniedEffect::Print
+            )))
+        );
+    }
 }

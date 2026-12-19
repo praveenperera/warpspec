@@ -6,7 +6,7 @@ pub mod runtime;
 use runtime::Probe;
 use std::fs;
 use tempfile::TempDir;
-use warpspec_abi::effect_gate::{LiveOwner, Observation};
+use warpspec_abi::effect_gate::{LiveOwner, Observation, SpeculativeRun};
 use warpspec_abi::{
     AfterSearch, DeniedEffect, EffectGate, EffectGateError, LiveExecutionPhase, ReuseBlockedReason,
     StartupPhase,
@@ -25,7 +25,7 @@ fn run(gate: &EffectGate, dir: &TempDir, body: &str) -> Result<Probe, ProbeFailu
     .unwrap();
     fs::write(&cfg, "INIT Init NEXT Next").unwrap();
     Probe::run(
-        gate,
+        gate.probe_ledger(SpeculativeRun::Tier0),
         &spec,
         &cfg,
         RunConfig {
@@ -127,6 +127,9 @@ Next == x' = x"#,
     assert_eq!(gate.startup(), StartupPhase::Pending);
 }
 
+/// A cold default check, given a head start long enough that tier 0's probe settles first:
+/// the probe answers a spec with no effects, and a spec that prints refuses the probe, so the
+/// check that runs instead prints each line once
 #[test]
 fn the_selected_check_prints_startup_and_search_once() {
     use serde_json::{Value, json};
@@ -134,14 +137,7 @@ fn the_selected_check_prints_startup_and_search_once() {
 
     let dir = tempfile::tempdir().unwrap();
     let gate = EffectGate::new(AfterSearch::Nothing).unwrap();
-    let body = r#"ASSUME PrintT("start") /\ TLCSet(1, 7)
-Init == x = TLCGet(1)
-Next == x' = x /\ PrintT(x)"#;
-    assert_eq!(
-        run(&gate, &dir, body).unwrap_err(),
-        ProbeFailure::Reuse(ReuseBlockedReason::Denied(DeniedEffect::Print))
-    );
-    for backend in ["auto", "interp"] {
+    let check = |backend: &str| -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
             .args([
@@ -150,16 +146,45 @@ Next == x' = x /\ PrintT(x)"#;
                 "--cpu",
                 "--cpu-backend",
                 backend,
+                "--no-cache",
                 "--json",
             ])
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env("WARPSPEC_TIER0_MAX_MS", "600000")
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["exit_code"], 0);
+        assert!(report["trace"].is_null());
+        report
+    };
+
+    let quiet = "Init == x = 0\nNext == x' = (x + 1) % 2";
+    assert!(run(&gate, &dir, quiet).is_ok());
+    for backend in ["auto", "interp"] {
+        let report = check(backend);
+        assert_eq!(report["cpu_backend"], "interp", "{backend}: {report}");
+        assert_eq!(report["stats"]["generated"], 3);
+        assert_eq!(report["stats"]["distinct"], 2);
+        assert_eq!(report["prints"], json!([]));
+    }
+    assert_eq!(check("jit")["cpu_backend"], "jit");
+
+    let body = r#"ASSUME PrintT("start") /\ TLCSet(1, 7)
+Init == x = TLCGet(1)
+Next == x' = x /\ PrintT(x)"#;
+    assert_eq!(
+        run(&gate, &dir, body).unwrap_err(),
+        ProbeFailure::Reuse(ReuseBlockedReason::Denied(DeniedEffect::Print))
+    );
+    for backend in ["auto", "interp"] {
+        let report = check(backend);
         assert_eq!(report["stats"]["generated"], 2);
         assert_eq!(report["stats"]["distinct"], 1);
         assert_eq!(report["prints"], json!(["\"start\"", "7"]));
-        assert!(report["trace"].is_null());
     }
 }

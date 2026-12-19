@@ -99,7 +99,8 @@ pub enum Run {
     JitSpill,
     /// The rustc runner
     Rustc,
-    /// The default backend after [`Run::Jit`] (currently compiled-first until cache flags return)
+    /// The default backend after [`Run::Jit`] with tier 0 off, as a check whose cache holds the
+    /// model's image runs
     AutoWarm,
 }
 
@@ -116,8 +117,6 @@ impl Run {
     ];
 
     /// The backend and flags of this run, spilling under `spill`
-    /// Until cache flags and tier-0 fallback return to the CLI, `AutoCold` and `AutoWarm`
-    /// both run `--cpu-backend auto` on the compiled-first path
     fn args(self, spill: &Path) -> Vec<String> {
         let (backend, flags): (&str, &[&str]) = match self {
             Run::Interp => ("interp", &[]),

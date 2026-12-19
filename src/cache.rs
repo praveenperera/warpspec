@@ -79,19 +79,29 @@ fn compile(m: &VerifiedModule) -> Result<Artifact> {
     })
 }
 
-fn lookup(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Lookup> {
+/// The cached image of `m` under `key`, none on a miss, without compiling one
+fn hit(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Option<Artifact>> {
     let _lock = lock(root, false)?;
     let code = CacheDir::under(root, "v1/code");
     code.ensure_dir()?;
-    let name = format!("{key}.wscode");
     if let Ok(bytes) = read(root, key)
         // SAFETY: only load this user’s compiler cache for the freshly computed key
         && let Ok(image) = unsafe { Artifact::decode(&bytes, key.bytes()) }
         && image.matches_module(m)
     {
-        warpspec_cachefile::touch_if_stale(&code.open_regular(&name)?);
+        warpspec_cachefile::touch_if_stale(&code.open_regular(format!("{key}.wscode"))?);
+        return Ok(Some(image));
+    }
+    Ok(None)
+}
+
+fn lookup(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Lookup> {
+    if let Some(image) = hit(root, key, m)? {
         return Ok(Lookup::Hit(image));
     }
+    let _lock = lock(root, false)?;
+    let code = CacheDir::under(root, "v1/code");
+    let name = format!("{key}.wscode");
     let image = compile(m)?;
     code.write_atomic(
         name,
@@ -144,14 +154,35 @@ impl Store {
         flags: CompileOptions,
         package: &CompiledPackage,
     ) -> Option<Artifact> {
+        let key = self.key(input, flags, package)?;
+        image(&self.root, &key, package.lir()?, self.limits).ok()
+    }
+
+    /// The image this check's cache already holds for `package`, none on a miss: a warm check
+    /// starts its search without compiling native code
+    pub(crate) fn cached(
+        &self,
+        input: &CompilerInput<'_>,
+        flags: CompileOptions,
+        package: &CompiledPackage,
+    ) -> Option<Artifact> {
+        let key = self.key(input, flags, package)?;
+        hit(&self.root, &key, package.lir()?).ok().flatten()
+    }
+
+    fn key(
+        &self,
+        input: &CompilerInput<'_>,
+        flags: CompileOptions,
+        package: &CompiledPackage,
+    ) -> Option<Key> {
         if self.limits.code == CacheLimit::Bytes(0) {
             return None;
         }
-        let key = key::Sources::read(&self.spec, &self.cfg, &self.options)
+        key::Sources::read(&self.spec, &self.cfg, &self.options)
             .ok()?
             .key(input, flags, package)
-            .ok()?;
-        image(&self.root, &key, package.lir()?, self.limits).ok()
+            .ok()
     }
 }
 
