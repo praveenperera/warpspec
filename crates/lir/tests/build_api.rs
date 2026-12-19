@@ -44,6 +44,7 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
         .set_check_deadlock(true)
         .set_invariants(vec!["InBounds".into()], true);
     mb.add_u64_const("W", 1).unwrap();
+    mb.meta_mut().tlc_action_ids = vec![0, 1];
     mb.add_u64_const("SLOTS", 2).unwrap();
     mb.add_u64_const("MASK_WORDS", 1).unwrap();
     mb.add_bool_const("CHECK_DEADLOCK", true).unwrap();

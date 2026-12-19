@@ -212,7 +212,8 @@ impl Found {
             .iter()
             .map(|s| {
                 layout
-                    .decode(s)
+                    .try_decode(s)
+                    .map_err(error)?
                     .into_iter()
                     .map(|(_, v)| match v {
                         Val::Int(i) => Ok(tree.int(i.try_into().map_err(error)?)),

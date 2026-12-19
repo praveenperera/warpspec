@@ -266,7 +266,7 @@ impl EnumValues {
     }
 
     /// Every value, in index order
-    fn all(&self) -> impl Iterator<Item = &CanonValue> {
+    pub(super) fn all(&self) -> impl Iterator<Item = &CanonValue> {
         self.init.iter().chain(std::iter::once(&self.last))
     }
 

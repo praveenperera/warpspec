@@ -1092,6 +1092,34 @@ impl InitStop {
     }
 }
 
+/// A Core fault site, indexed in source order even when optimization removes a check
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultSite {
+    /// Original index in the program's site table
+    pub id: u32,
+    /// TLC failure and the stage where it occurred
+    #[serde(with = "fault_code")]
+    pub fault: warpspec_abi::FaultKind,
+    /// Description attached to the check
+    pub label: String,
+    /// Source expression identity, when the check has one
+    pub expr: Option<std::num::NonZeroU64>,
+}
+
+mod fault_code {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use warpspec_abi::FaultKind;
+
+    pub fn serialize<S: Serializer>(fault: &FaultKind, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(fault.to_code())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(decoder: D) -> Result<FaultKind, D::Error> {
+        let code = u32::deserialize(decoder)?;
+        FaultKind::from_code(code).ok_or_else(|| D::Error::custom("invalid fault code"))
+    }
+}
+
 /// What the host needs besides the code
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1145,7 +1173,10 @@ pub struct Meta {
     /// whose kept states come first
     #[serde(default)]
     pub init_at: Vec<u32>,
-    /// Ordered TLC action index per slot, absent in older models
+    /// Fault sites in Core order, including checks optimized away
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<FaultSite>,
+    /// Ordered TLC action index per executable slot
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlc_action_ids: Vec<u32>,
     /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
@@ -1352,20 +1383,20 @@ pub struct PrunedTrace {
 }
 
 impl Module {
-    /// Check that every traced slot has one action in TLC order when the model supplies IDs
+    /// Require one ordered TLC action index per slot, including repeated indices for splits
     pub fn check_action_slots(&self) -> Result<(), String> {
         let ids = &self.meta.tlc_action_ids;
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let slots = self
-            .consts
-            .iter()
-            .find_map(|c| match (c.name.as_str(), &c.value) {
-                ("SLOTS", ConstVal::Int(n)) => usize::try_from(*n).ok(),
-                _ => None,
-            });
-        if slots != Some(ids.len()) || !ids.is_sorted() {
+        let slots = match self.consts.iter().find(|c| c.name == "SLOTS") {
+            Some(c) => match c.value {
+                ConstVal::Int(n) => u32::try_from(n).map_err(|_| "SLOTS out of range")?,
+                _ => return Err("expected an integer SLOTS".into()),
+            },
+            None => 0,
+        };
+        if ids.len() != slots as usize
+            || !ids.is_sorted()
+            || (slots == 0 && self.funcs.iter().any(|f| f.name.starts_with("next_slot_")))
+        {
             return Err("expected one ordered TLC action index per slot".into());
         }
         Ok(())

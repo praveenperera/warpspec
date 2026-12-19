@@ -1,0 +1,202 @@
+//! Packed states and trace metadata of the verified executable
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+use pipeline::Fixture;
+use warpspec_gen::pipeline::{
+    CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, EffectGrant, ProbePlatform,
+};
+use warpspec_lir::{RunnerSource, VerifyError, emit_runner, ir::LayoutId, opt::optimize, verify};
+use warpspec_trace::{Layout, Val};
+
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+
+fn compile(body: &str) -> CompiledPackage {
+    Fixture::load(
+        "Packed",
+        &format!("---- MODULE Packed ----\nEXTENDS Naturals\n{body}\n====\n"),
+        "INIT Init\nNEXT Next\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap()
+}
+
+#[test]
+fn placement_decodes_initial_states_and_rejects_unused_bits_and_codes() {
+    let p = compile(
+        r#"VARIABLES x, y, z
+Init == x = 42 /\ y \in {"a", "b", "c"} /\ z \in 0..2
+Next == UNCHANGED <<x,y,z>>"#,
+    );
+    let layout = p.layout();
+    let m = p.lir().unwrap();
+    let schema = &p.plan().schema;
+    assert_eq!(layout.words(), 1);
+    assert_eq!(layout.words() as u64, schema.state_words);
+    let positions: Vec<_> = schema
+        .vars
+        .iter()
+        .map(|v| {
+            let pos = v.placement().get(0).unwrap();
+            (pos.word(), pos.offset(), pos.width().bits())
+        })
+        .collect();
+    assert_eq!(positions, [(0, 0, 0), (0, 0, 2), (0, 2, 2)]);
+    assert_eq!(m.meta.init, [0, 4, 8, 1, 5, 9, 2, 6, 10]);
+    assert_eq!(
+        layout.try_decode(&m.meta.init[8..]).unwrap(),
+        [
+            ("x", Val::Int(42)),
+            ("y", Val::Str("c".into())),
+            ("z", Val::Int(2))
+        ]
+    );
+    for word in [3, 12, 16, 1 << 63] {
+        assert_eq!(layout.try_decode(&[word]).ok(), None);
+    }
+    assert_eq!(layout.decode_var(&[0], 3), None);
+    assert_eq!(layout.decode_var(&[], 0), None);
+    assert_eq!(layout.decode_var(&[0, 0], 0), None);
+}
+
+#[test]
+fn layout_identity_binds_slots_variables_and_universes() {
+    let p = compile(
+        r#"VARIABLES a, b
+Init == a \in {"a", "b"} /\ b \in {"x", "y"}
+Next == UNCHANGED <<a,b>>"#,
+    );
+    let layout = p.layout();
+    let model = p.lir().unwrap();
+    let id = LayoutId::of(layout);
+    assert_eq!(model.meta.layout, Some(id));
+    assert_eq!(layout.try_slot_name(1), None);
+    let original = serde_json::to_value(layout).unwrap();
+    let restored: Layout = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(restored, *layout);
+    assert_eq!(
+        restored.try_decode(&[3]).unwrap(),
+        [("a", Val::Str("b".into())), ("b", Val::Str("y".into()))]
+    );
+    let mut invalid = original.clone();
+    invalid["vars"][0]["lay"]["Leaf"]["ty"]["Enum"]["univ"] = 2.into();
+    assert_eq!(
+        serde_json::from_value::<Layout>(invalid)
+            .unwrap_err()
+            .classify(),
+        serde_json::error::Category::Data
+    );
+    assert_eq!(original["univs"].as_array().unwrap().len(), 2);
+    for change in 0..5 {
+        let mut json = original.clone();
+        match change {
+            0 => json["univs"].as_array_mut().unwrap().swap(0, 1),
+            1 => json["vars"][0]["name"] = "other".into(),
+            2 => json["slots"][0] = "other".into(),
+            3 => json["vars"][0]["lay"]["Leaf"]["ty"] = "Bool".into(),
+            _ => json["vars"][0]["lay"]["Leaf"]["at"]["off"] = 2.into(),
+        }
+        let wrong: Layout = serde_json::from_value(json).unwrap();
+        assert_eq!(wrong.words(), layout.words());
+        assert_ne!(LayoutId::of(&wrong), id);
+        let err = emit_runner(
+            model,
+            &RunnerSource {
+                header: &[],
+                layout: &wrong,
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
+    }
+}
+
+#[test]
+fn ordered_splits_and_fault_sites_survive_optimization() {
+    let p = Fixture::load(
+        "PruningFault",
+        include_str!("../../ptx/fixtures/PruningFault.tla"),
+        include_str!("../../ptx/fixtures/PruningFault.cfg"),
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let m = p.lir().unwrap();
+    assert_eq!(m.meta.tlc_action_ids, [0, 0, 1, 1]);
+    assert_eq!(p.layout().slot_names(), ["Next", "Next", "Next", "Next"]);
+    assert!(m.meta.optimized);
+    assert!(!m.meta.dropped_checks);
+    assert!(m.meta.sites.iter().any(|s| s.fault
+        == warpspec_abi::FaultKind::ConstraintError(warpspec_abi::FaultCause::AssertFalse)));
+    let mut broken = m.clone().into_module();
+    broken.meta.sites[0].id = 1;
+    assert!(matches!(verify(broken), Err(VerifyError::Malformed { .. })));
+    let optimized = optimize(&m.clone().into_module());
+    assert_eq!(optimized.meta.sites, m.meta.sites);
+    assert_eq!(optimized.meta.layout, m.meta.layout);
+    assert_eq!(optimized.meta.tlc_action_ids, [0, 0, 1, 1]);
+    let actions = compile(
+        r"VARIABLE x
+Init == x = 0
+A == x' = 1
+B == x' = 2
+Next == A \/ B",
+    );
+    assert_eq!(actions.layout().slot_names(), ["A", "B"]);
+    assert_eq!(actions.lir().unwrap().meta.tlc_action_ids, [0, 1]);
+}
+
+#[test]
+fn optimized_probe_never_becomes_a_verdict() {
+    let request = CompileRequest::probe(ProbePlatform::Cpu);
+    let p = Fixture::load(
+        "Watched",
+        r"---- MODULE Watched ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+NeverStep == [][x' # 2]_x
+====",
+        "INIT Init\nNEXT Next\nPROPERTY NeverStep\n",
+    )
+    .unwrap()
+    .compile(request, Default::default())
+    .unwrap();
+    assert_eq!(p.request(), request);
+    assert!(p.lir().is_none());
+    let CompiledArtifact::Probe(m) = p.artifact() else {
+        panic!("expected probe")
+    };
+    assert!(m.meta.optimized && m.meta.dropped_checks);
+    assert_eq!(m.meta.layout, Some(LayoutId::of(p.layout())));
+    assert_eq!(
+        verify(m.clone().into_module()).err(),
+        Some(VerifyError::DroppedChecks)
+    );
+}
+
+#[test]
+fn nested_values_use_their_own_universes_and_placements() {
+    let p = compile(
+        r#"VARIABLES rec, flags
+Init == rec = [count |-> 42, label |-> "red"] /\ flags = {1, 3}
+Next == rec' = [count |-> 43, label |-> "blue"] /\ flags' = {2}"#,
+    );
+    let m = p.lir().unwrap();
+    assert_eq!(
+        p.layout().try_decode(&m.meta.init).unwrap(),
+        [
+            (
+                "rec",
+                Val::Rec(vec![
+                    ("count".into(), Val::Int(42)),
+                    ("label".into(), Val::Str("red".into()))
+                ])
+            ),
+            ("flags", Val::Set(vec![Val::Int(1), Val::Int(3)])),
+        ]
+    );
+}

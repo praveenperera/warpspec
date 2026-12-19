@@ -1,5 +1,5 @@
-//! The decoders of the states a CONSTRAINT or ACTION_CONSTRAINT prunes, which a counterexample
-//! ending at one prints ([`PrunedTrace`])
+//! Decoders for packed states and for states a CONSTRAINT or ACTION_CONSTRAINT prunes
+//! ([`PrunedTrace`])
 //!
 //! The walk stores every successor in its packed form before the constraint decides, so a
 //! pruned successor is one the layout holds: `pruned_var` rebuilds it from its parent through
@@ -11,15 +11,207 @@
 use std::collections::HashMap;
 
 use warpspec_lir::build::abi::build_outcome;
+use warpspec_lir::build::state::Leaf;
 use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{HostFn, Int, Pass, PrunedTrace, Ty, VisitOp};
+use warpspec_trace::{
+    Layout, Val,
+    layout::{Lay, Map, Pos, Ty as Packed, Var},
+};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 
 use super::rep::{Kind, Rep};
-use super::stop::{LR, bug, carry};
+use super::state::Field;
+use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Lowering, Role, u64v};
-use super::{U32, slot_fn, words_ty};
-use crate::pipeline::core_ir::CoreProgram;
+use super::{ExecutableSlot, U32, slot_fn, words_ty};
+use crate::pipeline::{Bounds, StateSchema};
+
+/// Build the decoder from the exact leaves checked by [Field::of]
+pub(super) fn layout(
+    l: &Lowering<'_>,
+    schema: &StateSchema,
+    slots: &[ExecutableSlot<'_>],
+) -> LR<Layout> {
+    let mut decoder = Decoder {
+        univs: Vec::new(),
+        l,
+    };
+    let vars = schema
+        .vars
+        .iter()
+        .zip(l.fields)
+        .zip(l.var_reps)
+        .map(|((var, field), rep)| {
+            Ok(Var {
+                name: var.name.clone(),
+                lay: decoder.field(field, rep, &var.bounds)?,
+            })
+        })
+        .collect::<LR<_>>()?;
+    let slots = slots.iter().map(|slot| slot.source.name.clone()).collect();
+    let words =
+        usize::try_from(schema.state_words).or_else(|_| bug("state too wide for decoder"))?;
+    Layout::new(words, vars, slots, decoder.univs).or_else(bug)
+}
+
+fn pos(leaf: Option<Leaf>) -> LR<Pos> {
+    // a constant at an exact word boundary need not address the next word
+    let Some(p) = leaf else {
+        return Ok(Pos {
+            word: 0,
+            off: 0,
+            width: 0,
+        });
+    };
+    Ok(Pos {
+        word: usize::try_from(p.word()).or_else(|_| bug("state word past usize"))?,
+        off: p.off(),
+        width: p.width(),
+    })
+}
+
+fn atom(v: &CanonValue) -> LR<Val> {
+    Ok(match v.node() {
+        Node::Int(i) => Val::Int(i64::from(i)),
+        Node::Bool(b) => Val::Bool(b),
+        Node::Str(_) => Val::Str(atom_text(v)),
+        Node::Model(_) => Val::Model(atom_text(v)),
+        _ => return bug("a non-scalar packed universe member"),
+    })
+}
+
+struct Decoder<'a, 'm> {
+    univs: Vec<Vec<Val>>,
+    l: &'a Lowering<'m>,
+}
+
+impl Decoder<'_, '_> {
+    fn universe<'v>(&mut self, values: impl Iterator<Item = &'v CanonValue>) -> LR<usize> {
+        let members = values.map(atom).collect::<LR<Vec<_>>>()?;
+        if let Some(i) = self.univs.iter().position(|u| *u == members) {
+            return Ok(i);
+        }
+        self.univs.push(members);
+        Ok(self.univs.len() - 1)
+    }
+
+    fn field(&mut self, f: &Field, rep: &Rep, bounds: &Bounds) -> LR<Lay> {
+        let leaf = |p, ty| Ok(Lay::Leaf { at: pos(p)?, ty });
+        // a representation may be fully specified without inferred bounds
+        let part = |i| match bounds {
+            Bounds::Tuple(bs) => bs
+                .get(i)
+                .ok_or_else(|| Stop::Bug("missing tuple bounds".into())),
+            Bounds::None => Ok(&Bounds::None),
+            _ => bug("expected tuple bounds"),
+        };
+        let element = || match bounds {
+            Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => Ok(elem.as_ref()),
+            Bounds::None => Ok(&Bounds::None),
+            _ => bug("expected element bounds"),
+        };
+        match (f, rep, bounds) {
+            (Field::Bool(p), _, _) => leaf(Some(*p), Packed::Bool),
+            (Field::Int { leaf: p, min, .. }, _, b) => {
+                let ty = match b {
+                    Bounds::IntRange {
+                        max,
+                        open_high: false,
+                        ..
+                    } => Packed::Range { lo: *min, hi: *max },
+                    _ => Packed::Int { lo: *min },
+                };
+                leaf(*p, ty)
+            }
+            (Field::Enum { leaf: p, values }, _, _) => leaf(
+                *p,
+                Packed::Enum {
+                    univ: self.universe(values.all())?,
+                },
+            ),
+            (Field::BitSet { leaf: p, universe }, _, _) => leaf(
+                *p,
+                Packed::Set {
+                    univ: self.universe(universe.iter())?,
+                    len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
+                },
+            ),
+            (Field::Tuple(fs), Rep::Tuple(rs), _) => {
+                let xs = fs
+                    .iter()
+                    .zip(rs)
+                    .enumerate()
+                    .map(|(i, (f, r))| self.field(f, r, part(i)?))
+                    .collect::<LR<Vec<_>>>()?;
+
+                Ok(Lay::Map(Map::Seq(xs)))
+            }
+            (Field::Record(fs), Rep::Record(rs), _) => {
+                let mut out = Vec::new();
+                for i in self.l.record_order(rs)? {
+                    let (name, r) = &rs[i];
+                    let Some((_, field)) = fs.iter().find(|(n, _)| n == name) else {
+                        return bug("missing record field");
+                    };
+                    let b = match bounds {
+                        Bounds::Record(bs) => bs
+                            .get(name)
+                            .ok_or_else(|| Stop::Bug("missing record bounds".into()))?,
+                        Bounds::None => &Bounds::None,
+                        _ => return bug("expected record bounds"),
+                    };
+                    out.push((name.clone(), self.field(field, r, b)?));
+                }
+                Ok(Lay::Map(Map::Rec(out)))
+            }
+            (Field::Fun { keys, range }, Rep::Fun(k, r), _) => {
+                let b = part(1)?;
+                let xs = range
+                    .iter()
+                    .map(|x| self.field(x, r, b))
+                    .collect::<LR<Vec<_>>>()?;
+                let map = if keys.iter().enumerate().all(
+                    |(i, key)| matches!(key.node(), Node::Int(n) if usize::try_from(n) == Ok(i+1)),
+                ) {
+                    Map::Seq(xs)
+                } else if *k == Kind::Str {
+                    Map::Rec(keys.iter().map(atom_text).zip(xs).collect())
+                } else {
+                    Map::Fun(
+                        keys.iter()
+                            .zip(xs)
+                            .map(|(k, x)| Ok((atom(k)?, x)))
+                            .collect::<LR<_>>()?,
+                    )
+                };
+                Ok(Lay::Map(map))
+            }
+            (Field::Seq { len, elems }, Rep::Seq(r, _), _) => {
+                let elem = element()?;
+                Ok(Lay::Sequence {
+                    len: pos(*len)?,
+                    elems: elems
+                        .iter()
+                        .map(|x| self.field(x, r, elem))
+                        .collect::<LR<_>>()?,
+                })
+            }
+            (Field::Sparse { count, elems }, Rep::Set(k), _) => {
+                let elem = element()?;
+                let r = super::state::scalar_rep(*k);
+                Ok(Lay::Members {
+                    count: pos(*count)?,
+                    elems: elems
+                        .iter()
+                        .map(|x| self.field(x, &r, elem))
+                        .collect::<LR<_>>()?,
+                })
+            }
+            _ => bug("decoder field disagrees with its representation or bounds"),
+        }
+    }
+}
 
 /// The strings the visitor calls name, by index
 #[derive(Default)]
@@ -60,7 +252,7 @@ fn atom_text(v: &CanonValue) -> String {
 /// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
     l: &Lowering<'_>,
-    program: &CoreProgram,
+    slots: &[ExecutableSlot<'_>],
     words: u64,
     runtime: bool,
     init: &[&[CanonValue]],
@@ -83,7 +275,7 @@ pub fn pruned_trace(
     }
     let mut out = ModuleBuilder::new();
     out.meta_mut().words = words;
-    slot_fn(&mut out, l, program, words, Role::Build, "pruned_build")?;
+    slot_fn(&mut out, l, slots, words, Role::Build, "pruned_build")?;
     let visit = Visit {
         l,
         strings: &strings,

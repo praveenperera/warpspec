@@ -33,10 +33,6 @@ pub use types::{
 
 use lower::LowerError;
 use warpspec_sema::startup::CompilerInput;
-use warpspec_trace::{
-    Layout,
-    layout::{Lay, Pos, Ty, Var},
-};
 
 /// Compile one input without changing its target, checks or startup bindings
 pub fn compile(
@@ -54,9 +50,7 @@ pub fn compile(
     let specialized = specialize::specialize(layout)?;
     let core =
         core_ir::verify_core(specialized).map_err(|e| LowerError::Internal(format!("{e:?}")))?;
-    let package = lower::lower(core)?;
-    package.layout()?;
-    Ok(package)
+    lower::lower(core)
 }
 
 impl CompiledPackage {
@@ -67,75 +61,4 @@ impl CompiledPackage {
             CompiledArtifact::Probe(_) => None,
         }
     }
-
-    /// The state decoder derived from the same packed fields as the model
-    pub fn layout(&self) -> Result<Layout, LowerError> {
-        decoder(self.plan())
-    }
-}
-
-fn decoder(plan: &LayoutPlan) -> Result<Layout, LowerError> {
-    let unsupported = || {
-        LowerError::from(DeclineReason::UnsupportedFeature {
-            why: "a state without a packed scalar decoder".into(),
-        })
-    };
-    let vars = plan
-        .schema
-        .vars
-        .iter()
-        .map(|v| {
-            let (ty, expected) = match v.repr {
-                VarRepr::Bool => (Ty::Bool, 1),
-                VarRepr::Int { min, bits } => (Ty::Int { lo: min }, bits.bits()),
-                _ => return Err(unsupported()),
-            };
-            let placement = v.placement();
-            if !placement.spans(v.bit_offset, v.bit_width) {
-                return Err(LowerError::Internal(format!(
-                    "the placement of {} disagrees with its span",
-                    v.name
-                )));
-            }
-            let (Some(pos), 1) = (placement.get(0), placement.len()) else {
-                return Err(LowerError::Internal(format!(
-                    "the scalar {} does not have one placement position",
-                    v.name
-                )));
-            };
-            let width = pos.width().bits();
-            if width != expected {
-                return Err(LowerError::Internal(format!(
-                    "the placement width {width} of {} disagrees with its representation width {expected}",
-                    v.name
-                )));
-            }
-            // zero-width leaves occupy no bits; Layout::new still checks word < state_words
-            let at = if width == 0 {
-                Pos {
-                    word: 0,
-                    off: 0,
-                    width: 0,
-                }
-            } else {
-                let word = usize::try_from(pos.word()).map_err(|_| unsupported())?;
-                Pos {
-                    word,
-                    off: pos.offset(),
-                    width,
-                }
-            };
-            Ok(Var {
-                name: v.name.clone(),
-                lay: Lay::Leaf { at, ty },
-            })
-        })
-        .collect::<Result<Vec<_>, LowerError>>()?;
-    Layout::new(
-        usize::try_from(plan.schema.state_words).map_err(|_| unsupported())?,
-        vars,
-        vec![],
-        vec![],
-    )
-    .map_err(LowerError::Internal)
 }

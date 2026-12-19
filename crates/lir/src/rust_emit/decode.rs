@@ -316,6 +316,21 @@ impl Writer<'_> {
                 self.line(d, "v.close();");
                 Ok(())
             }
+            Lay::Sequence { len, elems } | Lay::Members { count: len, elems } => {
+                let kind = if matches!(lay, Lay::Sequence { .. }) {
+                    "Seq"
+                } else {
+                    "Set"
+                };
+                self.line(d, &format!("v.open(Kind::{kind});"));
+                for (i, elem) in elems.iter().enumerate() {
+                    self.line(d, &format!("if ws_leaf(s, {}) > {i} {{", pos(len)));
+                    self.lay(elem, d + 1)?;
+                    self.line(d, "}");
+                }
+                self.line(d, "v.close();");
+                Ok(())
+            }
             Lay::Map(m) => self.map(m, d, |w, x, d| w.lay(x, d)),
             Lay::Dom { dom, chunks, vals } => {
                 let len = self.univ_len(dom.univ)?;
@@ -516,7 +531,7 @@ impl Writer<'_> {
                 self.line(d, &format!("v.handle({r} as u32);"));
             }
             // the layout adds in i64 with wrapping
-            Ty::Int { lo } => self.line(
+            Ty::Int { lo } | Ty::Range { lo, .. } => self.line(
                 d,
                 &format!("v.int(({r} as u64 as i64).wrapping_add({lo}i64));"),
             ),
