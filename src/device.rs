@@ -3,9 +3,10 @@
 //! Metal, CUDA through direct PTX and CUDA through NVRTC each run the plain breadth-first
 //! search of `warpspec_gpu::bfs` and, when it stops at a check, the ordered trace walk of
 //! `warpspec_trace`. A [`DeviceRequest`] binds a run to the supervisor's claim request and to
-//! the model's metadata before any kernel runs, so a run never settles against a model or
-//! options it was not admitted for. [`settle`] is the single owner that turns what the
-//! device reported into the canonical [`ExitClaim`] or a typed [`DeviceStop`]
+//! the verified artifact, its kernel code and metadata, before any kernel runs, so a run never
+//! settles against a model or options it was not admitted for. [`settle`] is the single
+//! owner that turns what the device reported into the canonical [`ExitClaim`] or a typed
+//! [`DeviceStop`]
 //!
 //! [`ExitClaim`]: warpspec_abi::wire::claim::ExitClaim
 
@@ -14,6 +15,7 @@ use std::num::NonZeroU64;
 
 use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Check, Request, Search};
+use warpspec_lir::RunnableGpu;
 use warpspec_lir::meta::{ChecksRefusal, ModelMeta, check_model_checks};
 
 // each test crate that includes this boundary drives only its own backend's runner
@@ -26,7 +28,9 @@ pub mod metal;
 #[path = "device/result.rs"]
 mod result;
 
-pub use result::{DeviceExit, DeviceStop, Disagreement, Evidence, LevelProgress, settle};
+pub use result::{
+    DeviceExit, DeviceStop, Disagreement, Evidence, LevelProgress, settle, settle_with,
+};
 
 /// The GPU backend a run uses
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +109,9 @@ pub enum Mismatch {
     Backend { request: Backend, runner: Backend },
     /// The runner was handed a model other than the verified one the request admitted
     Model,
+    /// The request binds only the model's metadata, which no GPU runner runs: equal metadata
+    /// does not make equal kernels
+    Unbound,
 }
 
 impl fmt::Display for Mismatch {
@@ -127,8 +134,20 @@ impl fmt::Display for Mismatch {
             Self::Model => f.write_str(
                 "the runner's model is not the verified GPU artifact the request admitted",
             ),
+            Self::Unbound => {
+                f.write_str("the request admitted metadata alone, not a verified GPU artifact")
+            }
         }
     }
+}
+
+/// What a request was admitted for
+#[derive(Clone, Copy, Debug)]
+enum Admitted<'m> {
+    /// Metadata alone, which settles a device's report but binds no kernel code
+    Meta(&'m ModelMeta),
+    /// The verified artifact whose code and metadata a runner must run
+    Runnable(&'m RunnableGpu),
 }
 
 /// A GPU run bound to the supervisor's request and to the model it was admitted for
@@ -136,17 +155,37 @@ impl fmt::Display for Mismatch {
 pub struct DeviceRequest<'m> {
     backend: Backend,
     claim: Request,
-    meta: &'m ModelMeta,
+    admitted: Admitted<'m>,
     invariants: Vec<NonEmpty>,
     constraints: ConstraintNames,
     trace_limit: NonZeroU64,
 }
 
 impl<'m> DeviceRequest<'m> {
+    /// Admits `claim` on `backend` for the verified artifact `gpu`, before any kernel runs,
+    /// as [`Self::new`] admits its metadata. A runner runs only the artifact whose dialect, code
+    /// and metadata are this one's ([`Self::binds`])
+    pub fn for_runnable(
+        backend: Backend,
+        claim: Request,
+        gpu: &'m RunnableGpu,
+        constraints: ConstraintNames,
+        trace_limit: NonZeroU64,
+    ) -> Result<Self, DeviceStop> {
+        Self::admit(
+            backend,
+            claim,
+            Admitted::Runnable(gpu),
+            constraints,
+            trace_limit,
+        )
+    }
+
     /// Admits `claim` on `backend` for the model `meta`, before any kernel runs: the model
     /// must keep every check TLC makes, name each invariant, and match the request's width
     /// and deadlock setting, and the request must be a breadth-first search without temporal
-    /// checks. `trace_limit` bounds the states an ordered trace walk keeps
+    /// checks. `trace_limit` bounds the states an ordered trace walk keeps. Metadata alone
+    /// settles a device's report, but no GPU runner admits it: see [`Self::for_runnable`]
     pub fn new(
         backend: Backend,
         claim: Request,
@@ -154,6 +193,23 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
+        Self::admit(
+            backend,
+            claim,
+            Admitted::Meta(meta),
+            constraints,
+            trace_limit,
+        )
+    }
+
+    fn admit(
+        backend: Backend,
+        claim: Request,
+        admitted: Admitted<'m>,
+        constraints: ConstraintNames,
+        trace_limit: NonZeroU64,
+    ) -> Result<Self, DeviceStop> {
+        let meta = admitted.meta();
         check_model_checks(meta).map_err(|r| DeviceStop::Metadata(r.into()))?;
         let invariants = meta
             .invariant_names
@@ -190,7 +246,7 @@ impl<'m> DeviceRequest<'m> {
         Ok(Self {
             backend,
             claim,
-            meta,
+            admitted,
             invariants,
             constraints,
             trace_limit,
@@ -209,7 +265,22 @@ impl<'m> DeviceRequest<'m> {
 
     /// The model the run was admitted for
     pub fn meta(&self) -> &'m ModelMeta {
-        self.meta
+        self.admitted.meta()
+    }
+
+    /// Whether a runner may run `gpu` under this request: the request was admitted for a
+    /// verified artifact, and `gpu` has its dialect, kernel code and metadata. A request for
+    /// metadata alone binds no artifact
+    pub fn binds(&self, gpu: &RunnableGpu) -> Result<(), Mismatch> {
+        match self.admitted {
+            Admitted::Meta(_) => Err(Mismatch::Unbound),
+            Admitted::Runnable(admitted) => {
+                let same = admitted.dialect() == gpu.dialect()
+                    && admitted.code() == gpu.code()
+                    && admitted.meta() == gpu.meta();
+                if same { Ok(()) } else { Err(Mismatch::Model) }
+            }
+        }
     }
 
     /// The most states an ordered trace walk keeps
@@ -235,6 +306,15 @@ impl<'m> DeviceRequest<'m> {
             index as usize,
             Evidence::UnnamedActionConstraint(index),
         )
+    }
+}
+
+impl<'m> Admitted<'m> {
+    fn meta(self) -> &'m ModelMeta {
+        match self {
+            Self::Meta(meta) => meta,
+            Self::Runnable(gpu) => gpu.meta(),
+        }
     }
 }
 

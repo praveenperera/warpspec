@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::ops::DerefMut;
 
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{ClosingTotals, InitPrefix, WorkerStop};
@@ -320,6 +321,23 @@ pub fn settle<X: Expand>(
     search: Result<PlainOutcome, SearchError>,
     tracer: &mut X,
 ) -> Result<DeviceExit, DeviceStop> {
+    settle_with(request, search, || Ok(tracer))
+}
+
+/// `settle`, opening the tracer only for an end the ordered walk settles, after every check
+/// that needs none: a run whose kernels have no tracer compiled yet calls `open` at most
+/// once, and its failure settles as the search's own would
+pub fn settle_with<T, O>(
+    request: &DeviceRequest<'_>,
+    search: Result<PlainOutcome, SearchError>,
+    open: O,
+) -> Result<DeviceExit, DeviceStop>
+where
+    T: DerefMut,
+    T::Target: Expand + Sized,
+    O: FnOnce() -> Result<T, SearchError>,
+{
+    let open = || open().map_err(DeviceStop::of_search);
     let outcome = match search {
         Ok(outcome) => outcome,
         Err(SearchError::CapacityLimit { kind, .. }) => {
@@ -338,7 +356,7 @@ pub fn settle<X: Expand>(
             finished(request, totals, 0)
         }
         PlainEnd::Finished { totals, seeded } => {
-            let roots = ordered_roots(request, tracer, totals.initial, seeded)?;
+            let roots = ordered_roots(request, &mut *open()?, totals.initial, seeded)?;
             finished(request, totals, roots)
         }
         PlainEnd::Capacity { kind, partial } => stopped(
@@ -351,11 +369,12 @@ pub fn settle<X: Expand>(
             if stop.err & ERR_INIT_VIEW != 0 {
                 return Err(Evidence::InitView.into());
             }
+            let mut tracer = open()?;
             if tracer.action_ids().is_empty() {
                 return Err(Evidence::DisplayOnly.into());
             }
-            let path =
-                reconstruct_ordered(tracer, request.trace_limit().get()).map_err(trace_error)?;
+            let path = reconstruct_ordered(&mut *tracer, request.trace_limit().get())
+                .map_err(trace_error)?;
             ordered(request, stop, &path)
         }
     }

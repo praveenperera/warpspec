@@ -187,35 +187,33 @@ impl Tracer {
         Self::with_run(model, MAX_RUN)
     }
 
-    /// `new`, expanding at most `max_run` states at once
+    /// `new`, expanding at most `max_run` states at once. A failure keeps its typed source
+    /// for downcasting: `runtime::CompileError` for MSL or a pipeline Metal refused,
+    /// `runtime::AllocError` for a buffer it could not give, else a [`SearchError`]
     pub fn with_run(model: &Model, max_run: usize) -> Result<Self> {
-        Self::open(model, max_run).map_err(eyre::Report::new)
-    }
-
-    /// `with_run`, with why it failed typed as the device boundary settles it: a model whose
-    /// metadata cannot support a verdict, no device, kernels that would not load, or a
-    /// tracer that refused the model's Init evidence
-    pub fn open(model: &Model, max_run: usize) -> Result<Self, SearchError> {
-        warpspec_gpu::checks_pruned(model.meta())?;
-        let gpu = Gpu::new().map_err(|e| SearchError::Device(e.to_string()))?;
-        let load = |e: eyre::Report| SearchError::Load(e.to_string());
+        warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
+        let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
         let t = Instant::now();
-        let lib = gpu
-            .compile_cached(&model.trace_source(), model.pipeline_cache())
-            .map_err(load)?;
+        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache())?;
         let dev = MetalTraceDev {
-            count: gpu.kernel(&lib, "ws_tr_count").map_err(load)?,
-            emit: gpu.kernel(&lib, "ws_tr_emit").map_err(load)?,
-            eval: gpu.kernel(&lib, "ws_tr_eval").map_err(load)?,
+            count: gpu.kernel(&lib, "ws_tr_count")?,
+            emit: gpu.kernel(&lib, "ws_tr_emit")?,
+            eval: gpu.kernel(&lib, "ws_tr_eval")?,
             gpu,
             gpu_s: 0.0,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, model.meta(), max_run)
-                .map_err(|e| SearchError::Stopped(e.to_string()))?,
+            inner: SharedTracer::new(dev, model.meta(), max_run)?,
             compile_s: t.elapsed().as_secs_f64(),
             gpu_s: 0.0,
         })
+    }
+
+    /// `with_run`, with why it failed typed as the device boundary settles it: a model whose
+    /// metadata cannot support a verdict, no device, kernels that would not load, a buffer
+    /// that did not fit, or a tracer that refused the model's Init evidence
+    pub fn open(model: &Model, max_run: usize) -> Result<Self, SearchError> {
+        Self::with_run(model, max_run).map_err(crate::bfs::search_error)
     }
 }
 

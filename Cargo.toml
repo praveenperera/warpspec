@@ -201,6 +201,9 @@ toml = "1"
 warpspec-gen = { workspace = true, features = ["fixtures"] }
 # emits PTX from compiled models in tests/device_emission.rs, with no GPU present
 warpspec-ptx = { workspace = true }
+# seals Metal models on every host, so tests/metal_package.rs checks the runner's refusals
+# where only the model metadata builds
+warpspec-metal = { workspace = true }
 tempfile = "3"
 # validates the --json reports against docs/schema/check-v1.json, offline
 jsonschema = { version = "0.56", default-features = false }

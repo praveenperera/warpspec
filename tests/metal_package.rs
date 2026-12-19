@@ -5,8 +5,9 @@
 //! `CompiledPackage::runnable_gpu(.., Dialect::Msl)` → `warpspec_metal::Model::from_runnable`
 //! → the Metal runner → `ReadyRun::accept_claim`. The expected counts are TLC's. A run the
 //! device cannot settle gives a typed stop, never a pass or a partial answer, and a request
-//! or model the runner was not admitted for is refused before a kernel compiles. Hosts without
-//! Metal compile this file too and check that the runner stops there with a typed reason
+//! or model the runner was not admitted for, kernel code included, is refused before a kernel
+//! compiles. Hosts without Metal run the same refusals and check that an admitted run stops
+//! there with a typed reason
 
 // the boundary serves every backend's runner and tests, more than a host without Metal reads
 #[allow(dead_code, unused_imports)]
@@ -80,21 +81,160 @@ fn trace_limit() -> NonZeroU64 {
     NonZeroU64::new(10_000).unwrap()
 }
 
+/// A Metal request bound to the verified artifact `gpu`, as startup would admit it
+fn bound(backend: Backend, gpu: &RunnableGpu) -> DeviceRequest<'_> {
+    DeviceRequest::for_runnable(
+        backend,
+        claim_request(gpu),
+        gpu,
+        constraints(&[]),
+        trace_limit(),
+    )
+    .unwrap()
+}
+
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
 fn a_host_without_metal_stops_with_a_typed_device_reason() {
     let gpu = runnable("Ring", RING, RING_PASS);
-    let request = DeviceRequest::new(
-        Backend::Metal,
-        claim_request(&gpu),
-        gpu.meta(),
-        constraints(&[]),
-        trace_limit(),
-    )
-    .unwrap();
-    match device::metal::run(&request, &gpu) {
-        Err(DeviceStop::Device(_)) => {}
+    match device::metal::run(&bound(Backend::Metal, &gpu), Some(&gpu)) {
+        Err(DeviceStop::Device(reason)) => assert_eq!(reason, device::metal::UNAVAILABLE),
         other => panic!("expected a device stop, got {other:?}"),
+    }
+}
+
+/// What the Metal runner refuses, on every host, before any kernel compiles
+mod admission {
+    use warpspec_metal::Model;
+
+    use super::device::{CudaCompiler, Mismatch};
+    use super::*;
+
+    /// The ring of [`RING`] with an `Inv` TLC fails at `x = 2`: the same module, variable,
+    /// Init, invariant name and slots, so the same metadata, but other kernels
+    const RING_FAILING: &str = "---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Inv == x < 2
+Small == x < 2
+Keep == x < 2
+====
+";
+
+    /// Why the runner refused `request` on `model`, before a search kernel compiled
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn refusal(request: &DeviceRequest<'_>, model: &Model) -> Mismatch {
+        use warpspec_metal::bfs::MIN_SLOTS_LOG2;
+        let run = device::metal::run_reporting(
+            request,
+            model,
+            &device::metal::Options::fixed(MIN_SLOTS_LOG2, 64),
+        );
+        assert!(run.archive.is_none(), "{:?}", run.archive);
+        refused(run.exit)
+    }
+
+    /// Why the runner refused `request` on `model`, rather than stop on the missing device
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    fn refusal(request: &DeviceRequest<'_>, model: &Model) -> Mismatch {
+        refused(device::metal::run(request, model.sealed()))
+    }
+
+    fn refused(exit: Result<device::DeviceExit, DeviceStop>) -> Mismatch {
+        match exit {
+            Err(DeviceStop::Request(m)) => m,
+            other => panic!("expected a refused request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_request_for_cuda_is_refused() {
+        let ring = runnable("Ring", RING, RING_PASS);
+        let model = Model::from_runnable(&ring).unwrap();
+        for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
+            let request = bound(Backend::Cuda(compiler), &ring);
+            assert_eq!(
+                refusal(&request, &model),
+                Mismatch::Backend {
+                    request: Backend::Cuda(compiler),
+                    runner: Backend::Metal,
+                }
+            );
+        }
+    }
+
+    /// TLC passes `Inv == x < 3` (4 generated, 3 distinct) and fails `Inv == x < 2` at `x = 2`;
+    /// both compile to equal metadata, so only the kernel code tells the runner which it runs
+    #[test]
+    fn a_model_with_equal_metadata_and_other_kernels_is_refused() {
+        let passing = runnable("Ring", RING, RING_PASS);
+        let failing = runnable("Ring", RING_FAILING, RING_PASS);
+        assert_eq!(passing.meta(), failing.meta());
+        assert_ne!(passing.code(), failing.code());
+        for (admitted, swapped) in [(&passing, &failing), (&failing, &passing)] {
+            let request = bound(Backend::Metal, admitted);
+            assert_eq!(
+                refusal(&request, &Model::from_runnable(swapped).unwrap()),
+                Mismatch::Model
+            );
+        }
+        // a fresh compile of the admitted spec is the same artifact
+        let again = runnable("Ring", RING, RING_PASS);
+        assert_eq!(bound(Backend::Metal, &passing).binds(&again), Ok(()));
+    }
+
+    /// A request that admitted the model's metadata alone binds no kernel code, so the runner
+    /// refuses it even for the very model it describes
+    #[test]
+    fn a_metadata_only_request_is_refused() {
+        let ring = runnable("Ring", RING, RING_PASS);
+        let request = DeviceRequest::new(
+            Backend::Metal,
+            claim_request(&ring),
+            ring.meta(),
+            constraints(&[]),
+            trace_limit(),
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&request, &Model::from_runnable(&ring).unwrap()),
+            Mismatch::Unbound
+        );
+    }
+
+    /// The checked-in golden fixture, which no compiler verified, settles nothing
+    #[test]
+    fn the_golden_fixture_is_refused() {
+        let ring = runnable("Ring", RING, RING_PASS);
+        let golden = Model::golden_ewd998(3).unwrap();
+        assert!(golden.sealed().is_none());
+        assert_eq!(
+            refusal(&bound(Backend::Metal, &ring), &golden),
+            Mismatch::Model
+        );
+    }
+
+    /// A CUDA artifact never becomes a Metal model, and a host without Metal refuses it as
+    /// the runner's model whether or not the request admitted it
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    #[test]
+    fn a_cuda_artifact_is_refused() {
+        let msl = runnable("Ring", RING, RING_PASS);
+        let cuda = package("Ring", RING, RING_PASS, GPU)
+            .runnable_gpu("Ring", Dialect::Cuda)
+            .unwrap();
+        assert!(Model::from_runnable(&cuda).is_err());
+        for admitted in [&msl, &cuda] {
+            assert_eq!(
+                refused(device::metal::run(
+                    &bound(Backend::Metal, admitted),
+                    Some(&cuda)
+                )),
+                Mismatch::Model
+            );
+        }
     }
 }
 
@@ -118,8 +258,8 @@ mod metal {
     use warpspec_metal::bfs::MIN_SLOTS_LOG2;
     use warpspec_metal::runtime::ArchiveUse;
 
+    use super::device::Evidence;
     use super::device::metal::{MetalRun, Options, run_reporting};
-    use super::device::{CudaCompiler, Evidence, Mismatch};
     use super::*;
 
     /// One step from `x = 0` to a hundred states, more than a frontier of 64 holds
@@ -191,10 +331,10 @@ Inv == x \\in {0, 1}
                 let mut model = Model::from_runnable(&gpu).unwrap();
                 model.set_pipeline_cache(cache.map(CacheDir::root));
                 let bound = ready.bind_input(&input).unwrap();
-                let request = DeviceRequest::new(
+                let request = DeviceRequest::for_runnable(
                     Backend::Metal,
                     ready.claim_request(&bound)?,
-                    model.meta(),
+                    &gpu,
                     constraints(state_constraints),
                     trace_limit(),
                 )
@@ -327,13 +467,13 @@ Inv == x \\in {0, 1}
                 let snapshot = ready.snapshot().unwrap().clone();
                 let input = snapshot.compiler_input(GPU).unwrap();
                 let pkg = warpspec_gen::pipeline::compile(&input, Default::default()).unwrap();
-                let model =
-                    Model::from_runnable(&pkg.runnable_gpu("Fan", Dialect::Msl).unwrap()).unwrap();
+                let gpu = pkg.runnable_gpu("Fan", Dialect::Msl).unwrap();
+                let model = Model::from_runnable(&gpu).unwrap();
                 let bound = ready.bind_input(&input).unwrap();
-                let request = DeviceRequest::new(
+                let request = DeviceRequest::for_runnable(
                     Backend::Metal,
                     ready.claim_request(&bound)?,
-                    model.meta(),
+                    &gpu,
                     constraints(&[]),
                     trace_limit(),
                 )
@@ -403,97 +543,6 @@ Inv == x \\in {0, 1}
             (mismatch.expected, mismatch.actual),
             (Dialect::Msl, Dialect::Cuda)
         );
-    }
-
-    /// A request admitted for CUDA, for another model's metadata, or a model no compiler
-    /// verified is refused before any kernel compiles
-    #[test]
-    fn a_mismatched_request_is_refused_before_any_kernel_runs() {
-        let ring = runnable("Ring", RING, RING_PASS);
-        let fan = runnable("Fan", FAN, FAN_CFG);
-        let model = Model::from_runnable(&ring).unwrap();
-
-        let cuda = DeviceRequest::new(
-            Backend::Cuda(CudaCompiler::DirectPtx),
-            claim_request(&ring),
-            ring.meta(),
-            constraints(&[]),
-            trace_limit(),
-        )
-        .unwrap();
-        let run = run_reporting(&cuda, &model, &small());
-        assert!(
-            matches!(
-                run.exit,
-                Err(DeviceStop::Request(Mismatch::Backend {
-                    request: Backend::Cuda(CudaCompiler::DirectPtx),
-                    runner: Backend::Metal,
-                }))
-            ),
-            "{:?}",
-            run.exit
-        );
-        assert_eq!(run.archive, None);
-        let nvrtc = DeviceRequest::new(
-            Backend::Cuda(CudaCompiler::Nvrtc),
-            claim_request(&ring),
-            ring.meta(),
-            constraints(&[]),
-            trace_limit(),
-        )
-        .unwrap();
-        let run = run_reporting(&nvrtc, &model, &small());
-        assert!(
-            matches!(
-                run.exit,
-                Err(DeviceStop::Request(Mismatch::Backend {
-                    request: Backend::Cuda(CudaCompiler::Nvrtc),
-                    runner: Backend::Metal,
-                }))
-            ),
-            "{:?}",
-            run.exit
-        );
-        assert_eq!(run.archive, None);
-
-        let other = DeviceRequest::new(
-            Backend::Metal,
-            claim_request(&fan),
-            fan.meta(),
-            constraints(&[]),
-            trace_limit(),
-        )
-        .unwrap();
-        let run = run_reporting(&other, &model, &small());
-        assert!(
-            matches!(run.exit, Err(DeviceStop::Request(Mismatch::Model))),
-            "{:?}",
-            run.exit
-        );
-        assert_eq!(run.archive, None);
-
-        let golden = Model::golden_ewd998(3).unwrap();
-        let unverified = DeviceRequest::new(
-            Backend::Metal,
-            Request {
-                model: golden.meta().name.clone().try_into().unwrap(),
-                words: NonZeroU64::new(1).unwrap(),
-                deadlock: golden.meta().check_deadlock,
-                liveness: false,
-                search: Search::Bfs,
-            },
-            golden.meta(),
-            constraints(&[]),
-            trace_limit(),
-        )
-        .unwrap();
-        let run = run_reporting(&unverified, &golden, &small());
-        assert!(
-            matches!(run.exit, Err(DeviceStop::Request(Mismatch::Model))),
-            "{:?}",
-            run.exit
-        );
-        assert_eq!(run.archive, None);
     }
 
     /// The same sealed model loads every pipeline from the archive its first run stored, with

@@ -19,7 +19,9 @@ pub use warpspec_gpu::abi::{
 pub use warpspec_gpu::bfs::BATCH;
 pub use warpspec_gpu::{Progress, Totals};
 
-use crate::runtime::{AllocError, ArchiveUse, Arg, Batch, Buffer, Gpu, InFlight, Kernel, Library};
+use crate::runtime::{
+    AllocError, ArchiveUse, Arg, Batch, Buffer, CompileError, Gpu, InFlight, Kernel, Library,
+};
 use crate::{Model, Stop};
 
 /// How to size and run a search
@@ -693,14 +695,12 @@ pub struct Searched {
 }
 
 /// Compiles `model` and searches its state space
+///
+/// A failure keeps its typed source for downcasting: `runtime::CompileError` for MSL or a
+/// pipeline Metal refused, `runtime::AllocError` for a buffer it could not give,
+/// `warpspec_gpu::CapacityLimit` for a typed capacity stop, else a [`SearchError`]
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    let s = search(model, opts).map_err(|e| match e {
-        // kept downcastable, as every other Metal capacity stop is
-        SearchError::CapacityLimit { kind, message } => {
-            eyre::Report::new(warpspec_gpu::CapacityLimit::new(kind, message))
-        }
-        other => eyre::Report::new(other),
-    })?;
+    let s = searched(model, opts)?;
     let out = s.plain;
     Ok(Outcome {
         totals: out.totals,
@@ -725,35 +725,38 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 /// Metal buffers cannot take, no device, kernels that would not load, or what the search
 /// itself stopped on
 pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
-    warpspec_gpu::checks_pruned(model.meta())?;
+    searched(model, opts).map_err(search_error)
+}
+
+/// The one search `run` and `search` share, its failure an eyre report whose typed source
+/// [`search_error`] reads
+fn searched(model: &Model, opts: &Options) -> Result<Searched> {
+    warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
     let range = MIN_SLOTS_LOG2..=MAX_SLOTS_LOG2;
     if !range.contains(&opts.slots_log2) || !range.contains(&opts.max_slots_log2) {
-        return Err(SearchError::Capacity(format!(
+        return Err(eyre::Report::new(SearchError::Capacity(format!(
             "the Metal visited set needs 2^{MIN_SLOTS_LOG2} to 2^{MAX_SLOTS_LOG2} slots, not 2^{} to 2^{}",
             opts.slots_log2, opts.max_slots_log2
-        )));
+        ))));
     }
     let n_init = model.init_states() as u64;
     if n_init > opts.frontier {
-        return Err(SearchError::CapacityLimit {
-            kind: warpspec_gpu::CapacityKind::FrontierOverflow,
-            message: "frontier smaller than Init".into(),
-        });
-    }
-    if opts.frontier > MAX_FRONTIER {
-        return Err(SearchError::Capacity(format!(
-            "the Metal frontier holds at most 2^32 - 1 states, not {}",
-            opts.frontier
+        return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
+            warpspec_gpu::CapacityKind::FrontierOverflow,
+            "frontier smaller than Init",
         )));
     }
+    if opts.frontier > MAX_FRONTIER {
+        return Err(eyre::Report::new(SearchError::Capacity(format!(
+            "the Metal frontier holds at most 2^32 - 1 states, not {}",
+            opts.frontier
+        ))));
+    }
 
-    let gpu = Gpu::new().map_err(|e| SearchError::Device(e.to_string()))?;
-    let load = |e: eyre::Report| SearchError::Load(e.to_string());
+    let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
     let t_compile = Instant::now();
-    let lib = gpu
-        .compile_cached(&model.source(), model.pipeline_cache())
-        .map_err(load)?;
-    let kernel = |name: &str| gpu.kernel(&lib, name).map_err(load);
+    let lib = gpu.compile_cached(&model.source(), model.pipeline_cache())?;
+    let kernel = |name: &str| gpu.kernel(&lib, name);
     let seed = kernel("ws_seed")?;
     let seed_ordered = kernel("ws_seed_ordered")?;
     let expand = kernel("ws_expand")?;
@@ -764,7 +767,8 @@ pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
     let rehash = kernel("ws_rehash")?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let group = opts.group.min(expand.max_threads()).min(seed.max_threads());
-    let group_u32 = u32::try_from(group).map_err(|e| SearchError::Load(e.to_string()))?;
+    let group_u32 =
+        u32::try_from(group).map_err(|e| eyre::Report::new(SearchError::Load(e.to_string())))?;
 
     // a dense bitmap is a fixed table of 2^k slots, 2^(k+6) bits, which no state the model
     // reaches fills; the table's smallest size may hold more bits than the model's keys
@@ -811,7 +815,7 @@ pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
         log2_grows: true,
         log_post_level: true,
     };
-    let plain = run_plain(&dev, model.meta(), &cfg, t_setup).map_err(search_error);
+    let plain = run_plain(&dev, model.meta(), &cfg, t_setup);
     drop(dev);
     // written back before the outcome returns, so a later run of the same program loads it
     let archive = lib.finish();
@@ -824,9 +828,18 @@ pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
     })
 }
 
-/// What the shared level loop stopped on, typed by the error it raised: a typed capacity
-/// stop, a buffer that did not fit, the model's Init evidence or checks, else the driver
-fn search_error(e: eyre::Report) -> SearchError {
+/// Why a Metal search or tracer gave no outcome, typed by the error it raised: a stop already
+/// typed, a typed capacity stop, MSL or a pipeline Metal refused (`ws_init_eval`'s too), a
+/// buffer that did not fit, the model's Init evidence or checks, else the driver
+pub(crate) fn search_error(e: eyre::Report) -> SearchError {
+    let e = match e.downcast::<SearchError>() {
+        Ok(s) => return s,
+        Err(e) => e,
+    };
+    let e = match e.downcast::<CompileError>() {
+        Ok(c) => return SearchError::Load(c.0),
+        Err(e) => e,
+    };
     let e = match e.downcast::<warpspec_gpu::CapacityLimit>() {
         Ok(c) => {
             return SearchError::CapacityLimit {
@@ -957,6 +970,68 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
             )
         };
         (read_stats(&stats), len, used)
+    }
+
+    /// Every failure a Metal search or tracer raises settles by its typed source, so a
+    /// pipeline Metal refuses, `ws_init_eval`'s too, is a load stop and never a driver stop
+    #[test]
+    fn a_failure_settles_by_its_typed_source() {
+        let typed = |e: eyre::Report| match search_error(e) {
+            SearchError::Load(m) => format!("load: {m}"),
+            SearchError::Capacity(m) => format!("capacity: {m}"),
+            SearchError::CapacityLimit { kind, message } => format!("{kind:?}: {message}"),
+            SearchError::Device(m) => format!("device: {m}"),
+            SearchError::Stopped(m) => format!("stopped: {m}"),
+            other => format!("{other:?}"),
+        };
+        let refused = "pipeline for ws_init_eval: refused";
+        assert_eq!(
+            typed(eyre::Report::new(CompileError(refused.into()))),
+            format!("load: {refused}")
+        );
+        assert_eq!(
+            typed(eyre::Report::new(AllocError("Init's states".into()))),
+            "capacity: Init's states"
+        );
+        assert_eq!(
+            typed(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
+                warpspec_gpu::CapacityKind::FrontierOverflow,
+                "frontier smaller than Init",
+            ))),
+            "FrontierOverflow: frontier smaller than Init"
+        );
+        assert_eq!(
+            typed(eyre::Report::new(SearchError::Device("no GPU".into()))),
+            "device: no GPU"
+        );
+        assert_eq!(typed(eyre!("lost the device")), "stopped: lost the device");
+    }
+
+    /// MSL Metal will not compile stays a `CompileError` callers of `run` and
+    /// `Tracer::with_run` can downcast, and a load stop for the device boundary
+    #[test]
+    fn msl_metal_refuses_stays_a_typed_compile_error() {
+        let broken = Model::raw_for_test(stepper().meta().clone(), "not MSL".to_string());
+        let opts = Options::fixed(MIN_SLOTS_LOG2, 64);
+        let Err(err) = run(&broken, &opts) else {
+            panic!("a search of MSL Metal refuses");
+        };
+        assert!(err.downcast_ref::<CompileError>().is_some(), "{err:#}");
+        assert!(
+            matches!(search(&broken, &opts), Err(SearchError::Load(_))),
+            "a load stop"
+        );
+        let Err(err) = crate::trace::Tracer::with_run(&broken, crate::trace::MAX_RUN) else {
+            panic!("trace kernels of MSL Metal refuses");
+        };
+        assert!(err.downcast_ref::<CompileError>().is_some(), "{err:#}");
+        assert!(
+            matches!(
+                crate::trace::Tracer::open(&broken, crate::trace::MAX_RUN),
+                Err(SearchError::Load(_))
+            ),
+            "a load stop"
+        );
     }
 
     #[test]

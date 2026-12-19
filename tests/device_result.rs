@@ -4,6 +4,9 @@
 //! a small successor function, and a level-synchronous search over the same function stands
 //! in for the GPU's: it knows which level stopped and every error bit that level raised, but
 //! not which failure TLC's serial search meets first
+
+// the boundary serves every backend's runner, which bind verified artifacts this mock does not
+#[allow(dead_code)]
 #[path = "../src/device.rs"]
 mod device;
 
@@ -12,7 +15,7 @@ use std::num::NonZeroU64;
 
 use device::{
     Backend, ConstraintNames, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Disagreement,
-    Evidence, LevelProgress, Metadata, Mismatch, settle,
+    Evidence, LevelProgress, Metadata, Mismatch, settle, settle_with,
 };
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
@@ -997,6 +1000,95 @@ fn a_display_only_tracer_never_settles_a_run() {
     assert!(matches!(
         settle(&request(&m), Ok(drained), &mut DisplayOnly),
         Err(DeviceStop::Evidence(Evidence::DisplayOnly))
+    ));
+}
+
+/// The tracer opens only for an end the ordered walk settles, after every check that needs
+/// none, and a tracer that fails to open settles as the search's own failure would
+#[test]
+fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
+    fn never() -> Result<&'static mut DisplayOnly, SearchError> {
+        panic!("no tracer opens for this end")
+    }
+    fn refused() -> Result<&'static mut DisplayOnly, SearchError> {
+        Err(SearchError::Load("the trace kernels would not load".into()))
+    }
+    let m = meta(vec![0], true);
+    let view = outcome(
+        Totals {
+            init: 1,
+            gen_all: 1,
+            distinct: 1,
+            ..Totals::default()
+        },
+        Some(Stop::init_view(InitCutoff {
+            generated: 1,
+            distinct: 1,
+        })),
+    );
+    assert!(matches!(
+        settle_with(&request(&m), Ok(view), never),
+        Err(DeviceStop::Evidence(Evidence::InitView))
+    ));
+    let full = Stop::new(ERR_FRONTIER_FULL, 0);
+    let capacity = settle_with(
+        &request(&m),
+        Ok(outcome(Totals::default(), Some(full))),
+        never,
+    )
+    .unwrap();
+    assert!(matches!(
+        capacity.claim().outcome(),
+        SearchExit::Stopped(EngineStop {
+            reason: ClaimStop::Capacity {
+                limit: CapacityKind::FrontierFull
+            },
+            ..
+        })
+    ));
+    let empty = meta(Vec::new(), true);
+    let passed = settle_with(
+        &request(&empty),
+        Ok(outcome(Totals::default(), None)),
+        never,
+    )
+    .unwrap();
+    assert!(matches!(
+        passed.claim().outcome(),
+        SearchExit::Bfs(BfsExit::Finished { roots: 0, .. })
+    ));
+    assert!(matches!(
+        settle_with(&request(&m), Err(SearchError::Device("no GPU".into())), never),
+        Err(DeviceStop::Device(ref e)) if e == "no GPU"
+    ));
+
+    let failed = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 2,
+            depth: 2,
+            ..Totals::default()
+        },
+        Some(Stop::invariant(1)),
+    );
+    assert!(matches!(
+        settle_with(&request(&m), Ok(failed), refused),
+        Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
+    ));
+    let drained = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 1,
+            depth: 1,
+            ..Totals::default()
+        },
+        None,
+    );
+    assert!(matches!(
+        settle_with(&request(&m), Ok(drained), refused),
+        Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
     ));
 }
 
