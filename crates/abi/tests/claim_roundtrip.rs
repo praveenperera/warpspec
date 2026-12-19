@@ -1320,13 +1320,13 @@ fn unassigned_variables_composed_faults_and_site_less_encoding_roundtrip() {
     ));
     roundtrip(
         Simulate,
-        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":2,
+        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":1,
             "end":{"kind":"failure","failure":succ_unassigned}}),
     );
     assert!(matches!(
         reject(
             Simulate,
-            json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":1,
+            json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":0,
                 "end":{"kind":"failure","failure":succ_unassigned}})
         ),
         ClaimError::Simulation
@@ -2120,5 +2120,189 @@ fn continuation_tracks_initial_identity_pruned_paths_and_simulation_init_zero_ge
             json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":7,"end":sim_init_failure})
         ),
         ClaimError::Simulation
+    ));
+}
+
+#[test]
+fn enforces_sim_unassigned_seen_expansion_uninserted_counts_and_transition_identity() {
+    let init0 = json!({"ordinal":0,"state":[0]});
+    let occ0 = json!({"slot":0,"cursor":[],"copy":0});
+    let occ1 = json!({"slot":1,"cursor":[],"copy":0});
+    let step_a = json!({"occurrence":occ0,"state":[1]});
+    let step_a_conflict = json!({"occurrence":occ0,"state":[99]});
+    let step_b = json!({"occurrence":occ1,"state":[2]});
+
+    // Simulation checks allAssigned() before incrementing numOfGenStates:
+    // ordinal=0, steps=0 -> generated=1; ordinal=0, steps=1 -> generated=2
+    let sim_unassigned_d1 = json!({"kind":"failure","failure":{
+        "phase":"successor_unassigned",
+        "path":{"initial":init0,"steps":[]},
+        "occurrence":occ0
+    }});
+    roundtrip(
+        Simulate,
+        json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":1,"end":sim_unassigned_d1}),
+    );
+    assert!(matches!(
+        reject(
+            Simulate,
+            json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":0,"end":sim_unassigned_d1})
+        ),
+        ClaimError::Simulation
+    ));
+    let sim_unassigned_d2 = json!({"kind":"failure","failure":{
+        "phase":"successor_unassigned",
+        "path":{"initial":init0,"steps":[step_a]},
+        "occurrence":occ0
+    }});
+    roundtrip(
+        Simulate,
+        json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":2,"end":sim_unassigned_d2}),
+    );
+    assert!(matches!(
+        reject(
+            Simulate,
+            json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":1,"end":sim_unassigned_d2})
+        ),
+        ClaimError::Simulation
+    ));
+
+    // Exact BFS/Continue rejects distinct == generated on SuccessorUnassigned and non-Kept Successor
+    let two_of_two = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
+    }});
+    let one_of_two = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    for failure in [
+        json!({"phase":"successor_unassigned","path":{"initial":init0,"steps":[]},"occurrence":occ0}),
+        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+            "failure":{"check":"constraint","which":which(),"fault":fault()}}),
+        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+            "failure":{"check":"action_constraint","which":which(),"fault":fault()}}),
+        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+            "failure":{"check":"view","fault":fault()}}),
+        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+            "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+            "failure":{"check":"action_property","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+            "failure":{"check":"action_property","which":which(),"fate":"seen","predicate":{"decision":"violated"}}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":two_of_two,"failure":failure})
+            ),
+            ClaimError::Counts
+        ));
+        roundtrip(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":one_of_two,"failure":failure}),
+        );
+    }
+
+    // Continuation subtracts distinct uninserted successors without double-counting two checks
+    // on the same pruned successor
+    let pruned_inv_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}});
+    let pruned_act_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+        "failure":{"check":"action_property","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}});
+    let seen_act_b = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_b,
+        "failure":{"check":"action_property","which":which(),"fate":"seen","predicate":{"decision":"violated"}}});
+    let two_of_three = json!({"provenance":"exact","totals":{
+        "generated":3,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
+    }});
+    let one_of_three = json!({"provenance":"exact","totals":{
+        "generated":3,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    // Same pruned successor checked twice = 1 uninserted successor -> 2 distinct of 3 generated ok
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":two_of_three,"witnesses":[
+            {"ordinal":0,"failure":pruned_inv_a},
+            {"ordinal":1,"failure":pruned_act_a}
+        ]}),
+    );
+    // Two distinct uninserted successors (occ0 pruned, occ1 seen) -> 2 distinct of 3 generated rejected
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":two_of_three,"witnesses":[
+                {"ordinal":0,"failure":pruned_inv_a},
+                {"ordinal":1,"failure":seen_act_b}
+            ]})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":one_of_three,"witnesses":[
+            {"ordinal":0,"failure":pruned_inv_a},
+            {"ordinal":1,"failure":seen_act_b}
+        ]}),
+    );
+
+    // Expanding a Fate::Seen successor path is rejected in either witness order
+    let seen_act_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+        "failure":{"check":"action_property","which":which(),"fate":"seen","predicate":{"decision":"violated"}}});
+    let deadlock_after_a = json!({"phase":"deadlock","path":{"initial":init0,"steps":[step_a]}});
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":0,"failure":seen_act_a},
+                {"ordinal":1,"failure":deadlock_after_a}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":0,"failure":deadlock_after_a},
+                {"ordinal":1,"failure":seen_act_a}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+
+    // (prefix, occurrence) -> state is unified across path.steps, Successor, Next, and SuccessorUnassigned
+    let kept_inv_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
+        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}});
+    let deadlock_after_conflict =
+        json!({"phase":"deadlock","path":{"initial":init0,"steps":[step_a_conflict]}});
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":0,"failure":kept_inv_a},
+                {"ordinal":1,"failure":deadlock_after_conflict}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":0,"failure":deadlock_after_a},
+                {"ordinal":1,"failure":{"phase":"next","path":{"initial":init0,"steps":[]},
+                    "occurrence":occ0,"fault":fault(),"deadlock":"not_reported"}}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":0,"failure":deadlock_after_a},
+                {"ordinal":1,"failure":{"phase":"successor_unassigned","path":{"initial":init0,"steps":[]},
+                    "occurrence":occ0}}
+            ]})
+        ),
+        ClaimError::Continuation
     ));
 }

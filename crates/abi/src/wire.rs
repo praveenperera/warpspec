@@ -2099,6 +2099,9 @@ pub mod claim {
     }
 
     impl Counts {
+        // `Counts::Exact` assumes compiled search declines/stops rather than emitting exact
+        // totals for a stateful `TLCSet` Pass-2 `doInit` divergence where Pass 1's fingerprint
+        // set holds more distinct states than Pass 2 generated
         fn admit(self, mode: CheckMode) -> Result<(), ClaimError> {
             let c = match self {
                 Self::Unavailable {} => return Ok(()),
@@ -2275,29 +2278,32 @@ pub mod claim {
                 (Self::Exact { totals: c }, OrderedFailure::Successor { path, failure, .. }) => {
                     let steps = path.steps.len() as u64;
                     Self::admit_exact_post_init(c, path, steps.checked_add(1))?;
-                    let proves_new_distinct = match failure {
-                        SuccessorCheck::Invariant { fate, .. }
-                        | SuccessorCheck::ActionProperty { fate, .. } => *fate == Fate::Kept,
-                        SuccessorCheck::Constraint { .. }
-                        | SuccessorCheck::ActionConstraint { .. }
-                        | SuccessorCheck::View { .. } => false,
-                    };
-                    // Worker.addElement checks invariants/implied actions before sEnqueue, so a
-                    // search-ending kept successor is counted in distinct but never queued
-                    if proves_new_distinct
-                        && steps.checked_add(2).is_none_or(|n| {
+                    if failure.proves_new_distinct() {
+                        // Worker.addElement checks invariants/implied actions before sEnqueue, so a
+                        // search-ending kept successor is counted in distinct but never queued
+                        if steps.checked_add(2).is_none_or(|n| {
                             c.distinct < n
                                 || c.diameter < n
                                 || (ends_search && c.queue > c.distinct - n)
-                        })
-                    {
+                        }) {
+                            return Err(ClaimError::Counts);
+                        }
+                    } else if c.distinct >= c.generated {
+                        // A pruned, already-seen, or pre-insertion failing successor was counted
+                        // in generated without adding a new distinct state
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
                 }
                 (Self::Exact { totals: c }, OrderedFailure::SuccessorUnassigned { path, .. }) => {
                     let steps = path.steps.len() as u64;
-                    Self::admit_exact_post_init(c, path, steps.checked_add(1))
+                    Self::admit_exact_post_init(c, path, steps.checked_add(1))?;
+                    // Worker.addElement increments generated before checking allAssigned() and
+                    // does not insert the incomplete successor into the fingerprint set
+                    if c.distinct >= c.generated {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
                 }
                 (Self::Exact { totals: c }, OrderedFailure::TemporalNext { path, edge, .. }) => {
                     let steps = path.steps.len() as u64;
@@ -2505,6 +2511,7 @@ pub mod claim {
                         WalkEnd::Failure {
                             failure:
                                 OrderedFailure::Next { path, .. }
+                                | OrderedFailure::SuccessorUnassigned { path, .. }
                                 | OrderedFailure::Deadlock { path }
                                 | OrderedFailure::TemporalNext { path, .. },
                         } => path
@@ -2513,9 +2520,7 @@ pub mod claim {
                             .checked_add(1)
                             .and_then(|n| n.checked_add(path.steps.len() as u64)),
                         WalkEnd::Failure {
-                            failure:
-                                OrderedFailure::Successor { path, .. }
-                                | OrderedFailure::SuccessorUnassigned { path, .. },
+                            failure: OrderedFailure::Successor { path, .. },
                         } => path
                             .initial
                             .ordinal
@@ -2593,16 +2598,21 @@ pub mod claim {
 
     // Single CheckMode-driven state machine enforcing witness ordering, canonical initial-state
     // identity, pruned-state non-expansion, and deadlock/successor prefix disjointness
+    type PathKey<'a> = (u64, &'a [Step]);
+
     struct ContinuationTracker<'a> {
         mode: CheckMode,
         phase: ContinuationPhase,
         init_states: HashMap<u64, &'a [u64]>,
         pruned_init: HashSet<u64>,
-        pruned_paths: HashSet<(u64, Vec<&'a Step>)>,
+        uninserted_init: HashSet<u64>,
+        uninserted_succ: HashSet<(PathKey<'a>, &'a Occurrence)>,
+        unexpandable_paths: HashSet<(u64, Vec<&'a Step>)>,
         expanded_paths: HashSet<(u64, Vec<&'a Step>)>,
-        last_succ: HashMap<(&'a Path, &'a Occurrence), LastSucc<'a>>,
-        paths_with_successor: HashSet<(u64, &'a [Step])>,
-        deadlocked_paths: HashSet<(u64, &'a [Step])>,
+        step_states: HashMap<(PathKey<'a>, &'a Occurrence), &'a [u64]>,
+        last_succ: HashMap<(PathKey<'a>, &'a Occurrence), LastSucc<'a>>,
+        paths_with_successor: HashSet<PathKey<'a>>,
+        deadlocked_paths: HashSet<PathKey<'a>>,
     }
 
     impl<'a> ContinuationTracker<'a> {
@@ -2612,8 +2622,11 @@ pub mod claim {
                 phase: ContinuationPhase::Init(None),
                 init_states: HashMap::new(),
                 pruned_init: HashSet::new(),
-                pruned_paths: HashSet::new(),
+                uninserted_init: HashSet::new(),
+                uninserted_succ: HashSet::new(),
+                unexpandable_paths: HashSet::new(),
                 expanded_paths: HashSet::new(),
+                step_states: HashMap::new(),
                 last_succ: HashMap::new(),
                 paths_with_successor: HashSet::new(),
                 deadlocked_paths: HashSet::new(),
@@ -2632,27 +2645,45 @@ pub mod claim {
             }
         }
 
+        fn bind_transition(
+            &mut self,
+            prefix: PathKey<'a>,
+            occurrence: &'a Occurrence,
+            state: &'a [u64],
+        ) -> Result<(), ClaimError> {
+            match self.step_states.get(&(prefix, occurrence)) {
+                Some(&seen) if seen != state => Err(ClaimError::Continuation),
+                Some(_) => Ok(()),
+                None => {
+                    self.step_states.insert((prefix, occurrence), state);
+                    Ok(())
+                }
+            }
+        }
+
         fn enter_post_init(&mut self, path: &'a Path) -> Result<(), ClaimError> {
             self.phase = ContinuationPhase::PostInit;
             self.bind_initial(&path.initial)?;
             if self.pruned_init.contains(&path.initial.ordinal) {
                 return Err(ClaimError::Continuation);
             }
-            // Any proper prefix of `path` produced a kept successor, so it cannot be deadlocked
-            // or pruned; `path` itself was dequeued and expanded, so it cannot have been pruned
-            for i in 0..path.steps.len() {
+            // Any proper prefix of `path` produced a kept successor, so it cannot be deadlocked,
+            // pruned, or seen; `path` itself was dequeued and expanded, so it cannot have been
+            // pruned or seen through this path
+            for (i, step) in path.steps.iter().enumerate() {
                 let prefix = (path.initial.ordinal, &path.steps[..i]);
                 if self.deadlocked_paths.contains(&prefix) {
                     return Err(ClaimError::Continuation);
                 }
                 self.paths_with_successor.insert(prefix);
+                self.bind_transition(prefix, &step.occurrence, step.state.as_slice())?;
             }
             for len in 1..=path.steps.len() {
                 let key = (
                     path.initial.ordinal,
                     path.steps[..len].iter().collect::<Vec<_>>(),
                 );
-                if self.pruned_paths.contains(&key) {
+                if self.unexpandable_paths.contains(&key) {
                     return Err(ClaimError::Continuation);
                 }
                 self.expanded_paths.insert(key);
@@ -2738,6 +2769,7 @@ pub mod claim {
                     }
                     if fate == Some(Fate::Pruned) {
                         self.pruned_init.insert(initial.ordinal);
+                        self.uninserted_init.insert(initial.ordinal);
                     }
                     self.phase = ContinuationPhase::Init(Some(LastInit {
                         ordinal: initial.ordinal,
@@ -2753,6 +2785,9 @@ pub mod claim {
                         && *ordinal <= p.ordinal
                     {
                         return Err(ClaimError::Continuation);
+                    }
+                    if matches!(failure, OrderedFailure::InitIncomplete { .. }) {
+                        self.uninserted_init.insert(*ordinal);
                     }
                     self.phase = ContinuationPhase::Init(Some(LastInit {
                         ordinal: *ordinal,
@@ -2789,7 +2824,13 @@ pub mod claim {
                         | SuccessorCheck::View { .. }
                         | SuccessorCheck::ActionProperty { .. } => None,
                     };
-                    let key = (path, &successor.occurrence);
+                    let parent_key = (path.initial.ordinal, path.steps.as_slice());
+                    let key = (parent_key, &successor.occurrence);
+                    self.bind_transition(
+                        parent_key,
+                        &successor.occurrence,
+                        successor.state.as_slice(),
+                    )?;
                     if let Some(p) = self.last_succ.get(&key) {
                         if p.state != successor.state.as_slice() || step_pos < p.step_pos {
                             return Err(ClaimError::Continuation);
@@ -2816,14 +2857,17 @@ pub mod claim {
                             return Err(ClaimError::Continuation);
                         }
                     }
-                    if fate == Some(Fate::Pruned) {
-                        let mut pruned_steps: Vec<&'a Step> = path.steps.iter().collect();
-                        pruned_steps.push(successor);
-                        let pruned_key = (path.initial.ordinal, pruned_steps);
-                        if self.expanded_paths.contains(&pruned_key) {
+                    if !failure.proves_new_distinct() {
+                        self.uninserted_succ.insert(key);
+                    }
+                    if matches!(fate, Some(Fate::Pruned | Fate::Seen)) {
+                        let mut child_steps: Vec<&'a Step> = path.steps.iter().collect();
+                        child_steps.push(successor);
+                        let child_key = (path.initial.ordinal, child_steps);
+                        if self.expanded_paths.contains(&child_key) {
                             return Err(ClaimError::Continuation);
                         }
-                        self.pruned_paths.insert(pruned_key);
+                        self.unexpandable_paths.insert(child_key);
                     }
                     self.last_succ.insert(
                         key,
@@ -2838,9 +2882,11 @@ pub mod claim {
                 }
                 OrderedFailure::SuccessorUnassigned { path, occurrence } => {
                     self.enter_post_init(path)?;
-                    if self.last_succ.contains_key(&(path, occurrence)) {
+                    let key = ((path.initial.ordinal, path.steps.as_slice()), occurrence);
+                    if self.step_states.contains_key(&key) {
                         return Err(ClaimError::Continuation);
                     }
+                    self.uninserted_succ.insert(key);
                     self.mark_has_successor(path)
                 }
                 OrderedFailure::Next {
@@ -2850,7 +2896,8 @@ pub mod claim {
                     ..
                 } => {
                     self.enter_post_init(path)?;
-                    if self.last_succ.contains_key(&(path, occurrence)) {
+                    let key = ((path.initial.ordinal, path.steps.as_slice()), occurrence);
+                    if self.step_states.contains_key(&key) {
                         return Err(ClaimError::Continuation);
                     }
                     if *deadlock == DeadlockAfterError::Reported {
@@ -2886,12 +2933,11 @@ pub mod claim {
                     }
                 }
             }
+            let uninserted = (self.uninserted_init.len() as u64)
+                .saturating_add(self.uninserted_succ.len() as u64);
             if let Counts::Exact { totals } = counts
                 && !tail_triggers_init_replay
-                && totals.distinct
-                    > totals
-                        .generated
-                        .saturating_sub(self.pruned_init.len() as u64)
+                && totals.distinct > totals.generated.saturating_sub(uninserted)
             {
                 return Err(ClaimError::Counts);
             }
@@ -3150,7 +3196,9 @@ pub mod claim {
         }
 
         // TLC's ModelChecker.doInit re-runs Init (Pass 2) keeping Pass 1's fingerprint set
-        // whenever an Init check raises, which can advance initial and distinct past ordinal
+        // whenever an Init check raises, which can advance initial and distinct past ordinal;
+        // `Counts::admit` still enforces `distinct <= generated` because compiled search
+        // declines stateful `TLCSet` Pass-2 divergence
         fn triggers_init_replay(&self, mode: CheckMode) -> bool {
             if mode.init_batch() != InitBatch::Streamed {
                 return false;
@@ -3216,6 +3264,17 @@ pub mod claim {
                 Self::View { .. } => SuccStep::Seen,
                 Self::Invariant { .. } => SuccStep::Invariant,
                 Self::ActionProperty { .. } => SuccStep::ActionProperty,
+            }
+        }
+
+        fn proves_new_distinct(&self) -> bool {
+            match self {
+                Self::Invariant { fate, .. } | Self::ActionProperty { fate, .. } => {
+                    *fate == Fate::Kept
+                }
+                Self::Constraint { .. } | Self::ActionConstraint { .. } | Self::View { .. } => {
+                    false
+                }
             }
         }
 
