@@ -18,7 +18,9 @@
 //! POSTCONDITION reads, the POSTCONDITIONs) into a [`FinalReport`]. What startup left is also
 //! frozen into a [`StartupSnapshot`] for other threads and a compiler, or declined
 //! ([`CompileDecline`]). A run's grant ([`NoEffects`], [`Recorded`] or [`LiveEffects`])
-//! decides its effects for its whole life
+//! decides its effects for its whole life. [`probe`] pairs an effect-free result with proof
+//! that the run skipped nothing. [`ReplayInputs::replay_draws`] checks a complete sequence of
+//! calls against startup's recorded inputs without drawing again
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -63,6 +65,8 @@ mod value;
 use std::path::Path;
 
 use config::AdmittedStack;
+use warpspec_abi::effect_gate::StartupOutcome as StartupStatus;
+use warpspec_abi::{EffectGate, ReuseBlockedReason, SpeculativeReuseProof, can_reuse_speculative};
 
 pub use capability::ProcessGrant;
 pub use capability::{
@@ -104,7 +108,7 @@ pub use snapshot::{
 };
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
-pub use warpspec_tlc_value::draw::DrawRecord;
+pub use warpspec_tlc_value::draw::{DrawCall, DrawRecord, Input as DrawInput};
 pub use warpspec_tlc_value::formats::print_text;
 
 /// Values and name ranks a finalizer cannot infer from the specification
@@ -114,6 +118,90 @@ pub struct ReplayInputs {
     pub draws: DrawRecord,
     /// Names first interned during startup, in TLC's field order
     pub names: Vec<String>,
+}
+
+/// Why a sequence of evaluated calls does not match the recorded startup
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplayError {
+    /// A recorded input reference could not be resolved
+    InvalidRecord(String),
+    /// The operation, its arguments or the number of calls differed at this zero-based position
+    Mismatch(usize),
+}
+
+impl ReplayInputs {
+    /// Replay a complete sequence in order. Return no values on a missing, extra or different
+    /// call, even when the calls before it matched. Replay has no generator or effect grant
+    pub fn replay_draws(
+        self,
+        calls: impl IntoIterator<Item = DrawCall<DrawInput>>,
+    ) -> Result<Vec<String>, ReplayError> {
+        let draws = self.draws.resolve().map_err(ReplayError::InvalidRecord)?;
+        let mut calls = calls.into_iter();
+        let mut values = Vec::with_capacity(draws.len());
+        for (position, draw) in draws.into_iter().enumerate() {
+            if calls.next().as_ref() != Some(&draw.call) {
+                return Err(ReplayError::Mismatch(position));
+            }
+            values.push(draw.result);
+        }
+        if calls.next().is_some() {
+            return Err(ReplayError::Mismatch(values.len()));
+        }
+        Ok(values)
+    }
+}
+
+/// A probe that did not produce an answer
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// An operation the authoritative run must perform was refused
+    Reuse(ReuseBlockedReason),
+    /// Evaluation stopped for another reason
+    Stopped(Stop),
+}
+
+/// The complete result of an effect-free evaluation
+#[derive(Debug)]
+pub enum ProbeAnswer {
+    /// Startup settled the spec without searching
+    Settled(StartupReport),
+    /// The run completed search and finalization
+    Finished(Box<FinalReport>),
+}
+
+/// Run an effect-free check for `gate`. A denied operation disqualifies even a completed
+/// report. A stopped or cancelled evaluation never receives a proof
+pub fn probe(
+    gate: &EffectGate,
+    spec: &Path,
+    cfg: &Path,
+    config: RunConfig<NoEffects>,
+) -> Result<(SpeculativeReuseProof, ProbeAnswer), ProbeFailure> {
+    let probe = capability::Probe::new(gate);
+    let config = RunConfig {
+        grant: probe.clone(),
+        options: config.options,
+        limits: config.limits,
+    };
+    let result = startup(spec, cfg, config, |outcome| match outcome {
+        StartupOutcome::Settled(report) => Ok(ProbeAnswer::Settled(report)),
+        StartupOutcome::Ready(ready) => {
+            let (run, exit) = ready.search()?;
+            Ok(ProbeAnswer::Finished(Box::new(run.finish(exit)?)))
+        }
+    });
+    let ledger = probe.into_ledger();
+    let answer = result.map_err(|stop| match ledger.refusal() {
+        Some(reason) => ProbeFailure::Reuse(reason),
+        None => ProbeFailure::Stopped(stop),
+    })?;
+    let status = match answer {
+        ProbeAnswer::Settled(_) => StartupStatus::Failed,
+        ProbeAnswer::Finished(_) => StartupStatus::Evaluated,
+    };
+    let proof = can_reuse_speculative(ledger.complete(status)).map_err(ProbeFailure::Reuse)?;
+    Ok((proof, answer))
 }
 
 /// Loads and checks the spec `spec` under the cfg `cfg` with `opts` and `limits`, keeping its

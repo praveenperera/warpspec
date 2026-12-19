@@ -1,4 +1,4 @@
-//! The runtime sources build.rs embeds, written out under a caller's directory so a runner
+//! Effect-free checks and the runtime sources build.rs embeds, written out so a runner
 //! builds against them and their pinned Cargo.lock with no repository checkout
 //!
 //! The tree lives at `<base>/runtime/<hash>/`, where the hash covers every embedded path and
@@ -13,6 +13,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
+use warpspec_abi::effect_gate::LiveGrant;
+use warpspec_abi::{EffectGate, EffectGateError, SpeculativeReuseProof};
+use warpspec_interp::{NoEffects, ProbeAnswer, ProbeFailure, RunConfig};
+
+/// A completed probe whose answer stays private until this check selects it
+#[derive(Debug)]
+pub struct Probe {
+    proof: SpeculativeReuseProof,
+    answer: ProbeAnswer,
+}
+
+impl Probe {
+    /// Evaluate without a live host or private writes. A refusal leaves no candidate
+    pub fn run(
+        gate: &EffectGate,
+        spec: &Path,
+        cfg: &Path,
+        config: RunConfig<NoEffects>,
+    ) -> Result<Self, ProbeFailure> {
+        let (proof, answer) = warpspec_interp::probe(gate, spec, cfg, config)?;
+        Ok(Self { proof, answer })
+    }
+
+    /// Release the answer once, only to the issuing gate and only while it has no winner
+    pub fn adopt(self, gate: &mut EffectGate) -> Result<(LiveGrant, ProbeAnswer), EffectGateError> {
+        let grant = gate.adopt_speculative(self.proof).map_err(|r| r.error)?;
+        Ok((grant, self.answer))
+    }
+}
 
 // build.rs describes the whole embedded tree, of which a CPU runner reads only part
 #[allow(dead_code)]
