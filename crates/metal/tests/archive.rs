@@ -6,8 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-use warpspec_lir::Dialect;
-use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options};
 use warpspec_metal::runtime::{ArchiveUse, Gpu, archive_path};
 
@@ -21,15 +19,24 @@ const KERNELS: [&str; 6] = [
     "ws_rehash",
 ];
 
-fn lowered(name: &str) -> Model {
-    let low =
-        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
-    Model {
-        meta: low.meta,
-        msl: low.code,
+#[path = "support/model.rs"]
+mod model;
+use model::lowered;
+#[path = "support/nested.rs"]
+mod nested;
+
+fn archive_source(limit: u64) -> String {
+    let (module, meta) = nested::nested_blocks(limit)
+        .finish_with_meta("archive")
+        .unwrap();
+    let gpu = warpspec_lir::GpuModule::try_from(module).unwrap();
+    warpspec_metal::Model {
+        meta,
+        msl: warpspec_lir::emit(&gpu, warpspec_lir::Dialect::Msl).unwrap(),
         defines: Vec::new(),
         pipeline_cache: None,
     }
+    .source()
 }
 
 /// An empty directory of its own under the test target dir
@@ -67,7 +74,7 @@ fn archives(dir: &Path) -> Vec<String> {
 fn a_second_build_loads_every_pipeline_from_the_archive() {
     let gpu = Gpu::new().expect("a Metal device");
     let dir = scratch("warm");
-    let src = lowered("kvs_small").source();
+    let src = archive_source(6);
 
     let cold = build(&gpu, &src, &dir);
     assert_eq!(
@@ -107,7 +114,7 @@ fn a_second_build_loads_every_pipeline_from_the_archive() {
     );
 
     // another program gets an archive of its own beside it
-    let other = lowered("ewd998_n3").source();
+    let other = archive_source(7);
     assert_ne!(archive_path(&gpu.device, &dir, &other), path);
     assert_eq!(build(&gpu, &other, &dir).as_str(), "cold");
     assert_eq!(archives(&dir).len(), 2);
@@ -118,7 +125,7 @@ fn a_second_build_loads_every_pipeline_from_the_archive() {
 fn a_corrupt_archive_is_compiled_past_and_replaced() {
     let gpu = Gpu::new().expect("a Metal device");
     let dir = scratch("corrupt");
-    let src = lowered("ewd998_n3").source();
+    let src = archive_source(7);
     let path = archive_path(&gpu.device, &dir, &src);
     std::fs::write(&path, b"not a metal binary archive").unwrap();
 
@@ -149,7 +156,7 @@ fn archives_of_another_os_build_or_gpu_and_other_files_are_kept() {
     std::fs::write(&other, b"an archive another OS build wrote").unwrap();
     std::fs::write(&unrelated, b"fn main() {}").unwrap();
 
-    let src = lowered("ewd998_n3").source();
+    let src = archive_source(7);
     assert_eq!(build(&gpu, &src, &dir).as_str(), "cold");
     assert!(other.exists(), "the other machine's archive stays");
     assert!(unrelated.exists(), "the model's other files stay");
@@ -164,7 +171,7 @@ fn archives_of_another_os_build_or_gpu_and_other_files_are_kept() {
 fn a_library_that_built_fewer_pipelines_keeps_the_fuller_archive() {
     let gpu = Gpu::new().expect("a Metal device");
     let dir = scratch("fuller");
-    let src = lowered("kvs_small").source();
+    let src = archive_source(6);
     let path = archive_path(&gpu.device, &dir, &src);
 
     // opened before the other library writes anything, so it starts empty
@@ -195,7 +202,7 @@ fn an_unwritable_cache_still_builds_every_pipeline() {
     // a file where the directory should be
     let blocked = dir.join("models");
     std::fs::write(&blocked, b"").unwrap();
-    let src = lowered("ewd998_n3").source();
+    let src = archive_source(7);
     let use_ = build(&gpu, &src, &blocked.join("key"));
     assert!(
         matches!(

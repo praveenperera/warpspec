@@ -13,16 +13,9 @@ use warpspec_metal::runtime::Gpu;
 use warpspec_metal::trace::{MAX_RUN, Tracer};
 use warpspec_trace::Target;
 
-fn lowered(name: &str) -> Model {
-    let low =
-        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
-    Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    }
-}
+#[path = "support/model.rs"]
+mod model;
+use model::lowered;
 
 fn check(name: &str, slots_log2: u32, frontier: u64, want: (u64, u64, u64)) {
     let model = lowered(name);
@@ -59,9 +52,14 @@ fn every_model_lowers_and_compiles() {
     for name in &names {
         // a model the Metal liveness pass cannot check with its pruned states still compiles
         // without those checks, which is the MSL it would otherwise run
-        let res = warpspec_gen::fixtures::gpu(name, Dialect::Msl)
+        let module = model::source::compile(name);
+        let res = warpspec_lir::lower_module(module.clone(), name, Dialect::Msl)
             .or_else(|b| match b.kind {
-                Kind::PrunedChecks => warpspec_gen::fixtures::gpu_probe(name, Dialect::Msl),
+                Kind::PrunedChecks => warpspec_lir::lower_module_skipping_pruned_checks(
+                    module.into(),
+                    name,
+                    Dialect::Msl,
+                ),
                 _ => Err(b),
             })
             .map_err(|b| b.to_string())
@@ -165,11 +163,12 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
     for name in names {
         // a liveness model with pruned states never reaches the Metal search, and liveness
         // keeps the table anyway
-        let low = match warpspec_gen::fixtures::gpu(&name, Dialect::Msl) {
-            Ok(low) => low,
-            Err(b) if matches!(b.kind, Kind::PrunedChecks) => continue,
-            Err(b) => panic!("{name}: {b}"),
-        };
+        let low =
+            match warpspec_lir::lower_module(model::source::compile(&name), &name, Dialect::Msl) {
+                Ok(low) => low,
+                Err(b) if matches!(b.kind, Kind::PrunedChecks) => continue,
+                Err(b) => panic!("{name}: {b}"),
+            };
         let model = Model {
             meta: low.meta,
             msl: low.code,
@@ -286,14 +285,8 @@ fn gpu_trace_takes_tlc_actions() {
 /// ViewInitGrow's Next breaks Inv at depth 1, which TLC never reaches
 #[test]
 fn init_error_stops_after_inits_level_through_a_growth() {
-    let low = warpspec_gen::fixtures::gpu("view_init_grow", Dialect::Msl).expect("lowers");
-    assert!(low.meta.view && low.meta.view_init_error);
-    let model = Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    };
+    let model = lowered("view_init_grow");
+    assert!(model.meta.view && model.meta.view_init_error);
     // 2^18 slots at a load of 1e-4 grow past 26 states, so Init's 41 pause the step to grow
     for (slots_log2, max, grow_load) in [(18, 20, 1e-4), (18, 18, 0.5)] {
         let opts = Options {
@@ -335,98 +328,11 @@ fn init_error_stops_after_inits_level_through_a_growth() {
 /// to structured MSL without C++ lambdas or GNU statement expressions and execute on Metal
 #[test]
 fn nested_expression_blocks_compile_and_run_on_metal() {
-    use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
-    use warpspec_lir::ir::{Int, Pass, Ty};
-
-    let mut mb = ModuleBuilder::new();
-    mb.set_init(1, vec![0u64], 1);
-    mb.set_check_deadlock(false);
-    mb.add_abi_model_consts().unwrap();
-    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-
-    mb.func("step_score", Ty::Int(Int::U64), false, |fb| {
-        let x = fb.param_typed::<u64>("x", Pass::Value)?;
-        let mut b = fb.body();
-        let found = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
-            let i = eb.let_typed::<u64>("i", TypedVal::lit(0u64))?;
-            eb.infinite_loop(|lb| {
-                lb.if_then(i.get().ge(TypedVal::lit(6u64)), |tb| {
-                    tb.exit_val(lbl, TypedVal::lit(0u64))
-                })?;
-                lb.if_then(i.get().eq(x.get()), |tb| {
-                    tb.exit_val(lbl, i.get() + TypedVal::lit(1u64))
-                })?;
-                lb.assign_typed(&i, i.get() + TypedVal::lit(1u64))
-            })?;
-            eb.exit_val(lbl, TypedVal::lit(0u64))
-        })?;
-        b.ret(found)
-    })
-    .unwrap();
-
-    mb.func(
-        "enabled",
-        Ty::Array(Box::new(Ty::Int(Int::U64)), 1),
-        false,
-        |fb| {
-            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-            let mut b = fb.body();
-            let cur = s.get().index(StagedVal::u64(0))?;
-            let score =
-                TypedVal::<u64>::from_val(b.call("step_score", vec![StagedArg::value(cur)])?)?;
-            let bit = score.gt(TypedVal::lit(0u64)).cast::<u64>();
-            b.ret(StagedVal::array(Ty::Int(Int::U64), vec![bit.into_val()])?)
-        },
-    )
-    .unwrap();
-    mb.func("build", Ty::Int(Int::U32), false, |fb| {
-        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-        let t = fb.param("t", state_ty.clone(), Pass::RefMut)?;
-        let _k = fb.param_typed::<u32>("k", Pass::Value)?;
-        let mut b = fb.body();
-        let cur = s.get().index(StagedVal::u64(0))?;
-        let next = b.call("step_score", vec![StagedArg::value(cur)])?;
-        b.assign(t.place().index(StagedVal::u64(0))?, next)?;
-        let packed = abi::pack_build(
-            &mut b,
-            TypedVal::lit(warpspec_abi::BUILT),
-            TypedVal::lit(1u32),
-        )?;
-        b.ret(packed)
-    })
-    .unwrap();
-    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
-        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-        let mut b = fb.body();
-        let cur = s.get().index(StagedVal::u64(0))?;
-        let next = b.let_typed::<u64>(
-            "next",
-            TypedVal::from_val(b.call("step_score", vec![StagedArg::value(cur)])?)?,
-        )?;
-        b.if_then(next.get().gt(TypedVal::lit(0u64)), |tb| {
-            let t = tb.let_val("t", s.get())?;
-            tb.assign(t.place().index(StagedVal::u64(0))?, next.get())?;
-            tb.sink_generated()?;
-            tb.sink_emit(t.get())?;
-            tb.ret(TypedVal::lit(1u32))
-        })?;
-        b.ret(TypedVal::lit(0u32))
-    })
-    .unwrap();
-    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
-        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-        fb.body().ret(TypedVal::lit(0u32))
-    })
-    .unwrap();
-    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
-        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-        let mut b = fb.body();
-        let cur = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
-        b.ret(cur + TypedVal::lit(1u64))
-    })
-    .unwrap();
-
-    let (m, meta) = mb.finish_with_meta("nested_blocks_metal").unwrap();
+    #[path = "support/nested.rs"]
+    mod nested;
+    let (m, meta) = nested::nested_blocks(6)
+        .finish_with_meta("nested_blocks_metal")
+        .unwrap();
     let m = warpspec_lir::GpuModule::try_from(m).expect("a GPU module");
     let msl = warpspec_lir::emit(&m, Dialect::Msl).expect("emit MSL");
     assert!(!msl.contains("[&]"), "MSL must not contain lambdas:\n{msl}");

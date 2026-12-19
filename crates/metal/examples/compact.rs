@@ -1,4 +1,4 @@
-//! Times the Metal compact search of a checked-in model (model/gen/<name>.rs):
+//! Times the Metal compact search of a catalog model from its TLA+ source:
 //! `cargo run --release -p warpspec-metal --example compact -- <name> <buckets>
 //! [cands] [level_slots_log2] [spill_dir] [spill_ram] [levels]`. `cands` defaults to 2^24 and
 //! the chunk is an eighth of it; with `spill_dir` the search spills there, past `spill_ram`
@@ -6,9 +6,12 @@
 //! taken). Prints one JSON line, with the process's peak resident memory
 
 #[cfg(target_os = "macos")]
+#[path = "../tests/support/model.rs"]
+mod model;
+
+#[cfg(target_os = "macos")]
 fn main() {
     use std::path::PathBuf;
-    use warpspec_metal::Model;
     use warpspec_metal::compact::{self, Options, SpillOptions};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,13 +43,7 @@ fn main() {
                     .map(|s| s.parse().expect("bytes")),
             }),
     };
-    let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Msl).expect("lower");
-    let model = Model {
-        meta: low.meta,
-        msl: low.code,
-        defines: Vec::new(),
-        pipeline_cache: None,
-    };
+    let model = model::lowered(name);
     let out = compact::run(&model, &opts).expect("search");
     let t = out.totals;
     println!(

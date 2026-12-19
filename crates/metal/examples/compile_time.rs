@@ -1,16 +1,19 @@
 //! Times compiling a model's BFS program on Metal, as a check does at startup: `cargo run
-//! --release -p warpspec-metal --example compile_time -- <model.metal | model/gen name>
+//! --release -p warpspec-metal --example compile_time -- <model.metal | catalog name>
 //! [archive dir] [nonce]`. The program is the MSL beside its `.json` metadata (the generator's
 //! `--emit-msl` output) or a checked-in model lowered here; with an archive directory the
 //! pipelines go through the binary archive cache there; a nonce folded into `fingerprint`
 //! gives every kernel code no cache has seen. Prints one JSON line
 
 #[cfg(target_os = "macos")]
+#[path = "../tests/support/model.rs"]
+mod model;
+
+#[cfg(target_os = "macos")]
 fn main() {
     use std::path::Path;
     use std::time::Instant;
 
-    use warpspec_lir::Dialect;
     use warpspec_metal::runtime::Gpu;
 
     // the BFS program's kernels, as `bfs::run` builds them
@@ -25,7 +28,7 @@ fn main() {
     use warpspec_metal::{Model, ModelMeta};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let what = args.first().expect("a .metal file or a model/gen name");
+    let what = args.first().expect("a .metal file or a catalog name");
     let mut model = if what.ends_with(".metal") {
         let msl = std::fs::read_to_string(what).expect("read the MSL");
         let json = std::fs::read_to_string(Path::new(what).with_extension("json"))
@@ -38,13 +41,7 @@ fn main() {
             pipeline_cache: None,
         }
     } else {
-        let low = warpspec_gen::fixtures::gpu(what, Dialect::Msl).expect("lower");
-        Model {
-            meta: low.meta,
-            msl: low.code,
-            defines: Vec::new(),
-            pipeline_cache: None,
-        }
+        model::lowered(what)
     };
     let archive = args.get(1).filter(|a| !a.is_empty() && *a != "-");
     if let Some(nonce) = args.get(2) {
