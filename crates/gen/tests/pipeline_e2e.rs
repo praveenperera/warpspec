@@ -79,6 +79,56 @@ fn packed_verdict_and_first_failure() {
 }
 
 #[test]
+fn compiled_assignments_count_lazy_repeats_but_not_normalized_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Assignments.tla");
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init NEXT Next CHECK_DEADLOCK FALSE",
+    )
+    .unwrap();
+    for (body, generated, distinct) in [
+        (
+            r#"S(k) == {<<k,k>>} \cup ((k..k) \X (k..k))
+Init == x = <<0,0>>
+Next == x = <<0,0>> /\ x' \in S(1)"#,
+            3,
+            2,
+        ),
+        (
+            r#"Z == UNION {{0, 1}, {1, 2}}
+Init == x = 0
+Next == x' \in Z \cup {1}"#,
+            10,
+            3,
+        ),
+    ] {
+        std::fs::write(
+            &spec,
+            format!("---- MODULE Assignments ----\nEXTENDS Integers\nVARIABLE x\n{body}\n===="),
+        )
+        .unwrap();
+        for backend in ["jit", "rustc", "auto", "interp"] {
+            let out = Command::new(binary())
+                .args(["check", "--json", "--cpu-backend", backend])
+                .arg(&spec)
+                .output()
+                .unwrap();
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(0), "{backend}: {result}");
+            assert_eq!(
+                result["cpu_backend"],
+                if backend == "auto" { "jit" } else { backend }
+            );
+            assert_eq!(
+                result["stats"],
+                json!({"generated":generated,"distinct":distinct,"depth":2})
+            );
+        }
+    }
+}
+
+#[test]
 fn an_empty_interval_function_cannot_prove_record_nonmembership() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Interval.tla");

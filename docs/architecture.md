@@ -6,6 +6,8 @@ The interpreter and generator share `warpspec-sema` for module and Java override
 
 A compiled checker gets the model identity, active checks, search mode and state width from `claim_request` on a verdict-ready startup projection. An ASSUME that stops the queue leaves only the original interpreter eligible to finish Init. The compiler also declines record-set membership when it cannot prove that the candidate has a record form: TLC can reject an interval function even when its domain is empty.
 
+Compiled counts distinguish assignments from distinct states. A lazy union returned by an operator can assign the same successor twice. In contrast, TLC flattens an enumeration of enumerated sets under `UNION` and removes duplicates before assignment.
+
 `bind_claim` checks the request and binds the registers and seen states to the run. Each table needs either data from the same name store or proof that the finalizers and trace recovery cannot read it. A supplied seen set must contain exactly one row per distinct state.
 
 `accept_claim` accepts a completed search with consistent recorded totals and an empty queue without running another search. The compiled engine owns the exhaustive result. For a failure, the interpreter follows indexed discoveries from Init to the failing step and checks the actual emissions and cause before it evaluates ALIAS. For a lasso, it checks the closing edge, temporal predicates, acceptance sets and fairness on the supplied walk. Only a dispatcher failure without counts at the stop point needs an ordered recount.

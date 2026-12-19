@@ -19,14 +19,16 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
-use super::env::{Bound, Env, let_frame, lookup, push};
+use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::{
     Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, too_large,
     unsupported,
 };
+use crate::pipeline::analysis::{Application, OperatorCall};
 use crate::pipeline::core_ir::{
     Bound as PlanBound, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, IterPlan, Sort,
 };
@@ -233,6 +235,15 @@ impl<'a> Spec<'a> {
     /// The members `x' \in e` assigns, in TLC's order
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         let id = Some(e.id());
+        // evaluating the call as a canonical set would discard repeated assignments
+        if let ExprKind::Call(_, args) = &e.kind
+            && !args.is_empty()
+            && let Application::LazyOperator(OperatorCall::Global(op, args)) =
+                self.applications.get(e.id(), Entry::Value)?
+        {
+            let (body, inner) = self.call_frame(&Callable::Global(*op), args, env)?;
+            return self.unfold(|s| s.stream(body, &inner, st));
+        }
         if let Some((a, b, aenv)) = self.union_of(e, env) {
             // TLC evaluates `\cup`'s left operand before its right, then asks the first side
             // that reduces to take the other: two that reduce make one normalized set; one
@@ -557,6 +568,17 @@ impl<'a> Spec<'a> {
         match &e.kind {
             ExprKind::SetEnum(_) | ExprKind::SetMap(..) => Class::Reducible,
             ExprKind::Builtin(BuiltinId::Range, _) => Class::Reducible,
+            // UnionValue.union flattens an enumeration of enumerations immediately
+            // an interval is reducible but is not itself a SetEnumValue
+            ExprKind::Builtin(BuiltinId::BigUnion, args) => match args.as_slice() {
+                [arg]
+                    if matches!(&arg.kind, ExprKind::SetEnum(xs)
+                    if xs.iter().all(|x| matches!(x.kind, ExprKind::SetEnum(_)))) =>
+                {
+                    Class::Reducible
+                }
+                _ => Class::Unknown,
+            },
             ExprKind::SetFilter(b, _) => self.class_at(&b.set, env, next),
             // TLC asks the side that reduces to compute these: `\cup` reduces only when both
             // sides do, `\cap` when either does, and `\` when its left side does
@@ -592,7 +614,6 @@ impl<'a> Spec<'a> {
                 | BuiltinId::Union
                 | BuiltinId::Intersect
                 | BuiltinId::SetMinus
-                | BuiltinId::BigUnion
                 | BuiltinId::Nat
                 | BuiltinId::IntSet,
                 _,
