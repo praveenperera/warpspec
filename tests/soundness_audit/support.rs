@@ -89,7 +89,7 @@ pub enum Tlc<'a> {
 pub enum Run {
     /// `--cpu-backend interp`
     Interp,
-    /// The default backend on a cold check, which runs tier 0 first
+    /// The default backend on a cold check (currently compiled-first until tier 0 returns)
     AutoCold,
     /// The Cranelift JIT with exact storage
     Jit,
@@ -99,7 +99,7 @@ pub enum Run {
     JitSpill,
     /// The rustc runner
     Rustc,
-    /// The default backend once [`Run::Jit`] cached the model, so tier 0 does not run
+    /// The default backend after [`Run::Jit`] (currently compiled-first until cache flags return)
     AutoWarm,
 }
 
@@ -116,10 +116,12 @@ impl Run {
     ];
 
     /// The backend and flags of this run, spilling under `spill`
+    /// Until cache flags and tier-0 fallback return to the CLI, `AutoCold` and `AutoWarm`
+    /// both run `--cpu-backend auto` on the compiled-first path
     fn args(self, spill: &Path) -> Vec<String> {
         let (backend, flags): (&str, &[&str]) = match self {
-            Run::Interp => ("interp", &["--no-cache"]),
-            Run::AutoCold => ("auto", &["--no-cache"]),
+            Run::Interp => ("interp", &[]),
+            Run::AutoCold => (AUTO_COLD, &[]),
             Run::Jit => ("jit", &[]),
             Run::JitCompact | Run::JitSpill => ("jit", &["--compact", "1024"]),
             Run::Rustc => ("rustc", &[]),
@@ -199,7 +201,7 @@ pub fn check_fixture_env(
 /// 0 searches, reports `want`, returning the report: the compiled tier runs first, and tier
 /// 0 takes over where the generator refuses the spec
 pub fn assert_promoted(module: &str, want: &Tlc) -> Value {
-    let args = ["--no-cache", "--cpu-backend", "auto"].map(String::from);
+    let args = ["--cpu-backend", AUTO_COLD].map(String::from);
     let (code, v) = check_fixture_env(module, &args, &[("WARPSPEC_TIER0_MAX_STATES", "0")]);
     assert_report(&format!("{module} promoted"), code, v, want)
 }
@@ -207,33 +209,32 @@ pub fn assert_promoted(module: &str, want: &Tlc) -> Value {
 /// `warpspec check` of the fixture `module` on `backend`, cold, so the default backend runs
 /// tier 0 first
 pub fn check_fixture(module: &str, backend: &str) -> (Option<i32>, Value) {
-    let args = ["--no-cache", "--cpu-backend", backend].map(String::from);
+    let args = ["--cpu-backend", backend].map(String::from);
     check_fixture_with(module, &args)
 }
 
 /// `warpspec tlc -workers 1` on the fixture `module` and its cfg with `backend` as the CPU
-/// backend, cold: a cache of its own, so the default backend runs tier 0 first. Its exit
+/// backend, with tier 0 enabled for the default backend. Its exit
 /// code and what it printed
 pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
-    let cache = tempfile::tempdir().expect("a cache directory");
+    let cpu = crate::harness::cpu_backend(backend);
+    assert_eq!(
+        cpu, "auto",
+        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
+    );
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .args(["tlc", "-workers", "1", "-config", &c, &s])
-        .env("WARPSPEC_CACHE_DIR", cache.path())
+    let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c, &s])
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", backend)
-        .env_remove("WARPSPEC_TIER0")
-        .current_dir(crate::harness::repo())
         .output()
         .expect("run warpspec tlc");
     (out.status.code(), crate::harness::stdout(&out))
 }
 
 /// Asserts `warpspec tlc` on the fixture `module` exits `exit` and prints each of `has` on
-/// the interpreter and on the default backend cold, which runs tier 0 first
+/// both the interpreter and the default backend
 pub fn assert_tlc_adapter(module: &str, exit: i32, has: &[&str]) {
     for backend in ["interp", "auto"] {
         let (code, text) = tlc_fixture(module, backend);
@@ -397,23 +398,19 @@ pub fn write_module(dir: &Path, name: &str, text: &str) {
 }
 
 /// The exit code and output of `warpspec tlc -workers 1 -fp 0 args` run in `dir` on
-/// `backend`, with no GPU; [`AUTO_COLD`] runs the default backend on a cache of its own, so
+/// `backend`, with no GPU; [`AUTO_COLD`] runs the default backend, so
 /// tier 0 checks first
 pub fn tlc(dir: &Path, backend: &str, args: &[&str]) -> (Option<i32>, String) {
+    let cpu = crate::harness::cpu_backend(backend);
+    assert_eq!(
+        cpu, "auto",
+        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
+    );
     let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
     full.extend_from_slice(args);
-    let cold = tempfile::tempdir().expect("a cache directory");
-    let cache = match backend == AUTO_COLD {
-        true => cold.path().to_path_buf(),
-        false => crate::harness::cache_dir(),
-    };
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    let out = crate::harness::tier0(&full)
         .current_dir(dir)
-        .args(&full)
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
-        .env("WARPSPEC_CACHE_DIR", cache)
-        .env_remove("WARPSPEC_TIER0")
         .output()
         .expect("warpspec tlc runs");
     let text = format!(
@@ -852,79 +849,18 @@ pub fn assert_spill_refuses_prints(at: &str, code: Option<i32>, v: &Value) {
     );
 }
 
-/// Run the compiled model directly to inspect the private runner protocol
+/// Placeholder for the direct host runner protocol used by `print_order` and `trace_rebuild`;
+/// always panics until the compiled-runner protocol returns
 pub fn run_bfs_files(
     spec: &Path,
     conf: &Path,
     backend: &str,
     extra: &[&str],
 ) -> std::process::Output {
-    use crate::harness::gen_cmd;
-    use std::process::Command;
-    let name = arg(spec);
-    match backend {
-        "jit" => {
-            let rs = spec.with_extension("rs");
-            let lir = spec.with_extension("lir");
-            let desc = spec.with_extension("json");
-            let gen_out = gen_cmd()
-                .args([
-                    "--no-effects",
-                    "--emit-lir",
-                    arg(&lir),
-                    arg(spec),
-                    arg(conf),
-                    arg(&rs),
-                ])
-                .output()
-                .expect("run warpspec __gen");
-            assert!(
-                gen_out.status.success(),
-                "warpspec __gen failed for {name}: {}",
-                String::from_utf8_lossy(&gen_out.stderr)
-            );
-            Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .args([
-                    "__runner",
-                    "--model",
-                    arg(&rs),
-                    "--description",
-                    arg(&desc),
-                    "--",
-                    "gen-cpu-bfs",
-                    "--installed",
-                    "--no-trace",
-                ])
-                .args(extra)
-                .output()
-                .expect("run warpspec __runner")
-        }
-        "rustc" => {
-            let built = run(&[
-                "check",
-                arg(spec),
-                arg(conf),
-                "--cpu",
-                "--cpu-backend",
-                "rustc",
-                "--build-only",
-                "--json",
-            ]);
-            let v = json(&built);
-            assert_eq!(built.status.code(), Some(0), "{name} rustc build: {v}");
-            let runner = Path::new(v["cache"]["dir"].as_str().expect("cache dir")).join("runner");
-            Command::new(runner)
-                .args([
-                    "gen-cpu-bfs",
-                    "--model",
-                    "user_spec",
-                    "--skip-liveness",
-                    "--no-trace",
-                ])
-                .args(extra)
-                .output()
-                .expect("run rustc runner")
-        }
-        other => panic!("unexpected backend {other}"),
-    }
+    panic!(
+        "run_bfs_files has no host runner protocol implementation \
+         (backend={backend}, spec={}, conf={}, extra={extra:?})",
+        spec.display(),
+        conf.display()
+    );
 }

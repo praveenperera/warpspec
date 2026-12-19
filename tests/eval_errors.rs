@@ -7,12 +7,15 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/pipeline.rs"]
+mod pipeline;
 
 use std::process::{Command, Output};
 
 use serde_json::Value;
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
-use harness::{cache_dir, json, repo, run, stdout};
+use harness::{json, repo, run, stdout};
 
 const ERRORS: &str = "tests/specs/tlc/Errors.tla";
 
@@ -21,6 +24,30 @@ fn check(cfg: &str) -> (Output, Value) {
     let out = run(&["check", ERRORS, &cfg, "--cpu", "--json"]);
     let v = json(&out);
     (out, v)
+}
+
+#[test]
+fn check_rejects_malformed_reports() {
+    let mut out = run(&[
+        "check",
+        "tests/specs/tier0/SymView.tla",
+        "--cpu",
+        "--cpu-backend",
+        harness::AUTO_COLD,
+        "--json",
+    ]);
+    let report = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["result"], "ok");
+    assert_eq!(harness::counts(&report), (101, 101, 101));
+
+    for bad in ["", "{", "{}", "null", "[]", r#"{"result":"ok"} {}"#] {
+        out.stdout = bad.as_bytes().to_vec();
+        assert!(
+            std::panic::catch_unwind(|| json(&out)).is_err(),
+            "accepted {bad:?}"
+        );
+    }
 }
 
 /// The values of `x` along the report's trace
@@ -263,7 +290,6 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
             expect(&args, &out, &v, message, trace, pruned);
             assert_eq!(v["cpu_backend"], backend, "{args:?}: {v}");
         }
-        let args = [&args[..], &["--no-cache"]].concat();
         let out = harness::tier0(&args).output().expect("run warpspec");
         let v = json(&out);
         expect(&args, &out, &v, message, trace, pruned);
@@ -334,10 +360,8 @@ fn an_action_property_error_stops_with_its_trace() {
 #[test]
 fn tlc_frames_the_errors_with_tlcs_codes() {
     let frame_of = |cfg: &str, spec: &str| {
-        // TLC's command line takes no --cache-dir, so the cache comes from the environment
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-tool", "-config", cfg, spec])
-            .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
             .output()
@@ -456,30 +480,18 @@ Next ==
     for (name, spec_src) in cases {
         let spec_path = dir.path().join(format!("{name}.tla"));
         let cfg_path = dir.path().join(format!("{name}.cfg"));
-        let rs_path = dir.path().join(format!("{name}.rs"));
+        let cfg = "INIT Init\nNEXT Next\n";
         std::fs::write(&spec_path, spec_src).expect("write spec");
-        std::fs::write(&cfg_path, "INIT Init\nNEXT Next\n").expect("write cfg");
+        std::fs::write(&cfg_path, cfg).expect("write cfg");
 
-        // 1. Codegen to Rust
-        let gen_out = warpspec_gen::run_in_process([
-            "warpspec-gen",
-            spec_path.to_str().expect("spec path"),
-            cfg_path.to_str().expect("cfg path"),
-            rs_path.to_str().expect("rs path"),
-        ]);
-        assert_eq!(
-            gen_out.exit_code, None,
-            "{name}: warpspec-gen failed: {}",
-            gen_out.stderr
-        );
-        let (model, _) = warpspec_gen::direct_lir::stage_model([
-            std::path::Path::new("warpspec-gen"),
-            &spec_path,
-            &cfg_path,
-            &rs_path,
-        ])
-        .unwrap();
-        let lir = warpspec_gen::direct_lir::lower(&model).unwrap();
+        let fixture = pipeline::Fixture::load(name, spec_src, cfg).unwrap();
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let package = fixture
+            .compile(request, Default::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let lir = package.lir().expect("verdict module");
+        let rust = warpspec_lir::rust_emit::emit_rust(lir).expect("Rust code generation");
+        assert!(!rust.trim().is_empty(), "{name}: empty Rust source");
         let gpu = warpspec_lir::GpuModule::try_from(lir.clone()).expect("a GPU module");
         let lower = |dialect| warpspec_lir::lower_module(lir.clone(), name, dialect).unwrap();
         let cuda_lowered = lower(warpspec_lir::Dialect::Cuda);
@@ -493,7 +505,7 @@ Next ==
             .unwrap_or_else(|e| panic!("{name}: direct PTX lowering failed: {e}"));
         assert!(kernels.ptx().is_some());
 
-        let compiled = warpspec_cranelift::CompiledModel::compile(&lir)
+        let compiled = warpspec_cranelift::CompiledModel::compile(lir)
             .unwrap_or_else(|e| panic!("{name}: Cranelift JIT compile failed: {e}"));
         let counts = warpspec_cranelift::bfs::search(&compiled);
         assert_eq!(
@@ -507,23 +519,20 @@ Next ==
             "{name}: unexpected Cranelift JIT BFS counts"
         );
 
-        // 4. End-to-end CLI check on Cranelift JIT (tier0 off) and rustc (tier0 off)
+        // force each compiler so the interpreter cannot mask a failure
         for backend in ["jit", "rustc"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .args([
-                    "check",
-                    spec_path.to_str().expect("spec path"),
-                    cfg_path.to_str().expect("cfg path"),
-                    "--cpu",
-                    "--cpu-backend",
-                    backend,
-                    "--no-cache",
-                    "--json",
-                ])
-                .env("WARPSPEC_TIER0", "off")
-                .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .output()
-                .expect("run warpspec");
+            let out = harness::warpspec(&[
+                "check",
+                spec_path.to_str().expect("spec path"),
+                cfg_path.to_str().expect("cfg path"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .env("WARPSPEC_TIER0", "off")
+            .output()
+            .expect("run warpspec");
             assert_eq!(
                 out.status.code(),
                 Some(0),
@@ -544,7 +553,7 @@ Next ==
 fn div_and_mod_neg_one_reachable_semantics_match_tlc() {
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // normal `\div (-1)` negates values cleanly on JIT, rustc, and tier 0
+    // normal `\div (-1)` negates values cleanly on JIT, rustc, interpreter, and cold auto
     let ok_spec = dir.path().join("DivNegOneOk.tla");
     let ok_cfg = dir.path().join("DivNegOneOk.cfg");
     std::fs::write(
@@ -560,27 +569,34 @@ Inv == y = 0 \/ y = -x
     )
     .expect("write spec");
     std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
-    for (backend, tier0) in [("jit", "off"), ("rustc", "off"), ("auto", "on")] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        cmd.args([
+    for (backend, want_engine) in [
+        ("jit", Some("jit")),
+        ("rustc", Some("rustc")),
+        ("interp", Some("interp")),
+        (harness::AUTO_COLD, None),
+    ] {
+        let out = harness::warpspec(&[
             "check",
             ok_spec.to_str().expect("spec"),
             ok_cfg.to_str().expect("cfg"),
             "--cpu",
-            "--no-cache",
+            "--cpu-backend",
+            backend,
             "--json",
         ])
-        .env("WARPSPEC_CACHE_DIR", cache_dir());
-        if backend != "auto" {
-            cmd.args(["--cpu-backend", backend]);
-        }
-        if tier0 == "off" {
-            cmd.env("WARPSPEC_TIER0", "off");
-        }
-        let out = cmd.output().expect("run warpspec");
+        .output()
+        .expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");
+        if let Some(engine) = want_engine {
+            assert_eq!(v["cpu_backend"], engine, "{backend}: {v}");
+        } else {
+            assert!(
+                matches!(v["cpu_backend"].as_str(), Some("interp" | "jit")),
+                "{backend}: {v}"
+            );
+        }
         assert_eq!(v["stats"]["distinct"], 9, "{backend}: {v}");
         assert_eq!(v["stats"]["generated"], 14, "{backend}: {v}");
     }
@@ -601,21 +617,18 @@ Next == x' = x % (-1)
     .expect("write spec");
     std::fs::write(&mod_err_cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
     for backend in ["jit", "rustc"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                mod_err_spec.to_str().expect("spec"),
-                mod_err_cfg.to_str().expect("cfg"),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--no-cache",
-                "--json",
-            ])
-            .env("WARPSPEC_TIER0", "off")
-            .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .output()
-            .expect("run warpspec");
+        let out = harness::warpspec(&[
+            "check",
+            mod_err_spec.to_str().expect("spec"),
+            mod_err_cfg.to_str().expect("cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .env("WARPSPEC_TIER0", "off")
+        .output()
+        .expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
