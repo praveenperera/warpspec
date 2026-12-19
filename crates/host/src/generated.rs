@@ -64,6 +64,68 @@ impl<const W: usize> InitTable<W> for &'static [([u64; W], [u64; W], u64)] {
     }
 }
 
+/// What the ordered walk found one build to be, parsed from a `trace_build` event's
+/// `outcome`, `code` and `site` operands
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildOutcome {
+    /// Kept by the CONSTRAINT and ACTION_CONSTRAINT
+    Kept,
+    /// Pruned, its checks failing with `code`, 0 when they pass
+    Pruned { code: u32 },
+    /// A failed check with its `FAULT_*` code, at the overflow site it left
+    Failed { fault: u32, site: u64 },
+    /// A count past `MULT_MAX`, at `FORK_SITE`
+    Fork,
+}
+
+impl BuildOutcome {
+    /// The outcome of a `trace_build` event's operands, None for an outcome no walk writes
+    /// or operands its outcome contradicts
+    pub fn of_event(outcome: u32, code: u32, site: u64) -> Option<Self> {
+        use warpspec_abi::trace_recovery::{TraceSlots, TracedBuild};
+        Some(match TracedBuild::from_wire(outcome)? {
+            TracedBuild::Kept if code == 0 && site == warpspec_abi::NO_SITE => Self::Kept,
+            TracedBuild::Pruned if site == warpspec_abi::NO_SITE => Self::Pruned { code },
+            TracedBuild::Failed => Self::Failed { fault: code, site },
+            TracedBuild::Fork if code == 0 && site == TraceSlots::FORK_SITE => Self::Fork,
+            TracedBuild::Kept | TracedBuild::Pruned | TracedBuild::Fork => return None,
+        })
+    }
+}
+
+/// One enabled build the ordered walk reports: the physical slot that made it, the copies
+/// TLC counts of it, the slot's cursor before it and the successor it built, partial for a
+/// failed build or a fork
+#[derive(Clone, Copy, Debug)]
+pub struct OrderedBuild<'a, St> {
+    pub slot: u32,
+    pub copies: u32,
+    pub cursor: &'a [u64],
+    pub outcome: BuildOutcome,
+    pub state: &'a St,
+}
+
+/// How a model's ordered walk over one state ended
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedWalk {
+    /// The walk ran, returning the copies it counted through the last build it reported,
+    /// saturating at `u32::MAX`
+    Walked(u32),
+    /// The model has no ordered walk
+    Missing,
+    /// The walk reported an event the ordered walk never writes, or a build whose operands
+    /// contradict its outcome
+    Malformed,
+}
+
+/// The sink of the stand-in walk `models!` compiles for a model written before the ordered
+/// walk, which has none of its own
+#[doc(hidden)]
+pub trait MissingOrderedWalk<St> {
+    /// Walks `s` as the model's own walks allow, returning what the ordered walk would
+    fn without_walk(&mut self, s: &St) -> u32;
+}
+
 /// What the drivers need from one generated model
 pub trait Spec: 'static {
     /// Words per state
@@ -142,8 +204,12 @@ pub trait Spec: 'static {
     fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> Result<()>;
     /// Calls `f` with each successor of `s` and the slot that built it
     fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St));
-    /// Visit original scalar builds until the callback stops, or None for missing evidence
-    fn original_builds(_: &Self::St, _: &mut dyn FnMut(u32, u32, &Self::St) -> bool) -> Option<u32> { None }
+    /// Runs the model's ordered walk (`traced_ordered`) over `s`, calling `visit` with every
+    /// enabled build in `successors`' order until it returns true. A model without the walk,
+    /// such as one loaded through the model ABI, answers [`OrderedWalk::Missing`]
+    fn ordered_builds(_: &Self::St, _: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+        OrderedWalk::Missing
+    }
     /// Calls `f` with the slot, failure code and starting cursor of each successor of `s` that
     /// CONSTRAINT or ACTION_CONSTRAINT prunes and that fails a check TLC still makes on it
     fn traced_pruned(s: &Self::St, f: &mut dyn FnMut(u32, u32, &[u64]));
@@ -2017,11 +2083,13 @@ macro_rules! intern_of {
 /// to the invoking file) as `pub mod name`, implements [`Spec`] for its `Params`, and
 /// defines `pub struct Models`, the [`Registry`] of them all. A model that runs TLC's
 /// runtime operators is listed with `[runtime]` after its path, and reaches the runtime
-/// (`crate::rt`) as `super::ws_rt`. Only this package's binary invokes it, since it reads
-/// this package's `lean` feature
+/// (`crate::rt`) as `super::ws_rt`. A model listed as `name as "label" => ...` answers to
+/// `label` instead of `name`, in [`SpecMeta::name`] and the registry, so a runner can list
+/// it under the name a claim request gives it. Only this package's binary invokes it, since
+/// it reads this package's `lean` feature
 #[macro_export]
 macro_rules! models {
-    ($($name:ident => $path:literal $([$rt:ident])?),* $(,)?) => {
+    ($($name:ident $(as $label:literal)? => $path:literal $([$rt:ident])?),* $(,)?) => {
         #[allow(unused_imports)]
         use $crate::rt as ws_rt;
 
@@ -2091,7 +2159,7 @@ macro_rules! models {
 
                 fn meta() -> &'static $crate::generated::SpecMeta {
                     static META: $crate::generated::SpecMeta = $crate::generated::SpecMeta {
-                        name: stringify!($name),
+                        name: $crate::__model_name!($name $($label)?),
                         code: $crate::generated::ModelCode::Generated(include_bytes!($path)),
                         check_deadlock: $name::CHECK_DEADLOCK,
                         symmetry: $crate::symmetry_of!($name),
@@ -2205,34 +2273,87 @@ macro_rules! models {
                     Ok($name::trace::fmt_var(s, i, out)?)
                 }
 
-                fn original_builds(s: &Self::St, visit: &mut dyn FnMut(u32, u32, &Self::St) -> bool) -> Option<u32> {
-                    // family callbacks omit the starting cursor needed to identify a build
-                    if $name::trace::FAMILY { return None; }
+                fn ordered_builds(
+                    s: &Self::St,
+                    visit: &mut dyn FnMut($crate::generated::OrderedBuild<'_, Self::St>) -> bool,
+                ) -> $crate::generated::OrderedWalk {
                     struct Builds<'a> {
-                        visit: &'a mut dyn FnMut(u32, u32, &$name::State) -> bool,
-                        complete: bool,
+                        visit: &'a mut dyn FnMut($crate::generated::OrderedBuild<'_, $name::State>) -> bool,
+                        end: Option<$crate::generated::OrderedWalk>,
                     }
+                    impl Builds<'_> {
+                        fn malformed(&mut self) -> bool {
+                            self.end = Some($crate::generated::OrderedWalk::Malformed);
+                            true
+                        }
+                    }
+                    // the ordered walk reports every build as a build event and nothing else
                     impl $name::TraceSink for Builds<'_> {
-                        fn trace_kept(&mut self, slot: u32, copies: u32, state: &$name::State) -> bool {
-                            (self.visit)(slot, copies, state)
+                        fn trace_kept(&mut self, _: u32, _: u32, _: &$name::State) -> bool {
+                            self.malformed()
                         }
                         fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
-                            self.complete = false;
-                            true
+                            self.malformed()
                         }
                         fn trace_overflow(&mut self, _: u32, _: u64, _: bool, _: &[u64]) -> bool {
-                            self.complete = false;
-                            true
+                            self.malformed()
                         }
-                        // the ordered walk alone reports builds, and this sink walks the full one
-                        fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &$name::State) -> bool {
-                            self.complete = false;
-                            true
+                        fn trace_build(&mut self, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: &[u64], state: &$name::State) -> bool {
+                            if copies == 0 {
+                                return self.malformed();
+                            }
+                            match $crate::generated::BuildOutcome::of_event(outcome, code, site) {
+                                Some(outcome) => (self.visit)($crate::generated::OrderedBuild { slot, copies, cursor, outcome, state }),
+                                None => self.malformed(),
+                            }
                         }
                     }
-                    let mut builds = Builds { visit, complete: true };
-                    let count = $name::traced_successors(s, &mut builds);
-                    builds.complete.then_some(count)
+                    impl $crate::generated::MissingOrderedWalk<$name::State> for Builds<'_> {
+                        // the full walk names every build of a model without family cursors
+                        // only when it reports no pruned or failed build
+                        fn without_walk(&mut self, s: &$name::State) -> u32 {
+                            struct Kept<'b, 'a>(&'b mut Builds<'a>);
+                            impl $name::TraceSink for Kept<'_, '_> {
+                                fn trace_kept(&mut self, slot: u32, copies: u32, state: &$name::State) -> bool {
+                                    if copies == 0 {
+                                        return self.0.malformed();
+                                    }
+                                    let outcome = $crate::generated::BuildOutcome::Kept;
+                                    (self.0.visit)($crate::generated::OrderedBuild { slot, copies, cursor: &[], outcome, state })
+                                }
+                                fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
+                                    self.0.end = Some($crate::generated::OrderedWalk::Missing);
+                                    true
+                                }
+                                fn trace_overflow(&mut self, _: u32, _: u64, _: bool, _: &[u64]) -> bool {
+                                    self.0.end = Some($crate::generated::OrderedWalk::Missing);
+                                    true
+                                }
+                                fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &$name::State) -> bool {
+                                    self.0.malformed()
+                                }
+                            }
+                            if $name::trace::FAMILY {
+                                self.end = Some($crate::generated::OrderedWalk::Missing);
+                                return 0;
+                            }
+                            $name::traced_successors(s, &mut Kept(self))
+                        }
+                    }
+                    // a model written before the ordered walk existed has none, and its glob
+                    // import below then leaves this stand-in in scope
+                    #[allow(dead_code)]
+                    fn traced_ordered<S: $crate::generated::MissingOrderedWalk<$name::State>>(s: &$name::State, sink: &mut S) -> u32 {
+                        sink.without_walk(s)
+                    }
+                    let ws_s = s;
+                    let mut ws_builds = Builds { visit, end: None };
+                    let count = {
+                        #[allow(unused_imports)]
+                        use $name::*;
+                        traced_ordered(ws_s, &mut ws_builds)
+                    };
+                    ws_builds.end.unwrap_or($crate::generated::OrderedWalk::Walked(count))
                 }
 
                 fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
@@ -2350,11 +2471,11 @@ macro_rules! models {
         pub struct Models;
 
         impl $crate::generated::Registry for Models {
-            const NAMES: &'static [&'static str] = &[$(stringify!($name)),*];
+            const NAMES: &'static [&'static str] = &[$($crate::__model_name!($name $($label)?)),*];
 
             fn with<F: $crate::generated::WithModel>(name: &str, f: F) -> $crate::ModelResult<F::Out> {
                 match name {
-                    $(stringify!($name) => Ok(f.run::<$name::Params>()),)*
+                    $($crate::__model_name!($name $($label)?) => Ok(f.run::<$name::Params>()),)*
                     other => {
                         // a registry with no models (`models! {}`) never runs `f`
                         ::core::mem::drop(f);
@@ -2363,6 +2484,19 @@ macro_rules! models {
                 }
             }
         }
+    };
+}
+
+/// The name a model `models!` lists answers to: the string it gives after `as`, such as the
+/// claim request's model a runner binds to, else the module's identifier
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __model_name {
+    ($name:ident) => {
+        stringify!($name)
+    };
+    ($name:ident $label:literal) => {
+        $label
     };
 }
 

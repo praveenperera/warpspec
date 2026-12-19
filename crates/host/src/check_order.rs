@@ -2671,6 +2671,140 @@ fn violations<P: Spec>(
         .collect()
 }
 
+const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
+
+/// The coordinates the interpreter replays an emission by: its TLC action and its position
+/// among that action's emissions from the parent, every copy one emission, with an empty
+/// cursor for the first. A parent's actions come in nondecreasing order
+#[derive(Default)]
+struct ReplayCursor(Option<(u32, u64)>);
+
+impl ReplayCursor {
+    /// The next emission's occurrence, None for actions out of order
+    fn next(&mut self, action: u32) -> Option<warpspec_abi::wire::claim::Occurrence> {
+        let n = match self.0 {
+            Some((previous, next)) if previous == action => next,
+            Some((previous, _)) if previous > action => return None,
+            _ => 0,
+        };
+        self.0 = Some((action, n.checked_add(1)?));
+        Some(warpspec_abi::wire::claim::Occurrence {
+            slot: action,
+            cursor: if n == 0 { vec![] } else { vec![n] },
+            copy: 0,
+        })
+    }
+}
+
+/// What stops a claim's expansion row at an ordered build
+enum RowStop {
+    /// A failure the claim states as TLC's answer
+    Fault(warpspec_abi::wire::claim::ExpansionFault),
+    /// A value outside the state encoding, at its site
+    Encoding(std::num::NonZeroU64),
+    /// A new kept successor whose invariants gave no evidence the claim can carry
+    Unchecked,
+    /// Evidence the claim cannot carry
+    Refusal(&'static str),
+}
+
+impl RowStop {
+    fn encoding(site: u64) -> Self {
+        std::num::NonZeroU64::new(site).map_or(Self::Refusal("invalid encoding site"), Self::Encoding)
+    }
+}
+
+/// The stop a pruned successor's failing check `code` makes, as the device boundary settles
+/// it: a violated invariant is TLC's answer, a sequence cut short or an invariant outside the
+/// encoding an encoding limit, and anything else evidence the claim does not carry
+fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
+    use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
+    use warpspec_abi::check_order::Fate;
+    use warpspec_abi::wire::claim::{Check, ExpansionFault, Predicate, SuccessorCheck};
+    let Some(check) = PrunedCheck::from_code(code) else {
+        return RowStop::Refusal("invalid pruned check code");
+    };
+    let code = match check {
+        PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE),
+        PrunedCheck::Property { .. } => {
+            return RowStop::Refusal("missing pruned property evidence");
+        }
+        PrunedCheck::Invariant { code, .. } => code,
+    };
+    let Some(decoded) = decode_inv_code(code) else {
+        return RowStop::Refusal("invalid pruned check code");
+    };
+    match decoded.kind {
+        // a pruned code names one invariant, where -continue checks them all
+        InvFailureKind::Violated if mode == CheckMode::Continue => {
+            RowStop::Refusal("missing continued pruned invariant evidence")
+        }
+        InvFailureKind::Violated => {
+            let which = P::meta()
+                .invariant_names
+                .get(decoded.index)
+                .and_then(|name| {
+                    Some(Check {
+                        index: u32::try_from(decoded.index).ok()?,
+                        name: (*name).to_owned().try_into().ok()?,
+                    })
+                });
+            match which {
+                Some(which) => RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which,
+                    fate: Fate::Pruned,
+                    predicate: Predicate::Violated {},
+                })),
+                None => RowStop::Refusal("missing invariant"),
+            }
+        }
+        InvFailureKind::EvalError => RowStop::Refusal("missing pruned invariant fault evidence"),
+        InvFailureKind::Overflow => RowStop::encoding(warpspec_abi::NO_SITE),
+    }
+}
+
+/// The stop a failed build makes, by the rules the GPU ordered records follow: an encoding
+/// limit names a site table entry or none, an error Next raises names its own sentinel or
+/// table entry, and a constraint that raised, a successor left unassigned, an unknown fault
+/// or a site its fault never carries is evidence the claim does not carry
+fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Occurrence) -> RowStop {
+    use warpspec_abi::wire::claim::{ExpansionFault, Fault as ClaimFault};
+    use warpspec_abi::{FaultKind, SiteRef, classify_site};
+    let Some(kind) = FaultKind::from_code(fault) else {
+        return RowStop::Refusal("unknown build fault");
+    };
+    if kind.is_pruning() {
+        return RowStop::Refusal("missing constraint fault evidence");
+    }
+    let classified = classify_site(site);
+    match (kind.raised(), classified) {
+        (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
+        (None, SiteRef::Table(_) | SiteRef::None) => RowStop::encoding(site),
+        (
+            None,
+            SiteRef::EvalError
+            | SiteRef::Composed
+            | SiteRef::Generated
+            | SiteRef::Fork
+            | SiteRef::Truncated,
+        ) => RowStop::Refusal("invalid encoding limit site"),
+        (Some(RaisedKind::Unknown), _) => RowStop::Refusal("missing raised fault evidence"),
+        (
+            Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)),
+            SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed,
+        ) => RowStop::Fault(ExpansionFault::Next {
+            occurrence,
+            fault: ClaimFault { site, raised },
+        }),
+        // an error on a successor already generated counts it, which a fault before
+        // generation does not; NO_SITE, fork and truncated belong to other records
+        (
+            Some(RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined),
+            SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated,
+        ) => RowStop::Refusal("invalid raised fault site"),
+    }
+}
+
 pub(crate) fn original_search<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &warpspec_abi::wire::claim::Request,
@@ -2682,11 +2816,12 @@ pub(crate) fn original_search<P: Spec>(
         BreadthFirst, ExpansionDelta, InitPrefix, VisitEnd, WalkStats,
     };
     use warpspec_abi::wire::claim::{
-        Admission, BfsExit, ContinueExit, DfidExit, Emission, Event, Expansion, ExpansionExit,
-        ExpansionFault, FatalEvent, FinishedCounts, History, InitExit, InitFault, InitTail,
-        Initial, InitialCheck, Occurrence, Predicate, Progress, Search, SearchExit, SimulationExit,
-        SuccessorCheck, Visit, WalkEnd, WalkInit,
+        Admission, BfsExit, Candidate, ContinueExit, DfidExit, Emission, EngineStop, Event,
+        Expansion, ExpansionExit, ExpansionFault, FatalEvent, FinishedCounts, History, InitExit,
+        InitFault, InitTail, Initial, InitialCheck, Predicate, Progress, Search, SearchExit,
+        SimulationExit, Stop, SuccessorCheck, Visit, WalkEnd, WalkInit,
     };
+    use crate::generated::{BuildOutcome, OrderedWalk};
     let mode = request.search.mode();
     let meta = P::meta();
     let batch = mode.init_batch() == InitBatch::Whole;
@@ -2839,89 +2974,162 @@ pub(crate) fn original_search<P: Spec>(
         };
         let mut stop = None;
         let mut built = 0u64;
-        let count = P::original_builds(&state, &mut |slot, copies, target| {
-            built = built.saturating_add(u64::from(copies));
-            for copy in 0..copies {
-                let candidate = seen.admit(*target);
-                let new = candidate.admission == Admission::New;
-                let emission = row.emissions.len() as u64;
-                row.emissions.push(Emission {
-                    occurrence: Occurrence {
-                        slot,
-                        cursor: vec![],
-                        copy,
-                    },
-                    candidate,
-                });
-                if !new {
-                    continue;
-                }
-                let checks = match violations::<P>(mode, false, target) {
-                    Ok(checks) => checks,
-                    Err(e) => {
-                        stop = Some(Err(e));
-                        return true;
-                    }
-                };
-                for which in checks {
-                    let failure = SuccessorCheck::Invariant {
-                        which,
-                        fate: Fate::Kept,
-                        predicate: Predicate::Violated {},
-                    };
-                    if mode == CheckMode::Continue {
-                        events.push(Event::Successor {
-                            row: index as u64,
-                            emission,
-                            failure,
+        let mut replay = ReplayCursor::default();
+        let walk = P::ordered_builds(&state, &mut |b| {
+            if b.copies == 0 {
+                stop = Some(RowStop::Refusal("malformed original build evidence"));
+                return true;
+            }
+            built = built.saturating_add(u64::from(b.copies));
+            let Some(action) = meta
+                .tlc_action_ids
+                .get(b.slot as usize)
+                .copied()
+                .filter(|a| *a != warpspec_abi::NO_SLOT)
+            else {
+                stop = Some(RowStop::Refusal("missing TLC action evidence"));
+                return true;
+            };
+            match b.outcome {
+                BuildOutcome::Kept => {
+                    for _ in 0..b.copies {
+                        let Some(occurrence) = replay.next(action) else {
+                            stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
+                            return true;
+                        };
+                        let candidate = seen.admit(*b.state);
+                        let new = candidate.admission == Admission::New;
+                        let emission = row.emissions.len() as u64;
+                        row.emissions.push(Emission {
+                            occurrence,
+                            candidate,
                         });
-                    } else {
-                        stop = Some(Ok(ExpansionFault::Check(failure)));
-                        return true;
+                        if !new {
+                            continue;
+                        }
+                        let Ok(checks) = violations::<P>(mode, false, b.state) else {
+                            stop = Some(RowStop::Unchecked);
+                            return true;
+                        };
+                        for which in checks {
+                            let failure = SuccessorCheck::Invariant {
+                                which,
+                                fate: Fate::Kept,
+                                predicate: Predicate::Violated {},
+                            };
+                            if mode == CheckMode::Continue {
+                                events.push(Event::Successor {
+                                    row: index as u64,
+                                    emission,
+                                    failure,
+                                });
+                            } else {
+                                stop = Some(RowStop::Fault(ExpansionFault::Check(failure)));
+                                return true;
+                            }
+                        }
                     }
+                    false
+                }
+                BuildOutcome::Pruned { code } => {
+                    for _ in 0..b.copies {
+                        let Some(occurrence) = replay.next(action) else {
+                            stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
+                            return true;
+                        };
+                        row.emissions.push(Emission {
+                            occurrence,
+                            candidate: Candidate {
+                                state: b.state.as_ref()[..P::words()].to_vec(),
+                                admission: Admission::Pruned,
+                            },
+                        });
+                        // TLC stops at the first copy whose check fails
+                        if code != 0 {
+                            stop = Some(pruned_failure::<P>(mode, code));
+                            return true;
+                        }
+                    }
+                    false
+                }
+                BuildOutcome::Failed { fault, site } => {
+                    stop = Some(match replay.next(action) {
+                        Some(occurrence) => failed_build(fault, site, occurrence),
+                        None => RowStop::Refusal(ACTIONS_OUT_OF_ORDER),
+                    });
+                    true
+                }
+                BuildOutcome::Fork => {
+                    stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE));
+                    true
                 }
             }
-            false
         });
         let emitted = row.emissions.len() as u64;
+        let inserted = (seen.states.len() - before) as u64;
         history.rows.push(row);
-        if count == Some(u32::MAX) || count.map(u64::from) != Some(built) {
+        let count = match walk {
+            OrderedWalk::Walked(count) => count,
+            OrderedWalk::Missing => {
+                return Ok(refusal(
+                    "missing original build evidence",
+                    Progress::Unavailable,
+                ));
+            }
+            OrderedWalk::Malformed => {
+                return Ok(refusal(
+                    "malformed original build evidence",
+                    Progress::Unavailable,
+                ));
+            }
+        };
+        // a saturated count can hide builds the walk never reported
+        if count == u32::MAX || u64::from(count) != built {
             return Ok(refusal(
                 "missing original build evidence",
                 Progress::Unavailable,
             ));
         }
-        if emitted == 0 && request.deadlock {
-            stop = Some(Ok(ExpansionFault::Deadlock));
+        // pruned successors count as generated, so only a row with no emission deadlocks
+        if stop.is_none() && emitted == 0 && request.deadlock {
+            stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
         }
-        if let Some(failure) = stop {
-            let exit = ExpansionExit {
-                history,
-                failure: match failure {
-                    Ok(fault) => fault,
-                    Err(_) => {
-                        let delta = ExpansionDelta::from_visit(emitted, 0, (seen.states.len() - before) as u64, VisitEnd::Inserted);
-                        let progress = delta.and_then(|d| frontier.as_mut()?.expand(d)).map_or(Progress::Unavailable, Progress::WorkerStop);
-                        return Ok(refusal("missing successor invariant evidence", progress));
-                    }
-                },
-            };
-            return Ok(if mode == CheckMode::Continue {
-                SearchExit::Continue(ContinueExit::Interrupted {
-                    earlier: events,
-                    terminal: Box::new(FatalEvent::Expansion(exit)),
-                })
-            } else {
-                SearchExit::Bfs(BfsExit::ExpansionFailure(exit))
-            });
+        match stop {
+            None => {}
+            Some(RowStop::Fault(failure)) => {
+                let exit = ExpansionExit { history, failure };
+                return Ok(if mode == CheckMode::Continue {
+                    SearchExit::Continue(ContinueExit::Interrupted {
+                        earlier: events,
+                        terminal: Box::new(FatalEvent::Expansion(exit)),
+                    })
+                } else {
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(exit))
+                });
+            }
+            Some(RowStop::Unchecked) => {
+                let delta =
+                    ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Inserted);
+                let progress = delta
+                    .and_then(|d| frontier.as_mut()?.expand(d))
+                    .map_or(Progress::Unavailable, Progress::WorkerStop);
+                return Ok(refusal("missing successor invariant evidence", progress));
+            }
+            Some(RowStop::Encoding(site)) => {
+                let delta = ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Settled);
+                let progress = delta
+                    .and_then(|d| frontier.as_mut()?.expand(d))
+                    .filter(|counts| counts.reachable())
+                    .map_or(Progress::Unavailable, Progress::WorkerStop);
+                return Ok(SearchExit::Stopped(EngineStop {
+                    reason: Stop::Encoding { site },
+                    progress,
+                }));
+            }
+            Some(RowStop::Refusal(why)) => return Ok(refusal(why, Progress::Unavailable)),
         }
-        let delta = ExpansionDelta::from_visit(
-            emitted,
-            0,
-            (seen.states.len() - before) as u64,
-            VisitEnd::Settled,
-        )
-        .ok_or_else(|| eyre!("invalid expansion counts"))?;
+        let delta = ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Settled)
+            .ok_or_else(|| eyre!("invalid expansion counts"))?;
         totals = frontier
             .as_mut()
             .and_then(|f| f.expand(delta))
@@ -3819,6 +4027,388 @@ mod tests {
             assert!(ambiguous(ERR_TABLE_FULL | ERR_DEADLOCK, 0, false, sym));
             assert!(ambiguous(ERR_TABLE_FULL | ERR_ENCODING, 0, false, sym));
             assert!(ambiguous(ERR_TABLE_FULL | ERR_INVARIANT, 1, false, sym));
+        }
+    }
+
+    /// The claim search over ordered builds a test scripts: x = 0 is the one initial state,
+    /// and `ordered_builds` reports the scripted builds from it, none from any other state
+    mod ordered_claims {
+        use super::*;
+        use crate::generated::{BuildOutcome, OrderedBuild, OrderedWalk};
+        use warpspec_abi::check_order::Fate;
+        use std::cell::RefCell;
+        use warpspec_abi::wire::claim::{
+            Admission, BfsExit, Candidate, Emission, EngineStop, ExpansionFault, Fault as ClaimFault,
+            Occurrence, Request, Search, SearchExit, Stop, SuccessorCheck,
+        };
+        use warpspec_abi::{FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_EVAL, FAULT_MODULE, FAULT_OVERFLOW};
+
+        /// How the scripted walk's returned count relates to the builds it reported
+        #[derive(Clone, Copy)]
+        enum Count {
+            Exact,
+            Saturated,
+            OneShort,
+        }
+
+        struct Script {
+            builds: Vec<(u32, u32, BuildOutcome, u64)>,
+            count: Count,
+            malformed: bool,
+        }
+
+        thread_local! {
+            static SCRIPT: RefCell<Script> = const { RefCell::new(Script { builds: Vec::new(), count: Count::Exact, malformed: false }) };
+        }
+
+        struct Scripted;
+
+        impl Spec for Scripted {
+            const W: usize = 1;
+            type St = [u64; 1];
+
+            fn meta() -> &'static SpecMeta {
+                static META: SpecMeta = SpecMeta {
+                    name: "scripted",
+                    code: ModelCode::Generated(b"scripted"),
+                    check_deadlock: true,
+                    symmetry: false,
+                    init_generated: 1,
+                    init_error: None,
+                    view: false,
+                    invariant_names: &["Inv"],
+                    inv_one_code: false,
+                    dense_key_bits: 0,
+                    var_names: &["x"],
+                    slot_names: &["A", "B", "Hidden"],
+                    // slot 2 names no TLC action
+                    tlc_action_ids: &[0, 1, warpspec_abi::NO_SLOT],
+                    init_pruned: &[],
+                    init_replay: InitReplay::Indexed(&[0]),
+                    pruned_checks: true,
+                    live: LiveMeta {
+                        on: false,
+                        state_atoms: 0,
+                        step_atoms: 0,
+                        atom_names: &[],
+                        fair: &[],
+                        init: &[],
+                        action: &[],
+                        checks: &[],
+                        tableau: None,
+                        solutions: &[],
+                        safety_sinks: &[],
+                    },
+                    intern: None,
+                    runtime: None,
+                    labels_each_copy: true,
+                };
+                &META
+            }
+
+            fn init() -> &'static [Self::St] {
+                static INIT: [[u64; 1]; 1] = [[0]];
+                &INIT
+            }
+
+            fn load(w: &[u64]) -> Self::St {
+                [w[0]]
+            }
+
+            fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
+                unreachable!("the claim search walks ordered builds")
+            }
+
+            // x = 9 violates Inv
+            fn invariants_hold(s: &Self::St) -> u32 {
+                u32::from(s[0] == 9)
+            }
+
+            fn invariant_failures(s: &Self::St, f: &mut dyn FnMut(u32)) {
+                let c = Self::invariants_hold(s);
+                if c != 0 {
+                    f(c);
+                }
+            }
+
+            fn fingerprint(s: &Self::St) -> u64 {
+                s[0] + 1
+            }
+
+            fn fingerprint_hi(s: &Self::St) -> u64 {
+                s[0] + 1
+            }
+
+            type Fp = u64;
+
+            fn fp(s: &Self::St) -> u64 {
+                s[0] + 1
+            }
+
+            fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+                Some(v.run())
+            }
+
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+
+            fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+
+            fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+
+            fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+                0
+            }
+
+            fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+                None
+            }
+
+            fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+                0
+            }
+
+            fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+                0
+            }
+
+            fn decode_var(_: &Self::St, _: usize) -> Result<crate::trace::Val> {
+                unreachable!()
+            }
+
+            fn fmt_var(_: &Self::St, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+
+            fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+            fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+                if s[0] != 0 {
+                    return OrderedWalk::Walked(0);
+                }
+                SCRIPT.with_borrow(|script| {
+                    if script.malformed {
+                        return OrderedWalk::Malformed;
+                    }
+                    let mut n = 0u32;
+                    for &(slot, copies, outcome, word) in &script.builds {
+                        n = n.saturating_add(copies);
+                        let (cursor, state) = ([0u64], [word]);
+                        if visit(OrderedBuild { slot, copies, cursor: &cursor, outcome, state: &state }) {
+                            break;
+                        }
+                    }
+                    OrderedWalk::Walked(match script.count {
+                        Count::Exact => n,
+                        Count::Saturated => u32::MAX,
+                        Count::OneShort => n - 1,
+                    })
+                })
+            }
+
+            fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+            fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+                unreachable!()
+            }
+
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+                unreachable!()
+            }
+
+            fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+
+            fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+                None
+            }
+
+            fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+                unreachable!()
+            }
+        }
+
+        /// The claim search's exit over `builds` from x = 0, its count as `count` says
+        fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
+            SCRIPT.with_borrow_mut(|s| *s = Script { builds, count, malformed: false });
+            let request = Request {
+                model: "scripted".to_owned().try_into().unwrap(),
+                words: 1.try_into().unwrap(),
+                deadlock,
+                liveness: false,
+                search,
+            };
+            original_search::<Scripted>(&mut Discoveries::new(), &request).unwrap()
+        }
+
+        fn settle(builds: Vec<(u32, u32, BuildOutcome, u64)>) -> SearchExit {
+            settle_with(builds, Count::Exact, Search::Bfs, false)
+        }
+
+        fn refusal(exit: &SearchExit) -> &str {
+            match exit {
+                SearchExit::Stopped(EngineStop { reason: Stop::Refusal { reason }, .. }) => reason.as_str(),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn encoding(exit: &SearchExit) -> u64 {
+            match exit {
+                SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site }, .. }) => site.get(),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn expansion(exit: &SearchExit) -> &warpspec_abi::wire::claim::ExpansionExit {
+            match exit {
+                SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => e,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn at(slot: u32, n: u64) -> Occurrence {
+            Occurrence { slot, cursor: if n == 0 { vec![] } else { vec![n] }, copy: 0 }
+        }
+
+        const KEPT: BuildOutcome = BuildOutcome::Kept;
+
+        #[test]
+        fn replay_coordinates_count_each_tlc_action_and_every_copy() {
+            // A twice (the second build with 2 copies), B once: TLC actions 0, 0, 0, 1
+            let exit = settle_with(vec![(0, 1, KEPT, 1), (0, 2, KEPT, 2), (1, 1, KEPT, 9)], Count::Exact, Search::Bfs, false);
+            let e = expansion(&exit);
+            let row: Vec<_> = e.history.rows[0].emissions.iter().map(|e| (e.occurrence.clone(), e.candidate.admission.clone())).collect();
+            assert_eq!(
+                row,
+                [
+                    (at(0, 0), Admission::New),
+                    (at(0, 1), Admission::New),
+                    (at(0, 2), Admission::Seen { discovery: 2 }),
+                    (at(1, 0), Admission::New),
+                ]
+            );
+            assert!(matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Kept, .. }) if which.name.as_str() == "Inv"));
+            // actions out of order, or a slot naming none, cannot be replayed
+            assert_eq!(refusal(&settle(vec![(1, 1, KEPT, 1), (0, 1, KEPT, 2)])), ACTIONS_OUT_OF_ORDER);
+            assert_eq!(refusal(&settle(vec![(2, 1, KEPT, 1)])), "missing TLC action evidence");
+            assert_eq!(refusal(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
+        }
+
+        #[test]
+        fn a_pass_counts_pruned_successors_as_generated() {
+            let exit = settle(vec![(0, 1, KEPT, 1), (0, 2, BuildOutcome::Pruned { code: 0 }, 5)]);
+            let SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 }) = exit else { panic!("{exit:?}") };
+            assert_eq!((totals.initial, totals.generated, totals.distinct, totals.queue), (1, 4, 2, 0));
+        }
+
+        #[test]
+        fn a_pruned_failure_settles_by_its_code() {
+            let pruned = |code| settle(vec![(0, 1, KEPT, 1), (1, 1, BuildOutcome::Pruned { code }, 5)]);
+            let exit = pruned(1);
+            let e = expansion(&exit);
+            assert!(matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Pruned, .. }) if which.index == 0));
+            assert_eq!(
+                e.history.rows[0].emissions[1],
+                Emission { occurrence: at(1, 0), candidate: Candidate { state: vec![5], admission: Admission::Pruned } }
+            );
+            assert_eq!(encoding(&pruned(PRUNED_TRUNC)), warpspec_abi::TRUNCATED_SITE);
+            assert_eq!(encoding(&pruned(1 | INV_OVF)), warpspec_abi::NO_SITE);
+            assert_eq!(refusal(&pruned(1 | INV_EVAL)), "missing pruned invariant fault evidence");
+            assert_eq!(refusal(&pruned(PRUNED_PROP | 1)), "missing pruned property evidence");
+            assert_eq!(refusal(&pruned(PRUNED_PROP)), "invalid pruned check code");
+            assert_eq!(refusal(&pruned(2)), "missing invariant");
+            // a pruned code names one invariant, where -continue checks every one
+            let exit = settle_with(vec![(1, 1, BuildOutcome::Pruned { code: 1 }, 5)], Count::Exact, Search::Continue, false);
+            assert_eq!(refusal(&exit), "missing continued pruned invariant evidence");
+        }
+
+        #[test]
+        fn a_failed_build_settles_as_the_gpu_records_do() {
+            let failed = |fault, site| settle(vec![(0, 1, KEPT, 1), (0, 1, BuildOutcome::Failed { fault, site }, 0)]);
+            // an error Next raises, at the occurrence after the kept one
+            for site in [0, 3, warpspec_abi::COMPOSED_SITE] {
+                let exit = failed(FAULT_EVAL | FAULT_MODULE, site);
+                let e = expansion(&exit);
+                assert_eq!(e.failure, ExpansionFault::Next { occurrence: at(0, 1), fault: ClaimFault { site, raised: RaisedKind::Module } });
+                assert_eq!(e.history.rows[0].emissions.len(), 1);
+            }
+            let exit = failed(FAULT_ASSERT, 0);
+            assert!(matches!(expansion(&exit).failure, ExpansionFault::Next { fault: ClaimFault { raised: RaisedKind::Assert, .. }, .. }));
+            // encoding limits name a site table entry or none
+            assert_eq!(encoding(&failed(FAULT_OVERFLOW, 4)), 4);
+            assert_eq!(encoding(&failed(FAULT_OVERFLOW, warpspec_abi::NO_SITE)), warpspec_abi::NO_SITE);
+            for site in [0, warpspec_abi::COMPOSED_SITE, warpspec_abi::GENERATED_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
+                assert_eq!(refusal(&failed(FAULT_OVERFLOW, site)), "invalid encoding limit site");
+            }
+            for site in [warpspec_abi::GENERATED_SITE, warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
+                assert_eq!(refusal(&failed(FAULT_EVAL, site)), "invalid raised fault site");
+            }
+            assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
+            assert_eq!(refusal(&failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
+            assert_eq!(refusal(&failed(FAULT_EVAL | FAULT_ACTION_CONSTRAINT, 0)), "missing constraint fault evidence");
+            assert_eq!(refusal(&failed(FAULT_ASSERT | FAULT_CONSTRAINT, 0)), "missing constraint fault evidence");
+            assert_eq!(refusal(&failed(0, 0)), "unknown build fault");
+            assert_eq!(refusal(&failed(1 << 20, 0)), "unknown build fault");
+            assert_eq!(refusal(&failed(FAULT_EVAL | warpspec_abi::FAULT_UNKNOWN, 0)), "missing raised fault evidence");
+        }
+
+        #[test]
+        fn a_fork_is_an_encoding_limit_and_a_fault_is_no_deadlock() {
+            let exit = settle(vec![(0, 1, KEPT, 1), (1, 1, BuildOutcome::Fork, 0)]);
+            assert_eq!(encoding(&exit), warpspec_abi::FORK_SITE);
+            let SearchExit::Stopped(EngineStop { progress, .. }) = &exit else { panic!() };
+            assert_eq!(
+                *progress,
+                warpspec_abi::search_counts::Progress::WorkerStop(warpspec_abi::search_counts::WorkerStop { initial: 1, generated: 2, distinct: 2, queue: 1, diameter: 2 })
+            );
+            // an error in Next on a state with no other build outranks its deadlock
+            let exit = settle_with(vec![(0, 1, BuildOutcome::Failed { fault: FAULT_EVAL, site: 0 }, 0)], Count::Exact, Search::Bfs, true);
+            assert!(matches!(expansion(&exit).failure, ExpansionFault::Next { .. }));
+            let exit = settle_with(vec![], Count::Exact, Search::Bfs, true);
+            assert_eq!(expansion(&exit).failure, ExpansionFault::Deadlock);
+        }
+
+        #[test]
+        fn counts_the_walk_cannot_vouch_for_are_refused() {
+            let builds = || vec![(0, 1, KEPT, 1), (0, 1, KEPT, 2)];
+            assert!(matches!(settle_with(builds(), Count::Exact, Search::Bfs, false), SearchExit::Bfs(BfsExit::Finished { .. })));
+            for count in [Count::Saturated, Count::OneShort] {
+                assert_eq!(refusal(&settle_with(builds(), count, Search::Bfs, false)), "missing original build evidence");
+            }
+            SCRIPT.with_borrow_mut(|s| s.malformed = true);
+            let request = Request {
+                model: "scripted".to_owned().try_into().unwrap(),
+                words: 1.try_into().unwrap(),
+                deadlock: false,
+                liveness: false,
+                search: Search::Bfs,
+            };
+            let exit = original_search::<Scripted>(&mut Discoveries::new(), &request).unwrap();
+            assert_eq!(refusal(&exit), "malformed original build evidence");
+        }
+
+        #[test]
+        fn build_events_parse_as_the_ordered_walk_writes_them() {
+            use warpspec_abi::trace_recovery::TracedBuild;
+            let (kept, pruned, failed, fork) = (TracedBuild::Kept.as_wire(), TracedBuild::Pruned.as_wire(), TracedBuild::Failed.as_wire(), TracedBuild::Fork.as_wire());
+            let none = warpspec_abi::NO_SITE;
+            assert_eq!(BuildOutcome::of_event(kept, 0, none), Some(BuildOutcome::Kept));
+            assert_eq!(BuildOutcome::of_event(pruned, 3, none), Some(BuildOutcome::Pruned { code: 3 }));
+            assert_eq!(BuildOutcome::of_event(failed, 2, 7), Some(BuildOutcome::Failed { fault: 2, site: 7 }));
+            assert_eq!(BuildOutcome::of_event(fork, 0, warpspec_abi::FORK_SITE), Some(BuildOutcome::Fork));
+            for (outcome, code, site) in [(kept, 1, none), (kept, 0, 3), (pruned, 0, 3), (fork, 1, warpspec_abi::FORK_SITE), (fork, 0, none), (4, 0, none)] {
+                assert_eq!(BuildOutcome::of_event(outcome, code, site), None, "{outcome} {code} {site}");
+            }
         }
     }
 }

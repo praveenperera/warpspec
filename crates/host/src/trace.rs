@@ -1247,7 +1247,7 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
         self.out.kids.codes.push(code);
         self.out.parents.push(self.parent);
         self.out.slots.push(warpspec_abi::NO_SLOT);
-        self.kept += 1;
+        self.kept = self.kept.saturating_add(1);
         if self.stop.matches_kept(code) {
             self.hit = true;
         }

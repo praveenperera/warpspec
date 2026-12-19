@@ -15,8 +15,11 @@ use std::process::Command;
 
 use runner::runtime::Tree;
 use runner::rustc::{self, Refused};
+use warpspec_abi::check_order::Fate;
+use warpspec_abi::search_counts::{ClosingTotals, WorkerStop};
 use warpspec_abi::wire::claim::{
-    EngineStop, ExitClaim, Progress, Request, Search, SearchExit, Stop as Stop_, WalkRequest,
+    Admission, BfsExit, ExitClaim, ExpansionFault, Occurrence, Request, Search, SearchExit,
+    SuccessorCheck, WalkRequest,
 };
 use warpspec_gen::pipeline::{
     self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
@@ -128,23 +131,131 @@ const RING_CHECKS: [&str; 4] = [
     "INIT Init\nNEXT Next\nPROPERTY P\nACTION_CONSTRAINT Step\n",
 ];
 
-/// The host names a successor by its slot and the family cursor it was built from, and every
-/// verified module walks its slots with a cursor, which the host's build callbacks do not
-/// report yet: the runner stops with a typed refusal and no part of an answer
+/// The standalone runner settles the ring pass and both kept and pruned violations of the
+/// promoted `PROPERTY P` through the ordered trace walk with TLC's counts and traces
 #[test]
-fn a_cpu_runner_without_ordered_build_evidence_claims_no_answer() {
+fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk() {
     let work = work_dir();
-    for cfg in RING_CHECKS {
-        let c = check(work.path(), "Cut", CUT, cfg);
-        match c.claim.outcome() {
-            SearchExit::Stopped(EngineStop {
-                reason: Stop_::Refusal { reason },
-                progress: Progress::Unavailable,
-            }) => assert_eq!(reason.as_str(), "missing original build evidence", "{cfg}"),
-            other => panic!("{cfg}: expected a refusal, got {other:?}"),
+    let replayed = |slot, n| Occurrence {
+        slot,
+        cursor: if n == 0 { vec![] } else { vec![n] },
+        copy: 0,
+    };
+
+    // pass: TLC exit 0, 4 generated, 3 distinct, depth 3
+    let pass = check(work.path(), "Cut", CUT, RING_CHECKS[0]);
+    let SearchExit::Bfs(BfsExit::Finished { totals, roots }) = pass.claim.outcome() else {
+        panic!("pass: {:?}", pass.claim.outcome());
+    };
+    assert_eq!(*roots, 1);
+    assert_eq!(
+        *totals,
+        WorkerStop {
+            initial: 1,
+            generated: 4,
+            distinct: 3,
+            queue: 0,
+            diameter: 3,
         }
-        assert_eq!(c.registers, Registers::Unavailable {}, "{cfg}");
-        assert_eq!(c.seen_states, SeenStates::Unavailable {}, "{cfg}");
+    );
+    assert_eq!(pass.claim.unverified_totals(), ClosingTotals::Bfs(*totals));
+    assert_eq!(pass.registers, Registers::Unchanged {});
+    assert_eq!(
+        pass.seen_states,
+        SeenStates::Recorded {
+            states: vec![vec![0], vec![1], vec![2]]
+        }
+    );
+
+    // kept violation of promoted P: TLC exit 12, 3 generated, 3 distinct, trace 0 -> 1 -> 2
+    let kept = check(work.path(), "Cut", CUT, RING_CHECKS[1]);
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = kept.claim.outcome() else {
+        panic!("kept: {:?}", kept.claim.outcome());
+    };
+    assert!(
+        matches!(
+            &exit.failure,
+            ExpansionFault::Check(SuccessorCheck::Invariant {
+                which,
+                fate: Fate::Kept,
+                ..
+            }) if which.name.as_str() == "P"
+        ),
+        "kept: {exit:?}"
+    );
+    assert_eq!(exit.history.rows.len(), 2);
+    assert_eq!(exit.history.rows[0].emissions[0].occurrence, replayed(0, 0));
+    assert_eq!(exit.history.rows[0].emissions[0].candidate.state, vec![1]);
+    assert_eq!(
+        exit.history.rows[0].emissions[0].candidate.admission,
+        Admission::New
+    );
+    assert_eq!(exit.history.rows[1].emissions[0].occurrence, replayed(0, 0));
+    assert_eq!(exit.history.rows[1].emissions[0].candidate.state, vec![2]);
+    assert_eq!(
+        exit.history.rows[1].emissions[0].candidate.admission,
+        Admission::New
+    );
+    let ClosingTotals::Bfs(totals) = kept.claim.unverified_totals() else {
+        panic!("kept: missing totals");
+    };
+    assert_eq!(
+        (totals.initial, totals.generated, totals.distinct),
+        (1, 3, 3)
+    );
+    assert_eq!(kept.registers, Registers::Unchanged {});
+    assert_eq!(
+        kept.seen_states,
+        SeenStates::Recorded {
+            states: vec![vec![0], vec![1], vec![2]]
+        }
+    );
+
+    // pruned violations under CONSTRAINT Keep and ACTION_CONSTRAINT Step:
+    // TLC exit 12, 3 generated, 2 distinct, trace 0 -> 1 -> pruned 2
+    for cfg in &RING_CHECKS[2..] {
+        let pruned = check(work.path(), "Cut", CUT, cfg);
+        let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = pruned.claim.outcome() else {
+            panic!("{cfg}: {:?}", pruned.claim.outcome());
+        };
+        assert!(
+            matches!(
+                &exit.failure,
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which,
+                    fate: Fate::Pruned,
+                    ..
+                }) if which.name.as_str() == "P"
+            ),
+            "{cfg}: {exit:?}"
+        );
+        assert_eq!(exit.history.rows.len(), 2, "{cfg}");
+        assert_eq!(exit.history.rows[0].emissions[0].candidate.state, vec![1]);
+        assert_eq!(
+            exit.history.rows[0].emissions[0].candidate.admission,
+            Admission::New
+        );
+        assert_eq!(exit.history.rows[1].emissions[0].candidate.state, vec![2]);
+        assert_eq!(
+            exit.history.rows[1].emissions[0].candidate.admission,
+            Admission::Pruned
+        );
+        let ClosingTotals::Bfs(totals) = pruned.claim.unverified_totals() else {
+            panic!("{cfg}: missing totals");
+        };
+        assert_eq!(
+            (totals.initial, totals.generated, totals.distinct),
+            (1, 3, 2),
+            "{cfg}"
+        );
+        assert_eq!(pruned.registers, Registers::Unchanged {}, "{cfg}");
+        assert_eq!(
+            pruned.seen_states,
+            SeenStates::Recorded {
+                states: vec![vec![0], vec![1]]
+            },
+            "{cfg}"
+        );
     }
 }
 
