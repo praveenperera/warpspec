@@ -3,6 +3,8 @@
 import io
 import json
 import unittest
+import tempfile
+from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
@@ -30,15 +32,21 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual([job["part"] for job in jobs],
                          ["crates", "cli", "cache_eviction", "widen", "xtask",
                           *["check"] * 8, *["tlc"] * 3])
-        suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen"]
+        suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen", "cross_product", "upgrade"]
         with patch.object(ci, "cli_suites", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
             ci.main(["run", "cli"])
             cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
                                           "--test", "alias")
-            cargo.reset_mock()
-            ci.main(["run", "widen"])
-            cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--test", "widen")
+            for job, suites in [("widen", ["widen", "cross_product"]),
+                                ("cache_eviction", ["cache_eviction", "upgrade"])]:
+                cargo.reset_mock()
+                ci.main(["run", job])
+                calls = cargo.call_args_list
+                self.assertEqual([c.args[5] for c in calls], suites)
+                self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
+                if job == "cache_eviction":
+                    self.assertIn("--test-threads=1", calls[0].args)
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
         core, *jobs = self.matrix()
@@ -60,6 +68,39 @@ class WindowsShards(unittest.TestCase):
                 run.reset_mock()
                 expected = f"tlc {job['shard']}: {len(mine)} tests\n"
                 self.assertIn(expected + "".join(f"  {name}\n" for name in mine), plan.getvalue())
+
+    def test_macos_core_covers_windows_suites_and_routes_metal_tests(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        groups = {}
+        for line in workflow.splitlines():
+            if line.startswith("  CLI_TESTS_CORE_"):
+                key, args = line.strip().split(": ")
+                groups[key] = args.split()[1::2]
+        fast = groups["CLI_TESTS_CORE_FAST"]
+        slow = groups["CLI_TESTS_CORE_SLOW"]
+        self.assertCountEqual(fast + slow, [
+            "alias", "cache_doctor", "cache_eviction", "code_cache", "conform", "dfid",
+            "metamorphic", "progress", "schema", "seq_errors", "single_binary", "upgrade",
+        ])
+        self.assertCountEqual(slow, ["cache_eviction", "upgrade"])
+        mac = workflow.split("\n  macos:\n")[1].split("\n  windows:\n")[0]
+        self.assertIn("$CLI_TESTS_CORE_FAST -- --skip metal", mac)
+        self.assertIn("$CLI_TESTS_CORE_SLOW -- --skip metal", mac)
+        self.assertIn("--test alias --test cache_doctor -- metal", mac)
+        for suite in set(fast + slow + ["tlc"]) - {"alias", "cache_doctor"}:
+            source = (ci.ROOT / "tests" / f"{suite}.rs").read_text()
+            self.assertNotRegex(source, r"(?m)^\s*(?:fn|mod)\s+\w*metal\w*\b", suite)
+        self.assertIn("matrix.part == 'metal' && needs.choose-runner.outputs.macos", mac)
+
+    def test_macos_runs_every_eligible_tlc_test_once(self):
+        names = list("abcdefg")
+        full = [*names, "metal_case", "cold_real_rustc"]
+        with patch.object(ci, "listed", return_value=full), patch.object(ci, "run_exact") as run:
+            for shard in ("1/2", "2/2"):
+                ci.main(["run", "macos-tlc", shard])
+        self.assertEqual(len(run.call_args_list), 2)
+        self.assertEqual([call.args[2] for call in run.call_args_list], [len(full)] * 2)
+        self.assertEqual(sorted(n for call in run.call_args_list for n in call.args[1]), names)
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/6"], ["7/6"], ["1/5"], ["1/6", "--", "filter"],
@@ -135,6 +176,74 @@ class WindowsSmoke(unittest.TestCase):
 
 
 class TimingWeightedShards(unittest.TestCase):
+    def test_full_and_affected_plans_cover_each_name_once(self):
+        for suite in ("tlc", "soundness_audit"):
+            timings = {f"case::{i:02}": i + 1 for i in range(80)}
+            names = sorted([*timings, "new::untimed"])
+            for selected in (names, names[::3]):
+                split = ci.shards(selected, ci.ALL_SHARDED[suite], timings)
+                flat = [name for shard in split for name in shard]
+                self.assertTrue(all(split))
+                self.assertEqual(len(flat), len(selected))
+                self.assertEqual(len(set(flat)), len(flat))
+                self.assertEqual(sorted(flat), selected)
+                self.assertIn(max(selected, key=lambda n: timings.get(n, 0)), split[0])
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ci.shards(["a", "a"], 2, timings)
+
+    def test_audit_matrix_keeps_fixed_checks_and_limits_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            weights = {f"m{i}::test": 40 for i in range(36)}
+            for count, expected in [(0, 1), (1, 1), (4, 2), (36, 18)]:
+                modules.write_text("".join(f"m{i}\n" for i in range(count)))
+                with patch.object(ci, "load_timings", return_value=weights), redirect_stdout(io.StringIO()) as out:
+                    ci.main(["audit-matrix", str(modules)])
+                shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
+                self.assertEqual(shards, [f"{i+1}/{expected}" for i in range(expected)])
+
+    def test_large_module_uses_multiple_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            modules.write_text("startup\n")
+            for timings, expected in [({}, 11), ({"startup::slow": 50, "other::case": 50}, 18)]:
+                with patch.object(ci, "load_timings", return_value=timings), \
+                        patch.object(ci, "audit_test_count", return_value=41), \
+                        redirect_stdout(io.StringIO()) as out:
+                    ci.audit_matrix(modules)
+                shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
+                self.assertEqual(len(shards), expected)
+
+    def test_macro_module_uses_recorded_test_count_for_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            modules.write_text("exit_codes\n")
+            timings = {f"exit_codes::case_{i}": 10.0 for i in range(12)}
+            timings["other::case"] = 10.0
+            with patch.object(ci, "load_timings", return_value=timings), \
+                    patch.object(ci, "audit_test_count", return_value=1), \
+                    redirect_stdout(io.StringIO()) as out:
+                ci.audit_matrix(modules)
+            shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
+            self.assertEqual(len(shards), 12)
+
+    def test_validate_groups_rejects_duplicate_cli_jobs_suites(self):
+        with patch.object(ci, "CLI_JOBS", {"a": ("widen",), "b": ("widen",)}), \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_err:
+            ci.validate_groups()
+        self.assertEqual(exit_err.exception.code, 2)
+        self.assertIn("duplicated across CLI_JOBS", err.getvalue())
+
+    def test_audit_rejects_ignored_tests(self):
+        with patch.object(ci.subprocess, "Popen") as process, redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            process.return_value.stdout = [
+                "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
+            ]
+            process.return_value.wait.return_value = 0
+            ci.run_exact("soundness_audit", ["a::case"], 1, [])
+
+
     def test_lpt_isolates_heavy_tests_and_covers_all_once(self):
         names = ["a_heavy", "b_heavy", "c_med", "d_med", "e_fast", "f_fast", "g_new"]
         timings = {
