@@ -1,6 +1,12 @@
 //! The checked-in models (model/gen) compiled with Cranelift: every one compiles, and those
 //! that fit in memory search to TLC's counts through the in-crate BFS
 
+#[path = "support/images.rs"]
+mod images;
+
+#[path = "support/source.rs"]
+pub mod source;
+
 use std::path::{Path, PathBuf};
 
 use warpspec_cranelift::bfs::{self, ProbeCounts, ProbeEnd, Stop};
@@ -10,11 +16,10 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-use warpspec_gen::fixtures::module as model;
+use source::module as model;
 
 fn compile(name: &str) -> CompiledProbe {
-    CompiledProbe::compile(&warpspec_gen::fixtures::probe(name))
-        .unwrap_or_else(|e| panic!("{name}: {e}"))
+    CompiledProbe::compile(&source::probe(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn check(name: &str, want: (u64, u64, u64)) {
@@ -43,13 +48,29 @@ fn check(name: &str, want: (u64, u64, u64)) {
 fn every_model_compiles() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
         .expect("model/gen")
-        .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
+        .map(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
     names.sort();
     assert!(names.len() >= 38, "{names:?}");
     let mut failed = Vec::new();
     for name in &names {
-        match CompiledProbe::compile(&warpspec_gen::fixtures::probe(name)) {
+        let module = match source::try_probe(name) {
+            Ok(module) => module,
+            Err(e) => {
+                failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        match CompiledProbe::compile(&module) {
             Ok(m) => eprintln!("{name}: {:.1} ms", m.compile_time().as_secs_f64() * 1e3),
             Err(e) => failed.push(format!("{name}: {e}")),
         }
@@ -65,7 +86,26 @@ fn every_model_compiles() {
 
 #[test]
 fn ewd998big_n2_matches_tlc() {
-    check("ewd998big_n2", (16_354, 83_308, 35));
+    let (distinct, generated, depth) = (16_354, 83_308, 35);
+    check("ewd998big_n2", (distinct, generated, depth));
+    images::verdict(
+        model("ewd998big_n2"),
+        bfs::Counts {
+            distinct,
+            generated,
+            depth,
+            stop: None,
+        },
+    );
+    images::probe(
+        source::probe("ewd998big_n2"),
+        ProbeCounts {
+            distinct,
+            generated,
+            depth,
+            end: ProbeEnd::Exhausted,
+        },
+    );
 }
 
 #[test]
@@ -341,14 +381,24 @@ fn pruned_state_checks_match_rustc() {
     assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
     let m = CompiledModel::compile(&model("trace_pruned_init")).expect("compiles");
     assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
-    // lowered without them, it is no verdict module, and compiles only as a probe
-    let module = warpspec_gen::fixtures::probe("trace_pruned");
+    check_probe_rejection("trace_pruned");
+    assert!(CompiledModel::compile(&model("trace_diehard")).is_ok());
+}
+
+fn check_probe_rejection(name: &str) {
+    let module = source::probe(name);
     assert_eq!(
         warpspec_lir::verify(module.clone().into_module()).unwrap_err(),
         warpspec_lir::VerifyError::DroppedPrunedChecks
     );
     assert!(CompiledProbe::compile(&module).is_ok());
-    assert!(CompiledModel::compile(&model("trace_diehard")).is_ok());
+}
+
+#[test]
+fn packed_probe_cannot_drop_checks_in_a_verdict() {
+    check_probe_rejection("init_order_pruned");
+    let verdict = CompiledModel::compile(&model("init_order_pruned")).unwrap();
+    assert_eq!(bfs::search(&verdict).stop, Some(Stop::Pruned(2)));
 }
 
 /// `invariant_failed` checks one invariant alone: ContinueAll's initial state fails both of

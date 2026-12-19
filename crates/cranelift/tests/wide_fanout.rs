@@ -2,6 +2,9 @@
 //! the buffer mid-call, which must keep every state and, with every successor kept, record no
 //! event stream
 
+#[path = "support/ir.rs"]
+pub mod ir;
+
 use warpspec_cranelift::{CompiledModel, StateBuf};
 
 /// More than the 64 states a fresh buffer holds, so the code grows it twice
@@ -9,12 +12,10 @@ const FANOUT: u64 = 200;
 
 fn fanout() -> warpspec_lir::VerifiedModule {
     use warpspec_lir::{
-        build::{ModuleBuilder, StagedVal as V},
+        build::StagedVal as V,
         ir::{Int, Pass, Ty},
     };
-    let mut m = warpspec_gen::fixtures::width(1).into_module();
-    let mut b = ModuleBuilder::new();
-    b.set_init(1, vec![0], 1);
+    let mut b = ir::base();
     b.func("successors", Ty::Int(Int::U32), true, |f| {
         let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
         let mut b = f.body();
@@ -27,9 +28,7 @@ fn fanout() -> warpspec_lir::VerifiedModule {
         b.ret(V::u32(FANOUT as u32))
     })
     .unwrap();
-    *m.funcs.iter_mut().find(|f| f.name == "successors").unwrap() =
-        b.finish().unwrap().funcs.remove(0);
-    warpspec_lir::verify(m).expect("a well-formed module")
+    warpspec_lir::verify(b.finish().unwrap()).expect("a well-formed module")
 }
 
 /// The states in `buf`, as their one word

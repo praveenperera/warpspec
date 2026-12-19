@@ -3,6 +3,9 @@
 //! values of `init`, and on every step Next generates and every stutter and random pair of
 //! states, both compute the same atom bits and the same error code
 
+#[path = "support/source.rs"]
+pub mod source;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use warpspec_cranelift::bfs::Model;
@@ -127,7 +130,7 @@ fn reachable(m: &CompiledModel, limit: usize) -> Vec<(Vec<u64>, Vec<Vec<u64>>)> 
 
 /// Compares the two builds on `name`; the states, steps and calls that set a bit compared
 fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
-    let module = warpspec_gen::fixtures::module(name);
+    let module = source::module(name);
     let m = CompiledModel::compile(&module).unwrap_or_else(|e| panic!("{name}: {e}"));
     let live = LiveModel::compile(&module)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -232,7 +235,7 @@ fn live_atoms_agree_with_rustc() {
 /// is false there and y unchanged
 #[test]
 fn a_square_atom_evaluates_its_action_before_its_subscript() {
-    let module = warpspec_gen::fixtures::module("live_square_order");
+    let module = source::module("live_square_order");
     let live = LiveModel::compile(&module)
         .expect("the atoms compile")
         .expect("a model with liveness PROPERTIES");
@@ -247,6 +250,6 @@ fn a_square_atom_evaluates_its_action_before_its_subscript() {
 /// A model without liveness PROPERTIES has no atoms to compile
 #[test]
 fn a_model_without_liveness_has_no_atoms() {
-    let module = warpspec_gen::fixtures::module("voting");
+    let module = source::module("inv_bound_kept");
     assert!(LiveModel::compile(&module).expect("compiles").is_none());
 }

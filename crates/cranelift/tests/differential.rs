@@ -2,6 +2,9 @@
 //! point, on reachable states and on those states with random bits flipped (which break
 //! invariants and encodings, so every path of `invariants_hold` and `successors` runs)
 
+#[path = "support/source.rs"]
+pub mod source;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use warpspec_cranelift::{CompiledModel, CompiledProbe, StateBuf};
@@ -122,8 +125,7 @@ fn reachable(m: &CompiledProbe, limit: usize) -> Vec<Vec<u64>> {
 }
 
 fn compare(name: &str, rustc: impl Fn(&[u64]) -> Option<Outcome>) {
-    let m = CompiledProbe::compile(&warpspec_gen::fixtures::probe(name))
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let m = CompiledProbe::compile(&source::probe(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let states = reachable(&m, 3000);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut checked, mut failing, mut skipped) = (0u32, 0u32, 0u32);
@@ -258,18 +260,49 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
+fn feature(stem: &str, int_bits: Option<u32>, handles: &[&str]) {
+    use warpspec_gen::pipeline::CompileOptions;
+    use warpspec_lir::rust_emit::{RunnerSource, emit_runner};
+
     let dir = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let stem = root.join(stem);
-    let mut args = vec![
-        "gen".into(),
-        stem.with_extension("tla"),
-        stem.with_extension("cfg"),
-        dir.path().join("model.rs"),
-    ];
-    args.extend(flags.iter().map(Into::into));
-    let (rust, module) = warpspec_gen::fixtures::differential(args, handles);
+    let package = source::compile(
+        stem,
+        None,
+        source::VERDICT,
+        CompileOptions {
+            int_bits,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{stem}: {e}"));
+    let module = package.lir().expect("verdict");
+    // packed graphs need the shared trace walks but not the runner's variable decoders
+    let (rust, reference) =
+        if module.intern.is_some() || !matches!(module.live, warpspec_lir::ir::Liveness::Off) {
+            (
+                emit_runner(
+                    module,
+                    &RunnerSource {
+                        header: &[],
+                        layout: &package.layout().unwrap(),
+                    },
+                )
+                .unwrap()
+                .code,
+                "differential/reference.rs",
+            )
+        } else {
+            use warpspec_lir::rust_emit::{RustOptions, emit_rust_with};
+            let options = RustOptions {
+                emit_pruned_trace: false,
+                ..Default::default()
+            };
+            (
+                emit_rust_with(module, &options).unwrap().code,
+                "support/packed.rs",
+            )
+        };
     let rustc = || {
         let mut cmd = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
         cmd.current_dir(dir.path())
@@ -295,69 +328,85 @@ fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
     }
     assert!(handles.is_empty() || module.intern.is_some());
     fs::write(dir.path().join("model.rs"), rust).unwrap();
-    for file in ["reference.rs", "walk.rs"] {
-        fs::copy(
-            root.join("crates/cranelift/tests/differential").join(file),
-            dir.path().join(file),
-        )
-        .unwrap();
-    }
+    let tests = root.join("crates/cranelift/tests");
+    fs::copy(tests.join(reference), dir.path().join("reference.rs")).unwrap();
+    fs::copy(
+        tests.join("differential/walk.rs"),
+        dir.path().join("walk.rs"),
+    )
+    .unwrap();
     let exe = dir
         .path()
         .join(format!("reference{}", std::env::consts::EXE_SUFFIX));
     run(build.arg("reference.rs").arg("-o").arg(&exe));
     let want = run(&mut Command::new(exe));
-    assert_eq!(jit_graph(&module), want, "{}", stem.display());
+    assert_eq!(jit_graph(module), want, "{stem}");
+}
+
+#[test]
+fn packed_trace_faults() {
+    for stem in [
+        "specs/regress/TraceOverflow",
+        "specs/regress/TraceConstraintFault",
+        "crates/ptx/fixtures/PruningFault",
+    ] {
+        feature(stem, None, &[]);
+    }
+}
+
+#[test]
+fn packed_scalar_graph() {
+    feature("specs/regress/InvBoundKept", None, &[]);
 }
 
 #[test]
 fn interned_symmetry() {
-    feature("specs/regress/SymQueueGrow", &[], &["q"]);
+    feature("specs/regress/SymQueueGrow", None, &["q"]);
 }
 
 #[test]
 fn constraint_order() {
-    feature("tests/specs/ConstraintOrder", &[], &[]);
+    feature("tests/specs/ConstraintOrder", None, &[]);
 }
 
 #[test]
 fn action_constraint_and_fault_codes() {
-    feature("crates/ptx/fixtures/AbiFaults", &["--int-bits", "4"], &[]);
+    feature("crates/ptx/fixtures/AbiFaults", Some(4), &[]);
 }
 
 #[test]
 fn fallible_view() {
-    feature("specs/regress/ViewEvalError", &[], &[]);
+    feature("specs/regress/ViewEvalError", None, &[]);
 }
 
 #[test]
 fn family_cursor() {
-    feature("specs/regress/FamilyCut", &[], &[]);
+    feature("specs/regress/FamilyCut", None, &[]);
 }
 
 #[test]
 fn packed_quantifiers() {
-    feature("tests/specs/QuantPacked", &["--max-temps", "10000"], &[]);
+    feature("tests/specs/QuantPacked", None, &[]);
 }
 
 #[test]
 fn pruned_invariant() {
-    feature("specs/regress/TracePruned", &[], &[]);
+    feature("specs/regress/TracePruned", None, &[]);
 }
 
 #[test]
 fn variant_record_domain() {
-    feature("tests/specs/PacketFields", &[], &[]);
+    feature("tests/specs/PacketFields", None, &[]);
 }
 
 #[test]
 fn empty_tuple() {
-    feature("tests/specs/EmptyLogs", &[], &[]);
+    feature("tests/specs/EmptyLogs", None, &[]);
 }
 
 #[test]
 fn liveness_atoms() {
-    feature("specs/regress/LiveCounter", &[], &[]);
+    feature("specs/regress/LiveCounter", None, &[]);
 }
 
 #[test]

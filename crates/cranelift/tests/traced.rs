@@ -2,6 +2,12 @@
 //! `trace::successors` and `trace::overflows` on every reachable state: the same slots and
 //! successors, in the same order, and the same first failing build, its fault and its site
 
+#[path = "support/ir.rs"]
+pub mod ir;
+
+#[path = "support/source.rs"]
+pub mod source;
+
 use std::collections::{HashSet, VecDeque};
 
 use warpspec_cranelift::{FirstFailure, TracedModel};
@@ -43,7 +49,7 @@ fn compare(
     limit: usize,
     rust: impl Fn(&[u64]) -> (Edges, Option<(u32, u32, u64, Vec<u64>)>),
 ) -> usize {
-    let m = warpspec_gen::fixtures::module(name);
+    let m = source::module(name);
     let traced = TracedModel::compile(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut seen: HashSet<Vec<u64>> = init.iter().cloned().collect();
     let mut queue: VecDeque<Vec<u64>> = init.iter().cloned().collect();
@@ -124,7 +130,7 @@ fn overflow_slot_matches_rustc() {
     let init: Vec<Vec<u64>> = trace_overflow::INIT.iter().map(|s| s.to_vec()).collect();
     let n = compare("trace_overflow", &init, 100, rust_edges!(trace_overflow));
     assert_eq!(n, 4, "x = 0 to 3");
-    let m = warpspec_gen::fixtures::module("trace_overflow");
+    let m = source::module("trace_overflow");
     let traced = TracedModel::compile(&m).expect("compile");
     let names = trace_overflow::SLOT_NAMES;
     let at = |x: u64| {
@@ -145,12 +151,48 @@ fn overflow_slot_matches_rustc() {
             0
         )
     );
-    // FAULT_UNKNOWN round-trips identically through LIR lowering and Cranelift TracedModel
-    let unk_m = warpspec_gen::fixtures::unknown_fault();
-    let unk_traced = TracedModel::compile(&unk_m).expect("compile abi_faults with FAULT_UNKNOWN");
+}
+
+enum SlotResult {
+    Unknown,
+    Saturated,
+}
+
+fn trace_slot(result: SlotResult) -> TracedModel {
+    use warpspec_lir::{
+        build::StagedVal as V,
+        ir::{Int, Pass, Ty},
+    };
+    let mut b = ir::slot();
+    for name in ["build", "fault"] {
+        b.func(name, Ty::Int(Int::U32), false, |f| {
+            let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+            f.param("s", state.clone(), Pass::Ref)?;
+            let t = f.param("t", state, Pass::RefMut)?;
+            f.param("k", Ty::Int(Int::U32), Pass::Value)?;
+            let mut body = f.body();
+            body.assign(t.place(), V::fill(V::u64(0), 1))?;
+            let (build, fault) = match result {
+                SlotResult::Unknown => (
+                    warpspec_abi::OVERFLOW,
+                    warpspec_abi::FaultKind::UnknownError.to_code(),
+                ),
+                // zero copies in a successful build encode a count past MULT_MAX
+                SlotResult::Saturated => (warpspec_abi::BUILT, 0),
+            };
+            body.ret(V::u32(if name == "build" { build } else { fault }))
+        })
+        .unwrap();
+    }
+    TracedModel::compile(&warpspec_lir::verify(b.finish().unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn unknown_fault_round_trips() {
+    let unk_traced = trace_slot(SlotResult::Unknown);
     let Some(FirstFailure::Overflow { fault, site, .. }) = unk_traced.first_failure(&[3], None)
     else {
-        panic!("DoModule slot fails from x = 3");
+        panic!("slot fails from x = 3");
     };
     assert_eq!(
         (Some(fault.to_code()), site),
@@ -177,7 +219,7 @@ fn pruning_fault_matches_rustc() {
         rust_edges!(trace_constraint_fault),
     );
     assert!(n >= 4, "compared {n} states");
-    let m = warpspec_gen::fixtures::module("pruning_fault");
+    let m = source::module("pruning_fault");
     let traced = TracedModel::compile(&m).expect("compile");
     let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[0], None) else {
         panic!("state constraint fails from x = 0");
@@ -220,7 +262,7 @@ fn pruning_fault_matches_rustc() {
 #[test]
 fn a_value_past_its_encoding_stops_before_pruning() {
     let init: Vec<Vec<u64>> = pruned_wrap::INIT.iter().map(|s| s.to_vec()).collect();
-    let m = warpspec_gen::fixtures::module("pruned_wrap");
+    let m = source::module("pruned_wrap");
     let traced = TracedModel::compile(&m).expect("compile");
     let want = FirstFailure::Overflow {
         slot: 0,
@@ -248,8 +290,7 @@ fn a_value_past_its_encoding_stops_before_pruning() {
 /// The pure fault function returns zero for a successful build even if its count saturated
 #[test]
 fn a_wide_fork_has_a_nonzero_next_fault() {
-    let m = warpspec_gen::fixtures::module("fork_violation");
-    let traced = TracedModel::compile(&m).expect("compile");
+    let traced = trace_slot(SlotResult::Saturated);
     assert_eq!(
         traced.first_failure_skipping(&[0], None, warpspec_abi::FAULT_PRUNING),
         Some(FirstFailure::Overflow {

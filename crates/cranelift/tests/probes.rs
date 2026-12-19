@@ -1,4 +1,7 @@
 //! Compare typed integer probes with native Rust on boundary and random operands
+#[path = "support/ir.rs"]
+pub mod ir;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use warpspec_cranelift::{CompiledFunctions, compile_functions};
 use warpspec_lir::{
@@ -165,10 +168,9 @@ fn errors_name_the_item_and_the_reason() {
     assert_eq!(e, "p_missing: the model has no such function");
 
     // a model must export its three entry points with the host's signatures
-    let mut m = warpspec_gen::fixtures::probe("ewd998_n3").into_module();
+    let mut m = ir::increment().finish().unwrap();
     m.funcs.retain(|f| f.name != "fingerprint");
     let m = verify_probe(m).expect("a well-formed module");
-    // ewd998_n3 checks pruned states, which compile alone refuses before the entry points
     let e = warpspec_cranelift::CompiledProbe::compile(&m)
         .err()
         .expect("no fingerprint");
