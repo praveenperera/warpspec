@@ -4,8 +4,65 @@
 //! C++ it lowers, and the Metal and CUDA hosts read it back through [`ModelMeta::parse`]
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 mod init;
 pub use init::{InitError, InitEvidence, PrunedFail, Seed};
+
+/// Why a model's metadata cannot support a verdict search, simulation, trace, or liveness pass
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChecksRefusal {
+    /// The initial-state evidence in the metadata is malformed or incomplete
+    Init(InitError),
+    /// The kernels skip checks TLC makes on states pruned by `CONSTRAINT` or `ACTION_CONSTRAINT`
+    SkippedPruned,
+    /// Lowering omitted an `INVARIANT` or `PROPERTY` TLC checks
+    DroppedChecks,
+    /// A requested liveness pass is not available
+    MissingLiveness,
+}
+
+impl fmt::Display for ChecksRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Init(error) => write!(f, "{error}"),
+            Self::SkippedPruned => f.write_str(
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
+            ),
+            Self::MissingLiveness => f.write_str("the model requires a liveness pass that the GPU cannot run"),
+            Self::DroppedChecks => f.write_str(
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChecksRefusal {}
+
+/// Validates that `meta` kept every check TLC makes and returns any pruned-state check codes.
+/// Every GPU search, compiler agreement check, simulation, tracer, and liveness pass calls
+/// this (directly or via `checks_pruned`) before running or emitting kernels
+pub fn check_model_checks(meta: &ModelMeta) -> Result<Option<&PrunedCodes>, ChecksRefusal> {
+    gpu_checks::<crate::VerdictReady>(meta)
+}
+
+pub(crate) fn gpu_checks<P: crate::Purpose>(
+    meta: &ModelMeta,
+) -> Result<Option<&PrunedCodes>, ChecksRefusal> {
+    meta.init_evidence().map_err(ChecksRefusal::Init)?;
+    let pruned = match &meta.pruned {
+        Pruned::None => None,
+        Pruned::Skipped if !P::VERDICT => None,
+        Pruned::Skipped => return Err(ChecksRefusal::SkippedPruned),
+        Pruned::Checked(codes) => Some(codes),
+    };
+    if meta.dropped_checks {
+        return Err(ChecksRefusal::DroppedChecks);
+    }
+    if matches!(meta.liveness, Some(Liveness::Unsupported(_))) {
+        return Err(ChecksRefusal::MissingLiveness);
+    }
+    Ok(pruned)
+}
 
 /// What the host needs to know about a model besides its code
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

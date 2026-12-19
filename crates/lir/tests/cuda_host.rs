@@ -174,9 +174,9 @@ fn build_run(tag: &str, tu: &str, flags: &[&str]) -> Result<String, String> {
 /// The `d` lowering of model/gen/`name` the CUDA and MSL host builds compare: with the checks
 /// on pruned states where both dialects keep them, else (Metal's liveness pass refuses them)
 /// without, so both search the same way
-fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered, String> {
+fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered<warpspec_lir::Probe>, String> {
     let low = if gpu(name, Dialect::Msl).is_ok() {
-        gpu(name, d)
+        gpu(name, d).map(Into::into)
     } else {
         gpu_probe(name, d)
     };

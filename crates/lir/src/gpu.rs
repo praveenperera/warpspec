@@ -190,6 +190,147 @@ impl fmt::Display for Blocker {
     }
 }
 
+use crate::{
+    Dialect, GpuModule, LiveOff, ModelMeta, Purpose, VerdictReady, emit, has_liveness_pass, ir,
+    meta, traced::TraceWalk,
+};
+use sha2::{Digest, Sha256};
+
+/// GPU source and host tables for export, with the purpose of their verified input
+#[derive(Clone, Debug)]
+pub struct Lowered<P: Purpose = VerdictReady> {
+    /// Source for the selected dialect
+    pub code: String,
+    /// Host tables for this source
+    pub meta: ModelMeta,
+    /// A disabled pass prevents admission to a verdict run
+    pub live_off: Option<LiveOff>,
+    module: GpuModule<P>,
+    dialect: Dialect,
+    name: String,
+    source_digest: [u8; 32],
+}
+
+/// A verdict kernel and its matching host tables, immutable after admission
+#[derive(Debug)]
+pub struct RunnableGpu(Lowered<VerdictReady>);
+
+impl RunnableGpu {
+    /// Source for the device compiler
+    pub fn code(&self) -> &str {
+        &self.0.code
+    }
+
+    /// Host tables bound to the kernel
+    pub fn meta(&self) -> &ModelMeta {
+        &self.0.meta
+    }
+
+    /// The verified module for direct device compilation
+    pub fn module(&self) -> &GpuModule<VerdictReady> {
+        &self.0.module
+    }
+
+    /// The target of the kernel
+    pub fn dialect(&self) -> Dialect {
+        self.0.dialect
+    }
+}
+
+impl From<Lowered<VerdictReady>> for Lowered<crate::Probe> {
+    fn from(output: Lowered<VerdictReady>) -> Self {
+        Self {
+            name: output.name,
+            module: output.module.into(),
+            code: output.code,
+            meta: output.meta,
+            live_off: output.live_off,
+            dialect: output.dialect,
+            source_digest: output.source_digest,
+        }
+    }
+}
+
+impl Lowered<VerdictReady> {
+    /// Refuse substituted source or tables before a backend takes ownership
+    pub fn into_runnable(self) -> Result<RunnableGpu, Blocker> {
+        if self.live_off.is_some()
+            || self.meta != metadata(&self.module, &self.name, self.dialect)?
+            || self.source_digest != <[u8; 32]>::from(Sha256::digest(&self.code))
+        {
+            return Err(Blocker::construct(
+                self.dialect.backend(),
+                "GPU code and metadata disagree",
+            ));
+        }
+        Ok(RunnableGpu(self))
+    }
+}
+
+fn metadata<P: Purpose>(
+    module: &GpuModule<P>,
+    name: &str,
+    dialect: Dialect,
+) -> Result<ModelMeta, Blocker> {
+    let refuse = |off: LiveOff| {
+        Blocker::new(
+            Kind::Liveness,
+            off.why(dialect),
+            "check liveness on the CPU",
+        )
+    };
+    let live = match &module.live {
+        ir::Liveness::Off => None,
+        ir::Liveness::Unsupported(why) => return Err(refuse(LiveOff::Atoms(why.clone()))),
+        ir::Liveness::Lowered(_) if !has_liveness_pass(dialect) => {
+            return Err(refuse(LiveOff::Backend));
+        }
+        ir::Liveness::Lowered(_) if module.meta.symmetry => return Err(refuse(LiveOff::Symmetry)),
+        ir::Liveness::Lowered(_) if P::VERDICT && module.meta.pruned_checks => {
+            return Err(Blocker::pruned_checks_in_liveness(dialect.backend()));
+        }
+        ir::Liveness::Lowered(l)
+            if ["live_state", "live_step"]
+                .iter()
+                .any(|name| !l.funcs.iter().any(|f| f.name == *name)) =>
+        {
+            return Err(refuse(LiveOff::Atoms(
+                "the liveness pass lacks an atom entry point".into(),
+            )));
+        }
+        ir::Liveness::Lowered(l) => Some(meta::Liveness::Lowered(
+            l.meta().map_err(|why| refuse(LiveOff::Atoms(why)))?,
+        )),
+    };
+    let meta = ModelMeta::new(name, module, live);
+    meta::gpu_checks::<P>(&meta).map_err(|e| Blocker::construct(dialect.backend(), e))?;
+    Ok(meta)
+}
+
+pub(crate) fn lower<P: Purpose>(
+    module: GpuModule<P>,
+    name: &str,
+    dialect: Dialect,
+) -> Result<Lowered<P>, Blocker> {
+    if module.func(TraceWalk::Full.name()).is_none() {
+        return Err(Blocker::construct(
+            dialect.backend(),
+            "the model has no slot functions to walk",
+        ));
+    }
+    let meta = metadata(&module, name, dialect)?;
+    let code = emit(&module, dialect)?;
+    Ok(Lowered {
+        name: name.into(),
+        source_digest: Sha256::digest(&code).into(),
+        code,
+        meta,
+        live_off: None,
+        module,
+        dialect,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

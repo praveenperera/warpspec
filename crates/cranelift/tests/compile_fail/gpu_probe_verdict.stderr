@@ -1,0 +1,7 @@
+error[E0599]: no method named `into_runnable` found for struct `warpspec_lir::Lowered<Probe>` in the current scope
+ --> tests/compile_fail/gpu_probe_verdict.rs:4:11
+  |
+4 |     probe.into_runnable().unwrap()
+  |           ^^^^^^^^^^^^^ method not found in `warpspec_lir::Lowered<Probe>`
+  |
+  = note: the method was found for `warpspec_lir::Lowered`

@@ -54,6 +54,7 @@ fn every_model_lowers_and_compiles() {
         // without those checks, which is the MSL it would otherwise run
         let module = model::source::compile(name);
         let res = warpspec_lir::lower_module(module.clone(), name, Dialect::Msl)
+            .map(Into::into)
             .or_else(|b| match b.kind {
                 Kind::PrunedChecks => warpspec_lir::lower_module_skipping_pruned_checks(
                     module.into(),

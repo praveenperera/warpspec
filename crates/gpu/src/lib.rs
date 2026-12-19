@@ -23,9 +23,9 @@ pub mod trace;
 mod mock;
 
 use std::collections::HashMap;
-use std::fmt;
 
-use warpspec_lir::meta::{InitError, ModelMeta, Pruned, PrunedCodes, Stop};
+pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
+use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
 pub use error::{CapacityKind, CapacityLimit, Full, Limit, LiveError, SearchError};
 
@@ -124,53 +124,10 @@ impl From<InitError> for SearchError {
     }
 }
 
-/// Why a model's metadata cannot support a verdict search, simulation, trace, or liveness pass
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChecksRefusal {
-    /// The initial-state evidence in the metadata is malformed or incomplete
-    Init(InitError),
-    /// The kernels skip checks TLC makes on states pruned by `CONSTRAINT` or `ACTION_CONSTRAINT`
-    SkippedPruned,
-    /// Lowering omitted an `INVARIANT` or `PROPERTY` TLC checks
-    DroppedChecks,
-}
-
-impl fmt::Display for ChecksRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Init(error) => write!(f, "{error}"),
-            Self::SkippedPruned => f.write_str(
-                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
-            ),
-            Self::DroppedChecks => f.write_str(
-                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ChecksRefusal {}
-
 impl From<ChecksRefusal> for SearchError {
     fn from(error: ChecksRefusal) -> Self {
         Self::Load(error.to_string())
     }
-}
-
-/// Validates that `meta` kept every check TLC makes and returns any pruned-state check codes.
-/// Every GPU search, compiler agreement check, simulation, tracer, and liveness pass calls
-/// this (directly or via [`checks_pruned`]) before running or emitting kernels
-pub fn check_model_checks(meta: &ModelMeta) -> Result<Option<&PrunedCodes>, ChecksRefusal> {
-    meta.init_evidence().map_err(ChecksRefusal::Init)?;
-    let pruned = match &meta.pruned {
-        Pruned::None => None,
-        Pruned::Skipped => return Err(ChecksRefusal::SkippedPruned),
-        Pruned::Checked(codes) => Some(codes),
-    };
-    if meta.dropped_checks {
-        return Err(ChecksRefusal::DroppedChecks);
-    }
-    Ok(pruned)
 }
 
 /// Refuses models lowered without a check TLC makes: those on CONSTRAINT- or
@@ -243,4 +200,21 @@ pub fn distinct_init(meta: &ModelMeta) -> (Vec<&[u64]>, Vec<usize>) {
         ids.push(id);
     }
     (distinct, ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChecksRefusal, check_model_checks, mock::base_meta};
+    use warpspec_lir::meta::Liveness;
+
+    #[test]
+    fn unavailable_liveness_cannot_pass_as_safety_only() {
+        let mut meta = base_meta(vec![0], vec![]);
+        assert_eq!(check_model_checks(&meta), Ok(None));
+        meta.liveness = Some(Liveness::Unsupported("missing atoms".into()));
+        assert_eq!(
+            check_model_checks(&meta),
+            Err(ChecksRefusal::MissingLiveness)
+        );
+    }
 }
