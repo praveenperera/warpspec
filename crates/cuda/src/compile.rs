@@ -131,8 +131,8 @@ pub enum CompileError {
     ArchTooOld { arch: String },
     /// The model holds integers wider than NVRTC compiles on this platform ([`NVRTC_INT_BITS`])
     WideInteger { bits: u32, limit: u32 },
-    /// The model left out a check TLC makes (skipped pruned-state checks, dropped checks, or
-    /// malformed initial-state evidence)
+    /// The model left out a check TLC makes (skipped pruned-state checks, dropped checks,
+    /// unavailable or incompatible liveness checks, or malformed initial-state evidence)
     IncompleteChecks(ChecksRefusal),
 }
 
@@ -387,10 +387,8 @@ fn agrees(
     ir: &warpspec_lir::ir::Meta,
     meta: &warpspec_lir::meta::ModelMeta,
 ) -> Result<(), Blocker> {
-    let pruned = warpspec_gpu::check_model_checks(meta).map_err(|refusal| match refusal {
-        ChecksRefusal::SkippedPruned => Blocker::pruned_checks(warpspec_ptx::BACKEND),
-        other => Blocker::construct(warpspec_ptx::BACKEND, other.to_string()),
-    })?;
+    let pruned = warpspec_gpu::check_model_checks(meta)
+        .map_err(|refusal| refusal.into_blocker(warpspec_ptx::BACKEND))?;
     if ir.words != meta.words as u64 {
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,

@@ -125,10 +125,14 @@ pub fn compile_direct_live(
         ChecksRefusal::SkippedPruned if lir.meta.pruned_checks => {
             CompileError::Direct(Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND))
         }
-        ChecksRefusal::SkippedPruned => {
-            CompileError::Direct(Blocker::pruned_checks(warpspec_ptx::BACKEND))
+        ChecksRefusal::SkippedPruned
+        | ChecksRefusal::Init(_)
+        | ChecksRefusal::DroppedChecks
+        | ChecksRefusal::MissingLiveness
+        | ChecksRefusal::PrunedLiveness
+        | ChecksRefusal::SymmetryLiveness => {
+            CompileError::Direct(refusal.into_blocker(warpspec_ptx::BACKEND))
         }
-        other => refuse(other.to_string()),
     })?;
     let Some(live) = model.live_meta() else {
         return Err(refuse(

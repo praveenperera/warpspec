@@ -159,7 +159,6 @@ fn source(name: &str) -> GpuModule<VerdictReady> {
 fn lowered(name: &str, src: &GpuModule<VerdictReady>) -> Model {
     let low = warpspec_lir::lower_module(src.clone().into_verified(), name, Dialect::Cuda)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
-    assert_eq!(low.live_off, None, "{name}");
     assert!(
         matches!(low.meta.liveness, Some(Liveness::Lowered(_))),
         "{name}: {:?}",

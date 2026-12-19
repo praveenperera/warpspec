@@ -10,7 +10,7 @@ use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::ir::{Int, Pass, Ty};
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::meta::{Liveness, Pruned};
 use warpspec_lir::{GpuModule, VerdictReady};
 
 fn base_meta() -> ModelMeta {
@@ -105,6 +105,22 @@ fn direct_ptx_compile_preserves_pruned_and_dropped_refusal_kinds() {
             .reason
         );
     }
+    let mut missing_live = base_meta();
+    missing_live.liveness = Some(Liveness::Unsupported("missing atoms".into()));
+    let missing_live_model = Model {
+        meta: missing_live,
+        cu: String::new(),
+    };
+    for result in [
+        compile_direct(&missing_live_model, &ir, "sm_89", None),
+        compile_direct_program(&missing_live_model, &ir, Program::Simulate, "sm_89", None),
+    ] {
+        let Err(CompileError::Direct(blocker)) = result else {
+            panic!("expected direct blocker for missing liveness");
+        };
+        assert_eq!(blocker.kind, Kind::Liveness);
+        assert_eq!(blocker.reason, ChecksRefusal::MissingLiveness.to_string());
+    }
 }
 
 #[test]
@@ -161,6 +177,20 @@ fn direct_live_compile_and_run_preserve_refusal_kinds_without_device() {
         Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND).reason
     );
 
+    let mut missing_live = base_meta();
+    missing_live.liveness = Some(Liveness::Unsupported("missing atoms".into()));
+    let missing_live_model = Model {
+        meta: missing_live.clone(),
+        cu: String::new(),
+    };
+    let Err(CompileError::Direct(blocker)) =
+        live::compile_direct_live(&missing_live_model, &plain_ir, "sm_89", None)
+    else {
+        panic!("expected direct blocker for missing liveness");
+    };
+    assert_eq!(blocker.kind, Kind::Liveness);
+    assert_eq!(blocker.reason, ChecksRefusal::MissingLiveness.to_string());
+
     let opts = LiveOptions {
         states: 1,
         edges: 1,
@@ -170,6 +200,7 @@ fn direct_live_compile_and_run_preserve_refusal_kinds_without_device() {
     for (meta, expected) in [
         (dropped, ChecksRefusal::DroppedChecks.to_string()),
         (skipped, ChecksRefusal::SkippedPruned.to_string()),
+        (missing_live, ChecksRefusal::MissingLiveness.to_string()),
     ] {
         let kernels = LiveKernels {
             model: Model {

@@ -5,8 +5,10 @@ use warpspec_lir::{
     Dialect, Lowered, Probe, VerifyError,
     build::{ModuleBuilder, StagedVal},
     gpu::Kind,
-    ir::{ArenaFn, Expr, ExprKind, HostFn, Int, Stmt, Ty},
-    lower_module, lower_module_skipping_pruned_checks, verify, verify_probe,
+    ir::{ArenaFn, Expr, ExprKind, HostFn, Int, Pass, Stmt, Ty},
+    lower_module, lower_module_skipping_pruned_checks,
+    meta::{ChecksRefusal, check_model_checks},
+    verify, verify_probe,
 };
 
 const TARGETS: [Dialect; 2] = [Dialect::Msl, Dialect::Cuda];
@@ -177,4 +179,69 @@ fn liveness_tables_alone_are_not_a_pass() {
             );
         }
     }
+}
+
+#[test]
+fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check() {
+    let mut pruned_live = fixtures::live_increment().into_module();
+    let mut extra = ModuleBuilder::new();
+    extra.meta_mut().pruned_checks = true;
+    extra.meta_mut().pruned_lowered = true;
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), pruned_live.meta.words);
+    let cursor = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    extra
+        .func("pruned", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state.clone(), Pass::Ref)?;
+            let _k = fb.param("k", Ty::Int(Int::U32), Pass::Value)?;
+            let _it = fb.param("it", cursor.clone(), Pass::Ref)?;
+            fb.body().ret(StagedVal::u32(0))
+        })
+        .unwrap();
+    pruned_live.funcs.extend(extra.finish().unwrap().funcs);
+    pruned_live.meta.pruned_checks = true;
+    pruned_live.meta.pruned_lowered = true;
+    let verified = verify(pruned_live).unwrap();
+    for target in TARGETS {
+        assert_eq!(
+            lower_module(verified.clone(), "pruned_live", target)
+                .unwrap_err()
+                .kind,
+            Kind::PrunedChecks
+        );
+        // Probe lowering skips verdict-only pruned-liveness refusal, but verdict admission
+        // (`check_model_checks`) must still reject the resulting metadata.
+        let probe =
+            lower_module_skipping_pruned_checks(verified.clone().into(), "pruned_live", target)
+                .unwrap();
+        assert_eq!(
+            check_model_checks(&probe.meta),
+            Err(ChecksRefusal::PrunedLiveness)
+        );
+    }
+
+    let mut sym_live = fixtures::live_increment().into_module();
+    sym_live.meta.symmetry = true;
+    let verified = verify(sym_live).unwrap();
+    for target in TARGETS {
+        assert_eq!(
+            lower_module(verified.clone(), "sym_live", target)
+                .unwrap_err()
+                .kind,
+            Kind::Liveness
+        );
+        assert_eq!(
+            lower_module_skipping_pruned_checks(verified.clone().into(), "sym_live", target)
+                .unwrap_err()
+                .kind,
+            Kind::Liveness
+        );
+    }
+    let mut meta = lower_module(fixtures::live_increment(), "sym_meta", Dialect::Msl)
+        .unwrap()
+        .meta;
+    meta.symmetry = true;
+    assert_eq!(
+        check_model_checks(&meta),
+        Err(ChecksRefusal::SymmetryLiveness)
+    );
 }

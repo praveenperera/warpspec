@@ -1916,7 +1916,6 @@ fn nested_range_step_matches_the_interpreter() {
     let m = model("live_range");
     for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
         let gpu = warpspec_lir::lower_module(m.clone(), "live_range", dialect).unwrap();
-        assert_eq!(gpu.live_off, None);
         assert!(gpu.meta.liveness.is_some());
     }
     let interp = Interp::new(&m).unwrap();

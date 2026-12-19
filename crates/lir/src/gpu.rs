@@ -203,8 +203,6 @@ pub struct Lowered<P: Purpose = VerdictReady> {
     pub code: String,
     /// Host tables for this source
     pub meta: ModelMeta,
-    /// A disabled pass prevents admission to a verdict run
-    pub live_off: Option<LiveOff>,
     module: GpuModule<P>,
     dialect: Dialect,
     name: String,
@@ -244,7 +242,6 @@ impl From<Lowered<VerdictReady>> for Lowered<crate::Probe> {
             module: output.module.into(),
             code: output.code,
             meta: output.meta,
-            live_off: output.live_off,
             dialect: output.dialect,
             source_digest: output.source_digest,
         }
@@ -254,8 +251,7 @@ impl From<Lowered<VerdictReady>> for Lowered<crate::Probe> {
 impl Lowered<VerdictReady> {
     /// Refuse substituted source or tables before a backend takes ownership
     pub fn into_runnable(self) -> Result<RunnableGpu, Blocker> {
-        if self.live_off.is_some()
-            || self.meta != metadata(&self.module, &self.name, self.dialect)?
+        if self.meta != metadata(&self.module, &self.name, self.dialect)?
             || self.source_digest != <[u8; 32]>::from(Sha256::digest(&self.code))
         {
             return Err(Blocker::construct(
@@ -285,10 +281,6 @@ fn metadata<P: Purpose>(
         ir::Liveness::Lowered(_) if !has_liveness_pass(dialect) => {
             return Err(refuse(LiveOff::Backend));
         }
-        ir::Liveness::Lowered(_) if module.meta.symmetry => return Err(refuse(LiveOff::Symmetry)),
-        ir::Liveness::Lowered(_) if P::VERDICT && module.meta.pruned_checks => {
-            return Err(Blocker::pruned_checks_in_liveness(dialect.backend()));
-        }
         ir::Liveness::Lowered(l)
             if ["live_state", "live_step"]
                 .iter()
@@ -303,7 +295,7 @@ fn metadata<P: Purpose>(
         )),
     };
     let meta = ModelMeta::new(name, module, live);
-    meta::gpu_checks::<P>(&meta).map_err(|e| Blocker::construct(dialect.backend(), e))?;
+    meta::gpu_checks::<P>(&meta).map_err(|e| e.into_blocker(dialect.backend()))?;
     Ok(meta)
 }
 
@@ -325,7 +317,6 @@ pub(crate) fn lower<P: Purpose>(
         source_digest: Sha256::digest(&code).into(),
         code,
         meta,
-        live_off: None,
         module,
         dialect,
     })
