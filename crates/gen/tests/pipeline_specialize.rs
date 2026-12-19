@@ -112,27 +112,33 @@ struct Ran {
 /// The parts of a specialized model a case asserts
 #[derive(Debug, PartialEq, Eq)]
 struct Shape {
-    /// The choices among alternatives anywhere in Init
-    init_choices: usize,
-    /// Next has one slot with its alternatives in startup order
-    slots: usize,
+    /// The alternatives of Init
+    init_alternatives: usize,
+    /// Each TLC action's index, name and number of alternatives
+    slots: Vec<(u32, String, usize)>,
     /// The label of each fault site, in site order
     fault_labels: Vec<String>,
 }
 
 fn shape(core: &CoreProgram) -> Shape {
-    fn choices(a: &Action) -> usize {
+    fn alternatives(a: &Action) -> usize {
         match a {
-            Action::Disabled | Action::Raise(_) | Action::Generate(_) => 0,
-            Action::Do(_, rest) => choices(rest),
-            Action::Choose(xs) => 1 + xs.iter().map(choices).sum::<usize>(),
-            Action::If { then, els, .. } => choices(then) + choices(els),
-            Action::ForEach { body, .. } => choices(body),
+            Action::Do(_, rest) => alternatives(rest),
+            Action::Choose(xs) => xs.iter().map(alternatives).sum(),
+            Action::Disabled
+            | Action::Raise(_)
+            | Action::Generate(_)
+            | Action::If { .. }
+            | Action::ForEach { .. } => 1,
         }
     }
     Shape {
-        init_choices: choices(&core.init),
-        slots: core.next.len(),
+        init_alternatives: alternatives(&core.init),
+        slots: core
+            .next
+            .iter()
+            .map(|s| (s.tlc_action_id, s.name.clone(), alternatives(&s.body)))
+            .collect(),
         fault_labels: core.sites.iter().map(|s| s.label.clone()).collect(),
     }
 }
@@ -1242,8 +1248,8 @@ fn init_disjunction_of_register_writes_forks_in_tlc_order() {
     // TLC generates both initial states, one distinct, and the one successor of it
     assert_eq!(passed(&ran), (1, 3));
     assert_eq!(
-        ran.core.as_ref().map(|c| c.init_choices),
-        Ok(1),
+        ran.core.as_ref().map(|c| c.init_alternatives),
+        Ok(2),
         "Init forks once, as TLC splits the disjunction"
     );
     assert_eq!(
@@ -1384,19 +1390,19 @@ fn the_pipeline_sources_hold_no_heap_value_or_thread_local() {
 }
 
 #[test]
-fn next_is_one_action_walked_once() {
+fn next_is_one_action() {
+    // a conjunction keeps the six choices inside one TLC action
+    let single = DIE_HARD
+        .replace("Next == ", "Choices == ")
+        .replace("====", "Next == TRUE /\\ Choices\n====");
     let ran = run(
         "die_hard_slots",
-        DIE_HARD,
+        &single,
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
         die_hard_vars,
         ModelPurpose::VerdictReady,
     );
-    assert_eq!(
-        ran.core.as_ref().map(|c| c.slots),
-        Ok(1),
-        "TLC names one action, Next, whose disjuncts the slot chooses between"
-    );
+    assert_eq!(ran.core.as_ref().unwrap().slots, [(0, "Next".into(), 6)]);
     let m = verdict(&ran);
     assert_eq!(
         callees(m, "successors"),
@@ -1404,8 +1410,9 @@ fn next_is_one_action_walked_once() {
         "successors walks every slot inline, with no build re-walk per successor"
     );
     let (distinct, generated) = passed(&ran);
+    let result = both(&ran);
     assert_eq!(
-        both(&ran),
+        result,
         Found {
             distinct,
             generated,
@@ -1413,7 +1420,28 @@ fn next_is_one_action_walked_once() {
         }
     );
 
-    // a static existential chooses per binding inside the same action
+    let split = run(
+        "die_hard_split",
+        DIE_HARD,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        die_hard_vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        split.core.as_ref().unwrap().slots,
+        [
+            (0, "FillSmall".into(), 1),
+            (1, "FillBig".into(), 1),
+            (2, "EmptySmall".into(), 1),
+            (3, "EmptyBig".into(), 1),
+            (4, "SmallToBig".into(), 1),
+            (5, "BigToSmall".into(), 1),
+        ]
+    );
+    assert_eq!((distinct, generated), (16, 97));
+    assert_eq!(both(&split), result);
+
+    // a top-level existential splits once per binding, then the last disjunct
     let ran = run(
         "exists_slots",
         r#"---- MODULE ExistsSlots ----
@@ -1428,7 +1456,7 @@ Next == \/ \E i \in 1..3 : x' = (x + i) % 5
         |_| vec![(Sort::Int, int(0, 3))],
         ModelPurpose::VerdictReady,
     );
-    assert_eq!(ran.core.as_ref().map(|c| c.slots), Ok(1));
+    assert_eq!(ran.core.as_ref().unwrap().slots.len(), 4);
     assert_eq!(passed(&ran), (5, 21));
     assert_eq!(
         both(&ran),
@@ -2203,13 +2231,13 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
 /// Where `build` stops among the successors of `s`: the site it leaves in the successor's
 /// first word and the fault `fault` gives at the same cursor, `None` when every successor
 /// builds
-fn stop_site(m: &Module, s: &[u64]) -> Option<(u64, Option<FaultKind>)> {
+fn stop_site(m: &Module, s: &[u64], slot: u32) -> Option<(u64, Option<FaultKind>)> {
     let it = Interp::new(m).expect("an interpretable module");
     let args = |want: u64| {
         vec![
             state(s),
             state(&vec![0; s.len()]),
-            Value::int(Int::U32, 0),
+            Value::int(Int::U32, slot.into()),
             state(&[want]),
         ]
     };
@@ -2373,7 +2401,12 @@ fn searches_stop_where_and_as_tlc_does() {
         let m = verdict(&ran);
         let init = &m.meta.init[..m.meta.words as usize];
         assert_eq!(
-            stop_site(m, init),
+            ran.core
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .find_map(|(slot, _, _)| stop_site(m, init, *slot)),
             pin.site.map(|(site, kind)| (site, Some(kind))),
             "{}",
             pin.name
@@ -2695,7 +2728,12 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         vars: 1,
         init: keep(one.clone()),
         next: vec![Slot {
+            tlc_action_id: 0,
+            split: 0,
+            source: warpspec_sema::hir::Expr::bool(true).id(),
             name: "Next".into(),
+            args: warpspec_sema::startup::ActionArgs::None,
+            scope: Default::default(),
             body: Action::Do(
                 std::iter::once(Stmt::Let {
                     dst: TempId(0),
@@ -3113,7 +3151,35 @@ Next == UNCHANGED x
         print_range.core
     );
 
-    // 3. Zero-arity effectful LET passed to an operator or used in action position declines
+    // startup evaluated this argument once, so neither compiled search should print
+    let captured = run(
+        "let_arg_captured",
+        r#"---- MODULE LetArgCaptured ----
+EXTENDS Integers, TLC
+VARIABLE x
+Op(p) == p /\ p /\ x' = 1
+Init == x = 0
+Next == LET a == PrintT("let_arg") IN Op(a)
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Int, int(0, 2))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(reference(&captured).report.prints, [vec!["\"let_arg\""]]);
+    assert_eq!(
+        both_printing(&captured),
+        (
+            Found {
+                distinct: 2,
+                generated: 3,
+                stop: None
+            },
+            vec![]
+        )
+    );
+
+    // a zero-arity effectful LET still evaluated in the search declines
     for (name, spec) in [
         (
             "let_arg_effect_action",
@@ -3122,7 +3188,7 @@ EXTENDS Integers, TLC
 VARIABLE x
 Op(p) == p /\ p /\ x' = 1
 Init == x = 0
-Next == LET a == PrintT("let_arg") IN Op(a)
+Next == TRUE /\ (LET a == PrintT("let_arg") IN Op(a))
 ====
 "#,
         ),
@@ -3457,7 +3523,7 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
         ModelPurpose::VerdictReady,
     );
     assert_eq!(
-        verdict.compiled.and_then(Result::err),
+        verdict.core.err(),
         Some(Declined::Uncompiled {
             kind: CheckKind::Action,
             name: "NeverStep".into()

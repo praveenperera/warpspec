@@ -38,7 +38,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use warpspec_abi::FaultKind;
 use warpspec_sema::hir::ExprId;
-use warpspec_sema::startup::StartupRegister;
+use warpspec_sema::startup::{ActionArgs, CapturedScope, StartupRegister};
 
 pub use super::types::{
     CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, Sort, TempId,
@@ -207,17 +207,39 @@ pub enum Judge {
     },
 }
 
-/// One startup action of Next, with its name and the region its states come from
+/// One startup action, even when several actions share a name or predicate
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
+    /// The ordered TLC action index used by trace recovery
+    pub tlc_action_id: u32,
+    /// The original split position before conversion to the ABI's index
+    pub split: u64,
+    /// The resolved predicate site in the frozen program
+    pub source: ExprId,
+    /// The label and arguments as recorded by startup
     pub name: String,
+    /// Arguments on the trace label, distinct from local bindings
+    pub args: ActionArgs,
+    /// The lexical frames in which the predicate was specialized
+    pub scope: CapturedScope,
+    /// All choices inside this action, in evaluation order
     pub body: Action,
 }
 
-/// An invariant: its name and the block that yields its Boolean on one state
+/// One occurrence in the ordered list of active state checks
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invariant {
+    /// Position in the active invariant set, including duplicates
+    pub index: usize,
+    /// The original cfg name, also for a promoted PROPERTY
+    pub property: String,
+    /// The name TLC reports
     pub name: String,
+    /// The resolved predicate site
+    pub source: ExprId,
+    /// The lexical frames of this occurrence
+    pub scope: CapturedScope,
+    /// The block that yields the check's Boolean on one state
     pub body: Block,
 }
 

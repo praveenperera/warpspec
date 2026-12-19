@@ -1,0 +1,305 @@
+//! The action and check order frozen by startup, through analysis and verified Core
+
+use std::sync::Arc;
+
+use warpspec_gen::pipeline::analysis::{Proof, analyze};
+use warpspec_gen::pipeline::core_ir::{
+    Action, CoreVal, CoreVerifyError, Generated, Judge, VerifiedCore, verify_core, verify_program,
+};
+use warpspec_gen::pipeline::lower::lower;
+use warpspec_gen::pipeline::schema::infer_schema;
+use warpspec_gen::pipeline::specialize::specialize;
+use warpspec_gen::pipeline::{
+    Bounds, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    ProbePlatform,
+};
+use warpspec_interp::{
+    CompilerInput, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
+};
+use warpspec_lir::interp::{Interp, Value};
+use warpspec_lir::ir::Int;
+use warpspec_sema::hir::ExprKind;
+use warpspec_sema::startup::{ActionArgs, CapturedBinding, CapturedScope, DeferredBinding};
+
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+
+fn frozen(body: &str, checks: &str) -> Arc<StartupSnapshot> {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Actions.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        format!("---- MODULE Actions ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n"),
+    )
+    .unwrap();
+    std::fs::write(&cfg, format!("INIT Init\nNEXT Next\n{checks}\n")).unwrap();
+    startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected a search")
+            };
+            Ok(ready.snapshot().unwrap().clone())
+        },
+    )
+    .unwrap()
+}
+
+fn core<'a, 's>(input: &'a CompilerInput<'s>) -> VerifiedCore<'a, 's> {
+    let solved = analyze(input, CompileOptions::default()).unwrap();
+    let layout = infer_schema(solved).unwrap();
+    verify_core(specialize(layout).unwrap()).unwrap()
+}
+
+#[test]
+fn identical_names_keep_their_own_arguments_scopes_and_actions() {
+    let snap = frozen(
+        r"Init == x = 0
+Step(i) == x' = i
+Next == Step(Print(2,2)) \/ Step(1)",
+        "",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    assert_eq!(input.output.prints, [vec!["2", "2"]]);
+    let verified = core(&input);
+    let layout = verified.layout();
+    assert_eq!(
+        layout.plan().schema.vars[0].bounds,
+        Bounds::IntRange {
+            min: 0,
+            max: 2,
+            open_low: false,
+            open_high: false
+        }
+    );
+    // the print in the first argument ran at startup, never in a successor
+    let next = input.program.op_named("Next").unwrap();
+    let ExprKind::Or(calls) = &input.program.ops[next].body.kind else {
+        panic!("two calls")
+    };
+    let ExprKind::Call(_, args) = &calls[0].kind else {
+        panic!("Step")
+    };
+    assert_eq!(layout.solved().proof(args[0].id()), Proof::Unreached);
+    let p = verified.program();
+    assert_eq!(p.next.len(), 2);
+    assert_eq!(p.next[0].source, p.next[1].source);
+    for (i, n) in [2, 1].into_iter().enumerate() {
+        let slot = &p.next[i];
+        let value = input.startup.tree.int(n);
+        assert_eq!(slot.name, "Step");
+        assert_eq!(slot.tlc_action_id as usize, i);
+        assert_eq!(slot.split, input.actions[i].split);
+        assert_eq!(slot.source, input.actions[i].expr.id());
+        assert_eq!(slot.args, ActionArgs::Values(vec![Ok(value.clone())]));
+        assert_eq!(
+            slot.scope.frames,
+            [vec![CapturedBinding::Value(Ok(value.clone()))]]
+        );
+        assert_eq!(
+            slot.body,
+            Action::Generate(Generated::Complete {
+                state: vec![CoreVal::Static(value)],
+                judge: Judge::Keep
+            })
+        );
+    }
+    let mut bad = p.clone();
+    bad.next[0].args = bad.next[1].args.clone();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::ActionPlan(0))
+    );
+    let mut bad = p.clone();
+    bad.next[1].scope = CapturedScope::default();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::ActionPlan(1))
+    );
+    let mut bad = p.clone();
+    bad.next[1].tlc_action_id = 0;
+    assert_eq!(
+        verify_program(bad).unwrap_err(),
+        CoreVerifyError::ActionPlan(1)
+    );
+    let mut bad = p.clone();
+    bad.next[1].source = input.plan.next.id();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::ActionPlan(1))
+    );
+    let mut bad = p.clone();
+    bad.next[1].split = 0;
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::ActionPlan(1))
+    );
+    let mut bad = p.clone();
+    bad.next.pop();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::ActionPlan(1))
+    );
+    let package = lower(verified).unwrap();
+    assert!(!package.lir().unwrap().meta.runtime);
+}
+
+#[test]
+fn nested_captures_keep_their_lexical_depth() {
+    let snap = frozen(
+        r"Init == x = 0
+Next == \E i \in 1..2 : LET v == i * 10 IN \E j \in {3} : x' = v + j",
+        "",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    let verified = core(&input);
+    let p = verified.program();
+    assert_eq!(p.next.len(), 2);
+    for (slot, n) in p.next.iter().zip([13, 23]) {
+        assert_eq!(slot.args, ActionArgs::None);
+        assert_eq!(
+            slot.body,
+            Action::Generate(Generated::Complete {
+                state: vec![CoreVal::Static(input.startup.tree.int(n))],
+                judge: Judge::Keep
+            })
+        );
+    }
+    assert_eq!(
+        verified.layout().plan().schema.vars[0].bounds,
+        Bounds::IntRange {
+            min: 0,
+            max: 23,
+            open_low: false,
+            open_high: false
+        }
+    );
+}
+
+#[test]
+fn duplicate_and_promoted_checks_keep_startup_order() {
+    let snap = frozen(
+        r"Init == x = 0
+Step(i) == x' = i
+Next == Step(2) \/ Step(1)
+Safe == x <= 2
+Bounded == []Safe
+Range == \A k \in {1,3} : [](x <= k)",
+        "INVARIANT Safe Safe\nPROPERTY Bounded Range",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    let verified = core(&input);
+    let p = verified.program();
+    let range = "line 9, col 27 to line 9, col 36 of module Actions";
+    assert_eq!(
+        p.invariants
+            .iter()
+            .map(|c| (c.property.as_str(), c.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("Safe", "Safe"),
+            ("Safe", "Safe"),
+            ("Safe", "Safe"),
+            ("Range", range),
+            ("Range", range),
+        ]
+    );
+    assert_ne!(p.invariants[3].scope, p.invariants[4].scope);
+    for (i, check) in p.invariants.iter().enumerate() {
+        let active = &input.checks.invariants[i];
+        assert_eq!(check.index, i);
+        assert_eq!(check.source, active.expr.id());
+        assert_eq!(check.scope, active.scope);
+        assert!(matches!(
+            verified.layout().solved().proof(check.source),
+            Proof::Proven {
+                may_fault: false,
+                ..
+            }
+        ));
+    }
+    let mut bad = p.clone();
+    bad.invariants.swap(0, 1);
+    assert_eq!(
+        verify_program(bad).unwrap_err(),
+        CoreVerifyError::CheckPlan(0)
+    );
+    let mut bad = p.clone();
+    bad.invariants[3].scope = bad.invariants[4].scope.clone();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::CheckPlan(3))
+    );
+    let mut bad = p.clone();
+    bad.invariants[2].name = "Bounded".into();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::CheckPlan(2))
+    );
+    let mut bad = p.clone();
+    bad.invariants.pop();
+    assert_eq!(
+        bad.verify_startup(&input),
+        Err(CoreVerifyError::CheckPlan(4))
+    );
+    let package = lower(verified).unwrap();
+    let module = package.lir().unwrap();
+    assert_eq!(
+        module.meta.invariant_names,
+        ["Safe", "Safe", "Safe", range, range]
+    );
+    let it = Interp::new(module).unwrap();
+    let check = |x| {
+        it.call(
+            "invariants_hold",
+            &mut [Value::Array(vec![Value::int(Int::U64, x)])],
+            None,
+        )
+        .unwrap()
+        .bits()
+        .unwrap()
+    };
+    assert_eq!((check(0), check(2)), (0, 4));
+}
+
+#[test]
+fn unrepresentable_action_captures_decline_before_the_initial_solve() {
+    // solving Init would instead decline the register read as an unsupported effect
+    let snap = frozen(
+        r"Init == x = TLCGet(1)
+Step(s) == x' = 0
+Next == Step(1) \/ Step(Nat)",
+        "",
+    );
+    for request in [VERDICT, CompileRequest::probe(ProbePlatform::Cpu)] {
+        let input = snap.compiler_input(request).unwrap();
+        let CapturedBinding::Value(Err(err)) = &input.actions[1].scope.frames[0][0] else {
+            panic!("Nat has no canonical form")
+        };
+        assert_eq!(
+            analyze(&input, CompileOptions::default()).unwrap_err(),
+            DeclineReason::StartupAdmission {
+                slot: "action Step at split 1 capture 0:0".into(),
+                err: err.clone()
+            }
+        );
+    }
+    let snap = frozen(
+        r"Init == x = TLCGet(1)
+Inc(n) == n + 1
+Use(F(_)) == x' = F(0)
+Next == Use(Inc)",
+        "",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    assert_eq!(
+        input.actions[0].scope.frames,
+        [vec![CapturedBinding::Deferred(DeferredBinding::Operator)]]
+    );
+    assert!(matches!(
+        analyze(&input, CompileOptions::default()),
+        Err(DeclineReason::UnsupportedFeature { .. })
+    ));
+}

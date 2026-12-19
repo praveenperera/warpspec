@@ -15,12 +15,14 @@ use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_abi::{CHECK_EFFECT, FaultStage};
+use warpspec_sema::startup::{CompilerInput, ModelPurpose};
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
     Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
     EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId, each_operand,
 };
+use crate::pipeline::analysis::uncompiled_checks;
 use crate::pipeline::schema::Layout;
 use crate::pipeline::specialize::{Specialized, sorts};
 
@@ -31,6 +33,10 @@ const MAX_INVARIANTS: usize = (warpspec_abi::PRUNED_TRUNCATED as usize) - 1;
 /// Why a program fails verification: a defect of the specializer, never a decline
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreVerifyError {
+    /// First missing, extra or mismatched action in startup order
+    ActionPlan(usize),
+    /// First missing, extra or mismatched invariant in startup order
+    CheckPlan(usize),
     /// A temporary read where no statement before it, in a scope that encloses the read,
     /// defines it: an undefined one, or one an arm or loop body defined
     NotInScope(TempId),
@@ -172,6 +178,11 @@ struct Verifier<'p> {
 
 /// Verifies the region program `p` alone: its regions, temporaries, sites and effects
 pub fn verify_program(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
+    p.verify_order()?;
+    verify_regions(p)
+}
+
+fn verify_regions(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
     let mut v = Verifier {
         p: &p,
         defined: HashSet::new(),
@@ -255,14 +266,73 @@ impl std::fmt::Debug for VerifiedCore<'_, '_> {
     }
 }
 
+impl CoreProgram {
+    fn verify_order(&self) -> V {
+        for (index, slot) in self.next.iter().enumerate() {
+            if slot.tlc_action_id as usize != index || slot.split != u64::from(slot.tlc_action_id) {
+                return Err(CoreVerifyError::ActionPlan(index));
+            }
+        }
+        for (index, inv) in self.invariants.iter().enumerate() {
+            if inv.index != index {
+                return Err(CoreVerifyError::CheckPlan(index));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check exact coverage against startup, including repeated labels and predicate sites
+    pub fn verify_startup(&self, input: &CompilerInput<'_>) -> V {
+        self.verify_order()?;
+        let actions = &input.actions;
+        for (index, (slot, a)) in self.next.iter().zip(actions).enumerate() {
+            if slot.split != a.split
+                || slot.source != a.expr.id()
+                || slot.name != a.name
+                || slot.args != a.args
+                || slot.scope != a.scope
+            {
+                return Err(CoreVerifyError::ActionPlan(index));
+            }
+        }
+        if self.next.len() != actions.len() {
+            return Err(CoreVerifyError::ActionPlan(
+                self.next.len().min(actions.len()),
+            ));
+        }
+        let checks = &input.checks.invariants;
+        for (index, (inv, c)) in self.invariants.iter().zip(checks).enumerate() {
+            if inv.name != c.source.name
+                || inv.property != c.source.property
+                || inv.source != c.expr.id()
+                || inv.scope != c.scope
+            {
+                return Err(CoreVerifyError::CheckPlan(index));
+            }
+        }
+        if self.invariants.len() != checks.len() {
+            return Err(CoreVerifyError::CheckPlan(
+                self.invariants.len().min(checks.len()),
+            ));
+        }
+        if input.request.purpose() == ModelPurpose::VerdictReady
+            && uncompiled_checks(input).is_err()
+        {
+            return Err(CoreVerifyError::CheckPlan(checks.len()));
+        }
+        Ok(())
+    }
+}
+
 /// Verifies the program `s` was specialized into, keeping the layout it was written for
 pub fn verify_core<'i, 's>(
     s: Specialized<'i, 's>,
 ) -> Result<VerifiedCore<'i, 's>, CoreVerifyError> {
     let (layout, program) = s.into_parts();
+    program.verify_startup(layout.input())?;
     Ok(VerifiedCore {
         layout,
-        program: verify_program(program)?,
+        program: verify_regions(program)?,
     })
 }
 
