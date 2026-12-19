@@ -791,6 +791,7 @@ mod tests {
     fn model() -> Model {
         Model {
             meta: ModelMeta {
+                dropped_checks: false,
                 name: "golden".into(),
                 words: 1,
                 init: vec![0],
@@ -827,6 +828,28 @@ mod tests {
         assert_eq!(big.len(), 16);
         assert_eq!(big[15], (15 << 30, 1 << 30));
         assert!(big.iter().all(|&(_, n)| n <= u64::from(u32::MAX)));
+    }
+
+    #[test]
+    fn a_model_that_left_out_a_check_never_reaches_the_compact_search() {
+        let mut m = model();
+        m.meta.dropped_checks = true;
+        let opts = Options {
+            buckets: 1000,
+            level_slots_log2: MIN_SLOTS_LOG2,
+            chunk: 1,
+            cands: 64,
+            group: 256,
+            levels: false,
+            spill: None,
+        };
+        let Err(err) = run(&m, &opts) else {
+            panic!("a verdict search of a probe's model");
+        };
+        assert_eq!(
+            err.to_string(),
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        );
     }
 
     #[test]

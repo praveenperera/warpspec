@@ -483,6 +483,7 @@ pub fn run<D: LiveDevice>(
     live: &LiveMeta,
     params: RunParams,
 ) -> Result<Outcome, LiveError> {
+    crate::checks_pruned(meta).map_err(|e| LiveError::Load(e.to_string()))?;
     let slots = dev.slots();
     let device = dev.device_name();
     let mut state = State {

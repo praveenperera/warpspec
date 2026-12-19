@@ -117,6 +117,7 @@ pub fn run_device_compact<D: CompactDevice>(
     cfg: &DeviceCompactConfig,
     t_setup: Instant,
 ) -> Result<DeviceCompactOutcome, D::Error> {
+    crate::checks_pruned(meta).map_err(|e| D::stopped_error(e.to_string()))?;
     let g = cset::Geo::new(cfg.buckets);
     let n_init = meta.init_states() as u64;
     if n_init > cfg.frontier.min(cfg.cands) {
@@ -418,6 +419,7 @@ pub fn run_host_compact<D: SpillDevice>(
     threads: usize,
     levels: bool,
 ) -> Result<HostCompactOutcome> {
+    crate::checks_pruned(meta).map_err(|e| eyre::eyre!("{e}"))?;
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
     adapter.claim_run(meta.symmetry, false)?;

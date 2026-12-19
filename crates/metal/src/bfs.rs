@@ -812,6 +812,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     fn stepper() -> Model {
         Model {
             meta: ModelMeta {
+                dropped_checks: false,
                 name: "stepper".into(),
                 words: 1,
                 init: vec![1],
@@ -890,6 +891,56 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
             )
         };
         (read_stats(&stats), len, used)
+    }
+
+    #[test]
+    fn a_model_that_left_out_a_check_never_reaches_the_search() {
+        let mut m = stepper();
+        m.meta.dropped_checks = true;
+        let Err(err) = run(&m, &Options::fixed(MIN_SLOTS_LOG2, 64)) else {
+            panic!("a verdict search of a probe's model");
+        };
+        assert_eq!(
+            err.to_string(),
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        );
+    }
+
+    #[test]
+    fn a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness() {
+        let mut dropped = stepper();
+        dropped.meta.dropped_checks = true;
+        let mut skipped = stepper();
+        skipped.meta.pruned = warpspec_lir::meta::Pruned::Skipped;
+        for (m, why) in [
+            (
+                dropped,
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+            ),
+            (
+                skipped,
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
+            ),
+        ] {
+            let Err(err) = crate::sim::Simulator::new(&m) else {
+                panic!("a simulation of a model without its checks");
+            };
+            assert_eq!(err.to_string(), why);
+            let Err(err) = crate::trace::Tracer::new(&m) else {
+                panic!("a trace of a model without its checks");
+            };
+            assert_eq!(err.to_string(), why);
+            let live_opts = crate::live::Options {
+                slots_log2: MIN_SLOTS_LOG2,
+                states: 1,
+                edges: 1,
+                group: 64,
+            };
+            let Err(err) = crate::live::run(&m, &live_opts) else {
+                panic!("liveness on a model without its checks");
+            };
+            assert_eq!(err.to_string(), why);
+        }
     }
 
     #[test]

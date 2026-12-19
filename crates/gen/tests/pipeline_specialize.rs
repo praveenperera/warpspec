@@ -17,15 +17,17 @@ use warpspec_gen::pipeline::lower::{LowerError, lower};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
+    Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     DeclineReason, EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
     VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
-    FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
+    FinalReport, Limits, Options, PropertyKind, Recorded, RunConfig, StartupOutcome, Stop, Verdict,
+    startup,
 };
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
+use warpspec_lir::meta::ModelMeta;
 use warpspec_lir::pruned::Decoder;
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Tree};
@@ -60,6 +62,11 @@ enum Declined {
     Feature,
     /// A limit of the engine, with its typed cause
     Resource(ResourceStop),
+    /// An active check the compiled search does not make, by its set and name
+    Uncompiled {
+        kind: CheckKind,
+        name: String,
+    },
     Other(String),
     /// A defect the compiler reports, which no case expects
     Internal(String),
@@ -73,6 +80,10 @@ impl From<&DeclineReason> for Declined {
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             DeclineReason::ResourceLimit { stop, .. } => Declined::Resource(stop.clone()),
+            DeclineReason::UncompiledCheck { kind, name } => Declined::Uncompiled {
+                kind: *kind,
+                name: name.clone(),
+            },
             other => Declined::Other(format!("{other:?}")),
         }
     }
@@ -3378,6 +3389,82 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
     );
 }
 
+const WATCHED: &str = r#"---- MODULE Watched ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Never == [](x # 2)
+NeverStep == [][x' # 2]_x
+====
+"#;
+
+#[test]
+fn a_promoted_property_stays_in_the_compiled_invariants() {
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Never\n";
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
+    let probe = run("watched_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
+    assert_eq!(
+        reference(&probe).report.verdict,
+        Verdict::Violated {
+            invariant: "Never".into()
+        }
+    );
+    let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+        panic!("a probe module");
+    };
+    assert!(!p.meta.dropped_checks);
+    let ran = run(
+        "watched_verdict",
+        WATCHED,
+        cfg,
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(both(&ran).stop.as_deref(), Some("invariant 1"));
+}
+
+/// A probe may leave out a PROPERTY the compiled search does not make, and its module says so:
+/// unwrapped and verified again for a verdict, it is refused, and a verdict's compile declines
+/// the check rather than leave it out
+#[test]
+fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY NeverStep\n";
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
+    let probe = run("dropped_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
+    assert_eq!(
+        reference(&probe).report.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::Action,
+            property: "NeverStep".into(),
+        }
+    );
+    let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+        panic!("a probe module");
+    };
+    assert!(p.meta.dropped_checks);
+    // the metadata a GPU search reads keeps the mark, which its search refuses
+    assert!(ModelMeta::new("Watched", p, None).dropped_checks);
+    assert_eq!(
+        warpspec_lir::verify(p.clone().into_module()).err(),
+        Some(warpspec_lir::VerifyError::DroppedChecks)
+    );
+    let verdict = run(
+        "dropped_verdict",
+        WATCHED,
+        cfg,
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(
+        verdict.compiled.and_then(Result::err),
+        Some(Declined::Uncompiled {
+            kind: CheckKind::Action,
+            name: "NeverStep".into()
+        })
+    );
+}
+
 const LARGE_SUBSET: &str = r#"---- MODULE LargeSubset ----
 EXTENDS Naturals, FiniteSets
 VARIABLE x
@@ -3391,14 +3478,26 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 /// still checks the model as TLC does
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
-    let large_interval = LARGE_SUBSET.replace("SUBSET (1 .. 17)", "1 .. 5000");
+    let large = |set: &str| LARGE_SUBSET.replace("SUBSET (1 .. 17)", set);
+    let (interval, records, product) = (
+        large("1 .. 5000"),
+        large("[a : 1 .. 100, b : 1 .. 100]"),
+        large("(1 .. 100) \\X (1 .. 100)"),
+    );
     for (name, spec, what, size) in [
         ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
+        ("large_interval", interval.as_str(), "an interval", 5000),
         (
-            "large_interval",
-            large_interval.as_str(),
-            "an interval",
-            5000,
+            "large_records",
+            records.as_str(),
+            "a set of records",
+            10_000,
+        ),
+        (
+            "large_product",
+            product.as_str(),
+            "a product of sets",
+            10_000,
         ),
     ] {
         let ran = run(

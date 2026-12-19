@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use warpspec_cachefile::CacheDir;
+use warpspec_gpu::ChecksRefusal;
 use warpspec_gpu::abi::{NONE, P_FOUND, P_WORDS};
 use warpspec_gpu::distinct_init;
 use warpspec_gpu::live::{
@@ -120,6 +121,15 @@ pub fn compile_direct_live(
     let start = Instant::now();
     let target = crate::compile::target(arch)?;
     let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
+    warpspec_gpu::check_model_checks(&model.meta).map_err(|refusal| match refusal {
+        ChecksRefusal::SkippedPruned if lir.meta.pruned_checks => {
+            CompileError::Direct(Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND))
+        }
+        ChecksRefusal::SkippedPruned => {
+            CompileError::Direct(Blocker::pruned_checks(warpspec_ptx::BACKEND))
+        }
+        other => refuse(other.to_string()),
+    })?;
     let Some(live) = model.live_meta() else {
         return Err(refuse(
             "the model's metadata has no lowered liveness pass".into(),
@@ -222,13 +232,17 @@ pub struct Cuda {
     fns: HashMap<String, (Function, usize)>,
 }
 
+fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
+    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| LiveError::Load(e.to_string()))?;
+    model
+        .live_meta()
+        .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))
+}
+
 impl Cuda {
     /// Opens CUDA device `device` and loads `kernels`' module, every kernel of its checks
     pub fn open(kernels: &LiveKernels, device: usize) -> R<Self> {
-        let live = kernels
-            .model
-            .live_meta()
-            .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))?;
+        let live = checked_live_meta(&kernels.model)?;
         let drv = Driver::load().map_err(|e| LiveError::Device(e.to_string()))?;
         let dev = drv
             .device(device)
@@ -692,11 +706,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 /// Records the state graph of `model` with `dev`'s liveness kernels and checks its liveness
 /// properties; `opts` comes from a safety search of the same model.
 pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
-    let Some(live) = model.live_meta() else {
-        return Err(LiveError::Load(
-            "the model has no lowered liveness pass".into(),
-        ));
-    };
+    let live = checked_live_meta(model)?;
     let t_setup = Instant::now();
     let w = model.meta.words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
@@ -803,4 +813,185 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
 pub fn run_cuda(kernels: &LiveKernels, opts: &Options) -> R<Outcome> {
     let dev = Cuda::open(kernels, opts.device)?;
     run(&dev, &kernels.model, opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use warpspec_lir::meta::{ModelMeta, Pruned};
+
+    use super::{
+        Arg, Blocker, ChecksRefusal, CompileError, Device, GpuModule, LiveError, LiveKernels,
+        Model, Options, R, VerdictReady, compile_direct_live, run, run_cuda,
+    };
+
+    struct Untouched;
+
+    // SAFETY: no operation returns a buffer or launches a kernel
+    unsafe impl Device for Untouched {
+        type Buf = ();
+        fn name(&self) -> String {
+            panic!("device name")
+        }
+        fn free_bytes(&self) -> R<u64> {
+            panic!("device memory")
+        }
+        fn alloc(&self, _: u64) -> R<()> {
+            panic!("allocation")
+        }
+        fn zero(&self, _: &mut ()) -> R<()> {
+            panic!("zero")
+        }
+        fn upload(&self, _: &mut (), _: u64, _: &[u64]) -> R<()> {
+            panic!("upload")
+        }
+        fn download(&self, _: &(), _: u64, _: u64) -> R<Vec<u64>> {
+            panic!("download")
+        }
+        unsafe fn launch(&self, _: &str, _: &[Arg<'_, ()>], _: u64) -> R<()> {
+            panic!("launch")
+        }
+    }
+
+    #[test]
+    fn incomplete_checks_stop_liveness_before_device_access() {
+        let mut dropped = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": false, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let mut skipped = dropped.clone();
+        dropped.dropped_checks = true;
+        skipped.pruned = Pruned::Skipped;
+        let opts = Options {
+            states: 1,
+            edges: 1,
+            deadlock: false,
+            device: 0,
+        };
+        for meta in [dropped, skipped] {
+            let expected = warpspec_gpu::checks_pruned(&meta)
+                .expect_err("incomplete checks")
+                .to_string();
+            let kernels = LiveKernels {
+                model: Model {
+                    meta,
+                    cu: String::new(),
+                },
+                ptx: String::new(),
+                arch: String::new(),
+                key: String::new(),
+                cached: false,
+                cache_written: false,
+                compile_s: 0.0,
+            };
+            for result in [
+                run(&Untouched, &kernels.model, &opts),
+                run_cuda(&kernels, &opts),
+            ] {
+                let Err(LiveError::Load(why)) = result else {
+                    panic!("expected a model refusal")
+                };
+                assert_eq!(why, expected);
+            }
+        }
+    }
+
+    fn minimal_gpu_module(pruned_checks: bool) -> GpuModule<VerdictReady> {
+        use warpspec_lir::build::{ModuleBuilder, StagedVal};
+        use warpspec_lir::ir::{Int, Pass, Ty};
+
+        let mut mb = ModuleBuilder::new();
+        mb.set_init(1, vec![0], 1);
+        mb.add_u64_const("W", 1).expect("W");
+        let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+        mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+            fb.param("s", st.clone(), Pass::Ref)?;
+            fb.body().ret(StagedVal::u32(0))
+        })
+        .expect("successors");
+        mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            fb.param("s", st.clone(), Pass::Ref)?;
+            fb.body().ret(StagedVal::u32(0))
+        })
+        .expect("invariants_hold");
+        mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", st.clone(), Pass::Ref)?;
+            fb.body().ret(s.get().index(StagedVal::u64(0))?)
+        })
+        .expect("fingerprint");
+        let mut module = mb.finish().expect("module");
+        if pruned_checks {
+            module.meta.pruned_checks = true;
+            module.meta.pruned_lowered = true;
+        }
+        let verified = warpspec_lir::verify::verify(module).expect("verified");
+        GpuModule::try_from(verified).expect("gpu module")
+    }
+
+    #[test]
+    fn compile_direct_live_preserves_pruned_and_dropped_refusal_kinds() {
+        use warpspec_lir::gpu::Kind;
+
+        let base_meta = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": false, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let plain_ir = minimal_gpu_module(false);
+        let pruned_ir = minimal_gpu_module(true);
+
+        let mut dropped = base_meta.clone();
+        dropped.dropped_checks = true;
+        let dropped_model = Model {
+            meta: dropped,
+            cu: String::new(),
+        };
+        let Err(CompileError::Direct(blocker)) =
+            compile_direct_live(&dropped_model, &plain_ir, "sm_89", None)
+        else {
+            panic!("expected direct blocker for dropped checks");
+        };
+        assert_eq!(blocker.kind, Kind::UnsupportedConstruct);
+        assert_eq!(
+            blocker.reason,
+            Blocker::construct(
+                warpspec_ptx::BACKEND,
+                ChecksRefusal::DroppedChecks.to_string(),
+            )
+            .reason
+        );
+
+        let mut skipped = base_meta;
+        skipped.pruned = Pruned::Skipped;
+        let skipped_model = Model {
+            meta: skipped,
+            cu: String::new(),
+        };
+        let Err(CompileError::Direct(blocker)) =
+            compile_direct_live(&skipped_model, &plain_ir, "sm_89", None)
+        else {
+            panic!("expected direct blocker for skipped pruned checks");
+        };
+        assert_eq!(blocker.kind, Kind::PrunedChecks);
+        assert_eq!(
+            blocker.reason,
+            Blocker::pruned_checks(warpspec_ptx::BACKEND).reason
+        );
+
+        let Err(CompileError::Direct(blocker)) =
+            compile_direct_live(&skipped_model, &pruned_ir, "sm_89", None)
+        else {
+            panic!("expected direct blocker for skipped pruned checks in liveness");
+        };
+        assert_eq!(blocker.kind, Kind::PrunedChecks);
+        assert_eq!(
+            blocker.reason,
+            Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND).reason
+        );
+    }
 }

@@ -44,6 +44,7 @@ use self::rep::{Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
+use super::analysis::uncompiled_checks;
 use super::core_ir::{
     CoreProgram, Effect, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
 };
@@ -156,7 +157,16 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     } else {
         PrunedChecks::Dropped
     };
-    let m = module(&l, program, input, layout, &init, rt.as_ref(), &pruned)?;
+    let mut m = module(&l, program, input, layout, &init, rt.as_ref(), &pruned)?;
+    // a probe may leave out an active check, which its module records so that no verdict
+    // reader takes it; the analysis declined a verdict's compile of such a check already
+    m.meta.dropped_checks = match uncompiled_checks(input) {
+        Ok(()) => false,
+        Err(d) => match request.purpose() {
+            ModelPurpose::Probe => true,
+            ModelPurpose::VerdictReady => return Err(d.into()),
+        },
+    };
     let malformed = |e: warpspec_lir::VerifyError| {
         LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };

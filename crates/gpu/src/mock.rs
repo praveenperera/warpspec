@@ -130,6 +130,7 @@ impl GpuDevice for MockGpu {
 
 pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
     ModelMeta {
+        dropped_checks: false,
         name: "MockModel".into(),
         words: 1,
         init_generated: init.len() as u64,
@@ -2873,6 +2874,35 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     .unwrap();
     assert_eq!(out.verdict, Verdict::Holds);
 
+    // a model without a check TLC makes never reaches the recording
+    for unchecked in [
+        ModelMeta {
+            dropped_checks: true,
+            ..meta.clone()
+        },
+        ModelMeta {
+            pruned: Pruned::Skipped,
+            ..meta.clone()
+        },
+    ] {
+        let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
+        let err = run_live(
+            &mut dev,
+            &unchecked,
+            &live_sf,
+            RunParams {
+                cap_states: 3,
+                cap_edges: 4,
+                n_init: 1,
+                kept_id: kept_id.clone(),
+                deadlock: true,
+                setup_s: 0.0,
+            },
+        )
+        .expect_err("the liveness pass refuses it");
+        assert!(matches!(err, LiveError::Load(_)), "{err:?}");
+    }
+
     // ERR_TABLE_FULL in recording returns LiveError::TableFull
     let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
     dev.inject_table_full = true;
@@ -3311,6 +3341,152 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
             crate::checks_pruned(&meta),
             Err(SearchError::Load(_))
         ));
+    }
+}
+
+#[test]
+fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
+    let mut meta = base_meta(vec![1], vec!["Safe"]);
+    assert!(crate::checks_pruned(&meta).is_ok());
+    meta.dropped_checks = true;
+    match crate::checks_pruned(&meta) {
+        Err(SearchError::Load(why)) => assert_eq!(
+            why,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        ),
+        other => panic!("expected a refusal to load, got {other:?}"),
+    }
+}
+
+/// Each search the backends share refuses a probe's model that left out a check, before
+/// its device runs anything
+#[test]
+fn every_shared_search_refuses_a_model_that_left_out_a_check() {
+    let mut meta = base_meta(vec![0], vec![]);
+    meta.dropped_checks = true;
+    let dev = MockBfsModel {
+        succ: |s| vec![s],
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: false,
+        mem_words: 0,
+    };
+    let plain = PlainConfig {
+        slots: 16,
+        max_slots: 16,
+        frontier: 8,
+        max_frontier: 8,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    match run_plain(&dev, &meta, &plain, Instant::now()) {
+        Err(SearchError::Stopped(why)) => assert_eq!(
+            why,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        ),
+        other => panic!("run_plain: expected a refusal, got {:?}", other.err()),
+    }
+    let mut compact = MockDeviceCompact::new(|s| vec![s], |s| s + 1, |_| 0, 100, 100, 100);
+    let cfg = DeviceCompactConfig {
+        slots: 100,
+        frontier: 100,
+        cands: 100,
+        buckets: cset::MIN_NB,
+        levels: false,
+        progress: None,
+    };
+    match run_device_compact(&mut compact, &meta, &cfg, Instant::now()) {
+        Err(SearchError::Stopped(why)) => assert_eq!(
+            why,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        ),
+        other => panic!(
+            "run_device_compact: expected a refusal, got {:?}",
+            other.err()
+        ),
+    }
+    let mut adapter = SpillAdapter::new(MockSpill::new(|_| 0..1, 4));
+    let err = run_host_compact(&mut adapter, &meta, 1, false)
+        .err()
+        .expect("run_host_compact refuses");
+    assert_eq!(
+        err.to_string(),
+        "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let spill = SpillConfig {
+        dir: dir.path().to_path_buf(),
+        ram: 0,
+    };
+    let err = run_spill(&mut adapter, &meta, &spill, 1, false)
+        .err()
+        .expect("run_spill refuses");
+    assert_eq!(
+        err.to_string(),
+        "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+    );
+}
+
+struct UntouchedTraceDev;
+
+impl crate::trace::TraceDevice for UntouchedTraceDev {
+    type Uploaded = ();
+    type Error = SearchError;
+
+    fn stopped_error(msg: String) -> Self::Error {
+        SearchError::Stopped(msg)
+    }
+
+    fn eval(&mut self, _: &[u64], _: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error> {
+        panic!("eval must not run on an incomplete model")
+    }
+
+    fn count(
+        &mut self,
+        _: &[u64],
+        _: usize,
+    ) -> Result<(Self::Uploaded, crate::trace::TraceCounts), Self::Error> {
+        panic!("count must not run on an incomplete model")
+    }
+
+    fn emit(
+        &mut self,
+        _: &Self::Uploaded,
+        _: &warpspec_trace::twopass::Offsets,
+        _: usize,
+        _: usize,
+    ) -> Result<warpspec_trace::twopass::Emitted, Self::Error> {
+        panic!("emit must not run on an incomplete model")
+    }
+}
+
+#[test]
+fn shared_tracer_refuses_models_with_incomplete_checks() {
+    let mut dropped = base_meta(vec![0], vec![]);
+    dropped.dropped_checks = true;
+    let mut skipped = base_meta(vec![0], vec![]);
+    skipped.pruned = Pruned::Skipped;
+    for (meta, expected) in [
+        (
+            dropped,
+            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+        ),
+        (
+            skipped,
+            "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
+        ),
+    ] {
+        match crate::trace::Tracer::new(UntouchedTraceDev, &meta, 4) {
+            Err(SearchError::Stopped(why)) => assert_eq!(why, expected),
+            other => panic!("Tracer::new: expected refusal, got {:?}", other.err()),
+        }
     }
 }
 

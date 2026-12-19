@@ -188,6 +188,7 @@ impl Tracer {
 
     /// `new`, expanding at most `max_run` states at once
     pub fn with_run(model: &Model, max_run: usize) -> Result<Self> {
+        warpspec_gpu::checks_pruned(&model.meta).map_err(|e| eyre!("{e}"))?;
         let gpu = Gpu::new()?;
         let t = Instant::now();
         let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache.as_ref())?;

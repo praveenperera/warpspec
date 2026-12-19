@@ -1124,6 +1124,10 @@ pub struct Meta {
     /// word holds what a fingerprint table would. 0 for every other model
     #[serde(default)]
     pub dense_key_bits: u32,
+    /// Whether the lowering left out an INVARIANT or PROPERTY TLC checks, as only a probe's may:
+    /// no verdict comes from the module
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_checks: bool,
     /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
     /// A verdict backend must retain these checks
     pub pruned_checks: bool,

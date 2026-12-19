@@ -14,6 +14,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use warpspec_cachefile::{CacheDir, Replace};
+use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::{GpuModule, VerdictReady};
 use warpspec_ptx::Target;
@@ -130,6 +131,9 @@ pub enum CompileError {
     ArchTooOld { arch: String },
     /// The model holds integers wider than NVRTC compiles on this platform ([`NVRTC_INT_BITS`])
     WideInteger { bits: u32, limit: u32 },
+    /// The model left out a check TLC makes (skipped pruned-state checks, dropped checks, or
+    /// malformed initial-state evidence)
+    IncompleteChecks(ChecksRefusal),
 }
 
 impl fmt::Display for CompileError {
@@ -159,6 +163,7 @@ impl fmt::Display for CompileError {
                 f,
                 "the model holds {bits}-bit integers, and NVRTC's on this platform hold at most {limit} bits"
             ),
+            Self::IncompleteChecks(error) => write!(f, "{error}"),
         }
     }
 }
@@ -191,6 +196,13 @@ fn fits_nvrtc(model: &Model, limit: u32) -> Result<(), CompileError> {
     }
 }
 
+/// Whether `model` is complete and fits NVRTC's integer width `limit`, checked before
+/// touching the cache or invoking NVRTC
+fn check_nvrtc_model(model: &Model, limit: u32) -> Result<(), CompileError> {
+    warpspec_gpu::check_model_checks(&model.meta).map_err(CompileError::IncompleteChecks)?;
+    fits_nvrtc(model, limit)
+}
+
 /// The search kernels of `model` for `arch` (such as `sm_120`): from `cache`, a directory,
 /// when it holds them, else compiled with `nvrtc` and stored there
 pub fn compile(
@@ -210,7 +222,7 @@ pub fn compile_program(
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
-    fits_nvrtc(model, NVRTC_INT_BITS)?;
+    check_nvrtc_model(model, NVRTC_INT_BITS)?;
     let start = Instant::now();
     let version = format!("{}.{}", nvrtc.version.0, nvrtc.version.1);
     let src = model.program_source(program);
@@ -375,6 +387,10 @@ fn agrees(
     ir: &warpspec_lir::ir::Meta,
     meta: &warpspec_lir::meta::ModelMeta,
 ) -> Result<(), Blocker> {
+    let pruned = warpspec_gpu::check_model_checks(meta).map_err(|refusal| match refusal {
+        ChecksRefusal::SkippedPruned => Blocker::pruned_checks(warpspec_ptx::BACKEND),
+        other => Blocker::construct(warpspec_ptx::BACKEND, other.to_string()),
+    })?;
     if ir.words != meta.words as u64 {
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,
@@ -396,8 +412,8 @@ fn agrees(
             "the IR's SYMMETRY and its metadata's disagree",
         ));
     }
-    match &meta.pruned {
-        warpspec_lir::meta::Pruned::None => {
+    match pruned {
+        None => {
             if ir.pruned_checks {
                 return Err(Blocker::construct(
                     warpspec_ptx::BACKEND,
@@ -405,10 +421,7 @@ fn agrees(
                 ));
             }
         }
-        warpspec_lir::meta::Pruned::Skipped => {
-            return Err(Blocker::pruned_checks(warpspec_ptx::BACKEND));
-        }
-        warpspec_lir::meta::Pruned::Checked(codes) => {
+        Some(codes) => {
             if !ir.pruned_checks || !ir.pruned_lowered {
                 return Err(Blocker::construct(
                     warpspec_ptx::BACKEND,
@@ -628,6 +641,29 @@ pub(crate) fn write_cached(
     match write_kernels(dir, key, cubin, ptx).error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Kernels for tests that never load them
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Compiler, Kernels};
+    use crate::{Model, Program};
+
+    /// The kernels of `model` for `program`, with no code, for a test that ends before a load
+    pub(crate) fn unloaded(model: Model, program: Program) -> Kernels {
+        Kernels {
+            model,
+            program,
+            arch: String::new(),
+            cubin: None,
+            ptx: None,
+            key: String::new(),
+            cached: false,
+            cache_written: false,
+            compile_s: 0.0,
+            compiler: Compiler::DirectPtx,
+        }
     }
 }
 
@@ -1030,5 +1066,63 @@ mod tests {
             matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn agrees_and_nvrtc_preserve_refusal_kinds() {
+        use serde_json::json;
+        use warpspec_lir::gpu::Kind;
+        use warpspec_lir::meta::{ModelMeta, Pruned};
+
+        let base_meta = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": false, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let ir = warpspec_lir::ir::Meta {
+            words: 1,
+            ..warpspec_lir::ir::Meta::default()
+        };
+        assert!(agrees(&ir, &base_meta).is_ok());
+
+        let mut skipped = base_meta.clone();
+        skipped.pruned = Pruned::Skipped;
+        let err = agrees(&ir, &skipped).expect_err("skipped pruned checks must be refused");
+        assert_eq!(err.kind, Kind::PrunedChecks);
+        assert_eq!(
+            err.reason,
+            Blocker::pruned_checks(warpspec_ptx::BACKEND).reason
+        );
+        let skipped_model = Model {
+            meta: skipped,
+            cu: String::new(),
+        };
+        assert!(matches!(
+            check_nvrtc_model(&skipped_model, NVRTC_INT_BITS),
+            Err(CompileError::IncompleteChecks(ChecksRefusal::SkippedPruned))
+        ));
+
+        let mut dropped = base_meta;
+        dropped.dropped_checks = true;
+        let err = agrees(&ir, &dropped).expect_err("dropped checks must be refused");
+        assert_eq!(err.kind, Kind::UnsupportedConstruct);
+        assert_eq!(
+            err.reason,
+            Blocker::construct(
+                warpspec_ptx::BACKEND,
+                ChecksRefusal::DroppedChecks.to_string(),
+            )
+            .reason
+        );
+        let dropped_model = Model {
+            meta: dropped,
+            cu: String::new(),
+        };
+        assert!(matches!(
+            check_nvrtc_model(&dropped_model, NVRTC_INT_BITS),
+            Err(CompileError::IncompleteChecks(ChecksRefusal::DroppedChecks))
+        ));
     }
 }

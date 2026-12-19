@@ -36,6 +36,8 @@ pub enum VerifyError {
     /// A module for a verdict whose lowering left out the checks on the states its CONSTRAINT
     /// or ACTION_CONSTRAINT prunes, which TLC still makes
     DroppedPrunedChecks,
+    /// A module for a verdict whose lowering left out an INVARIANT or PROPERTY TLC checks
+    DroppedChecks,
     /// A module that is no well-formed model: `item` names the function or constant at fault,
     /// or is [`MODULE`] for the module as a whole
     Malformed { item: String, reason: String },
@@ -46,6 +48,9 @@ impl fmt::Display for VerifyError {
         match self {
             VerifyError::DroppedPrunedChecks => f.write_str(
                 "the model checks pruned states but was lowered without those checks, which a verdict needs",
+            ),
+            VerifyError::DroppedChecks => f.write_str(
+                "the model was lowered without an INVARIANT or PROPERTY TLC checks, which a verdict needs",
             ),
             VerifyError::Malformed { item, reason } => write!(f, "{item}: {reason}"),
         }
@@ -61,6 +66,11 @@ impl From<VerifyError> for Blocker {
                 Kind::PrunedChecks,
                 "the CONSTRAINT or ACTION_CONSTRAINT drops states that TLC still checks against the invariants and properties, and the lowering left those checks out",
                 PRUNED_HINT,
+            ),
+            VerifyError::DroppedChecks => Blocker::new(
+                Kind::UnsupportedConstruct,
+                "the lowered model leaves out an INVARIANT or PROPERTY that TLC checks",
+                "check it on the CPU, where the interpreter makes every check",
             ),
             e @ VerifyError::Malformed { .. } => Blocker::new(
                 Kind::UnsupportedConstruct,
@@ -192,6 +202,9 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     let err = malformed(MODULE);
     if P::VERDICT && m.meta.pruned_checks && !m.meta.pruned_lowered {
         return Err(VerifyError::DroppedPrunedChecks);
+    }
+    if P::VERDICT && m.meta.dropped_checks {
+        return Err(VerifyError::DroppedChecks);
     }
     if m.meta.pruned_lowered && !m.meta.pruned_checks {
         return Err(err("meta.pruned_lowered without meta.pruned_checks".into()));

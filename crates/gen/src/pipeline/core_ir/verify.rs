@@ -13,8 +13,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use warpspec_abi::FaultStage;
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
+use warpspec_abi::{CHECK_EFFECT, FaultStage};
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
@@ -23,7 +23,6 @@ use super::{
 };
 use crate::pipeline::schema::Layout;
 use crate::pipeline::specialize::{Specialized, sorts};
-use warpspec_abi::CHECK_EFFECT;
 
 /// The highest invariant count whose codes stay clear of every flag `invariants_hold` and the
 /// pruned checks pack beside them

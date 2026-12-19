@@ -1425,6 +1425,85 @@ mod tests {
     use warpspec_ptx::abi::{CTL_WORDS, STOP_DONE, STOP_PAUSE};
 
     use super::*;
+    use crate::compile::test_support::unloaded;
+    use crate::sim::Simulator;
+
+    /// A probe's model that left out a check: no CUDA search or simulation runs it, which
+    /// each refuses before it opens a device
+    #[test]
+    fn a_model_that_left_out_a_check_never_reaches_a_cuda_device() {
+        let mut meta = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": false, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        meta.dropped_checks = true;
+        let model = || Model {
+            meta: meta.clone(),
+            cu: String::new(),
+        };
+        let opts = Options {
+            device: 0,
+            slots: 16,
+            max_slots: 16,
+            frontier: 8,
+            max_frontier: 8,
+            batch: 4,
+            deadlock: false,
+            fit_frontier: false,
+            compact: None,
+            spill: None,
+            threads: 1,
+            levels: false,
+            progress: None,
+            dense: false,
+        };
+        match run(&unloaded(model(), crate::Program::Search), &opts) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+            ),
+            other => panic!("search: expected a refusal, got {:?}", other.err()),
+        }
+        match Simulator::open(&unloaded(model(), crate::Program::Simulate), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+            ),
+            other => panic!("simulation: expected a refusal, got {:?}", other.err()),
+        }
+        match crate::trace::Tracer::open(&unloaded(model(), crate::Program::Search), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+            ),
+            other => panic!("trace: expected a refusal, got {:?}", other.err()),
+        }
+        let skipped = Model {
+            meta: ModelMeta {
+                dropped_checks: false,
+                pruned: warpspec_lir::meta::Pruned::Skipped,
+                ..meta.clone()
+            },
+            cu: String::new(),
+        };
+        match Simulator::open(&unloaded(skipped.clone(), crate::Program::Simulate), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
+            ),
+            other => panic!("simulation: expected a refusal, got {:?}", other.err()),
+        }
+        match crate::trace::Tracer::open(&unloaded(skipped, crate::Program::Search), 0) {
+            Err(SearchError::Load(why)) => assert_eq!(
+                why,
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
+            ),
+            other => panic!("trace: expected a refusal, got {:?}", other.err()),
+        }
+    }
 
     const ERR: usize = 3;
 

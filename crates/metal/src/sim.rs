@@ -280,6 +280,7 @@ impl SimDevice for MetalSim<'_> {
 impl Simulator {
     /// Compiles `model` with the simulation kernels
     pub fn new(model: &Model) -> Result<Self> {
+        warpspec_gpu::checks_pruned(&model.meta).map_err(|e| eyre!("{e}"))?;
         model
             .meta
             .refuse_under_view(ViewMode::Simulate)

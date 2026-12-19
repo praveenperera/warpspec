@@ -383,6 +383,7 @@ pub fn run_plain<D: BfsDevice>(
     cfg: &PlainConfig,
     t_setup: Instant,
 ) -> Result<PlainOutcome, D::Error> {
+    crate::checks_pruned(meta).map_err(|e| D::stopped_error(e.to_string()))?;
     if meta.symmetry {
         return run_plain_symmetry(dev, meta, cfg, t_setup);
     }

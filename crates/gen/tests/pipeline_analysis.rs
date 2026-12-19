@@ -2374,6 +2374,36 @@ fn membership_in_an_infinite_set_fails_for_every_other_kind() {
     );
 }
 
+/// TLC evaluates VIEW only on the states it keeps, and an ACTION_CONSTRAINT only where the
+/// state constraints keep the successor (`ModelChecker.doNext`), so a fault only the
+/// discarded `x = 3` reaches is in neither proof. TLC's answer for both: no error, 3 distinct
+/// states and 4 generated
+#[test]
+fn a_discarded_state_has_no_view_and_meets_no_action_constraint() {
+    let body = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n\
+                Bound == x < 3\nView == IF x = 3 THEN 1 \\div 0 ELSE x\n\
+                Step == x' = 3 => 1 \\div 0 = 0";
+    for (cfg, name) in [
+        (
+            "INIT Init\nNEXT Next\nCONSTRAINT Bound\nVIEW View\n",
+            "View",
+        ),
+        (
+            "INIT Init\nNEXT Next\nCONSTRAINT Bound\nACTION_CONSTRAINT Step\n",
+            "Step",
+        ),
+    ] {
+        with_input(&module("Discarded", body), cfg, |input| {
+            let solved = analyze(input, probe()).expect("analysis");
+            let check = input.program.ops[op(input, name)].body.id();
+            let Proof::Proven { may_fault, .. } = solved.proof(check) else {
+                panic!("{name}: TLC evaluates it on the kept states");
+            };
+            assert!(!may_fault, "{name}: TLC never evaluates it on x = 3");
+        });
+    }
+}
+
 /// TLC checks the invariants of a state a constraint discards (`ModelChecker.doNext`,
 /// `DoInitFunctor.addElement`), so a fault, print or register access that only a discarded
 /// state reaches is in the invariant's proof. TLC's answers: `PrunedInit` stops with exit 75

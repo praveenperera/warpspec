@@ -1594,16 +1594,18 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let mut keys: Vec<CanonValue> = Vec::new();
         let mut choices: Vec<Vec<CanonValue>> = Vec::new();
-        if let ExprKind::FuncSet(d, r) = &e.kind {
+        let what = if let ExprKind::FuncSet(d, r) = &e.kind {
             let dom = self.listed(d, env, st, id)?;
             let rng = self.listed(r, env, st, id)?;
             choices = vec![rng; dom.len()];
             keys = dom;
+            "a set of functions"
         } else if let ExprKind::RecordSet(fs) = &e.kind {
             for (n, x) in fs {
                 keys.push(self.string(*n)?);
                 choices.push(self.listed(x, env, st, id)?);
             }
+            "a set of records"
         } else if let ExprKind::Product(xs) = &e.kind {
             for (i, x) in xs.iter().enumerate() {
                 let Ok(i) = i32::try_from(i + 1) else {
@@ -1612,14 +1614,15 @@ impl<'a> Spec<'a> {
                 keys.push(self.tree.int(i));
                 choices.push(self.listed(x, env, st, id)?);
             }
+            "a product of sets"
         } else {
             return unsupported("a set of functions of another form");
-        }
+        };
         let total = choices
             .iter()
             .try_fold(1usize, |acc, c| acc.checked_mul(c.len()));
         let Some(total) = total.filter(|n| *n <= super::MAX_UNROLL) else {
-            return super::too_large("a set of functions", total, id);
+            return super::too_large(what, total, id);
         };
         self.set_budget(total)?;
         let mut out = Vec::with_capacity(total);

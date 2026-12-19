@@ -586,6 +586,7 @@ impl LiveDevice for MetalLive {
 
 /// Records the state graph of `model` and checks its liveness properties
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
+    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| eyre!("{e}"))?;
     let Some(live) = model.live_meta() else {
         bail!("the model has no lowered liveness pass");
     };
