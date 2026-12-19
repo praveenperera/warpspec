@@ -2172,3 +2172,162 @@ Inv == Wrap(Pass([i \in 0..1 |-> v \div (1 - i)]))[{key}] = v"
         }
     }
 }
+
+/// Action-level application of conditional, operator-argument, constant, and stored unbuilt
+/// function constructors matches TLC's lazy entry evaluation or stops cleanly without
+/// returning wrong counts or print order (TLC 2026.11.28)
+#[test]
+fn action_function_application_matches_tlc() {
+    let dir = tempfile::tempdir().unwrap();
+    let solved_cases = [
+        (
+            "CondAct",
+            r"---- MODULE CondAct ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ (IF x < 2 THEN [i \in 0..3 |-> x' = i + 1 \/ x' = i + 2] ELSE [i \in 0..3 |-> x' = 5])[x]
+====
+",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (5u64, 7u64, 3u64),
+            json!([]),
+        ),
+        (
+            "OpArgAct",
+            r"---- MODULE OpArgAct ----
+EXTENDS Naturals
+VARIABLE x
+Apply(f, a) == f[a]
+Init == x = 0
+Next == x < 3 /\ Apply([i \in 0..3 |-> x' = i + 1 \/ x' = i + 2], x)
+====
+",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (5u64, 7u64, 3u64),
+            json!([]),
+        ),
+        (
+            "ConstNextFork",
+            r"---- MODULE ConstNextFork ----
+EXTENDS Naturals
+VARIABLE y
+G == [s \in 1..2 |-> TRUE \/ TRUE]
+Init == y = 0
+Next == G[1] /\ y' = y
+====
+",
+            "INIT Init\nNEXT Next\n",
+            (1u64, 2u64, 1u64),
+            json!([]),
+        ),
+        (
+            "InitArg",
+            r"---- MODULE InitArg ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Apply(f) == f[0] /\ f[0]
+Init == x = 0 /\ Apply([i \in 0..1 |-> PrintT(i) /\ x = i])
+Next == UNCHANGED x
+====
+",
+            "INIT Init\nNEXT Next\n",
+            (1u64, 2u64, 1u64),
+            json!(["0", "0"]),
+        ),
+    ];
+    for (name, tla, cfg, expected_counts, expected_prints) in solved_cases {
+        let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let code = out.status.code();
+            let v = json(&out);
+            let case = format!("{name} on {backend}");
+            if compiled_refusal(!matches!(backend, "jit" | "rustc"), code, &v, &case) {
+                continue;
+            }
+            assert_eq!(code, Some(0), "{case}: {v}");
+            assert_eq!(counts(&v), expected_counts, "{case}: {v}");
+            assert_eq!(v["prints"], expected_prints, "{case}: {v}");
+        }
+    }
+
+    // Stored and nested unbuilt constant functions over non-reducible domains must match TLC's
+    // exact fork counts or stop cleanly without reporting a wrong count
+    let stored_unbuilt_cases = [
+        (
+            "NestedUnbuilt",
+            r"---- MODULE NestedUnbuilt ----
+EXTENDS Naturals
+VARIABLE y
+G == [s \in 1..2 |-> [t \in SUBSET {1} |-> TRUE \/ TRUE]]
+Init == y = 0
+Next == G[1][{}] /\ y' = y
+====
+",
+            "INIT Init\nNEXT Next\n",
+            (1u64, 3u64, 1u64),
+        ),
+        (
+            "StoredUnbuilt",
+            r"---- MODULE StoredUnbuilt ----
+EXTENDS Naturals
+VARIABLE x
+F == [S \in SUBSET {1, 2} |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x = 0 /\ F[{1}] /\ x' = 1
+====
+",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (2u64, 3u64, 2u64),
+        ),
+    ];
+    for (name, tla, cfg, expected_counts) in stored_unbuilt_cases {
+        let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let code = out.status.code();
+            let v = json(&out);
+            let case = format!("{name} on {backend}");
+            if code == Some(0) {
+                assert_eq!(counts(&v), expected_counts, "{case}: {v}");
+            } else {
+                assert_eq!(
+                    code,
+                    Some(1),
+                    "{case}: expected exit 1 clean refusal, got {code:?}: {v}"
+                );
+                assert_eq!(
+                    v["result"], "stopped",
+                    "{case}: expected stopped report, got {v}"
+                );
+                assert!(v.get("totals").is_none(), "{case}: unexpected totals: {v}");
+                assert!(v.get("trace").is_none(), "{case}: unexpected trace: {v}");
+                assert!(
+                    v.get("violation").is_none(),
+                    "{case}: unexpected violation: {v}"
+                );
+                assert!(
+                    v.get("prints").is_none() || v["prints"] == serde_json::json!([]),
+                    "{case}: unexpected search prints: {v}"
+                );
+            }
+        }
+    }
+}

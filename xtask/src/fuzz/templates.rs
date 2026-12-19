@@ -1783,6 +1783,62 @@ Next == UNCHANGED x"
                 "applied_init",
             );
         }
+        3 => {
+            let hi = rng.range(2, 4);
+            let cut = rng.range(1, hi);
+            let (body, check_deadlock) = match rng.below(5) {
+                0 => (
+                    format!(
+                        "Init == x = 0\nNext == x < {hi} /\\ (IF x < {cut} THEN [i \\in 0..{hi} |-> x' = i + 1 \\/ x' = i + 2] ELSE [i \\in 0..{hi} |-> x' = {hi}])[x]"
+                    ),
+                    false,
+                ),
+                1 => (
+                    format!(
+                        "Apply(f, a) == f[a]\nInit == x = 0\nNext == x < {hi} /\\ Apply([i \\in 0..{hi} |-> x' = i + 1 \\/ x' = i + 2], x)"
+                    ),
+                    false,
+                ),
+                2 => {
+                    let dom = *rng.pick(&["1..2", "{1, 2}", "SUBSET {1}"]);
+                    let key = if dom == "SUBSET {1}" { "{}" } else { "1" };
+                    (
+                        format!(
+                            "G == [s \\in {dom} |-> TRUE \\/ TRUE]\nInit == x = 0\nNext == G[{key}] /\\ x' = x"
+                        ),
+                        true,
+                    )
+                }
+                3 => {
+                    if rng.below(2) == 0 {
+                        (
+                            "G == [s \\in 1..2 |-> [t \\in SUBSET {1} |-> TRUE \\/ TRUE]]\nInit == x = 0\nNext == G[1][{}] /\\ x' = x".into(),
+                            true,
+                        )
+                    } else {
+                        (
+                            "F == [S \\in SUBSET {1, 2} |-> TRUE \\/ TRUE]\nInit == x = 0\nNext == x = 0 /\\ F[{1}] /\\ x' = 1".into(),
+                            false,
+                        )
+                    }
+                }
+                _ => {
+                    let dom = *rng.pick(&["{0, 1}", "SUBSET {1}"]);
+                    let (key, rhs) = if dom == "SUBSET {1}" {
+                        ("{}", "x = 0 \\/ x = 1")
+                    } else {
+                        ("0", "x = i")
+                    };
+                    (
+                        format!(
+                            "Apply(f) == f[{key}] /\\ f[{key}]\nInit == Apply([i \\in {dom} |-> {rhs}])\nNext == UNCHANGED x"
+                        ),
+                        true,
+                    )
+                }
+            };
+            return small_case("", body, "", check_deadlock, "applied_action");
+        }
         _ => {}
     }
     let mut features = BTreeSet::from(["lazy_function"]);

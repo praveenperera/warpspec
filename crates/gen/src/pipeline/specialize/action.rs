@@ -12,16 +12,16 @@
 //! a variable unassigned, else judged by each CONSTRAINT and then ACTION_CONSTRAINT in order,
 //! the first false one pruning it
 //!
-//! Once a path has assigned every variable, Init tests what is left as a Boolean, as TLC's
-//! `getInitStates` does. Next walks it on, as TLC does under `-nowarning`, but by default TLC
-//! tests it as a Boolean too, and which one a run does is not part of the compiler's input: a
-//! form the two read differently there (a disjunction, a quantifier, `[A]_v`) is declined
+//! The analysis proves which continuations test a Boolean and which still branch
+//! after the last assignment, including TLC's warning setting
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::rc::Rc;
 
+use crate::pipeline::analysis::{Application, OperatorCall};
 use warpspec_abi::{FaultCause, FaultStage};
+use warpspec_sema::evaluation::Walk;
 use warpspec_sema::hir::{Bind, Expr, ExprKind, VarId};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
@@ -86,49 +86,92 @@ impl<'a> Spec<'a> {
     }
 
     fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> A {
-        if st.mode == Mode::Init && st.complete() {
-            return self.test_rest(&k, st);
-        }
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
         }
     }
 
-    /// Init with every variable assigned: each conjunct left is a Boolean that keeps the path
-    /// or ends it, as TLC's `getInitStates` tests it
-    fn test_rest(&mut self, k: &Rc<Cont<'a>>, st: St) -> A {
-        match &**k {
-            Cont::Done => self.candidate(st),
-            Cont::Then(e, env, rest) => {
-                let v = match self.truth(e, env, &st, "an initial predicate") {
-                    Ok(v) => v,
-                    Err(h) => return halted(h),
-                };
-                match static_bool(&v) {
-                    Some(true) => self.test_rest(rest, st),
-                    Some(false) => Ok(Action::Disabled),
-                    None => {
-                        let then = self.region(|s| s.test_rest(rest, st))?;
-                        Ok(Action::If {
-                            cond: v,
-                            then: Box::new(then),
-                            els: Box::new(Action::Disabled),
-                        })
-                    }
-                }
-            }
-        }
-    }
-
     /// Specializes the action `e` in `env`, then the conjuncts of `k`, on the path `st`
     fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
         let id = Some(e.id());
-        if st.mode == Mode::Next && st.complete() && walks_apart(e) {
-            return unsupported(
-                "a disjunction, quantifier or [A]_v after every variable is assigned, which TLC \
-                 walks under -nowarning and tests as a Boolean otherwise",
-            );
+        let walk = match st.mode {
+            Mode::Init => Walk::Init,
+            Mode::Next => Walk::Next(self.input.config.after_assigned),
+            Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
+                return unsupported("action outside a state walk");
+            }
+        };
+        let entry = walk.entry(&st.primed, Option::is_some);
+        let plan = self.applications.get(e.id(), entry)?;
+        match plan {
+            Application::Predicate | Application::Kept(_) => {
+                return self.guard_value(e, env, k, st);
+            }
+            Application::Selected(selection) => {
+                let (body, inner) = match self.selected(e, selection, env, &st) {
+                    Ok(frame) => frame,
+                    Err(h) => return halted(h),
+                };
+                return self.unfold_act(|s| s.act(body, &inner, k, st));
+            }
+            Application::EagerFunction(f, args) => {
+                let result = self
+                    .eager_function(f, args, env, &st, id)
+                    .and_then(|v| self.boolean(v, "an action", id));
+                return match result {
+                    Ok(v) => self.guarded(v, k, st),
+                    Err(h) => halted(h),
+                };
+            }
+            Application::Walk => {}
+            Application::LazyOperator(call) => {
+                return match call {
+                    OperatorCall::Global(op, args) => {
+                        let (body, fenv) = match self.call_frame(&Callable::Global(*op), args, env)
+                        {
+                            Ok(f) => f,
+                            Err(h) => return halted(h),
+                        };
+                        self.unfold_act(|s| s.act(body, &fenv, k, st))
+                    }
+                    OperatorCall::Local(slot, args) => match lookup(env, *slot) {
+                        Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
+                            if let Err(h) = self.no_let_effects(def, &at) {
+                                return halted(h);
+                            }
+                            self.unfold_act(|s| s.act(&def.body, &at, k, st))
+                        }
+                        Some((Bound::Let(def), at)) => {
+                            let (body, fenv) =
+                                match self.call_frame(&Callable::Let(def, at), args, env) {
+                                    Ok(f) => f,
+                                    Err(h) => return halted(h),
+                                };
+                            self.unfold_act(|s| s.act(body, &fenv, k, st))
+                        }
+                        Some((Bound::Op(c), _)) => {
+                            let (body, fenv) = match self.call_frame(&c, args, env) {
+                                Ok(f) => f,
+                                Err(h) => return halted(h),
+                            };
+                            self.unfold_act(|s| s.act(body, &fenv, k, st))
+                        }
+                        Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => {
+                            self.act(x, &xenv, k, st)
+                        }
+                        Some((Bound::Val(_), _)) if args.is_empty() => {
+                            self.guard_value(e, env, k, st)
+                        }
+                        Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
+                            unsupported("an unresolved local action call")
+                        }
+                    },
+                };
+            }
+            Application::Value | Application::SelectSeq(..) | Application::EagerOperands(..) => {
+                return unsupported("value without an action entry");
+            }
         }
         match &e.kind {
             ExprKind::And(xs) => {
@@ -193,46 +236,9 @@ impl<'a> Spec<'a> {
             }
             ExprKind::Quant(false, binds, body) => self.exists(binds, body, env, k, st, e),
             ExprKind::Quant(true, binds, body) => self.forall(binds, body, env, k, st, e),
-            ExprKind::Call(op, args) => {
-                if args.is_empty()
-                    && let Some(Some(_)) = self.input.startup.memos.get(op.index())
-                {
-                    // startup kept the definition's value, which TLC's lookup finds before
-                    // the body
-                    return self.guard_value(e, env, k, st);
-                }
-                let (body, fenv) = match self.call_frame(&Callable::Global(*op), args, env) {
-                    Ok(f) => f,
-                    Err(h) => return halted(h),
-                };
-                self.unfold_act(|s| s.act(body, &fenv, k, st))
+            ExprKind::Call(..) | ExprKind::CallLocal(..) => {
+                unsupported("operator without a call proof")
             }
-            ExprKind::CallLocal(slot, args) => match lookup(env, *slot) {
-                Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                    if let Err(h) = self.no_let_effects(def, &at) {
-                        return halted(h);
-                    }
-                    self.unfold_act(|s| s.act(&def.body, &at, k, st))
-                }
-                Some((Bound::Let(def), at)) => {
-                    let (body, fenv) = match self.call_frame(&Callable::Let(def, at), args, env) {
-                        Ok(f) => f,
-                        Err(h) => return halted(h),
-                    };
-                    self.unfold_act(|s| s.act(body, &fenv, k, st))
-                }
-                Some((Bound::Op(c), _)) => {
-                    let (body, fenv) = match self.call_frame(&c, args, env) {
-                        Ok(f) => f,
-                        Err(h) => return halted(h),
-                    };
-                    self.unfold_act(|s| s.act(body, &fenv, k, st))
-                }
-                Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => self.act(x, &xenv, k, st),
-                Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
-                    self.guard_value(e, env, k, st)
-                }
-            },
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
@@ -278,14 +284,7 @@ impl<'a> Spec<'a> {
                     Some(_) | None => self.guard_value(e, env, k, st),
                 }
             }
-            // TLC's Init never assigns through an applied function: it evaluates the
-            // application as a value, which fails on a variable the body would assign
-            ExprKind::App(f, args) => match st.mode {
-                Mode::Init => self.guard_value(e, env, k, st),
-                Mode::Next | Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
-                    self.act_apply(f, args, env, k, st, e)
-                }
-            },
+            ExprKind::App(..) => unsupported("application without a function proof"),
             ExprKind::Unchanged(x) => {
                 let vars = match self.unchanged_vars(x, env) {
                     Ok(v) => v,
@@ -333,7 +332,7 @@ impl<'a> Spec<'a> {
             | ExprKind::Except(..)
             | ExprKind::Field(..)
             | ExprKind::Tuple(_)
-            | ExprKind::Product(_) => self.guard_value(e, env, k, st),
+            | ExprKind::Product(_) => unsupported("a predicate without a value entry"),
         }
     }
 
@@ -597,27 +596,6 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
-    /// `[i \in S |-> A][k]` as an action: TLC walks `A` with `i` bound to the key, after
-    /// checking the key is in the domain
-    fn act_apply(
-        &mut self,
-        f: &'a Expr,
-        args: &'a [Expr],
-        env: &Env<'a>,
-        k: Rc<Cont<'a>>,
-        st: St,
-        e: &'a Expr,
-    ) -> A {
-        let Some((binds, body, fenv)) = self.lambda_of(f, env)? else {
-            return self.guard_value(e, env, k, st);
-        };
-        let benv = match self.lambda_frames(binds, &fenv, args, env, &st, Some(e.id())) {
-            Ok(b) => b,
-            Err(h) => return halted(h),
-        };
-        self.act(body, &benv, k, st)
-    }
-
     /// The variables `UNCHANGED x` names, through tuples and the definitions that name them
     fn unchanged_vars(&mut self, x: &'a Expr, env: &Env<'a>) -> R<Vec<VarId>> {
         match &x.kind {
@@ -807,58 +785,5 @@ impl<'a> Spec<'a> {
         };
         let stmts = self.b.close();
         j.map(|j| judge_prefix(stmts, j))
-    }
-}
-
-/// Whether TLC's two readings of what follows a complete assignment differ on `e`: walked as
-/// an action it branches, tested as a Boolean it does not
-fn walks_apart(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Or(xs) => xs.len() > 1,
-        ExprKind::Quant(..) | ExprKind::SquareAct(..) => true,
-        ExprKind::Lit(_)
-        | ExprKind::Const(_)
-        | ExprKind::EvalError(_)
-        | ExprKind::Unsupported(_)
-        | ExprKind::Local(_)
-        | ExprKind::Label(_)
-        | ExprKind::Var(_)
-        | ExprKind::Primed(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::Call(..)
-        | ExprKind::CallLocal(..)
-        | ExprKind::Lambda(_)
-        | ExprKind::OpRef(_)
-        | ExprKind::Builtin(..)
-        | ExprKind::And(_)
-        | ExprKind::Not(_)
-        | ExprKind::Implies(..)
-        | ExprKind::Equiv(..)
-        | ExprKind::Eq(..)
-        | ExprKind::Neq(..)
-        | ExprKind::In(..)
-        | ExprKind::NotIn(..)
-        | ExprKind::If(..)
-        | ExprKind::Case(..)
-        | ExprKind::Let(..)
-        | ExprKind::Choose(..)
-        | ExprKind::SetEnum(_)
-        | ExprKind::SetFilter(..)
-        | ExprKind::SetMap(..)
-        | ExprKind::FuncCons(..)
-        | ExprKind::FuncSet(..)
-        | ExprKind::Record(_)
-        | ExprKind::RecordSet(_)
-        | ExprKind::Except(..)
-        | ExprKind::App(..)
-        | ExprKind::Field(..)
-        | ExprKind::Tuple(_)
-        | ExprKind::Product(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
-        | ExprKind::Temporal(..) => false,
     }
 }

@@ -29,7 +29,8 @@
 //! Class D where one performed an effect, B where one may stop with TLC's error, A where
 //! none did either. An expression the solve never evaluated has no proof
 //! ([`Proof::Unreached`]) and no class; an operator it never evaluated is Class B, since
-//! nothing about it is proven
+//! nothing about it is proven. The application proof is keyed separately by expression and
+//! entry: walking an operator in a partial successor never proves it safe as a predicate
 
 mod callgraph;
 mod domain;
@@ -41,7 +42,8 @@ mod transfer;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LetGroup, OpId};
+use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
 };
@@ -52,8 +54,314 @@ pub(crate) use self::domain::{Cover, Iv};
 use self::transfer::{Halt, Summary};
 use crate::pipeline::types::{
     Analysis, CheckKind, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ExprClass,
-    ModelPurpose, RecursionKind,
+    ModelPurpose, RecursionKind, Sort,
 };
+
+impl Sort {
+    /// Whether a value stored in this layout is an applicable, built function
+    pub(super) fn is_function(&self) -> bool {
+        matches!(
+            self,
+            Self::Seq(_) | Self::Tuple(_) | Self::Record(_) | Self::Function { .. }
+        )
+    }
+}
+
+/// Operator location and unevaluated actuals in their caller's frame
+#[derive(Clone, Copy, Debug)]
+pub enum OperatorCall<'p> {
+    /// A module definition
+    Global(OpId, &'p [Expr]),
+    /// A LET definition, operator parameter or lambda
+    Local(LocalSlot, &'p [Expr]),
+}
+
+/// How a reached expression is entered in one evaluation context
+#[derive(Clone, Debug)]
+pub enum Application<'p> {
+    /// Continue the action walk, allowing assignments
+    Walk,
+    /// Test once as a Boolean, without forking
+    Predicate,
+    /// Evaluate a non-call expression as a value
+    Value,
+    /// Read a value computed by startup
+    Kept(&'p CanonValue),
+    /// Substitute ordinary arguments at their uses in an operator or lambda
+    LazyOperator(OperatorCall<'p>),
+    /// Evaluate the function value before evaluating the key
+    EagerFunction(&'p Expr, &'p [Expr]),
+    /// Enter one function body, with the eager key bound
+    Selected(Selection<'p>),
+    /// A built-in with eager value operands only
+    EagerOperands(BuiltinId, &'p [Expr]),
+    /// SelectSeq takes an eager sequence and a separately resolved operator
+    SelectSeq(&'p Expr, JavaOperator, &'p Expr),
+}
+
+/// The domain and entry of an unbuilt function
+#[derive(Clone, Debug)]
+pub enum Selection<'p> {
+    /// Evaluate the domain, then the key, then only the selected entry
+    Constructor {
+        /// Function target whose domain evaluation is recorded
+        target: &'p Expr,
+        /// Eager key evaluated in the caller
+        key: &'p Expr,
+        /// Domain of the one bound
+        bind: &'p Bind,
+        /// Body evaluated in the enclosing scope extended with the key
+        body: &'p Expr,
+    },
+    /// Check the eager key against startup's domain and enter only the result
+    SavedDomain {
+        /// Eager key evaluated in the caller
+        key: &'p Expr,
+        /// Definition whose domain startup retained
+        owner: OpId,
+        /// Canonical domain, not its defining expression
+        domain: CanonValue,
+        /// Body entered with the key already bound
+        body: &'p Expr,
+        /// Definition to which the solver attributes the entry's effects
+        root: &'p Expr,
+    },
+}
+
+/// Entry and application facts are separate from the joined effect summary
+#[derive(Default)]
+pub(super) struct Applications<'p> {
+    sites: HashMap<(ExprId, Entry), Application<'p>>,
+    domains: HashMap<OpId, CanonValue>,
+    pub(super) operators: HashMap<ExprId, OperatorSource<'p>>,
+}
+
+impl<'p> Applications<'p> {
+    /// An argument never entered in any mode can have no deferred effects
+    pub(super) fn demanded(&self, id: ExprId) -> bool {
+        Entry::ALL
+            .iter()
+            .any(|&entry| self.sites.contains_key(&(id, entry)))
+    }
+
+    pub(super) fn get(&self, id: ExprId, entry: Entry) -> Result<&Application<'p>, DeclineReason> {
+        self.sites
+            .get(&(id, entry))
+            .ok_or_else(|| DeclineReason::UnsupportedFeature {
+                why: format!("no application proof for {id:?} at {entry:?}"),
+            })
+    }
+
+    /// A fixture supplies state sorts even for reads in unreachable branches
+    /// All other function applications need evidence from the state walk
+    #[cfg(feature = "fixtures")]
+    fn fixture(
+        input: &'p CompilerInput<'p>,
+        search: &SearchPlan<'p>,
+        layout: &super::types::StateSchema,
+    ) -> Self {
+        fn visit<'p>(
+            apps: &mut Applications<'p>,
+            input: &'p CompilerInput<'p>,
+            layout: &super::types::StateSchema,
+            e: &'p Expr,
+        ) {
+            if let Some(plan) = rules::Rules::stored_target(e, layout) {
+                apps.sites.entry((e.id(), Entry::Value)).or_insert(plan);
+            }
+            for entry in Entry::ALL {
+                if let Ok(plan) = application(input, &mut apps.domains, e, entry) {
+                    apps.sites.entry((e.id(), entry)).or_insert(plan);
+                }
+            }
+            if let Some(source) = OperatorSource::of(e) {
+                apps.operators.entry(e.id()).or_insert(source);
+            }
+            e.each_child(&mut |child| visit(apps, input, layout, child));
+        }
+        let mut apps = solve::solve(input, search)
+            .map(|reach| reach.applications)
+            .unwrap_or_default();
+        for e in input
+            .program
+            .ops
+            .iter()
+            .map(|(_, op)| &op.body)
+            .chain([search.init])
+            .chain(search.actions.iter().map(|a| a.root.expr))
+            .chain(search.invariants.iter().map(|i| i.root.expr))
+            .chain(&input.plan.constraints)
+            .chain(&input.plan.action_constraints)
+            .chain(&input.plan.view)
+        {
+            visit(&mut apps, input, layout, e);
+        }
+        apps
+    }
+}
+
+fn saved<'p>(
+    input: &'p CompilerInput<'p>,
+    domains: &mut HashMap<OpId, CanonValue>,
+    e: &'p Expr,
+    args: &'p [Expr],
+    owner: OpId,
+    root: &'p Expr,
+    body: &'p Expr,
+) -> transfer::R<Application<'p>> {
+    use transfer::gap;
+    let [key] = args else {
+        return gap(e, "a saved function without one key");
+    };
+    let domain = match domains.entry(owner) {
+        std::collections::hash_map::Entry::Occupied(value) => value.get().clone(),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            let Some(value) = rules::kept_domain(input, owner) else {
+                return gap(e, "a recursive function without a proven saved domain");
+            };
+            slot.insert(value).clone()
+        }
+    };
+    Ok(Application::Selected(Selection::SavedDomain {
+        key,
+        owner,
+        domain,
+        body,
+        root,
+    }))
+}
+
+/// Resolve the target before evaluating any arguments. Dynamic function targets whose
+/// entry could assign or defer effects must not fall back to building all entries
+fn application<'p>(
+    input: &'p CompilerInput<'p>,
+    domains: &mut HashMap<OpId, CanonValue>,
+    e: &'p Expr,
+    entry: Entry,
+) -> transfer::R<Application<'p>> {
+    use transfer::gap;
+    if matches!(entry, Entry::BoundInit | Entry::BoundNext) {
+        return Ok(Application::Predicate);
+    }
+    let ops = &input.program.ops;
+    match &e.kind {
+        ExprKind::Call(id, args) => {
+            let op = &ops[*id];
+            if args.is_empty() {
+                match input.startup.memos.get(id.index()) {
+                    Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
+                    Some(Some(Err(_))) => return gap(e, "a definition startup did not admit"),
+                    Some(None) | None => {}
+                }
+            }
+            if let Some(owner) = ops.saved_domain_owner(*id) {
+                let Some(body) = op.body.function_result() else {
+                    return gap(e, "a recursive entry without one guarded result");
+                };
+                return saved(input, domains, e, args, owner, &op.body, body);
+            }
+            if op.rec_fn || op.rec_dom_owner.is_some() {
+                return gap(e, "a recursive function without a saved application");
+            }
+            Ok(Application::LazyOperator(OperatorCall::Global(*id, args)))
+        }
+        ExprKind::CallLocal(slot, args) => {
+            Ok(Application::LazyOperator(OperatorCall::Local(*slot, args)))
+        }
+        ExprKind::App(..) => gap(e, "a function application needs an evaluated target"),
+        ExprKind::Builtin(BuiltinId::Subseteq, args)
+            if !entry.evaluates_value() && args.len() == 2 =>
+        {
+            Ok(Application::Walk)
+        }
+        ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
+        ExprKind::Builtin(
+            BuiltinId::SelectSeq
+            | BuiltinId::SortSeq
+            | BuiltinId::Java(_)
+            | BuiltinId::BagMethod(_)
+            | BuiltinId::FoldSet
+            | BuiltinId::FoldFunction
+            | BuiltinId::FoldSeq
+            | BuiltinId::FoldFunctionOnSet
+            | BuiltinId::FoldLeft
+            | BuiltinId::FoldRight
+            | BuiltinId::FoldLeftDomain
+            | BuiltinId::FoldRightDomain
+            | BuiltinId::Quantify
+            | BuiltinId::SelectInSeq
+            | BuiltinId::SelectInSubSeq
+            | BuiltinId::SelectLastInSeq
+            | BuiltinId::SelectLastInSubSeq
+            | BuiltinId::RemoveFirstMatch
+            | BuiltinId::FoldBag
+            | BuiltinId::DotDiGraph,
+            _,
+        ) => gap(e, "a Java method without a proven operand plan"),
+        ExprKind::Builtin(b, args) => Ok(Application::EagerOperands(*b, args)),
+        ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Label(_)
+        | ExprKind::Local(_)
+        | ExprKind::Implies(..)
+        | ExprKind::If(..)
+        | ExprKind::Case(..)
+        | ExprKind::Let(..)
+        | ExprKind::Quant(..)
+        | ExprKind::Eq(..)
+        | ExprKind::In(..)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..) => {
+            if entry.evaluates_value() {
+                Ok(Application::Value)
+            } else {
+                Ok(Application::Walk)
+            }
+        }
+        ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Enabled(_)
+        | ExprKind::Temporal(..)
+        | ExprKind::Fresh(_) => {
+            if entry.evaluates_value() {
+                Ok(Application::Value)
+            } else {
+                gap(e, "an unsupported action entry")
+            }
+        }
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Not(_)
+        | ExprKind::Equiv(..)
+        | ExprKind::Neq(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::Choose(..)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(..)
+        | ExprKind::SetMap(..)
+        | ExprKind::FuncCons(..)
+        | ExprKind::FuncSet(..)
+        | ExprKind::Record(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(..)
+        | ExprKind::Field(..)
+        | ExprKind::Tuple(_)
+        | ExprKind::Product(_) => {
+            if entry.evaluates_value() {
+                Ok(Application::Value)
+            } else {
+                Ok(Application::Predicate)
+            }
+        }
+    }
+}
 
 /// What the solve proved of one expression
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +594,9 @@ pub struct Solved<'i, 's> {
     opts: CompileOptions,
     analysis: Analysis,
     proofs: HashMap<ExprId, Summary>,
+    pub(super) applications: Applications<'i>,
+    #[cfg(feature = "fixtures")]
+    fixture: bool,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
 }
@@ -304,6 +615,11 @@ impl<'i, 's> Solved<'i, 's> {
     /// The layout knobs the check was solved under
     pub fn options(&self) -> &CompileOptions {
         &self.opts
+    }
+
+    /// The application rule proved at this site and entry, never another entry's rule
+    pub fn application(&self, id: ExprId, entry: Entry) -> Result<&Application<'i>, DeclineReason> {
+        self.applications.get(id, entry)
     }
 
     /// What the solve proved of the expression `id`
@@ -331,6 +647,14 @@ impl<'i, 's> Solved<'i, 's> {
 
 #[cfg(feature = "fixtures")]
 impl<'i, 's> Solved<'i, 's> {
+    pub(super) fn fixture_applications(
+        &self,
+        layout: &super::types::StateSchema,
+    ) -> Option<Applications<'i>> {
+        self.fixture
+            .then(|| Applications::fixture(self.input, &self.search, layout))
+    }
+
     /// A solved check of `input` a test states: the classes `analysis` gives, with no solve
     /// behind them, so nothing is proven and no state is generated
     pub(crate) fn from_parts(
@@ -338,9 +662,12 @@ impl<'i, 's> Solved<'i, 's> {
         opts: CompileOptions,
         analysis: Analysis,
     ) -> Result<Self, DeclineReason> {
+        let search = SearchPlan::new(input)?;
         Ok(Solved {
             input,
-            search: SearchPlan::new(input)?,
+            applications: Applications::default(),
+            fixture: true,
+            search,
             opts,
             analysis,
             proofs: HashMap::new(),
@@ -456,6 +783,9 @@ pub fn analyze<'i, 's>(
             gpu_eligible: !reached.any(),
         },
         proofs: reach.proofs,
+        applications: reach.applications,
+        #[cfg(feature = "fixtures")]
+        fixture: false,
         generated: reach.generated,
         view: reach.view,
     })

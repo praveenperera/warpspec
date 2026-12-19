@@ -38,7 +38,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 use crate::bundled;
 use crate::check::Stop;
 use crate::error::{Fault, R};
-use crate::eval::{CachePlan, Env, MemoShape, OpCache};
+use crate::eval::{CachePlan, MemoShape, OpCache};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
@@ -581,18 +581,7 @@ impl Default for Options {
     }
 }
 
-/// What TLC's successor walk does with the conjuncts left once every variable is assigned,
-/// which its `-nowarning` flag decides (Tool.java `getNextStates0`, `TLCGlobals.warn`)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AfterAssigned {
-    /// Evaluates each as a Boolean, as TLC does by default: a disjunction or `\E` there
-    /// yields one successor, and a disjunct after one that holds is never evaluated
-    #[default]
-    Test,
-    /// Keeps walking them as an action, as TLC does under `-nowarning`: each disjunct that
-    /// holds yields a successor of its own
-    Walk,
-}
+pub use warpspec_sema::evaluation::AfterAssigned;
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
@@ -5668,13 +5657,6 @@ impl Program {
             ExprKind::Const(c) => Some(self.constant(*c).clone()),
             _ => None,
         }
-    }
-
-    /// Whether TLC bounds the level of `e` in the frames `env` at constant
-    /// (`getLevelBound`): TLC splits an action over a domain it can evaluate before any state,
-    /// and names an operator call's action by the call only when the arguments are such
-    pub(crate) fn is_constant<'p>(&'p self, e: &'p Expr, env: &Env<'p>) -> bool {
-        crate::level::bound(self.hir.ops.defs(), e, env) == Level::Constant
     }
 }
 

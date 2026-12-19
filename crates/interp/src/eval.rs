@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use warpspec_sema::evaluation::DefinitionSlot;
+pub(crate) use warpspec_sema::evaluation::Defer;
+use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
+use warpspec_tlc_value::RuntimeClass;
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
 
@@ -146,15 +148,6 @@ impl<'p> Cached<'p> {
             }
         }
     }
-}
-
-/// Whether lazy evaluation keeps all function constructors lazy (`KeepAll`, TLC's
-/// `EvalControl.KeepLazy` for `f[args]`) or only recursive function definitions (`OnlyRecFn`,
-/// the default for `DOMAIN` outside an application target)
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LazyMode {
-    KeepAll,
-    OnlyRecFn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -688,18 +681,6 @@ pub(crate) enum LetFrom {
     Expression,
     /// Walked as part of Init or an action: TLC evaluates a definition again at each use
     Action,
-}
-
-/// When an operator's argument is evaluated
-#[derive(Clone, Copy)]
-pub(crate) enum Defer {
-    /// At each use, as an action's argument may read primed variables later conjuncts assign
-    EachUse,
-    /// At its first use, kept after
-    FirstUse,
-    /// Where the body reads it, which evaluating the body does at most once
-    /// ([`crate::compile::read_once`]), so a kept value would never be read again
-    Once,
 }
 
 /// An operator value
@@ -1780,7 +1761,7 @@ impl<'p> Machine<'p> {
                 let sets = self.bind_sets(binds, env, cx)?;
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
-                // eval_lazy_mode handles KeepAll before it reaches this strict path.
+                // eval_lazy_mode handles KeepLazy before it reaches this strict path
                 // lazy_depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
@@ -2793,7 +2774,7 @@ impl<'p> Machine<'p> {
 
     fn eval_target(&self, f: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
         let prev = self.keep_lazy.replace(true);
-        let target = self.eval_lazy_mode(f, env, cx, LazyMode::KeepAll);
+        let target = self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy);
         self.keep_lazy.set(prev);
         target
     }
@@ -2802,9 +2783,9 @@ impl<'p> Machine<'p> {
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
         let mode = if self.keep_lazy.get() {
-            LazyMode::KeepAll
+            FunctionTarget::KeepLazy
         } else {
-            LazyMode::OnlyRecFn
+            FunctionTarget::Reduce
         };
         match self.eval_lazy_mode(e, env, cx, mode)? {
             Callable::Lambda { sets, .. } => {
@@ -2818,24 +2799,37 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Evaluates `e` in lazy mode: under [`LazyMode::KeepAll`] (TLC's `EvalControl.KeepLazy` for
-    /// `f[args]`), every function constructor returns [`Callable::Lambda`] without building all
-    /// entries; under [`LazyMode::OnlyRecFn`], only recursive function definitions
-    /// (`OPCODE_rfs`) stay lazy while non-recursive constructors build eagerly
+    /// Reduce before returning to an argument or LET memo so later reads share the entries
     fn eval_lazy_mode(
         &self,
         e: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
-        mode: LazyMode,
+        mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let _g = self.enter()?;
         if let Some((result, inner)) = self.recursive_entry(e, env, cx)? {
             return self.eval_lazy_mode(result, &inner, cx, mode);
         }
         match &e.kind {
-            ExprKind::FuncCons(binds, body) if mode == LazyMode::KeepAll => {
+            ExprKind::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
+                let recursive = matches!(
+                    self.function_helper(body, env, binds.len()),
+                    Some((_, _, true))
+                );
+                if Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(mode) {
+                    return self
+                        .build_func_cons_eager(
+                            binds,
+                            &sets,
+                            body,
+                            env,
+                            cx,
+                            FunctionBuild::Construct(self.effects.get()),
+                        )
+                        .map(Callable::Val);
+                }
                 Ok(Callable::Lambda {
                     binds,
                     sets,
@@ -2843,6 +2837,7 @@ impl<'p> Machine<'p> {
                     env: env.clone(),
                 })
             }
+            ExprKind::Label(x) => self.eval_lazy_mode(x, env, cx, mode),
             ExprKind::If(c, t, f) => {
                 if self.bool(c, env, cx)? {
                     self.eval_lazy_mode(t, env, cx, mode)
@@ -2968,10 +2963,9 @@ impl<'p> Machine<'p> {
         let ExprKind::Call(id, _) = &body.kind else {
             return None;
         };
-        let owner = self.prog.hir.ops[*id].rec_dom_owner?;
-        let op = &self.prog.hir.ops[owner];
+        let owner = self.prog.hir.ops.saved_domain_owner(*id)?;
         let cache = self.prog.cache(owner);
-        if !op.startup.keeps_domain() || cache.rec_dom.borrow().is_some() {
+        if cache.rec_dom.borrow().is_some() {
             return None;
         }
         self.early_domains.borrow_mut().push((owner, sets.to_vec()));
@@ -3120,7 +3114,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        mode: LazyMode,
+        mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
@@ -3130,7 +3124,7 @@ impl<'p> Machine<'p> {
                 // SpecProcessor leaves the definition to the caller's EvalControl
                 match self.call_global(id, args, env, cx) {
                     Err(f)
-                        if mode == LazyMode::KeepAll
+                        if mode == FunctionTarget::KeepLazy
                             && f.is_tlc_error()
                             && !self.prog.plan.startup.eager[id.index()] => {}
                     result => return result.map(Callable::Val),
@@ -3147,9 +3141,13 @@ impl<'p> Machine<'p> {
                     env: None,
                 });
             }
-            let body_mode = if op.rec_fn { LazyMode::KeepAll } else { mode };
+            let body_mode = if op.rec_fn {
+                FunctionTarget::KeepLazy
+            } else {
+                mode
+            };
             // use `subst` / `state_memo` only when already cached; never force an uncached
-            // function constructor eagerly under KeepAll, as TLC evaluates only the applied entry
+            // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
                     return Ok(Callable::Val(v));
@@ -3173,11 +3171,9 @@ impl<'p> Machine<'p> {
             }
             return self.eval_lazy_mode(&op.body, &None, cx, body_mode);
         }
-        if let Some(owner_id) = op.rec_dom_owner {
-            let owner = &self.prog.hir.ops[owner_id];
-            if owner.startup.keeps_domain() {
-                return self.eval_rec_fn_app(op, owner_id, args, env, cx, Some(mode));
-            }
+        if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
+            let (body, inner) = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval_lazy_mode(body, &inner, cx, mode);
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -3191,12 +3187,16 @@ impl<'p> Machine<'p> {
             .zip(&op.params)
             .zip(&op.read_once)
             .map(|((a, &k), &once)| {
-                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                let defer = Defer::value(once);
                 self.arg_binding(a, k, env, cx, defer)
             })
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
-        let mode = if op.rec_fn { LazyMode::KeepAll } else { mode };
+        let mode = if op.rec_fn {
+            FunctionTarget::KeepLazy
+        } else {
+            mode
+        };
         self.eval_lazy_mode(&op.body, &fenv, cx, mode)
     }
 
@@ -3206,7 +3206,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        mode: LazyMode,
+        mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         match c {
             Closure::Global(id) => self.call_global_lazy(*id, args, env, cx, mode),
@@ -3244,7 +3244,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        result_mode: Option<LazyMode>,
+        result_mode: Option<FunctionTarget>,
     ) -> R<Callable<'p>> {
         let (binds, sets, body, fenv) = match target {
             Callable::Val(fv) => {
@@ -3255,16 +3255,7 @@ impl<'p> Machine<'p> {
                         fv.describe()
                     )));
                 }
-                let k = if args.len() == 1 {
-                    self.eval(&args[0], env, cx)?
-                } else {
-                    Value::seq(
-                        args.iter()
-                            .map(|a| self.eval(a, env, cx))
-                            .collect::<R<Vec<_>>>()?,
-                        self.budget(),
-                    )?
-                };
+                let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
                     return self.lazy_fun_apply(id, &k).map(Callable::Val);
                 }
@@ -3277,16 +3268,7 @@ impl<'p> Machine<'p> {
                 env,
             } => (binds, sets, body, env),
         };
-        let key = if args.len() == 1 {
-            self.eval(&args[0], env, cx)?
-        } else {
-            Value::seq(
-                args.iter()
-                    .map(|a| self.eval(a, env, cx))
-                    .collect::<R<Vec<_>>>()?,
-                self.budget(),
-            )?
-        };
+        let key = self.function_key(args, env, cx)?;
         let _domain = self.early_domain(body, &sets);
         let domain_miss = |key: &Value| -> Fault {
             let mut ks = String::new();
@@ -3307,34 +3289,7 @@ impl<'p> Machine<'p> {
                 ))
             }
         };
-        // the key's part for each bound: the key itself for one, else its components
-        // TLC takes one component of the key for each name, or tuple, it binds
-        let names: usize = binds
-            .iter()
-            .map(|b| if b.tuple { 1 } else { b.n as usize })
-            .sum();
-        let key = self.argument_tuple(&key, names > 1)?;
-        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
-            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
-                return Err(Fault::unsupported(format!(
-                    "applying a function constructor of {names} bounds at the longer tuple \
-                     {key}, whose first components TLC binds"
-                )));
-            }
-            (1, k) => vec![k.clone()],
-            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
-            _ => return Err(domain_miss(&key)),
-        };
-        let mut inner = fenv.clone();
-        for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
-            if !value::member(part, set, self.budget())? {
-                return Err(domain_miss(&key));
-            }
-            inner = push(
-                &inner,
-                destructure_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
-            );
-        }
+        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
@@ -3349,30 +3304,12 @@ impl<'p> Machine<'p> {
         a: &'p Expr,
         arity: u32,
         env: &Env<'p>,
-        cx: &Ctx,
+        _cx: &Ctx,
         defer: Defer,
     ) -> R<Binding<'p>> {
-        match &a.kind {
-            ExprKind::Lambda(l) => return Ok(Binding::Op(Closure::Lambda(l, env.clone()))),
-            ExprKind::OpRef(id) => return Ok(Binding::Op(Closure::Global(*id))),
-            ExprKind::Local(s) if arity > 0 => {
-                let (b, frame) = lookup(env, *s);
-                return match b {
-                    Binding::Op(c) => Ok(Binding::Op(c.clone())),
-                    Binding::Let(d, ..) => Ok(Binding::Op(Closure::Let(d, frame.clone()))),
-                    _ => Err(Fault::unsupported("a value passed for an operator")),
-                };
-            }
-            // an operator argument the compiler refused, with its reason
-            ExprKind::Unsupported(why) if arity > 0 => {
-                return Err(Fault::unsupported(why.to_string()));
-            }
-            _ => {}
-        }
         if arity > 0 {
-            return Err(Fault::unsupported("an expression passed for an operator"));
+            return self.closure_of(a, env).map(Binding::Op);
         }
-        let _ = cx;
         Ok(match (defer, &a.kind) {
             (Defer::EachUse | Defer::Once, _) => Binding::Thunk(a, env.clone()),
             // a literal or a variable reads the same value at each use as the one a kept
@@ -3480,14 +3417,9 @@ impl<'p> Machine<'p> {
             }
             return self.eval(&op.body, &None, cx);
         }
-        if let Some(owner_id) = op.rec_dom_owner {
-            let owner = &self.prog.hir.ops[owner_id];
-            if owner.startup.keeps_domain() {
-                return match self.eval_rec_fn_app(op, owner_id, args, env, cx, None)? {
-                    Callable::Val(v) => Ok(v),
-                    Callable::Lambda { .. } => unreachable!("non-lazy rec_fn_app returns Val"),
-                };
-            }
+        if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
+            let (body, inner) = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval(body, &inner, cx);
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -3501,7 +3433,7 @@ impl<'p> Machine<'p> {
             .zip(&op.params)
             .zip(&op.read_once)
             .map(|((a, &k), &once)| {
-                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                let defer = Defer::value(once);
                 self.arg_binding(a, k, env, cx, defer)
             })
             .collect::<R<Vec<_>>>()?;
@@ -3512,32 +3444,18 @@ impl<'p> Machine<'p> {
     /// Evaluates a constant recursive function's `f!app($arg)` helper by checking membership
     /// against `owner`'s cached domain (`owner.rec_dom`) rather than re-evaluating the domain
     /// expressions on every recursive step
-    fn eval_rec_fn_app(
+    pub(crate) fn saved_entry(
         &self,
         op: &'p OpDef,
         owner_id: OpId,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        lazy: Option<LazyMode>,
-    ) -> R<Callable<'p>> {
+    ) -> R<(&'p Expr, Env<'p>)> {
         let owner = &self.prog.hir.ops[owner_id];
-        let (ExprKind::Case(arms, None), ExprKind::FuncCons(binds, _)) =
-            (&op.body.kind, &owner.body.kind)
-        else {
-            return Err(Fault::unsupported(format!(
-                "unexpected recursive function body for {}",
-                op.name
-            )));
+        let (ExprKind::FuncCons(binds, _), [arg]) = (&owner.body.kind, args) else {
+            return Err(Fault::unsupported("unexpected saved function application"));
         };
-        if args.len() != 1 || arms.len() != 1 {
-            return Err(Fault::unsupported(format!(
-                "{} applied to {} arguments",
-                op.name,
-                args.len()
-            )));
-        }
-        let arg = self.eval(&args[0], env, cx)?;
         // only the lowered recursive call uses this activation's domain. A cfg
         // substitution that reads the function again constructs a fresh lambda
         let active = self
@@ -3551,12 +3469,9 @@ impl<'p> Machine<'p> {
             Some(sets) => sets,
             None => self.get_or_eval_rec_dom(owner_id, binds, cx)?,
         };
-        self.check_function_key(&arg, &sets)?;
-        let fenv = push(&None, vec![Binding::Val(arg)]);
-        match lazy {
-            Some(mode) => self.eval_lazy_mode(&arms[0].1, &fenv, cx, mode),
-            None => self.eval(&arms[0].1, &fenv, cx).map(Callable::Val),
-        }
+        let key = self.eval(arg, env, cx)?;
+        self.check_function_key(&key, &sets)?;
+        function_entry(&op.body, None, key, None)
     }
 
     fn check_function_key(&self, arg: &Value, sets: &[Value]) -> R<()> {
@@ -3575,9 +3490,9 @@ impl<'p> Machine<'p> {
             ok
         };
         if !in_dom {
-            return Err(Fault::eval(
-                "Attempted to evaluate a CASE with no conditions true",
-            ));
+            return Err(Fault::eval(format!(
+                "In applying a function, the argument {arg} is not in its domain"
+            )));
         }
         Ok(())
     }
@@ -3906,7 +3821,7 @@ impl<'p> Machine<'p> {
 
     /// A nested operand needs a value slot even for an unapplied lambda
     fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match self.eval_lazy_mode(x, env, cx, LazyMode::KeepAll)? {
+        match self.eval_lazy_mode(x, env, cx, FunctionTarget::KeepLazy)? {
             Callable::Val(v) => Ok(v),
             Callable::Lambda {
                 binds,
@@ -4602,12 +4517,9 @@ fn function_entry<'p>(
     key: Value,
     activation: Option<Rc<Activation<'p>>>,
 ) -> R<(&'p Expr, Env<'p>)> {
-    let ExprKind::Case(arms, None) = &helper.kind else {
-        return Err(Fault::unsupported("unexpected function lowering"));
-    };
-    let [(_, result)] = arms.as_slice() else {
-        return Err(Fault::unsupported("unexpected function guard"));
-    };
+    let result = helper
+        .function_result()
+        .ok_or_else(|| Fault::unsupported("unexpected function guard"))?;
     let mut frame = Frame::new(vec![Binding::Val(key)], scope);
     frame.activation = activation;
     Ok((result, Some(Rc::new(frame))))
@@ -4615,79 +4527,106 @@ fn function_entry<'p>(
 
 /// An action application either tests a built entry or walks a lambda's body
 pub(crate) enum ActionApplication<'p> {
-    Guard(bool),
+    Value(Value),
     Walk(&'p Expr, Env<'p>),
 }
 
 impl<'p> Machine<'p> {
-    /// The frames the body of the function constructor `binds` (in `fenv`) is evaluated in
-    /// at the argument `args` (in `env`), as TLC's `getFcnContext` binds them: an argument
-    /// outside the domain is an error
-    pub(crate) fn action_application(
-        &self,
-        (binds, body, fenv): (&'p [Bind], &'p Expr, Env<'p>),
-        init: bool,
-        args: &'p [Expr],
-        env: &Env<'p>,
-        cx: &Ctx,
-    ) -> R<ActionApplication<'p>> {
-        let sets = self.bind_sets(binds, &fenv, cx)?;
-        // getInitStates evaluates a reducible constructor before the key.
-        // getNextStates keeps it lazy so its body can assign primed variables
-        let recursive = matches!(
-            self.function_helper(body, &fenv, binds.len()),
-            Some((_, _, true))
-        );
-        let built = if init && !recursive && sets.iter().all(value::is_reducible) {
-            Some(self.build_func_cons_eager(
-                binds,
-                &sets,
-                body,
-                &fenv,
-                cx,
-                FunctionBuild::Construct(self.effects.get()),
-            )?)
-        } else {
-            None
-        };
-        let arg = match args {
-            [a] => self.eval(a, env, cx)?,
+    /// Function keys are eager, in order, unlike operator arguments
+    fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        match args {
+            [a] => self.eval(a, env, cx),
             _ => Value::seq(
                 args.iter()
                     .map(|a| self.eval(a, env, cx))
                     .collect::<R<_>>()?,
                 self.budget(),
-            )?,
-        };
-        if let Some(f) = built {
-            return Ok(ActionApplication::Guard(
-                apply(&f, &arg, self.budget())?.as_bool()?,
-            ));
+            ),
         }
-        let arg = self.argument_tuple(&arg, binds.len() > 1)?;
-        let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {
+    }
+
+    /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys
+    /// whose prefix TLC binds silently
+    fn bind_lambda_key(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        fenv: &Env<'p>,
+        key: &Value,
+        domain_miss: impl FnOnce(&Value) -> Fault,
+    ) -> R<(Value, Env<'p>)> {
+        // the key's part for each bound: the key itself for one, else its components
+        // TLC takes one component of the key for each name, or tuple, it binds
+        let names: usize = binds
+            .iter()
+            .map(|b| if b.tuple { 1 } else { b.n as usize })
+            .sum();
+        let key = self.argument_tuple(key, names > 1)?;
+        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
+            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
+                return Err(Fault::unsupported(format!(
+                    "applying a function constructor of {names} bounds at the longer tuple \
+                     {key}, whose first components TLC binds"
+                )));
+            }
             (1, k) => vec![k.clone()],
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
-            _ => Vec::new(),
+            _ => return Err(domain_miss(&key)),
         };
-        let outside = || {
-            Fault::eval(format!(
-                "In applying a function, the argument {arg} is not in its domain"
-            ))
-        };
-        if keys.is_empty() {
-            return Err(outside());
-        }
-        let mut out = fenv;
-        for ((b, set), key) in binds.iter().zip(&sets).zip(&keys) {
-            if !value::member(key, set, self.budget())? {
-                return Err(outside());
+        let mut inner = fenv.clone();
+        for ((b, part), set) in binds.iter().zip(&parts).zip(sets) {
+            if !value::member(part, set, self.budget())? {
+                return Err(domain_miss(&key));
             }
-            out = push(
-                &out,
-                destructure_slots(b, self.argument_tuple(key, b.tuple)?.as_ref())?,
+            inner = push(
+                &inner,
+                destructure_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
             );
         }
+        Ok((key.into_owned(), inner))
+    }
+
+    /// Tool.getInitStatesAppl builds reducible constructors before the key
+    /// while getNextStatesApplSwitch requests KeepLazy on the target alone
+    pub(crate) fn action_application(
+        &self,
+        f: &'p Expr,
+        control: FunctionTarget,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<ActionApplication<'p>> {
+        let _lazy = self.enter_lazy();
+        let target = match control {
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
+            FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
+        };
+        let Callable::Lambda {
+            binds,
+            sets,
+            body,
+            env: fenv,
+        } = target
+        else {
+            if matches!(
+                target,
+                Callable::Val(ref v) if v.runtime_class() == RuntimeClass::FcnLambda
+            ) {
+                return Err(Fault::unsupported(
+                    "an action through a stored unbuilt function",
+                ));
+            }
+            let Callable::Val(v) = self.apply_callable(target, args, env, cx, None)? else {
+                unreachable!("a built function returns a value")
+            };
+            return Ok(ActionApplication::Value(v));
+        };
+        let arg = self.function_key(args, env, cx)?;
+        let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
+            Fault::eval(format!(
+                "In applying a function, the argument {k} is not in its domain"
+            ))
+        })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
     }

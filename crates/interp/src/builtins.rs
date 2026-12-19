@@ -2,6 +2,7 @@
 
 use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
+use warpspec_sema::evaluation::{JavaOperator, OperatorSource};
 use warpspec_tlc_value::LazySet;
 use warpspec_tlc_value::bags;
 use warpspec_tlc_value::draw::DrawCall;
@@ -561,20 +562,21 @@ impl Machine<'_> {
 impl<'p> Machine<'p> {
     /// The operator an argument expression passes
     pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
-        match &a.kind {
-            ExprKind::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
-            ExprKind::OpRef(id) => Ok(Closure::Global(*id)),
-            ExprKind::Local(s) => {
-                let (b, frame) = lookup(env, *s);
+        match OperatorSource::of(a) {
+            Some(OperatorSource::Lambda(l)) => Ok(Closure::Lambda(l, env.clone())),
+            Some(OperatorSource::Global(id)) => Ok(Closure::Global(id)),
+            Some(OperatorSource::Local(s)) => {
+                let (b, frame) = lookup(env, s);
                 match b {
                     Binding::Op(c) => Ok(c.clone()),
                     Binding::Let(d, ..) => Ok(Closure::Let(d, frame.clone())),
                     _ => Err(Fault::unsupported("a value passed for an operator")),
                 }
             }
-            // an operator argument the compiler refused, with its reason
-            ExprKind::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
-            _ => Err(Fault::unsupported("an expression passed for an operator")),
+            None => match &a.kind {
+                ExprKind::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
+                _ => Err(Fault::unsupported("an expression passed for an operator")),
+            },
         }
     }
 
@@ -1506,7 +1508,10 @@ impl<'p> Machine<'p> {
             Closure::Let(d, _) => (d.literal_body, &d.body),
             Closure::Lambda(l, _) => (l.literal_body, &l.body),
         };
-        literal.then(|| self.prog.literal_value(body).expect("startup literal"))
+        match JavaOperator::of(literal) {
+            JavaOperator::Callable => None,
+            JavaOperator::Literal => Some(self.prog.literal_value(body).expect("startup literal")),
+        }
     }
 
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC

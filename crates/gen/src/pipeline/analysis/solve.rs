@@ -27,7 +27,7 @@ use warpspec_value::canon::CanonValue;
 use super::domain::{Cover, Lost, Val};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
-use super::{Capture, SearchPlan};
+use super::{Applications, Capture, SearchPlan};
 
 /// States the walk visits one by one before it keeps covers instead
 const STATE_LIMIT: usize = 20_000;
@@ -39,7 +39,7 @@ const WIDEN_AFTER: u32 = 3;
 const MAX_ROUNDS: u32 = 64;
 
 /// What the solve proved
-pub(crate) struct Reach {
+pub(crate) struct Reach<'p> {
     /// Every value each variable takes in a generated state, none where no state is
     /// generated
     pub generated: Vec<Option<Cover>>,
@@ -47,6 +47,7 @@ pub(crate) struct Reach {
     pub view: Option<Cover>,
     /// What each evaluated expression was proven to do
     pub proofs: HashMap<ExprId, Summary>,
+    pub applications: Applications<'p>,
 }
 
 fn lost(at: &Expr, l: Lost) -> Halt {
@@ -77,17 +78,17 @@ fn exact(st: &[Val]) -> Option<Vec<CanonValue>> {
         .collect()
 }
 
-struct Solver<'p> {
+struct Solver<'s, 'p> {
     rules: Rules<'p>,
     input: &'p CompilerInput<'p>,
-    search: &'p SearchPlan<'p>,
+    search: &'s SearchPlan<'p>,
     nvars: usize,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
 }
 
 /// The reachable states of `input`'s check and the proofs made evaluating them
-pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &'p SearchPlan<'p>) -> R<Reach> {
+pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -> R<Reach<'p>> {
     let nvars = input.program.vars.len();
     let mut s = Solver {
         rules: Rules::new(input),
@@ -99,10 +100,12 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &'p SearchPlan<'p>
     };
     let first = s.initial()?;
     s.walk(first)?;
+    let (proofs, applications) = s.rules.into_proofs();
     Ok(Reach {
         generated: s.generated,
         view: s.view,
-        proofs: s.rules.into_proofs(),
+        proofs,
+        applications,
     })
 }
 
@@ -121,7 +124,7 @@ fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
     })
 }
 
-impl<'p> Solver<'p> {
+impl<'p> Solver<'_, 'p> {
     /// The states `Init` assigns in full
     fn initial(&mut self) -> R<Vec<Vec<Val>>> {
         let init = self.search.init;

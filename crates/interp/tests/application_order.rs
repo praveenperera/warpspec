@@ -1,0 +1,362 @@
+//! TLC 2026.11.28: action entry, key order and method operand checks
+
+use std::fs;
+use warpspec_interp::{
+    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, Report, Stop, Verdict,
+    check,
+};
+
+fn run(body: &str, after_assigned: AfterAssigned) -> Report {
+    run_configured(body, after_assigned, "")
+}
+
+fn run_configured(body: &str, after_assigned: AfterAssigned, config: &str) -> Report {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_order_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("Order.tla");
+    let cfg = spec.with_extension("cfg");
+    fs::write(
+        &spec,
+        format!(
+            "---- MODULE Order ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n{body}\n====\n"
+        ),
+    )
+    .unwrap();
+    fs::write(&cfg, format!("INIT Init\nNEXT Next\n{config}")).unwrap();
+    let opts = Options {
+        after_assigned,
+        ..Options::default()
+    };
+    let result = check(&spec, &cfg, &opts, Limits::default());
+    fs::remove_dir_all(dir).unwrap();
+    result.unwrap()
+}
+
+fn passed(body: &str) -> Report {
+    let report = run(body, AfterAssigned::Test);
+    assert_eq!(report.verdict, Verdict::Passed);
+    assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
+    report
+}
+
+#[test]
+fn the_last_assignment_changes_action_entry_but_not_value_calls() {
+    let body = r"Step(a) == x' = a \/ x' = a
+Init == x = 0 /\ (TRUE \/ TRUE)
+Next == Step(x) /\ Step(x) /\ (IF Step(x) THEN TRUE ELSE FALSE)";
+    for (option, generated) in [(AfterAssigned::Test, 3), (AfterAssigned::Walk, 5)] {
+        let r = run(body, option);
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!((r.stats.generated, r.stats.distinct), (generated, 1));
+    }
+}
+
+#[test]
+fn init_builds_before_the_key_but_next_walks_the_selected_body() {
+    let r = run(
+        r#"Init == [i \in {0} |-> x = i][Print("key",0)]
+Next == UNCHANGED x"#,
+        AfterAssigned::Test,
+    );
+    assert!(matches!(
+        r.verdict,
+        Verdict::InitError {
+            at: InitStep::Predicate,
+            ..
+        }
+    ));
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.prints.len()),
+        (0, 0, 0)
+    );
+    passed(
+        r"Init == x = 0
+Next == (IF x = 0 THEN [i \in {0} |-> x' = i] ELSE [i \in {1} |-> FALSE])[0]",
+    );
+}
+
+#[test]
+fn unused_operator_and_lambda_arguments_do_not_run_but_function_keys_do() {
+    let r = passed(
+        r#"Ignore(a) == TRUE
+Use(P(_), b) == P(b)
+Init == x = 0
+Next == /\ Ignore(Print("no", x))
+        /\ Use(LAMBDA a : IF x = 0 THEN TRUE ELSE a, 1 \div x = 1)
+        /\ x' = [i \in Print("domain",1..2) |-> Print("entry",i-1)][Print("key",1)]"#,
+    );
+    assert_eq!(
+        r.prints,
+        [
+            vec![r#""domain""#, "1..2"],
+            vec![r#""key""#, "1"],
+            vec![r#""entry""#, "0"]
+        ]
+    );
+    module_error(
+        r"Init == x = 1
+Next == x' = [i \in {1} |-> 1][1 \div (x-1)]",
+    );
+}
+
+#[test]
+fn recursive_calls_and_repeated_applications_share_the_startup_domain() {
+    let r = passed(
+        r#"F[n \in Print("domain", 0..2)] == IF n = 0 THEN 0 ELSE F[n-1] + 1
+Init == x = F[2]
+Next == x' = F[2]"#,
+    );
+    assert_eq!(r.startup_prints, 1);
+    assert_eq!(r.prints, [vec![r#""domain""#, "0..2"]]);
+}
+
+fn module_error(body: &str) {
+    let r = run(body, AfterAssigned::Test);
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Module,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+    let trace = r.trace.unwrap().json;
+    assert_eq!(trace["trace"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["trace"][0]["vars"]["x"], 1);
+}
+
+#[test]
+fn java_distinguishes_values_callable_operators_and_literal_replacements() {
+    let r = passed(
+        r#"Init == x = 1
+Next == TLCSet(0, Print("value", x)) /\ x' = TLCGet(0)"#,
+    );
+    assert_eq!(r.prints, [vec![r#""value""#, "1"]]);
+    passed(
+        r"Op(a) == 1
+Init == x = <<>>
+Next == x' = SelectSeq(x, Op)",
+    );
+    passed(
+        r"Init == x = <<1>>
+Next == x' = SelectSeq(x, LAMBDA a : a = 1)",
+    );
+    module_error("Op(a) == 1\nInit == x = 1\nNext == x' = SelectSeq(<<x>>, Op)");
+    module_error("Init == x = 1\nNext == x' = SortSeq(<<>>, LAMBDA a,b : 1)");
+}
+
+#[test]
+fn ordinary_operator_substitution_keeps_a_literal_body_callable() {
+    let r = run(
+        r#"Use(P(_), n) == P(n)
+Op(n) == 1
+Init == x = 0
+Next == x' = Use(Op, Print("unused", x))"#,
+        AfterAssigned::Test,
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.prints.len()),
+        (3, 2, 0)
+    );
+}
+
+#[test]
+fn one_function_site_can_walk_and_test_in_the_same_step() {
+    let r = run(
+        r"Init == x = 0
+Next == /\ (TRUE \/ x' = 0)
+        /\ [i \in {0} |-> (x' = i \/ x' = i)][0]",
+        AfterAssigned::Test,
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (4, 1));
+}
+
+#[test]
+fn recursive_actions_walk_before_assignment_and_test_after_it() {
+    let r = run(
+        r#"F[n \in Print("domain", {0,1,2})] == IF n = 0 THEN TRUE \/ TRUE ELSE F[n-1]
+Init == F[Print("key",2)] /\ x = 0
+Next == F[Print("key",2)] /\ x' = x /\ F[Print("key",0)]"#,
+        AfterAssigned::Test,
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.startup_prints),
+        (4, 1, 1)
+    );
+    assert_eq!(
+        r.prints,
+        [
+            vec![r#""domain""#, "{0, 1, 2}"],
+            vec![r#""key""#, "2"],
+            vec![r#""key""#, "2"],
+            vec![r#""key""#, "0"],
+            vec![r#""key""#, "0"],
+        ]
+    );
+}
+
+#[test]
+fn a_recursive_key_outside_the_saved_domain_fails_at_the_source_state() {
+    let r = run(
+        r#"F[n \in Print("domain", {0,1,2})] == IF n = 0 THEN 0 ELSE F[n-2] + 1
+Init == x = 1
+Next == x' = F[x]"#,
+        AfterAssigned::Test,
+    );
+    assert!(matches!(
+        r.verdict,
+        Verdict::NextError {
+            cause: NextCause::Eval,
+            ..
+        }
+    ));
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.startup_prints),
+        (1, 1, 1)
+    );
+    assert_eq!(r.prints, [vec![r#""domain""#, "{0, 1, 2}"]]);
+    assert_eq!(r.trace.unwrap().json["trace"][0]["vars"]["x"], 1);
+}
+
+#[test]
+fn repeated_init_applications_share_register_writes() {
+    let r = run_configured(
+        r"Op(f) == f[0] /\ f[0]
+Init == TLCSet(0, 0) /\ Op([i \in {0, 1} |-> TLCSet(0, TLCGet(0) + 1)]) /\ x = TLCGet(0)
+Next == UNCHANGED x
+Inv == x = 2",
+        AfterAssigned::Test,
+        "INVARIANT Inv\n",
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+}
+
+#[test]
+fn init_builds_an_argument_once_before_both_keys() {
+    let r = passed(
+        r#"Op(f) == f[Print("k1", 0)] /\ f[Print("k2", 0)]
+Init == Op([i \in {0, 1} |-> Print(i, TRUE)]) /\ x = 0
+Next == UNCHANGED x"#,
+    );
+    assert_eq!(
+        r.prints,
+        [
+            vec!["0", "TRUE"],
+            vec!["1", "TRUE"],
+            vec![r#""k1""#, "0"],
+            vec![r#""k2""#, "0"],
+        ]
+    );
+}
+
+#[test]
+fn init_keeps_recursive_and_unreduced_entries_until_after_the_key() {
+    let r = passed(
+        r#"F[n \in 0..1] == IF n = 0 THEN Print(n, TRUE) ELSE F[n-1]
+Init == F[Print("key",0)] /\ [i \in Nat |-> Print(i, TRUE)][Print("nat",1)] /\ x = 0
+Next == UNCHANGED x"#,
+    );
+    assert_eq!(
+        r.prints,
+        [
+            vec![r#""key""#, "0"],
+            vec!["0", "TRUE"],
+            vec![r#""nat""#, "1"],
+            vec!["1", "TRUE"],
+        ]
+    );
+}
+
+#[test]
+fn non_boolean_init_application_reports_the_predicate() {
+    let r = run(
+        r"Init == <<1>>[1] /\ x = 0
+Next == UNCHANGED x",
+        AfterAssigned::Test,
+    );
+    assert!(matches!(
+        r.verdict,
+        Verdict::InitError {
+            at: InitStep::Predicate,
+            ..
+        }
+    ));
+    assert_eq!((r.stats.generated, r.stats.distinct), (0, 0));
+    assert!(matches!(
+        r.init_diagnostic,
+        Some(InitDiagnostic::Predicate { nested: true, .. })
+    ));
+}
+
+fn check_raw(body: &str) -> Result<Report, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_order_raw_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("Order.tla");
+    let cfg = spec.with_extension("cfg");
+    fs::write(
+        &spec,
+        format!(
+            "---- MODULE Order ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n{body}\n====\n"
+        ),
+    )
+    .unwrap();
+    fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    let result = check(&spec, &cfg, &Options::default(), Limits::default());
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+#[test]
+fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
+    for body in [
+        r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
+Init == F[{}] /\ x = 0
+Next == UNCHANGED x",
+        r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
+Init == x = 0
+Next == F[{}] /\ x' = 0",
+        r"F == [i \in [a : {0, 1}] |-> TRUE \/ TRUE]
+Init == x = 0
+Next == F[[a |-> 0]] /\ x' = 0",
+        r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
+Next == TLCGet(0)[{}] /\ x' = 0",
+    ] {
+        let err = check_raw(body).expect_err(body);
+        assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
+    }
+}
+
+#[test]
+fn overlong_tuple_key_on_action_lambda_refuses_instead_of_domain_error() {
+    let err = check_raw(
+        r"Init == x = 0
+Next == [i, j \in {0, 1} |-> x' = i + j][<<0, 1, 2>>]",
+    )
+    .expect_err("over-long tuple key must refuse rather than raise a false domain error");
+    assert!(matches!(err, Stop::Unsupported(_)), "{err:?}");
+}
+
+#[test]
+fn labeled_function_constructor_walks_as_action_target() {
+    passed(
+        r"Init == x = 0
+Next == (L :: [i \in {0} |-> x' = i])[0]",
+    );
+}

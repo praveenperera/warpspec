@@ -493,6 +493,7 @@ impl StartupSnapshot {
             store,
             checks,
             config: CheckerOptions {
+                after_assigned: prog.after_assigned,
                 workers: prog.workers,
                 fp: prog.fp,
                 seed: prog.seed,

@@ -43,7 +43,7 @@ use warpspec_value::canon::{
     AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
 };
 
-use super::analysis::{Capture, SearchPlan};
+use super::analysis::{Applications, Capture, SearchPlan};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
     Stmt, needs_runtime,
@@ -115,7 +115,12 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
         });
     }
     let search = &layout.solved().search;
-    let mut s = Spec::new(input, analysis, plan);
+    let applications = &layout.solved().applications;
+    #[cfg(feature = "fixtures")]
+    let fixture = layout.solved().fixture_applications(&plan.schema);
+    #[cfg(feature = "fixtures")]
+    let applications = fixture.as_ref().unwrap_or(applications);
+    let mut s = Spec::new(input, analysis, applications, plan);
     let init = s.init(search.init)?;
     let next = s.next(search)?;
     let invariants = s.invariants(search)?;
@@ -273,18 +278,12 @@ pub(crate) struct St {
     pub primed: Vec<Option<CoreVal>>,
 }
 
-impl St {
-    /// Whether every variable is assigned
-    fn complete(&self) -> bool {
-        self.primed.iter().all(Option::is_some)
-    }
-}
-
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
     input: &'a CompilerInput<'a>,
     analysis: &'a Analysis,
+    applications: &'a Applications<'a>,
     tree: &'a Tree,
     layout: &'a LayoutPlan,
     /// The effects the target grants, from the input's request
@@ -314,10 +313,16 @@ pub(crate) struct Spec<'a> {
 }
 
 impl<'a> Spec<'a> {
-    fn new(input: &'a CompilerInput<'a>, analysis: &'a Analysis, layout: &'a LayoutPlan) -> Self {
+    fn new(
+        input: &'a CompilerInput<'a>,
+        analysis: &'a Analysis,
+        applications: &'a Applications<'a>,
+        layout: &'a LayoutPlan,
+    ) -> Self {
         Spec {
             input,
             analysis,
+            applications,
             tree: &input.startup.tree,
             layout,
             effects: input.request.target().effects(),
