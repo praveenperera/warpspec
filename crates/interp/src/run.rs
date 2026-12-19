@@ -220,6 +220,8 @@ pub enum StartupOutcome<'run, C: RunGrant> {
 /// What a startup that settled the check left
 #[derive(Debug)]
 pub struct StartupReport {
+    /// Messages recorded before startup settled the check
+    pub messages: crate::CheckMessages,
     pub verdict: Verdict,
     /// What startup printed before it settled, a line of strings for each Print or PrintT
     pub prints: Vec<Vec<String>>,
@@ -437,6 +439,7 @@ fn begin<'run, C: RunGrant, T>(
             under_symmetry,
         } => {
             return run(StartupOutcome::Settled(StartupReport {
+                messages: m.messages.take(),
                 verdict,
                 prints: m.prints.take(),
                 notes,
@@ -571,6 +574,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 initial,
                 lookups,
             }) => {
+                self.m.messages.borrow_mut().init_end = Some(self.m.prints.borrow().len());
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;

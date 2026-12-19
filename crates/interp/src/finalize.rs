@@ -1144,6 +1144,7 @@ fn finalize_ending(
                 })
             }
             Verdict::Violated { .. }
+            | Verdict::NoNextAction
             | Verdict::InvariantError { .. }
             | Verdict::Deadlock
             | Verdict::PropertyViolated { .. }
@@ -1202,6 +1203,7 @@ fn verdict_end(verdict: &Verdict) -> CheckEnd {
             then_deadlocked: *then_deadlocked,
         },
         Verdict::InvariantError { .. }
+        | Verdict::NoNextAction
         | Verdict::LivenessError { .. }
         | Verdict::InitError { .. }
         | Verdict::Assumption { .. }

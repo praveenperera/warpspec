@@ -20,7 +20,7 @@ mod sany_xml;
 mod tlc;
 mod upgrade;
 
-use request::{Cmd, Cpu};
+use request::Cmd;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

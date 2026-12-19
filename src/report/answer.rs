@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
+use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_interp::{
-    FinalReport, PostconditionHeld, Postconditions, PropertyKind, StartupReport, Stats, Stop,
-    Trace, Verdict,
+    CheckMessages, FinalReport, InitCount, InitDiagnostic, PostconditionHeld, Postconditions,
+    PropertyKind, StartupReport, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 
 pub struct Answer {
@@ -15,22 +16,34 @@ pub struct Answer {
     trace: Option<Trace>,
     prints: Vec<Vec<String>>,
     notes: Vec<String>,
+    setup: Vec<String>,
+    messages: CheckMessages,
+    startup_prints: usize,
+    init: Option<InitCount>,
+    under_symmetry: Option<UnderSymmetry>,
     post: Postconditions,
     post_prints: Vec<Vec<String>>,
     /// The cfg's ALIAS when the printed trace went through it
     alias: Option<String>,
+    replay_prints: Vec<Vec<String>>,
 }
 impl Answer {
     pub fn settled(r: StartupReport) -> Self {
         Self {
+            startup_prints: r.prints.len(),
+            init: None,
             verdict: r.verdict,
             stats: None,
             trace: None,
             prints: r.prints,
-            notes: r.notes,
+            notes: warnings(&r.messages),
+            setup: r.notes,
+            messages: r.messages,
+            under_symmetry: r.under_symmetry,
             post: Postconditions::NotRun,
             post_prints: vec![],
             alias: None,
+            replay_prints: vec![],
         }
     }
     pub fn finished(result: FinalReport) -> Self {
@@ -53,25 +66,59 @@ impl Answer {
             aliased.name
         });
         Self {
-            stats: closing_stats(&r.verdict, r.stats),
+            startup_prints: r.startup_prints,
+            init: r.stats.init,
+            stats: closing_stats(
+                &r.verdict,
+                r.trace.as_ref().and_then(Trace::failure),
+                r.stats,
+            ),
             verdict: r.verdict,
             trace: r.trace,
             prints: r.prints,
-            notes: r.notes,
+            notes: warnings(&r.messages),
+            setup: r.notes,
+            messages: r.messages,
+            under_symmetry: r.under_symmetry,
             post: result.finalized.postconditions,
             post_prints,
             alias,
+            replay_prints: match r.init_diagnostic {
+                Some(
+                    InitDiagnostic::Predicate { prints, .. }
+                    | InitDiagnostic::Evaluation { prints, .. },
+                ) => prints,
+                None | Some(InitDiagnostic::Fingerprint { .. }) => r.stack_prints,
+            },
         }
     }
 }
 
-fn closing_stats(verdict: &Verdict, mut stats: Stats) -> Option<Stats> {
+fn warnings(messages: &CheckMessages) -> Vec<String> {
+    crate::pcal::check_stale_files(&messages.modules)
+        .into_iter()
+        .map(|(_, _, message)| message)
+        .collect()
+}
+
+fn closing_stats(
+    verdict: &Verdict,
+    failure: Option<TraceFailure>,
+    mut stats: Stats,
+) -> Option<Stats> {
     use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt};
     let totals = match verdict {
         // TLC prints no closing totals for a violation on an initial state
-        Verdict::Violated { .. } | Verdict::PropertyViolated { .. } if stats.init.is_none() => {
+        Verdict::Violated { .. }
+            if failure == Some(TraceFailure::Invariant(InvariantSite::InitialState)) =>
+        {
             return None;
         }
+        Verdict::NoNextAction
+        | Verdict::PropertyViolated {
+            kind: PropertyKind::Initial,
+            ..
+        } => return None,
         Verdict::InitError {
             at: InitStep::Incomplete | InitStep::Unprintable,
             ..
@@ -133,6 +180,11 @@ fn apply_alias(
 }
 fn outcome(v: &Verdict) -> (u8, &'static str, String) {
     match v {
+        Verdict::NoNextAction => (
+            75,
+            "error",
+            "No next state actions defined to generate successor states from.".into(),
+        ),
         Verdict::Passed => (0, "ok", "No error has been found.".into()),
         Verdict::Violated { invariant } => (
             12,
@@ -230,6 +282,7 @@ fn error(v: &Verdict, message: &str) -> Value {
     use warpspec_interp::NextCause;
     let mut e = json!({"invariant":null,"message":message,"hint":null});
     let kind = match v {
+        Verdict::NoNextAction => "no_next_action",
         Verdict::Assumption { .. } => "assumption",
         Verdict::SpecError { .. } => "spec_evaluation",
         Verdict::InitError { .. } => "init_evaluation",
@@ -304,6 +357,7 @@ impl Answer {
         let mut violation = None;
         let mut resolution_error = None;
         let mut checked = vec![];
+        let mut post_failure = None;
         let mut refusal = None;
         match &a.post {
             Postconditions::NotRun | Postconditions::None => {}
@@ -351,6 +405,7 @@ impl Answer {
                     if matches!(p.held, PostconditionHeld::True) {
                         continue;
                     }
+                    post_failure = Some(&p.held);
                     if code == 0 {
                         code = 10;
                         result = "violation";
@@ -385,8 +440,15 @@ impl Answer {
                 verdict: &a.verdict,
                 stats: a.stats.as_ref(),
                 trace: a.trace.as_ref(),
+                replay_prints: &a.replay_prints,
+                startup_prints: a.startup_prints,
+                messages: &a.messages,
+                init: a.init,
+                notes: &a.notes,
+                under_symmetry: a.under_symmetry.as_ref(),
                 prints: &a.prints,
                 post_prints: a.post_prints.len(),
+                post_failure,
                 message: &message,
                 code,
             });
@@ -397,7 +459,7 @@ impl Answer {
             out["notes"]
                 .as_array_mut()
                 .unwrap()
-                .extend(a.notes.into_iter().map(Value::String));
+                .extend(a.setup.into_iter().chain(a.notes).map(Value::String));
             if let Some(post) = post {
                 out["postcondition"] = post;
             }
@@ -536,7 +598,10 @@ mod tests {
                 totals: InitTotals::Replayed(7),
             };
             assert_eq!(outcome(&v).0, code);
-            assert_eq!(closing_stats(&v, Stats::default()).unwrap().generated, 7);
+            assert_eq!(
+                closing_stats(&v, None, Stats::default()).unwrap().generated,
+                7
+            );
         }
     }
 
@@ -558,6 +623,7 @@ mod tests {
                         at,
                         message: "bad".into()
                     },
+                    None,
                     stats.clone()
                 ),
                 None
@@ -580,7 +646,7 @@ mod tests {
                 message: "bad".into(),
             },
         ] {
-            let s = closing_stats(&verdict, stats.clone()).unwrap();
+            let s = closing_stats(&verdict, None, stats.clone()).unwrap();
             assert_eq!((s.generated, s.distinct), (5, 1));
         }
     }
@@ -592,28 +658,19 @@ mod tests {
             distinct: 4,
             ..Default::default()
         };
-        let next_stats = Stats {
-            init: Some(warpspec_interp::InitCount {
-                generated: 1,
-                distinct: 1,
-            }),
-            ..init_stats.clone()
+        let inv = Verdict::Violated {
+            invariant: "Inv".into(),
         };
-        for verdict in [
-            Verdict::Violated {
-                invariant: "Inv".into(),
-            },
-            Verdict::PropertyViolated {
-                kind: PropertyKind::Initial,
-                property: "P".into(),
-            },
-        ] {
-            assert_eq!(closing_stats(&verdict, init_stats.clone()), None);
-            assert_eq!(
-                closing_stats(&verdict, next_stats.clone()),
-                Some(next_stats.clone())
-            );
-        }
+        let initial = Some(TraceFailure::Invariant(InvariantSite::InitialState));
+        assert_eq!(closing_stats(&inv, initial, init_stats.clone()), None);
+        let property = Verdict::PropertyViolated {
+            kind: PropertyKind::Initial,
+            property: "P".into(),
+        };
+        assert_eq!(
+            closing_stats(&property, Some(TraceFailure::InitialProperty), init_stats),
+            None
+        );
     }
 
     #[test]

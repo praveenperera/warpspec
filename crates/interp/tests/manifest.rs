@@ -74,7 +74,8 @@ fn agrees(v: &Verdict, result: &str) -> bool {
         Verdict::ActionPropertyError { property, .. } => {
             result == format!("evaluation error: {property}") || result == "evaluation error"
         }
-        Verdict::NextError { .. }
+        Verdict::NoNextAction
+        | Verdict::NextError { .. }
         | Verdict::InitError { .. }
         | Verdict::InitPropertyError { .. }
         | Verdict::InitTemporalError { .. }

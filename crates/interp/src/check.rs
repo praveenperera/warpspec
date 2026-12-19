@@ -30,7 +30,7 @@ use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
 use crate::finalize::{
     Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values, finish_search,
@@ -132,6 +132,8 @@ struct Diagnostic<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     Passed,
+    /// Init populated the queue but TLC has no action to expand it with
+    NoNextAction,
     /// A state falsifies an invariant, or a PROPERTY's `[]P`
     Violated {
         invariant: String,
@@ -558,9 +560,35 @@ pub struct Trace {
     pub json: Json,
 }
 
+impl Trace {
+    /// The failure that led to this BFS trace, before any alias changed its rows
+    pub fn failure(&self) -> Option<TraceFailure> {
+        self.recovery
+            .as_ref()
+            .map(|r| r.decided.plan().context().failure)
+    }
+}
+
+/// Facts recorded by the checker for the message stream, including on a passing run
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CheckMessages {
+    /// On-disk modules checked by SANY
+    pub modules: Vec<std::path::PathBuf>,
+    /// State predicates supplied as properties
+    pub state_properties: Vec<String>,
+    /// Number of temporal solutions, absent without temporal checking
+    pub temporal: Option<usize>,
+    /// The first print after Init, absent when the run never finished Init
+    pub init_end: Option<usize>,
+    /// The original evaluation error before its exception class was reduced to an exit code
+    pub exception: Option<TlcError>,
+}
+
 /// A finished check
 #[derive(Debug, PartialEq)]
 pub struct Report {
+    /// Facts for TLC's startup and initial-state messages
+    pub messages: CheckMessages,
     /// State writes awaiting publication of this run
     pub pending_writes: crate::PendingWrites,
     pub verdict: Verdict,
@@ -647,6 +675,10 @@ pub enum Stop {
     Spec(String),
     /// The cfg does not parse, or names what the spec does not define
     Config(String),
+    /// Reading or parsing the configuration failed before SANY
+    ConfigFile(warpspec_syntax::cfg::ErrorKind, String),
+    /// The checks require a next-state predicate the configuration omitted
+    MissingNext,
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills, with what it printed before then
     TableFull(Printed),
@@ -674,9 +706,11 @@ impl Stop {
             | Stop::Unsupported(m)
             | Stop::Spec(m)
             | Stop::Config(m)
+            | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m,
             Stop::UnsupportedAfterStartup { why, .. } => why,
             Stop::TableFull(_) => "table full",
+            Stop::MissingNext => "The configuration file did not specify the next state predicate.",
         }
     }
 }
@@ -711,6 +745,23 @@ pub(crate) enum Breach {
     False,
     /// Evaluating it raised an error TLC raises too
     Error { message: String, raised: Raised },
+}
+
+impl Breach {
+    fn raised(m: &Machine<'_>, f: Fault) -> R<Self> {
+        let Some(raised) = Raised::of(&f) else {
+            return Err(f);
+        };
+        // the diagnostic replay must not replace the original exception
+        let mut messages = m.messages.borrow_mut();
+        if messages.exception.is_none() {
+            messages.exception = TlcError::of(&f);
+        }
+        Ok(Self::Error {
+            message: f.to_string(),
+            raised,
+        })
+    }
 }
 
 /// Where a failure was met: a kept state, or a pruned one after its parent
@@ -919,13 +970,7 @@ pub(crate) fn first_invariant<'p>(
                 ),
                 raised: Raised::NotBoolean,
             },
-            Err(f) => match Raised::of(&f) {
-                Some(raised) => Breach::Error {
-                    message: f.to_string(),
-                    raised,
-                },
-                None => return Err(f),
-            },
+            Err(f) => Breach::raised(m, f)?,
         };
         return Ok(Some((k, breach)));
     }
@@ -1862,6 +1907,7 @@ pub(crate) fn conclude<T>(
         })
         .collect();
     let report = Report {
+        messages: m.messages.take(),
         pending_writes: m
             .prepare_writes()
             .map_err(|f| after_startup(m, Stop::Unsupported(f.message().into())))?,
@@ -3080,13 +3126,7 @@ impl<'p> Machine<'p> {
                         p.property
                     )));
                 }
-                Err(f) => match Raised::of(&f) {
-                    Some(raised) => Breach::Error {
-                        message: f.to_string(),
-                        raised,
-                    },
-                    None => return Err(f),
-                },
+                Err(f) => Breach::raised(self.m, f)?,
             };
             return Ok(Some((k, breach)));
         }
@@ -3114,13 +3154,7 @@ impl<'p> Machine<'p> {
                         prop.name
                     )));
                 }
-                Err(f) => match Raised::of(&f) {
-                    Some(raised) => Breach::Error {
-                        message: f.to_string(),
-                        raised,
-                    },
-                    None => return Err(f),
-                },
+                Err(f) => Breach::raised(self.m, f)?,
             };
             return Ok(Some((k, breach)));
         }
@@ -3372,7 +3406,8 @@ impl<'m, 'p> Search<'m, 'p> {
         let r = self.levels(progress);
         // an initial invariant violation has no totals and keeps depth zero, as
         // the compiled pipeline reports it
-        let at_init = matches!(r, Ok((Verdict::Violated { .. }, _))) && self.stats.init.is_none();
+        let at_init = matches!(&r, Ok((Verdict::Violated { .. }, Some(t)))
+            if t.failure() == Some(TraceFailure::Invariant(InvariantSite::InitialState)));
         self.stats.depth = if at_init { 0 } else { self.depth() };
         r
     }
@@ -3606,6 +3641,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     ));
                 }
                 fault if fault.is_tlc_error() => {
+                    m.messages.borrow_mut().exception = TlcError::of(&fault);
                     if let Some(a) = self.replay.as_deref() {
                         let Terminal::Init(exit) = a.terminal()? else {
                             return Err(mismatch());
@@ -3709,6 +3745,7 @@ impl<'m, 'p> Search<'m, 'p> {
             distinct: self.stats.distinct,
         });
         if self.checks == Checks::All {
+            self.m.messages.borrow_mut().init_end = Some(self.m.prints.borrow().len());
             *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
         }
         if let Some(c) = &mut self.cov {
@@ -3739,6 +3776,10 @@ impl<'m, 'p> Search<'m, 'p> {
         init_pool: Option<ParPool>,
     ) -> R<(Verdict, Option<Trace>)> {
         let m = self.m;
+        // ModelChecker tests the actual split after Init, before a deadlock check
+        if !level.is_empty() && m.actions.get().is_some_and(Vec::is_empty) {
+            return Ok((Verdict::NoNextAction, None));
+        }
         let mut buf = vec![None; self.prog.hir.vars.len()];
         let mut depth = 0;
         let mut par_eligible = self.replay.is_none()
@@ -3939,6 +3980,9 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Err(f) = res {
             if let Some(a) = self.replay.as_deref_mut() {
                 a.generation(f.split)?;
+            }
+            if f.partial.is_none() {
+                m.messages.borrow_mut().exception = TlcError::of(&f.fault);
             }
             let (message, cause) = match (f.fault, &f.partial) {
                 (f @ (Fault::EffectRequired | Fault::Unsupported(_)), _) => return Err(f),
@@ -5829,6 +5873,7 @@ impl<'m, 'p> Search<'m, 'p> {
             });
         }
         if let Err(f) = res {
+            m.messages.borrow_mut().exception = TlcError::of(&f.fault);
             return match f.fault {
                 Fault::Eval(message)
                 | Fault::Method(message)

@@ -48,6 +48,18 @@ pub(super) fn show(
         Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
         Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
+        Stop::MissingNext => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.missing_next(&message);
+            }
+            (StopKind::Config, None, startup)
+        }
+        Stop::ConfigFile(kind, _) => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.config_error(kind, &message);
+            }
+            (StopKind::Config, None, startup)
+        }
         Stop::Config(_) => (StopKind::Config, None, startup),
         Stop::TableFull(p) => (StopKind::Capacity, None, p.prints),
         Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, None, startup),

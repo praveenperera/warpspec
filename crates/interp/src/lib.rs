@@ -73,10 +73,10 @@ pub use capability::{
     Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
-    Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
-    Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
-    PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
-    Verdict,
+    Cancel, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals,
+    InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters,
+    Printed, Progress, PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace,
+    UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -165,7 +165,7 @@ pub enum ProbeFailure {
 #[derive(Debug)]
 pub enum ProbeAnswer {
     /// Startup settled the spec without searching
-    Settled(StartupReport),
+    Settled(Box<StartupReport>),
     /// The run completed search and finalization
     Finished(Box<FinalReport>),
 }
@@ -185,7 +185,7 @@ pub fn probe(
         limits: config.limits,
     };
     let result = startup(spec, cfg, config, |outcome| match outcome {
-        StartupOutcome::Settled(report) => Ok(ProbeAnswer::Settled(report)),
+        StartupOutcome::Settled(report) => Ok(ProbeAnswer::Settled(Box::new(report))),
         StartupOutcome::Ready(ready) => {
             let (run, exit) = ready.search()?;
             Ok(ProbeAnswer::Finished(Box::new(run.finish(exit)?)))

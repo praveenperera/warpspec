@@ -231,6 +231,7 @@ impl ViewProjection {
 /// machine of the run shares, and what this machine alone holds of it, its interner, the atoms
 /// of the program's strings in that interner, the cfg constants' values and its caches
 pub struct Program {
+    pub(crate) modules: Vec<PathBuf>,
     frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
     /// The atom of each string the program states, by [`Name`], in this program's interner
@@ -265,6 +266,7 @@ impl Program {
         let atoms = frozen.hir.names.texts().map(|t| interner.atom(t)).collect();
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
+            modules: Vec::new(),
             frozen,
             interner,
             atoms,
@@ -301,6 +303,8 @@ pub struct FrozenProgram {
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
     pub(crate) action_source: crate::action::split::Source,
+    /// Whether the configuration supplied a next predicate, even if it splits into no actions
+    pub(crate) has_next: bool,
     /// The cfg's INVARIANTs, then its PROPERTYs, that are constant definitions TLC computes
     /// at startup, which fail the cfg when the value computed is FALSE
     pub(crate) constant_checks: Vec<ConstantCheck>,
@@ -711,8 +715,8 @@ enum SpecItem<'b> {
     BoxSub(&'b Ast),
 }
 
-/// A SPECIFICATION's ordered items (including `[][Next]_v`), next-state action (or `None` when a
-/// `[]P` refusal stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal
+/// A SPECIFICATION's ordered items (including `[][Next]_v`), optional next-state action,
+/// fairness conjuncts, and optional `[]P` refusal
 /// location
 type SpecParts<'b> = (
     Vec<SpecItem<'b>>,
@@ -780,8 +784,12 @@ pub(crate) enum LoadMode {
 /// Loads the spec `spec` under the cfg `cfg` for `mode`
 pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
     let cfg_name = cfg_path.display().to_string();
-    let cfg_text = std::fs::read_to_string(cfg_path)
-        .map_err(|e| config(format!("cannot read {cfg_name}: {e}")))?;
+    let cfg_text = std::fs::read_to_string(cfg_path).map_err(|e| {
+        Stop::ConfigFile(
+            cfg::ErrorKind::Unreadable,
+            format!("cannot read {cfg_name}: {e}"),
+        )
+    })?;
     load_inner(spec, &cfg_name, &cfg_text, opts, mode)
 }
 
@@ -818,7 +826,7 @@ fn load_inner(
     let cfg = cfg::parse(cfg_name, cfg_text).map_err(|d| {
         match cfg::out_of_range_numeral(&d.diagnostic) {
             Some(n) => too_big(n),
-            None => config(d.to_string()),
+            None => Stop::ConfigFile(d.kind, d.to_string()),
         }
     })?;
     // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
@@ -1137,7 +1145,13 @@ fn load_inner(
     loader.substitutions = substitutions;
     loader.substituted_copies = scope.substituted_copies;
     loader.parsed = parsed_modules(&checked);
-    loader.finish(&cfg, opts, mode, &fresh)
+    let mut program = loader.finish(&cfg, opts, mode, &fresh)?;
+    program.modules = checked
+        .sources()
+        .iter()
+        .filter_map(|f| f.path.clone())
+        .collect();
+    Ok(program)
 }
 
 /// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
@@ -3513,13 +3527,14 @@ impl<'a> Loader<'a> {
                 };
                 (init, next_expr)
             }
-            (None, Some(i), Some(n)) => {
-                let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
+            (None, Some(i), next) => {
+                let init = named("INIT", i)?;
+                let action = next.as_ref().map(|n| named("NEXT", n)).transpose()?;
                 if let Some((_, d)) = self.def_named(i.as_str()) {
                     init_sources.extend(self.init_source(&d.body));
                 }
                 spec_init_names = Some(vec![i.name.clone()]);
-                spec_next_name = Some(n.name.clone());
+                spec_next_name = next.as_ref().map(|n| n.name.clone());
                 // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
                 // cannot give where it holds a refusal; without variables both always are
                 let constant = |n: &cfg::Name| !self.above_constant(&Ast::Ident(n.name.clone()));
@@ -3528,14 +3543,19 @@ impl<'a> Loader<'a> {
                         "The initial predicate {i} cannot be a constant."
                     )));
                 }
-                if constant(n) {
+                if let Some(n) = next
+                    && constant(n)
+                {
                     return Err(config(format!(
                         "The next state action {n} cannot be a constant."
                     )));
                 }
                 (
                     Some(Expr::new(ExprKind::Call(init, Vec::new()))),
-                    Expr::new(ExprKind::Call(next, Vec::new())),
+                    action.map_or_else(
+                        || Expr::bool(false),
+                        |id| Expr::new(ExprKind::Call(id, Vec::new())),
+                    ),
                 )
             }
             (None, None, None) if self.var_names.is_empty() => {
@@ -4060,6 +4080,15 @@ impl<'a> Loader<'a> {
             }
         }
 
+        let has_next = cfg.next.is_some() || spec_action.is_some();
+        if !has_next
+            && (opts.skip_liveness || matches!(mode, LoadMode::Simulate { .. } | LoadMode::Conform))
+            && !self.var_names.is_empty()
+        {
+            return Err(unsupported(
+                "a missing Next outside full breadth-first checking",
+            ));
+        }
         let action_source = crate::action::split::Source {
             defs: self.defs,
             spec: spec_action,
@@ -4212,6 +4241,7 @@ impl<'a> Loader<'a> {
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         let frozen = FrozenProgram {
+            has_next,
             cache_plan,
             action_source,
             fp: opts.fp,
@@ -4285,6 +4315,7 @@ impl<'a> Loader<'a> {
         };
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
+            modules: Vec::new(),
             frozen: Arc::new(frozen),
             interner,
             atoms,
@@ -4488,9 +4519,6 @@ impl<'a> Loader<'a> {
         let mut spec_err = None;
         self.walk_spec(body, &mut parts, &mut spec_err, 0)?;
         let (items, next, fair) = parts;
-        if spec_err.is_none() && next.is_none() {
-            return Err(unsupported("a SPECIFICATION with no [][Next]_vars"));
-        }
         Ok((items, next, fair, spec_err))
     }
 

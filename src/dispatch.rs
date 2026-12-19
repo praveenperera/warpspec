@@ -139,7 +139,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut stop = reason.stop();
+            let mut stop = match reason {
+                Refusal::Search(flag) if output.tlc.is_some() => {
+                    Refusal::Search(flag.strip_prefix('-').unwrap_or(flag)).stop()
+                }
+                other => other.stop(),
+            };
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, stop.message(), &mut output);
             }

@@ -1,10 +1,9 @@
 //! Translate TLC's single-dash grammar before starting the search
 use crate::{
-    Cpu,
     java::ModulePath,
     jvm::JvmProperties,
     request::{
-        Backend, Cache, Depth, Effects, Features, Mode, Output, Request, Seed, Storage, Table, Walk,
+        self, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage, Table, Walk,
     },
 };
 use std::{
@@ -23,8 +22,9 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -config FILE  -workers N|auto  -deadlock  -fp N  -seed N  -maxSetSize N
   -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
   -noGenerateSpecTEBin  -noTE  -noTEBin  --sound-symmetry-liveness
+  -depth N  -aril N  (ignored outside simulation and generation)
 Recognized but not available:
-  -lncheck off  -continue  -dfid N  -simulate|-generate [num=N,file=PREFIX]  -depth N  -aril N
+  -lncheck off  -continue  -dfid N  -simulate|-generate [num=N,file=PREFIX]
   -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
   -dump [dot] FILE  -dumpTrace json|tla FILE  -postCondition MOD!OP";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
@@ -515,6 +515,10 @@ fn parse(
             .file_name()
             .is_some_and(|n| n.to_string_lossy().contains("_TTrace"));
     let cfg = config.map_or_else(|| spec.with_extension("cfg"), |c| config_path(&c, &spec));
+    let env = |key: &str| std::env::var_os(key);
+    let cpu = request::cpu_backend(None, &env).map_err(ArgError::Tlc)?;
+    let live_spill_ram = request::live_spill_ram(&env).map_err(ArgError::Tlc)?;
+    let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
     let request = Request {
         spec,
         cfg,
@@ -522,13 +526,13 @@ fn parse(
         storage: Storage {
             table: Table::Growing,
             spill: None,
-            live_spill_ram: None,
+            live_spill_ram,
         },
-        backend: Backend::Cpu(cpu()?),
+        backend: Backend::Cpu(cpu),
         effects: Effects {
-            output: Output::new(false, false),
+            output: Output::new(false, true),
             no_trace: false,
-            cache: Cache::default(),
+            cache,
         },
         options: opts,
         compile: CompileOptions {
@@ -725,28 +729,6 @@ fn config_path(config: &Path, spec: &Path) -> PathBuf {
         }
     }
     config.to_path_buf()
-}
-
-fn cpu() -> Result<Cpu, ArgError> {
-    use clap::ValueEnum;
-    let Some(raw) = std::env::var_os("WARPSPEC_CPU_BACKEND") else {
-        return Ok(Cpu::Auto);
-    };
-    let value = raw
-        .to_str()
-        .ok_or_else(|| ArgError::Tlc("WARPSPEC_CPU_BACKEND must be UTF-8".into()))?
-        .trim()
-        .to_ascii_lowercase();
-    match value.as_str() {
-        "" => Ok(Cpu::Auto),
-        "interpreter" | "tier0" => Ok(Cpu::Interp),
-        "rust" => Ok(Cpu::Rustc),
-        v => Cpu::from_str(v, true).map_err(|_| {
-            ArgError::Tlc(format!(
-                "WARPSPEC_CPU_BACKEND={v:?}: expected auto, jit, rustc or interp"
-            ))
-        }),
-    }
 }
 
 /// Run a native or Java TLC invocation with the same report publisher

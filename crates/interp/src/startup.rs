@@ -168,6 +168,14 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     let init = prog.plan.init.as_ref().ok_or_else(|| {
         Stop::Config("The configuration file did not specify the initial state predicate.".into())
     })?;
+    // SpecProcessor permits an initial property alone without Next
+    if !prog.has_next
+        && !(props.action_props.is_empty()
+            && props.invariants.is_empty()
+            && props.temporal.is_empty())
+    {
+        return Err(Stop::MissingNext.into());
+    }
     constant_checks(m, prog, CheckKind::Constraint)?;
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
     use crate::action::split::SplitFailure;
@@ -189,17 +197,9 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop>
                 v.write_tla(&mut s);
                 format!("ASSUME at {at}: its value {s} is not a Boolean")
             }
-            Err(
-                Fault::Eval(why)
-                | Fault::Method(why)
-                | Fault::Sourced(why)
-                | Fault::Undefined(why)
-                | Fault::Module(why)
-                | Fault::Arithmetic(_, why)
-                | Fault::Overflow(why)
-                | Fault::Assert(why),
-            ) => {
-                format!("ASSUME at {at}: {why}")
+            Err(f) if f.is_tlc_error() => {
+                m.messages.borrow_mut().exception = crate::error::TlcError::of(&f);
+                format!("ASSUME at {at}: {}", f.message())
             }
             Err(u) => return Err(stop(u)),
         };
@@ -284,6 +284,7 @@ pub(crate) enum Begun<'p> {
 /// caller that runs startup runs it here, so a snapshot of it is the check's own
 pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Result<Begun<'a>, Stop> {
     let prog = m.prog;
+    m.messages.borrow_mut().modules.clone_from(&prog.modules);
     let Prepared { init, props } = match prepare(m) {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -294,6 +295,8 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         }
     };
     notes.extend(props.notes.iter().cloned());
+    m.messages.borrow_mut().state_properties =
+        props.init_props.iter().map(|p| p.name.clone()).collect();
     // TLC's -continue reports a false [][A]_v on a successor and searches on
     // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
     // initial PROPERTY predicate, where this search would stop at the property and drop
@@ -316,6 +319,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             });
         }
     };
+    m.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
     let under_symmetry = prog
         .plan
         .symmetry
@@ -430,6 +434,10 @@ impl FrozenChecks {
             .collect();
         // only read the split that prepare completed, never ask for another split
         let planned = m.actions.get().ok_or(CompileDecline::ActionSplit)?;
+        // a compiled deadlock cannot stand in for TLC's missing-action error
+        if planned.is_empty() && !m.prog.hir.vars.is_empty() {
+            return Err(CompileDecline::ActionSplit);
+        }
         let mut actions = Vec::with_capacity(planned.len());
         for p in planned {
             let (pred, env) = p.predicate();
