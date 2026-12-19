@@ -11,7 +11,7 @@ use std::fmt;
 use serde_json::json;
 
 use crate::layout::Layout;
-use crate::render::{Rendered, action_fields, op_name, step_json};
+use crate::render::{Rendered, action_fields, fmt_vars, op_name, step_json};
 use crate::search::Expand;
 use crate::value::object;
 
@@ -44,6 +44,8 @@ pub enum Error<E> {
     Empty,
     /// The backend failed
     Expand(E),
+    /// A state does not match the model layout
+    Decode(String),
 }
 
 impl<E: fmt::Display> fmt::Display for Error<E> {
@@ -56,6 +58,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
                 )
             }
             Error::Empty => write!(f, "the counterexample has no step"),
+            Error::Decode(e) => f.write_str(e),
             Error::Expand(e) => write!(f, "{e}"),
         }
     }
@@ -80,6 +83,10 @@ pub fn render_lasso<X: Expand>(
         .chain(&lasso.cycle)
         .map(Vec::as_slice)
         .collect();
+    let decoded = all
+        .iter()
+        .map(|s| layout.try_decode(s).map_err(Error::Decode))
+        .collect::<Result<Vec<_>, _>>()?;
     // each step, and the cycle's step back to its start unless it is one state stuttering
     let mut steps: Vec<(&[u64], &[u64])> = all.windows(2).map(|w| (w[0], w[1])).collect();
     if lasso.cycle.len() > 1 {
@@ -92,16 +99,16 @@ pub fn render_lasso<X: Expand>(
         "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
     );
     let (mut stem, mut cycle) = (Vec::new(), Vec::new());
-    for (i, s) in all.iter().enumerate() {
+    for (i, vars) in decoded.iter().enumerate() {
         let k = match i {
             0 => None,
             _ => Some(slot(i - 1)?),
         };
         let action = k.map_or("Initial predicate", |k| layout.slot_name(k));
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        text.push_str(&layout.fmt_state(s));
+        text.push_str(&fmt_vars(vars));
         text.push_str("\n\n");
-        let step = step_json(&layout.decode(s), i + 1, action, k);
+        let step = step_json(vars, i + 1, action, k);
         if i < lasso.stem.len() {
             stem.push(step);
         } else {
@@ -136,18 +143,19 @@ pub fn render_lasso<X: Expand>(
 /// `property`, decoded with `layout`, as TLC prints it (host/src/trace.rs
 /// `render_initial_property`) and as JSON (`{"violation": {"kind": "initial", "name"},
 /// "trace": [step]}`, a safety trace's shape)
-pub fn render_initial(layout: &Layout, property: &str, state: &[u64]) -> Rendered {
+pub fn render_initial(layout: &Layout, property: &str, state: &[u64]) -> Result<Rendered, String> {
+    let vars = layout.try_decode(state)?;
     let action = "Initial predicate";
-    Rendered {
+    Ok(Rendered {
         text: format!(
             "Error: Property {property} is violated by the initial state:\n{}\n\n",
-            layout.fmt_state(state)
+            fmt_vars(&vars)
         ),
         json: json!({
-            "trace": [step_json(&layout.decode(state), 1, action, None)],
+            "trace": [step_json(&vars, 1, action, None)],
             "violation": {"kind": "initial", "name": property},
         }),
-    }
+    })
 }
 
 /// For each step `(from, to)`, the first slot whose successor of `from` is `to`, expanding
@@ -197,6 +205,20 @@ mod tests {
     use super::*;
     use crate::layout::{Lay, Pos, Ty, Var};
     use crate::search::{Expansion, States};
+
+    #[test]
+    fn invalid_words_are_not_rendered_or_expanded() {
+        let layout = ring();
+        assert!(render_initial(&layout, "P", &[4]).is_err());
+        let lasso = Lasso {
+            stem: vec![vec![]],
+            cycle: vec![vec![0]],
+        };
+        assert!(matches!(
+            render_lasso(&mut Ring, &layout, "P", &lasso),
+            Err(Error::Decode(_))
+        ));
+    }
 
     /// x counts mod 3 by Inc (slot 0), and Reset (slot 1) takes 2 back to 0
     struct Ring;
@@ -317,7 +339,7 @@ mod tests {
     /// runner's `render_initial_property` prints it, and as a one-state safety trace
     #[test]
     fn renders_an_initial_property_as_tlc() {
-        let r = render_initial(&ring(), "P", &[1]);
+        let r = render_initial(&ring(), "P", &[1]).unwrap();
         assert_eq!(
             r.text,
             "Error: Property P is violated by the initial state:\nx = 1\n\n"

@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crate::search::{Expansion, PrunedKid, States};
+use crate::search::{Build, Expansion, PrunedKid, Row, States};
 
 /// The slot a count pass writes for a state none of whose builds overflows
 pub const NO_SLOT: u32 = warpspec_abi::NO_SLOT;
@@ -54,6 +54,62 @@ impl fmt::Display for Saturated {
 }
 
 impl std::error::Error for Saturated {}
+
+/// Boundaries of complete emission streams in one device buffer, including empty rows
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedOffsets {
+    ends: Vec<usize>,
+}
+
+impl OrderedOffsets {
+    /// Longest nonempty parent prefix fitting the record budget, always taking one parent
+    /// A single parent can exceed the byte budget. Devices must allocate buffers for its full row
+    pub fn new(counts: &[u32], budget: usize) -> Result<Self, Saturated> {
+        let mut ends = Vec::new();
+        let mut total = 0usize;
+        for (state, &count) in counts.iter().enumerate() {
+            if count == SATURATED {
+                return Err(Saturated { state });
+            }
+            total = total
+                .checked_add(count as usize)
+                .ok_or(Saturated { state })?;
+            if state != 0 && total > budget {
+                break;
+            }
+            ends.push(total);
+        }
+        Ok(Self { ends })
+    }
+
+    /// Exclusive record offsets, one per expanded parent
+    pub fn ends(&self) -> &[usize] {
+        &self.ends
+    }
+
+    /// Number of records the device must write
+    pub fn total(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
+
+    /// Split a flat emission buffer without regrouping by slot or disposition
+    pub fn rows(&self, builds: Vec<Build>) -> Result<Vec<Row>, &'static str> {
+        if builds.len() != self.total() {
+            return Err("ordered emit length differs from count");
+        }
+        let mut builds = builds.into_iter();
+        let mut start = 0;
+        Ok(self
+            .ends
+            .iter()
+            .map(|&end| {
+                let row = builds.by_ref().take(end - start).collect();
+                start = end;
+                row
+            })
+            .collect())
+    }
+}
 
 /// Where the emit pass writes each state's output, for the run's first `done` states
 #[derive(Clone, Debug, PartialEq, Eq)]

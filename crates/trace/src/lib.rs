@@ -6,6 +6,8 @@
 //! - [`value`]: those values, printed as TLC prints them and as the runner's JSON
 //! - [`search`]: the shortest-trace search, over any backend's successor function
 //!   ([`search::Expand`]), and the actions along a path a random walk found ([`label`])
+//! - [`reconstruct_ordered`]: the first serial failure with the full checked history
+//!   and raw build coordinates. Display-only expansions cannot supply this evidence
 //! - [`twopass`]: the host side of a GPU expansion in a count pass and an emit pass
 //! - [`render`]: a found path as TLC's counterexample text and the runner's trace JSON
 //! - [`lasso`]: a liveness counterexample as TLC's text and the runner's JSON, each step's
@@ -29,8 +31,9 @@ pub use render::{
     InvKind, Raised, Rendered, render,
 };
 pub use search::{
-    DEFAULT_LIMIT, End, Expand, Expansion, FirstInvariant, Path, PrunedEnd, PrunedKid, States,
-    Target, label, pruned_init, reconstruct, reconstruct_first_invariant,
+    Admission, BeforeInsertion, Build, Candidate, DEFAULT_LIMIT, Edge, End, Expand, Expansion,
+    FirstInvariant, Initial, OrderedEnd, OrderedPath, Path, PrunedEnd, PrunedKid, Row, States,
+    Target, label, pruned_init, reconstruct, reconstruct_first_invariant, reconstruct_ordered,
 };
 pub use value::Val;
 

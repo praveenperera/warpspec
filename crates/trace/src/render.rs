@@ -212,13 +212,13 @@ pub fn render(
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            (
-                layout.decode(s),
+            Ok((
+                layout.try_decode(s)?,
                 i.checked_sub(1).map(|j| path.slots[j]),
                 false,
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     if let End::Pruned(end) = &path.end {
         let vals = pruned.ok_or("the pruned state the trace ends in was not decoded")?;
         let names: Vec<&str> = layout.var_names().collect();
@@ -396,6 +396,12 @@ mod tests {
 
     #[test]
     fn renders_as_the_cpu_runner() {
+        let invalid = Path {
+            states: vec![vec![]],
+            slots: vec![],
+            end: End::Last,
+        };
+        assert!(render(&jugs(), &invalid, &Failure::Deadlock, None).is_err());
         let path = Path {
             states: vec![vec![0], vec![5]],
             slots: vec![1],

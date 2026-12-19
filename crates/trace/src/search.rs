@@ -9,12 +9,158 @@
 //! wherever the shortest path is unique. A path may end past its last state at a successor
 //! the CONSTRAINT prunes, or at a pruned initial state, which TLC checks but never explores
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use warpspec_abi::{
+    RaisedKind,
+    check_order::CheckMode,
+    search_counts::{
+        BreadthFirst, ClosingTotals, ExpansionDelta, InitEnd, InitPrefix, InitTail, VisitEnd,
+        WorkerStop,
+    },
+};
 
 /// The most states a trace search keeps unless told otherwise, the runner's `--trace-limit`
 pub const DEFAULT_LIMIT: u64 = 1 << 26;
+
+/// The operation that raised before the fingerprint lookup completed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeforeInsertion {
+    /// Configured state constraint by index
+    Constraint(u32),
+    /// Configured action constraint by index
+    ActionConstraint(u32),
+    /// Fingerprint or VIEW
+    View,
+}
+
+/// A concrete candidate before lookup, or after lookup with its discovery identity
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Candidate<K = u128> {
+    /// The raw state is distinct from the key, including under VIEW and symmetry
+    Kept { state: Vec<u64>, key: K, code: u32 },
+    /// No lookup, including when all checks pass
+    Pruned { state: Vec<u64>, code: u32 },
+    /// A constraint or fingerprint raised before lookup
+    BeforeInsertion {
+        check: BeforeInsertion,
+        state: Vec<u64>,
+        site: u64,
+        raised: RaisedKind,
+    },
+    /// A failed build, with any words already assigned
+    Fault {
+        state: Vec<Option<u64>>,
+        site: u64,
+        raised: RaisedKind,
+    },
+    /// A build exceeded its encoding
+    Overflow { state: Vec<Option<u64>>, site: u64 },
+    /// A generated state with unassigned words
+    Incomplete(Vec<Option<u64>>),
+}
+
+/// The result of looking up a kept key in discovery order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// First representative
+    New,
+    /// Index of the first representative, roots first
+    Seen(u64),
+}
+
+/// A single physical emission before deduplication
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Build {
+    /// Physical slot, not the TLC action number
+    pub slot: u32,
+    /// Family cursor immediately before the build
+    pub cursor: Vec<u64>,
+    /// Zero-based copy within this build
+    pub copy: u32,
+    /// Concrete result
+    pub result: Candidate,
+}
+
+/// All emissions of one parent, including successful prunes and failed builds
+pub type Row = Vec<Build>;
+
+/// Checked initial emission
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Initial {
+    /// Zero-based position before pruning and deduplication
+    pub ordinal: u64,
+    /// Raw result and admission
+    pub result: Candidate<Admission>,
+}
+
+/// The physical and interpreter coordinates of one emission
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edge {
+    /// Discovery index of the parent
+    pub parent: u64,
+    /// Zero-based position in this parent's full stream
+    pub occurrence: u64,
+    /// TLC action index
+    pub action: u32,
+    /// Zero-based emission within the TLC action, for interpreter replay
+    pub action_index: u64,
+    /// Physical slot
+    pub slot: u32,
+    /// Family cursor before the build
+    pub cursor: Vec<u64>,
+    /// Copy within this build
+    pub copy: u32,
+    /// Concrete result, even when not inserted
+    pub result: Candidate<Admission>,
+}
+
+impl Edge {
+    /// Logical cursor used by interpreter replay, independent of physical family layout
+    pub fn replay_cursor(&self) -> &[u64] {
+        if self.action_index == 0 {
+            &[]
+        } else {
+            std::slice::from_ref(&self.action_index)
+        }
+    }
+}
+
+/// Why serial reconstruction stopped
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedEnd {
+    /// Last initial emission failed
+    Init,
+    /// Last emission in the last row failed
+    Successor,
+    /// Last row generated nothing
+    Deadlock,
+}
+
+/// The checked BFS prefix and the exact path into it, including the failing emission
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedPath {
+    /// All checked Init occurrences, indexed by ordinal
+    pub roots: Vec<Initial>,
+    /// Dequeues indexed by discovery number, then by parent-local occurrence
+    pub rows: Vec<Vec<Edge>>,
+    /// Index into roots
+    pub initial: usize,
+    /// (Parent discovery, emission index) pairs into rows
+    pub steps: Vec<(usize, usize)>,
+    /// First stop in serial order
+    pub end: OrderedEnd,
+    /// Search counts at the stop, excluding speculative work
+    pub counts: WorkerStop,
+}
+
+impl OrderedPath {
+    /// The exact transitions, including a pruned or failed last build
+    pub fn edges(&self) -> impl Iterator<Item = &Edge> {
+        self.steps.iter().map(|&(p, i)| &self.rows[p][i])
+    }
+}
 
 /// What stopped the run, which the trace leads to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +252,26 @@ pub struct RecoveryCounts {
 pub trait Expand {
     type Error: fmt::Display;
 
+    /// Complete Init stream in enumeration order, or None for display-only expanders
+    fn ordered_init(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Complete rows for a nonempty prefix of the supplied parents
+    fn ordered_expand(&mut self, _states: &[u64]) -> Result<Option<Vec<Row>>, Self::Error> {
+        Ok(None)
+    }
+
+    /// TLC action by physical slot, absent on display-only expanders
+    fn action_ids(&self) -> &[u32] {
+        &[]
+    }
+
+    /// Whether an empty row stops the ordered walk
+    fn check_deadlock(&self) -> bool {
+        true
+    }
+
     /// Trace recovery bounds when the backend counts builds before pruning
     fn recovery_counts(&self) -> Option<RecoveryCounts> {
         None
@@ -185,6 +351,8 @@ impl Path {
 /// Why no trace was found
 #[derive(Debug)]
 pub enum Error<E> {
+    /// The backend omitted or contradicted occurrence evidence
+    Evidence(&'static str),
     /// The search needed more states than `--trace-limit`
     Limit(u64),
     /// Every reachable state was explored without reaching the reported failure
@@ -199,6 +367,7 @@ pub enum Error<E> {
 impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Evidence(message) => f.write_str(message),
             Error::Limit(limit) => {
                 write!(f, "the trace search passed --trace-limit ({limit} states)")
             }
@@ -217,44 +386,6 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 }
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for Error<E> {}
-
-/// The fingerprints are hashes already, so the set uses them as they are
-#[derive(Default)]
-struct FpHasher(u64);
-
-impl Hasher for FpHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // only u64 fingerprints are hashed; fold anything else in rather than panic
-        for b in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
-        }
-    }
-
-    fn write_u64(&mut self, x: u64) {
-        self.0 = x;
-    }
-}
-
-type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
-
-/// One level of the search: its states, and for each the index of its parent in the level
-/// before and the slot that built it
-#[derive(Default)]
-struct Level {
-    words: Vec<u64>,
-    parents: Vec<usize>,
-    slots: Vec<u32>,
-}
-
-impl Level {
-    fn len(&self, w: usize) -> usize {
-        self.words.len() / w.max(1)
-    }
-}
 
 /// The path through `states` (`words` words each, from an initial state), each a successor
 /// the CONSTRAINT keeps of the one before, as a random walk reached them, to where `target`
@@ -350,14 +481,6 @@ pub fn pruned_init(j: usize) -> Path {
     }
 }
 
-/// Where a path ends: the state at (level, index), at it with the slot that overflowed, or
-/// past it at a pruned successor
-enum Found {
-    Kept(usize, usize),
-    Overflow(usize, usize, u32, Option<u64>),
-    PrunedOf(usize, usize, PrunedEnd),
-}
-
 /// Finds a shortest path to a state that fails as `target` says, keeping at most `limit`
 /// states and buffering at most `limit` successors of a level, under the CPU runner's rules
 /// so both find a trace, or pass the limit, on the same models. A state failing with the
@@ -417,206 +540,625 @@ struct Searched {
     code: Option<u32>,
 }
 
-fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, Error<X::Error>> {
-    let w = x.words().max(1);
-    let hit = |code: u32| matches!(goal, Goal::Invariant(want) if want(code));
-    // deadlock and overflow searches look on past the limit within a level, for a state
-    // with no successor or an overflowing one
-    let scan = matches!(goal, Goal::Deadlock | Goal::Overflow);
-    let mut seen = FpSet::default();
-    let mut levels: Vec<Level> = Vec::new();
+#[derive(Clone, Copy)]
+enum Origin {
+    Init(usize),
+    Step {
+        parent: usize,
+        slot: u32,
+        occurrence: usize,
+    },
+}
 
-    let init = x.init().map_err(Error::Expand)?;
-    let pruned = x.init_pruned();
-    let init_at = x.init_at();
-    let kept = init.len();
-    let mut order: Vec<(u32, bool, usize)> = Vec::with_capacity(kept + pruned.len());
-    for i in 0..kept {
-        order.push((init_at.get(i).copied().unwrap_or(i as u32), false, i));
+// both key widths already contain fingerprints
+#[derive(Default)]
+struct IdHash(u64);
+
+impl Hasher for IdHash {
+    fn finish(&self) -> u64 {
+        self.0
     }
-    for j in 0..pruned.len() {
-        order.push((
-            init_at.get(kept + j).copied().unwrap_or((kept + j) as u32),
-            true,
-            j,
-        ));
-    }
-    order.sort_by_key(|&(at, _, _)| at);
-    let mut first = Level::default();
-    let mut bad = None;
-    let mut code = None;
-    let mut bad_pruned = None;
-    for (_, is_pruned, idx) in order {
-        if is_pruned {
-            if bad.is_none() && bad_pruned.is_none() && hit(pruned[idx]) {
-                bad_pruned = Some(idx);
-            }
-            continue;
-        }
-        if seen.insert(init.fingerprints[idx]) {
-            if bad.is_none() && bad_pruned.is_none() && hit(init.codes[idx]) {
-                bad = Some(first.len(w));
-                code = Some(init.codes[idx]);
-            }
-            first
-                .words
-                .extend_from_slice(&init.words[idx * w..(idx + 1) * w]);
-            first.parents.push(usize::MAX);
-            first.slots.push(u32::MAX);
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
         }
     }
-    let mut total = first.len(w) as u64;
-    if total > limit {
-        return Err(Error::Limit(limit));
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key
     }
-    levels.push(first);
-    if let Some(j) = bad_pruned {
-        return Ok(Searched {
-            path: pruned_init(j),
-            code: Some(pruned[j]),
-        });
+    fn write_u128(&mut self, key: u128) {
+        self.0 = key as u64 ^ (key >> 64) as u64
+    }
+}
+
+type Keys = HashSet<u64, BuildHasherDefault<IdHash>>;
+
+#[derive(Default)]
+struct Display {
+    seen: Keys,
+    fresh: Keys,
+    parents: Vec<usize>,
+    slots: Vec<u32>,
+    roots: usize,
+}
+
+#[derive(Default)]
+struct Evidence {
+    narrow: HashMap<u64, u32, BuildHasherDefault<IdHash>>,
+    wide: HashMap<u128, u32, BuildHasherDefault<IdHash>>,
+    origins: Vec<Origin>,
+}
+
+// discovery order is dequeue order, even across partial backend batches
+struct Queue<H = Evidence> {
+    width: usize,
+    words: Vec<u64>,
+    history: H,
+    level_end: usize,
+    held: u64,
+    limit: u64,
+}
+
+impl Queue<Display> {
+    fn discover(&mut self, key: u64, state: &[u64], parent: usize, slot: u32) -> bool {
+        // same-level duplicates count against the limit but need no second parent
+        if self.history.seen.contains(&key) {
+            return false;
+        }
+        self.held = self.held.saturating_add(1);
+        if !self.history.fresh.insert(key) {
+            return false;
+        }
+        self.words.extend_from_slice(state);
+        self.history.parents.push(parent);
+        self.history.slots.push(slot);
+        true
+    }
+}
+
+impl Queue {
+    fn insert<E>(
+        &mut self,
+        key: u128,
+        state: &[u64],
+        origin: Origin,
+    ) -> Result<Admission, Error<E>> {
+        let id = u32::try_from(self.history.origins.len())
+            .map_err(|_| Error::Evidence("ordered index overflow"))?;
+        // partition by value so a zero high word always uses the same table
+        let first = match u64::try_from(key) {
+            Ok(low) => *self.history.narrow.entry(low).or_insert(id),
+            Err(_) => *self.history.wide.entry(key).or_insert(id),
+        };
+        if first != id {
+            return Ok(Admission::Seen(first.into()));
+        }
+        self.words.extend_from_slice(state);
+        self.history.origins.push(origin);
+        Ok(Admission::New)
     }
 
-    let found = loop {
-        let d = levels.len() - 1;
-        if let Some(i) = bad {
-            break Found::Kept(d, i);
-        }
-        let n = levels[d].len(w);
-        if n == 0 {
-            return Err(Error::Unreached(total));
-        }
-
-        // as the runner does, the level's successors not seen before it count against the
-        // limit before they are deduplicated, and past it a deadlock or overflow search
-        // only looks on for the state it ends at
-        let mut next = Level::default();
-        let mut fresh = FpSet::default();
-        let mut held = 0u64;
-        let mut stop = None;
-        // earliest kept match: ((parent_index, local_kid_index), next_index, code)
-        let mut kept_hit: Option<((usize, usize), usize, u32)> = None;
-        // earliest pruned match: ((parent_index, after_kids), parent_index, PrunedEnd, code)
-        let mut pruned: Option<((usize, usize), usize, PrunedEnd, u32)> = None;
-        let run = x.max_run().max(1);
-        let mut start = 0;
-        while start < n {
-            let len = run.min(n - start);
-            let out = x
-                .expand(&levels[d].words[start * w..(start + len) * w])
-                .map_err(Error::Expand)?;
-            assert!(
-                (1..=len).contains(&out.done),
-                "a backend expanded {} of {len} states",
-                out.done
-            );
-            // the run reports a deadlock only when the level's successors hold every
-            // invariant, so a deadlocked state in this level ends the path; an overflow
-            // stops the run at the level it is found in too
-            match (goal, out.dead, out.over) {
-                (Goal::Deadlock, Some(i), _) => stop = Some(Found::Kept(d, start + i)),
-                (Goal::Overflow, _, Some((i, k, site))) => {
-                    stop = Some(Found::Overflow(d, start + i, k, site))
+    fn chain(&self, mut at: Origin) -> (usize, Vec<(usize, u32, usize)>) {
+        let mut steps = Vec::new();
+        loop {
+            match at {
+                Origin::Init(i) => {
+                    steps.reverse();
+                    return (i, steps);
                 }
-                _ => {}
+                Origin::Step {
+                    parent,
+                    slot,
+                    occurrence,
+                } => {
+                    steps.push((parent, slot, occurrence));
+                    at = self.history.origins[parent];
+                }
             }
-            if stop.is_some() {
-                break;
+        }
+    }
+}
+
+// display searches have a target and level-wide limits; verification stops at
+// the first serial failure and cannot consume the display buffers
+trait Visit<X: Expand> {
+    type History: Default;
+    fn advance(q: &mut Queue<Self::History>) -> usize;
+    type Output;
+    fn seed(&mut self, x: &mut X, q: &mut Queue<Self::History>) -> Result<(), Error<X::Error>>;
+    fn batch(
+        &mut self,
+        x: &mut X,
+        q: &mut Queue<Self::History>,
+        start: usize,
+        len: usize,
+    ) -> Result<usize, Error<X::Error>>;
+    fn finish(
+        &mut self,
+        q: &Queue<Self::History>,
+        level_done: bool,
+    ) -> Result<Option<Self::Output>, Error<X::Error>>;
+}
+
+fn walk<X: Expand, V: Visit<X>>(
+    x: &mut X,
+    limit: u64,
+    mut visit: V,
+) -> Result<V::Output, Error<X::Error>> {
+    let mut q = Queue {
+        width: x.words().max(1),
+        words: vec![],
+        history: V::History::default(),
+        level_end: 0,
+        held: 0,
+        limit,
+    };
+    visit.seed(x, &mut q)?;
+    let mut start = 0;
+    loop {
+        let level_done = start == q.level_end;
+        if let Some(path) = visit.finish(&q, level_done)? {
+            return Ok(path);
+        }
+        if level_done {
+            q.level_end = V::advance(&mut q);
+            q.held = 0;
+            if start == q.level_end {
+                return Err(Error::Unreached(start as u64));
             }
-            if pruned.is_none()
-                && let Some(p) = out.pruned.into_iter().find(|p| hit(p.code))
-            {
-                let parent = start + p.parent as usize;
-                let end = PrunedEnd::Successor {
-                    slot: p.slot,
-                    it: p.it,
-                };
-                pruned = Some(((parent, p.after_kids as usize), parent, end, p.code));
+        }
+        let len = x.max_run().max(1).min(q.level_end - start);
+        let done = visit.batch(x, &mut q, start, len)?;
+        if !(1..=len).contains(&done) {
+            return Err(Error::Evidence("invalid expanded prefix"));
+        }
+        start += done;
+    }
+}
+
+struct DisplaySearch<'a> {
+    goal: Goal<'a>,
+    found: Option<(usize, End, Option<u32>)>,
+}
+
+fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, Error<X::Error>> {
+    walk(x, limit, DisplaySearch { goal, found: None })
+}
+
+impl DisplaySearch<'_> {
+    fn hit(&self, code: u32) -> bool {
+        self.found.is_none() && matches!(self.goal, Goal::Invariant(want) if want(code))
+    }
+}
+
+impl<X: Expand> Visit<X> for DisplaySearch<'_> {
+    type Output = Searched;
+    type History = Display;
+    fn advance(q: &mut Queue<Display>) -> usize {
+        let h = &mut q.history;
+        h.seen.extend(h.fresh.drain());
+        h.roots + h.parents.len()
+    }
+
+    fn seed(&mut self, x: &mut X, q: &mut Queue<Self::History>) -> Result<(), Error<X::Error>> {
+        let init = x.init().map_err(Error::Expand)?;
+        let mut order: Vec<_> = (0..init.len() + x.init_pruned().len()).collect();
+        if !x.init_at().is_empty() {
+            if x.init_at().len() != order.len() {
+                return Err(Error::Evidence("invalid Init positions"));
             }
-            let kids = &out.kids;
-            let mut cur_parent = usize::MAX;
-            let mut local_kid = 0usize;
-            for k in 0..kids.len() {
-                if held > limit {
+            order.sort_by_key(|&i| x.init_at()[i]);
+        }
+        for i in order {
+            if i >= init.len() {
+                let j = i - init.len();
+                let code = x.init_pruned()[j];
+                if self.hit(code) {
+                    self.found = Some((0, End::Pruned(PrunedEnd::Init(j)), Some(code)));
+                }
+            } else {
+                if !q.history.seen.insert(init.fingerprints[i]) {
+                    continue;
+                }
+                let id = q.history.roots;
+                q.history.roots += 1;
+                q.words
+                    .extend_from_slice(&init.words[i * q.width..(i + 1) * q.width]);
+                if self.hit(init.codes[i]) {
+                    self.found = Some((id, End::Last, Some(init.codes[i])));
+                }
+            }
+        }
+        q.held = 0;
+        Ok(())
+    }
+
+    fn batch(
+        &mut self,
+        x: &mut X,
+        q: &mut Queue<Display>,
+        start: usize,
+        len: usize,
+    ) -> Result<usize, Error<X::Error>> {
+        let w = q.width;
+        let out = x
+            .expand(&q.words[start * w..(start + len) * w])
+            .map_err(Error::Expand)?;
+        match (self.goal, out.dead, out.over) {
+            (Goal::Deadlock, Some(i), _) => self.found = Some((start + i, End::Last, None)),
+            (Goal::Overflow, _, Some((i, k, site))) => {
+                self.found = Some((start + i, End::Overflow(k, site), None))
+            }
+            _ => {}
+        }
+        let mut pruned = out.pruned.into_iter().peekable();
+        let mut k = 0;
+        for i in 0..out.done {
+            let parent = start + i;
+            let first = k;
+            loop {
+                if q.held > q.limit {
+                    return Ok(out.done);
+                }
+                if pruned
+                    .peek()
+                    .is_some_and(|p| p.parent as usize == i && p.after_kids as usize == k - first)
+                {
+                    let p = pruned.next().unwrap();
+                    if self.hit(p.code) {
+                        self.found = Some((
+                            parent,
+                            End::Pruned(PrunedEnd::Successor {
+                                slot: p.slot,
+                                it: p.it,
+                            }),
+                            Some(p.code),
+                        ));
+                    }
+                } else if out.parents.get(k).is_some_and(|&p| p as usize == i) {
+                    let id = q.history.roots + q.history.parents.len();
+                    if q.discover(
+                        out.kids.fingerprints[k],
+                        &out.kids.words[k * w..(k + 1) * w],
+                        parent,
+                        out.slots[k],
+                    ) && self.hit(out.kids.codes[k])
+                    {
+                        self.found = Some((id, End::Last, Some(out.kids.codes[k])));
+                    }
+                    k += 1;
+                } else {
                     break;
                 }
-                let parent = start + out.parents[k] as usize;
-                if parent != cur_parent {
-                    cur_parent = parent;
-                    local_kid = 0;
-                }
-                let kid_pos = local_kid;
-                local_kid += 1;
-                let fp = kids.fingerprints[k];
-                if seen.contains(&fp) {
-                    continue;
-                }
-                held += 1;
-                if !fresh.insert(fp) {
-                    continue;
-                }
-                if kept_hit.is_none() && hit(kids.codes[k]) {
-                    kept_hit = Some(((parent, kid_pos), next.len(w), kids.codes[k]));
-                }
-                next.words
-                    .extend_from_slice(&kids.words[k * w..(k + 1) * w]);
-                next.parents.push(parent);
-                next.slots.push(out.slots[k]);
-            }
-            if held > limit && !scan {
-                return Err(Error::Limit(limit));
-            }
-            start += out.done;
-        }
-        if let Some(f) = stop {
-            break f;
-        }
-        if held > limit {
-            return Err(Error::Limit(limit));
-        }
-        // within a parent, a pruned successor with `after_kids = m` came before kept
-        // successor `j` iff `m <= j`, so `(parent, after_kids, 0)` vs `(parent, kid_pos, 1)`
-        // reproduces TLC's exact emission order
-        if let Some(((pp, pa), i, end, c)) = pruned {
-            let kept_earlier =
-                kept_hit.is_some_and(|((kp, kj), _, _)| (kp, kj, 1u8) < (pp, pa, 0u8));
-            if !kept_earlier {
-                code = Some(c);
-                break Found::PrunedOf(d, i, end);
             }
         }
-        if let Some((_, idx, c)) = kept_hit {
-            bad = Some(idx);
-            code = Some(c);
+        if pruned.next().is_some() {
+            return Err(Error::Evidence("invalid pruned position"));
         }
-        seen.extend(fresh);
-        total += next.len(w) as u64;
-        if total > limit {
-            return Err(Error::Limit(limit));
-        }
-        levels.push(next);
-    };
-
-    let ((mut d, mut i), end) = match found {
-        Found::Kept(d, i) => ((d, i), End::Last),
-        Found::Overflow(d, i, k, site) => ((d, i), End::Overflow(k, site)),
-        Found::PrunedOf(d, i, p) => ((d, i), End::Pruned(p)),
-    };
-    let state = |lv: &Level, i: usize| lv.words[i * w..(i + 1) * w].to_vec();
-    let mut states = vec![state(&levels[d], i)];
-    let mut slots = Vec::new();
-    while d > 0 {
-        slots.push(levels[d].slots[i]);
-        i = levels[d].parents[i];
-        d -= 1;
-        states.push(state(&levels[d], i));
+        Ok(out.done)
     }
-    states.reverse();
-    slots.reverse();
-    Ok(Searched {
-        path: Path { states, slots, end },
-        code,
-    })
+
+    fn finish(
+        &mut self,
+        q: &Queue<Display>,
+        level_done: bool,
+    ) -> Result<Option<Searched>, Error<X::Error>> {
+        let scan = !matches!(self.goal, Goal::Invariant(_));
+        if scan && self.found.is_none() && !level_done {
+            return Ok(None);
+        }
+        if (!scan || self.found.is_none()) && q.held > q.limit {
+            return Err(Error::Limit(q.limit));
+        }
+        if !level_done && !scan {
+            return Ok(None);
+        }
+        let pruned_end = matches!(
+            self.found,
+            Some((_, End::Pruned(PrunedEnd::Successor { .. }), _))
+        );
+        if (q.history.roots + q.history.parents.len()) as u64 > q.limit
+            && !(pruned_end || scan && self.found.is_some())
+        {
+            return Err(Error::Limit(q.limit));
+        }
+        let Some((id, end, code)) = self.found.take() else {
+            return Ok(None);
+        };
+        if let End::Pruned(PrunedEnd::Init(j)) = end {
+            return Ok(Some(Searched {
+                path: pruned_init(j),
+                code,
+            }));
+        }
+        let mut at = id;
+        let mut states = Vec::new();
+        let mut slots = Vec::new();
+        loop {
+            states.push(q.words[at * q.width..(at + 1) * q.width].to_vec());
+            let Some(index) = at.checked_sub(q.history.roots) else {
+                break;
+            };
+            slots.push(q.history.slots[index]);
+            at = q.history.parents[index];
+        }
+        states.reverse();
+        slots.reverse();
+        Ok(Some(Searched {
+            path: Path { states, slots, end },
+            code,
+        }))
+    }
+}
+
+/// Find the first serial stop, retaining every checked occurrence for verification
+pub fn reconstruct_ordered<X: Expand>(
+    x: &mut X,
+    limit: u64,
+) -> Result<OrderedPath, Error<X::Error>> {
+    walk(x, limit, Recording::default())
+}
+
+#[derive(Default)]
+struct Recording {
+    roots: Vec<Initial>,
+    rows: Vec<Vec<Edge>>,
+    bfs: Option<BreadthFirst>,
+    stop: Option<(Origin, OrderedEnd, WorkerStop)>,
+}
+
+impl Candidate {
+    fn admit<E>(self, q: &mut Queue, at: Origin) -> Result<Candidate<Admission>, Error<E>> {
+        let width = match &self {
+            Self::Kept { state, .. }
+            | Self::Pruned { state, .. }
+            | Self::BeforeInsertion { state, .. } => state.len(),
+            Self::Fault { state, .. } | Self::Overflow { state, .. } | Self::Incomplete(state) => {
+                state.len()
+            }
+        };
+        if width != q.width {
+            return Err(Error::Evidence("wrong occurrence width"));
+        }
+        if matches!(at, Origin::Init(_))
+            && matches!(
+                &self,
+                Self::BeforeInsertion {
+                    check: BeforeInsertion::ActionConstraint(_),
+                    ..
+                }
+            )
+        {
+            return Err(Error::Evidence("action constraint in Init"));
+        }
+        if matches!(&self, Self::Incomplete(words) if words.iter().all(Option::is_some)) {
+            return Err(Error::Evidence("incomplete state has no unassigned words"));
+        }
+        Ok(match self {
+            Self::Kept { state, key, code } => {
+                let key = q.insert(key, &state, at)?;
+                Candidate::Kept { state, key, code }
+            }
+            Self::Pruned { state, code } => Candidate::Pruned { state, code },
+            Self::BeforeInsertion {
+                check,
+                state,
+                site,
+                raised,
+            } => Candidate::BeforeInsertion {
+                check,
+                state,
+                site,
+                raised,
+            },
+            Self::Fault {
+                state,
+                site,
+                raised,
+            } => Candidate::Fault {
+                state,
+                site,
+                raised,
+            },
+            Self::Overflow { state, site } => Candidate::Overflow { state, site },
+            Self::Incomplete(state) => Candidate::Incomplete(state),
+        })
+    }
+}
+
+impl Candidate<Admission> {
+    fn failure(&self) -> Option<VisitEnd> {
+        match self {
+            Self::Kept {
+                key: Admission::Seen(_),
+                ..
+            }
+            | Self::Kept { code: 0, .. }
+            | Self::Pruned { code: 0, .. } => None,
+            Self::Kept { .. } => Some(VisitEnd::Inserted),
+            Self::Incomplete(_) => Some(VisitEnd::Incomplete),
+            Self::Pruned { .. }
+            | Self::BeforeInsertion { .. }
+            | Self::Fault { .. }
+            | Self::Overflow { .. } => Some(VisitEnd::Settled),
+        }
+    }
+
+    fn init_end(&self) -> InitEnd {
+        match self {
+            Self::Incomplete(_) => InitEnd::Incomplete,
+            Self::Fault { .. } | Self::Overflow { .. } => InitEnd::Generation,
+            Self::Kept { .. } | Self::Pruned { .. } | Self::BeforeInsertion { .. } => {
+                InitEnd::Check
+            }
+        }
+    }
+}
+
+impl<X: Expand> Visit<X> for Recording {
+    type Output = OrderedPath;
+    type History = Evidence;
+    fn advance(q: &mut Queue) -> usize {
+        q.history.origins.len()
+    }
+
+    fn seed(&mut self, x: &mut X, q: &mut Queue<Self::History>) -> Result<(), Error<X::Error>> {
+        let roots = x
+            .ordered_init()
+            .map_err(Error::Expand)?
+            .ok_or(Error::Evidence("missing ordered Init"))?;
+        for (i, c) in roots.into_iter().enumerate() {
+            let origin = Origin::Init(i);
+            let result = c.admit(q, origin)?;
+            let failure = result.failure();
+            let end = result.init_end();
+            self.roots.push(Initial {
+                ordinal: i as u64,
+                result,
+            });
+            if failure.is_some() {
+                let Some(ClosingTotals::Bfs(counts)) = InitTail::Immediate.close(
+                    CheckMode::Bfs,
+                    i as u64 + u64::from(end == InitEnd::Check),
+                    q.history.origins.len() as u64,
+                    end,
+                ) else {
+                    return Err(Error::Evidence("invalid Init counts"));
+                };
+                self.stop = Some((origin, OrderedEnd::Init, counts));
+                return Ok(());
+            }
+        }
+        self.bfs = BreadthFirst::begin(InitPrefix {
+            emitted: self.roots.len() as u64,
+            inserted: q.history.origins.len() as u64,
+        });
+        Ok(())
+    }
+
+    fn batch(
+        &mut self,
+        x: &mut X,
+        q: &mut Queue,
+        start: usize,
+        len: usize,
+    ) -> Result<usize, Error<X::Error>> {
+        let rows = x
+            .ordered_expand(&q.words[start * q.width..(start + len) * q.width])
+            .map_err(Error::Expand)?
+            .ok_or(Error::Evidence("missing ordered builds"))?;
+        let done = rows.len();
+        if done > len {
+            return Err(Error::Evidence("extra expansion rows"));
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            let parent = start + i;
+            let before = q.history.origins.len();
+            let mut edges = Vec::new();
+            let mut end = VisitEnd::Settled;
+            let mut stop = (row.is_empty() && x.check_deadlock())
+                .then(|| (q.history.origins[parent], OrderedEnd::Deadlock));
+            let mut action_start = 0;
+            let mut last = None;
+            let mut complete = 0;
+            let mut copies = HashMap::new();
+            for (j, b) in row.into_iter().enumerate() {
+                let action = *x
+                    .action_ids()
+                    .get(b.slot as usize)
+                    .ok_or(Error::Evidence("unknown physical slot"))?;
+                if action == warpspec_abi::NO_SLOT || last.is_some_and(|a| a > action) {
+                    return Err(Error::Evidence("actions out of order"));
+                }
+                let key = match &b.result {
+                    Candidate::Kept { key, .. } => Some(*key),
+                    _ => None,
+                };
+                let (next, first, original) = copies
+                    .entry((b.slot, b.cursor.clone()))
+                    .or_insert((0, j, key));
+                if b.copy != *next || b.copy >= warpspec_abi::MULT_MAX || key != *original {
+                    return Err(Error::Evidence("invalid build copy"));
+                }
+                *next += 1;
+                if last != Some(action) {
+                    action_start = j;
+                    last = Some(action);
+                }
+                let origin = Origin::Step {
+                    parent,
+                    slot: b.slot,
+                    occurrence: j,
+                };
+                let result = b.result.admit(q, origin)?;
+                if b.copy != 0 {
+                    let prior: &Edge = &edges[*first];
+                    if !matches!((&prior.result, &result),
+                        (Candidate::Kept { state: a, code: ca, .. }, Candidate::Kept { state: b, code: cb, key: Admission::Seen(_), .. })
+                        | (Candidate::Pruned { state: a, code: ca }, Candidate::Pruned { state: b, code: cb }) if a == b && ca == cb)
+                    {
+                        return Err(Error::Evidence("inconsistent build copies"));
+                    }
+                }
+                let failure = result.failure();
+                complete += u64::from(result.init_end() == InitEnd::Check);
+                edges.push(Edge {
+                    parent: parent as u64,
+                    occurrence: j as u64,
+                    action,
+                    action_index: (j - action_start) as u64,
+                    slot: b.slot,
+                    cursor: b.cursor,
+                    copy: b.copy,
+                    result,
+                });
+                if let Some(placement) = failure {
+                    end = placement;
+                    stop = Some((origin, OrderedEnd::Successor));
+                    break;
+                }
+            }
+            self.rows.push(edges);
+            let delta = ExpansionDelta::from_visit(
+                complete,
+                0,
+                (q.history.origins.len() - before) as u64,
+                end,
+            )
+            .ok_or(Error::Evidence("invalid expansion counts"))?;
+            let counts = self
+                .bfs
+                .as_mut()
+                .and_then(|b| b.expand(delta))
+                .ok_or(Error::Evidence("invalid BFS prefix"))?;
+            if let Some((origin, kind)) = stop {
+                self.stop = Some((origin, kind, counts));
+                break;
+            }
+            if q.history.origins.len() as u64 > q.limit {
+                return Err(Error::Limit(q.limit));
+            }
+        }
+        Ok(done)
+    }
+
+    fn finish(&mut self, q: &Queue, _: bool) -> Result<Option<OrderedPath>, Error<X::Error>> {
+        if q.history.origins.len() as u64 > q.limit {
+            return Err(Error::Limit(q.limit));
+        }
+        let Some((origin, end, counts)) = self.stop.take() else {
+            return Ok(None);
+        };
+        let (initial, chain) = q.chain(origin);
+        Ok(Some(OrderedPath {
+            roots: std::mem::take(&mut self.roots),
+            rows: std::mem::take(&mut self.rows),
+            initial,
+            steps: chain.into_iter().map(|(p, _, j)| (p, j)).collect(),
+            end,
+            counts,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -809,6 +1351,7 @@ mod tests {
     /// x = 2, which it keeps, both failing `Inv`; with `family` slot 0 builds both, the pruned
     /// one first
     struct TwoFailures {
+        after_kids: u32,
         family: bool,
     }
 
@@ -840,7 +1383,7 @@ mod tests {
                     parent: i as u32,
                     slot: 0,
                     code: 1,
-                    after_kids: 0,
+                    after_kids: self.after_kids,
                     it: vec![0],
                 });
                 e.kids.words.push(2);
@@ -861,13 +1404,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn impossible_pruned_position_rejects_the_whole_batch() {
+        let mut graph = TwoFailures {
+            family: false,
+            after_kids: 2,
+        };
+        assert!(matches!(
+            reconstruct(&mut graph, Target::Invariant(1), 100),
+            Err(Error::Evidence(_))
+        ));
+    }
+
     /// TLC meets the pruned x = 1 of slot 0 before the kept x = 2 of slot 1 and ends its trace
     /// there, as the CPU runner does; where one slot builds both, the kept successors emitted
     /// before the pruned one (`after_kids`) order them the same way
     #[test]
     fn a_pruned_failure_of_an_earlier_slot_beats_a_later_kept_one() {
         for family in [false, true] {
-            let p = reconstruct(&mut TwoFailures { family }, Target::Invariant(1), 100).unwrap();
+            let p = reconstruct(
+                &mut TwoFailures {
+                    family,
+                    after_kids: 0,
+                },
+                Target::Invariant(1),
+                100,
+            )
+            .unwrap();
             assert_eq!(p.states, vec![vec![0]], "family {family}");
             assert_eq!(
                 p.end,
