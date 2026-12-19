@@ -1615,3 +1615,206 @@ fn exact_counts_and_simulation_wrong_mode_enforce_tight_bounds() {
         ));
     }
 }
+
+#[test]
+fn fault_admits_pipeline_eval_and_generated_sites_while_rejecting_encoding_sentinels() {
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let step0_path = json!({"initial":init_at_0,"steps":[]});
+
+    for valid_site in [
+        0u64,
+        1,
+        warpspec_abi::GENERATED_SITE,
+        warpspec_abi::COMPOSED_SITE,
+    ] {
+        let f = json!({"site":valid_site,"raised":"module"});
+        roundtrip(Bfs, ordered(json!({"phase":"init","ordinal":0,"fault":f})));
+        roundtrip(
+            Bfs,
+            ordered(json!({
+                "phase":"next","path":step0_path,"occurrence":occurrence(),
+                "fault":f,"deadlock":"not_reported"
+            })),
+        );
+        roundtrip(
+            Bfs,
+            ordered(json!({
+                "phase":"successor","path":step0_path,
+                "successor":{"occurrence":occurrence(),"state":[12,13]},
+                "failure":{"check":"constraint","which":which(),"fault":f}
+            })),
+        );
+        // Unknown raised kind is still rejected for every valid eval site
+        assert!(matches!(
+            reject(
+                Bfs,
+                ordered(json!({
+                    "phase":"init","ordinal":0,
+                    "fault":{"site":valid_site,"raised":"unknown"}
+                }))
+            ),
+            ClaimError::Evidence
+        ));
+    }
+
+    for invalid_fault_site in [
+        warpspec_abi::INCOMPLETE_SITE,
+        warpspec_abi::FORK_SITE,
+        warpspec_abi::TRUNCATED_SITE,
+        warpspec_abi::NO_SITE,
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                ordered(json!({
+                    "phase":"init","ordinal":0,
+                    "fault":{"site":invalid_fault_site,"raised":"module"}
+                }))
+            ),
+            ClaimError::Evidence
+        ));
+    }
+}
+
+#[test]
+fn level_start_initial_and_queue_bounds_and_prefix_deadlock_contradictions() {
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let init_at_2 = json!({"ordinal":2,"state":[10,11]});
+    let kept_init = |init: Value| {
+        json!({
+            "phase":"initial","initial":init,
+            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+        })
+    };
+
+    // LevelStart on Initial admits pre-Init 0/0/0/0/1 and batch-Init N > ordinal + 1
+    let pre_init_level = json!({"provenance":"level_start","progress":{
+        "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    let batch_init_level = json!({"provenance":"level_start","progress":{
+        "generated":5,"initial":5,"distinct":5,"diameter":1,"queue":5,"duration":0
+    }});
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":pre_init_level,"failure":kept_init(init_at_0.clone())}),
+    );
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":batch_init_level,"failure":kept_init(init_at_0.clone())}),
+    );
+    roundtrip(
+        Dfid,
+        json!({"kind":"ordered_failure","counts":pre_init_level,"failure":kept_init(init_at_0.clone())}),
+    );
+
+    // LevelStart on Initial rejects ordinal >= initial in a recorded batch, zero distinct when
+    // kept in a recorded batch, and post-init generated > initial on search-ending Initial
+    let small_batch = json!({"provenance":"level_start","progress":{
+        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":1,"duration":0
+    }});
+    let empty_distinct_batch = json!({"provenance":"level_start","progress":{
+        "generated":5,"initial":5,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    let post_init_level = json!({"provenance":"level_start","progress":{
+        "generated":6,"initial":5,"distinct":5,"diameter":2,"queue":1,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":small_batch,"failure":kept_init(init_at_2)})
+        ),
+        ClaimError::Counts
+    ));
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":empty_distinct_batch,"failure":kept_init(init_at_0.clone())})
+        ),
+        ClaimError::Counts
+    ));
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":post_init_level,"failure":kept_init(init_at_0.clone())})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Continuation rejects Deadlock or Next(reported) on a proper prefix of a reached path
+    let prefix_path = json!({"initial":initial(),"steps":[]});
+    let other_occ = json!({"slot":9,"cursor":[],"copy":0});
+    for tail_failure in [
+        json!({"phase":"deadlock","path":prefix_path}),
+        json!({"phase":"next","path":prefix_path,"occurrence":other_occ,"fault":fault(),"deadlock":"reported"}),
+    ] {
+        assert!(matches!(
+            reject(
+                Continue,
+                json!({"kind":"continuation","counts":exact(),"witnesses":[
+                    {"ordinal":0,"failure":successor()},
+                    {"ordinal":1,"failure":tail_failure}
+                ]})
+            ),
+            ClaimError::Continuation
+        ));
+    }
+
+    // LevelStart on post-init failures requires 1 <= queue <= distinct - steps in Bfs/Continue
+    let zero_queue_level = json!({"provenance":"level_start","progress":{
+        "generated":6,"initial":2,"distinct":4,"diameter":2,"queue":0,"duration":0
+    }});
+    let overfull_queue_level = json!({"provenance":"level_start","progress":{
+        "generated":6,"initial":2,"distinct":4,"diameter":2,"queue":4,"duration":0
+    }});
+    let valid_post_level = json!({"provenance":"level_start","progress":{
+        "generated":6,"initial":2,"distinct":4,"diameter":2,"queue":3,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":zero_queue_level,"failure":{"phase":"deadlock","path":path()}})
+        ),
+        ClaimError::Counts
+    ));
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":overfull_queue_level,"failure":{"phase":"deadlock","path":path()}})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":valid_post_level,"failure":{"phase":"deadlock","path":path()}}),
+    );
+    // Dfid still requires queue == 0 under LevelStart
+    roundtrip(
+        Dfid,
+        json!({"kind":"ordered_failure","counts":zero_queue_level,"failure":{"phase":"deadlock","path":path()}}),
+    );
+
+    // Search-ending Kept Successor under Exact cannot include the un-enqueued failing state in queue
+    let step0_path = json!({"initial":init_at_0,"steps":[]});
+    let kept_succ = json!({
+        "phase":"successor","path":step0_path,
+        "successor":{"occurrence":occurrence(),"state":[12,13]},
+        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+    });
+    let queued_failing_succ = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":1,"duration":0
+    }});
+    let unqueued_failing_succ = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":queued_failing_succ,"failure":kept_succ})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":unqueued_failing_succ,"failure":kept_succ}),
+    );
+}
