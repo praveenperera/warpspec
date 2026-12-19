@@ -20,7 +20,7 @@ exactly one shard and a new test or module joins one automatically. Each shard t
 that libtest ran exactly the tests it was given, so a filter that matched more or fewer
 fails the job, and refuses libtest arguments that could change which tests run (filters,
 `--skip`, `--exact`, `--ignored`). A new suite under tests/ runs in `cli` unless it is added
-to SHARDED, RELEASE_ONLY_SHARDED, or SEPARATE_CLI.
+to SHARDED, RELEASE_ONLY_SHARDED, or CLI_JOBS.
 
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -140,14 +140,23 @@ def test_targets(package, manifest="Cargo.toml"):
 
 
 def validate_groups():
-    """Refuses overlapping suite groups or non-positive shard counts"""
+    """Refuses overlapping suite groups, duplicate CLI_JOBS entries, or non-positive shard counts"""
     sharded_overlap = set(SHARDED) & set(RELEASE_ONLY_SHARDED)
     if sharded_overlap:
         fail("suites in both SHARDED and RELEASE_ONLY_SHARDED: "
              + ", ".join(sorted(sharded_overlap)))
+    seen_cli = set()
+    dup_cli = set()
+    for suites in CLI_JOBS.values():
+        for suite in suites:
+            if suite in seen_cli:
+                dup_cli.add(suite)
+            seen_cli.add(suite)
+    if dup_cli:
+        fail("suites duplicated across CLI_JOBS: " + ", ".join(sorted(dup_cli)))
     separate_overlap = set(ALL_SHARDED) & SEPARATE_CLI
     if separate_overlap:
-        fail("suites in both sharded groups and SEPARATE_CLI: "
+        fail("suites in both sharded groups and CLI_JOBS: "
              + ", ".join(sorted(separate_overlap)))
     for suite, n in SHARDED_PARTS.values():
         if n < 1:
@@ -252,17 +261,20 @@ def shards(names, n, timings=None):
         fail("duplicate test name")
     if not timings or not any(name in timings for name in names):
         return [names[k::n] for k in range(n)]
-    # integer microseconds keep equal loads tied in both CI and release evidence
-    timings = {name: max(1, math.floor(seconds * 1_000_000 + 0.5))
-               for name, seconds in timings.items()}
-    default_weight = statistics.median(timings.values())
-    ordered = sorted(names, key=lambda name: (-timings.get(name, default_weight), name))
+    # doubled integer microseconds keep equal loads and even-length medians exact in Python and Rust
+    micros = {name: max(1, math.floor(seconds * 1_000_000 + 0.5))
+              for name, seconds in timings.items()}
+    values = sorted(micros.values())
+    mid = len(values) // 2
+    default_weight = values[mid] + values[(len(values) - 1) // 2]
+    weights = {name: 2 * w for name, w in micros.items()}
+    ordered = sorted(names, key=lambda name: (-weights.get(name, default_weight), name))
     buckets = [[] for _ in range(n)]
     loads = [0] * n
     for name in ordered:
         idx = min(range(n), key=lambda i: (loads[i], len(buckets[i]), i))
         buckets[idx].append(name)
-        loads[idx] += timings.get(name, default_weight)
+        loads[idx] += weights.get(name, default_weight)
     return [sorted(bucket) for bucket in buckets]
 
 
@@ -458,7 +470,7 @@ def audit_matrix(modules):
     tests = 0
     duration = 0
     for module, recorded in costs.items():
-        size = audit_test_count(module)
+        size = max(audit_test_count(module), len(recorded))
         tests += size
         duration += sum(recorded) + max(0, size - len(recorded)) * fallback
     n = max(1, min(limit, tests, math.ceil(duration / target)))

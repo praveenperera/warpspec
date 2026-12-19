@@ -594,34 +594,41 @@ mod tests {
     #[test]
     fn matches_ci_weighted_shards() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let output = Command::new("python3")
-            .current_dir(root.join("scripts"))
-            .args([
-                "-c",
-                r#"
+        for script in [
+            r#"
 import ci_tests as ci, json
 weights = {f"case::{i:02}": (i % 9 + 1) / 10 for i in range(80)}
 names = sorted([*weights, "untimed::new"])
 print(json.dumps((weights, ci.shards(names, ci.ALL_SHARDED["soundness_audit"], weights))))
 "#,
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let (soundness_audit, expected): (BTreeMap<String, f64>, Vec<Vec<String>>) =
-            serde_json::from_slice(&output.stdout).unwrap();
-        let mut names: Vec<_> = expected.iter().flatten().map(String::as_str).collect();
-        names.sort_unstable();
-        assert_eq!(names.len(), 81);
-        let mut actual = vec![Vec::new(); usize::try_from(AUDIT_SHARDS).unwrap()];
-        for (Shard(k), name) in weighted(&names, Timings { soundness_audit }).unwrap() {
-            actual[usize::try_from(k - 1).unwrap()].push(name);
+            // even count with odd microsecond sum tests .5-microsecond median tie parity
+            r#"
+import ci_tests as ci, json
+weights = {"case::a": 0.000001, "case::b": 0.000002, "case::c": 0.000003, "case::d": 0.000006}
+names = sorted([*weights, "untimed::a", "untimed::b", "untimed::c"])
+print(json.dumps((weights, ci.shards(names, ci.ALL_SHARDED["soundness_audit"], weights))))
+"#,
+        ] {
+            let output = Command::new("python3")
+                .current_dir(root.join("scripts"))
+                .args(["-c", script])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let (soundness_audit, expected): (BTreeMap<String, f64>, Vec<Vec<String>>) =
+                serde_json::from_slice(&output.stdout).unwrap();
+            let mut names: Vec<_> = expected.iter().flatten().map(String::as_str).collect();
+            names.sort_unstable();
+            let mut actual = vec![Vec::new(); usize::try_from(AUDIT_SHARDS).unwrap()];
+            for (Shard(k), name) in weighted(&names, Timings { soundness_audit }).unwrap() {
+                actual[usize::try_from(k - 1).unwrap()].push(name);
+            }
+            assert_eq!(actual, expected);
         }
-        assert_eq!(actual, expected);
     }
     #[test]
     fn matches_ci_sorted_strided_slices() {

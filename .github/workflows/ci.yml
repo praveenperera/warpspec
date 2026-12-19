@@ -8,8 +8,9 @@
 #            the commits the checked-in results were made with; xtask's TLC-backed suites
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out. It
 #            runs as parts side by side (scripts/ci_tests.py): the crates, warpspec's suites
-#            (cache_eviction and widen each run beside cli), xtask, and shards of check.rs
-#            and tlc.rs, with each test in exactly one shard
+#            (cache_eviction+upgrade and widen+cross_product run beside cli), xtask, and
+#            shards of check.rs and tlc.rs, with each test in exactly one shard
+#   audit-plan chooses affected soundness_audit modules and worker count for PRs and merge groups
 #   soundness runs fixed regressions and, for PRs and merge groups, affected modules
 #   ci-required requires all jobs to succeed
 #   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
@@ -295,15 +296,15 @@ jobs:
           workspaces: xtask -> target
           shared-key: test-xtask
           save-if: false
-      - id: plan
+      - if: env.AFFECTED == 'true'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          : > "$RUNNER_TEMP/modules"
-          if [ "$AFFECTED" = true ]; then
-            test -n "$BASE"
-            cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
-          fi
+          test -n "$BASE"
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
+      - id: plan
+        run: |
+          : >> "$RUNNER_TEMP/modules"
           python3 scripts/ci_tests.py audit-matrix "$RUNNER_TEMP/modules" >> "$GITHUB_OUTPUT"
 
   soundness:

@@ -89,7 +89,7 @@ class WindowsShards(unittest.TestCase):
         self.assertIn("--test alias --test cache_doctor -- metal", mac)
         for suite in set(fast + slow + ["tlc"]) - {"alias", "cache_doctor"}:
             source = (ci.ROOT / "tests" / f"{suite}.rs").read_text()
-            self.assertNotRegex(source, r"(?m)^\s*fn \w*metal\w*\s*\(", suite)
+            self.assertNotRegex(source, r"(?m)^\s*(?:fn|mod)\s+\w*metal\w*\b", suite)
         self.assertIn("matrix.part == 'metal' && needs.choose-runner.outputs.macos", mac)
 
     def test_macos_runs_every_eligible_tlc_test_once(self):
@@ -213,6 +213,26 @@ class TimingWeightedShards(unittest.TestCase):
                     ci.audit_matrix(modules)
                 shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
                 self.assertEqual(len(shards), expected)
+
+    def test_macro_module_uses_recorded_test_count_for_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            modules.write_text("exit_codes\n")
+            timings = {f"exit_codes::case_{i}": 10.0 for i in range(12)}
+            timings["other::case"] = 10.0
+            with patch.object(ci, "load_timings", return_value=timings), \
+                    patch.object(ci, "audit_test_count", return_value=1), \
+                    redirect_stdout(io.StringIO()) as out:
+                ci.audit_matrix(modules)
+            shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
+            self.assertEqual(len(shards), 12)
+
+    def test_validate_groups_rejects_duplicate_cli_jobs_suites(self):
+        with patch.object(ci, "CLI_JOBS", {"a": ("widen",), "b": ("widen",)}), \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_err:
+            ci.validate_groups()
+        self.assertEqual(exit_err.exception.code, 2)
+        self.assertIn("duplicated across CLI_JOBS", err.getvalue())
 
     def test_audit_rejects_ignored_tests(self):
         with patch.object(ci.subprocess, "Popen") as process, redirect_stdout(io.StringIO()), \
