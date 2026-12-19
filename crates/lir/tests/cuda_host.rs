@@ -5,12 +5,15 @@
 //! model small enough to search quickly, the MSL host build's exact result
 #![cfg(unix)]
 
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use warpspec_gen::fixtures::{gpu, gpu_probe};
+use fixtures::{gpu, gpu_probe};
 use warpspec_lir::{Dialect, ModelMeta};
 
 fn root() -> PathBuf {
