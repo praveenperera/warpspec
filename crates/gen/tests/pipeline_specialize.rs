@@ -146,60 +146,28 @@ impl Drop for Dir {
     }
 }
 
-/// The bit just past `r`'s leaves placed from bit `at`, each leaf that would span two words
-/// starting the next, in the order analysis places them
-fn place(r: &VarRepr, at: u64) -> u64 {
-    let leaf = |bits: u32| {
-        let bits = u64::from(bits);
-        assert!(bits <= 64, "a leaf fits one word");
-        match bits {
-            0 => at,
-            _ if at % 64 + bits > 64 => at.next_multiple_of(64) + bits,
-            _ => at + bits,
-        }
-    };
-    let repeat = |elem: &VarRepr, n: u32, from: u64| (0..n).fold(from, |end, _| place(elem, end));
-    match r {
-        VarRepr::Bool => leaf(1),
-        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
-            leaf(bits.bits())
-        }
-        VarRepr::Interned => leaf(64),
-        VarRepr::Tuple(xs) => xs.iter().fold(at, |end, x| place(x, end)),
-        VarRepr::Record(fs) => fs.iter().fold(at, |end, (_, x)| place(x, end)),
-        VarRepr::Function { keys, range } => repeat(range, keys.len() as u32, at),
-        // a length or count, then the slots
-        VarRepr::Seq { max_len, elem, .. } => repeat(elem, *max_len, leaf(count_bits(*max_len))),
-        VarRepr::SparseSet { cap, elem } => repeat(elem, *cap, leaf(count_bits(*cap))),
-    }
-}
-
-fn count_bits(max: u32) -> u32 {
-    u32::BITS - max.leading_zeros()
-}
-
 /// Places each variable after the last as analysis does, in a state of at least one word
 fn schema(names: &[String], vars: Vec<(Sort, VarRepr)>) -> StateSchema {
-    let mut at = 0u64;
+    let mut at = Width::ZERO;
     let mut out = Vec::new();
     for (i, ((sort, repr), name)) in vars.into_iter().zip(names).enumerate() {
-        let end = place(&repr, at);
-        out.push(VarLayout {
-            var: VarId::from_index(i),
-            name: name.clone(),
+        let var = VarLayout::placed(
+            VarId::from_index(i),
+            name.clone(),
             sort,
-            bounds: Bounds::None,
+            Bounds::None,
             repr,
-            bit_offset: Width::new(at as u32),
-            bit_width: Width::new((end - at) as u32),
-        });
-        at = end;
+            at,
+        )
+        .expect("fixture layout fits");
+        at = Width::new(var.bit_offset.bits() + var.bit_width.bits());
+        out.push(var);
     }
     StateSchema {
         uses_intern: out.iter().any(|v| v.repr == VarRepr::Interned),
         vars: out,
-        state_words: at.div_ceil(64).max(1),
-        total_bits: Width::new(at as u32),
+        state_words: at.words_u64().max(1),
+        total_bits: at,
     }
 }
 

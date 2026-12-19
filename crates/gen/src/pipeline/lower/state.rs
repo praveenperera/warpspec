@@ -22,7 +22,7 @@ use super::stop::{LR, bug, carry};
 use warpspec_sema::hir::VarId;
 
 use crate::pipeline::schema::Placement;
-use crate::pipeline::types::{DeclineReason, VarLayout, VarRepr};
+use crate::pipeline::types::{DeclineReason, VarLayout, VarRepr, Width};
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
@@ -79,11 +79,18 @@ struct Fields<'a> {
 }
 
 impl Fields<'_> {
-    fn leaf(&mut self) -> LR<Option<Leaf>> {
+    fn leaf(&mut self, expected: Width) -> LR<Option<Leaf>> {
         let Some(pos) = self.placement.get(self.next) else {
             return bug("missing scalar position");
         };
         self.next += 1;
+        if pos.width() != expected {
+            return bug(format!(
+                "scalar position width {} disagrees with expected width {}",
+                pos.width().bits(),
+                expected.bits()
+            ));
+        }
         if pos.width().bits() == 0 {
             return Ok(None);
         }
@@ -93,28 +100,49 @@ impl Fields<'_> {
         }
     }
 
+    fn charge(&mut self) -> LR<()> {
+        self.remaining_slots = self.remaining_slots.checked_sub(1).ok_or_else(|| {
+            limit(
+                self.var,
+                "too many element slots to unroll in a packed state",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn check_budget(&self, count: usize) -> LR<()> {
+        if count > self.remaining_slots {
+            return Err(limit(
+                self.var,
+                "too many element slots to unroll in a packed state",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn elements(&mut self, elem: &VarRepr, count: u32) -> LR<Vec<Field>> {
-        // lowering unrolls each slot, even when a singleton element takes no state bits
-        self.remaining_slots = usize::try_from(count)
-            .ok()
-            .and_then(|n| self.remaining_slots.checked_sub(n))
-            .ok_or_else(|| {
-                limit(
-                    self.var,
-                    "too many element slots to unroll in a packed state",
-                )
-            })?;
+        // fail before iterating when the unrolled container alone exceeds the remaining budget
+        let n = usize::try_from(count).map_err(|_| {
+            limit(
+                self.var,
+                "too many element slots to unroll in a packed state",
+            )
+        })?;
+        self.check_budget(n)?;
         (0..count).map(|_| self.field(elem)).collect()
     }
 
     fn field(&mut self, r: &VarRepr) -> LR<Field> {
+        // lowering unrolls every field node, even when a singleton element takes no state bits
+        self.charge()?;
         Ok(match r {
-            VarRepr::Bool => match self.leaf()? {
+            VarRepr::Bool => match self.leaf(Width::new(1))? {
                 Some(l) => Field::Bool(l),
                 None => return bug("a boolean without a bit"),
             },
             VarRepr::Int { min, bits } => Field::Int {
-                leaf: self.leaf()?,
+                leaf: self.leaf(*bits)?,
                 min: *min,
                 bits: bits.bits(),
             },
@@ -132,7 +160,7 @@ impl Fields<'_> {
                     ));
                 }
                 Field::Enum {
-                    leaf: self.leaf()?,
+                    leaf: self.leaf(*bits)?,
                     values,
                 }
             }
@@ -150,11 +178,12 @@ impl Fields<'_> {
                     ));
                 }
                 Field::BitSet {
-                    leaf: self.leaf()?,
+                    leaf: self.leaf(*bits)?,
                     universe: universe.clone(),
                 }
             }
             VarRepr::Tuple(xs) => {
+                self.check_budget(xs.len())?;
                 Field::Tuple(xs.iter().map(|x| self.field(x)).collect::<LR<_>>()?)
             }
             VarRepr::Record(fs) => {
@@ -165,6 +194,7 @@ impl Fields<'_> {
                         self.var.index()
                     ));
                 }
+                self.check_budget(fs.len())?;
                 Field::Record(
                     fs.iter()
                         .map(|(n, x)| Ok((n.clone(), self.field(x)?)))
@@ -178,19 +208,27 @@ impl Fields<'_> {
                         self.var.index()
                     ));
                 }
+                self.check_budget(keys.len())?;
                 Field::Fun {
                     keys: keys.clone(),
                     range: keys.iter().map(|_| self.field(range)).collect::<LR<_>>()?,
                 }
             }
-            VarRepr::Seq { max_len, elem, .. } => Field::Seq {
-                len: self.leaf()?,
-                elems: self.elements(elem, *max_len)?,
-            },
-            VarRepr::SparseSet { cap, elem } => Field::Sparse {
-                count: self.leaf()?,
-                elems: self.elements(elem, *cap)?,
-            },
+            VarRepr::Seq { max_len, elem, .. } => {
+                let count_width =
+                    Width::try_bits_for_count(u64::from(*max_len) + 1, Some(self.var))?;
+                Field::Seq {
+                    len: self.leaf(count_width)?,
+                    elems: self.elements(elem, *max_len)?,
+                }
+            }
+            VarRepr::SparseSet { cap, elem } => {
+                let count_width = Width::try_bits_for_count(u64::from(*cap) + 1, Some(self.var))?;
+                Field::Sparse {
+                    count: self.leaf(count_width)?,
+                    elems: self.elements(elem, *cap)?,
+                }
+            }
             VarRepr::Interned => {
                 return Err(limit(self.var, "an interned value").into());
             }
@@ -268,7 +306,7 @@ fn unmatched<T>() -> LR<T> {
 impl Field {
     /// The packed form of variable `v` in a state of `words` words
     pub fn of(v: &VarLayout, words: u64) -> LR<Field> {
-        let placement = v.placement()?;
+        let placement = v.placement();
         if !placement.ends_at(v.bit_offset, v.bit_width) {
             return bug(format!(
                 "the placement of {} disagrees with its span",
@@ -278,7 +316,7 @@ impl Field {
         let mut fields = Fields {
             var: v.var,
             words,
-            placement: &placement,
+            placement,
             next: 0,
             // one slot per bit of the largest state the LIR can represent
             remaining_slots: warpspec_abi::MAX_WORDS * 64,
@@ -931,4 +969,67 @@ fn all_fit<'r>(parts: impl IntoIterator<Item = (&'r Field, &'r Rep)>, u: &Univer
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_sema::hir::VarId;
+    use warpspec_value::canon::{NameTable, Tree};
+
+    use super::Field;
+    use crate::pipeline::lower::stop::Stop;
+    use crate::pipeline::schema::placement;
+    use crate::pipeline::types::{Bounds, DeclineReason, Sort, VarLayout, VarRepr, Width};
+
+    fn var_layout(name: &str, repr: VarRepr) -> VarLayout {
+        let placed = placement(&repr, Width::ZERO).expect("placement fits");
+        let bit_width = Width::new(u32::try_from(placed.end()).expect("width fits u32"));
+        VarLayout {
+            var: VarId::from_index(0),
+            name: name.into(),
+            sort: Sort::Int,
+            bounds: Bounds::None,
+            repr,
+            bit_offset: Width::ZERO,
+            bit_width,
+            placement: placed,
+        }
+    }
+
+    #[test]
+    fn nested_zero_bit_functions_decline_within_slot_budget() {
+        let tree = Tree::new(NameTable::new(std::iter::empty()));
+        let keys: Vec<_> = (0..16).map(|i| tree.int(i)).collect();
+        let mut repr = VarRepr::Int {
+            min: 0,
+            bits: Width::ZERO,
+        };
+        for _ in 0..4 {
+            repr = VarRepr::Function {
+                keys: keys.clone(),
+                range: Box::new(repr),
+            };
+        }
+        let layout = var_layout("f", repr);
+        assert!(matches!(
+            Field::of(&layout, 1),
+            Err(Stop::Decline(DeclineReason::LayoutLimit { .. }))
+        ));
+    }
+
+    #[test]
+    fn mutated_leaf_width_is_rejected_against_stored_placement() {
+        let mut layout = var_layout(
+            "x",
+            VarRepr::Int {
+                min: 0,
+                bits: Width::new(4),
+            },
+        );
+        layout.repr = VarRepr::Int {
+            min: 0,
+            bits: Width::new(3),
+        };
+        assert!(matches!(Field::of(&layout, 1), Err(Stop::Bug(_))));
+    }
 }

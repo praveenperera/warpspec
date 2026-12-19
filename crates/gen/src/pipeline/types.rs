@@ -348,7 +348,6 @@ pub struct VarLayout {
     pub repr: VarRepr,
     pub bit_offset: Width,
     pub bit_width: Width,
-    #[cfg(not(feature = "fixtures"))]
     pub(crate) placement: super::schema::Placement,
 }
 

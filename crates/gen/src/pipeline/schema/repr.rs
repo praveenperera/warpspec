@@ -514,6 +514,10 @@ fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> 
 }
 
 /// One scalar position, including zero-bit constants that occupy no storage
+///
+/// A zero-width position consumes no bits and its `word()` may equal the state's
+/// word count when it sits on an exact 64-bit boundary; consumers that index into
+/// state words must skip zero-width positions or map them to word 0
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {
     word: u64,

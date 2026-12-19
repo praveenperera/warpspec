@@ -75,40 +75,62 @@ impl CompiledPackage {
 }
 
 fn decoder(plan: &LayoutPlan) -> Result<Layout, LowerError> {
-    let unsupported = || DeclineReason::UnsupportedFeature {
-        why: "a state without a packed scalar decoder".into(),
+    let unsupported = || {
+        LowerError::from(DeclineReason::UnsupportedFeature {
+            why: "a state without a packed scalar decoder".into(),
+        })
     };
     let vars = plan
         .schema
         .vars
         .iter()
         .map(|v| {
-            let (ty, width) = match v.repr {
+            let (ty, expected) = match v.repr {
                 VarRepr::Bool => (Ty::Bool, 1),
                 VarRepr::Int { min, bits } => (Ty::Int { lo: min }, bits.bits()),
                 _ => return Err(unsupported()),
             };
-            // a field includes any padding before the scalar, never after it
-            let end = v.bit_offset.try_add(v.bit_width, Some(v.var))?.bits();
-            let offset = if width == 0 {
-                0
-            } else {
-                end.checked_sub(width).ok_or_else(unsupported)?
-            };
-            let at = Pos {
-                word: (offset / 64) as usize,
-                off: offset % 64,
-                width,
-            };
-            if at.width > 64 - at.off {
-                return Err(unsupported());
+            let placement = v.placement();
+            if !placement.ends_at(v.bit_offset, v.bit_width) {
+                return Err(LowerError::Internal(format!(
+                    "the placement of {} disagrees with its span",
+                    v.name
+                )));
             }
+            let (Some(pos), 1) = (placement.get(0), placement.len()) else {
+                return Err(LowerError::Internal(format!(
+                    "the scalar {} does not have one placement position",
+                    v.name
+                )));
+            };
+            let width = pos.width().bits();
+            if width != expected {
+                return Err(LowerError::Internal(format!(
+                    "the placement width {width} of {} disagrees with its representation width {expected}",
+                    v.name
+                )));
+            }
+            // zero-width leaves occupy no bits; Layout::new still checks word < state_words
+            let at = if width == 0 {
+                Pos {
+                    word: 0,
+                    off: 0,
+                    width: 0,
+                }
+            } else {
+                let word = usize::try_from(pos.word()).map_err(|_| unsupported())?;
+                Pos {
+                    word,
+                    off: pos.offset(),
+                    width,
+                }
+            };
             Ok(Var {
                 name: v.name.clone(),
                 lay: Lay::Leaf { at, ty },
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, LowerError>>()?;
     Layout::new(
         usize::try_from(plan.schema.state_words).map_err(|_| unsupported())?,
         vars,

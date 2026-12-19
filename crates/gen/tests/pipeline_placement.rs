@@ -204,7 +204,7 @@ fn constant_state_round_trips_through_one_zero_word() {
             let package = compile(&input, CompileOptions::default()).unwrap();
             let schema = &package.plan().schema;
             assert_eq!((schema.total_bits.bits(), schema.state_words), (0, 1));
-            let p = schema.vars[0].placement().unwrap().get(0).unwrap();
+            let p = schema.vars[0].placement().get(0).unwrap();
             assert_eq!((p.word(), p.offset(), p.width().bits()), (0, 0, 0));
             let init = &package.lir().unwrap().module().meta.init;
             assert_eq!(init, &[0]);
@@ -212,6 +212,113 @@ fn constant_state_round_trips_through_one_zero_word() {
                 package.layout().unwrap().decode_var(init, 0),
                 Some(Val::Int(42))
             );
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
+    use warpspec_gen::pipeline::{
+        CompileOptions, CompileRequest, CompileTarget, EffectGrant, compile,
+    };
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let tuple = placement(&VarRepr::Tuple(vec![int(64), int(0)]), Width::ZERO).unwrap();
+    assert_eq!(tuple.end(), 64);
+    assert_eq!(Width::new(64).words_u64(), 1);
+    let zero = tuple.get(1).unwrap();
+    assert_eq!((zero.word(), zero.offset(), zero.width().bits()), (1, 0, 0));
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("BoundaryZero.tla");
+    let cfg = spec.with_extension("cfg");
+    // 31 + 31 + 1 + 1 = 64 bits exact in word 0, followed by a 0-bit constant variable
+    std::fs::write(
+        &spec,
+        "---- MODULE BoundaryZero ----\n\
+         VARIABLES a, b, p, q, c\n\
+         Init == a \\in {0, 2147483647} /\\ b \\in {0, 2147483647} /\\ p \\in BOOLEAN /\\ q \\in BOOLEAN /\\ c = 42\n\
+         Next == UNCHANGED <<a, b, p, q, c>>\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("startup stopped")
+            };
+            let snap = ready.snapshot().unwrap();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Runtime,
+                )))
+                .unwrap();
+            let package = compile(&input, CompileOptions::default()).unwrap();
+            let schema = &package.plan().schema;
+            assert_eq!((schema.total_bits.bits(), schema.state_words), (64, 1));
+            let p = schema.vars[4].placement().get(0).unwrap();
+            assert_eq!((p.word(), p.offset(), p.width().bits()), (1, 0, 0));
+            let decoder = package.layout().unwrap();
+            let init = &package.lir().unwrap().module().meta.init;
+            assert!(!init.is_empty());
+            assert_eq!(decoder.decode_var(&init[..1], 4), Some(Val::Int(42)));
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn stored_placement_detects_mutated_repr_in_lowering() {
+    use warpspec_gen::pipeline::analysis::analyze;
+    use warpspec_gen::pipeline::core_ir::verify_core;
+    use warpspec_gen::pipeline::lower::{LowerError, lower};
+    use warpspec_gen::pipeline::schema::infer_schema;
+    use warpspec_gen::pipeline::specialize::specialize;
+    use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Mutated.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE Mutated ----\nVARIABLE x\nInit == x \\in {0, 1, 2, 3}\nNext == UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("startup stopped")
+            };
+            let snap = ready.snapshot().unwrap();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Runtime,
+                )))
+                .unwrap();
+            let solved = analyze(&input, CompileOptions::default()).unwrap();
+            let layout = infer_schema(solved).unwrap();
+            let core = verify_core(specialize(layout).unwrap())
+                .unwrap()
+                .reshaped(|p| {
+                    // keep bit_offset/bit_width/placement at 2 bits while mutating repr to 1 bit
+                    p.schema.vars[0].repr = VarRepr::Int {
+                        min: 0,
+                        bits: Width::new(1),
+                    };
+                });
+            assert!(matches!(lower(core), Err(LowerError::Internal(_))));
             Ok(())
         },
     )

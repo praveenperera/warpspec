@@ -19,6 +19,8 @@ use warpspec_value::canon::Tree;
 
 pub use self::repr::{OPEN_LEN, Placement, Position, placement};
 use crate::pipeline::analysis::{Cover, Solved};
+#[cfg(feature = "fixtures")]
+use crate::pipeline::types::{Bounds, Sort};
 use crate::pipeline::types::{
     CompileOptions, CompileTarget, DeclineReason, LayoutPlan, StateSchema, VarLayout, VarRepr,
     Width,
@@ -180,28 +182,40 @@ fn layout(
         repr,
         bit_offset,
         bit_width: Width::new(end.bits() - bit_offset.bits()),
-        #[cfg(not(feature = "fixtures"))]
         placement,
     })
 }
 
 impl VarLayout {
     /// Positions for this variable, in representation order
-    pub fn placement(&self) -> Result<std::borrow::Cow<'_, Placement>, DeclineReason> {
-        #[cfg(not(feature = "fixtures"))]
-        {
-            Ok(std::borrow::Cow::Borrowed(&self.placement))
-        }
-        // fixtures construct and mutate raw layouts to exercise broken pass contracts
-        #[cfg(feature = "fixtures")]
-        {
-            repr::place(
-                &self.repr,
-                u64::from(self.bit_offset.bits()),
-                Some(self.var),
-            )
-            .map(std::borrow::Cow::Owned)
-        }
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
+}
+
+#[cfg(feature = "fixtures")]
+impl VarLayout {
+    /// A variable layout placed from `bit_offset`, for pass-isolation tests
+    pub fn placed(
+        var: VarId,
+        name: String,
+        sort: Sort,
+        bounds: Bounds,
+        repr: VarRepr,
+        bit_offset: Width,
+    ) -> Result<Self, DeclineReason> {
+        let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
+        let end = width_of(placement.end(), Some(var))?;
+        Ok(Self {
+            var,
+            name,
+            sort,
+            bounds,
+            repr,
+            bit_offset,
+            bit_width: Width::new(end.bits() - bit_offset.bits()),
+            placement,
+        })
     }
 }
 
