@@ -1,8 +1,12 @@
 //! Admit search evidence. Only the supervisor can turn it into a report.
+use std::fmt;
+use std::marker::PhantomData;
 use std::process::Command;
 
 use color_eyre::eyre::{Result, ensure};
 use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 use warpspec_abi::wire::claim::{ExitClaim, Request};
 use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenStates};
 
@@ -34,14 +38,58 @@ enum SeenWire {
     Unavailable {},
 }
 
+// named by path so the modules resolve the same from the binary and from a test that
+// includes this file by path
+#[path = "runner/runtime.rs"]
+pub mod runtime;
+#[path = "runner/rustc.rs"]
+pub mod rustc;
+
+/// Host evidence decoded by its remote wire definition
+trait Wire<'de>: Sized {
+    fn decode<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error>;
+}
+
+impl<'de> Wire<'de> for Registers {
+    fn decode<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        RegisterWire::deserialize(d)
+    }
+}
+
+impl<'de> Wire<'de> for SeenStates {
+    fn decode<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        SeenWire::deserialize(d)
+    }
+}
+
+/// Accepts only a JSON object: serde reads an internally tagged enum from an array too, a
+/// second spelling of the same evidence that the host never writes
+struct ObjectOnly<T>(PhantomData<T>);
+
+impl<'de, T: Wire<'de>> Visitor<'de> for ObjectOnly<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<T, A::Error> {
+        T::decode(MapAccessDeserializer::new(map))
+    }
+}
+
+fn object<'de, D: Deserializer<'de>, T: Wire<'de>>(d: D) -> std::result::Result<T, D::Error> {
+    d.deserialize_map(ObjectOnly(PhantomData))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
     version: u64,
     claim: String,
-    #[serde(with = "RegisterWire")]
+    #[serde(deserialize_with = "object")]
     registers: Registers,
-    #[serde(with = "SeenWire")]
+    #[serde(deserialize_with = "object")]
     seen_states: SeenStates,
 }
 

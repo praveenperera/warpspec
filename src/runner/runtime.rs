@@ -1,0 +1,192 @@
+//! The runtime sources build.rs embeds, written out under a caller's directory so a runner
+//! builds against them and their pinned Cargo.lock with no repository checkout
+//!
+//! The tree lives at `<base>/runtime/<hash>/`, where the hash covers every embedded path and
+//! its contents. A tree is written beside its final place and renamed into it, so a reader
+//! never sees one half written, and an existing tree is used only when it holds exactly the
+//! embedded files with the embedded contents
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use color_eyre::eyre::{Result, WrapErr, bail, ensure};
+
+// build.rs describes the whole embedded tree, of which a CPU runner reads only part
+#[allow(dead_code)]
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/runtime_files.rs"));
+}
+
+/// Why this build cannot build a runner: its build script found no runtime sources to embed
+pub const NOT_EMBEDDED: &str = "this warpspec was built without the runtime sources, as its build script warned, so it cannot build a runner";
+
+/// The embedded runtime tree written out on disk
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tree {
+    root: PathBuf,
+}
+
+impl Tree {
+    /// The hash naming the embedded sources
+    pub fn hash() -> &'static str {
+        embedded::HASH
+    }
+
+    /// The tree under `base`, written there unless an identical one already is; refuses a
+    /// directory under the tree's name that holds anything else
+    pub fn extract(base: &Path) -> Result<Self> {
+        ensure!(embedded::EMBEDDED, NOT_EMBEDDED);
+        let files = files()?;
+        let parent = std::path::absolute(base)
+            .wrap_err("resolve the runtime directory")?
+            .join("runtime");
+        let root = parent.join(embedded::HASH);
+        if !root.exists() {
+            fs::create_dir_all(&parent).wrap_err_with(|| format!("create {}", parent.display()))?;
+            let staging = parent.join(format!(".{}-{}", embedded::HASH, unique()));
+            let written = write(&staging, &files).and_then(|()| {
+                fs::rename(&staging, &root)
+                    .wrap_err_with(|| format!("move the runtime into {}", root.display()))
+            });
+            if let Err(e) = written {
+                let _ = fs::remove_dir_all(&staging);
+                // another process may have placed the same tree first, which is checked below
+                if !root.exists() {
+                    return Err(e);
+                }
+            }
+        }
+        check(&root, &files)?;
+        Ok(Self { root })
+    }
+
+    /// The directory of the tree's root
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The host driver package, which a runner build starts from
+    pub fn host_dir(&self) -> PathBuf {
+        self.root.join("host")
+    }
+}
+
+/// A runtime file: its relative path, as components, and its contents
+struct File {
+    rel: PathBuf,
+    contents: &'static str,
+}
+
+/// The embedded files a CPU runner builds from: all of them but the cuda-oxide kernel crate,
+/// each path parsed into plain relative components
+fn files() -> Result<Vec<File>> {
+    embedded::FILES
+        .iter()
+        .filter(|(rel, _)| !rel.starts_with("kernels/"))
+        .map(|&(rel, contents)| {
+            let path = Path::new(rel);
+            ensure!(
+                !rel.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_))),
+                "embedded runtime path {rel:?} is not a plain relative path"
+            );
+            Ok(File {
+                rel: path.to_path_buf(),
+                contents,
+            })
+        })
+        .collect()
+}
+
+/// A name no other writer of a staging directory uses at the same time
+fn unique() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+fn write(dir: &Path, files: &[File]) -> Result<()> {
+    for file in files {
+        let path = dir.join(&file.rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).wrap_err_with(|| format!("create {}", parent.display()))?;
+        }
+        fs::write(&path, file.contents).wrap_err_with(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Whether `root` holds exactly `files`: no file missing, changed or added, no stray
+/// directory, and no symlink, since a stray file such as a `.cargo/config.toml` would change
+/// what the build does
+fn check(root: &Path, files: &[File]) -> Result<()> {
+    let root_meta =
+        fs::symlink_metadata(root).wrap_err_with(|| format!("stat {}", root.display()))?;
+    ensure!(
+        root_meta.file_type().is_dir(),
+        "the runtime tree {} is not a directory",
+        root.display()
+    );
+    let expected: BTreeSet<&Path> = files.iter().map(|f| f.rel.as_path()).collect();
+    let expected_dirs: BTreeSet<&Path> = files
+        .iter()
+        .flat_map(|f| {
+            f.rel
+                .ancestors()
+                .skip(1)
+                .filter(|dir| !dir.as_os_str().is_empty())
+        })
+        .collect();
+    let mut found = BTreeSet::new();
+    let mut found_dirs = BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).wrap_err_with(|| format!("read {}", dir.display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            let rel = path.strip_prefix(root)?.to_path_buf();
+            if kind.is_dir() {
+                found_dirs.insert(rel);
+                stack.push(path);
+            } else {
+                ensure!(
+                    kind.is_file(),
+                    "the runtime tree {} holds {}, which is not a regular file",
+                    root.display(),
+                    rel.display()
+                );
+                found.insert(rel);
+            }
+        }
+    }
+    if !found
+        .iter()
+        .map(PathBuf::as_path)
+        .eq(expected.iter().copied())
+        || !found_dirs
+            .iter()
+            .map(PathBuf::as_path)
+            .eq(expected_dirs.iter().copied())
+    {
+        bail!(
+            "the runtime tree {} holds other files than this warpspec embeds",
+            root.display()
+        );
+    }
+    for file in files {
+        let path = root.join(&file.rel);
+        let on_disk = fs::read(&path).wrap_err_with(|| format!("read {}", path.display()))?;
+        ensure!(
+            on_disk == file.contents.as_bytes(),
+            "{} differs from the source this warpspec embeds",
+            path.display()
+        );
+    }
+    Ok(())
+}

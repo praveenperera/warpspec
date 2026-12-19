@@ -141,7 +141,7 @@ pub fn emit_rust_with<P: Purpose>(
 }
 
 /// Formats a Rust string literal safely (escaping quotes, backslashes, and control characters).
-fn rust_str_lit(s: &str) -> String {
+pub fn rust_str_lit(s: &str) -> String {
     format!("{s:?}")
 }
 
