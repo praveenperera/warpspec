@@ -200,22 +200,19 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 
 ## `warpspec tlc`
 
-`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints `Progress(...)` on stdout after 3 seconds and then every minute. `WARPSPEC_PROGRESS_INTERVAL=SECS` sets both delays. Under `-tool`, the interpreter uses message 2200 for progress and 1000 for a generator refusal, a search restart or partial counts on SIGTERM.
-
-Progress can appear while startup output is pending. Only the selected run writes `ASSUME` output to stdout or `-userFile`. The announcement that TLC is computing initial states follows that output. With `-continue`, the initial-state total waits for the report so that any initial violations appear first.
-
-Scripts and tools written for `java tlc2.TLC` can run it instead:
+Run a breadth-first check with TLC's command line and exit codes. Give the module name with or without `.tla`. The default configuration is the adjacent `.cfg` file. For a relative `-config` name, warpspec looks in the working directory first and then beside the spec.
 
 ```bash
 warpspec tlc -workers auto -config MC.cfg MySpec.tla
+warpspec tlc -tool -userFile prints.txt MySpec
 warpspec tlc -help
 ```
 
-It always uses TLC's 32-bit integers (`--tlc-ints`). It runs `-coverage`, `-dump`, `-dump dot`, `-dumpTrace json|tla` and `-difftrace`; [architecture.md](architecture.md#exit-codes-and-tlcs-command-line) lists where its output differs from TLC's.
+`-tool` frames messages with TLC's message codes. The final progress message and totals follow the verdict and any trace. `Print` and `PrintT` write outside the frames unless you give `-userFile FILE`. Each `-userFile` creates or truncates its file. Only the last file receives output.
 
-`-postCondition MOD!OP` checks an operator of another module once the check is done, before the cfg's `_POSSIBLE` predicates and `POSTCONDITION`s; under `-dfid` no postcondition is checked, as TLC's depth-first search checks none. `-userFile FILE` sends what `Print` and `PrintT` print to `FILE`, `-view` prints each counterexample state the cfg's `ALIAS` gives no record for as the cfg's `VIEW` of it, stopping at a state whose `VIEW` fails to evaluate with that error, and stopping the check with no counterexample where it cannot print the `VIEW` as TLC does, and `-fp N` and `-seed N` are what `TLCGet("config")` reports, all as TLC does; a spec that reads either without it is refused. `TLCGet("config").traces` is `-simulate num` times `-workers`, as TLC computes it. `-workers` takes TLC's Java int range and `-simulate num` its long range, and any other value stops with TLC's exit 1; as in TLC, a `num` of 0 or less walks one behavior on each worker, and `TLCGet("config").traces` still reports `num` times `-workers`. `-depth` takes a positive Java int: TLC walks only the initial states with `-depth 0` and never ends a behavior with a negative depth, and warpspec refuses both with exit 1.
+The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` and `-seed` to select the fingerprint and seed, and `-maxSetSize` to limit enumerated sets. `-nowarning` suppresses warnings and keeps enumerating alternatives after the last variable is assigned. `-noGenerateSpecTE` and `-noGenerateSpecTEBin` also accept `-noTE` and `-noTEBin`. Use `--sound-symmetry-liveness` to check temporal properties over all states instead of symmetry orbits.
 
-Under `SYMMETRY`, `warpspec tlc` checks temporal `PROPERTIES` over the reduced graph as TLC does, with TLC's warning that this can miss violations. Its one option of its own, `--sound-symmetry-liveness`, checks them over every state as `warpspec check` does.
+Unsupported requests exit with an error instead of running a different check. These include `-continue`, `-dfid`, `-simulate`, `-generate`, periodic checkpoints, recovery, `-metadir`, coverage, dumps, `-difftrace`, `-view`, and command-line `-postCondition`. `-checkpoint 0` disables checkpoints. Liveness checks run at the end. Warpspec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
 
 ## `warpspec sany`
 

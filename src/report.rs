@@ -26,6 +26,7 @@ struct Invocation {
 
 #[derive(Default)]
 pub(crate) struct Output {
+    pub(crate) tlc: Option<crate::tlc::tool::Printer>,
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     path: Option<(Path, Instant)>,
     request: Option<Invocation>,
@@ -64,6 +65,7 @@ impl Output {
         };
         Self {
             decline: None,
+            tlc: None,
             path: None,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
