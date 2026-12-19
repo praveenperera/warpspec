@@ -302,14 +302,15 @@ fn run_with(
                 if let Some(adjust) = extra.adjust {
                     adjust(&mut plan);
                 }
-                let layout =
-                    Layout::from_parts(&input, CompileOptions::default(), analysis(), plan);
-                let core: Result<VerifiedCore, Declined> = specialize(layout)
-                    .map_err(|d| Declined::from(&d))
-                    .and_then(|p| {
-                        verify_core(p)
-                            .map_err(|e| Declined::Internal(format!("Core does not verify: {e:?}")))
-                    });
+                let core: Result<VerifiedCore, Declined> =
+                    Layout::from_parts(&input, CompileOptions::default(), analysis(), plan)
+                        .and_then(specialize)
+                        .map_err(|d| Declined::from(&d))
+                        .and_then(|p| {
+                            verify_core(p).map_err(|e| {
+                                Declined::Internal(format!("Core does not verify: {e:?}"))
+                            })
+                        });
                 let held = || {
                     extra
                         .probe_name

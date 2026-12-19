@@ -3,11 +3,12 @@
 //! canonical startup values, checker options, and startup output, with no host handle,
 //! interner, evaluation cache, or TLC object-model type
 
+use std::collections::HashMap;
 use std::ops::Deref;
 
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
-use crate::hir::Expr;
+use crate::hir::{Expr, ExprId, LetGroup};
 use crate::plan::{CheckPlan, ResolvedProgram};
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
@@ -151,6 +152,8 @@ pub struct CompilerView<'s> {
     pub checks: ActiveChecks<'s>,
     /// Next's actions as startup split them, in TLC's order
     pub actions: Vec<StartupAction<'s>>,
+    /// LET groups indexed by each definition body id, for resolving captured definitions
+    pub let_groups: HashMap<ExprId, &'s LetGroup>,
     /// The evaluated symmetry group, without the identity
     pub permutations: Vec<Permutation>,
     /// The properties checked under symmetry, when both symmetry and liveness are active
@@ -281,8 +284,8 @@ pub enum DeferredBinding {
     Argument,
     /// An operator passed as an argument
     Operator,
-    /// A LET definition
-    Definition,
+    /// A LET definition, identified by its body expression id
+    Definition(ExprId),
 }
 
 /// One slot of a captured scope

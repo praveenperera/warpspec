@@ -92,7 +92,7 @@ pub(super) struct SearchPlan<'a> {
 enum PreparedFrame<'a> {
     Values {
         depth: usize,
-        bindings: &'a [CapturedBinding],
+        bindings: Vec<&'a Result<CanonValue, warpspec_value::canon::AdmissionError>>,
     },
     Definitions(&'a LetGroup),
 }
@@ -228,16 +228,20 @@ fn resolve_deferred<'a>(
             frames.push(PreparedFrame::Definitions(group));
             continue;
         }
+        let mut values = Vec::with_capacity(frame.len());
         for (index, binding) in frame.iter().enumerate() {
-            if let CapturedBinding::Deferred(kind) = binding {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
-                });
+            match binding {
+                CapturedBinding::Value(value) => values.push(value),
+                CapturedBinding::Deferred(kind) => {
+                    return Err(DeclineReason::UnsupportedFeature {
+                        why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
+                    });
+                }
             }
         }
         frames.push(PreparedFrame::Values {
             depth,
-            bindings: frame,
+            bindings: values,
         });
     }
     frames.reverse();
@@ -254,21 +258,13 @@ fn admit_frames<'a>(
             PreparedFrame::Definitions(group) => frames.push(Capture::Definitions(group)),
             PreparedFrame::Values { depth, bindings } => {
                 let mut values = Vec::with_capacity(bindings.len());
-                for (index, binding) in bindings.iter().enumerate() {
+                for (index, binding) in bindings.into_iter().enumerate() {
                     match binding {
-                        CapturedBinding::Value(Ok(value)) => values.push(value),
-                        CapturedBinding::Value(Err(err)) => {
+                        Ok(value) => values.push(value),
+                        Err(err) => {
                             return Err(DeclineReason::StartupAdmission {
                                 slot: format!("{} capture {depth}:{index}", label()),
                                 err: err.clone(),
-                            });
-                        }
-                        CapturedBinding::Deferred(kind) => {
-                            return Err(DeclineReason::UnsupportedFeature {
-                                why: format!(
-                                    "{} capture {depth}:{index} is a deferred {kind:?}",
-                                    label()
-                                ),
                             });
                         }
                     }
@@ -445,7 +441,7 @@ pub fn analyze<'i, 's>(
         .iter()
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
-    effects(input, &op_effects, reached)?;
+    effects(input, &graph, &op_effects, reached)?;
     Ok(Solved {
         input,
         search,
@@ -618,6 +614,7 @@ fn recursive_lets(
 /// Declines effects the target cannot perform
 fn effects(
     input: &CompilerInput<'_>,
+    graph: &CallGraph<'_>,
     op_effects: &[EffectSummary],
     reached: EffectSummary,
 ) -> Result<(), DeclineReason> {
@@ -629,7 +626,7 @@ fn effects(
             .program
             .ops
             .iter()
-            .find(|(id, _)| bad(op_effects[id.index()]))
+            .find(|(id, _)| graph.reachable[id.index()] && bad(op_effects[id.index()]))
             .map(|(id, _)| id)
     };
     if !input.plan.fairness.is_empty() && denied {

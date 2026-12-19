@@ -61,11 +61,11 @@ impl<'i, 's> Layout<'i, 's> {
         opts: CompileOptions,
         analysis: crate::pipeline::types::Analysis,
         plan: LayoutPlan,
-    ) -> Self {
-        Layout {
-            solved: Solved::from_parts(input, opts, analysis),
+    ) -> Result<Self, DeclineReason> {
+        Ok(Layout {
+            solved: Solved::from_parts(input, opts, analysis)?,
             plan,
-        }
+        })
     }
 
     /// The layout with its plan changed by `f`, as a layout pass that broke its contract
