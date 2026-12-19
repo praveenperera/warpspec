@@ -20,6 +20,11 @@
 //! code ([`later_invariant_error_exit`]), and
 //! which TLC skips where its liveness step on that state raises ([`KeepCallStack`]), leaving
 //! the code the error recorded ([`DoNextError::recorded_exit`]).
+//!
+//! The latch and diagnostic replay rules describe TLC compatibility output only.
+//! A compiled exit claim uses the check order, not those overrides. A fatal check
+//! ends the search even under continuation. Parent checks run only after all
+//! successors were processed, and a deadlock stops before temporal evaluation.
 
 use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
@@ -249,6 +254,11 @@ impl OtherSuccessor {
 
 /// A TLC search mode whose check order this module gives
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "wire",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum CheckMode {
     /// A breadth-first search (`ModelChecker`, its workers' `Worker.addElement`)
     Bfs,
@@ -391,16 +401,16 @@ impl CheckMode {
         match self {
             // `ModelChecker$DoInitFunctor.addElement`: `isInModel` (offset 146), `FPSet.put`
             // (173), `addInitState` (254), `isValid` over the invariants (305), then over
-            // `getImpliedInits` (427). `DFIDModelChecker.doInit` takes the same steps
-            // (`isInModel` 97, `FPIntSet.setStatus` 125, `addInitState` 180, invariants 216,
-            // implied inits 303)
-            Self::Bfs | Self::Continue | Self::Dfid => &[
+            // `getImpliedInits` (427)
+            Self::Bfs | Self::Continue => &[
                 Constraint,
                 Seen,
                 TemporalInitAtoms,
                 Invariant,
                 InitialProperty,
             ],
+            // DFID refuses liveness before it can call addInitState
+            Self::Dfid => &[Constraint, Seen, Invariant, InitialProperty],
             // `Simulator.simulate`: `isValid` over the invariants (offset 153), then
             // `isInModel` (251). The simulator neither puts the state in a fingerprint set nor
             // checks the PROPERTY's initial predicates
@@ -441,9 +451,9 @@ impl CheckMode {
         use ParentStep::{Deadlock, TemporalNextAtoms};
         match self {
             // `Worker.run`: the deadlock check (`doNextSetErr`, offset 165), then
-            // `doNextCheckLiveness` (182); `DFIDModelChecker.doNext`: deadlock (EC 2114,
-            // offset 1028), then `addNextState` (1120)
-            Self::Bfs | Self::Continue | Self::Dfid => &[Deadlock, TemporalNextAtoms],
+            // `doNextCheckLiveness` (182)
+            Self::Bfs | Self::Continue => &[Deadlock, TemporalNextAtoms],
+            Self::Dfid => &[Deadlock],
             // `SimulationWorker.simulateRandomTrace`: deadlock (EC 2114, offset 184) when no
             // action gives a successor; the liveness check runs once over the whole behavior
             // (`ILiveCheck.checkTrace`, 285)
@@ -549,6 +559,11 @@ impl CheckMode {
 
 /// What became of a state once its checks ran
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "wire",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum Fate {
     /// The constraints keep it and it is new to the search
     Kept,
@@ -606,6 +621,17 @@ pub trait SuccChecks {
 struct Standing {
     pruned: bool,
     seen: bool,
+}
+
+impl Fate {
+    /// Whether a check with this role runs on a state of this fate
+    pub const fn runs(self, role: StepRole) -> bool {
+        Standing {
+            pruned: matches!(self, Self::Pruned),
+            seen: matches!(self, Self::Seen),
+        }
+        .runs(role)
+    }
 }
 
 impl Standing {
@@ -1294,10 +1320,15 @@ mod tests {
         for mode in [CheckMode::Bfs, CheckMode::Dfid, CheckMode::Continue] {
             let mut s = Script::new();
             assert_eq!(walk_init(mode, &mut s), Ok(Fate::Kept));
-            assert_eq!(
-                s.calls,
-                ["constraint", "seen", "atoms", "invariants", "properties"]
-            );
+            if mode == CheckMode::Dfid {
+                assert_eq!(s.calls, ["constraint", "seen", "invariants", "properties"]);
+                assert_eq!(mode.parent_order(), &[ParentStep::Deadlock]);
+            } else {
+                assert_eq!(
+                    s.calls,
+                    ["constraint", "seen", "atoms", "invariants", "properties"]
+                );
+            }
             assert!(mode.constraint_before_invariants());
 
             // a CONSTRAINT error stops before the invariants (TLC: exit 75)

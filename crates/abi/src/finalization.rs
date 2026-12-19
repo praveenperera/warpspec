@@ -80,6 +80,8 @@ pub struct SearchCounts {
     pub duration: u64,
 }
 
+/// Only model replay can promote a runner snapshot to finalizer input
+///
 /// Where an engine took a stopped search's counts, which it states where it counts them, so
 /// counts taken anywhere but TLC's own stop point never pose as TLC's totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

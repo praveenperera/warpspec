@@ -1,6 +1,12 @@
 //! When TLC recovers a counterexample trace, what that recovery does, and when a run must stop
 //! unresolved, shared by every engine that prints a trace
 //!
+//! The recovery passes and process exits below describe TLC's printer, not transitions
+//! in a compiled exit claim. A claim carries concrete search evidence, not another run
+//! of Next to reconstruct it. A printer can consume random draws or change registers;
+//! neither its errors nor its effects may replace the original failure. If the evidence
+//! cannot establish a trace, verification must stop without a verdict.
+//!
 //! TLC does not print the states its search held. Under a breadth-first search, `-continue`
 //! included, it keeps only fingerprints and a parent pointer for each state, and prints a trace
 //! by recovering its states one by one: the first among Init's states and each later one among
