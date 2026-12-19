@@ -16,16 +16,13 @@ use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Check, Request, Search};
 use warpspec_lir::meta::{ChecksRefusal, ModelMeta, check_model_checks};
 
-#[cfg_attr(
-    test,
-    allow(
-        dead_code,
-        reason = "the mock device harness also includes this module"
-    )
-)]
+// each test crate that includes this boundary drives only its own backend's runner
+#[allow(dead_code, unused_imports)]
 #[path = "device/cuda.rs"]
 pub mod cuda;
-
+#[allow(dead_code, unused_imports)]
+#[path = "device/metal.rs"]
+pub mod metal;
 #[path = "device/result.rs"]
 mod result;
 
@@ -104,6 +101,10 @@ pub enum Mismatch {
     Deadlock { request: bool, model: bool },
     /// Temporal verdicts do not cross this boundary
     Liveness,
+    /// The request was admitted for another backend than the runner's
+    Backend { request: Backend, runner: Backend },
+    /// The runner was handed a model other than the verified one the request admitted
+    Model,
 }
 
 impl fmt::Display for Mismatch {
@@ -119,6 +120,13 @@ impl fmt::Display for Mismatch {
                 "the request checks deadlock {request} and the model {model}"
             ),
             Self::Liveness => f.write_str("the GPU search reports no temporal verdict"),
+            Self::Backend { request, runner } => write!(
+                f,
+                "the request was admitted for {request:?}, not the {runner:?} runner"
+            ),
+            Self::Model => f.write_str(
+                "the runner's model is not the verified GPU artifact the request admitted",
+            ),
         }
     }
 }

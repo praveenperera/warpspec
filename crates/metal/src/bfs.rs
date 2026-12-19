@@ -7,11 +7,11 @@ use eyre::{Result, bail, eyre};
 use serde_json::Value;
 use warpspec_gpu::abi::inv_key;
 use warpspec_gpu::bfs::{
-    BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, SymCommitResult, SymExpandResult,
-    run_plain,
+    BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, PlainOutcome, SymCommitResult,
+    SymExpandResult, run_plain,
 };
-use warpspec_gpu::init_pruned_stop;
-use warpspec_lir::meta::ModelMeta;
+use warpspec_gpu::{SearchError, init_pruned_stop};
+use warpspec_lir::meta::{ChecksRefusal, InitError, ModelMeta};
 
 pub use warpspec_gpu::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
@@ -19,7 +19,7 @@ pub use warpspec_gpu::abi::{
 pub use warpspec_gpu::bfs::BATCH;
 pub use warpspec_gpu::{Progress, Totals};
 
-use crate::runtime::{AllocError, Arg, Batch, Buffer, Gpu, InFlight, Kernel, Library};
+use crate::runtime::{AllocError, ArchiveUse, Arg, Batch, Buffer, Gpu, InFlight, Kernel, Library};
 use crate::{Model, Stop};
 
 /// How to size and run a search
@@ -676,45 +676,95 @@ impl BfsDevice for MetalBfs<'_> {
     }
 }
 
+/// A search as the device boundary settles it: the shared plain outcome, which only
+/// `warpspec_gpu::bfs::PlainOutcome::end` decodes, beside how the run compiled
+#[derive(Debug)]
+pub struct Searched {
+    /// The level-synchronous search's counts and stop, undecoded
+    pub plain: PlainOutcome,
+    /// MSL compile and pipeline creation
+    pub compile_s: f64,
+    /// How the model's binary archive served the search's pipelines
+    pub archive: ArchiveUse,
+    /// The dense key the table was a bitmap of, if it was one
+    pub dense: Option<warpspec_gpu::dense::DenseKey>,
+    /// Threads per threadgroup the kernels ran with
+    pub group: usize,
+}
+
 /// Compiles `model` and searches its state space
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    checks_pruned(model.meta())?;
+    let s = search(model, opts).map_err(|e| match e {
+        // kept downcastable, as every other Metal capacity stop is
+        SearchError::CapacityLimit { kind, message } => {
+            eyre::Report::new(warpspec_gpu::CapacityLimit::new(kind, message))
+        }
+        other => eyre::Report::new(other),
+    })?;
+    let out = s.plain;
+    Ok(Outcome {
+        totals: out.totals,
+        device: out.device,
+        seconds: out.seconds,
+        compile_s: s.compile_s,
+        setup_s: out.setup_s,
+        gpu_s: out.gpu_s,
+        per_level: out.per_level,
+        grows: out.table_grows,
+        slots_log2: out.slots.trailing_zeros(),
+        dense: s.dense,
+        stop: out.stop,
+        opts: Options {
+            group: s.group,
+            ..opts.clone()
+        },
+    })
+}
+
+/// `run`, keeping the shared plain outcome and typing why no outcome came: options the
+/// Metal buffers cannot take, no device, kernels that would not load, or what the search
+/// itself stopped on
+pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
+    warpspec_gpu::checks_pruned(model.meta())?;
     let range = MIN_SLOTS_LOG2..=MAX_SLOTS_LOG2;
     if !range.contains(&opts.slots_log2) || !range.contains(&opts.max_slots_log2) {
-        bail!(
+        return Err(SearchError::Capacity(format!(
             "the Metal visited set needs 2^{MIN_SLOTS_LOG2} to 2^{MAX_SLOTS_LOG2} slots, not 2^{} to 2^{}",
-            opts.slots_log2,
-            opts.max_slots_log2
-        );
+            opts.slots_log2, opts.max_slots_log2
+        )));
     }
     let n_init = model.init_states() as u64;
     if n_init > opts.frontier {
-        return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
-            warpspec_gpu::CapacityKind::FrontierOverflow,
-            "frontier smaller than Init",
-        )));
+        return Err(SearchError::CapacityLimit {
+            kind: warpspec_gpu::CapacityKind::FrontierOverflow,
+            message: "frontier smaller than Init".into(),
+        });
     }
     if opts.frontier > MAX_FRONTIER {
-        bail!(
+        return Err(SearchError::Capacity(format!(
             "the Metal frontier holds at most 2^32 - 1 states, not {}",
             opts.frontier
-        );
+        )));
     }
 
-    let gpu = Gpu::new()?;
+    let gpu = Gpu::new().map_err(|e| SearchError::Device(e.to_string()))?;
+    let load = |e: eyre::Report| SearchError::Load(e.to_string());
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.source(), model.pipeline_cache())?;
-    let seed = gpu.kernel(&lib, "ws_seed")?;
-    let seed_ordered = gpu.kernel(&lib, "ws_seed_ordered")?;
-    let expand = gpu.kernel(&lib, "ws_expand")?;
-    let expand_sym = gpu.kernel(&lib, "ws_expand_sym")?;
-    let sym_commit = gpu.kernel(&lib, "ws_sym_commit")?;
-    let step = gpu.kernel(&lib, "ws_step")?;
-    let zero = gpu.kernel(&lib, "ws_zero")?;
-    let rehash = gpu.kernel(&lib, "ws_rehash")?;
+    let lib = gpu
+        .compile_cached(&model.source(), model.pipeline_cache())
+        .map_err(load)?;
+    let kernel = |name: &str| gpu.kernel(&lib, name).map_err(load);
+    let seed = kernel("ws_seed")?;
+    let seed_ordered = kernel("ws_seed_ordered")?;
+    let expand = kernel("ws_expand")?;
+    let expand_sym = kernel("ws_expand_sym")?;
+    let sym_commit = kernel("ws_sym_commit")?;
+    let step = kernel("ws_step")?;
+    let zero = kernel("ws_zero")?;
+    let rehash = kernel("ws_rehash")?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let group = opts.group.min(expand.max_threads()).min(seed.max_threads());
-    let group_u32 = u32::try_from(group)?;
+    let group_u32 = u32::try_from(group).map_err(|e| SearchError::Load(e.to_string()))?;
 
     // a dense bitmap is a fixed table of 2^k slots, 2^(k+6) bits, which no state the model
     // reaches fills; the table's smallest size may hold more bits than the model's keys
@@ -761,25 +811,43 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         log2_grows: true,
         log_post_level: true,
     };
-    let out = run_plain(&dev, model.meta(), &cfg, t_setup)?;
-
-    Ok(Outcome {
-        totals: out.totals,
-        device: out.device,
-        seconds: out.seconds,
+    let plain = run_plain(&dev, model.meta(), &cfg, t_setup).map_err(search_error);
+    drop(dev);
+    // written back before the outcome returns, so a later run of the same program loads it
+    let archive = lib.finish();
+    Ok(Searched {
+        plain: plain?,
         compile_s,
-        setup_s: out.setup_s,
-        gpu_s: out.gpu_s,
-        per_level: out.per_level,
-        grows: out.table_grows,
-        slots_log2: out.slots.trailing_zeros(),
+        archive,
         dense,
-        stop: out.stop,
-        opts: Options {
-            group,
-            ..opts.clone()
-        },
+        group,
     })
+}
+
+/// What the shared level loop stopped on, typed by the error it raised: a typed capacity
+/// stop, a buffer that did not fit, the model's Init evidence or checks, else the driver
+fn search_error(e: eyre::Report) -> SearchError {
+    let e = match e.downcast::<warpspec_gpu::CapacityLimit>() {
+        Ok(c) => {
+            return SearchError::CapacityLimit {
+                kind: c.kind,
+                message: c.message,
+            };
+        }
+        Err(e) => e,
+    };
+    let e = match e.downcast::<AllocError>() {
+        Ok(a) => return SearchError::Capacity(a.0),
+        Err(e) => e,
+    };
+    let e = match e.downcast::<InitError>() {
+        Ok(i) => return SearchError::Init(i),
+        Err(e) => e,
+    };
+    match e.downcast::<ChecksRefusal>() {
+        Ok(r) => SearchError::Checks(r),
+        Err(e) => SearchError::Stopped(format!("{e:#}")),
+    }
 }
 
 #[cfg(test)]

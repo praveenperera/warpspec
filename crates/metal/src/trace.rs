@@ -4,9 +4,10 @@
 use std::time::Instant;
 
 use eyre::{Result, eyre};
+use warpspec_gpu::SearchError;
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer as SharedTracer};
 use warpspec_trace::twopass::{Emitted, Offsets};
-use warpspec_trace::{Expand, Expansion, States};
+use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 
 pub use warpspec_gpu::trace::MAX_RUN;
 
@@ -188,19 +189,30 @@ impl Tracer {
 
     /// `new`, expanding at most `max_run` states at once
     pub fn with_run(model: &Model, max_run: usize) -> Result<Self> {
-        warpspec_gpu::checks_pruned(model.meta()).map_err(|e| eyre!("{e}"))?;
-        let gpu = Gpu::new()?;
+        Self::open(model, max_run).map_err(eyre::Report::new)
+    }
+
+    /// `with_run`, with why it failed typed as the device boundary settles it: a model whose
+    /// metadata cannot support a verdict, no device, kernels that would not load, or a
+    /// tracer that refused the model's Init evidence
+    pub fn open(model: &Model, max_run: usize) -> Result<Self, SearchError> {
+        warpspec_gpu::checks_pruned(model.meta())?;
+        let gpu = Gpu::new().map_err(|e| SearchError::Device(e.to_string()))?;
+        let load = |e: eyre::Report| SearchError::Load(e.to_string());
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache())?;
+        let lib = gpu
+            .compile_cached(&model.trace_source(), model.pipeline_cache())
+            .map_err(load)?;
         let dev = MetalTraceDev {
-            count: gpu.kernel(&lib, "ws_tr_count")?,
-            emit: gpu.kernel(&lib, "ws_tr_emit")?,
-            eval: gpu.kernel(&lib, "ws_tr_eval")?,
+            count: gpu.kernel(&lib, "ws_tr_count").map_err(load)?,
+            emit: gpu.kernel(&lib, "ws_tr_emit").map_err(load)?,
+            eval: gpu.kernel(&lib, "ws_tr_eval").map_err(load)?,
             gpu,
             gpu_s: 0.0,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, model.meta(), max_run)?,
+            inner: SharedTracer::new(dev, model.meta(), max_run)
+                .map_err(|e| SearchError::Stopped(e.to_string()))?,
             compile_s: t.elapsed().as_secs_f64(),
             gpu_s: 0.0,
         })
@@ -209,6 +221,26 @@ impl Tracer {
 
 impl Expand for Tracer {
     type Error = eyre::Report;
+
+    fn ordered_init(&mut self) -> Result<Option<Vec<Candidate>>> {
+        let r = self.inner.ordered_init();
+        self.gpu_s = self.inner.dev().gpu_s;
+        r
+    }
+
+    fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>> {
+        let r = self.inner.ordered_expand(states);
+        self.gpu_s = self.inner.dev().gpu_s;
+        r
+    }
+
+    fn action_ids(&self) -> &[u32] {
+        self.inner.action_ids()
+    }
+
+    fn check_deadlock(&self) -> bool {
+        self.inner.check_deadlock()
+    }
 
     fn recovery_counts(&self) -> Option<warpspec_trace::search::RecoveryCounts> {
         self.inner.recovery_counts()
