@@ -3,10 +3,12 @@
 //! or property is, even for a SPECIFICATION with no Next, where pruning every initial state
 //! would otherwise leave nothing to report
 
-use serde_json::json as value;
+use serde_json::{Value, json as value};
 
-use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, Run, Tlc, arg, assert_report, check_every_run, write_spec};
+use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::support::{
+    BACKENDS, Run, Tlc, arg, assert_report, check_every_run, check_modes, write_spec,
+};
 
 const SPEC: &str = r"---- MODULE Startup ----
 EXTENDS Integers
@@ -177,5 +179,181 @@ fn a_failing_state_level_substitution_stops_the_check() {
                 v
             }
         };
+    }
+}
+
+/// TLC's answer to a check of a model whose one variable is `x` and that prints nothing, as
+/// [`assert_tlc_or_stop`] compares a run with it
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Answer {
+    /// No error, with these distinct and generated counts
+    Ok(u64, u64),
+    /// The invariant or property `property` violated, exit 12 or 13, by the behavior whose
+    /// states give `x` these values, as TLC prints them
+    Violated {
+        exit: i32,
+        property: &'static str,
+        trace: &'static [&'static str],
+    },
+    /// An error with this exit code, reported with the behavior up to the state it stopped on,
+    /// each state by the value TLC prints for `x`, none for an error found at startup
+    Error {
+        exit: i32,
+        trace: &'static [&'static str],
+    },
+}
+
+/// The values a report's trace gives `x`, as TLC prints them, or `None` with no trace
+fn trace_of(at: &str, v: &Value) -> Option<Vec<String>> {
+    let states = v["trace"].as_array()?;
+    let values = states.iter().map(|s| match s["tla"]["x"].as_str() {
+        Some(x) => x.to_string(),
+        None => panic!("{at}: a state without x: {v}"),
+    });
+    Some(values.collect())
+}
+
+/// Asserts the trace of report `v` gives `x` the values `want`, or that it has none when
+/// `want` is empty
+fn assert_trace(at: &str, v: &Value, want: &[&str]) {
+    let got = trace_of(at, v).unwrap_or_default();
+    assert_eq!(got, want, "{at}: {v}");
+    assert_eq!(v["lasso_trace"], Value::Null, "{at}: {v}");
+}
+
+/// Asserts checking module `M` with `tla` and `cfg` beside `others` gives TLC's `want` on the
+/// default cold check, and on each compiled backend and storage mode either `want` or a stop
+/// (exit 1, `"stopped"`) that carries no part of an answer: no counts, violation, trace,
+/// simulation or print
+pub(crate) fn assert_tlc_or_stop(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    want: Answer,
+) {
+    for backend in BACKENDS {
+        for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
+            let at = format!("{what} on {at}");
+            assert_eq!(v["prints"], value!([]), "{at}: {v}");
+            assert_eq!(v["simulation"], Value::Null, "{at}: {v}");
+            if backend != AUTO_COLD && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["stats"], Value::Null, "{at}: {v}");
+                assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+                assert_eq!(v["lasso_trace"], Value::Null, "{at}: {v}");
+                continue;
+            }
+            match want {
+                Answer::Ok(distinct, generated) => {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                    let (d, g, _) = counts(&v);
+                    assert_eq!((d, g), (distinct, generated), "{at}: {v}");
+                    assert_trace(&at, &v, &[]);
+                }
+                Answer::Violated {
+                    exit,
+                    property,
+                    trace,
+                } => {
+                    assert_eq!(code, Some(exit), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], property, "{at}: {v}");
+                    assert_trace(&at, &v, trace);
+                }
+                Answer::Error { exit, trace } => {
+                    assert_eq!(code, Some(exit), "{at}: {v}");
+                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                    assert_trace(&at, &v, trace);
+                }
+            }
+        }
+    }
+}
+
+/// TLC checks a constant invariant or property once, before Init: a FALSE one stops the check
+/// (exit 151) even when Init would fail, including a property FALSE only once its operators
+/// are expanded, while one whose evaluation fails is left for the states, so an empty Init
+/// passes with none (exit 0) and one initial state stops on it (exit 75)
+#[test]
+fn constant_checks_run_before_init_as_tlc_schedules_them() {
+    let spec = |init: &str, defs: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == {init}\n\
+             Next == x' = x\n{defs}====\n"
+        )
+    };
+    let inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let prop = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+    let false_set = "Inv == {[i \\in {1} |-> 1]} = {}\n";
+    let failing = "Inv == CHOOSE n \\in {} : TRUE\n";
+    let cases = [
+        (
+            "false function set",
+            "x = 0",
+            false_set,
+            inv,
+            Answer::Error {
+                exit: 151,
+                trace: &[],
+            },
+        ),
+        (
+            "false before a failing Init",
+            "x = 1 \\div 0",
+            false_set,
+            inv,
+            Answer::Error {
+                exit: 151,
+                trace: &[],
+            },
+        ),
+        (
+            "true function set",
+            "x = 0",
+            "Inv == {[i \\in {1} |-> 1]} # {}\n",
+            inv,
+            Answer::Ok(1, 2),
+        ),
+        (
+            "expanded property",
+            "x = 0",
+            "Never(v) == FALSE\nProp == Never(x)\n",
+            prop,
+            Answer::Error {
+                exit: 151,
+                trace: &[],
+            },
+        ),
+        (
+            "state property",
+            "x = 0",
+            "Never(v) == FALSE\nProp == x = 0\n",
+            prop,
+            Answer::Ok(1, 2),
+        ),
+        (
+            "failing, no state",
+            "x \\in {}",
+            failing,
+            inv,
+            Answer::Ok(0, 0),
+        ),
+        (
+            "failing, one state",
+            "x = 0",
+            failing,
+            inv,
+            Answer::Error {
+                exit: 75,
+                trace: &["0"],
+            },
+        ),
+    ];
+    for (what, init, defs, cfg, want) in cases {
+        assert_tlc_or_stop(what, &spec(init, defs), cfg, &[], want);
     }
 }

@@ -848,6 +848,7 @@ fn load_inner(
         sources.entry(file.name.to_string()).or_insert(lowered);
     }
 
+    let builtin_apart = keep_builtin_apart(&mut sources, &standard_mods, checked.root(), &cfg)?;
     let clashes = locals::Clashes::of(&sources, checked.root());
     let mut out = Vec::new();
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
@@ -1018,6 +1019,7 @@ fn load_inner(
     loader.substitutions = substitutions;
     loader.substituted_copies = scope.substituted_copies;
     loader.parsed = parsed_modules(&checked);
+    loader.builtin_apart = builtin_apart;
     loader.finish(&cfg, opts, mode, &fresh)
 }
 
@@ -1498,6 +1500,128 @@ fn declaration_defs(modules: &[Module], id: &DeclId) -> Vec<(usize, usize)> {
     held
 }
 
+/// The name a reference to the standard operator `n` takes where the module that wrote it reads
+/// a declaration of `n` other than the root's ([`keep_builtin_apart`]): no TLA+ identifier, so
+/// no cfg entry or spec name meets it, and the resolver computes it as the built-in `n`
+fn builtin_name(n: &str) -> String {
+    format!("{n}{BUILTIN_SUFFIX}")
+}
+
+/// What [`builtin_name`] appends, which no TLA+ identifier holds
+const BUILTIN_SUFFIX: &str = " (built-in)";
+
+/// The standard operator a [`builtin_name`] reads, `None` for any other name
+fn builtin_of(name: &str) -> Option<&str> {
+    name.strip_suffix(BUILTIN_SUFFIX)
+}
+
+/// Points each reference to a standard operator the cfg overrides unscoped (`Nat <- Small`,
+/// `Nat = {0, 1}`) that a module writes against a declaration other than the root's, as a
+/// `LOCAL INSTANCE Naturals` declares its own `Nat`, at the built-in ([`builtin_name`]), and
+/// returns those operators. TLC sets the override on the root's declaration alone, and each
+/// reference reads the declaration of the module that wrote it, wherever an INSTANCE, a LET
+/// INSTANCE, a cfg substitution or a property's expansion copies it. So the references are
+/// pointed in each module's source before anything copies a body, and every copy keeps them.
+/// An operator the cfg also overrides scoped to a module is refused, as such a reference may
+/// stand for that module's declaration
+fn keep_builtin_apart(
+    sources: &mut HashMap<String, Result<Module, String>>,
+    standard: &HashMap<String, (Module, bool)>,
+    root: &str,
+    cfg: &Config,
+) -> L<BTreeSet<String>> {
+    let override_of = |c: &Constant| match c {
+        Constant::Value { name, module, .. }
+        | Constant::Replace { name, module, .. }
+        | Constant::Point { name, module, .. } => (name.name.clone(), module.is_some()),
+    };
+    let unscoped: BTreeSet<String> = (cfg.constants.iter().map(override_of))
+        .filter(|(n, scoped)| !scoped && !is_symbol(n) && is_standard_op(n))
+        .map(|(n, _)| n)
+        .collect();
+    // a name a loaded module declares or defines is that module's, which the one namespace
+    // binds the override to
+    let user = |n: &str| {
+        sources
+            .values()
+            .flatten()
+            .any(|m| m.constants.iter().any(|c| c == n) || m.defs.iter().any(|d| d.name == n))
+    };
+    let pointed: Vec<(String, String)> = {
+        let scopes = Scopes::new(sources, standard, root);
+        let mut pointed = Vec::new();
+        for n in unscoped.iter().filter(|n| !user(n)) {
+            let Some(at_root) = scopes.root_node(n) else {
+                continue;
+            };
+            let mut apart: Vec<String> = (sources.iter())
+                .filter(|(_, m)| m.is_ok())
+                .filter(|(w, _)| {
+                    scopes.node(w, n).is_some_and(|d| {
+                        d != at_root && standard.contains_key(d.at.origin_module())
+                    })
+                })
+                .map(|(w, _)| w.clone())
+                .collect();
+            if apart.is_empty() {
+                continue;
+            }
+            apart.sort();
+            if cfg
+                .constants
+                .iter()
+                .map(override_of)
+                .any(|(m, scoped)| scoped && m == *n)
+            {
+                return Err(unsupported(format!(
+                    "{n}, a standard operator the cfg overrides both unscoped and scoped to a module, which module {} reads through a declaration of its own",
+                    apart[0]
+                )));
+            }
+            pointed.extend(apart.into_iter().map(|w| (w, n.clone())));
+        }
+        pointed
+    };
+    let mut kept = BTreeSet::new();
+    for (w, n) in pointed {
+        let Some(Ok(m)) = sources.get_mut(&w) else {
+            continue;
+        };
+        let to = builtin_name(&n);
+        let point = |a: &Ast| {
+            lower::rename(a, &n, &to).map_err(|why| {
+                unsupported(format!(
+                    "{n}, a standard operator the cfg overrides, which module {w} reads through a declaration of its own: {why}"
+                ))
+            })
+        };
+        for d in &mut m.defs {
+            let body = point(&d.body)?;
+            if body != d.body {
+                *d = Arc::new(Def {
+                    name: d.name.clone(),
+                    params: d.params.clone(),
+                    op_arity: d.op_arity.clone(),
+                    body,
+                    in_recursive: d.in_recursive,
+                    instance: d.instance,
+                    origin: d.origin.clone(),
+                });
+            }
+        }
+        for a in &mut m.assumes {
+            a.expr = point(&a.expr)?;
+        }
+        for inst in &mut m.instances {
+            for (_, e) in &mut inst.subs {
+                *e = point(e)?;
+            }
+        }
+        kept.insert(n);
+    }
+    Ok(kept)
+}
+
 /// What the cfg's module-scoped overrides left for the loader to bind
 #[derive(Default)]
 struct ScopedInstalled {
@@ -1804,6 +1928,10 @@ struct Loader<'a> {
     replaced_defs: HashSet<OpId>,
     /// Names whose cfg `CONSTANT X <- literal/const` replacement was folded into `self.consts`
     replaced_consts: HashSet<String>,
+    /// The standard operators the cfg overrides unscoped that some module reads through a
+    /// declaration of its own, whose references there [`keep_builtin_apart`] pointed at
+    /// [`builtin_name`]
+    builtin_apart: BTreeSet<String>,
     /// Resolved `(origin_module, origin_name)` targets overridden in `cfg.constants`, including
     /// overrides scoped to inheriting modules, so `LET INSTANCE` bindings never bypass them
     cfg_overrides: HashSet<(Option<String>, String)>,
@@ -1882,6 +2010,7 @@ impl<'a> Loader<'a> {
             renamed,
             replaced_defs: HashSet::new(),
             replaced_consts: HashSet::new(),
+            builtin_apart: BTreeSet::new(),
             cfg_overrides,
             parsed: HashMap::new(),
         };
@@ -2199,10 +2328,11 @@ impl<'a> Loader<'a> {
         // come as `v = v`), but not a replacement of one
         for n in self.replace.keys() {
             let declared = self.modules.iter().any(|m| m.constants.contains(n));
-            // TLC points a standard operator, `Seq` or `Nat`, at the replacement everywhere
-            // the spec names it, as each use resolves through `replace` before the built-in
-            // one. An operator symbol may also be one the interpreter reads by its syntax,
-            // and one out of scope is TLC's own error, which tier 0 does not reproduce
+            // TLC points a standard operator, `Seq` or `Nat`, at the replacement wherever a
+            // module reads the root's declaration of it ([`keep_builtin_apart`] keeps the
+            // built-in elsewhere). An operator symbol may also be one the interpreter reads by
+            // its syntax, and one out of scope is TLC's own error, which tier 0 does not
+            // reproduce
             if !declared && !self.index.contains_key(n) && (is_symbol(n) || is_standard_op(n)) {
                 if is_symbol(n) || !self.standard.ops.contains(n) {
                     return Err(unsupported(format!(
@@ -2850,7 +2980,7 @@ impl<'a> Loader<'a> {
         // module's source comes from, and a cfg replacement `Op <- R` calls R, as TLC does.
         // Each is inlined where applied, as TLC calls the method there rather than keep a
         // value at startup, and a copy the cfg substitutes for a constant is not one
-        let natives: HashMap<String, (BuiltinId, Vec<u32>)> = self
+        let mut natives: HashMap<String, (BuiltinId, Vec<u32>)> = self
             .index
             .iter()
             .filter(|(name, _)| !self.replace.contains_key(*name))
@@ -2873,7 +3003,16 @@ impl<'a> Loader<'a> {
                 })
             })
             .collect();
-        let java_natives: HashMap<String, (BuiltinId, Vec<u32>)> = java_index
+        // a reference to a standard operator written against a declaration other than the
+        // root's reads the built-in, past the cfg's unscoped override of it
+        let builtins: Vec<(String, (BuiltinId, Vec<u32>))> = (self.builtin_apart.iter())
+            .filter_map(|n| {
+                let (bi, k) = BuiltinId::named(n)?;
+                Some((builtin_name(n), (bi, vec![0; k])))
+            })
+            .collect();
+        natives.extend(builtins.iter().cloned());
+        let mut java_natives: HashMap<String, (BuiltinId, Vec<u32>)> = java_index
             .iter()
             .filter(|(_, id)| !self.scoped_bodies.contains(id))
             .filter_map(|(name, &id)| {
@@ -2892,6 +3031,7 @@ impl<'a> Loader<'a> {
                 })
             })
             .collect();
+        java_natives.extend(builtins);
         // Lowering a recursive function `f[i \in S] == ...` inlines `f`'s constructor into
         // `f!app` wherever `f` appears as a value (e.g., `Apply0(f)` or `DOMAIN f`). Restore
         // those self-value occurrences to `Ast::Ident(f)` so they go through `f`'s cached
@@ -5098,6 +5238,10 @@ impl<'b> ModuleNames<'b> for &'b Loader<'_> {
     fn global(&self, n: &str) -> Global<'b> {
         if self.vars.contains_key(n) {
             return Global::Variable;
+        }
+        // the built-in a reference written apart from the root's declaration reads
+        if let Some(b) = builtin_of(n) {
+            return JavaOp::named(b).map_or(Global::Opaque(Level::Constant), Global::Java);
         }
         match self.def_named(n) {
             Some((id, d)) => {
