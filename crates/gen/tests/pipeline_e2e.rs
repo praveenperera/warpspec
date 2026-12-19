@@ -57,7 +57,7 @@ fn packed_verdict_and_first_failure() {
         let selected = if backend == "auto" { "jit" } else { backend };
         let pass = run("", "", backend, 0);
         assert_eq!(pass["cpu_backend"], selected);
-        assert_eq!(pass["stats"], json!({"generated":4,"distinct":3,"depth":3}));
+        assert_counts(&pass, 4, 3, 3);
         for (cfg, name, distinct) in [
             ("PROPERTY P", "P", 3),
             ("CONSTRAINT Keep\nINVARIANT Inv", "Inv", 2),
@@ -120,10 +120,7 @@ Next == x' \in Z \cup {1}"#,
                 result["cpu_backend"],
                 if backend == "auto" { "jit" } else { backend }
             );
-            assert_eq!(
-                result["stats"],
-                json!({"generated":generated,"distinct":distinct,"depth":2})
-            );
+            assert_counts(&result, generated, distinct, 2);
         }
     }
 }
@@ -158,7 +155,7 @@ Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
         assert_eq!(out.status.code(), Some(1), "{backend}: {result}");
         assert_eq!(result["result"], "stopped");
         assert_eq!(result["error"]["reason"], "unsupported");
-        assert!(result.get("stats").is_none());
+        assert_eq!(result.get("stats"), Some(&Value::Null));
     }
 }
 
@@ -171,10 +168,11 @@ fn startup_print_is_not_repeated_on_decline() {
             assert_eq!(r["cpu_backend"], "interp");
             assert_eq!(r["stats"]["generated"], 4);
             assert_eq!(r["stats"]["distinct"], 3);
-            assert!(r["decline"].is_string());
+            assert_eq!(r["backend"], "cpu");
+            assert!(r.get("decline").is_none());
         } else {
             assert_eq!(r["error"]["reason"], "unsupported");
-            assert!(r.get("stats").is_none());
+            assert_eq!(r.get("stats"), Some(&Value::Null));
         }
     }
 }
@@ -207,7 +205,8 @@ fn failure_replay_finishes_alias_and_postcondition_once() {
 fn postcondition_cannot_replace_the_first_failure() {
     let post = r#"Bad == TLCGet("distinct") = 99"#;
     let failed = run(post, "POSTCONDITION Bad", "jit", 10);
-    assert_eq!(failed["result"], "error");
+    assert_eq!(failed["result"], "violation");
+    assert_eq!(failed["violation"]["kind"], "postcondition");
     let earlier = run(post, "INVARIANT Inv\nPOSTCONDITION Bad", "jit", 12);
     assert_eq!(earlier["violation"]["property"], "Inv");
     let missing = run("", "POSTCONDITION Missing", "jit", 255);
@@ -260,13 +259,14 @@ fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
 
     let auto = run_backend("auto", 0);
     assert_eq!(auto["cpu_backend"], "interp");
-    assert_eq!(auto["stats"], json!({"generated":4,"distinct":3,"depth":3}));
-    assert!(auto["decline"].is_string());
+    assert_counts(&auto, 4, 3, 3);
+    assert_eq!(auto["backend"], "cpu");
+    assert!(auto.get("decline").is_none());
 
     for backend in ["jit", "rustc"] {
         let forced = run_backend(backend, 1);
         assert_eq!(forced["result"], "stopped");
-        assert_eq!(forced["error"]["reason"], "limit");
+        assert_eq!(forced["error"]["kind"], "capacity");
         let msg = forced["error"]["message"].as_str().unwrap();
         assert!(msg.contains("is too large"), "{backend}: {msg}");
         assert!(!msg.contains("TooLarge {"), "{backend}: {msg}");
@@ -296,7 +296,7 @@ fn initial_invariant_violation_omits_closing_totals() {
         assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["violation"]["property"], "Inv");
-        assert!(r.get("stats").is_none(), "{backend}: {r}");
+        assert_eq!(r.get("stats"), Some(&Value::Null), "{backend}: {r}");
     }
     let out = Command::new(binary())
         .args(["check"])
@@ -492,5 +492,17 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["result"], "stopped", "{backend}: {r}");
+        assert_eq!(r["error"]["kind"], "encoding_overflow");
+        assert_eq!(r["trace"][0]["vars"]["q"], json!([1, 2]));
+        assert_eq!(r["compiled_bfs"]["distinct"], 1);
+        assert_eq!(r["compiled_bfs"]["init"], Value::Null);
+        assert_eq!(r["stats"], Value::Null);
     }
+}
+
+fn assert_counts(report: &Value, generated: u64, distinct: u64, depth: u64) {
+    let stats = &report["stats"];
+    assert_eq!(stats["generated"], generated);
+    assert_eq!(stats["distinct"], distinct);
+    assert_eq!(stats["depth"], depth);
 }

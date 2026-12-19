@@ -952,3 +952,257 @@ fn liveness_assert_and_spec_evaluation_match_the_schema() {
     );
     assert_eq!(spec_eval["error"]["kind"], "spec_evaluation");
 }
+
+#[test]
+fn usage_keeps_the_complete_diagnostic() {
+    let args = ["check", "--json", "--not-a-check-option"];
+    let out = run(&args);
+    let diagnostic = String::from_utf8(out.stderr.clone()).unwrap();
+    let report = validated(&validator(), &args, 1, "stopped", out);
+    assert_closed_stop(&report, 0);
+    assert_eq!(report["error"]["kind"], "usage");
+    assert_eq!(report["error"]["message"], diagnostic);
+    assert_eq!(report["spec"], Value::Null);
+    assert_eq!(report["backend"], Value::Null);
+}
+
+fn probe(definitions: &str, config: &str, cpu: &str, exit: i32, result: &str) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Probe.tla");
+    std::fs::write(
+        &spec,
+        format!(
+            r#"---- MODULE Probe ----
+EXTENDS TLC, Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = (x+1)%3
+Inv == x < 2
+Bad == PrintT(TLCGet("distinct")) /\ TLCGet("distinct") = 99
+Refuse == TLCGet("config").seed >= 0
+Broken == TLCGet("distinct") = CHOOSE n \in {{}} : TRUE
+ASSUME PrintT("start")
+{definitions}
+====
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        format!("INIT Init\nNEXT Next\n{config}\n"),
+    )
+    .unwrap();
+    check(
+        &validator(),
+        &[spec.to_str().unwrap(), "--cpu-backend", cpu],
+        exit,
+        result,
+    )
+}
+
+#[test]
+fn startup_answers_and_refusals_have_no_search_backend() {
+    let settled = probe("ASSUME FALSE", "", "interp", 10, "error");
+    assert_eq!(settled["error"]["kind"], "assumption");
+    let stopped = probe(
+        "F(k) == TLCCache(k + 1, k)\nASSUME F(1) = 2",
+        "",
+        "jit",
+        1,
+        "stopped",
+    );
+    assert_closed_stop(&stopped, 1);
+    assert_eq!(stopped["error"]["reason"], "unsupported");
+    for r in [settled, stopped] {
+        assert_eq!(r["prints"], serde_json::json!(["\"start\""]));
+        for key in ["backend", "cpu_backend", "trace", "stats"] {
+            assert_eq!(r[key], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn first_failure_and_final_checks_are_reported_together() {
+    for (name, held) in [("Bad", "false"), ("Broken", "failed"), ("Missing", "")] {
+        let r = probe(
+            "",
+            &format!("INVARIANT Inv\nPOSTCONDITION {name}"),
+            "interp",
+            12,
+            "violation",
+        );
+        assert_eq!(r["backend"], "cpu");
+        assert_eq!(r["cpu_backend"], "interp");
+        assert_eq!(r["violation"], serde_json::json!({"property":"Inv"}));
+        assert_eq!(r["error"], Value::Null);
+        for key in ["generated", "distinct", "depth"] {
+            assert_eq!(r["stats"][key], 3);
+        }
+        assert_eq!(r["stats"]["queue"], 0);
+        let states: Vec<_> = r["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_u64().unwrap())
+            .collect();
+        assert_eq!(states, [0, 1, 2]);
+        let post = &r["postcondition"];
+        if name == "Missing" {
+            assert_eq!(post["checked"], serde_json::json!([]));
+            assert_eq!(
+                post["error"],
+                "The post condition Missing specified in the configuration file\nis not defined in the specification."
+            );
+        } else {
+            assert_eq!(post["checked"][0]["outcome"], held);
+            assert_eq!(post["checked"][0]["name"], name);
+        }
+        if name == "Bad" {
+            assert_eq!(r["prints"], serde_json::json!(["\"start\"", "3"]));
+            assert_eq!(post["printed"], serde_json::json!(["3"]));
+        } else {
+            assert_eq!(r["prints"], serde_json::json!(["\"start\""]));
+        }
+    }
+    let stop = probe(
+        "",
+        "INVARIANT Inv\nPOSTCONDITION Refuse",
+        "interp",
+        1,
+        "stopped",
+    );
+    assert_eq!(stop["postcondition"]["checked"][0]["outcome"], "refused");
+    assert_eq!(stop["prints"], serde_json::json!(["\"start\""]));
+    assert_eq!(stop["error"]["reason"], "unsupported");
+    for k in [
+        "stats",
+        "trace",
+        "lasso_trace",
+        "simulation",
+        "violation",
+        "tier0",
+    ] {
+        assert_eq!(stop[k], Value::Null);
+    }
+}
+
+#[test]
+fn final_checks_can_fail_a_completed_search() {
+    for name in ["Bad", "Broken", "Missing"] {
+        let (code, result) = if name == "Missing" {
+            (255, "error")
+        } else {
+            (10, "violation")
+        };
+        let r = probe("", &format!("POSTCONDITION {name}"), "interp", code, result);
+        assert_eq!(r["stats"]["generated"], 4);
+        assert_eq!(r["stats"]["distinct"], 3);
+        assert_eq!(r["trace"], Value::Null);
+        if name == "Missing" {
+            assert_eq!(r["error"]["kind"], "spec_evaluation");
+            assert_eq!(r["error"]["message"], r["postcondition"]["error"]);
+        } else {
+            assert_eq!(
+                r["violation"],
+                serde_json::json!({"kind":"postcondition","property":name})
+            );
+        }
+    }
+}
+
+#[test]
+fn overflow_keeps_the_path_and_partial_counts_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Overflow.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Overflow ----
+EXTENDS Sequences, Naturals
+VARIABLE q,x
+Init == q = <<1,2>> /\ x = 0
+Next == q' = q /\ x' = 1
+Keep == x = 0
+Inv == x = 0 \/ Len(Append(q, 3)) = 3
+====
+"#,
+    )
+    .unwrap();
+    let v = validator();
+    for (constraint, distinct) in [("", 2), ("CONSTRAINT Keep", 1)] {
+        std::fs::write(
+            spec.with_extension("cfg"),
+            format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{constraint}\n"),
+        )
+        .unwrap();
+        let r = check(
+            &v,
+            &[spec.to_str().unwrap(), "--cpu-backend", "jit"],
+            1,
+            "stopped",
+        );
+        assert_closed_stop(&r, 0);
+        assert_eq!(r["error"]["kind"], "encoding_overflow");
+        assert_eq!(r["error"]["invariant"], "Inv");
+        assert_eq!(r["cpu_backend"], "jit");
+        assert_eq!(r["compiled_bfs"]["distinct"], distinct);
+        assert_eq!(r["compiled_bfs"]["generated"], 2);
+        assert_eq!(r["compiled_bfs"]["init"], 1);
+        assert_eq!(r["trace"][0]["vars"]["x"], 0);
+        assert_eq!(r["trace"][1]["vars"], serde_json::json!({"x":1,"q":[1,2]}));
+        assert_eq!(r["trace"][1]["pruned"] == true, distinct == 1);
+    }
+}
+
+#[test]
+fn only_a_full_table_keeps_search_prints_on_these_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Prints.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Prints ----
+EXTENDS TLC, Naturals
+VARIABLE x
+ASSUME PrintT("start")
+Init == x = 0
+Next == PrintT(x) /\ x' = (x+1)%3
+Inv == x < 2
+Refuse == TLCGet("config").seed >= 0
+====
+"#,
+    )
+    .unwrap();
+    let cfg = spec.with_extension("cfg");
+    let v = validator();
+    let path = spec.to_str().unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    let full = check(
+        &v,
+        &[path, "--cpu-backend", "interp", "--slots", "2"],
+        1,
+        "stopped",
+    );
+    assert_eq!(full["error"]["kind"], "capacity");
+    assert_eq!(full["prints"], serde_json::json!(["\"start\"", "0", "1"]));
+    std::fs::write(
+        cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Refuse\n",
+    )
+    .unwrap();
+    let refused = check(&v, &[path, "--cpu-backend", "interp"], 1, "stopped");
+    assert_eq!(refused["prints"], serde_json::json!(["\"start\""]));
+    assert_eq!(refused["postcondition"]["checked"][0]["outcome"], "refused");
+    for r in [full, refused] {
+        assert_eq!(r["cpu_backend"], "interp");
+        for key in [
+            "stats",
+            "violation",
+            "trace",
+            "lasso_trace",
+            "simulation",
+            "tier0",
+        ] {
+            assert_eq!(r[key], Value::Null);
+        }
+    }
+}

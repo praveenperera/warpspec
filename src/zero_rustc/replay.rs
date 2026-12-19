@@ -93,7 +93,11 @@ impl Sink for Pruned {
 
 pub enum Outcome {
     Resolved(CompiledOutcome),
-    EncodingOverflow(&'static str),
+    EncodingOverflow {
+        name: String,
+        code: u32,
+        pruned: Option<(warpspec_trace::PrunedEnd, Vec<Val>)>,
+    },
 }
 
 impl Found {
@@ -105,6 +109,7 @@ impl Found {
     ) -> Result<Outcome, Stop> {
         let mismatch = || error("invalid compiled failure path");
         let mut path = Self::decode(&self.path, layout, tree)?;
+        let mut pruned = None;
         if let End::Pruned(expected) = self.end {
             let parent = self.path.last().ok_or_else(mismatch)?;
             let mut sink = Pruned::default();
@@ -124,14 +129,20 @@ impl Found {
             }
             let decoder = Decoder::new(m).map_err(error)?;
             let mut state = vec![];
+            let mut values = vec![];
             for i in 0..layout.var_names().count() {
                 let ops = decoder
                     .successor_var(parent, slot, &cursor, i)
                     .map_err(error)?;
                 let val = decode_visit_ops(&ops).ok_or_else(mismatch)?;
-                state.push(val_to_canon(val, tree)?);
+                state.push(val_to_canon(val.clone(), tree)?);
+                values.push(val);
             }
             path.push(state);
+            pruned = Some((
+                warpspec_trace::PrunedEnd::Successor { slot, it: cursor },
+                values,
+            ));
         }
         Ok(match self.end {
             End::Passed => Outcome::Resolved(CompiledOutcome::Passed),
@@ -159,9 +170,7 @@ impl Found {
                             path,
                         })
                     }
-                    InvFailure::Overflow(_) => {
-                        Outcome::EncodingOverflow("invariant encoding overflow")
-                    }
+                    InvFailure::Overflow(name) => Outcome::EncodingOverflow { name, code, pruned },
                 }
             }
         })

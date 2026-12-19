@@ -158,11 +158,12 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
         Output::Json => true,
         Output::Text { quiet: _ } => false,
     };
+    let mut output = report::Output::new(&r, json);
     let mut startup_prints = vec![];
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            return report::show(Err(reason.stop()), json, r.effects.no_trace, startup_prints);
+            return output.show(Err(reason.stop()), startup_prints);
         }
     };
     r.options.slots = plan.slots;
@@ -176,46 +177,39 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
                 startup_prints = r.prints;
                 Err(reason.stop())
             }
-            (StartupOutcome::Settled(r), Ok(_)) => Ok(report::Answer::settled(r)),
+            (StartupOutcome::Settled(r), Ok(_)) => Ok(report::Completion::Answer(Box::new(
+                report::Answer::settled(r),
+            ))),
             (StartupOutcome::Ready(ready), search) => {
                 startup_prints = ready.startup_prints();
                 let cpu = search.map_err(Refusal::stop)?;
-                execute(ready, cpu, bounded, r.compile)
+                execute(ready, cpu, bounded, r.compile, &mut output)
             }
         },
     );
-    report::show(run, json, r.effects.no_trace, startup_prints)
+    output.show(run, startup_prints)
 }
 
 #[derive(Clone, Copy)]
-enum Engine {
+pub(crate) enum Engine {
     Jit,
     Rustc,
 }
 
-enum Path {
+pub(crate) enum Path {
     Compiled(Engine),
     Interpreter,
     Fallback(String),
 }
 
-impl Path {
-    fn finish(self, result: interp::FinalReport) -> report::Answer {
-        let (name, decline) = match self {
-            Self::Compiled(Engine::Jit) => ("jit", None),
-            Self::Compiled(Engine::Rustc) => ("rustc", None),
-            Self::Interpreter => ("interp", Some("interpreter selected".into())),
-            Self::Fallback(why) => ("interp", Some(why)),
-        };
-        report::Answer::finished(result, name, decline)
-    }
-}
-
-fn interpret(ready: ReadyRun<'_, Recorded>, why: Option<String>) -> Result<report::Answer, Stop> {
+fn interpret(
+    ready: ReadyRun<'_, Recorded>,
+    why: Option<String>,
+    output: &mut report::Output,
+) -> Result<report::Completion, Stop> {
+    output.start(why.map_or(Path::Interpreter, Path::Fallback));
     let (run, exit) = ready.search()?;
-    Ok(why
-        .map_or(Path::Interpreter, Path::Fallback)
-        .finish(run.finish(exit)?))
+    Ok(report::Completion::finished(run.finish(exit)?))
 }
 
 enum Policy {
@@ -228,9 +222,14 @@ impl Policy {
         matches!(self, Self::PreferJit)
     }
 
-    fn decline(&self, ready: ReadyRun<'_, Recorded>, reason: Stop) -> Result<report::Answer, Stop> {
+    fn decline(
+        &self,
+        ready: ReadyRun<'_, Recorded>,
+        reason: Stop,
+        output: &mut report::Output,
+    ) -> Result<report::Completion, Stop> {
         if self.permits_fallback() {
-            return interpret(ready, Some(reason.message().to_owned()));
+            return interpret(ready, Some(reason.message().to_owned()), output);
         }
         Err(reason)
     }
@@ -241,28 +240,33 @@ fn execute(
     cpu: Cpu,
     bounded: bool,
     opts: CompileOptions,
-) -> Result<report::Answer, Stop> {
+    output: &mut report::Output,
+) -> Result<report::Completion, Stop> {
     let policy = match cpu {
-        Cpu::Interp => return interpret(ready, None),
+        Cpu::Interp => return interpret(ready, None, output),
         Cpu::Auto => Policy::PreferJit,
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
-    let fallback = |ready, why| policy.decline(ready, Stop::Unsupported(why));
+    let fallback = |ready, why, output| policy.decline(ready, Stop::Unsupported(why), output);
     if bounded {
-        return fallback(ready, "fixed table capacity or parallel search".into());
+        return fallback(
+            ready,
+            "fixed table capacity or parallel search".into(),
+            output,
+        );
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
             let why = e.to_string();
-            return fallback(ready, why);
+            return fallback(ready, why, output);
         }
     };
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let input = match snap.compiler_input(request) {
         Ok(i) => i,
-        Err(e) => return fallback(ready, e.to_string()),
+        Err(e) => return fallback(ready, e.to_string(), output),
     };
     let package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
@@ -271,7 +275,7 @@ fn execute(
         {
             return Err(Stop::Limit(stop.to_string()));
         }
-        Err(LowerError::Declined(d)) => return fallback(ready, d.to_string()),
+        Err(LowerError::Declined(d)) => return fallback(ready, d.to_string(), output),
         Err(LowerError::Internal(e)) => {
             return Err(Stop::Unsupported(format!("compiler defect: {e}")));
         }
@@ -285,7 +289,7 @@ fn execute(
         || !model.meta.init_pruned.is_empty()
         || model.meta.init_stop.is_some()
     {
-        return fallback(ready, "unsupported initial states or VIEW".into());
+        return fallback(ready, "unsupported initial states or VIEW".into(), output);
     }
     let registers = match ready.prove_unused() {
         Some(proof) => CompiledRegisters::Unused(proof),
@@ -297,7 +301,7 @@ fn execute(
                 .map(|(k, v)| v.map(|v| (k, v)))
                 .collect::<Result<Vec<_>, _>>()
             else {
-                return fallback(ready, "noncanonical startup register".into());
+                return fallback(ready, "noncanonical startup register".into(), output);
             };
             CompiledRegisters::Supplied(entries)
         }
@@ -307,18 +311,25 @@ fn execute(
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
+    output.start(Path::Compiled(engine));
     let found = zero_rustc::run(model, matches!(engine, Engine::Rustc), seen.is_none())?;
     if policy.permits_fallback() && found.end == End::Fault {
-        return fallback(ready, "fault requires interpreter evaluation".into());
+        return fallback(
+            ready,
+            "fault requires interpreter evaluation".into(),
+            output,
+        );
     }
     // after execution, only a verified encoding limit may fall back; damaged or undecodable
     // runner output must stop rather than retry
     let outcome = match found.outcome(model, layout, &input.startup.tree)? {
         zero_rustc::Outcome::Resolved(outcome) => outcome,
-        zero_rustc::Outcome::EncodingOverflow(why) if policy.permits_fallback() => {
-            return fallback(ready, why.into());
+        zero_rustc::Outcome::EncodingOverflow { .. } if policy.permits_fallback() => {
+            return fallback(ready, "invariant encoding overflow".into(), output);
         }
-        zero_rustc::Outcome::EncodingOverflow(why) => return Err(Stop::Unsupported(why.into())),
+        zero_rustc::Outcome::EncodingOverflow { name, code, pruned } => {
+            return report::overflow(found, model, layout, name, code, pruned);
+        }
     };
     let result = {
         let seen_states = match seen {
@@ -353,7 +364,7 @@ fn execute(
         let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
         run.finish(verified)?
     };
-    Ok(Path::Compiled(engine).finish(result))
+    Ok(report::Completion::finished(result))
 }
 
 // the TLC entry point already resolved module paths and JVM properties

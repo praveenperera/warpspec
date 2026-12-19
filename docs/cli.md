@@ -118,6 +118,8 @@ The default backend never runs cargo or rustc. A model the Cranelift JIT cannot 
 
 `--json` prints one object on stdout. It carries a `schema_version`, and [schema/check-v1.json](schema/check-v1.json) is its JSON Schema: every field, its type and when it is null.
 
+`backend` and `cpu_backend` identify the search that ran. Both are null if the check ended before search. `notes` records the requested backend and any fallback reason. A stopped check keeps startup prints but no final totals or verdict. An encoding overflow can include the path and partial counts in `compiled_bfs`. A full table keeps prints up to the stop. If a postcondition caused the stop, `postcondition` describes that check. A false postcondition after an invariant violation does not replace the invariant or its trace.
+
 A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue and rate. CPU reports name the active backend. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports.
 
 The interpreter reports counts during serial and parallel breadth-first searches. Counts include only work the search has accepted. They can stay the same while workers process a batch. If a search restarts after progress appears, the CLI names the new backend and explains the count reset before the next progress report or the final totals. A promotion means the interpreter reached a limit. It can continue while the generator runs. If the generator refuses the model, the next progress report gives the reason.
