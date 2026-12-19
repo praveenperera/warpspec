@@ -225,6 +225,37 @@ fn a_startup_that_fills_tlc_cache_declines_its_snapshot_and_still_runs() {
     }
 }
 
+#[test]
+fn a_stopped_startup_queue_never_reaches_a_compiled_runner() {
+    let text = r#"---- MODULE ExitAssume ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet("exit", TRUE)
+Init == x = 0
+Next == x' = (x + 1) % 4
+Inv == x < 2
+===="#;
+    let Ok(Ran::Finished {
+        compiler, report, ..
+    }) = run(
+        "exit",
+        "ExitAssume",
+        text,
+        "INIT Init NEXT Next INVARIANT Inv",
+        Recorded::default(),
+    )
+    else {
+        panic!("expected the interpreter to finish Init")
+    };
+    assert_eq!(compiler, Err(CompileDecline::QueueStopped));
+    assert_eq!(report.report.verdict, Verdict::Passed);
+    let stats = report.report.stats;
+    assert_eq!(
+        (stats.generated, stats.distinct, stats.depth, stats.queue),
+        (1, 1, 1, 1)
+    );
+}
+
 /// A startup that drew at random froze, but a compiler cannot draw the same values again
 #[test]
 fn a_startup_draw_declines_the_compiler_input() {

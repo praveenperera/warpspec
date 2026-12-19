@@ -744,6 +744,11 @@ impl<'a> Spec<'a> {
                 if !self.function_like(&x, id)? {
                     return Ok(self.bool(false));
                 }
+                // TLC calls toRcd before comparing domains. Canonical sequences lose
+                // whether an empty function came from an interval, which cannot convert
+                if !matches!(sorts::of(&x), Sort::Record(_)) {
+                    return unsupported("record-set membership without a known record form");
+                }
                 let have = self.domain(x.clone(), id)?;
                 let dom_ok = self.eq(have, CoreVal::Static(dom), id)?;
                 self.short(true, dom_ok, |s| {
