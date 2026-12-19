@@ -16,10 +16,6 @@ use warpspec_interp::{Options, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{Dialect, wire};
 
 pub(crate) fn run(mut args: Gen) -> Result<()> {
-    ensure!(
-        !args.seq_cap_room,
-        "--seq-cap-room is unavailable with inferred sequence layouts"
-    );
     let root = cache::root(args.cache_dir)?;
     let options = Options {
         libs: args.libs,
@@ -31,6 +27,8 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         tlc_ints: args.tlc_ints,
         seq_words: args.seq_words,
         set_cap: args.set_cap,
+        seq_cap_room: args.seq_cap_room,
+        ..CompileOptions::default()
     };
     let sources = cache::key::Sources::read(&args.spec, &args.cfg, &options)?;
     let snap = startup(
