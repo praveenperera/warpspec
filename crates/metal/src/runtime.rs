@@ -492,7 +492,11 @@ impl Gpu {
         let f = lib
             .lib
             .newFunctionWithName(&NSString::from_str(name))
-            .ok_or_else(|| eyre!("the MSL library has no kernel {name}"))?;
+            .ok_or_else(|| {
+                eyre::Report::new(CompileError(format!(
+                    "the MSL library has no kernel {name}"
+                )))
+            })?;
         let refused = |e: Retained<objc2_foundation::NSError>| {
             eyre::Report::new(CompileError(format!(
                 "pipeline for {name}: {}",

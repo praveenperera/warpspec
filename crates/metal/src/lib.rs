@@ -196,6 +196,17 @@ impl Model {
         }
     }
 
+    /// The verified GPU artifact this model was sealed from, None for the checked-in golden
+    /// fixture, which no compiler verified and so settles no verdict
+    pub fn sealed(&self) -> Option<&warpspec_lir::RunnableGpu> {
+        match &self.inner {
+            ModelInner::Runnable(gpu) => Some(gpu),
+            ModelInner::GoldenEwd998 { .. } => None,
+            #[cfg(test)]
+            ModelInner::Raw { .. } => None,
+        }
+    }
+
     /// Host tables bound to this sealed model
     pub fn meta(&self) -> &ModelMeta {
         match &self.inner {

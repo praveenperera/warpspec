@@ -788,7 +788,13 @@ mod tests {
     use super::*;
     use crate::{GOLDEN_EWD998, ModelMeta};
 
+    /// The golden EWD998 at three nodes, whose program defines the `EWD_N` its source reads
     fn model() -> Model {
+        Model::golden_ewd998(3).expect("three nodes fit the golden layout")
+    }
+
+    /// Metadata alone, for checks that refuse a model before its program compiles
+    fn raw_model() -> Model {
         Model::raw_for_test(
             ModelMeta {
                 dropped_checks: false,
@@ -830,7 +836,7 @@ mod tests {
 
     #[test]
     fn a_model_that_left_out_a_check_never_reaches_the_compact_search() {
-        let mut m = model();
+        let mut m = raw_model();
         m.meta_mut_for_test().dropped_checks = true;
         let opts = Options {
             buckets: 1000,
