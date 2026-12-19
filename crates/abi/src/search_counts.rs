@@ -327,6 +327,11 @@ impl BreadthFirst {
             change: ExpansionDelta::default(),
         })
     }
+    /// Width of the level containing the last dequeue
+    pub fn width(&self) -> u64 {
+        self.start.width.get()
+    }
+
     /// Credits one parent and advances to a new frontier only after draining this one
     pub fn expand(&mut self, delta: ExpansionDelta) -> Option<WorkerStop> {
         if self.change.enqueued != self.change.inserted

@@ -251,7 +251,7 @@ mod fold {
     /// a fold that succeeded gives. No caller makes one, so no name is refused as a constant
     /// on any other ground:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0603
     /// let _ = warpspec_interp::FinalizerDef::Folded(warpspec_interp::FoldEvidence(()));
     /// ```
     ///
@@ -1110,17 +1110,19 @@ fn finalize_ending(
             })?;
             finalizers.lasso(m, lasso, &states, counts).map_err(stop)
         }
-        Ending::NoTrace if !follow(verdict_end(verdict)) => {
+        Ending::NoTrace { .. } if !follow(verdict_end(verdict)) => {
             Ok(Finalized::nothing(finalizers.not_run()))
         }
-        Ending::NoTrace => match verdict {
+        Ending::NoTrace { initial } => match verdict {
             Verdict::InitError {
                 at: crate::check::InitStep::Incomplete,
                 ..
             } => Ok(Finalized::nothing(Postconditions::OverIncompleteInit)),
             Verdict::Passed => {
-                let post =
-                    fin::Postconditions::after_success(tlc_workers(m), StopCounts::AtStop(counts));
+                let post = fin::Postconditions::after_success(
+                    tlc_workers(m),
+                    StopCounts::AtStop(SearchCounts { initial, ..counts }),
+                );
                 let postconditions = finalizers
                     .postconditions(m, post, Counterexample::Empty)
                     .map_err(stop)?;

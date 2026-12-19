@@ -10,12 +10,12 @@
 //! file or process whatever it evaluates. A [`Live`] exists only inside the run that owns the
 //! host, which lends it for that run's lifetime: nothing outside the crate can make one
 //!
-//! ```compile_fail
+//! ```compile_fail,E0451
 //! // a live authority cannot be made from nothing
 //! let live = warpspec_interp::Live { host: todo!() };
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! // nor copied to a second machine
 //! fn two<'run>(live: warpspec_interp::Live<'run>) -> (warpspec_interp::Live<'run>, warpspec_interp::Live<'run>) {
 //!     (live.clone(), live)

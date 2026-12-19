@@ -1372,7 +1372,10 @@ mod compiled {
                     continue_search: continued,
                     ..Options::default()
                 },
-                Limits::default(),
+                Limits {
+                    max_distinct: Some(1),
+                    ..Limits::default()
+                },
             ),
             |out| {
                 let StartupOutcome::Ready(ready) = out else {
@@ -1386,8 +1389,10 @@ mod compiled {
                     .unwrap();
                 let bound = ready.bind_input(&input).unwrap();
                 let claim = ExitClaim::new(ready.claim_request(&bound)?, make(&input)).unwrap();
-                let registers =
-                    CompiledRegisters::Unused(ready.prove_unused().expect("no register reads"));
+                let registers = ready.prove_unused().map_or_else(
+                    || CompiledRegisters::Supplied(vec![]),
+                    CompiledRegisters::Unused,
+                );
                 let seen = CompiledSeenStates::Unused(ready.prove_unused().expect("no seen reads"));
                 let exit = ready.bind_claim(&bound, claim, registers, seen)?;
                 let (searched, verified) = ready.accept_claim(exit)?;
@@ -1421,6 +1426,220 @@ mod compiled {
                     },
                 }],
             }],
+        }
+    }
+
+    #[test]
+    fn continue_rejects_named_finalizers_and_a_pass_with_violations() {
+        use warpspec_abi::{check_order::Fate, wire::claim::Event};
+        for cfg in [
+            "INIT Init NEXT Next ALIAS Show",
+            "INIT Init NEXT Next POSTCONDITION Post",
+        ] {
+            let result = run(
+                "NoFinalizers",
+                "Init == x = 0\nNext == x' = x\nShow == [a |-> x]\nPost == x = 0",
+                cfg,
+                true,
+                |_| panic!("load should refuse"),
+            );
+            assert!(matches!(result, Err(Stop::Unsupported(_))));
+        }
+        let result = run(
+            "BadContinue",
+            "Init == x = 0\nNext == x' = x\nInv == x = 1",
+            "INIT Init NEXT Next INVARIANT Inv",
+            true,
+            |_| {
+                SearchExit::Continue(ContinueExit::Finished {
+                    violations: vec![Event::Initial {
+                        ordinal: 0,
+                        failure: InitialCheck::Invariant {
+                            which: Check {
+                                index: 0,
+                                name: "Inv".to_owned().try_into().unwrap(),
+                            },
+                            fate: Fate::Kept,
+                            predicate: Predicate::Violated {},
+                        },
+                    }],
+                    counts: FinishedCounts::Recorded(self_loop()),
+                })
+            },
+        );
+        assert!(matches!(result, Err(Stop::Unsupported(_))));
+    }
+
+    fn expansion(parent: u64, states: Vec<Candidate>) -> Expansion {
+        Expansion {
+            parent,
+            visit: Visit::Dequeue,
+            emissions: states
+                .into_iter()
+                .enumerate()
+                .map(|(i, candidate)| Emission {
+                    occurrence: Occurrence {
+                        slot: 0,
+                        cursor: if i == 0 { vec![] } else { vec![i as u64] },
+                        copy: 0,
+                    },
+                    candidate,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn replay_visits_only_the_discovery_chain_and_keeps_the_pending_queue() {
+        use warpspec_abi::{
+            check_order::Fate,
+            wire::claim::{ExpansionExit, ExpansionFault, SuccessorCheck},
+        };
+        for wrong_cursor in [true, false] {
+            let r = run(
+                "Branch",
+                r#"Init == x = 0
+Next == x' \in (CASE x = 0 -> {1,2} [] x = 1 -> {3} [] OTHER -> {4})
+Inv == x < 4
+Show == [n |-> x]
+Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("diameter")>>)"#,
+                "INIT Init NEXT Next INVARIANT Inv ALIAS Show POSTCONDITION Post",
+                false,
+                |_| {
+                    let mut history = History {
+                        roots: vec![root(0)],
+                        rows: vec![
+                            expansion(0, vec![root(1), root(2)]),
+                            expansion(1, vec![root(3)]),
+                            expansion(2, vec![root(4)]),
+                        ],
+                    };
+                    if wrong_cursor {
+                        history.rows[0].emissions[1].occurrence.cursor = vec![2];
+                    }
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+                        history,
+                        failure: ExpansionFault::Check(SuccessorCheck::Invariant {
+                            which: Check {
+                                index: 0,
+                                name: "Inv".to_owned().try_into().unwrap(),
+                            },
+                            fate: Fate::Kept,
+                            predicate: Predicate::Violated {},
+                        }),
+                    }))
+                },
+            );
+            if wrong_cursor {
+                assert!(matches!(r, Err(Stop::Unsupported(_))));
+                continue;
+            }
+            let r = r.unwrap();
+            assert_eq!(
+                r.report.verdict,
+                Verdict::Violated {
+                    invariant: "Inv".into()
+                }
+            );
+            assert_eq!(rows(&r), ["n = 0", "n = 2", "n = 4"]);
+            assert_eq!(prints(&r), ["<<5, 1, 5, 3>>"]);
+            let stats = r.report.stats;
+            assert_eq!(
+                (
+                    stats.generated,
+                    stats.distinct,
+                    stats.depth,
+                    stats.queue,
+                    stats.widest_level
+                ),
+                (5, 5, 3, 1, 2)
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_lasso_closes_under_a_one_state_search_limit() {
+        use warpspec_abi::wire::claim::FatalEvent;
+        for (continued, bad) in [(false, true), (false, false), (true, false)] {
+            let r = run(
+                "RealCycle",
+                "Init == x = 0\nNext == x' = 1-x\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <> (x = 2)",
+                "SPECIFICATION Spec PROPERTY Live",
+                continued,
+                |input| {
+                    let check = &input.temporal.as_ref().unwrap().schedule.checks[0];
+                    let q = check
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .position(|(i, n)| n.init && n.succ.contains(&i))
+                        .unwrap();
+                    let mut history = History {
+                        roots: vec![root(0)],
+                        rows: vec![
+                            expansion(0, vec![root(1)]),
+                            expansion(
+                                1,
+                                vec![Candidate {
+                                    state: vec![0],
+                                    admission: Admission::Seen { discovery: 0 },
+                                }],
+                            ),
+                        ],
+                    };
+                    if bad {
+                        history.rows[1].emissions[0].occurrence.slot = 1;
+                    }
+                    let nodes = history
+                        .rows
+                        .iter()
+                        .map(|row| Node {
+                            state: vec![row.parent],
+                            tableau: u32::try_from(q).unwrap(),
+                            edge: Edge::Real {
+                                occurrence: row.emissions[0].occurrence.clone(),
+                            },
+                        })
+                        .collect();
+                    let exit = LassoExit {
+                        history,
+                        status: TemporalStatus::Complete,
+                        lasso: Lasso {
+                            property: Check {
+                                index: 0,
+                                name: "Live".to_owned().try_into().unwrap(),
+                            },
+                            initial: 0,
+                            nodes,
+                            close_to: 0,
+                            acceptance: if check.accept.is_empty() {
+                                Acceptance::Unconditional {}
+                            } else {
+                                Acceptance::Sets {
+                                    witnesses: vec![0; check.accept.len()],
+                                }
+                            },
+                        },
+                    };
+                    if continued {
+                        SearchExit::Continue(ContinueExit::Interrupted {
+                            earlier: vec![],
+                            terminal: Box::new(FatalEvent::Lasso(exit)),
+                        })
+                    } else {
+                        SearchExit::Bfs(BfsExit::Lasso(exit))
+                    }
+                },
+            );
+            if bad {
+                assert!(matches!(r, Err(Stop::Unsupported(_))));
+                continue;
+            }
+            let report = r.unwrap().report;
+            assert!(
+                matches!(report.verdict,Verdict::LivenessViolated{property,lasso} if property=="Live" && lasso.cycle==2 && lasso.stem==0 && lasso.json["back_to"]["state"]==1)
+            );
+            assert_eq!((report.stats.generated, report.stats.distinct), (3, 2));
         }
     }
 

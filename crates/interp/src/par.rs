@@ -108,7 +108,7 @@ fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
     }
 }
 
-fn search_uses_impure(prog: &Program) -> bool {
+pub(crate) fn search_uses_impure(prog: &Program) -> bool {
     search_reaches(prog, &|e: &Expr| is_impure_expr(prog, e))
 }
 

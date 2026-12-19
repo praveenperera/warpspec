@@ -314,7 +314,7 @@ fn compiler_input_exposes_canonical_startup_constants_and_registers() {
     assert_eq!(res.report.verdict, Verdict::Passed);
 }
 
-/// Only counts and registers reproduced by the started machine may reach a postcondition
+/// The finalizer reads the supplied totals without recounting a compiled search
 #[test]
 fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
     use warpspec_abi::{
@@ -336,34 +336,78 @@ EXTENDS Naturals, TLC
 VARIABLE x
 ASSUME TLCSet(1, 42)
 Init == x = 0
-Next == x' = x
-Post == TLCGet(1) = 42 /\ TLCGet("distinct") = 1
+Next == x' = (x+1) % 10000
+Post == TLCGet(1) = 42 /\ TLCGet("distinct") = 10000 /\ TLCGet("stats").generated = 10001 /\ TLCGet("diameter") = 10000
 ===="#,
     )
     .unwrap();
     std::fs::write(&cfg, "INIT Init NEXT Next POSTCONDITION Post").unwrap();
-    for generated in [2, 11, i32::MAX as u64 + 1] {
-        let res = startup(
-            &spec,
-            &cfg,
-            RunConfig::recorded(Options::default(), Limits::default()),
-            |outcome| {
-                let StartupOutcome::Ready(ready) = outcome else {
-                    panic!("expected ready run")
+    let limited = || {
+        RunConfig::recorded(
+            Options::default(),
+            Limits {
+                max_distinct: Some(1),
+                ..Limits::default()
+            },
+        )
+    };
+    let control = startup(&spec, &cfg, limited(), |out| {
+        let StartupOutcome::Ready(run) = out else {
+            panic!("expected search")
+        };
+        run.search().map(|_| ())
+    });
+    assert!(matches!(control, Err(Stop::Limit(_))));
+    for bridge in [false, true] {
+        let res = startup(&spec, &cfg, limited(), |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected ready run")
+            };
+            let snap = ready.snapshot().unwrap().clone();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Runtime,
+                )))
+                .unwrap();
+            let bound = ready.bind_input(&input).unwrap();
+            assert!(ready.prove_unused::<warpspec_interp::Registers>().is_none());
+            let registers = CompiledRegisters::Supplied(vec![(
+                StartupRegister::Index(1),
+                input.startup.tree.int(42),
+            )]);
+            let seen_states = CompiledSeenStates::Unused(ready.prove_unused().unwrap());
+            let (searched, verified) = if bridge {
+                use warpspec_interp::{
+                    CompiledCounts, CompiledOutcome, CompiledSearchExit, InitCount, Stats,
                 };
-                let snap = ready.snapshot().unwrap().clone();
-                let input = snap
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Runtime,
-                    )))
-                    .unwrap();
-                let bound = ready.bind_input(&input).unwrap();
-                assert!(ready.prove_unused::<warpspec_interp::Registers>().is_none());
+                ready.accept_compiled_exit(
+                    &bound,
+                    CompiledSearchExit {
+                        counts: CompiledCounts::AtStop(Stats {
+                            init: Some(InitCount {
+                                generated: 1,
+                                distinct: 1,
+                            }),
+                            generated: 10001,
+                            distinct: 10000,
+                            depth: 10000,
+                            widest_level: 1,
+                            ..Stats::default()
+                        }),
+                        diameter: Some(10000),
+                        outcome: CompiledOutcome::Passed,
+                        search_prints: vec![],
+                        registers,
+                        seen_states,
+                        under_symmetry: None,
+                    },
+                )?
+            } else {
                 let counts = WorkerStop {
                     initial: 1,
-                    generated,
-                    distinct: 1,
-                    diameter: 1,
+                    generated: 10001,
+                    distinct: 10000,
+                    diameter: 10000,
                     queue: 0,
                 };
                 let claim = ExitClaim::new(
@@ -371,28 +415,20 @@ Post == TLCGet(1) = 42 /\ TLCGet("distinct") = 1
                     SearchExit::Bfs(BfsExit::Finished(counts)),
                 )
                 .unwrap();
-                let exit = ready.bind_claim(
-                    &bound,
-                    claim,
-                    CompiledRegisters::Supplied(vec![(
-                        StartupRegister::Index(1),
-                        input.startup.tree.int(42),
-                    )]),
-                    CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
-                )?;
-                let (searched, verified) = ready.accept_claim(exit)?;
-                searched.finish(verified)
-            },
-        );
-        if generated != 2 {
-            assert!(matches!(res, Err(Stop::Unsupported(_))));
-            continue;
-        }
+                let exit = ready.bind_claim(&bound, claim, registers, seen_states)?;
+                ready.accept_claim(exit)?
+            };
+            searched.finish(verified)
+        });
         let res = res.unwrap();
         assert_eq!(res.report.verdict, Verdict::Passed);
         assert_eq!(
-            (res.report.stats.generated, res.report.stats.distinct),
-            (2, 1)
+            (
+                res.report.stats.generated,
+                res.report.stats.distinct,
+                res.report.stats.depth
+            ),
+            (10001, 10000, 10000)
         );
         let Postconditions::Ran { outcomes } = res.finalized.postconditions else {
             panic!("expected postcondition")
@@ -899,17 +935,119 @@ Bounded == \A k \in {{1}} : [](x <= k)"#
 }
 
 #[test]
-fn dispatcher_pass_requires_the_real_self_loop_counts() {
+fn exact_runtime_witness_bypasses_the_limit_but_a_recount_obeys_it() {
+    use warpspec_interp::{
+        CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledReplayKind, CompiledSearchExit,
+        CompiledSeenStates, InitCount, Stats,
+    };
+    let dir = Dir(std::env::temp_dir().join(format!("runtime-claim-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let spec = dir.0.join("Runtime.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(&spec,"---- MODULE Runtime ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME PrintT(17)\nInit == x = 0\nNext == x' = x+1\nInv == Assert(x < 2, \"bad\")\n====").unwrap();
+    std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv").unwrap();
+    for case in ["exact", "wrong", "limited", "level", "recount"] {
+        let result = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(
+                Options::default(),
+                Limits {
+                    max_distinct: (!matches!(case, "level" | "recount")).then_some(1),
+                    ..Limits::default()
+                },
+            ),
+            |out| {
+                let StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search")
+                };
+                let snapshot = ready.snapshot().unwrap().clone();
+                let input = snapshot
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let bound = ready.bind_input(&input).unwrap();
+                let counts = match case {
+                    "level" => CompiledCounts::LevelStart(Stats::default()),
+                    "recount" | "limited" => CompiledCounts::NotCounted,
+                    _ => CompiledCounts::AtStop(Stats {
+                        generated: 3,
+                        distinct: 3,
+                        depth: 3,
+                        widest_level: 1,
+                        init: Some(InitCount {
+                            generated: 1,
+                            distinct: 1,
+                        }),
+                        ..Stats::default()
+                    }),
+                };
+                let exit = CompiledSearchExit {
+                    counts,
+                    diameter: Some(3),
+                    outcome: CompiledOutcome::RuntimeReplay {
+                        kind: CompiledReplayKind::InvariantError {
+                            name: if case == "wrong" { "Other" } else { "Inv" }.into(),
+                        },
+                        path: (0..3).map(|x| vec![input.startup.tree.int(x)]).collect(),
+                    },
+                    search_prints: vec![],
+                    registers: CompiledRegisters::Supplied(vec![]),
+                    seen_states: CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    under_symmetry: None,
+                };
+                let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
+                run.finish(verified)
+            },
+        );
+        match case {
+            "limited" => assert!(matches!(result, Err(Stop::Limit(_)))),
+            "wrong" => assert!(
+                matches!(result,Err(Stop::UnsupportedAfterStartup{startup,..}) if startup==[["17"]])
+            ),
+            _ => {
+                let report = result.unwrap().report;
+                assert!(
+                    matches!(report.verdict,Verdict::InvariantError{invariant,..} if invariant=="Inv")
+                );
+                assert_eq!(report.prints, [["17"]]);
+                assert_eq!(
+                    (
+                        report.stats.generated,
+                        report.stats.distinct,
+                        report.stats.depth
+                    ),
+                    (3, 3, 3)
+                );
+                assert_eq!(report.trace.unwrap().json["trace"][2]["vars"]["x"], 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn dispatcher_pass_requires_consistent_counts_and_complete_seen_states() {
     use warpspec_interp::{
         CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledSearchExit, CompiledSeenStates,
         InitCount, Stats,
     };
-    for (distinct, generated, depth) in [
-        (7, 11, 2),
-        (2147483647, 2147483648, 1),
-        (1, 3, 1),
-        (1, 2, 1),
+    for change in [
+        "depth",
+        "width",
+        "generated",
+        "absent",
+        "duplicate",
+        "cardinality",
+        "foreign",
+        "queue",
+        "diameter",
+        "init",
+        "valid",
     ] {
+        let distinct = 1;
+        let generated = if change == "generated" { 1 } else { 2 };
+        let depth = if change == "depth" { 2 } else { 1 };
         let result = with_ready(
             "dispatcher_counts",
             "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nPost == TLCGet(\"distinct\") = 1",
@@ -922,24 +1060,40 @@ fn dispatcher_pass_requires_the_real_self_loop_counts() {
                     )))
                     .unwrap();
                 let bound = ready.bind_input(&input).unwrap();
+                let other = snapshot
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Runtime,
+                    )))
+                    .unwrap();
+                let row = vec![input.startup.tree.int(0)];
+                let seen_states = match change {
+                    "absent" => CompiledSeenStates::Replay,
+                    "duplicate" => CompiledSeenStates::Supplied(vec![row.clone(), row]),
+                    "cardinality" => CompiledSeenStates::Supplied(vec![]),
+                    "width" => CompiledSeenStates::Supplied(vec![vec![]]),
+                    "foreign" => {
+                        CompiledSeenStates::Supplied(vec![vec![other.startup.tree.int(0)]])
+                    }
+                    _ => CompiledSeenStates::Supplied(vec![row]),
+                };
                 let exit = CompiledSearchExit {
                     counts: CompiledCounts::AtStop(Stats {
                         generated,
                         distinct,
                         depth,
-                        queue: 0,
+                        queue: u64::from(change == "queue"),
                         widest_level: 1,
                         seconds: 0.0,
-                        init: Some(InitCount {
+                        init: (change != "init").then_some(InitCount {
                             generated: 1,
                             distinct: 1,
                         }),
                     }),
-                    diameter: Some(depth),
+                    diameter: (change != "diameter").then_some(depth),
                     outcome: CompiledOutcome::Passed,
                     search_prints: vec![],
                     registers: CompiledRegisters::Supplied(vec![]),
-                    seen_states: CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    seen_states,
                     under_symmetry: None,
                 };
                 Ok(ready
@@ -947,7 +1101,7 @@ fn dispatcher_pass_requires_the_real_self_loop_counts() {
                     .and_then(|(run, verified)| run.finish(verified)))
             },
         );
-        if generated == 2 {
+        if change == "valid" {
             let r = result.unwrap();
             assert_eq!(r.report.verdict, Verdict::Passed);
             assert_eq!((r.report.stats.generated, r.report.stats.distinct), (2, 1));
@@ -959,7 +1113,7 @@ fn dispatcher_pass_requires_the_real_self_loop_counts() {
         } else {
             assert!(
                 matches!(result, Err(Stop::Unsupported(_))),
-                "{distinct}/{generated}: {result:?}"
+                "{change}: {result:?}"
             );
         }
     }

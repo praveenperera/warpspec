@@ -23,30 +23,27 @@
 //!
 //! The exit of another run is rejected at compile time, since the two brands never unify:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use warpspec_interp::{FinalReport, RunGrant, SearchedRun, Stop, VerifiedSearchExit};
 //!
-//! fn mix<'a, 'b, C: RunGrant>(
-//!     run: SearchedRun<'a, C>,
-//!     exit: VerifiedSearchExit<'b>,
-//! ) -> Result<FinalReport, Stop> {
-//!     run.finish(exit)
+//! fn mix<C: RunGrant>(run: SearchedRun<'_, C>) {
+//!     let _ = |exit: VerifiedSearchExit<'_>| run.finish(exit);
 //! }
 //! ```
 //!
 //! A projection bound to one run cannot be read with another run's identity:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use warpspec_interp::{BoundInput, RunIdentity};
-//! fn mix<'a, 'b>(bound: BoundInput<'a, '_>, other: &RunIdentity<'b>) {
-//!     let _ = bound.input(other);
+//! fn mix(bound: BoundInput<'_, '_>) {
+//!     let _ = |other: &RunIdentity<'_>| bound.input(other);
 //! }
 //! ```
 //!
 //! A phase's operation does not exist out of that phase: a searched machine has no second
 //! search
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! use warpspec_interp::{RunGrant, SearchedRun};
 //!
 //! fn again<'r, C: RunGrant>(run: SearchedRun<'r, C>) {
@@ -56,14 +53,14 @@
 //!
 //! Live authority is lent by a run, never made by a caller:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0451
 //! let _ = warpspec_interp::Live { host: todo!() };
 //! ```
 //!
 //! A proof answers only the lookup it was made for: a proof that the finalizers never read the
 //! seen states is no proof about the registers
 //!
-//! ```compile_fail
+//! ```compile_fail,E0308
 //! use warpspec_interp::{Registers, Requirement, SeenStates, UnusedProof};
 //!
 //! fn mix<'r>(proof: UnusedProof<'r, SeenStates>) -> Requirement<'r, Registers> {
@@ -73,18 +70,18 @@
 //!
 //! nor one about another run
 //!
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use warpspec_interp::{Registers, Requirement, UnusedProof};
 //!
-//! fn cross<'a, 'b>(proof: UnusedProof<'a, Registers>) -> Requirement<'b, Registers> {
-//!     Requirement::Unused(proof)
+//! fn cross<'a>(slot: &mut Option<Requirement<'a, Registers>>) {
+//!     let _ = |proof: UnusedProof<'_, Registers>| *slot = Some(Requirement::Unused(proof));
 //! }
 //! ```
 //!
 //! and only a run that is ready to search proves anything: a searched run has no
 //! `prove_unused`
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! use warpspec_interp::{Registers, RunGrant, SearchedRun};
 //!
 //! fn late<'r, C: RunGrant>(run: &SearchedRun<'r, C>) {
@@ -111,9 +108,9 @@ use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    ClaimReplay, DispatchEnd, Ending, Finalizing, Found, Lasso, Limits, Lookups, PropertyKind,
-    Report, Stats, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    search_started, settle, stop,
+    BoundEvidence, ClaimReplay, DispatchCause, DispatchEnd, Ending, Finalizing, Found, Lasso,
+    Limits, Lookups, PropertyKind, Report, SeenInput, Stats, Stop, TraceRequest, UnderSymmetry,
+    Verdict, WireReplay, after_startup, conclude, run_started, settle, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -406,8 +403,8 @@ pub enum CompiledRegisters<'run> {
 /// Seen states a compiled search hands to the finalizer: canonical states or proof unused
 #[derive(Debug)]
 pub enum CompiledSeenStates<'run> {
-    /// `accept_compiled_exit` uses the interpreter search’s own seen states. `bind_claim`
-    /// refuses this variant, so `accept_claim` requires supplied states or proof of nonuse
+    /// Reconstruct the full set from a dispatcher failure path or an uncounted failure's
+    /// ordered recount. Wire claims and passes require supplied states or proof of nonuse
     Replay,
     Supplied(Vec<Vec<CanonValue>>),
     Unused(UnusedProof<'run, SeenStates>),
@@ -427,7 +424,7 @@ pub enum CompiledCounts {
     NotCounted,
 }
 
-/// The sequential dispatcher’s prediction, verified only by a complete reference search
+/// The sequential dispatcher’s evidence at its stop point
 pub struct CompiledSearchExit<'run> {
     /// The search's counts and where it took them
     pub counts: CompiledCounts,
@@ -604,29 +601,61 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.search_with(None)
+        self.complete(None)
     }
 
-    fn search_with(
+    fn complete(
         self,
-        replay: Option<ClaimReplay>,
+        evidence: Option<BoundEvidence>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
         let finalizing = Finalizers::of(prog).map(Finalizing::new);
-        let r = search_started(
-            &self.m,
-            prog,
-            *self.phase.started,
-            self.limits.clone(),
-            self.start,
-            |_, _| |_| {},
-            TraceRequest {
-                finalizing,
-                replay: replay.map(Box::new),
-            },
-        );
+        let run = |started, finalizing, replay| {
+            run_started(
+                &self.m,
+                prog,
+                started,
+                self.limits.clone(),
+                self.start,
+                |_, _| |_| {},
+                TraceRequest { finalizing, replay },
+            )
+        };
+        let r = match evidence {
+            Some(BoundEvidence::Passed {
+                mut stats,
+                initial,
+                lookups,
+            }) => {
+                lookups
+                    .check_pass(&self.m, &self.phase.started.props)
+                    .map_err(|f| after_startup(&self.m, stop(f)))?;
+                self.m.distinct.set(Some(stats.distinct));
+                self.m.diameter.set(Some(stats.depth));
+                if let Some(regs) = lookups.registers {
+                    *self.m.regs.borrow_mut() = regs;
+                }
+                if let SeenInput::Supplied(seen) = lookups.seen {
+                    *self.m.seen_states.borrow_mut() = seen;
+                }
+                stats.seconds = self.start.elapsed().as_secs_f64();
+                Ok((
+                    (
+                        Verdict::Passed,
+                        stats,
+                        None,
+                        self.phase.started.under_symmetry,
+                        None,
+                        None,
+                    ),
+                    finalizing.map(|_| Ending::NoTrace { initial }),
+                ))
+            }
+            Some(BoundEvidence::Witness(w)) => run(*self.phase.started, finalizing, Some(w)),
+            None => run(*self.phase.started, finalizing, None),
+        };
         let (found, ending) =
             r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
         let registers = match unused_registers {
@@ -638,12 +667,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         };
         // the seen states are the search's largest table: a run whose finalizers never read
         // them drops them here
-        let seen = self.m.seen_states.take();
         let seen_states = match unused_seen {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunSeenStates {
                 brand: PhantomData,
-                states: seen,
+                states: self.m.seen_states.take(),
             }),
         };
         let exit = VerifiedSearchExit {
@@ -666,14 +694,24 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok((searched, exit))
     }
 
+    fn rejected(&self) -> Stop {
+        after_startup(
+            &self.m,
+            Stop::Unsupported("compiled search lacks matching run evidence".into()),
+        )
+    }
+
     /// The request for this run's immutable verdict projection. Each variable occupies
     /// one word: a sign-extended TLC integer, or a high half of 1 (Boolean), 2 (string)
     /// or 3 (model value) and a low half of 0/1 or the startup name rank respectively
     /// Slots are startup action splits, with the first build at
     /// the empty cursor and later builds at their zero-based ordinal within that split
     pub fn claim_request(&self, input: &BoundInput<'run, '_>) -> Result<claim::Request, Stop> {
-        if input.input.request.purpose() != ModelPurpose::VerdictReady {
-            return Err(rejected());
+        if input.input.request.purpose() != ModelPurpose::VerdictReady
+            || self.prog.dump.is_some()
+            || self.prog.coverage
+        {
+            return Err(self.rejected());
         }
         Ok(claim::Request {
             model: self
@@ -681,8 +719,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .model
                 .clone()
                 .try_into()
-                .map_err(|_| rejected())?,
-            words: NonZeroU64::new(self.prog.hir.vars.len() as u64).ok_or_else(rejected)?,
+                .map_err(|_| self.rejected())?,
+            words: NonZeroU64::new(self.prog.hir.vars.len() as u64)
+                .ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
             liveness: self.phase.started.plan.is_some(),
             search: if self.prog.continue_search {
@@ -702,27 +741,35 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         seen: CompiledSeenStates<'run>,
     ) -> Result<BoundClaim<'run>, Stop> {
         if claim.request() != &self.claim_request(input)? {
-            return Err(rejected());
+            return Err(self.rejected());
         }
         if matches!(seen, CompiledSeenStates::Replay) {
-            return Err(rejected());
+            return Err(self.rejected());
         }
         let value = self.decoder(input);
         let lookups = self.decode_lookups(registers, seen, value)?;
-        let atoms = input
-            .input
-            .names
-            .iter()
-            .map(|name| self.prog.interner.get(name).ok_or_else(rejected))
-            .collect::<Result<_, _>>()?;
-        let replay = ClaimReplay::Wire(WireReplay::new(claim, atoms, lookups)?);
+        let atoms = if matches!(
+            claim.outcome(),
+            claim::SearchExit::Bfs(claim::BfsExit::Finished(_))
+        ) {
+            Vec::new()
+        } else {
+            input
+                .input
+                .names
+                .iter()
+                .map(|name| self.prog.interner.get(name).ok_or_else(|| self.rejected()))
+                .collect::<Result<_, _>>()?
+        };
+        let evidence =
+            WireReplay::bind(claim, atoms, lookups).map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
-            replay,
+            evidence,
             brand: PhantomData,
         })
     }
 
-    /// Verify the first failure or exhaustive pass on this machine before finalization
+    /// Accept recorded totals or replay the witness on the started machine before finalization
     ///
     /// ```compile_fail,E0521
     /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput};
@@ -751,7 +798,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: BoundClaim<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.search_with(Some(exit.replay))
+        self.complete(Some(exit.evidence))
     }
 
     fn decoder(
@@ -761,9 +808,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let store = input.input.startup.tree.names().id();
         move |v| {
             if v.store() != store {
-                return Err(rejected());
+                return Err(self.rejected());
             }
-            Value::from_canon(v, &self.prog.interner, self.m.budget()).map_err(stop)
+            Value::from_canon(v, &self.prog.interner, self.m.budget())
+                .map_err(|f| after_startup(&self.m, stop(f)))
         }
     }
 
@@ -781,49 +829,83 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     let raw = match k {
                         StartupRegister::Index(i) => Value::Int(i),
                         StartupRegister::Named(n) => {
-                            Value::Str(self.prog.interner.get(&n).ok_or_else(rejected)?)
+                            Value::Str(self.prog.interner.get(&n).ok_or_else(|| self.rejected())?)
                         }
                     };
-                    let key = Register::of(&raw).ok_or_else(rejected)?;
-                    if map.insert(key, value(&v)?).is_some() {
-                        return Err(rejected());
+                    let key = Register::of(&raw).ok_or_else(|| self.rejected())?;
+                    let mut decoded = value(&v)?;
+                    if self.prog.possible
+                        && matches!(&key,Register::Named(n) if n.as_str()==crate::check::POSSIBLE_REGISTER)
+                    {
+                        // _Track builds a function, not a record, even for identifier keys
+                        let Value::Rec(fields, _) = decoded else {
+                            return Err(self.rejected());
+                        };
+                        if !fields
+                            .iter()
+                            .all(|(_, v)| matches!(v,Value::Int(n) if *n>=0))
+                        {
+                            return Err(self.rejected());
+                        }
+                        decoded = Value::Rec(fields, warpspec_tlc_value::RecordForm::Function);
+                    }
+                    if map.insert(key, decoded).is_some() {
+                        return Err(self.rejected());
                     }
                 }
                 Some(map)
             }
         };
-        if self.prog.uses_pick_successor
+        if !matches!(seen, CompiledSeenStates::Unused(_))
             && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
         {
-            return Err(rejected());
+            return Err(self.rejected());
         }
         let seen = match seen {
-            CompiledSeenStates::Replay | CompiledSeenStates::Unused(_) => None,
+            CompiledSeenStates::Replay => SeenInput::Reconstruct,
+            CompiledSeenStates::Unused(_) => SeenInput::Unused,
             CompiledSeenStates::Supplied(states) => {
-                let mut set = HashSet::new();
+                let mut decoded = RunSeenStates {
+                    brand: PhantomData,
+                    states: HashSet::with_capacity(states.len()),
+                };
                 for row in states {
                     if row.len() != self.prog.hir.vars.len()
-                        || !set.insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
+                        || !decoded
+                            .states
+                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
                     {
-                        return Err(rejected());
+                        return Err(self.rejected());
                     }
                 }
-                Some(set)
+                SeenInput::Supplied(decoded.states)
             }
         };
+        if let Some(regs) = &registers {
+            if !crate::par::search_uses_impure(self.prog) && *regs != *self.m.regs.borrow() {
+                return Err(self.rejected());
+            }
+            if self.prog.possible
+                && !regs.contains_key(&Register::Named(
+                    self.prog.interner.atom(crate::check::POSSIBLE_REGISTER),
+                ))
+            {
+                return Err(self.rejected());
+            }
+        }
         Ok(Lookups { registers, seen })
     }
 
-    /// Check a sequential dispatcher prediction against a complete reference search
+    /// Admit an exact dispatcher result or recount a failure without stop counts
     ///
-    /// The summary supplies no event tape. Only the original machine can establish
-    /// the first failing occurrence, its queue, and the state of every finalizer input
+    /// A pass has no trace. A failure must replay its concrete path before recovery
     pub fn accept_compiled_exit(
         self,
         input: &BoundInput<'run, '_>,
         exit: CompiledSearchExit<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         use CompiledOutcome::{Passed, RuntimeReplay, SafetyViolation};
+        self.claim_request(input)?;
         if !exit.search_prints.is_empty()
             || exit.under_symmetry.is_some()
             || self.prog.continue_search
@@ -831,93 +913,90 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             || self.prog.plan.view.is_some()
             || !self.phase.started.perms.is_empty()
         {
-            return Err(rejected());
+            return Err(self.rejected());
         }
         let value = self.decoder(input);
         let decode = |path: Vec<Vec<CanonValue>>| -> Result<Vec<Vec<Value>>, Stop> {
             if path.is_empty() {
-                return Err(rejected());
+                return Err(self.rejected());
             }
             path.into_iter()
                 .map(|row| {
                     if row.len() != self.prog.hir.vars.len() {
-                        return Err(rejected());
+                        return Err(self.rejected());
                     }
                     row.iter().map(value).collect()
                 })
                 .collect()
         };
-        let end = match (exit.outcome, exit.counts) {
-            (Passed, CompiledCounts::AtStop(c))
-                if exit.diameter == Some(c.depth) && c.init.is_some() =>
-            {
-                DispatchEnd::Passed(c)
-            }
-            (
-                SafetyViolation {
-                    kind: CompiledSafetyKind::Invariant { name },
-                    path,
-                },
-                CompiledCounts::AtStop(counts),
-            ) if exit.diameter == Some(counts.depth) && path.len() > 1 => DispatchEnd::Invariant {
-                name,
-                path: decode(path)?,
-                counts,
-            },
-            (
-                SafetyViolation {
-                    kind: CompiledSafetyKind::Deadlock,
-                    path,
-                },
-                CompiledCounts::AtStop(counts),
-            ) if exit.diameter == Some(counts.depth) => DispatchEnd::Deadlock {
-                path: decode(path)?,
-                counts,
-            },
-            (
-                SafetyViolation {
-                    kind: CompiledSafetyKind::Invariant { name },
-                    path,
-                },
-                CompiledCounts::NotCounted,
-            ) if exit.diameter == Some(1) && path.len() == 1 => DispatchEnd::Initial {
-                name,
-                state: decode(path)?.remove(0),
-            },
-            (
-                RuntimeReplay {
-                    kind: CompiledReplayKind::InvariantError { name },
-                    path,
-                },
-                CompiledCounts::NotCounted,
-            ) if exit.diameter == Some(path.len() as u64) => DispatchEnd::InvariantError {
-                name,
-                path: decode(path)?,
-            },
-            (
-                RuntimeReplay {
-                    kind: CompiledReplayKind::NextError,
-                    path,
-                },
-                CompiledCounts::NotCounted,
-            ) if exit.diameter == Some(path.len() as u64) => DispatchEnd::NextError {
-                path: decode(path)?,
-            },
-            _ => return Err(rejected()),
-        };
         let lookups = self.decode_lookups(exit.registers, exit.seen_states, value)?;
-        self.search_with(Some(ClaimReplay::dispatcher(end, lookups)))
+        let passed = matches!(exit.outcome, Passed);
+        let counts = match exit.counts {
+            CompiledCounts::AtStop(c) => {
+                let init = c.init.ok_or_else(|| self.rejected())?;
+                let totals = warpspec_abi::search_counts::WorkerStop {
+                    initial: init.generated,
+                    generated: c.generated,
+                    distinct: c.distinct,
+                    queue: c.queue,
+                    diameter: c.depth,
+                };
+                if exit.diameter != Some(c.depth)
+                    || init.distinct > init.generated
+                    || init.distinct > c.distinct
+                    || (init.distinct == 0 && c.distinct != 0)
+                    || c.distinct - init.distinct > c.generated.saturating_sub(init.generated)
+                    || c.depth.saturating_sub(1) > c.distinct - init.distinct
+                    || c.widest_level > c.distinct
+                    || c.widest_level < init.distinct
+                    || (passed
+                        && (!totals.finished()
+                            || (self.prog.check_deadlock
+                                && c.generated - init.generated < c.distinct)
+                            || c.widest_level.saturating_mul(c.depth) < c.distinct))
+                    || (!passed && !totals.reachable())
+                    || !lookups.seen.cardinality_matches(c.distinct)
+                {
+                    return Err(self.rejected());
+                }
+                Some(c)
+            }
+            CompiledCounts::NotCounted | CompiledCounts::LevelStart(_) if !passed => None,
+            _ => return Err(self.rejected()),
+        };
+        let (cause, path) = match exit.outcome {
+            Passed => {
+                if matches!(lookups.seen, SeenInput::Reconstruct) {
+                    return Err(self.rejected());
+                }
+                let stats = counts.ok_or_else(|| self.rejected())?;
+                let initial = stats.init.ok_or_else(|| self.rejected())?.generated;
+                return self.complete(Some(BoundEvidence::Passed {
+                    stats,
+                    initial,
+                    lookups,
+                }));
+            }
+            SafetyViolation { kind, path } => (DispatchCause::Safety(kind), decode(path)?),
+            RuntimeReplay { kind, path } => (DispatchCause::Runtime(kind), decode(path)?),
+            CompiledOutcome::LivenessViolation { .. } => return Err(self.rejected()),
+        };
+        let end = DispatchEnd {
+            cause,
+            path,
+            counts,
+            diameter: exit.diameter,
+        };
+        self.complete(Some(BoundEvidence::Witness(Box::new(
+            ClaimReplay::dispatcher(end, lookups),
+        ))))
     }
 }
 
 /// Wire evidence tied to one run and its sealed check set, not yet a search result
 pub struct BoundClaim<'run> {
-    replay: ClaimReplay,
+    evidence: BoundEvidence,
     brand: PhantomData<RunIdentity<'run>>,
-}
-
-fn rejected() -> Stop {
-    Stop::Unsupported("compiled search lacks matching run evidence".into())
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
@@ -1133,6 +1212,10 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
             "name",
             "slot",
             "cursor",
+            "copy",
+            "cardinality",
+            "request",
+            "deadlock",
             "cause",
             "model",
             "pass",
@@ -1141,6 +1224,9 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
             "duplicate",
             "width",
             "bridge",
+            "bad_queue",
+            "bad_total",
+            "foreign_register",
             "foreign",
             "missing",
             "valid",
@@ -1148,7 +1234,13 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
             let result = startup(
                 &spec,
                 &cfg,
-                RunConfig::recorded(crate::Options::default(), Limits::default()),
+                RunConfig::recorded(
+                    crate::Options::default(),
+                    Limits {
+                        max_distinct: Some(1),
+                        ..Limits::default()
+                    },
+                ),
                 |o| {
                     let StartupOutcome::Ready(ready) = o else {
                         panic!("expected search")
@@ -1161,7 +1253,10 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         .unwrap();
                     let bound = ready.bind_input(&input).unwrap();
                     assert!(ready.prove_unused::<SeenStates>().is_none());
-                    if matches!(change, "bridge" | "foreign") {
+                    if matches!(
+                        change,
+                        "bridge" | "foreign" | "bad_queue" | "bad_total" | "foreign_register"
+                    ) {
                         let other = snapshot
                             .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
                                 EffectGrant::Denied,
@@ -1178,10 +1273,10 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                                     generated: 1,
                                     distinct: 1,
                                 }),
-                                generated: 3,
+                                generated: if change == "bad_total" { 2 } else { 3 },
                                 distinct: 3,
                                 depth: 3,
-                                queue: 0,
+                                queue: u64::from(change == "bad_queue"),
                                 widest_level: 1,
                                 seconds: 0.0,
                             }),
@@ -1191,7 +1286,13 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                                 path: (0..3).map(|x| vec![tree.int(x)]).collect(),
                             },
                             search_prints: vec![],
-                            registers: CompiledRegisters::Supplied(vec![]),
+                            registers: CompiledRegisters::Supplied(
+                                if change == "foreign_register" {
+                                    vec![(StartupRegister::Index(1), other.startup.tree.int(7))]
+                                } else {
+                                    vec![]
+                                },
+                            ),
                             seen_states: CompiledSeenStates::Replay,
                             under_symmetry: None,
                         };
@@ -1208,6 +1309,12 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         return Ok(report.verdict);
                     }
                     let mut request = ready.claim_request(&bound)?;
+                    if change == "request" {
+                        request.liveness = !request.liveness;
+                    }
+                    if change == "deadlock" {
+                        request.deadlock = !request.deadlock;
+                    }
                     if change == "model" {
                         request.model = "foreign".to_owned().try_into().unwrap();
                     }
@@ -1225,7 +1332,7 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                                     occurrence: Occurrence {
                                         slot: u32::from(change == "slot"),
                                         cursor: if change == "cursor" { vec![1] } else { vec![] },
-                                        copy: 0,
+                                        copy: u32::from(change == "copy"),
                                     },
                                     candidate: candidate(if change == "step" {
                                         parent + 4
@@ -1276,6 +1383,9 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                     });
                     let mut seen = vec![vec![tree.int(0)], vec![tree.int(1)], vec![tree.int(2)]];
                     match change {
+                        "cardinality" => {
+                            seen.pop();
+                        }
                         "duplicate" => seen[2] = vec![tree.int(0)],
                         "seen" => seen[2] = vec![tree.int(8)],
                         "width" => seen[2].clear(),

@@ -294,14 +294,6 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         }
     };
     notes.extend(props.notes.iter().cloned());
-    // TLC builds the tableau, where it finds a tautology or a failing constant part, before
-    // it checks the ASSUMEs
-    if prog.continue_search && !props.temporal.is_empty() {
-        return Err(Stop::Unsupported(
-            "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
-                .into(),
-        ));
-    }
     // TLC's -continue reports a false [][A]_v on a successor and searches on
     // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
     // initial PROPERTY predicate, where this search would stop at the property and drop
@@ -314,6 +306,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
                 .into(),
         ));
     }
+    // TLC builds the tableau before checking the ASSUMEs
     let plan = match Plan::new(m, &props.temporal) {
         Ok(p) => p,
         Err(e) => {

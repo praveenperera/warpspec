@@ -1077,6 +1077,8 @@ pub enum Effects {
 /// What TLC evaluates later than the interpreter does
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deferral {
+    /// Checking a compiled witness before accepting its result
+    Verification,
     /// The entries of a function built in full, which TLC builds lazily and evaluates only at
     /// the entries it applies, or once it must list them
     FunctionEntries,
@@ -1105,6 +1107,7 @@ impl Deferral {
             Deferral::Liveness => {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
+            Deferral::Verification => "compiled witness verification",
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }

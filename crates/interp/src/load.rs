@@ -648,7 +648,8 @@ pub(crate) enum LoadMode {
     /// ([`Options::counterexample`])
     Bfs,
     /// Breadth-first search whose finalizers are the cfg's own, run in the interpreter
-    /// ([`crate::run`]): a POSTCONDITION reads the counterexample. It checks no `_POSSIBLE`
+    /// ([`crate::run`]): a POSTCONDITION reads the counterexample. It refuses `_POSSIBLE` and
+    /// permits `--continue` only without ALIAS or POSTCONDITION
     Finalized,
     /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses,
     /// whose draws start from `seed` where the simulator knows it

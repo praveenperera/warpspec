@@ -738,6 +738,8 @@ fn check_behavior<'p>(
     graph: &mut Recorder<'p>,
     path: &[(Vec<Value>, Option<Label>)],
 ) -> R<Option<(String, crate::check::Lasso)>> {
+    // the lazy listing flag does not participate in value equality or hashing
+    #[allow(clippy::mutable_key_type)]
     let mut ids = std::collections::HashMap::new();
     let mut edges: Vec<Vec<(u32, Label)>> = Vec::new();
     let mut prev: Option<u32> = None;
