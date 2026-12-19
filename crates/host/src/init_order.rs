@@ -13,3 +13,18 @@ pub use crate::check_order::{
     simulator_init_safety as simulator_safety, start_through, stop_init_first as stop_first,
     temporal_init_error as temporal_error,
 };
+
+/// Report the prefix actually checked, or the size of a fully generated batch
+pub(crate) fn claim_progress<P: crate::generated::Spec>(
+    mode: warpspec_abi::check_order::CheckMode,
+    emitted: u64,
+    inserted: usize,
+) -> warpspec_abi::search_counts::Progress {
+    use warpspec_abi::check_order::InitBatch as Timing;
+    use warpspec_abi::search_counts::{InitBatch, InitPrefix, Progress};
+    let inserted = inserted as u64;
+    match mode.init_batch() {
+        Timing::Streamed => Progress::InitPrefix(InitPrefix { emitted, inserted }),
+        Timing::Whole => Progress::InitBatch(InitBatch { size: P::meta().init_generated, inserted }),
+    }
+}

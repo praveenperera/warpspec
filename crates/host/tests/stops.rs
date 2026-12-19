@@ -221,3 +221,277 @@ fn an_initial_states_failing_view_stops_after_inits_level() {
         assert_eq!(t["trace"].as_array().map(|s| s.iter().map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()), Some(vec![Value::from(1)]), "{threads} threads: {t}");
     }
 }
+
+use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, WorkerStop};
+use warpspec_abi::wire::claim::{
+    BfsExit, ContinueExit, DfidExit, ExitClaim, ExpansionFault, FatalEvent, Request, Search,
+    SearchExit, WalkEnd, WalkInit, WalkRequest,
+};
+
+fn both(model: &str, search: Search) -> ExitClaim {
+    let request = Request {
+        model: model.to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search,
+    };
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(request.clone())
+        .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        .env(
+            warpspec_host::EXIT_REQUEST_ENV,
+            serde_json::to_string(&request).unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
+    assert!(child.stderr.is_empty());
+    assert_eq!(child.stdout, bytes);
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
+    assert_eq!(envelope.as_object().unwrap().len(), 4);
+    let claim =
+        ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
+    if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+        assert_eq!(envelope["registers"]["kind"], "unavailable");
+        assert_eq!(envelope["seen_states"]["kind"], "unavailable");
+    } else {
+        assert_eq!(envelope["registers"]["kind"], "unchanged");
+        if matches!(claim.outcome(), SearchExit::Simulate(_)) {
+            assert_eq!(envelope["seen_states"]["kind"], "not_tracked");
+        } else {
+            let states = if model == "trace_deadinv" {
+                serde_json::json!([[0], [1], [2]])
+            } else {
+                serde_json::json!([[0]])
+            };
+            assert_eq!(envelope["seen_states"]["states"], states);
+        }
+    }
+    claim
+}
+
+#[test]
+fn original_init_stops_before_the_next_check() {
+    let claim = both("trace_initinv", Search::Bfs);
+    let SearchExit::Bfs(BfsExit::InitFailure(init)) = claim.outcome() else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(init.checked.len(), 1);
+    assert_eq!(init.checked[0].state, [0]);
+    assert_eq!(
+        claim.unverified_totals(),
+        ClosingTotals::Bfs(WorkerStop {
+            initial: 1,
+            generated: 1,
+            distinct: 1,
+            queue: 1,
+            diameter: 1
+        })
+    );
+    let dfid = both(
+        "trace_initinv",
+        Search::Dfid {
+            bound: 3.try_into().unwrap(),
+        },
+    );
+    assert!(matches!(
+        dfid.outcome(),
+        SearchExit::Dfid(DfidExit::InitFailure(_))
+    ));
+    assert_eq!(
+        dfid.unverified_totals(),
+        ClosingTotals::Dfid(DfidCounts {
+            generated: 2,
+            distinct: 1
+        })
+    );
+    let walks = WalkRequest {
+        requested: 2.try_into().unwrap(),
+        selected_walk: None,
+    };
+    for search in [Search::Simulate(walks.clone()), Search::Generate(walks)] {
+        let claim = both("trace_initinv", search);
+        let SearchExit::Simulate(sim) = claim.outcome() else {
+            panic!("{claim:?}")
+        };
+        assert_eq!(sim.stats.initial, 2);
+        assert!(
+            matches!(&sim.end,WalkEnd::Init(WalkInit::Check{initial,..}) if initial.ordinal==0 && initial.state==[0])
+        );
+    }
+}
+
+#[test]
+fn deadlock_ends_the_original_dequeue_even_under_continue() {
+    for search in [Search::Bfs, Search::Continue] {
+        let claim = both("trace_deadinv", search);
+        let expansion = match claim.outcome() {
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => e,
+            SearchExit::Continue(ContinueExit::Interrupted { earlier, terminal }) => {
+                assert!(earlier.is_empty());
+                let FatalEvent::Expansion(e) = terminal.as_ref() else {
+                    panic!("{terminal:?}")
+                };
+                e
+            }
+            _ => panic!("{claim:?}"),
+        };
+        assert_eq!(expansion.failure, ExpansionFault::Deadlock);
+        assert_eq!(expansion.history.rows.len(), 2);
+        assert_eq!(expansion.history.rows[0].emissions[1].candidate.state, [2]);
+        assert_eq!(
+            claim.unverified_totals(),
+            ClosingTotals::Bfs(WorkerStop {
+                initial: 1,
+                generated: 3,
+                distinct: 3,
+                queue: 1,
+                diameter: 2
+            })
+        );
+    }
+}
+
+#[test]
+fn continued_history_preserves_checks_and_seen_discovery() {
+    use warpspec_abi::wire::claim::{Admission, Event, FinishedCounts, InitialCheck};
+    let claim = both("continue_all", Search::Continue);
+    let SearchExit::Continue(ContinueExit::Finished {
+        violations,
+        counts: FinishedCounts::Recorded(history),
+    }) = claim.outcome()
+    else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(violations.len(), 2);
+    let prefix = ExitClaim::new(
+        claim.request().clone(),
+        SearchExit::Continue(ContinueExit::Finished {
+            violations: violations.clone(),
+            counts: FinishedCounts::Unavailable(history.clone()),
+        }),
+    ).unwrap();
+    assert_eq!(prefix.unverified_totals(), ClosingTotals::Unavailable);
+    for (state, accepted) in [(0, true), (1, false)] {
+        let result = warpspec_host::HostExit::admit(
+            prefix.clone(),
+            warpspec_host::Registers::Unchanged {},
+            warpspec_host::SeenStates::Recorded { states: vec![vec![state]] },
+        );
+        assert_eq!(result.is_ok(), accepted);
+    }
+    for (event, name) in violations.iter().zip(["Inv1", "Inv2"]) {
+        assert!(
+            matches!(event,Event::Initial{ordinal:0,failure:InitialCheck::Invariant{which,..}} if which.name.as_str()==name)
+        );
+    }
+    assert_eq!(
+        history.rows[0].emissions[0].candidate.admission,
+        Admission::Seen { discovery: 0 }
+    );
+    assert_eq!(
+        claim.unverified_totals(),
+        ClosingTotals::Bfs(WorkerStop {
+            initial: 1,
+            generated: 2,
+            distinct: 1,
+            queue: 0,
+            diameter: 1
+        })
+    );
+}
+
+#[test]
+fn missing_pruned_words_stop_at_the_original_init_position() {
+    use warpspec_abi::search_counts::{InitPrefix, Progress};
+    let claim = both("init_prop_error_pruned", Search::Bfs);
+    let SearchExit::Stopped(stop) = claim.outcome() else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(
+        stop.progress,
+        Progress::InitPrefix(InitPrefix {
+            emitted: 1,
+            inserted: 1
+        })
+    );
+    assert_eq!(claim.unverified_totals(), ClosingTotals::Unavailable);
+}
+
+#[test]
+fn recorded_registers_and_invalid_state_sets() {
+    use warpspec_abi::wire::claim::BfsExit;
+    use warpspec_host::{HostExit, Registers, SeenStates};
+    let request = Request {
+        model: "counter".to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: false,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    let totals = WorkerStop {
+        initial: 1,
+        generated: 2,
+        distinct: 2,
+        queue: 0,
+        diameter: 2,
+    };
+    let claim = ExitClaim::new(request, SearchExit::Bfs(BfsExit::Finished(totals))).unwrap();
+    let registers = || Registers::Recorded {
+        entries: vec![(3, -8)],
+    };
+    for states in [
+        vec![vec![1]],
+        vec![vec![1], vec![1]],
+        vec![vec![1], vec![2, 3]],
+    ] {
+        assert!(
+            HostExit::admit(claim.clone(), registers(), SeenStates::Recorded { states }).is_err()
+        );
+    }
+    let run = HostExit::admit(claim, registers(), SeenStates::Verify {}).unwrap();
+    let wire: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
+    assert_eq!(wire["registers"]["entries"], serde_json::json!([[3, -8]]));
+    assert_eq!(wire["seen_states"]["kind"], "verify");
+}
+
+warpspec_host::models!(register_model => "fixtures/register_model.rs" [runtime]);
+
+fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) -> warpspec_host::HostExit {
+    let request = Request {
+        model: model.to_owned().try_into().unwrap(),
+        words: words.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    M::with(model, warpspec_host::generated::ClaimSearch(&request)).unwrap().unwrap()
+}
+
+#[test]
+fn runtime_claim_records_startup_registers() {
+    let (claim, registers, _) = search_model::<Models>("register_model", 1).into_parts();
+    assert!(matches!(claim.outcome(), SearchExit::Bfs(BfsExit::InitFailure(_))));
+    assert_eq!(registers, warpspec_host::Registers::Recorded { entries: vec![(3, -8)] });
+}
+
+#[test]
+fn family_builds_require_ordered_cursors() {
+    use warpspec_abi::wire::claim::Stop;
+    let run = search_model::<warpspec_host::generated::Models>("trace_familycut", 3);
+    let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
+    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing original build evidence"), "{stop:?}");
+}
+
+#[test]
+fn successor_failure_binds_discovery_order() {
+    use warpspec_abi::wire::claim::SuccessorCheck;
+    use warpspec_host::{HostExit, SeenStates};
+    let (claim, registers, states) = search_model::<warpspec_host::generated::Models>("trace_invdepths", 1).into_parts();
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = claim.outcome() else { panic!("{claim:?}") };
+    assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv2"));
+    assert_eq!(states, SeenStates::Recorded { states: vec![vec![0], vec![1]] });
+    assert!(HostExit::admit(claim, registers, SeenStates::Recorded { states: vec![vec![1], vec![0]] }).is_err());
+}

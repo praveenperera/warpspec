@@ -1023,6 +1023,12 @@ mod gpu {
 /// The runner's whole run: parses the command line, runs the command with the generated
 /// models `M` lists, and prints its JSON
 pub fn main<M: Registry>() -> Result<()> {
+    if let Some(request) = std::env::var_os(EXIT_REQUEST_ENV) {
+        use std::io::Write;
+        let request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
+        std::io::stdout().lock().write_all(&generated_claim::<M>(request)?)?;
+        return Ok(());
+    }
     color_eyre::install()?;
     exit_on(run_cli::<M>(Cli::parse())?)
 }
@@ -1355,4 +1361,175 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         #[cfg(not(feature = "gpu"))]
         Cmd::GpuBfs { .. } | Cmd::FpBench { .. } | Cmd::LmGpuBfs { .. } | Cmd::GenGpuBfs { .. } | Cmd::PcieBench { .. } => unreachable!("validate refuses GPU commands without the gpu feature"),
     })
+}
+
+/// Environment variable that carries the encoded exit request
+pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
+
+/// Version of the host context, independent of the embedded search ABI
+pub const HOST_VERSION: u64 = 1;
+
+/// Register evidence at the original stop, before any diagnostic evaluation
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registers {
+    /// The model has no runtime register operations
+    Unchanged {},
+    /// Numbered runtime slots in ascending order
+    Recorded { entries: Vec<(i64, i64)> },
+    /// No search result to finalize
+    Unavailable {},
+}
+
+/// What the supervisor must do for lookups in the fingerprint set
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeenStates {
+    /// Representatives in insertion order, without state buffer padding
+    Recorded { states: Vec<Vec<u64>> },
+    /// The verifier must establish the original discoveries from the claim
+    Verify {},
+    /// Random walks do not use a fingerprint set
+    NotTracked {},
+    /// No search result to finalize
+    Unavailable {},
+}
+
+/// Host evidence, never a user report
+#[derive(Debug, PartialEq, Eq)]
+pub struct HostExit {
+    /// Search facts admitted by the shared ABI
+    claim: warpspec_abi::wire::claim::ExitClaim,
+    /// Original register contents
+    registers: Registers,
+    /// Original discoveries or the obligation to establish them
+    seen_states: SeenStates,
+}
+
+/// The checked candidates in discovery order, including incomplete Init prefixes
+fn recorded_discoveries(outcome: &warpspec_abi::wire::claim::SearchExit) -> Option<impl Iterator<Item = &Vec<u64>>> {
+    use warpspec_abi::wire::claim::{
+        Admission, BfsExit, Candidate, Expansion, ContinueExit, DfidExit, FatalEvent, FinishedCounts, History, SearchExit,
+    };
+
+    fn parts(h: &History) -> (&[Candidate], &[Expansion]) { (&h.roots, &h.rows) }
+    let (roots, rows) = match outcome {
+        SearchExit::Bfs(BfsExit::InitFailure(i)) | SearchExit::Dfid(DfidExit::InitFailure(i)) =>
+            (i.checked.as_slice(), &[][..]),
+        SearchExit::Bfs(BfsExit::ExpansionFailure(e)) | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::TemporalNext(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::Lasso(e)) => parts(&e.history),
+        SearchExit::Continue(ContinueExit::Finished {
+            counts: FinishedCounts::Recorded(h) | FinishedCounts::Unavailable(h), ..
+        }) => parts(h),
+        SearchExit::Continue(ContinueExit::Interrupted { terminal, .. }) => match terminal.as_ref() {
+            FatalEvent::Init(i) => (i.checked.as_slice(), &[][..]),
+            FatalEvent::Expansion(e) => parts(&e.history),
+            FatalEvent::TemporalNext(e) => parts(&e.history),
+            FatalEvent::SafetyTemporal(e) => parts(&e.history),
+            FatalEvent::Lasso(e) => parts(&e.history),
+        },
+        SearchExit::Bfs(BfsExit::Finished(_) | BfsExit::Paused(_))
+        | SearchExit::Dfid(DfidExit::Finished { .. })
+        | SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Simulate(_) => return None,
+    };
+    Some(roots.iter()
+        .chain(rows.iter().flat_map(|row| row.emissions.iter().map(|e| &e.candidate)))
+        .filter(|c| c.admission == Admission::New)
+        .map(|c| &c.state))
+}
+
+impl HostExit {
+    /// Search facts admitted by the shared ABI
+    pub fn claim(&self) -> &warpspec_abi::wire::claim::ExitClaim { &self.claim }
+
+    /// Return the original claim and its unverified lookup evidence together
+    pub fn into_parts(self) -> (warpspec_abi::wire::claim::ExitClaim, Registers, SeenStates) {
+        (self.claim, self.registers, self.seen_states)
+    }
+
+    /// Require the context to match the search before a supervisor can use it
+    pub fn admit(
+        claim: warpspec_abi::wire::claim::ExitClaim,
+        registers: Registers,
+        seen_states: SeenStates,
+    ) -> Result<Self> {
+        use color_eyre::eyre::ensure;
+        use warpspec_abi::search_counts::ClosingTotals;
+        use warpspec_abi::wire::claim::{BfsExit, SearchExit};
+        let stopped = matches!(
+            claim.outcome(),
+            SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Bfs(BfsExit::Paused(_))
+        );
+        ensure!(
+            matches!(registers, Registers::Unavailable {}) == stopped,
+            "wrong register provenance"
+        );
+        if let Registers::Recorded { entries } = &registers {
+            ensure!(
+                entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "unordered register slots"
+            );
+        }
+        let walk = matches!(claim.outcome(), SearchExit::Simulate(_));
+        ensure!(
+            matches!(seen_states, SeenStates::Unavailable {}) == stopped
+                && matches!(seen_states, SeenStates::NotTracked {}) == walk,
+            "wrong seen-state provenance"
+        );
+        if let SeenStates::Recorded { states } = &seen_states {
+            let mut distinct = std::collections::HashSet::new();
+            ensure!(
+                states
+                    .iter()
+                    .all(|s| s.len() as u64 == claim.request().words.get() && distinct.insert(s)),
+                "invalid seen states"
+            );
+            let discoveries = recorded_discoveries(claim.outcome());
+            let count = match claim.unverified_totals() {
+                ClosingTotals::Bfs(t) => Some(t.distinct),
+                ClosingTotals::Dfid(t) => Some(t.distinct),
+                ClosingTotals::Unavailable => {
+                    ensure!(discoveries.is_some(), "missing discovery evidence");
+                    None
+                }
+            };
+            ensure!(
+                count.is_none_or(|n| n == states.len() as u64),
+                "wrong discovery count"
+            );
+            if let Some(expected) = discoveries {
+                ensure!(expected.eq(states), "wrong discovery sequence");
+            }
+        }
+        Ok(Self {
+            claim,
+            registers,
+            seen_states,
+        })
+    }
+
+    /// Keep the inner JSON intact so duplicate keys cannot disappear in a JSON value
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let registers = match &self.registers {
+            Registers::Unchanged {} => json!({"kind":"unchanged"}),
+            Registers::Unavailable {} => json!({"kind":"unavailable"}),
+            Registers::Recorded { entries } => json!({"kind":"recorded","entries":entries}),
+        };
+        let seen_states = match &self.seen_states {
+            SeenStates::Recorded { states } => json!({"kind":"recorded","states":states}),
+            SeenStates::Verify {} => json!({"kind":"verify"}),
+            SeenStates::NotTracked {} => json!({"kind":"not_tracked"}),
+            SeenStates::Unavailable {} => json!({"kind":"unavailable"}),
+        };
+        Ok(serde_json::to_vec(
+            &json!({"version":HOST_VERSION,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states}),
+        )?)
+    }
+}
+
+/// Run the requested model and return the same bytes as the child protocol
+pub fn generated_claim<M: Registry>(
+    request: warpspec_abi::wire::claim::Request,
+) -> Result<Vec<u8>> {
+    M::with(request.model.as_str(), generated::ClaimSearch(&request))??.encode()
 }

@@ -2602,6 +2602,341 @@ where
     }
 }
 
+/// Record admissions in generation order, not in fingerprint table order
+pub(crate) struct Discoveries<P: Spec> {
+    ids: std::collections::HashMap<P::Fp, u64>,
+    states: Vec<P::St>,
+}
+
+impl<P: Spec> Discoveries<P> {
+    pub(crate) fn new() -> Self {
+        Self { ids: Default::default(), states: vec![] }
+    }
+
+    pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
+        self.states.into_iter().map(|s| s.as_ref()[..P::words()].to_vec()).collect()
+    }
+
+    fn admit(&mut self, state: P::St) -> warpspec_abi::wire::claim::Candidate {
+        use std::collections::hash_map::Entry;
+        use warpspec_abi::wire::claim::{Admission, Candidate};
+        let admission = match self.ids.entry(P::fp(&state)) {
+            Entry::Occupied(id) => Admission::Seen {
+                discovery: *id.get(),
+            },
+            Entry::Vacant(id) => {
+                id.insert(self.states.len() as u64);
+                self.states.push(state);
+                Admission::New
+            }
+        };
+        Candidate {
+            state: state.as_ref()[..P::words()].to_vec(),
+            admission,
+        }
+    }
+}
+
+fn violations<P: Spec>(
+    mode: CheckMode,
+    initial: bool,
+    state: &P::St,
+) -> Result<Vec<warpspec_abi::wire::claim::Check>> {
+    use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
+    use warpspec_abi::wire::claim::Check;
+    let mut codes = Vec::new();
+    scan_invariants::<P>(state, mode.invariant_scan(initial), |code, _| {
+        codes.push(code)
+    });
+    codes
+        .into_iter()
+        .map(|code| {
+            let decoded = decode_inv_code(code)
+                .ok_or_else(|| color_eyre::eyre::eyre!("invalid invariant code"))?;
+            if decoded.kind != InvFailureKind::Violated {
+                color_eyre::eyre::bail!("missing invariant fault evidence");
+            }
+            let name = P::meta()
+                .invariant_names
+                .get(decoded.index)
+                .ok_or_else(|| color_eyre::eyre::eyre!("missing invariant"))?;
+            Ok(Check {
+                index: u32::try_from(decoded.index)?,
+                name: (*name)
+                    .to_owned()
+                    .try_into()
+                    .map_err(|e: &'static str| color_eyre::eyre::eyre!(e))?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn original_search<P: Spec>(
+    seen: &mut Discoveries<P>,
+    request: &warpspec_abi::wire::claim::Request,
+) -> Result<warpspec_abi::wire::claim::SearchExit> {
+    use crate::generated::{InitEffects, rt_begin};
+    use color_eyre::eyre::eyre;
+    use warpspec_abi::check_order::{Fate, InitBatch};
+    use warpspec_abi::search_counts::{
+        BreadthFirst, ExpansionDelta, InitPrefix, VisitEnd, WalkStats,
+    };
+    use warpspec_abi::wire::claim::{
+        Admission, BfsExit, ContinueExit, DfidExit, Emission, Event, Expansion, ExpansionExit,
+        ExpansionFault, FatalEvent, FinishedCounts, History, InitExit, InitFault, InitTail,
+        Initial, InitialCheck, Occurrence, Predicate, Progress, Search, SearchExit, SimulationExit,
+        SuccessorCheck, Visit, WalkEnd, WalkInit,
+    };
+    let mode = request.search.mode();
+    let meta = P::meta();
+    let batch = mode.init_batch() == InitBatch::Whole;
+    use crate::generated::claim_refusal as refusal;
+    if batch && meta.init_error.is_some() {
+        return Ok(refusal("incomplete Init batch", Progress::Unavailable));
+    }
+    rt_begin::<P>(
+        1,
+        if batch {
+            InitEffects::InitFirst
+        } else {
+            InitEffects::InOrder
+        },
+    )?;
+    let mut history = History {
+        roots: vec![],
+        rows: vec![],
+    };
+    let mut events = Vec::new();
+    let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
+    for (position, (at, item)) in init_items::<P>().into_iter().enumerate() {
+        let ordinal = position as u64;
+        let Item::Kept(index) = item else {
+            return Ok(refusal(
+                "missing pruned Init state",
+                crate::init_order::claim_progress::<P>(mode, ordinal, seen.states.len()),
+            ));
+        };
+        if ordinal != u64::from(at) {
+            return Ok(refusal(
+                "missing Init occurrence",
+                crate::init_order::claim_progress::<P>(mode, ordinal, seen.states.len()),
+            ));
+        }
+        if meta.runtime.is_some() {
+            start_through::<P>(at);
+        }
+        let state = P::init()[index];
+        if !walk {
+            let root = seen.admit(state);
+            let new = root.admission == Admission::New;
+            history.roots.push(root);
+            if !new {
+                continue;
+            }
+        }
+        let Ok(checks) = violations::<P>(mode, true, &state) else {
+            return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
+        };
+        for which in checks {
+            let failure = InitialCheck::Invariant {
+                which,
+                fate: Fate::Kept,
+                predicate: Predicate::Violated {},
+            };
+            match request.search {
+                Search::Continue => events.push(Event::Initial { ordinal, failure }),
+                Search::Bfs | Search::Dfid { .. } => {
+                    let tail = if batch {
+                        InitTail::Batch {
+                            remaining: meta
+                                .init_generated
+                                .checked_sub(ordinal + 1)
+                                .ok_or_else(|| eyre!("invalid Init batch"))?,
+                        }
+                    } else {
+                        InitTail::Immediate
+                    };
+                    let exit = InitExit {
+                        checked: history.roots,
+                        tail,
+                        failure: InitFault::Check(failure),
+                    };
+                    return Ok(if batch {
+                        SearchExit::Dfid(DfidExit::InitFailure(exit))
+                    } else {
+                        SearchExit::Bfs(BfsExit::InitFailure(exit))
+                    });
+                }
+                Search::Generate(_) | Search::Simulate(_) => {
+                    return Ok(SearchExit::Simulate(SimulationExit {
+                        stats: WalkStats {
+                            initial: meta.init_generated,
+                            generated: meta.init_generated,
+                            completed_walks: 0,
+                        },
+                        end: WalkEnd::Init(WalkInit::Check {
+                            initial: Initial {
+                                ordinal,
+                                state: state.as_ref()[..P::words()].to_vec(),
+                            },
+                            failure,
+                        }),
+                    }));
+                }
+            }
+        }
+    }
+    if meta.runtime.is_some() {
+        crate::rt::start_rest();
+        crate::rt::started();
+    }
+    if batch && walk && meta.init_generated == 0 {
+        return Ok(SearchExit::Simulate(SimulationExit {
+            stats: WalkStats {
+                initial: meta.init_generated,
+                generated: meta.init_generated,
+                completed_walks: 0,
+            },
+            end: WalkEnd::EmptyInit,
+        }));
+    }
+    if meta.init_error.is_some() || meta.init_generated != history.roots.len() as u64 || batch {
+        return Ok(refusal(
+            "missing search evidence after Init",
+            crate::init_order::claim_progress::<P>(
+                mode,
+                history.roots.len() as u64,
+                seen.states.len(),
+            ),
+        ));
+    }
+    let prefix = InitPrefix {
+        emitted: meta.init_generated,
+        inserted: seen.states.len() as u64,
+    };
+    let mut totals = prefix.close().ok_or_else(|| eyre!("invalid Init counts"))?;
+    let mut frontier = BreadthFirst::begin(prefix);
+    let mut level_end = seen.states.len();
+    let mut level = 1u64;
+    while history.rows.len() < seen.states.len() {
+        let index = history.rows.len();
+        if index == level_end {
+            level_end = seen.states.len();
+            level = level
+                .checked_add(1)
+                .ok_or_else(|| eyre!("level overflow"))?;
+        }
+        if meta.runtime.is_some() {
+            crate::rt::set_level(level);
+            crate::rt::expand_begin();
+        }
+        let state = seen.states[index];
+        let before = seen.states.len();
+        let mut row = Expansion {
+            parent: index as u64,
+            visit: Visit::Dequeue,
+            emissions: vec![],
+        };
+        let mut stop = None;
+        let mut built = 0u64;
+        let count = P::original_builds(&state, &mut |slot, copies, target| {
+            built = built.saturating_add(u64::from(copies));
+            for copy in 0..copies {
+                let candidate = seen.admit(*target);
+                let new = candidate.admission == Admission::New;
+                let emission = row.emissions.len() as u64;
+                row.emissions.push(Emission {
+                    occurrence: Occurrence {
+                        slot,
+                        cursor: vec![],
+                        copy,
+                    },
+                    candidate,
+                });
+                if !new {
+                    continue;
+                }
+                let checks = match violations::<P>(mode, false, target) {
+                    Ok(checks) => checks,
+                    Err(e) => {
+                        stop = Some(Err(e));
+                        return true;
+                    }
+                };
+                for which in checks {
+                    let failure = SuccessorCheck::Invariant {
+                        which,
+                        fate: Fate::Kept,
+                        predicate: Predicate::Violated {},
+                    };
+                    if mode == CheckMode::Continue {
+                        events.push(Event::Successor {
+                            row: index as u64,
+                            emission,
+                            failure,
+                        });
+                    } else {
+                        stop = Some(Ok(ExpansionFault::Check(failure)));
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        let emitted = row.emissions.len() as u64;
+        history.rows.push(row);
+        if count == Some(u32::MAX) || count.map(u64::from) != Some(built) {
+            return Ok(refusal(
+                "missing original build evidence",
+                Progress::Unavailable,
+            ));
+        }
+        if emitted == 0 && request.deadlock {
+            stop = Some(Ok(ExpansionFault::Deadlock));
+        }
+        if let Some(failure) = stop {
+            let exit = ExpansionExit {
+                history,
+                failure: match failure {
+                    Ok(fault) => fault,
+                    Err(_) => {
+                        let delta = ExpansionDelta::from_visit(emitted, 0, (seen.states.len() - before) as u64, VisitEnd::Inserted);
+                        let progress = delta.and_then(|d| frontier.as_mut()?.expand(d)).map_or(Progress::Unavailable, Progress::WorkerStop);
+                        return Ok(refusal("missing successor invariant evidence", progress));
+                    }
+                },
+            };
+            return Ok(if mode == CheckMode::Continue {
+                SearchExit::Continue(ContinueExit::Interrupted {
+                    earlier: events,
+                    terminal: Box::new(FatalEvent::Expansion(exit)),
+                })
+            } else {
+                SearchExit::Bfs(BfsExit::ExpansionFailure(exit))
+            });
+        }
+        let delta = ExpansionDelta::from_visit(
+            emitted,
+            0,
+            (seen.states.len() - before) as u64,
+            VisitEnd::Settled,
+        )
+        .ok_or_else(|| eyre!("invalid expansion counts"))?;
+        totals = frontier
+            .as_mut()
+            .and_then(|f| f.expand(delta))
+            .ok_or_else(|| eyre!("invalid BFS counts"))?;
+    }
+    Ok(if mode == CheckMode::Continue {
+        SearchExit::Continue(ContinueExit::Finished {
+            violations: events,
+            counts: FinishedCounts::Recorded(history),
+        })
+    } else {
+        SearchExit::Bfs(BfsExit::Finished(totals))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Comprehensive unit tests covering every TLC check-order & stop-precedence edge case
 // ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ mod pcal;
 mod proc;
 mod report;
 mod request;
+pub mod runner;
 mod sany;
 mod sany_xml;
 mod tlc;
