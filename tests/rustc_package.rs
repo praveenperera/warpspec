@@ -10,14 +10,13 @@ pub mod runner;
 
 use std::fs;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
 
 use runner::runtime::Tree;
 use runner::rustc::{self, Refused};
 use warpspec_abi::wire::claim::{
-    EngineStop, ExitClaim, Progress, Request, Search, SearchExit, Stop as Stop_,
+    EngineStop, ExitClaim, Progress, Request, Search, SearchExit, Stop as Stop_, WalkRequest,
 };
 use warpspec_gen::pipeline::{
     self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
@@ -41,17 +40,11 @@ Step == x' < 2
 ====
 ";
 
-/// The directory every runner builds under: outside the checkout, kept between runs so the
-/// host's dependencies compile once
-fn work() -> &'static Path {
-    static WORK: OnceLock<PathBuf> = OnceLock::new();
-    WORK.get_or_init(|| {
-        let dir = std::env::temp_dir().join("warpspec-rustc-package");
-        fs::create_dir_all(&dir).unwrap();
-        let dir = fs::canonicalize(dir).unwrap();
-        outside_checkout(&dir);
-        dir
-    })
+/// A temporary work directory outside the checkout, deleted when the test finishes
+fn work_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    outside_checkout(&fs::canonicalize(dir.path()).unwrap());
+    dir
 }
 
 /// Fails unless `dir` is outside the repository checkout
@@ -82,7 +75,7 @@ fn named(request: Request) -> Request {
 
 /// Starts `tla` under `cfg` from a temporary directory, compiles it for the CPU, builds and
 /// runs its standalone runner there
-fn check(name: &str, tla: &str, cfg: &str) -> Checked {
+fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
     let dir = tempfile::tempdir().unwrap();
     outside_checkout(&fs::canonicalize(dir.path()).unwrap());
     let spec = dir.path().join(format!("{name}.tla"));
@@ -105,7 +98,7 @@ fn check(name: &str, tla: &str, cfg: &str) -> Checked {
             let request = named(ready.claim_request(&bound)?);
             let runner = rustc::prepare(&package, &request)
                 .unwrap()
-                .build(work())
+                .build(work)
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             outside_checkout(runner.path());
             let exit = runner
@@ -140,8 +133,9 @@ const RING_CHECKS: [&str; 4] = [
 /// report yet: the runner stops with a typed refusal and no part of an answer
 #[test]
 fn a_cpu_runner_without_ordered_build_evidence_claims_no_answer() {
+    let work = work_dir();
     for cfg in RING_CHECKS {
-        let c = check("Cut", CUT, cfg);
+        let c = check(work.path(), "Cut", CUT, cfg);
         match c.claim.outcome() {
             SearchExit::Stopped(EngineStop {
                 reason: Stop_::Refusal { reason },
@@ -154,9 +148,8 @@ fn a_cpu_runner_without_ordered_build_evidence_claims_no_answer() {
     }
 }
 
-/// A runner built for a four-state ring, a model of its own, so no other test runs the runner
-/// this one damages
-fn ring_runner(dir: &Path) -> rustc::Runner {
+/// A runner built for a four-state ring, a model of its own, inside its own work directory
+fn ring_runner(work: &Path, dir: &Path) -> rustc::Runner {
     let fixture = dir.join("Ring.tla");
     let config = dir.join("Ring.cfg");
     // a model of its own, which no other test's runner shares a directory with
@@ -178,7 +171,7 @@ fn ring_runner(dir: &Path) -> rustc::Runner {
             let request = named(ready.claim_request(&ready.bind_input(&input).unwrap())?);
             Ok(rustc::prepare(&package, &request)
                 .unwrap()
-                .build(work())
+                .build(work)
                 .unwrap())
         },
     )
@@ -189,8 +182,9 @@ fn ring_runner(dir: &Path) -> rustc::Runner {
 #[test]
 fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     use std::os::unix::fs::PermissionsExt;
+    let work = work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let runner = ring_runner(dir.path());
+    let runner = ring_runner(work.path(), dir.path());
     let request = serde_json::to_string(runner.request()).unwrap();
     // the runner's own answer, as a passing run prints it
     let good = runner.run(dir.path()).unwrap();
@@ -242,7 +236,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     assert_eq!(damaged.stdout, answered.stdout);
     assert!(runner.run(dir.path()).is_err());
     // the next build replaces the damaged runner
-    let rebuilt = ring_runner(dir.path());
+    let rebuilt = ring_runner(work.path(), dir.path());
     assert_eq!(rebuilt.request(), runner.request());
     assert_eq!(rebuilt.run(dir.path()).unwrap(), good);
 }
@@ -329,6 +323,48 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
                 rustc::prepare(&cpu, &deadlock),
                 Err(Refused::Request("deadlock checking"))
             ));
+            let mut live = request.clone();
+            live.liveness = true;
+            assert!(matches!(
+                rustc::prepare(&cpu, &live),
+                Err(Refused::Request("liveness checking"))
+            ));
+            let mut dfid_small = request.clone();
+            dfid_small.search = Search::Dfid {
+                bound: NonZeroU64::new(1).unwrap(),
+            };
+            assert!(matches!(
+                rustc::prepare(&cpu, &dfid_small),
+                Err(Refused::Request("depth-limited search"))
+            ));
+            let mut dfid_ok = request.clone();
+            dfid_ok.search = Search::Dfid {
+                bound: NonZeroU64::new(2).unwrap(),
+            };
+            assert!(rustc::prepare(&cpu, &dfid_ok).is_ok());
+            for bad_walk in [
+                Search::Simulate(WalkRequest {
+                    requested: NonZeroU64::new(2).unwrap(),
+                    selected_walk: Some(2),
+                }),
+                Search::Generate(WalkRequest {
+                    requested: NonZeroU64::new(2).unwrap(),
+                    selected_walk: Some(3),
+                }),
+            ] {
+                let mut walk = request.clone();
+                walk.search = bad_walk;
+                assert!(matches!(
+                    rustc::prepare(&cpu, &walk),
+                    Err(Refused::Request("walk selection"))
+                ));
+            }
+            let mut walk_ok = request.clone();
+            walk_ok.search = Search::Simulate(WalkRequest {
+                requested: NonZeroU64::new(2).unwrap(),
+                selected_walk: Some(1),
+            });
+            assert!(rustc::prepare(&cpu, &walk_ok).is_ok());
             Ok(())
         },
     )
@@ -391,4 +427,35 @@ fn the_runtime_extracts_outside_the_checkout_and_refuses_a_changed_tree() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(&config, "[build]\nrustflags = [\"--cfg\", \"stray\"]\n").unwrap();
     assert!(Tree::extract(&base).is_err());
+    // a stray empty directory is refused too
+    fs::remove_file(&config).unwrap();
+    assert!(Tree::extract(&base).is_err());
+    fs::remove_dir(config.parent().unwrap()).unwrap();
+    assert_eq!(Tree::extract(&base).unwrap(), tree);
+
+    // concurrent same-process extractions into a fresh directory never collide on staging
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_base = fs::canonicalize(fresh.path()).unwrap();
+    let trees: Vec<Tree> = std::thread::scope(|s| {
+        (0..6)
+            .map(|_| s.spawn(|| Tree::extract(&fresh_base).unwrap()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    for t in &trees[1..] {
+        assert_eq!(t, &trees[0]);
+    }
+
+    // a symlink in place of the runtime root is refused
+    #[cfg(unix)]
+    {
+        let linked = tempfile::tempdir().unwrap();
+        let linked_base = fs::canonicalize(linked.path()).unwrap();
+        let parent = linked_base.join("runtime");
+        fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(tree.root(), parent.join(Tree::hash())).unwrap();
+        assert!(Tree::extract(&linked_base).is_err());
+    }
 }

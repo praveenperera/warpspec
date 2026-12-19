@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
@@ -101,10 +102,12 @@ fn files() -> Result<Vec<File>> {
 
 /// A name no other writer of a staging directory uses at the same time
 fn unique() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("{}-{nanos}", std::process::id())
+    format!("{}-{nanos}-{seq}", std::process::id())
 }
 
 fn write(dir: &Path, files: &[File]) -> Result<()> {
@@ -118,21 +121,40 @@ fn write(dir: &Path, files: &[File]) -> Result<()> {
     Ok(())
 }
 
-/// Whether `root` holds exactly `files`: no file missing, changed or added, since a stray
-/// file such as a `.cargo/config.toml` would change what the build does
+/// Whether `root` holds exactly `files`: no file missing, changed or added, no stray
+/// directory, and no symlink, since a stray file such as a `.cargo/config.toml` would change
+/// what the build does
 fn check(root: &Path, files: &[File]) -> Result<()> {
+    let root_meta =
+        fs::symlink_metadata(root).wrap_err_with(|| format!("stat {}", root.display()))?;
+    ensure!(
+        root_meta.file_type().is_dir(),
+        "the runtime tree {} is not a directory",
+        root.display()
+    );
     let expected: BTreeSet<&Path> = files.iter().map(|f| f.rel.as_path()).collect();
+    let expected_dirs: BTreeSet<&Path> = files
+        .iter()
+        .flat_map(|f| {
+            f.rel
+                .ancestors()
+                .skip(1)
+                .filter(|dir| !dir.as_os_str().is_empty())
+        })
+        .collect();
     let mut found = BTreeSet::new();
+    let mut found_dirs = BTreeSet::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir).wrap_err_with(|| format!("read {}", dir.display()))? {
             let entry = entry?;
             let kind = entry.file_type()?;
             let path = entry.path();
+            let rel = path.strip_prefix(root)?.to_path_buf();
             if kind.is_dir() {
+                found_dirs.insert(rel);
                 stack.push(path);
             } else {
-                let rel = path.strip_prefix(root)?.to_path_buf();
                 ensure!(
                     kind.is_file(),
                     "the runtime tree {} holds {}, which is not a regular file",
@@ -147,6 +169,10 @@ fn check(root: &Path, files: &[File]) -> Result<()> {
         .iter()
         .map(PathBuf::as_path)
         .eq(expected.iter().copied())
+        || !found_dirs
+            .iter()
+            .map(PathBuf::as_path)
+            .eq(expected_dirs.iter().copied())
     {
         bail!(
             "the runtime tree {} holds other files than this warpspec embeds",

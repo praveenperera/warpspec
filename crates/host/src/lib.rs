@@ -1021,9 +1021,13 @@ mod gpu {
 }
 
 /// The runner's whole run: parses the command line, runs the command with the generated
-/// models `M` lists, and prints its JSON
+/// models `M` lists, and prints its JSON; when `EXIT_REQUEST_ENV` is set, runs the encoded
+/// exit request directly and refuses any command-line arguments rather than ignoring them
 pub fn main<M: Registry>() -> Result<()> {
     if let Some(request) = std::env::var_os(EXIT_REQUEST_ENV) {
+        if std::env::args_os().len() > 1 {
+            color_eyre::eyre::bail!("{EXIT_REQUEST_ENV} takes no command-line arguments");
+        }
         use std::io::Write;
         let request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
         std::io::stdout().lock().write_all(&generated_claim::<M>(request)?)?;
