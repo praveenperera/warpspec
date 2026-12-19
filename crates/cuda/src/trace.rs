@@ -131,9 +131,7 @@ impl TraceDevice for CudaTraceDev {
             key: key.download_prefix(total).map_err(drv_err)?,
             inv: read_u32s(&inv, total)?,
         };
-        records
-            .builds(w, cw)
-            .map_err(|e| SearchError::Stopped(e.to_string()))
+        records.builds(w, cw).map_err(SearchError::OrderedRecord)
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> R<(Vec<u64>, Vec<u32>)> {

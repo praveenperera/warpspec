@@ -26,6 +26,7 @@ use warpspec_abi::{
 };
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
+use warpspec_gpu::trace::OrderedRecordError;
 use warpspec_gpu::{Inconsistency, SearchError, Totals};
 use warpspec_lir::meta::{ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
@@ -34,7 +35,7 @@ use warpspec_trace::{
     reconstruct_ordered,
 };
 
-use super::{DeviceRequest, Metadata, Mismatch};
+use super::{DeviceRequest, Metadata, Mismatch, cpu_blocker};
 
 /// What a device run claims: the canonical claim the supervisor verifies, with the partial
 /// counts of a search a buffer stopped, which only a diagnostic reads
@@ -98,6 +99,48 @@ pub enum DeviceStop {
     Claim(ClaimError),
 }
 
+/// Preserves a typed [`OrderedRecordError`] through `warpspec_trace::Expand::Error` so
+/// `settle` distinguishes unsupported GPU record formats from malformed or contradictory data
+pub trait TraceExpandError: fmt::Display {
+    /// Returns the typed ordered-record error when this failure came from decoding
+    /// `OrderedRecords`, or `None` for any other tracer failure
+    fn ordered_record(&self) -> Option<OrderedRecordError> {
+        None
+    }
+}
+
+impl TraceExpandError for SearchError {
+    fn ordered_record(&self) -> Option<OrderedRecordError> {
+        match self {
+            Self::OrderedRecord(err) => Some(*err),
+            Self::Device(_)
+            | Self::Load(_)
+            | Self::Capacity(_)
+            | Self::CapacityLimit { .. }
+            | Self::Stopped(_)
+            | Self::Init(_)
+            | Self::Checks(_)
+            | Self::Inconsistent(_) => None,
+        }
+    }
+}
+
+impl TraceExpandError for color_eyre::Report {
+    fn ordered_record(&self) -> Option<OrderedRecordError> {
+        self.downcast_ref::<OrderedRecordError>().copied()
+    }
+}
+
+impl TraceExpandError for OrderedRecordError {
+    fn ordered_record(&self) -> Option<OrderedRecordError> {
+        Some(*self)
+    }
+}
+
+impl TraceExpandError for String {}
+
+impl TraceExpandError for &str {}
+
 impl DeviceStop {
     /// The stop as the canonical claim of a run with no answer: an internal stop for a device
     /// or driver failure, and a refusal for evidence the run cannot establish
@@ -125,24 +168,51 @@ impl DeviceStop {
         )
     }
 
-    /// Separates pre-execution or capacity declines (which automatic mode may retry on the
-    /// CPU) from mid-run driver failures, metadata corruption, request mismatches, or broken
-    /// evidence (which must stop in both forced and automatic modes)
+    /// Separates pre-execution, capacity, and known GPU evidence-format declines (which
+    /// automatic mode may retry on the CPU because GPU runs have no effects) from mid-run
+    /// driver failures, metadata corruption, request mismatches, or contradictory evidence
+    /// (which must stop in both forced and automatic modes)
     pub fn into_decline_blocker(self) -> Result<warpspec_lir::Blocker, Self> {
-        let blocker = |kind, why: String| warpspec_lir::Blocker::new(kind, why, "run with --cpu");
+        use warpspec_lir::gpu::Kind;
         match self {
             Self::Lowering(b) => Ok(*b),
-            Self::Device(m) => Ok(blocker(warpspec_lir::gpu::Kind::Device, m)),
-            Self::Load(m) => Ok(blocker(warpspec_lir::gpu::Kind::KernelCompile, m)),
-            Self::Memory(m) => Ok(blocker(warpspec_lir::gpu::Kind::Capacity, m)),
-            Self::Request(Mismatch::Liveness) => Ok(blocker(
-                warpspec_lir::gpu::Kind::Liveness,
-                Mismatch::Liveness.to_string(),
-            )),
+            Self::Device(m) => Ok(cpu_blocker(Kind::Device, m)),
+            Self::Load(m) => Ok(cpu_blocker(Kind::KernelCompile, m)),
+            Self::Memory(m) => Ok(cpu_blocker(Kind::Capacity, m)),
+            Self::Request(Mismatch::Liveness) => {
+                Ok(cpu_blocker(Kind::Liveness, Mismatch::Liveness))
+            }
             Self::Metadata(Metadata::Checks(checks)) => Ok(checks.into_blocker("GPU")),
+            // known outcomes the GPU's evidence format does not carry: the GPU model has no
+            // effects, so automatic mode can fall back to the CPU safely
+            Self::Evidence(
+                e @ (Evidence::InitView
+                | Evidence::UnraisedInvariant(_)
+                | Evidence::PrunedProperty(_)),
+            ) => Ok(cpu_blocker(Kind::UnsupportedConstruct, e)),
+            Self::Evidence(e @ Evidence::OrderedRecord(err)) if err.is_unsupported() => {
+                Ok(cpu_blocker(Kind::UnsupportedConstruct, e))
+            }
             other @ (Self::Driver(_)
-            | Self::Evidence(_)
             | Self::Claim(_)
+            | Self::Evidence(
+                Evidence::DisplayOnly
+                | Evidence::Ordered(_)
+                | Evidence::OrderedRecord(_)
+                | Evidence::TraceLimit(_)
+                | Evidence::Unreached(_)
+                | Evidence::Broken(_)
+                | Evidence::Trace(_)
+                | Evidence::Device(_)
+                | Evidence::Disagree(_)
+                | Evidence::UnknownInvariant(_)
+                | Evidence::Code(_)
+                | Evidence::UnnamedConstraint(_)
+                | Evidence::UnnamedActionConstraint(_)
+                | Evidence::Index
+                | Evidence::Site(_)
+                | Evidence::UnknownRaised,
+            )
             | Self::Metadata(
                 Metadata::Init(_) | Metadata::UnnamedInvariant(_) | Metadata::NoSlots,
             )
@@ -168,6 +238,7 @@ impl DeviceStop {
             SearchError::Init(e) => Self::Metadata(Metadata::Init(e)),
             SearchError::Checks(r) => Self::Metadata(r.into()),
             SearchError::Inconsistent(i) => Self::Evidence(Evidence::Device(i)),
+            SearchError::OrderedRecord(e) => Self::Evidence(Evidence::OrderedRecord(e)),
             // a typed capacity stop is a claim, which `settle` makes before this
             SearchError::CapacityLimit { message, .. } => Self::Driver(message),
         }
@@ -194,6 +265,8 @@ pub enum Evidence {
     DisplayOnly,
     /// The ordered walk refused the backend's occurrence evidence
     Ordered(&'static str),
+    /// Decoding the device's ordered records failed with a typed reason
+    OrderedRecord(OrderedRecordError),
     /// The ordered walk needed more states than the trace limit
     TraceLimit(u64),
     /// The ordered walk explored every reachable state without meeting the stop
@@ -234,6 +307,7 @@ impl fmt::Display for Evidence {
         match self {
             Self::DisplayOnly => f.write_str("the tracer has no ordered evidence to settle a run"),
             Self::Ordered(m) => write!(f, "the ordered trace refused the device's evidence: {m}"),
+            Self::OrderedRecord(e) => write!(f, "{e}"),
             Self::TraceLimit(n) => {
                 write!(f, "the trace search passed --trace-limit ({n} states)")
             }
@@ -361,7 +435,10 @@ pub fn settle<X: Expand>(
     request: &DeviceRequest<'_>,
     search: Result<PlainOutcome, SearchError>,
     tracer: &mut X,
-) -> Result<DeviceExit, DeviceStop> {
+) -> Result<DeviceExit, DeviceStop>
+where
+    X::Error: TraceExpandError,
+{
     settle_with(request, search, || Ok(tracer))
 }
 
@@ -376,6 +453,7 @@ pub fn settle_with<T, O>(
 where
     T: DerefMut,
     T::Target: Expand + Sized,
+    <T::Target as Expand>::Error: TraceExpandError,
     O: FnOnce() -> Result<T, SearchError>,
 {
     let open = || open().map_err(DeviceStop::of_search);
@@ -423,13 +501,16 @@ where
     Ok(exit)
 }
 
-fn trace_error<E: fmt::Display>(e: TraceError<E>) -> DeviceStop {
+fn trace_error<E: TraceExpandError>(e: TraceError<E>) -> DeviceStop {
     DeviceStop::Evidence(match e {
         TraceError::Evidence(m) => Evidence::Ordered(m),
         TraceError::Limit(n) => Evidence::TraceLimit(n),
         TraceError::Unreached(n) => Evidence::Unreached(n),
         TraceError::Broken(i) => Evidence::Broken(i),
-        TraceError::Expand(e) => Evidence::Trace(e.to_string()),
+        TraceError::Expand(e) => match e.ordered_record() {
+            Some(err) => Evidence::OrderedRecord(err),
+            None => Evidence::Trace(e.to_string()),
+        },
     })
 }
 
@@ -478,13 +559,19 @@ fn ordered_roots<X: Expand>(
     tracer: &mut X,
     generated: u64,
     seeded: u64,
-) -> Result<u64, DeviceStop> {
+) -> Result<u64, DeviceStop>
+where
+    X::Error: TraceExpandError,
+{
     if tracer.action_ids().is_empty() {
         return Err(Evidence::DisplayOnly.into());
     }
     let stream = tracer
         .ordered_init()
-        .map_err(|e| Evidence::Trace(e.to_string()))?
+        .map_err(|e| match e.ordered_record() {
+            Some(err) => Evidence::OrderedRecord(err),
+            None => Evidence::Trace(e.to_string()),
+        })?
         .ok_or(Evidence::DisplayOnly)?;
     if stream.len() as u64 != generated {
         return Err(Disagreement::InitLength {

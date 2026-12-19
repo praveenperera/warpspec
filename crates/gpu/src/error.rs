@@ -5,6 +5,8 @@ use std::fmt;
 pub use warpspec_abi::CapacityKind;
 use warpspec_lir::meta::{ChecksRefusal, InitError};
 
+use crate::trace::OrderedRecordError;
+
 /// Typed runtime capacity stop raised by GPU orchestration (frontier/candidate overflow or
 /// compact set exhaustion), carrying both the [`CapacityKind`] and human display message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub enum SearchError {
     Checks(ChecksRefusal),
     /// The device's own words contradict each other, so they settle nothing.
     Inconsistent(Inconsistency),
+    /// Decoding the device's ordered trace records failed with a typed reason.
+    OrderedRecord(OrderedRecordError),
 }
 
 impl fmt::Display for SearchError {
@@ -63,6 +67,7 @@ impl fmt::Display for SearchError {
             Self::Init(e) => write!(f, "{e}"),
             Self::Checks(r) => write!(f, "{r}"),
             Self::Inconsistent(i) => write!(f, "checker error: {i}"),
+            Self::OrderedRecord(e) => write!(f, "{e}"),
         }
     }
 }

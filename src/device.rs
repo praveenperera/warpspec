@@ -34,6 +34,12 @@ pub use result::{
     DeviceExit, DeviceStop, Disagreement, Evidence, LevelProgress, settle, settle_with,
 };
 
+/// Single owner of the GPU-to-CPU fallback blocker with the standard `--cpu` hint
+#[allow(dead_code)]
+pub fn cpu_blocker(kind: warpspec_lir::gpu::Kind, why: impl ToString) -> warpspec_lir::Blocker {
+    warpspec_lir::Blocker::new(kind, why.to_string(), "run with --cpu")
+}
+
 /// The GPU backend a run uses
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -446,6 +452,7 @@ pub fn run_package(
     constraints: ConstraintNames,
 ) -> Result<DeviceExit, DeviceStop> {
     let checks_liveness = package.checks_liveness();
+    // preflight refuses --trace-limit until device search wires a user cap
     let limit = NonZeroU64::MAX;
     let name = claim.model.as_str();
     match target {

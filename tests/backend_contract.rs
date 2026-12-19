@@ -39,17 +39,26 @@ fn fixture(cfg: &str) -> tempfile::TempDir {
     dir
 }
 
-fn check(cfg: &str, args: &[&str], cuda: Option<&str>, exit: i32) -> Value {
+fn check_spec(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    args: &[&str],
+    cuda: Option<&str>,
+    exit: i32,
+) -> Value {
     static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
         jsonschema::draft202012::new(
             &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
         )
         .unwrap()
     });
-    let dir = fixture(cfg);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
+    fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.current_dir(dir.path())
-        .args(["check", "Cut.tla", "--json"])
+        .args(["check", &format!("{name}.tla"), "--json"])
         .args(args)
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_CUDA_BACKEND")
@@ -63,6 +72,17 @@ fn check(cfg: &str, args: &[&str], cuda: Option<&str>, exit: i32) -> Value {
     assert_eq!(out.status.code(), Some(exit), "{cmd:?}: {r}");
     assert_eq!(r["exit_code"], exit);
     r
+}
+
+fn check(cfg: &str, args: &[&str], cuda: Option<&str>, exit: i32) -> Value {
+    check_spec(
+        "Cut",
+        CUT,
+        &format!("INIT Init\nNEXT Next\n{cfg}\n"),
+        args,
+        cuda,
+        exit,
+    )
 }
 
 fn cut(args: &[&str], cuda: Option<&str>, backend: &str, cpu: Option<&str>) {
@@ -138,6 +158,8 @@ fn cpu_selection_bypasses_device_admission() {
         (&["--cpu", "--cpu-backend", "jit"], "jit"),
         (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
         (&["--cpu", "--cpu-backend", "interp"], "interp"),
+        (&["--cpu-backend", "jit"], "jit"),
+        (&["--cpu-backend", "rustc"], "rustc"),
         (&["--cpu-backend", "interp"], "interp"),
     ] {
         let r = check("", args, Some("oxide"), 0);
@@ -146,40 +168,140 @@ fn cpu_selection_bypasses_device_admission() {
         assert!(r["gpu_ineligible"].is_null());
         assert_eq!(r["stats"]["generated"], 4);
     }
-    // --cpu-backend without --cpu still selects the CPU engine on GPU fallback
-    let fallback = check("", &["--cpu-backend", "rustc"], Some("oxide"), 0);
+    // --cpu-backend auto still tries the GPU first and falls back on decline
+    let fallback = check("", &["--cpu-backend", "auto"], Some("oxide"), 0);
     assert_eq!(fallback["backend"], "cpu");
-    assert_eq!(fallback["cpu_backend"], "rustc");
+    assert_eq!(fallback["cpu_backend"], "jit");
     assert_eq!(fallback["gpu_ineligible"]["outcome"], "cpu_fallback");
     assert_eq!(fallback["gpu_ineligible"]["blockers"][0]["kind"], "mode");
 }
 
-// GPU ordered records cannot yet name a raising CONSTRAINT, so the device returns
-// DeviceStop::Evidence; both forced --gpu and automatic mode must stop rather than
-// quietly retrying on the CPU
-fn check_constraint_div_zero_stops_without_cpu_fallback(args: &[&str], cuda: Option<&str>) {
-    let r = check("CONSTRAINT Bad", args, cuda, 1);
-    assert_eq!(r["result"], "stopped", "{r}");
-    assert_eq!(r["error"]["kind"], "runner", "{r}");
-    assert_eq!(r["error"]["reason"], "unsupported", "{r}");
+// outcomes the GPU evidence format cannot carry (raising CONSTRAINT, raising invariant,
+// unassigned primed variable) are typed declines: forced --gpu refuses with a --cpu hint,
+// and automatic mode falls back to CPU and matches TLC's exit code, counts, and trace
+fn check_unsupported_gpu_evidence_falls_back_to_tlc(cuda: Option<&str>) {
+    // 1. raising CONSTRAINT: TLC exit 255, 3 generated / 2 distinct, trace [0, 1, 2]
+    let forced_c = check("CONSTRAINT Bad", &["--gpu"], cuda, 1);
+    assert_eq!(forced_c["result"], "stopped", "{forced_c}");
+    assert_eq!(
+        forced_c["gpu_ineligible"]["outcome"], "refused",
+        "{forced_c}"
+    );
+    assert_eq!(
+        forced_c["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+        "{forced_c}"
+    );
+    assert_eq!(
+        forced_c["gpu_ineligible"]["blockers"][0]["hint"], "run with --cpu",
+        "{forced_c}"
+    );
     assert!(
-        r["error"]["message"]
+        forced_c["gpu_ineligible"]["blockers"][0]["reason"]
             .as_str()
             .is_some_and(|m| m.contains("constraint the device does not name")),
-        "{r}"
+        "{forced_c}"
     );
-    for key in [
-        "backend",
-        "cpu_backend",
-        "device",
-        "threads",
-        "stats",
-        "trace",
-        "violation",
-        "gpu_ineligible",
-    ] {
-        assert!(r[key].is_null(), "{key} must be null: {r}");
-    }
+    let auto_c = check("CONSTRAINT Bad", &[], cuda, 255);
+    assert_eq!(auto_c["backend"], "cpu", "{auto_c}");
+    assert_eq!(auto_c["result"], "error", "{auto_c}");
+    assert_eq!(
+        auto_c["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{auto_c}"
+    );
+    assert_eq!(auto_c["stats"]["generated"], 3, "{auto_c}");
+    assert_eq!(auto_c["stats"]["distinct"], 2, "{auto_c}");
+    assert_eq!(
+        auto_c["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["vars"]["x"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+
+    // 2. raising invariant: TLC exit 76, 2 generated / 2 distinct / depth 2, trace [0, 1]
+    const RAISE_INV: &str = "\
+---- MODULE RaiseInv ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+Inv == 1 \\div (1 - x) > 0
+====
+";
+    const RAISE_INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let forced_i = check_spec("RaiseInv", RAISE_INV, RAISE_INV_CFG, &["--gpu"], cuda, 1);
+    assert_eq!(forced_i["result"], "stopped", "{forced_i}");
+    assert_eq!(
+        forced_i["gpu_ineligible"]["outcome"], "refused",
+        "{forced_i}"
+    );
+    assert_eq!(
+        forced_i["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+        "{forced_i}"
+    );
+    assert_eq!(
+        forced_i["gpu_ineligible"]["blockers"][0]["hint"], "run with --cpu",
+        "{forced_i}"
+    );
+    let auto_i = check_spec("RaiseInv", RAISE_INV, RAISE_INV_CFG, &[], cuda, 76);
+    assert_eq!(auto_i["backend"], "cpu", "{auto_i}");
+    assert_eq!(auto_i["result"], "error", "{auto_i}");
+    assert_eq!(
+        auto_i["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{auto_i}"
+    );
+    assert_eq!(auto_i["stats"]["generated"], 2, "{auto_i}");
+    assert_eq!(auto_i["stats"]["distinct"], 2, "{auto_i}");
+    assert_eq!(auto_i["stats"]["depth"], 2, "{auto_i}");
+    assert_eq!(
+        auto_i["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["vars"]["x"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+
+    // 3. unassigned primed variable: TLC exit 75, 2 generated / 1 distinct / depth 1
+    const UNASSIGNED: &str = "\
+---- MODULE Unassigned ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x < 2 /\\ x' = x + 1
+====
+";
+    const UNASSIGNED_CFG: &str = "INIT Init\nNEXT Next\n";
+    let forced_u = check_spec(
+        "Unassigned",
+        UNASSIGNED,
+        UNASSIGNED_CFG,
+        &["--gpu"],
+        cuda,
+        1,
+    );
+    assert_eq!(forced_u["result"], "stopped", "{forced_u}");
+    assert_eq!(
+        forced_u["gpu_ineligible"]["outcome"], "refused",
+        "{forced_u}"
+    );
+    assert_eq!(
+        forced_u["gpu_ineligible"]["blockers"][0]["hint"], "run with --cpu",
+        "{forced_u}"
+    );
+    let auto_u = check_spec("Unassigned", UNASSIGNED, UNASSIGNED_CFG, &[], cuda, 75);
+    assert_eq!(auto_u["backend"], "cpu", "{auto_u}");
+    assert_eq!(auto_u["result"], "error", "{auto_u}");
+    assert_eq!(
+        auto_u["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{auto_u}"
+    );
+    assert_eq!(auto_u["stats"]["generated"], 2, "{auto_u}");
+    assert_eq!(auto_u["stats"]["distinct"], 1, "{auto_u}");
+    assert_eq!(auto_u["stats"]["depth"], 1, "{auto_u}");
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -187,8 +309,7 @@ fn check_constraint_div_zero_stops_without_cpu_fallback(args: &[&str], cuda: Opt
 fn metal_and_automatic_selection() {
     cut(&["--gpu"], None, "metal", None);
     cut(&[], None, "metal", None);
-    check_constraint_div_zero_stops_without_cpu_fallback(&["--gpu"], None);
-    check_constraint_div_zero_stops_without_cpu_fallback(&[], None);
+    check_unsupported_gpu_evidence_falls_back_to_tlc(None);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -206,8 +327,7 @@ fn cuda_compilers() {
     }
     for compiler in ["ptx", "nvrtc"] {
         cut(&["--gpu"], Some(compiler), "gpu", None);
-        check_constraint_div_zero_stops_without_cpu_fallback(&["--gpu"], Some(compiler));
-        check_constraint_div_zero_stops_without_cpu_fallback(&[], Some(compiler));
+        check_unsupported_gpu_evidence_falls_back_to_tlc(Some(compiler));
     }
 }
 
@@ -233,7 +353,7 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
         "expected GPU fallback note on stderr: {stderr:?}"
     );
     // fallback note also appears on stderr when the CPU fallback itself stops
-    let fallback_stop = run_text(&["--cpu-backend", "jit", "--threads", "2"]);
+    let fallback_stop = run_text(&["--slots", "1"]);
     assert_eq!(fallback_stop.status.code(), Some(1));
     let stop_stderr = String::from_utf8_lossy(&fallback_stop.stderr);
     assert!(
@@ -342,6 +462,27 @@ fn forced_refusal_and_automatic_fallback() {
             fallback["gpu_ineligible"]["blockers"],
             r["gpu_ineligible"]["blockers"]
         );
+        if cfg.is_empty() {
+            assert_eq!(fallback["result"], "ok", "{fallback}");
+            assert_eq!(fallback["stats"]["generated"], 4, "{fallback}");
+            assert_eq!(fallback["stats"]["distinct"], 3, "{fallback}");
+            assert_eq!(fallback["stats"]["depth"], 3, "{fallback}");
+        } else {
+            assert_eq!(fallback["result"], "violation", "{fallback}");
+            assert_eq!(fallback["violation"]["property"], "Inv", "{fallback}");
+            assert_eq!(fallback["stats"]["generated"], 3, "{fallback}");
+            assert_eq!(fallback["stats"]["distinct"], 3, "{fallback}");
+            assert_eq!(fallback["stats"]["depth"], 3, "{fallback}");
+            assert_eq!(
+                fallback["trace"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["vars"]["x"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [0, 1, 2]
+            );
+        }
     }
 }
 

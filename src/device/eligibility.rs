@@ -1,7 +1,9 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{BOUNDED_REASON, Path, execute};
 use crate::{
-    device::{Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, run_package},
+    device::{
+        Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, cpu_blocker, run_package,
+    },
     report,
     request::{Backend as Selection, Cpu, CudaBackend},
     runner::canonical,
@@ -91,10 +93,6 @@ impl Decline {
     }
 }
 
-fn blocker(kind: Kind, why: impl ToString) -> Blocker {
-    Blocker::new(kind, why.to_string(), "run with --cpu")
-}
-
 fn platform(cuda: Option<CudaBackend>) -> Platform {
     if cfg!(target_os = "macos") && cuda.is_none() {
         Platform::Metal
@@ -104,7 +102,7 @@ fn platform(cuda: Option<CudaBackend>) -> Platform {
 }
 
 pub(super) fn mode(cuda: Option<CudaBackend>, why: &str, output: &mut report::Output) -> Stop {
-    refuse(platform(cuda), blocker(Kind::Mode, why), output)
+    refuse(platform(cuda), cpu_blocker(Kind::Mode, why), output)
 }
 
 pub(super) fn mode_without_cpu(
@@ -169,16 +167,21 @@ pub(super) fn dispatch(
 ) -> Result<report::Completion, Stop> {
     let (cuda, fallback_cpu, forced) = match selection {
         Selection::Cpu(cpu) => return execute(ready, cpu, bounded, opts, output),
+        // an explicit non-auto --cpu-backend selects that CPU engine directly
         Selection::Automatic {
-            cpu: Cpu::Interp, ..
-        } => return execute(ready, Cpu::Interp, bounded, opts, output),
-        Selection::Automatic { cpu, cuda } => (cuda, cpu, false),
+            cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
+            ..
+        } => return execute(ready, cpu, bounded, opts, output),
+        Selection::Automatic {
+            cpu: Cpu::Auto,
+            cuda,
+        } => (cuda, Cpu::Auto, false),
         Selection::Gpu { cuda } => (cuda, Cpu::Auto, true),
     };
     let backend = platform(cuda);
     let outcome = match (backend, cuda) {
         (_, Some(CudaBackend::Oxide)) => Attempt::Declined(
-            blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
+            cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
                 .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
         ),
         (Platform::Metal, _) => attempt(&ready, Backend::Metal, bounded, opts, output),
@@ -212,7 +215,7 @@ pub(super) fn dispatch(
 }
 
 fn unsupported(why: impl ToString) -> Blocker {
-    blocker(Kind::UnsupportedConstruct, why)
+    cpu_blocker(Kind::UnsupportedConstruct, why)
 }
 
 fn compile_error(error: DeclineReason) -> Blocker {
@@ -220,12 +223,12 @@ fn compile_error(error: DeclineReason) -> Blocker {
         DeclineReason::UncompiledCheck {
             kind: CheckKind::Temporal,
             name,
-        } => return blocker(Kind::Liveness, &error).about(SubjectKind::Property, name),
+        } => return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name),
         DeclineReason::ResourceLimit { .. } | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
         DeclineReason::UnsupportedEffect { .. } => Kind::CpuOnlyBuiltin,
         _ => Kind::UnsupportedConstruct,
     };
-    blocker(kind, error)
+    cpu_blocker(kind, error)
 }
 
 fn no_gpu_env() -> Option<Blocker> {
@@ -251,19 +254,19 @@ fn probe_device(target: Backend) -> Result<(), Blocker> {
             {
                 warpspec_metal::runtime::Gpu::new()
                     .map(|_| ())
-                    .map_err(|e| blocker(Kind::Device, e))
+                    .map_err(|e| cpu_blocker(Kind::Device, e))
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
             {
-                Err(blocker(Kind::Device, crate::device::metal::UNAVAILABLE))
+                Err(cpu_blocker(Kind::Device, crate::device::metal::UNAVAILABLE))
             }
         }
         Backend::Cuda(_) => {
             let count = warpspec_cuda::driver::Driver::load()
                 .and_then(|driver| driver.device_count())
-                .map_err(|e| blocker(Kind::Device, e))?;
+                .map_err(|e| cpu_blocker(Kind::Device, e))?;
             if count == 0 {
-                return Err(blocker(Kind::Device, "no CUDA device found"));
+                return Err(cpu_blocker(Kind::Device, "no CUDA device found"));
             }
             Ok(())
         }
@@ -287,8 +290,9 @@ fn constraint_names(
     })
 }
 
-// only pre-execution or capacity declines may retry on CPU; broken evidence or an internal
-// device/claim defect stops in both forced and automatic modes
+// pre-execution, capacity, and known GPU evidence-format declines may retry on CPU (GPU
+// models have no effects); driver faults, metadata corruption, and contradictory evidence
+// stop in both forced and automatic modes
 fn attempt<'a>(
     ready: &ReadyRun<'a, Recorded>,
     target: Backend,
@@ -297,7 +301,7 @@ fn attempt<'a>(
     output: &mut report::Output,
 ) -> Attempt<BoundClaim<'a>> {
     if bounded {
-        return Attempt::Declined(blocker(Kind::Mode, BOUNDED_REASON));
+        return Attempt::Declined(cpu_blocker(Kind::Mode, BOUNDED_REASON));
     }
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
@@ -310,7 +314,7 @@ fn attempt<'a>(
     // check cheap obligation/feature blockers before probing hardware or compiling GPU code
     if let Some(first) = input.checks.temporal.first() {
         return Attempt::Declined(
-            blocker(
+            cpu_blocker(
                 Kind::Liveness,
                 format!(
                     "temporal property {} is not supported on GPU",
@@ -388,16 +392,20 @@ fn attempt<'a>(
 
 fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
     match reason {
-        ClaimStop::Capacity { .. } | ClaimStop::Encoding { .. } => Attempt::Declined(blocker(
+        ClaimStop::Capacity { limit } => Attempt::Declined(cpu_blocker(
             Kind::Capacity,
-            format!("GPU search stopped: {reason:?}"),
+            format!("GPU search reached its {} capacity limit", limit.as_wire()),
         )),
-        ClaimStop::Refusal { .. } => Attempt::Declined(blocker(
+        ClaimStop::Encoding { site } => Attempt::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
-            format!("GPU search stopped: {reason:?}"),
+            format!("GPU encoding overflow at site {site}"),
         )),
-        ClaimStop::Internal { .. } => Attempt::Damaged(Stop::Unsupported(format!(
-            "GPU search stopped with internal error: {reason:?}"
+        ClaimStop::Refusal { reason } => {
+            Attempt::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
+        }
+        ClaimStop::Internal { message } => Attempt::Damaged(Stop::Unsupported(format!(
+            "GPU search failed: {}",
+            message.as_str()
         ))),
     }
 }
@@ -413,14 +421,36 @@ fn classify_device_stop<T>(error: DeviceStop) -> Attempt<T> {
 mod tests {
     use super::*;
     use crate::device::{Evidence, Metadata, Mismatch};
+    use std::num::NonZeroU64;
+    use warpspec_abi::SiteRef;
     use warpspec_abi::stop::CapacityKind;
     use warpspec_abi::wire::claim::ClaimError;
+    use warpspec_gpu::Inconsistency;
+    use warpspec_gpu::trace::OrderedRecordError;
 
     #[test]
     fn broken_evidence_and_internal_errors_are_damaged_not_declines() {
         for err in [
             DeviceStop::Driver("checker error: visited set inconsistency".into()),
             DeviceStop::Evidence(Evidence::DisplayOnly),
+            DeviceStop::Evidence(Evidence::Device(Inconsistency::EmptyStop)),
+            DeviceStop::Evidence(Evidence::Broken(0)),
+            DeviceStop::Evidence(Evidence::UnknownInvariant(0)),
+            DeviceStop::Evidence(Evidence::Code(0)),
+            DeviceStop::Evidence(Evidence::Index),
+            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Length)),
+            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Outcome {
+                at: 0,
+            })),
+            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Copy { at: 0 })),
+            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Fault {
+                at: 0,
+                code: 0,
+            })),
+            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::Fork,
+            })),
             DeviceStop::Claim(ClaimError::Evidence),
             DeviceStop::Request(Mismatch::Model),
             DeviceStop::Metadata(Metadata::NoSlots),
@@ -430,12 +460,36 @@ mod tests {
                 "expected Damaged stop"
             );
         }
-        assert!(matches!(
+        let Attempt::Damaged(Stop::Unsupported(msg)) =
             classify_claim_stop::<()>(&ClaimStop::Internal {
                 message: "kernel fault".to_owned().try_into().unwrap(),
+            })
+        else {
+            panic!("expected Damaged stop");
+        };
+        assert_eq!(msg, "GPU search failed: kernel fault");
+    }
+
+    #[test]
+    fn unsupported_gpu_evidence_formats_are_declines_not_damage() {
+        for evidence in [
+            Evidence::InitView,
+            Evidence::UnraisedInvariant(0),
+            Evidence::PrunedProperty(0),
+            Evidence::OrderedRecord(OrderedRecordError::Constraint { at: 0 }),
+            Evidence::OrderedRecord(OrderedRecordError::Unassigned { at: 0 }),
+            Evidence::OrderedRecord(OrderedRecordError::Site {
+                at: 0,
+                site: SiteRef::Generated,
             }),
-            Attempt::Damaged(_)
-        ));
+        ] {
+            let Attempt::Declined(b) = classify_device_stop::<()>(DeviceStop::Evidence(evidence))
+            else {
+                panic!("expected Declined for unsupported GPU evidence");
+            };
+            assert_eq!(b.kind, Kind::UnsupportedConstruct);
+            assert_eq!(b.hint, "run with --cpu");
+        }
     }
 
     #[test]
@@ -474,12 +528,29 @@ mod tests {
             };
             assert_eq!(decline.stop_kind(), expected_stop_kind);
         }
-        assert!(matches!(
-            classify_claim_stop::<()>(&ClaimStop::Capacity {
-                limit: CapacityKind::TableFull,
-            }),
-            Attempt::Declined(b) if b.kind == Kind::Capacity
-        ));
+        let Attempt::Declined(cap) = classify_claim_stop::<()>(&ClaimStop::Capacity {
+            limit: CapacityKind::TableFull,
+        }) else {
+            panic!("expected Declined for Capacity");
+        };
+        assert_eq!(cap.kind, Kind::Capacity);
+        assert_eq!(
+            cap.reason,
+            "GPU search reached its table_full capacity limit"
+        );
+        let Attempt::Declined(enc) = classify_claim_stop::<()>(&ClaimStop::Encoding {
+            site: NonZeroU64::new(7).unwrap(),
+        }) else {
+            panic!("expected Declined for Encoding");
+        };
+        assert_eq!(enc.kind, Kind::UnsupportedConstruct);
+        assert_eq!(enc.reason, "GPU encoding overflow at site 7");
+        let decline = Decline {
+            backend: Platform::Cuda,
+            outcome: Outcome::Refused,
+            blockers: [enc],
+        };
+        assert_eq!(decline.stop_kind(), StopKind::Runner);
     }
 
     #[test]

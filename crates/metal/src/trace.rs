@@ -128,7 +128,7 @@ impl TraceDevice for MetalTraceDev {
                 inv: read(&inv, total),
             }
         };
-        records.builds(w, cw).map_err(|e| eyre!("{e}"))
+        records.builds(w, cw).map_err(eyre::Report::new)
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>)> {
