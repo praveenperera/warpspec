@@ -114,7 +114,7 @@ fn guard_unfiltered_audit() {
 }
 
 /// The backend a test names for the default backend checked cold with tier 0 on, as a user's
-/// first check runs: [`warpspec`] passes it as `--cpu-backend auto --no-cache` and leaves tier 0
+/// first check runs: [`warpspec`] passes it as `--cpu-backend auto` and leaves tier 0
 /// on, so a suite looping over its backends checks tier 0's verdicts against TLC's too
 pub const AUTO_COLD: &str = "auto-cold";
 
@@ -132,17 +132,9 @@ pub fn warpspec(args: &[&str]) -> Command {
     let cold = args
         .windows(2)
         .any(|w| w[0] == "--cpu-backend" && w[1] == AUTO_COLD);
-    let mut args: Vec<&str> = args.iter().map(|a| cpu_backend(a)).collect();
-    // a build-only run fills the cache and never runs tier 0, so it stays cached
-    if cold && !args.contains(&"--no-cache") && !args.contains(&"--build-only") {
-        args.push("--no-cache");
-    }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-    cmd.args(&args)
-        .arg("--cache-dir")
-        .arg(cache_dir())
-        // the shared test cache holds the rustc host target dir and every test's models
-        .env("WARPSPEC_CACHE_MAX", "2G")
+    cmd.args(args.iter().map(|a| cpu_backend(a)))
+        .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .env_remove("WARPSPEC_TIER0_RACE")
@@ -208,13 +200,16 @@ pub fn stdout(o: &Output) -> String {
 }
 
 pub fn json(o: &Output) -> Value {
-    serde_json::from_str(stdout(o).trim()).unwrap_or_else(|e| {
-        panic!(
-            "stdout is not one JSON object ({e}): {}\nstderr: {}",
-            stdout(o),
-            String::from_utf8_lossy(&o.stderr)
-        )
-    })
+    let report: serde_json::Map<String, Value> =
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not one JSON object ({e}): {}\nstderr: {}",
+                stdout(o),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        });
+    assert!(!report.is_empty(), "empty JSON report: {o:?}");
+    Value::Object(report)
 }
 
 /// distinct, generated and depth from a JSON report

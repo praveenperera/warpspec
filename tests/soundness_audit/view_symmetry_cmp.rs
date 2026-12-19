@@ -3,6 +3,9 @@
 //! `rustc`, `--compact`, `--spill`). Every expected verdict, count, and trace is confirmed
 //! against bundled `tla2tools.jar`.
 
+#[path = "../support/pipeline.rs"]
+mod pipeline;
+
 use std::path::Path;
 
 use serde_json::Value;
@@ -46,12 +49,7 @@ fn check_matrix(
     let (spec, conf) = write_spec(dir, name, tla, cfg);
 
     // 1. --cpu-backend interp
-    let (code, v) = check_with(
-        &spec,
-        &conf,
-        &["--cpu-backend", "interp", "--no-cache"],
-        &[],
-    );
+    let (code, v) = check_with(&spec, &conf, &["--cpu-backend", "interp"], &[]);
     assert_report(&format!("{name} interp"), code, v, tier0_want);
 
     let promoted_want = if matches!(compiled_want, Tlc::Refused) {
@@ -81,14 +79,14 @@ fn check_auto_and_compiled(
 ) {
     let spill = dir.join(format!("spill_{name}"));
     // 2. AUTO_COLD (default backend, cold check with tier 0 enabled)
-    let (code, v) = check_with(spec, conf, &["--cpu-backend", AUTO_COLD, "--no-cache"], &[]);
+    let (code, v) = check_with(spec, conf, &["--cpu-backend", AUTO_COLD], &[]);
     assert_report(&format!("{name} auto-cold"), code, v, cold);
 
     // 3. Promoted auto (cold tier 0 capped at 0 states, exercising compiled -> tier-0 fallback)
     let (code, v) = check_with(
         spec,
         conf,
-        &["--cpu-backend", "auto", "--no-cache"],
+        &["--cpu-backend", "auto"],
         &[("WARPSPEC_TIER0_MAX_STATES", "0")],
     );
     assert_report(&format!("{name} auto-promoted"), code, v, promoted_want);
@@ -474,19 +472,11 @@ Next == x' = 1 /\ s' = {1, TRUE}
 "#;
     let (spec, conf) = write_spec(dir.path(), "ViewSymOmittedNorm", norm_tla, cfg);
     for (tag, args, env) in [
-        (
-            "interp",
-            &["--cpu-backend", "interp", "--no-cache"][..],
-            &[][..],
-        ),
-        (
-            "auto-cold",
-            &["--cpu-backend", AUTO_COLD, "--no-cache"][..],
-            &[][..],
-        ),
+        ("interp", &["--cpu-backend", "interp"][..], &[][..]),
+        ("auto-cold", &["--cpu-backend", AUTO_COLD][..], &[][..]),
         (
             "auto-promoted",
-            &["--cpu-backend", "auto", "--no-cache"][..],
+            &["--cpu-backend", "auto"][..],
             &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
         ),
     ] {
@@ -497,7 +487,7 @@ Next == x' = 1 /\ s' = {1, TRUE}
         );
     }
     for backend in ["jit", "rustc"] {
-        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend, "--no-cache"], &[]);
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
         assert!(
             matches!(code, Some(1) | Some(75)) && v["result"] != "ok",
             "{backend} must never exit 0: {v}"
@@ -692,32 +682,17 @@ PropPass == <>[](step \in {1, 2})
     for (tag, args, env) in [
         (
             "interp",
-            &[
-                "--cpu-backend",
-                "interp",
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ][..],
+            &["--cpu-backend", "interp", "--unsafe-symmetry-liveness"][..],
             &[][..],
         ),
         (
             "auto-cold",
-            &[
-                "--cpu-backend",
-                AUTO_COLD,
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ][..],
+            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
             &[][..],
         ),
         (
             "auto-promoted",
-            &[
-                "--cpu-backend",
-                "auto",
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ][..],
+            &["--cpu-backend", "auto", "--unsafe-symmetry-liveness"][..],
             &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
         ),
     ] {
@@ -749,32 +724,17 @@ PropFail == <>(step = 3)
     for (tag, args, env) in [
         (
             "interp",
-            &[
-                "--cpu-backend",
-                "interp",
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ][..],
+            &["--cpu-backend", "interp", "--unsafe-symmetry-liveness"][..],
             &[][..],
         ),
         (
             "auto-cold",
-            &[
-                "--cpu-backend",
-                AUTO_COLD,
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ][..],
+            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
             &[][..],
         ),
         (
             "auto-promoted",
-            &[
-                "--cpu-backend",
-                "auto",
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ][..],
+            &["--cpu-backend", "auto", "--unsafe-symmetry-liveness"][..],
             &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
         ),
     ] {
@@ -813,12 +773,7 @@ PropFail == <>(step = 3)
         let (code, v) = check_with(
             &spec,
             &conf,
-            &[
-                "--cpu-backend",
-                backend,
-                "--unsafe-symmetry-liveness",
-                "--no-cache",
-            ],
+            &["--cpu-backend", backend, "--unsafe-symmetry-liveness"],
             &[],
         );
         assert_report(
@@ -863,12 +818,7 @@ Prop == <>[](phase = 0)
     let (code, v) = check_with(
         &spec_a,
         &conf_a,
-        &[
-            "--cpu-backend",
-            AUTO_COLD,
-            "--unsafe-symmetry-liveness",
-            "--no-cache",
-        ],
+        &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"],
         &[],
     );
     assert_report(
@@ -884,6 +834,7 @@ Prop == <>[](phase = 0)
 fn symmetry_lir_uses_values_not_handle_order() {
     use std::sync::Arc;
     use warpspec_cranelift::Arena;
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
     use warpspec_intern::DynVal::{Bool, Func, Int, Model, Record, Seq, Set};
     use warpspec_lir::interp::{Error, Interp, Sink, Value};
     use warpspec_lir::ir::{ArenaFn, Int as Width};
@@ -909,10 +860,18 @@ fn symmetry_lir_uses_values_not_handle_order() {
     }
     let spec = "specs/regress/SymQueueGrow.tla";
     let cfg = "specs/regress/SymQueueGrow.cfg";
+    let fixture = pipeline::Fixture::load(
+        "SymQueueGrow",
+        &std::fs::read_to_string(spec).unwrap(),
+        &std::fs::read_to_string(cfg).unwrap(),
+    )
+    .unwrap();
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let package = fixture.compile(request, Default::default()).unwrap();
+    let module = package.lir().expect("verdict module");
     let report = json(&run(&["check", spec, cfg, "--gpu-report", "--json"]));
     assert_eq!(report["eligible"], false);
     assert_eq!(report["blockers"][0]["kind"], "interned_handle");
-    let module = warpspec_gen::fixtures::module("sym_queue_grow");
     for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
         let blocker = warpspec_lir::lower_module(module.clone(), "queue", dialect)
             .expect_err("CPU-only arena");
@@ -922,7 +881,7 @@ fn symmetry_lir_uses_values_not_handle_order() {
             "{blocker:?}"
         );
     }
-    let it = Interp::new(&module).unwrap();
+    let it = Interp::new(module).unwrap();
     let state = |h: u64| Value::Array(vec![Value::int(Width::U64, i128::from(h))]);
     for order in [["p1", "p2"], ["p2", "p1"]] {
         let mut queue = Queue {
@@ -1027,7 +986,6 @@ fn symmetry_simulation_refuses_temporal_traces() {
                 "5",
                 "--seed",
                 "1",
-                "--no-cache",
             ],
             &[],
         );
@@ -1076,9 +1034,6 @@ Next == Len(q) < 1 /\ q' = Append(q, {F, G})
             ],
         ] {
             let mut args = vec!["--cpu-backend", backend];
-            if backend == AUTO_COLD {
-                args.push("--no-cache");
-            }
             args.extend_from_slice(storage);
             let (code, v) = check_with(&spec, &cfg, &args, &[]);
             assert!(v["auto_widen"].is_null(), "{backend}: {v}");
@@ -1116,12 +1071,7 @@ fn symmetry_interned_initial_and_ambiguous_successor() {
         );
     let fault = Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"q":[],"x":0})]);
     let (spec, conf) = write_spec(dir.path(), "SymMulti", &multi, cfg);
-    let (code, v) = check_with(
-        &spec,
-        &conf,
-        &["--cpu-backend", "interp", "--no-cache"],
-        &[],
-    );
+    let (code, v) = check_with(&spec, &conf, &["--cpu-backend", "interp"], &[]);
     assert_report("SymMulti interp", code, v, &fault);
     check_auto_and_compiled(
         dir.path(),

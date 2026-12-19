@@ -17,7 +17,6 @@ fn tlc(args: &[&str], interval: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .arg("tlc")
         .args(args)
-        .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_PROGRESS_INTERVAL", interval)
         .current_dir(repo())
@@ -40,10 +39,33 @@ fn frames(out: &str) -> Vec<(u16, String)> {
             .and_then(|c| c.parse().ok())
             .expect("a code");
         let end = format!("@!@!@ENDMSG {code} @!@!@");
-        let text: Vec<&str> = lines.by_ref().take_while(|l| *l != end).collect();
+        let mut text = Vec::new();
+        loop {
+            let line = lines.next().unwrap_or_else(|| panic!("missing {end}"));
+            if line == end {
+                break;
+            }
+            text.push(line);
+        }
         frames.push((code, text.join("\n")));
     }
+    assert!(!frames.is_empty(), "no TLC frames");
     frames
+}
+
+#[test]
+fn incomplete_progress_frames_fail() {
+    let head = "@!@!@STARTMSG 2187:0 @!@!@";
+    assert_eq!(
+        frames(&format!("{head}\nsearch\n@!@!@ENDMSG 2187 @!@!@")),
+        [(2187, "search".into())]
+    );
+    for bad in ["", head, &format!("{head}\nsearch\n@!@!@ENDMSG 1000 @!@!@")] {
+        assert!(
+            std::panic::catch_unwind(|| frames(bad)).is_err(),
+            "accepted {bad:?}"
+        );
+    }
 }
 
 /// The counts of a `Progress(depth) at ...: G states generated (...), D distinct states found
@@ -72,11 +94,9 @@ fn progress_counts(text: &str) -> (u64, u64, u64) {
 #[test]
 fn tool_reports_progress_in_tlcs_frames_and_order() {
     // let the cold interpreter report before a compiled search starts again at Init
-    let dir = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["tlc", "-tool", "-workers", "1", "tests/specs/tlc/Grid"])
         .current_dir(repo())
-        .env("WARPSPEC_CACHE_DIR", dir.path())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
         .env_remove("WARPSPEC_TIER0")
@@ -354,7 +374,6 @@ fn live_tlc(name: &str, tool: bool, user_file: bool) -> (String, String) {
         .args(["tlc", "-workers", "1", "-config", cfg])
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_TIER0")
-        .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_TIER0_MAX_MS", "10000")
         .env("WARPSPEC_TIER0_MAX_STATES", "20000")
@@ -516,8 +535,6 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
             .arg(spec)
             .stdout(out)
             .env("WARPSPEC_NO_GPU", "1")
-            // the private spec path keeps the input cold while sharing the executable digest
-            .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env("WARPSPEC_TIER0_RACE", "off")
@@ -680,7 +697,6 @@ mod interrupted {
             .env("WARPSPEC_CPU_BACKEND", "interp")
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
-            .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
             .stdout(writer.try_clone().unwrap())
             .spawn()
             .unwrap();
@@ -742,8 +758,7 @@ mod interrupted {
                 .args(tool.then_some("-tool"))
                 .args(["-workers", "4"])
                 .arg(&spec)
-                .env("WARPSPEC_CPU_BACKEND", "interp")
-                .env("WARPSPEC_CACHE_DIR", harness::cache_dir());
+                .env("WARPSPEC_CPU_BACKEND", "interp");
             let text = interrupt(cmd, true, false);
             assert!(text.contains("on the CPU (interpreter)"), "{text}");
             assert_eq!(
@@ -773,7 +788,6 @@ mod interrupted {
                 cmd.arg("check");
             }
             cmd.arg(&spec)
-                .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
                 .env_remove("WARPSPEC_CPU_BACKEND")
                 .env_remove("WARPSPEC_TIER0")
                 .env_remove("WARPSPEC_TIER0_MAX_STATES")
@@ -793,12 +807,8 @@ mod interrupted {
         }
     }
 
-    #[test]
-    fn a_speculative_print_and_a_refusal_after_skipping_it_stay_private() {
-        use warpspec_trace::gen_meta::Effect;
-
-        let dir = tempfile::tempdir().unwrap();
-        let spec = model("SymView", dir.path(), 1_000_000);
+    fn printing_model(dir: &std::path::Path) -> std::path::PathBuf {
+        let spec = model("SymView", dir, 1_000_000);
         let source = read_to_string(&spec).unwrap();
         std::fs::write(
             &spec,
@@ -808,23 +818,61 @@ mod interrupted {
             ),
         )
         .unwrap();
-        // the child can finish after SIGTERM, so check its evidence independently
-        let dry = warpspec_gen::run_in_process([
-            "warpspec-gen",
-            "--no-effects",
-            spec.to_str().unwrap(),
-            spec.with_extension("cfg").to_str().unwrap(),
-            dir.path().join("out.rs").to_str().unwrap(),
-        ]);
-        assert_eq!(dry.exit_code, Some(1));
-        assert!(dry.meta.prints.is_empty());
-        assert_eq!(dry.meta.effects, Some(vec![Effect::Prints]));
+        spec
+    }
+
+    #[test]
+    fn speculative_startup_keeps_the_print_private_on_decline() {
+        use warpspec_gen::pipeline::{
+            self, CompileRequest, CompileTarget, EffectGrant, lower::LowerError,
+        };
+        use warpspec_interp::{
+            Limits, NoEffects, Options, RunConfig, StartupOutcome, Stop, startup,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = printing_model(dir.path());
+        let cfg = spec.with_extension("cfg");
+        let dry = RunConfig {
+            grant: NoEffects,
+            limits: Limits::default(),
+            options: Options::default(),
+        };
+        let stopped = startup(&spec, &cfg, dry, |_| Ok(())).unwrap_err();
+        assert!(matches!(stopped, Stop::Unsupported(_)), "{stopped:?}");
+
+        // recorded startup owns the one private print, even after the compiler declines
+        startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected a search")
+                };
+                let snapshot = ready.snapshot().unwrap();
+                let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+                let input = snapshot.compiler_input(request).unwrap();
+                assert!(matches!(
+                    pipeline::compile(&input, Default::default()),
+                    Err(LowerError::Declined(_))
+                ));
+                assert_eq!(ready.startup_prints(), [vec![r#""startup""#]]);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_speculative_print_and_a_refusal_after_skipping_it_stay_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = printing_model(dir.path());
         let prints = dir.path().join("prints");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args(["tlc", "-tool", "-userFile"])
             .arg(&prints)
             .arg(&spec)
-            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env_remove("WARPSPEC_TIER0")
             .env("WARPSPEC_TIER0_MAX_STATES", "1")
@@ -843,14 +891,7 @@ mod interrupted {
     fn symmetry_refusal_is_visible_during_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let spec = model("SymView", dir.path(), 1_000_000);
-        let mut cmd = harness::tier0(&[
-            "check",
-            spec.to_str().unwrap(),
-            "--cpu",
-            "--threads",
-            "1",
-            "--no-cache",
-        ]);
+        let mut cmd = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--threads", "1"]);
         cmd.env("WARPSPEC_TIER0_MAX_STATES", "1")
             .env("WARPSPEC_TIER0_RACE", "off");
         let text = interrupt(cmd, false, true);
@@ -871,7 +912,6 @@ VARIABLES q, x
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args(["tlc", "-tool"])
             .arg(&spec)
-            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env_remove("WARPSPEC_TIER0")
             .env("WARPSPEC_TIER0_MAX_STATES", "1")
@@ -890,18 +930,12 @@ VARIABLES q, x
 fn a_race_refusal_does_not_change_a_checked_json_result() {
     let dir = tempfile::tempdir().unwrap();
     let spec = model("SymView", dir.path(), 30_000);
-    let out = harness::tier0(&[
-        "check",
-        spec.to_str().unwrap(),
-        "--cpu",
-        "--no-cache",
-        "--json",
-    ])
-    .env("WARPSPEC_TIER0_MAX_STATES", "1")
-    .env("WARPSPEC_TIER0_RACE", "on")
-    .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
-    .output()
-    .unwrap();
+    let out = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--json"])
+        .env("WARPSPEC_TIER0_MAX_STATES", "1")
+        .env("WARPSPEC_TIER0_RACE", "on")
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
     let result = json(&out);
