@@ -235,7 +235,8 @@ impl Summaries {
                 }
             }
         }
-        self.corpus.check(expected, &mut invalid)?;
+        self.corpus
+            .check(&expected.previous, &expected.commit, &mut invalid)?;
         for (suite, compared) in [
             (
                 ComparisonSuite::TlcSuite,
@@ -386,11 +387,40 @@ fn stock_complete(a: &AggregateSummary) -> Result<bool> {
         .is_none())
 }
 
+fn models(tsv: &str) -> Result<BTreeMap<String, String>> {
+    let mut models = BTreeMap::new();
+    for line in tsv.lines().skip(1) {
+        let mut fields = line.split('\t');
+        let (Some(spec), Some(cfg), Some(mode)) = (fields.next(), fields.next(), fields.next())
+        else {
+            bail!("incomplete Examples row");
+        };
+        if mode != "exhaustive search" {
+            continue;
+        }
+        if spec.is_empty()
+            || cfg.is_empty()
+            || models.insert(cfg.to_owned(), spec.to_owned()).is_some()
+        {
+            bail!("empty or duplicate Examples model {cfg}");
+        }
+    }
+    if models.is_empty() {
+        bail!("empty Examples inventory");
+    }
+    Ok(models)
+}
+
 impl Corpus {
-    fn check(&self, expected: &Expected, invalid: &mut impl FnMut(String)) -> Result<()> {
+    fn check(
+        &self,
+        previous: &CommitSha,
+        candidate: &CommitSha,
+        invalid: &mut impl FnMut(String),
+    ) -> Result<()> {
         if EXAMPLES.trim() != self.examples.as_str()
-            || self.previous != expected.previous
-            || self.previous == expected.commit
+            || &self.previous != previous
+            || &self.previous == candidate
         {
             invalid("unexpected Examples or previous release revision".into());
         }
@@ -409,16 +439,9 @@ impl Corpus {
                 }),
             );
         }
-        let models: BTreeSet<_> = MODELS
-            .lines()
-            .filter_map(|l| {
-                let mut fields = l.split('\t');
-                let cfg = fields.nth(1)?;
-                (fields.next()? == "exhaustive search").then_some(cfg)
-            })
-            .collect();
+        let models = models(MODELS)?;
         for (backend, rows) in [("default", &self.default), ("jit", &self.jit)] {
-            if !rows.keys().map(String::as_str).eq(models.iter().copied()) {
+            if !rows.keys().eq(models.keys()) {
                 invalid(format!("incomplete {backend} corpus inventory"));
             }
             let mut matched = 0;

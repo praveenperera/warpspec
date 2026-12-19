@@ -1,6 +1,7 @@
 //! Collect the same typed records that release verification consumes
 
 use super::*;
+use crate::verify::conformance::Engine;
 use crate::{
     audit_shards::{self, Shard},
     util::{self, Waited},
@@ -14,10 +15,19 @@ use std::{
     time::Duration,
 };
 
+#[path = "corpus.rs"]
+mod corpus;
+
 #[derive(Debug, clap::Args)]
+#[command(
+    after_help = "Before tagging: cargo xtask release-evidence INPUTS --run corpus\n\
+    To assemble: cargo xtask release-evidence INPUTS --reuse-corpus INPUTS/corpus.json\n\
+    Keep the capture unchanged. Its checksum is saved in the shared Git directory.\n\
+    Without --reuse-corpus, assembly always runs the comparison."
+)]
 pub struct Options {
     directory: PathBuf,
-    /// Capture tlc-suite, cross-product, audit-K or a fuzz template
+    /// Capture corpus (corpus.json), tlc-suite, cross-product, audit-K or a fuzz template
     #[arg(long, conflicts_with = "inventory")]
     run: Option<String>,
     /// Reproduce a fuzz campaign with this seed
@@ -26,6 +36,10 @@ pub struct Options {
     /// Print the local test inventory, preserving the other platform
     #[arg(long)]
     inventory: bool,
+    /// Reuse a verified --run corpus file on the same host and Git repository
+    /// instead of building and running both releases again
+    #[arg(long, conflicts_with_all = ["run", "inventory"])]
+    reuse_corpus: Option<PathBuf>,
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -258,6 +272,7 @@ fn build(root: &Path) -> Result<PathBuf> {
 }
 
 enum Capture {
+    Corpus,
     CrossProduct,
     Audit(u32),
     TlcSuite,
@@ -270,6 +285,7 @@ enum Capture {
 impl Capture {
     fn parse(name: &str, seed: Option<u64>) -> Result<Self> {
         let suite = match (name, name.strip_prefix("audit-")) {
+            ("corpus", _) => Self::Corpus,
             ("cross-product", _) => Self::CrossProduct,
             ("tlc-suite", _) => Self::TlcSuite,
             (_, Some(index)) => {
@@ -310,6 +326,7 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
     let mut cmd = Command::new(env::current_exe()?);
     cmd.current_dir(root);
     let result = match suite {
+        Capture::Corpus => return corpus::capture(root, &head, work.path(), &path),
         Capture::CrossProduct => test_result(root, head.clone(), None)?,
         Capture::Audit(index) => test_result(root, head.clone(), Some(index))?,
         Capture::TlcSuite => {
@@ -361,7 +378,7 @@ struct ReportData {
     tool: String,
     exit_code: i32,
     result: WarpspecResult,
-    cpu_backend: Option<String>,
+    cpu_backend: Option<Engine>,
     stats: Option<Stats>,
     stopped_bfs: Option<Stats>,
     compiled_bfs: Option<Stats>,
@@ -378,19 +395,17 @@ struct Stats {
     depth: u64,
 }
 
-fn answer(mut report: ReportData, exit: Option<i32>, jit: bool) -> Result<Outcome> {
+fn answer(mut report: ReportData, exit: Option<i32>) -> Result<corpus::Run> {
     ensure!(
         report.tool == "warpspec" && exit == Some(report.exit_code),
         "invalid warpspec report"
     );
     if report.result == WarpspecResult::Stopped {
-        return Ok(Outcome::Stopped);
+        return Ok(corpus::Run::Stopped {
+            exit_code: report.exit_code,
+            engine: report.cpu_backend,
+        });
     }
-    ensure!(
-        !jit || report.result == WarpspecResult::Error
-            || report.cpu_backend.as_deref() == Some("jit"),
-        "wrong CPU backend"
-    );
     let totals = match report.stats.or(report.stopped_bfs).or(report.compiled_bfs) {
         None => Totals::Unreported,
         Some(Stats {
@@ -415,35 +430,47 @@ fn answer(mut report: ReportData, exit: Option<i32>, jit: bool) -> Result<Outcom
         report.error,
     ];
     let trace_sha256 = Sha256Digest::of(Sha256::digest(serde_json::to_vec(&trace)?));
-    Ok(Outcome::Answer(Answer {
-        verdict: report.result,
-        exit_code: report.exit_code,
-        totals,
-        trace_sha256,
-    }))
+    Ok(corpus::Run::Answer {
+        engine: report.cpu_backend,
+        answer: Answer {
+            verdict: report.result,
+            exit_code: report.exit_code,
+            totals,
+            trace_sha256,
+        },
+    })
 }
 
-fn check(bin: &Path, examples: &Path, spec: &str, cfg: &str, jit: bool) -> Result<Outcome> {
+fn check(bin: &Path, examples: &Path, spec: &str, cfg: &str, jit: bool) -> Result<corpus::Run> {
     let mut cmd = Command::new(bin);
     cmd.arg("check")
         .arg(examples.join(spec))
         .arg(examples.join(cfg))
-        .args(["--json", "--threads", "1", "--cpu", "--cpu-backend"]);
+        .args([
+            "--json",
+            "--threads",
+            &corpus::THREADS.to_string(),
+            "--cpu",
+            "--cpu-backend",
+        ]);
     if jit {
         cmd.arg("jit");
     } else {
         cmd.args(["auto", "--no-cache"]);
     }
-    let Waited::Done(out) = util::capture(&mut cmd, Some(Duration::from_secs(120)))? else {
-        return Ok(Outcome::Timeout);
+    let Waited::Done(out) = util::capture(&mut cmd, Some(corpus::TIMEOUT))? else {
+        return Ok(corpus::Run::Timeout);
     };
     let line = out
         .stdout
         .lines()
         .next_back()
         .ok_or_else(|| eyre!("no report for {cfg} ({})", out.status))?;
-    answer(serde_json::from_str(line)?, out.status.code(), jit)
-        .wrap_err_with(|| format!("checking {cfg}"))
+    let run = answer(serde_json::from_str(line)?, out.status.code())
+        .wrap_err_with(|| format!("checking {cfg}"))?;
+    run.check_backend(jit)
+        .wrap_err_with(|| format!("checking {cfg}"))?;
+    Ok(run)
 }
 
 fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
@@ -460,7 +487,7 @@ fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
     build(dir)
 }
 
-fn corpus(root: &Path, head: &CommitSha, work: &Path) -> Result<Corpus> {
+fn corpus_revision(root: &Path) -> Result<CommitSha> {
     let examples = root.join("corpus/examples");
     ensure!(
         git(&examples, &["submodule", "status", "--recursive"])?
@@ -468,7 +495,10 @@ fn corpus(root: &Path, head: &CommitSha, work: &Path) -> Result<Corpus> {
             .all(|l| l.starts_with(' ')),
         "Examples submodules differ from checkout"
     );
-    let rev = revision(&examples)?;
+    revision(&examples)
+}
+
+fn previous_commit(root: &Path, head: &CommitSha) -> Result<CommitSha> {
     let tag = git(
         root,
         &[
@@ -482,41 +512,9 @@ fn corpus(root: &Path, head: &CommitSha, work: &Path) -> Result<Corpus> {
             &format!("{head}^"),
         ],
     )?;
-    let previous = git(root, &["rev-parse", &format!("{tag}^{{commit}}")])?
+    git(root, &["rev-parse", &format!("{tag}^{{commit}}")])?
         .parse()
-        .map_err(Report::msg)?;
-    let old = isolated(root, &previous, &work.join("previous"))?;
-    let new = isolated(root, head, &work.join("candidate"))?;
-    let rows = util::read_tsv(&root.join("results/examples-models.tsv"))?;
-    let compare = |jit| -> Result<_> {
-        let mut results = BTreeMap::new();
-        for row in &rows {
-            let [spec, cfg, mode, ..] = row.as_slice() else {
-                bail!("incomplete Examples row")
-            };
-            if mode != "exhaustive search" {
-                continue;
-            }
-            let pair = Pair {
-                baseline: check(&old, &examples, spec, cfg, jit)?,
-                candidate: check(&new, &examples, spec, cfg, jit)?,
-            };
-            ensure!(
-                results.insert(cfg.clone(), pair).is_none(),
-                "duplicate model {cfg}"
-            );
-        }
-        ensure!(!results.is_empty(), "empty Examples inventory");
-        Ok(results)
-    };
-    let result = Corpus {
-        examples: rev.clone(),
-        previous,
-        default: compare(false)?,
-        jit: compare(true)?,
-    };
-    ensure!(revision(&examples)? == rev, "Examples changed during run");
-    Ok(result)
+        .map_err(Report::msg)
 }
 
 #[derive(Deserialize)]
@@ -526,12 +524,15 @@ struct Metadata {
     workflows: WorkflowRuns,
 }
 
-fn collect(root: &Path, dir: &Path) -> Result<ReleaseEvidence> {
+fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvidence> {
+    let head = revision(root)?;
+    let reused = reuse
+        .map(|path| corpus::load(root, &head, path))
+        .transpose()?;
     let Metadata {
         tlc_version,
         workflows,
     } = read(&dir.join("metadata.json"))?;
-    let head = revision(root)?;
     let shards = (1..=AUDIT_SHARDS)
         .map(|k| read::<ShardResult>(&dir.join(format!("audit-{k}.json"))))
         .collect::<Result<Vec<_>>>()?;
@@ -602,7 +603,10 @@ fn collect(root: &Path, dir: &Path) -> Result<ReleaseEvidence> {
         cross_product,
         fuzz_diff,
         fuzztla: read(&work.path().join("summary.json"))?,
-        corpus: corpus(root, &head, work.path())?,
+        corpus: match reused {
+            Some(corpus) => corpus,
+            None => corpus::fresh(root, &head, work.path())?,
+        },
     };
     ensure!(
         revision(root)? == head,
@@ -625,7 +629,10 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
         if let Some(name) = opts.run {
             capture(root, &dir, &name, opts.seed)?;
         } else {
-            println!("{}", serde_json::to_string(&collect(root, &dir)?)?);
+            println!(
+                "{}",
+                serde_json::to_string(&collect(root, &dir, opts.reuse_corpus.as_deref())?)?
+            );
         }
     }
     Ok(())
@@ -667,7 +674,7 @@ mod tests {
             args(&["--run", "random"]),
             ["fuzz", "diff", "--template", "random"]
         );
-        for name in ["tlc-suite", "cross-product", "audit-1"] {
+        for name in ["corpus", "tlc-suite", "cross-product", "audit-1"] {
             assert!(parse(&["--run", name, "--seed", "0"]).is_err());
         }
         assert!(parse(&["--seed", "0"]).is_err());
