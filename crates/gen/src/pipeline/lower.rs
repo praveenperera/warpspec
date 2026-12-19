@@ -73,6 +73,20 @@ const WRONG_REBUILD: u32 = warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVER
 /// Lowers `core` into a verified LIR module for the purpose its input requests, declines it,
 /// or reports a defect in the compiler
 pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> {
+    let (raw, decoder) = lower_raw(&core)?;
+    let request = core.layout().input().request;
+    let m = match raw {
+        CompiledArtifact::Verdict(m) => m.into_module(),
+        CompiledArtifact::Probe(m) => m.into_module(),
+    };
+    let artifact = verified(warpspec_lir::opt::optimize_lowered(&m), request.purpose())?;
+    CompiledPackage::new(artifact, request, core.layout().plan().clone(), decoder)
+}
+
+/// Lower without optimization for differential execution of the verified entries
+pub fn lower_raw(
+    core: &VerifiedCore<'_, '_>,
+) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
     let input = core.layout().input();
     let request = input.request;
     let layout = core.layout().plan();
@@ -170,22 +184,21 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
             ModelPurpose::VerdictReady => return Err(d.into()),
         },
     };
+    Ok((verified(m, request.purpose())?, decoder))
+}
+
+fn verified(
+    m: warpspec_lir::ir::Module,
+    purpose: ModelPurpose,
+) -> Result<CompiledArtifact, LowerError> {
     let malformed = |e: warpspec_lir::VerifyError| {
         LowerError::Internal(format!("the LIR module does not verify: {e}"))
     };
-    let verify_for_request = |m| {
-        match request.purpose() {
-            ModelPurpose::VerdictReady => verify(m).map(CompiledArtifact::Verdict),
-            ModelPurpose::Probe => verify_probe(m).map(CompiledArtifact::Probe),
-        }
-        .map_err(malformed)
-    };
-    let raw = match verify_for_request(m)? {
-        CompiledArtifact::Verdict(m) => m.into_module(),
-        CompiledArtifact::Probe(m) => m.into_module(),
-    };
-    let artifact = verify_for_request(warpspec_lir::opt::optimize_lowered(&raw))?;
-    CompiledPackage::new(artifact, request, layout.clone(), decoder)
+    match purpose {
+        ModelPurpose::VerdictReady => verify(m).map(CompiledArtifact::Verdict),
+        ModelPurpose::Probe => verify_probe(m).map(CompiledArtifact::Probe),
+    }
+    .map_err(malformed)
 }
 
 /// An executable slot retains the original action identity even when its body is split
@@ -521,6 +534,7 @@ fn module(
         )?);
     }
     out.add_abi_model_consts()?;
+    out.add_runner_metadata()?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;
@@ -647,33 +661,51 @@ fn invariants_fn(
     program: &CoreProgram,
     words: u64,
 ) -> LR<()> {
-    let mut codes = Vec::with_capacity(program.invariants.len());
-    for i in 1..=program.invariants.len() {
-        match u32::try_from(i).ok().filter(|c| {
+    let mut checks = Vec::with_capacity(program.invariants.len());
+    for (i, inv) in program.invariants.iter().enumerate() {
+        let Some(code) = u32::try_from(i + 1).ok().filter(|c| {
             c & (warpspec_abi::INV_EVAL_ERROR
                 | warpspec_abi::INV_OVERFLOW
                 | warpspec_abi::PRUNED_PROPERTY
                 | warpspec_abi::PRUNED_TRUNCATED)
                 == 0
-        }) {
-            Some(code) => codes.push(code),
-            None => return l.no("more invariants than an invariant code holds"),
-        }
+        }) else {
+            return l.no("more invariants than an invariant code holds");
+        };
+        let name = warpspec_lir::build::invariant_entry(i + 1);
+        carry(|held| {
+            out.func(&name, U32, false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let mut b = f.body();
+                held.hold(Ctx::invariant(l, s, &mut b, &inv.body, code))?;
+                b.ret(StagedVal::u32(0))
+            })
+        })?;
+        checks.push((code, name));
     }
-    carry(|held| {
-        out.func("invariants_hold", U32, false, |f| {
-            let s = f.param("s", words_ty(words), Pass::Ref)?;
-            let mut b = f.body();
-            for (inv, &code) in program.invariants.iter().zip(&codes) {
-                let s = s.clone();
-                b.block(|b| {
-                    let mut cx = Ctx::new(l, Role::Invariant(code), s, None, None);
-                    held.hold(cx.invariant(b, &inv.body, code))
-                })?;
-            }
-            b.ret(StagedVal::u32(0))
-        })
-    })
+    out.func("invariants_hold", U32, false, |f| {
+        let s = f.param("s", words_ty(words), Pass::Ref)?;
+        let mut b = f.body();
+        for (_, name) in &checks {
+            let result = b.call(name, vec![StagedArg::local_ref(&s)])?;
+            let result = b.let_val("result", result)?;
+            b.guard(result.get().eq(StagedVal::u32(0))?, |b| b.ret(result.get()))?;
+        }
+        b.ret(StagedVal::u32(0))
+    })?;
+    out.func("invariant_failed", U32, false, |f| {
+        let s = f.param("s", words_ty(words), Pass::Ref)?;
+        let k = f.param("k", U32, Pass::Value)?;
+        let mut b = f.body();
+        for (code, name) in &checks {
+            b.if_then(k.get().eq(StagedVal::u32(*code))?, |b| {
+                let result = b.call(name, vec![StagedArg::local_ref(&s)])?;
+                b.ret(result)
+            })?;
+        }
+        b.ret(StagedVal::u32(0))
+    })?;
+    Ok(())
 }
 
 /// `successors`: every slot walked once in order, each event calling the sink; every stop

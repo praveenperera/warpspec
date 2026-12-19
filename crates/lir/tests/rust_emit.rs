@@ -2165,3 +2165,236 @@ fn runner(name: &str, package: warpspec_gen::pipeline::CompiledPackage) -> RustM
         src,
     }
 }
+
+fn ordered_model(checks: &str) -> RustModel {
+    swapped_run(
+        r"---- MODULE Swap ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+A == x = 0
+B == x # 1
+Fault == 1 \div (1 - x) = 1
+Keep == x = 0
+====",
+        &format!("INIT Init\nNEXT Next\nINVARIANTS {checks}\n"),
+    )
+}
+
+#[test]
+fn runner_executes_ordered_and_indexed_checks() {
+    let dir = scratch("ordered-checks");
+    for (checks, codes) in [
+        ("A B Fault", [1, 2, 3 | warpspec_abi::INV_EVAL_ERROR]),
+        ("Fault A B", [1 | warpspec_abi::INV_EVAL_ERROR, 2, 3]),
+    ] {
+        let model = ordered_model(checks);
+        std::fs::write(dir.join("model.rs"), model.src).unwrap();
+        std::fs::write(
+            dir.join("main.rs"),
+            r#"mod model;
+fn main() {
+    let p = model::Params;
+    assert_eq!(model::INIT_GENERATED,1);
+    assert_eq!(model::INIT,[[0]]);
+    let mut path = vec![(0,[0])];
+    model::trace::successors(&[0], |slot,t| path.push((slot,*t)));
+    assert_eq!(path,[(0,[0]),(0,[1])]);
+    assert_eq!(model::invariants_hold(&[0],&p),0);
+    let s = &path[1].1;
+    let codes = [1,2,3].map(|k| model::invariant_failed(s,&p,k));
+    assert_eq!(model::invariants_hold(s,&p),codes[0]);
+    println!("{codes:?}");
+}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compile_and_run_bin(&dir.join("main.rs"), &dir.join("ordered"), &[]),
+            format!("{codes:?}\n")
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn runner_rejects_incomplete_models_before_execution() {
+    let model = ordered_model("A B Fault");
+    let original = model.module.into_module();
+    let mut slots = original.clone();
+    slots
+        .consts
+        .retain(|c| !matches!(c.name.as_str(), "FAULT_SITE_COUNT" | "SLOT_ACTION_IDS"));
+    let slots = verify(slots).unwrap();
+    assert!(slots.runner_shape().is_err());
+    assert!(
+        emit_runner(
+            &slots,
+            &RunnerSource {
+                header: &[],
+                layout: &model.layout
+            }
+        )
+        .is_err()
+    );
+    assert!(!original.meta.sites.is_empty());
+    for name in [
+        "successors",
+        "invariants_hold",
+        "invariant_failed",
+        "fingerprint",
+        "fingerprint_hi",
+        "fault",
+        "cursor_done",
+        "enabled",
+        "build",
+        "check_invariant_2",
+    ] {
+        let mut m = original.clone();
+        m.funcs.retain(|f| f.name != name);
+        assert!(verify(m).is_err(), "{name}");
+    }
+    let corruptions: &[fn(&mut Module)] = &[
+        |m| m.meta.sites.clear(),
+        |m| {
+            m.meta.invariant_names.pop();
+        },
+        |m| m.meta.tlc_action_ids.clear(),
+        |m| m.meta.tlc_action_ids[0] = 7,
+        |m| m.meta.layout = None,
+        |m| {
+            m.funcs
+                .iter_mut()
+                .find(|f| f.name == "invariant_failed")
+                .unwrap()
+                .params[1]
+                .pass = Pass::Ref
+        },
+        |m| {
+            m.consts.iter_mut().find(|c| c.name == "FAM").unwrap().value =
+                warpspec_lir::ir::ConstVal::Int(0)
+        },
+        |m| m.consts.retain(|c| c.name != "FAULT_SITE_COUNT"),
+        |m| m.meta.init_generated = 0,
+        |m| {
+            let body = m.func("check_invariant_1").unwrap().body.clone();
+            m.funcs
+                .iter_mut()
+                .find(|f| f.name == "invariants_hold")
+                .unwrap()
+                .body = body;
+        },
+        |m| {
+            // swapping the k == 1 and k == 2 guards breaks indexed dispatch while keeping call order
+            let failed = m
+                .funcs
+                .iter_mut()
+                .find(|f| f.name == "invariant_failed")
+                .unwrap();
+            let [
+                warpspec_lir::ir::Stmt::If { cond: c1, .. },
+                warpspec_lir::ir::Stmt::If { cond: c2, .. },
+                ..,
+            ] = failed.body.stmts.as_mut_slice()
+            else {
+                panic!("expected if branches in invariant_failed");
+            };
+            std::mem::swap(c1, c2);
+        },
+        |m| {
+            // SLOTS must be u64
+            m.consts.iter_mut().find(|c| c.name == "SLOTS").unwrap().ty =
+                warpspec_lir::ir::Ty::Int(warpspec_lir::ir::Int::U32);
+        },
+        |m| {
+            // check_invariant_1 must take (&State) -> u32 without sink
+            m.funcs
+                .iter_mut()
+                .find(|f| f.name == "check_invariant_1")
+                .unwrap()
+                .sink = true;
+        },
+    ];
+    for (i, corrupt) in corruptions.iter().enumerate() {
+        let mut m = original.clone();
+        corrupt(&mut m);
+        assert!(verify(m).is_err(), "corruption {i}");
+    }
+    let mut pruned = ordered_model("A B Fault\nCONSTRAINT Keep")
+        .module
+        .into_module();
+    let mut pruned_err = pruned.clone();
+    pruned_err.pruned_trace = Some(Err("omitted".into()));
+    assert!(verify(pruned_err).is_err());
+    let mut bad_flag = pruned.clone();
+    bad_flag.meta.pruned_truncated = 0;
+    assert!(verify(bad_flag).is_err());
+    let mut bad_init_pruned = pruned.clone();
+    bad_init_pruned.meta.init_pruned.push(99);
+    bad_init_pruned.meta.init_at = vec![0, 1];
+    bad_init_pruned.meta.init_generated = 2;
+    assert!(verify(bad_init_pruned).is_err());
+    assert!(pruned.pruned_trace.take().is_some());
+    assert!(verify(pruned).is_err());
+    // runtime models with pruned checks omit pruned decoders so effects are not repeated
+    let runtime_fixture = pipeline::Fixture::load(
+        "Swap",
+        r"---- MODULE Swap ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \/ (PrintT(99) /\ x' = 0)
+I == x = 0
+Keep == x = 0
+====",
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n",
+    )
+    .unwrap();
+    let runtime_pruned = runner(
+        "Swap",
+        runtime_fixture
+            .compile(
+                warpspec_gen::pipeline::CompileRequest::verdict(
+                    warpspec_gen::pipeline::CompileTarget::Cpu(
+                        warpspec_gen::pipeline::EffectGrant::Runtime,
+                    ),
+                ),
+                Default::default(),
+            )
+            .unwrap(),
+    );
+    assert!(runtime_pruned.module.meta.runtime);
+    assert!(runtime_pruned.module.meta.pruned_lowered);
+    assert!(matches!(runtime_pruned.module.pruned_trace, Some(Err(_))));
+    let mut dropped = original;
+    dropped.meta.dropped_checks = true;
+    assert_eq!(
+        verify(dropped.clone()).unwrap_err(),
+        warpspec_lir::VerifyError::DroppedChecks
+    );
+    assert!(emit_rust(&verify_probe(dropped).unwrap()).is_err());
+}
+
+#[test]
+fn runner_decodes_the_pruned_failure_at_its_cursor() {
+    let model = ordered_model("A B Fault\nCONSTRAINT Keep");
+    let dir = scratch("pruned-cursor");
+    std::fs::write(dir.join("model.rs"), model.src).unwrap();
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"mod model;
+fn main() {
+    model::trace::pruned(&[0], |slot,code,cursor| {
+        let mut x = String::new();
+        model::trace::fmt_pruned_var(&[0],slot,cursor,0,&mut x).unwrap();
+        println!("{slot} {code} {cursor:?} {x}");
+    });
+}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        compile_and_run_bin(&dir.join("main.rs"), &dir.join("pruned"), &[]),
+        "0 1 [0] 1\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

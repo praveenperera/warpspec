@@ -2312,6 +2312,14 @@ impl ModuleBuilder {
         self
     }
 
+    /// Bind the executable to the check tables and ordered action map used at lowering
+    pub fn add_runner_metadata(&mut self) -> BuildResult<()> {
+        for c in runner_metadata(&self.meta) {
+            self.add_const(c.name, c.ty, c.value)?;
+        }
+        Ok(())
+    }
+
     /// Sets liveness state ([`Liveness::Off`], [`Liveness::Lowered`], or [`Liveness::Unsupported`]).
     pub fn set_liveness(&mut self, live: Liveness) -> &mut Self {
         self.live_funcs.clear();
@@ -4974,4 +4982,44 @@ const RESERVED: &[&str] = &[
 /// prefix, or `m_` global-constant prefix).
 pub(crate) fn is_c_reserved(name: &str) -> bool {
     RESERVED.contains(&name) || name.starts_with("ws_") || name.starts_with("m_")
+}
+
+/// Reserved visitor index for a pruned value that could not be reconstructed
+pub const INVALID_VISIT: u32 = u32::MAX;
+
+/// The shared check body for a one-based invariant index
+pub fn invariant_entry(index: usize) -> String {
+    format!("check_invariant_{index}")
+}
+
+const SITE_COUNT: &str = "FAULT_SITE_COUNT";
+const ACTION_IDS: &str = "SLOT_ACTION_IDS";
+
+pub(crate) fn declares_runner(consts: &[Const]) -> bool {
+    consts
+        .iter()
+        .any(|c| matches!(c.name.as_str(), SITE_COUNT | ACTION_IDS))
+}
+
+pub(crate) fn runner_metadata(meta: &Meta) -> [Const; 2] {
+    [
+        Const {
+            name: SITE_COUNT.into(),
+            ty: Ty::Int(Int::U64),
+            value: ConstVal::Int(meta.sites.len() as i128),
+        },
+        Const {
+            name: ACTION_IDS.into(),
+            ty: Ty::Array(
+                Box::new(Ty::Int(Int::U32)),
+                meta.tlc_action_ids.len() as u64,
+            ),
+            value: ConstVal::Array(
+                meta.tlc_action_ids
+                    .iter()
+                    .map(|&id| ConstVal::Int(id.into()))
+                    .collect(),
+            ),
+        },
+    ]
 }

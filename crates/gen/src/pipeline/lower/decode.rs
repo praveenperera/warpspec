@@ -12,7 +12,9 @@ use std::collections::HashMap;
 
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::state::Leaf;
-use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal, TypedVal};
+use warpspec_lir::build::{
+    BlockBuilder, INVALID_VISIT, ModuleBuilder, StagedArg, StagedVal, TypedVal,
+};
 use warpspec_lir::ir::{HostFn, Int, Pass, PrunedTrace, Ty, VisitOp};
 use warpspec_trace::{
     Layout, Val,
@@ -116,6 +118,9 @@ impl Decoder<'_, '_> {
                 },
             ),
             (Field::Tuple(fs), Rep::Tuple(rs)) => {
+                if fs.len() != rs.len() {
+                    return bug("tuple field count mismatch");
+                }
                 let xs = fs
                     .iter()
                     .zip(rs)
@@ -150,6 +155,9 @@ impl Decoder<'_, '_> {
                 }
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
+                if keys.len() != range.len() {
+                    return bug("function domain and range count mismatch");
+                }
                 let xs = range
                     .iter()
                     .map(|x| self.field(x, r))
@@ -199,8 +207,12 @@ struct Strings {
 impl Strings {
     fn add(&mut self, s: String) -> LR<()> {
         if !self.index.contains_key(&s) {
-            let i = u32::try_from(self.list.len())
-                .or_else(|_| bug("more visitor strings than a u32 holds"))?;
+            let Some(i) = u32::try_from(self.list.len())
+                .ok()
+                .filter(|&i| i != INVALID_VISIT)
+            else {
+                return bug("more strings than the visitor index holds");
+            };
             self.index.insert(s.clone(), i);
             self.list.push(s);
         }
@@ -280,7 +292,7 @@ pub fn pruned_trace(
             b.guard(
                 outcome.eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
                 |b| {
-                    b.host_stmt(HostFn::VisitString, vec![StagedVal::u32(u32::MAX)])?;
+                    b.host_stmt(HostFn::VisitString, vec![StagedVal::u32(INVALID_VISIT)])?;
                     b.ret_unit()
                 },
             )?;
@@ -449,9 +461,16 @@ impl Visit<'_> {
                 if names.is_empty() {
                     return bug("an atom of an empty universe");
                 }
-                let table = StagedVal::array(Ty::Int(Int::U32), names)?;
-                let name = table.index(x.cast(Int::U64)?)?;
-                Self::host(b, host, vec![name])
+                // the Rust visitor takes a static string, not a runtime string index
+                b.switch_unit(x, |cases| {
+                    for (j, name) in names.into_iter().enumerate() {
+                        cases.arm(&[j as i128], |b| b.host_stmt(host, vec![name]))?;
+                    }
+                    cases.default(|b| {
+                        b.host_stmt(HostFn::VisitString, vec![StagedVal::u32(INVALID_VISIT)])
+                    })
+                })?;
+                Ok(())
             }
             Rep::Set(k) => {
                 Self::open(b, warpspec_abi::KIND_SET)?;

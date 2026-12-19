@@ -38,7 +38,7 @@ pub struct RunnerSource<'a> {
 
 /// The generated model file of `m`, or the blocker that keeps the Rust runner from it
 pub fn emit_runner(m: &VerifiedModule, src: &RunnerSource<'_>) -> Result<EmittedRust, Blocker> {
-    runner(m.module(), m.shape(), src).map_err(|why| Blocker::construct("Rust", why))
+    runner(m.module(), m.runner_shape()?, src).map_err(|why| Blocker::construct("Rust", why))
 }
 
 /// Escapes any character outside printable ASCII so a `//!` doc-comment line cannot contain
@@ -60,14 +60,23 @@ fn sanitize_header_line(line: &str) -> String {
     out
 }
 
-fn runner(m: &Module, shape: Option<&SlotShape>, src: &RunnerSource<'_>) -> R<EmittedRust> {
-    let shape = shape.ok_or("the model has no slot functions for a trace walk to call")?;
+fn runner(m: &Module, shape: &SlotShape, src: &RunnerSource<'_>) -> R<EmittedRust> {
     // the decoder names the variables, slots and constants a trace prints, so only the layout
     // the module was lowered with may decode its states, whatever another one's width
     let lowered = (m.meta.layout)
         .ok_or("the module names no state layout for a trace to decode its states by")?;
     if LayoutId::of(src.layout) != lowered {
         return Err("the state layout is not the one the module was lowered with".into());
+    }
+    if src.layout.slot_names().len() != m.meta.tlc_action_ids.len() {
+        return Err("the layout and action map disagree on the slot count".into());
+    }
+    if let Some(Ok(trace)) = &m.pruned_trace {
+        let expected = (0..m.meta.init_pruned.len())
+            .flat_map(|j| (0..src.layout.var_names().count()).map(move |i| (j, i)));
+        if !trace.init.iter().map(|(key, _)| *key).eq(expected) {
+            return Err("incomplete pruned initial state decoding table".into());
+        }
     }
     // the identity names the layout, not that the module's states are as wide as it
     if src.layout.words() as u64 != m.meta.words {
@@ -82,8 +91,6 @@ fn runner(m: &Module, shape: Option<&SlotShape>, src: &RunnerSource<'_>) -> R<Em
         emit_meta_consts: false,
         emit_sink_trait: true,
         emit_live_module: true,
-        // a pruned state the decoders cannot print visits nothing, which the runner reports
-        // as an unprintable trace
         emit_pruned_trace: matches!(m.pruned_trace, Some(Ok(_))),
         detach_pruned_trace: true,
         allow_omitted_intern: true,
