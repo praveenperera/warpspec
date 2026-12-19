@@ -24,49 +24,47 @@ fn nvrtc() -> Option<Nvrtc> {
     }
 }
 
-fn compile_file(
-    name: &str,
-    spec: &std::path::Path,
-    cfg: &std::path::Path,
-    skip_liveness: bool,
-) -> Model {
+fn compile_file(name: &str, spec: &std::path::Path, cfg: &std::path::Path) -> Model {
     use warpspec_gen::pipeline::compile;
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
-    let options = Options {
-        skip_liveness,
-        ..Options::default()
-    };
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-    startup(
+    let compiled: Result<Model, String> = startup(
         spec,
         cfg,
-        RunConfig::recorded(options, Limits::default()),
+        RunConfig::recorded(Options::default(), Limits::default()),
         |outcome| {
             let StartupOutcome::Ready(ready) = outcome else {
-                panic!("{name}: startup settled before search");
+                return Ok(Err(format!("{name}: startup settled before search")));
             };
-            let snapshot = ready
-                .snapshot()
-                .unwrap_or_else(|e| panic!("{name}: snapshot: {e:?}"));
-            let input = snapshot
-                .compiler_input(request)
-                .unwrap_or_else(|e| panic!("{name}: input: {e:?}"));
-            let package = compile(&input, Default::default())
-                .unwrap_or_else(|e| panic!("{name}: compile: {e:?}"));
-            let low = warpspec_lir::lower_module(
+            let snapshot = match ready.snapshot() {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(format!("{name}: snapshot: {e:?}"))),
+            };
+            let input = match snapshot.compiler_input(request) {
+                Ok(i) => i,
+                Err(e) => return Ok(Err(format!("{name}: input: {e:?}"))),
+            };
+            let package = match compile(&input, Default::default()) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(format!("{name}: compile: {e:?}"))),
+            };
+            let low = match warpspec_lir::lower_module(
                 package.lir().expect("verdict module").clone(),
                 name,
                 Dialect::Cuda,
-            )
-            .unwrap_or_else(|e| panic!("{name}: lower: {e}"));
-            Ok(Model {
+            ) {
+                Ok(l) => l,
+                Err(e) => return Ok(Err(format!("{name}: lower: {e}"))),
+            };
+            Ok(Ok(Model {
                 meta: low.meta,
                 cu: low.code,
-            })
+            }))
         },
     )
-    .unwrap_or_else(|e| panic!("{name}: startup: {e:?}"))
+    .unwrap_or_else(|e| panic!("{name}: startup: {e:?}"));
+    compiled.unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn lowered(name: &str) -> Model {
@@ -76,19 +74,16 @@ fn lowered(name: &str) -> Model {
             name,
             &root.join("crates/gen/fixtures/examples/DieHard.tla"),
             &root.join("crates/gen/fixtures/examples/DieHard.cfg"),
-            false,
         ),
         "ewd998_n3" => compile_file(
             name,
             &root.join("specs/ewd998/EWD998.tla"),
             &root.join("specs/ewd998/EWD998_N3_safety.cfg"),
-            true,
         ),
         "trace_deadlock" => compile_file(
             name,
             &root.join("specs/regress/TraceDeadlock.tla"),
             &root.join("specs/regress/TraceDeadlock.cfg"),
-            false,
         ),
         _ => panic!("unknown simulation model: {name}"),
     }

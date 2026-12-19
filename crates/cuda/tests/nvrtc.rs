@@ -211,29 +211,66 @@ fn compiles_the_bfs_program_around_a_model() {
 /// A compiled model with a VIEW lowers to CUDA with `meta.view` set and compiles under NVRTC
 #[test]
 fn compiles_a_generated_model_with_a_view() {
-    let fixture = pipeline::Fixture::load(
-        "CounterView",
-        "---- MODULE CounterView ----\n\
+    let tla = "---- MODULE CounterView ----\n\
          EXTENDS Integers\n\
          VARIABLES x, y\n\
-         Init == x = 0 /\\ y = 0\n\
+         Init == x = 0 /\\ y \\in {0, 1}\n\
          Next == x < 2 /\\ x' = x + 1 /\\ y' = (y + 1) % 2\n\
          View == x\n\
-         ====\n",
-        "INIT Init\nNEXT Next\nVIEW View\n",
-    )
-    .unwrap();
+         ====\n";
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-    let package = fixture
+    let view_pkg = pipeline::Fixture::load("CounterView", tla, "INIT Init\nNEXT Next\nVIEW View\n")
+        .unwrap()
         .compile(request, Default::default())
-        .unwrap_or_else(|e| panic!("CounterView: {e}"));
-    let low = warpspec_lir::lower_module(
-        package.lir().expect("verdict module").clone(),
-        "counter_view",
-        Dialect::Cuda,
-    )
-    .unwrap();
+        .unwrap_or_else(|e| panic!("CounterView with VIEW: {e}"));
+    let plain_pkg = pipeline::Fixture::load("CounterView", tla, "INIT Init\nNEXT Next\n")
+        .unwrap()
+        .compile(request, Default::default())
+        .unwrap_or_else(|e| panic!("CounterView without VIEW: {e}"));
+    let view_mod = view_pkg.lir().expect("verdict module");
+    let plain_mod = plain_pkg.lir().expect("verdict module");
+
+    // Verify VIEW actually changes fingerprinting: states differing only in y collide under VIEW
+    let state_val = |words: &[u64]| {
+        warpspec_lir::interp::Value::Array(
+            words
+                .iter()
+                .map(|&w| {
+                    warpspec_lir::interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(w))
+                })
+                .collect(),
+        )
+    };
+    let view_interp = warpspec_lir::interp::Interp::new(view_mod.module()).unwrap();
+    let plain_interp = warpspec_lir::interp::Interp::new(plain_mod.module()).unwrap();
+    let w = view_mod.module().meta.words as usize;
+    let inits: Vec<&[u64]> = view_mod.module().meta.init.chunks(w).collect();
+    assert_eq!(inits.len(), 2, "Init produces two (x=0, y) states");
+    let view_fps: Vec<_> = inits
+        .iter()
+        .map(|s| {
+            view_interp
+                .call("fingerprint", &mut [state_val(s)], None)
+                .unwrap()
+        })
+        .collect();
+    let plain_fps: Vec<_> = inits
+        .iter()
+        .map(|s| {
+            plain_interp
+                .call("fingerprint", &mut [state_val(s)], None)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(view_fps[0], view_fps[1], "VIEW collapses y");
+    assert_ne!(plain_fps[0], plain_fps[1], "without VIEW y stays distinct");
+
+    let low = warpspec_lir::lower_module(view_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
+    let plain_low =
+        warpspec_lir::lower_module(plain_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
     assert!(low.meta.view && !low.meta.view_init_error);
+    assert!(!plain_low.meta.view);
+    assert_ne!(low.code, plain_low.code, "VIEW reaches emitted CUDA code");
     let model = Model {
         meta: low.meta,
         cu: low.code,

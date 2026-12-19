@@ -668,11 +668,8 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/support/pipeline.rs"]
-mod pipeline;
-
-#[cfg(test)]
 mod tests {
+
     use std::fs::File;
     use std::time::{Duration, SystemTime};
 
@@ -795,24 +792,48 @@ mod tests {
     }
 
     fn pruned_model() -> (Model, GpuModule<VerdictReady>) {
-        use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant, compile};
+        use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
-        let fixture = pipeline::Fixture::load(
-            "Pruned",
-            r#"---- MODULE Pruned ----
-EXTENDS Naturals
-VARIABLE x
-Init == x = 0
-Next == x' = (x + 1) % 4
-Small == x < 3
-Inv == x # 3
-===="#,
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("Pruned.tla");
+        let cfg = dir.path().join("Pruned.cfg");
+        std::fs::write(
+            &spec,
+            "---- MODULE Pruned ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = (x + 1) % 4\n\
+             Small == x < 3\n\
+             Inv == x # 3\n\
+             ====\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
             "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
         )
         .unwrap();
         let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-        let package = fixture.compile(request, Default::default()).unwrap();
-        let ir = package.lir().expect("verdict module");
+        let ir = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    return Ok(Err("Pruned settled before search".to_string()));
+                };
+                let snapshot = ready.snapshot().map_err(|e| format!("{e:?}"));
+                let input =
+                    snapshot.and_then(|s| s.compiler_input(request).map_err(|e| format!("{e:?}")));
+                let package = input
+                    .and_then(|i| compile(&i, Default::default()).map_err(|e| format!("{e:?}")));
+                Ok(package.map(|p| p.lir().expect("verdict module").clone()))
+            },
+        )
+        .unwrap()
+        .unwrap();
         assert!(ir.meta.pruned_checks && ir.meta.pruned_lowered);
         cuda_model("pruned", ir.clone())
     }
