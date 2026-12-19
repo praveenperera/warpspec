@@ -34,7 +34,7 @@ use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
 pub struct InitStates {
     /// The kept states, `state_words` words each, in Init's order
     pub words: Vec<u64>,
-    /// Every state Init generated before it ended, pruned and repeated ones too
+    /// Every state Init generated before it ended, pruned, repeated and constraint-faulted ones too
     pub generated: u64,
     /// Whether Init writes a register, which only a later read could observe
     pub writes_registers: bool,
@@ -166,6 +166,14 @@ enum Go {
     Stopped,
 }
 
+/// Which stage of Init the walk is evaluating and, inside CONSTRAINT, the ordinal already counted
+/// for the candidate state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvalStage {
+    Init,
+    Constraint { at: u32 },
+}
+
 struct Walk<'a> {
     fields: &'a [Field],
     u: &'a Universes,
@@ -210,14 +218,18 @@ impl Walk<'_> {
     }
 
     /// Init stops with the error `site` raises: the walk records it and goes no further
-    fn raise(&mut self, site: FaultSiteId, stage: InitStage) -> Result<Go, DeclineReason> {
+    fn raise(&mut self, site: FaultSiteId, stage: EvalStage) -> Result<Go, DeclineReason> {
         let Some(s) = self.sites.iter().find(|s| s.id == site) else {
             return Err(unsupported(
                 "an Init error at a fault site the program does not name",
             ));
         };
+        let (after, stage) = match stage {
+            EvalStage::Init => (self.place()?, InitStage::Init),
+            EvalStage::Constraint { at } => (at, InitStage::Constraint),
+        };
         self.out.end = InitEnd::Fault(InitFault {
-            after: self.place()?,
+            after,
             site,
             fault: s.fault,
             label: s.label.clone(),
@@ -231,7 +243,7 @@ impl Walk<'_> {
         &mut self,
         stmts: &[Stmt],
         p: &mut Temps,
-        stage: InitStage,
+        stage: EvalStage,
     ) -> Result<Go, DeclineReason> {
         for s in stmts {
             match s {
@@ -264,7 +276,7 @@ impl Walk<'_> {
                         return self.raise(*site, stage);
                     }
                 }
-                Stmt::Effect { effect, site } => self.effect(effect, site, p)?,
+                Stmt::Effect { effect, site } => self.effect(effect, site, p, stage)?,
             }
         }
         Ok(Go::On)
@@ -276,21 +288,23 @@ impl Walk<'_> {
         effect: &Effect,
         site: &EffectSite,
         p: &Temps,
+        stage: EvalStage,
     ) -> Result<(), DeclineReason> {
-        let check = match site.phase {
-            EffectPhase::Init => false,
-            // the CONSTRAINT's effect on the state about to be counted
-            EffectPhase::InitCheck => true,
-            EffectPhase::Successor | EffectPhase::State => {
+        let (place, check) = match (site.phase, stage) {
+            (EffectPhase::Init, EvalStage::Init) => (self.out.generated, false),
+            // the CONSTRAINT's effect on the state already counted at `at`
+            (EffectPhase::InitCheck, EvalStage::Constraint { at }) => (u64::from(at), true),
+            (EffectPhase::Init, EvalStage::Constraint { .. })
+            | (EffectPhase::InitCheck, EvalStage::Init)
+            | (EffectPhase::Successor | EffectPhase::State, _) => {
                 return Err(unsupported("an effect of another phase in Init"));
             }
         };
-        let at = InitEffect::at(self.out.generated, check)
+        let at = InitEffect::at(place, check)
             .ok_or_else(|| DeclineReason::LayoutLimit {
                 var: None,
                 why: format!(
-                    "an effect after {} initial states, past the places the runtime numbers",
-                    self.out.generated
+                    "an effect after {place} initial states, past the places the runtime numbers",
                 ),
             })?
             .number();
@@ -312,8 +326,8 @@ impl Walk<'_> {
     fn action(&mut self, a: &Action, mut p: Temps) -> Result<Go, DeclineReason> {
         match a {
             Action::Disabled => Ok(Go::On),
-            Action::Raise(site) => self.raise(*site, InitStage::Init),
-            Action::Do(stmts, rest) => match self.stmts(stmts, &mut p, InitStage::Init)? {
+            Action::Raise(site) => self.raise(*site, EvalStage::Init),
+            Action::Do(stmts, rest) => match self.stmts(stmts, &mut p, EvalStage::Init)? {
                 Go::On => self.action(rest, p),
                 Go::Stopped => Ok(Go::Stopped),
             },
@@ -333,31 +347,42 @@ impl Walk<'_> {
                 "an Init loop over a set known only at run time",
             )),
             Action::Generate(Generated::Incomplete { site, .. }) => {
-                self.raise(*site, InitStage::Init)
+                self.raise(*site, EvalStage::Init)
             }
             Action::Generate(Generated::Complete { state, judge }) => {
                 let vals = state
                     .iter()
                     .map(|v| self.val(&p, v))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.judge(judge, &vals, p)
+                // TLC counts each generated initial candidate before checking CONSTRAINT
+                let at = self.place()?;
+                self.out.generated = self.out.generated.saturating_add(1);
+                self.judge(judge, &vals, at, p)
             }
         }
     }
 
-    /// The constraints on the initial state `vals`
-    fn judge(&mut self, j: &Judge, vals: &[CanonValue], mut p: Temps) -> Result<Go, DeclineReason> {
+    /// The constraints on the initial state `vals`, already counted at ordinal `at`
+    fn judge(
+        &mut self,
+        j: &Judge,
+        vals: &[CanonValue],
+        at: u32,
+        mut p: Temps,
+    ) -> Result<Go, DeclineReason> {
         match j {
-            Judge::Keep => self.emit(vals).map(|()| Go::On),
-            Judge::Prune => self.prune(vals).map(|()| Go::On),
-            Judge::Raise(site) => self.raise(*site, InitStage::Constraint),
-            Judge::Do(stmts, rest) => match self.stmts(stmts, &mut p, InitStage::Constraint)? {
-                Go::On => self.judge(rest, vals, p),
-                Go::Stopped => Ok(Go::Stopped),
-            },
+            Judge::Keep => self.emit(vals, at).map(|()| Go::On),
+            Judge::Prune => self.prune(vals, at).map(|()| Go::On),
+            Judge::Raise(site) => self.raise(*site, EvalStage::Constraint { at }),
+            Judge::Do(stmts, rest) => {
+                match self.stmts(stmts, &mut p, EvalStage::Constraint { at })? {
+                    Go::On => self.judge(rest, vals, at, p),
+                    Go::Stopped => Ok(Go::Stopped),
+                }
+            }
             Judge::If { cond, then, els } => {
                 let arm = if self.truth(&p, cond)? { then } else { els };
-                self.judge(arm, vals, p)
+                self.judge(arm, vals, at, p)
             }
         }
     }
@@ -384,28 +409,24 @@ impl Walk<'_> {
             .map_err(|_| unsupported("more initial states than a place holds"))
     }
 
-    fn emit(&mut self, vals: &[CanonValue]) -> Result<(), DeclineReason> {
+    fn emit(&mut self, vals: &[CanonValue], at: u32) -> Result<(), DeclineReason> {
         let words = self.pack(vals)?.map_err(|why| DeclineReason::LayoutLimit {
             var: None,
             why: format!("an initial state does not fit the layout: {why}"),
         })?;
-        let at = self.place()?;
         self.out.words.extend(words);
         self.out.at.push(at);
-        self.out.generated = self.out.generated.saturating_add(1);
         Ok(())
     }
 
     /// A state the CONSTRAINT prunes: generated, never kept
-    fn prune(&mut self, vals: &[CanonValue]) -> Result<(), DeclineReason> {
+    fn prune(&mut self, vals: &[CanonValue], at: u32) -> Result<(), DeclineReason> {
         let words = self.pack(vals)?.ok();
-        let at = self.place()?;
         self.out.pruned.push(PrunedInit {
             at,
             words,
             vals: vals.to_vec(),
         });
-        self.out.generated = self.out.generated.saturating_add(1);
         Ok(())
     }
 }

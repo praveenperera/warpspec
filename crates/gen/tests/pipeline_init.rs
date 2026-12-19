@@ -9,11 +9,11 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use warpspec_abi::FaultKind;
+use warpspec_abi::{FaultCause, FaultKind, InitEffect};
 use warpspec_gen::pipeline::analysis::analyze;
 use warpspec_gen::pipeline::core_ir::verify_core;
 use warpspec_gen::pipeline::lower::init::{
-    InitEmission, InitEnd, InitEntry, InitStage, InitStates,
+    InitEmission, InitEnd, InitEntry, InitStage, InitStates, Start,
 };
 use warpspec_gen::pipeline::lower::{LowerError, init_states};
 use warpspec_gen::pipeline::schema::{StateShape, infer_schema, state_shape};
@@ -71,6 +71,22 @@ const FIRST_FAULT: Case = Case {
     name: "FirstFault",
     body: "VARIABLE x\nInit == x \\in {0, 1} /\\ 10 \\div x > 0\nNext == x' = x",
     cfg: "INIT Init\nNEXT Next",
+};
+
+/// CONSTRAINT faults on the third candidate: TLC counts the candidate before checking CONSTRAINT
+/// and stops with exit 75 at 3 generated and 2 distinct
+const CONSTRAINT_FAULT: Case = Case {
+    name: "ConstraintFault",
+    body: "VARIABLE x\nInit == x \\in 0..2\nNext == x' = x\nKeep == 10 \\div (2 - x) > 0",
+    cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
+};
+
+/// CONSTRAINT prints on each candidate before faulting on the third: each check effect stays at
+/// its candidate's ordinal (`InitEffect::Check(at)`)
+const CONSTRAINT_PRINT_FAULT: Case = Case {
+    name: "ConstraintPrintFault",
+    body: "VARIABLE x\nInit == x \\in 0..2\nNext == x' = x\nKeep == PrintT(x) /\\ 10 \\div (2 - x) > 0",
+    cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
 };
 
 /// Pruned states before, between and after the kept ones, and the pruned `x = 2` fails the
@@ -310,6 +326,68 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
 }
 
 #[test]
+fn a_constraint_fault_counts_its_candidate_before_raising() {
+    for target in TARGETS {
+        let (_, init) = evidence(&CONSTRAINT_FAULT, target);
+        let init = init.unwrap();
+        let InitEnd::Fault(fault) = &init.end else {
+            panic!("{target:?}: expected a fault, got {:?}", init.end)
+        };
+        assert_eq!(fault.after, 2);
+        assert_eq!(fault.stage, InitStage::Constraint);
+        assert_eq!(
+            fault.fault,
+            FaultKind::ConstraintError(FaultCause::ModuleError)
+        );
+        assert_eq!(fault.label, "The second argument of \\div is 0.");
+        // TLC counts the candidate state before evaluating CONSTRAINT: 3 generated, 2 kept
+        assert_eq!(init.generated, 3);
+        assert_eq!(init.emission(), InitEmission::of(3));
+        assert_eq!(
+            init.order(),
+            [
+                InitEntry::Kept { at: 0, index: 0 },
+                InitEntry::Kept { at: 1, index: 1 }
+            ]
+        );
+        assert_eq!(init.distinct(), 2);
+        assert_eq!(
+            decline(package(&CONSTRAINT_FAULT, target)),
+            "an Init that stops with an error (ConstraintError(ModuleError) at The second \
+             argument of \\div is 0.) after 2 initial states"
+        );
+    }
+
+    let (_, printed) = evidence(
+        &CONSTRAINT_PRINT_FAULT,
+        CompileTarget::Cpu(EffectGrant::Runtime),
+    );
+    let printed = printed.unwrap();
+    assert_eq!(printed.generated, 3);
+    assert_eq!(
+        printed.start,
+        [
+            (
+                InitEffect::Check(0).number(),
+                Start::Print(vec!["0".into()])
+            ),
+            (
+                InitEffect::Check(1).number(),
+                Start::Print(vec!["1".into()])
+            ),
+            (
+                InitEffect::Check(2).number(),
+                Start::Print(vec!["2".into()])
+            ),
+        ]
+    );
+    let InitEnd::Fault(fault) = &printed.end else {
+        panic!("expected a fault, got {:?}", printed.end)
+    };
+    assert_eq!((fault.after, fault.stage), (2, InitStage::Constraint));
+}
+
+#[test]
 fn pruned_initial_states_keep_their_places_between_kept_ones() {
     for target in TARGETS {
         let (_, init) = evidence(&PRUNED_FAILS, target);
@@ -411,6 +489,7 @@ fn the_cli_gives_tlcs_answer_on_every_init_case() {
         (&REPEATED, 0, Some((4, 2))),
         (&LATE_FAULT, 75, Some((2, 2))),
         (&FIRST_FAULT, 75, Some((0, 0))),
+        (&CONSTRAINT_FAULT, 75, Some((3, 2))),
         (&PRUNED_FAILS, 12, None),
         (&PRUNED_PASSES, 0, Some((7, 2))),
     ] {
