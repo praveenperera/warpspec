@@ -232,6 +232,12 @@ impl WorkerStop {
     }
 }
 impl BfsFrontier {
+    /// With deadlock checks, every parent before this level generated a successor
+    pub fn reachable_with_deadlock(self, deadlock: bool) -> bool {
+        self.reachable()
+            && (!deadlock || self.generated - self.initial >= self.distinct - self.width.get())
+    }
+
     /// At least one parent per prior level has already left the queue
     pub fn reachable(self) -> bool {
         let prior = self.level.get() - 1;

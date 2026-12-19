@@ -448,6 +448,46 @@ fn zero_based_pause_requires_a_reachable_frontier() {
     reject(Search::Dfid { bound: nz(4) }, s);
 }
 
+#[test]
+fn checked_frontiers_need_a_successor_for_each_expanded_parent() {
+    let f = BfsFrontier {
+        initial: 2,
+        generated: 3,
+        distinct: 3,
+        ..frontier()
+    };
+    let progress = |f| {
+        SearchExit::Stopped(EngineStop {
+            reason: Stop::Refusal {
+                reason: text("unsupported"),
+            },
+            progress: Progress::BfsFrontier(f),
+        })
+    };
+    for (mode, exit) in [
+        (Search::Bfs, pause(f)),
+        (Search::Bfs, progress(f)),
+        (Search::Continue, progress(f)),
+    ] {
+        reject(mode.clone(), exit.clone());
+        let mut r = request(mode);
+        r.deadlock = false;
+        assert_eq!(
+            ExitClaim::new(r, exit).unwrap().unverified_totals(),
+            ClosingTotals::Unavailable
+        );
+    }
+    let enough = BfsFrontier { generated: 4, ..f };
+    assert_eq!(
+        round(Search::Bfs, pause(enough)),
+        ClosingTotals::Unavailable
+    );
+    assert_eq!(
+        round(Search::Continue, progress(enough)),
+        ClosingTotals::Unavailable
+    );
+}
+
 fn path(n: u32) -> Path {
     Path {
         initial: Initial {
@@ -824,13 +864,15 @@ fn envelope_is_named_versioned_and_cannot_downgrade_to_a_summary() {
     ] {
         let mut bad = value.clone();
         *bad.pointer_mut(pointer).unwrap() = replacement;
-        assert!(
-            matches!(
-                ExitClaim::decode(&serde_json::to_vec(&bad).unwrap(), &r),
-                Err(ClaimError::Malformed(_))
-            ),
-            "{pointer}"
-        );
+        for expected in [&r, &other] {
+            assert!(
+                matches!(
+                    ExitClaim::decode(&serde_json::to_vec(&bad).unwrap(), expected),
+                    Err(ClaimError::Malformed(_))
+                ),
+                "{pointer}"
+            );
+        }
     }
     let raw = value.to_string();
     for bad in [
@@ -889,6 +931,7 @@ fn no_extra_counts_or_progress_can_override_the_stop() {
 #[test]
 fn failed_recovery_suppresses_replay_and_keeps_its_own_effects() {
     let mut e = original(ExpansionReplay::Skipped(SkipReason::RecoveryExited));
+    e.history.rows.push(row(1, vec![child(2)]));
     e.recovery = vec![
         recovered(),
         RecoveryPass::Exited {
@@ -905,10 +948,62 @@ fn failed_recovery_suppresses_replay_and_keeps_its_own_effects() {
             Search::Bfs,
             SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone()))
         ),
-        bfs(1, 2, 2, 0, 2)
+        bfs(1, 3, 3, 0, 3)
     );
     e.replay = replay(None, vec![], 4);
     reject(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e)));
+}
+
+#[test]
+fn initial_parents_cannot_exit_during_recovery() {
+    let mut e = original(ExpansionReplay::Skipped(SkipReason::RecoveryExited));
+    e.recovery.push(RecoveryPass::Exited {
+        message: text("missing"),
+    });
+    for failure in [e.original.clone(), temporal_next()] {
+        e.original = failure;
+        reject(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone())),
+        );
+        reject(Search::Continue, interrupted(vec![], e.clone()));
+    }
+    e.original = ExpansionFault::Check(invariant(raised()));
+    e.recovery = vec![RecoveryPass::Interrupted { fault: fault() }];
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone())),
+    );
+    e.replay = replay(None, vec![], 1);
+    assert_eq!(
+        round(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e))),
+        bfs(1, 2, 2, 0, 2)
+    );
+}
+
+#[test]
+fn recovery_limits_follow_the_printer_and_worker_walks() {
+    let mut e = original(replay(None, vec![], 1));
+    e.recovery = vec![recovered(); 2];
+    assert_eq!(
+        round(Search::Continue, interrupted(vec![], e.clone())),
+        bfs(1, 2, 2, 0, 2)
+    );
+    e.recovery.push(recovered());
+    reject(Search::Continue, interrupted(vec![], e.clone()));
+    e.history.rows.push(row(1, vec![]));
+    e.original = ExpansionFault::Next {
+        occurrence: occ(1),
+        fault: fault(),
+        deadlock: DeadlockAfterError::Reported,
+    };
+    e.replay = ExpansionReplay::Skipped(SkipReason::ReplacedByDeadlock);
+    assert_eq!(
+        round(Search::Continue, interrupted(vec![], e.clone())),
+        bfs(1, 2, 2, 0, 2)
+    );
+    e.recovery.push(recovered());
+    reject(Search::Continue, interrupted(vec![], e));
 }
 
 #[test]
@@ -1180,15 +1275,50 @@ fn temporal_next() -> ExpansionFault {
 
 #[test]
 fn deadlock_precedes_liveness_and_diagnostics_skip_liveness() {
-    let exit = |emissions| {
+    let exit = |emissions, diagnostic| {
         SearchExit::Bfs(BfsExit::ExpansionFailure(worker(
             history(vec![row(0, emissions)]),
             temporal_next(),
-            ExpansionReplay::Skipped(SkipReason::Cleared),
+            diagnostic,
         )))
     };
-    reject(Search::Bfs, exit(vec![]));
-    assert_eq!(round(Search::Bfs, exit(vec![child(1)])), bfs(1, 2, 2, 1, 2));
+    reject(
+        Search::Bfs,
+        exit(
+            vec![],
+            ExpansionReplay::Bfs(DiagnosticExpansion {
+                emissions: vec![child(1)],
+                events: vec![],
+                end: None,
+            }),
+        ),
+    );
+    reject(
+        Search::Bfs,
+        exit(
+            vec![child(1)],
+            ExpansionReplay::Skipped(SkipReason::Cleared),
+        ),
+    );
+    assert_eq!(
+        round(Search::Bfs, exit(vec![child(1)], replay(None, vec![], 1))),
+        bfs(1, 2, 2, 1, 2)
+    );
+    let mut e = original(replay(None, vec![], 1));
+    e.original = temporal_next();
+    assert_eq!(
+        round(Search::Continue, interrupted(vec![], e.clone())),
+        bfs(1, 2, 2, 1, 2)
+    );
+    e.history.rows.push(row(1, vec![child(2)]));
+    e.recovery.push(RecoveryPass::Exited {
+        message: text("missing"),
+    });
+    e.replay = ExpansionReplay::Skipped(SkipReason::RecoveryExited);
+    assert_eq!(
+        round(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e))),
+        bfs(1, 3, 3, 1, 3)
+    );
     for diagnostic in [
         replay(Some(temporal_next()), vec![], 1),
         ExpansionReplay::Bfs(DiagnosticExpansion {
@@ -1201,6 +1331,35 @@ fn deadlock_precedes_liveness_and_diagnostics_skip_liveness() {
             Search::Bfs,
             SearchExit::Bfs(BfsExit::ExpansionFailure(original(diagnostic))),
         );
+    }
+}
+
+#[test]
+fn liveness_can_clear_only_an_earlier_latched_bfs_error() {
+    let earlier = original(ExpansionReplay::Skipped(SkipReason::Cleared));
+    let mut next = earlier.clone();
+    next.original = ExpansionFault::Next {
+        occurrence: occ(2),
+        fault: fault(),
+        deadlock: DeadlockAfterError::NotReported,
+    };
+    let mut constraint = earlier.clone();
+    constraint.history.rows[0].emissions[0].candidate.admission = Admission::BeforeInsertion;
+    constraint.original = ExpansionFault::Check(SuccessorCheck::Constraint {
+        which: check(),
+        fault: fault(),
+    });
+    for (e, totals) in [
+        (earlier, bfs(1, 2, 2, 0, 2)),
+        (next, bfs(1, 2, 2, 1, 2)),
+        (constraint, bfs(1, 2, 1, 0, 1)),
+    ] {
+        reject(Search::Continue, interrupted(vec![], e.clone()));
+        let exit = SearchExit::Bfs(BfsExit::ExpansionFailure(e));
+        let mut r = request(Search::Bfs);
+        r.liveness = false;
+        assert!(ExitClaim::new(r, exit.clone()).is_err());
+        assert_eq!(round(Search::Bfs, exit), totals);
     }
 }
 

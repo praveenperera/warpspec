@@ -678,7 +678,38 @@ pub enum CounterexampleRecovery {
     HeldParent,
 }
 
+/// How a recovery walk can end when it cannot find a transition
+#[cfg(feature = "wire")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkExit {
+    Returns,
+    MayExitRun,
+}
+
 impl RecoveryPlan {
+    /// Trace walks that can supply recovery evidence, in execution order
+    #[cfg(feature = "wire")]
+    pub(crate) fn recovery_walks(&self) -> impl Iterator<Item = WalkExit> {
+        // only the trace printer can exit on a missing transition, not the
+        // worker's later counterexample walk or LiveWorker's behavior walk
+        let can_exit = !matches!(self.requirements.shape(), TraceShape::Behavior)
+            && RecoveryPhase::TLC.into_iter().any(|phase| {
+                self.performs(phase)
+                    && self.exhausted_actions(phase).tlc_effect() == TlcRecoveryEffect::ExitsRun
+            });
+        let prints = match self.passes() {
+            RecoveryPasses::Once => 1,
+            RecoveryPasses::Twice(_) => 2,
+        };
+        let printer = if can_exit {
+            WalkExit::MayExitRun
+        } else {
+            WalkExit::Returns
+        };
+        core::iter::repeat_n(printer, if self.tlc_evaluates() { prints } else { 0 })
+            .chain(self.worker_walk(false).map(|_| WalkExit::Returns))
+    }
+
     /// The separate walk made by Worker.doNextSetErr. Continued violations go
     /// directly to printTrace, while deadlocks still go through doNextSetErr
     const fn worker_walk(&self, pruned: bool) -> Option<CounterexampleRecovery> {

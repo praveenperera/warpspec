@@ -1404,7 +1404,10 @@ pub mod claim {
         BfsFrontier, BreadthFirst, ClosingTotals, DfidCounts, ExpansionDelta, InitBatch, InitEnd,
         InitPrefix, VisitEnd, WalkStats, WorkerStop,
     };
-    use crate::trace_recovery::{EvalErrorSite, StackReplay, worker_replay};
+    use crate::trace_recovery::{
+        EvalErrorSite, RecoveryContext, SpecFeatures, StackReplay, StateSource, StorageMode,
+        TraceDisplayPolicy, WalkExit, plan_trace_recovery, worker_replay,
+    };
     use crate::{
         CapacityKind, DeadlockAfterError, ExpandedState, InvariantSite, RaisedKind,
         SearchContinuation, SiteRef, TemporalFailureKind, TraceFailure, classify_site,
@@ -2538,7 +2541,7 @@ pub mod claim {
         BoundReached,
         /// Trace reconstruction ended execution
         RecoveryExited,
-        /// Liveness cleared the stack
+        /// A later liveness error cleared the stack of an earlier latched BFS error
         Cleared,
         /// Continue recorded deadlock instead
         ReplacedByDeadlock,
@@ -2701,9 +2704,6 @@ pub mod claim {
             if record.version != VERSION {
                 return Err(ClaimError::Version(record.version));
             }
-            if &record.request != expected {
-                return Err(ClaimError::WrongMode);
-            }
             // serde's buffered enum payloads accept positional structs and numeric tags.
             // compare shapes after typed parsing (which also rejects duplicate fields)
             let input: serde_json::Value =
@@ -2712,6 +2712,9 @@ pub mod claim {
                 return Err(ClaimError::Malformed(serde::de::Error::custom(
                     "noncanonical claim shape",
                 )));
+            }
+            if &record.request != expected {
+                return Err(ClaimError::WrongMode);
             }
             Self::new(record.request, record.outcome)
         }
@@ -3169,7 +3172,11 @@ pub mod claim {
                     if let Edge::Real { occurrence } = edge {
                         require(self.graph.transitions.contains_key(&(source, occurrence)))?
                     }
-                    Some(TraceFailure::Liveness)
+                    // Worker.run reports this through doNextFailed after the deadlock check
+                    Some(TraceFailure::EvalError(EvalErrorSite::Expansion(
+                        from,
+                        DeadlockAfterError::NotReported,
+                    )))
                 }
                 Some(ExpansionFault::Check(f)) => {
                     let last = &emissions.last().ok_or(ClaimError::Evidence)?.candidate;
@@ -3325,21 +3332,8 @@ pub mod claim {
         ) -> ResultOf<ClosingTotals> {
             let (stop, d) = self.history(history, earlier, Some(original))?;
             let parent = history.rows.last().ok_or(ClaimError::Evidence)?;
-            let recovery = match self.mode {
-                CheckMode::Dfid => {
-                    require(passes.is_empty())?;
-                    Recovery::Returned
-                }
-                CheckMode::Bfs => {
-                    require(passes.len() <= 1)?;
-                    recover(passes)?
-                }
-                CheckMode::Continue => recover(passes)?,
-                CheckMode::Conform | CheckMode::Simulate | CheckMode::Generate => {
-                    return Err(ClaimError::WrongMode);
-                }
-            };
             let failure = d.ok_or(ClaimError::Evidence)?;
+            let recovery = recover(self.mode, failure, passes)?;
             let reason = match failure {
                 TraceFailure::Invariant(_)
                 | TraceFailure::ActionProperty(_)
@@ -3348,7 +3342,7 @@ pub mod claim {
                 | TraceFailure::EvalError(
                     EvalErrorSite::SuccessorUnassigned(_) | EvalErrorSite::InitialState,
                 ) => Some(SkipReason::NotRaised),
-                TraceFailure::Liveness => Some(SkipReason::Cleared),
+                TraceFailure::Liveness => return Err(ClaimError::Evidence),
                 TraceFailure::EvalError(
                     EvalErrorSite::Expansion(..)
                     | EvalErrorSite::SuccessorConstraint(_)
@@ -3370,7 +3364,16 @@ pub mod claim {
             };
             let (emissions, unchecked, events, end) = match replay {
                 ExpansionReplay::Skipped(why) => {
-                    require(reason.as_ref() == Some(why))?;
+                    // only a later error can clear a latched diagnostic
+                    require(match reason {
+                        Some(required) => *why == required,
+                        None => {
+                            *why == SkipReason::Cleared
+                                && self.mode == CheckMode::Bfs
+                                && self.request.liveness
+                                && !matches!(original, ExpansionFault::TemporalNext { .. })
+                        }
+                    })?;
                     return Ok(stop);
                 }
                 ExpansionReplay::Bfs(r) => {
@@ -3547,11 +3550,11 @@ pub mod claim {
                         self.init(x, earlier)
                     }
                     (FatalEvent::SafetyTemporal(x), DiagnosticRecovery::Trace(p)) => {
-                        recover(p)?;
+                        recover(self.mode, TraceFailure::Liveness, p)?;
                         self.finite(x, earlier)
                     }
                     (FatalEvent::Lasso(x), DiagnosticRecovery::Trace(p)) => {
-                        recover(p)?;
+                        recover(self.mode, TraceFailure::Liveness, p)?;
                         self.cycle(x, earlier)
                     }
                 },
@@ -3732,7 +3735,9 @@ pub mod claim {
                             !bfs && b.close(0).is_some()
                                 && (self.mode == CheckMode::Dfid || b.inserted == 0)
                         }
-                        Progress::BfsFrontier(f) => bfs && f.reachable(),
+                        Progress::BfsFrontier(f) => {
+                            bfs && f.reachable_with_deadlock(self.request.deadlock)
+                        }
                         Progress::DfidIteration(i) => {
                             matches!(self.request.search, Search::Dfid { bound } if bound == i.bound)
                                 && (2..=i.bound.get()).contains(&i.iteration.get())
@@ -3756,7 +3761,7 @@ pub mod claim {
                             Ok(ClosingTotals::Bfs(*t))
                         }
                         BfsExit::Paused(p) => {
-                            counts(p.frontier.reachable())?;
+                            counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;
                             Ok(ClosingTotals::Unavailable)
                         }
                         BfsExit::InitFailure(i) => self.init(i, &[]),
@@ -3906,14 +3911,30 @@ pub mod claim {
         Returned,
         Exited,
     }
-    fn recover(passes: &[RecoveryPass]) -> ResultOf<Recovery> {
-        // at most two trace walks and one final worker recovery
-        require(passes.len() <= 3)?;
+    fn recover(
+        mode: CheckMode,
+        failure: TraceFailure,
+        passes: &[RecoveryPass],
+    ) -> ResultOf<Recovery> {
+        // only mode and failure determine TLC's walks, independent of engine and display
+        let plan = plan_trace_recovery(&RecoveryContext {
+            mode,
+            failure,
+            features: SpecFeatures::default(),
+            storage: StorageMode::Exact,
+            engine_states: StateSource::HeldState,
+            display: TraceDisplayPolicy::Full,
+        });
+        let mut walks = plan.recovery_walks();
         let mut result = Recovery::Returned;
         for pass in passes {
+            let walk = walks.next().ok_or(ClaimError::Evidence)?;
             require(result == Recovery::Returned)?;
             match pass {
-                RecoveryPass::Exited { .. } => result = Recovery::Exited,
+                RecoveryPass::Exited { .. } => {
+                    require(walk == WalkExit::MayExitRun)?;
+                    result = Recovery::Exited;
+                }
                 RecoveryPass::Interrupted { fault } => {
                     fault.admit(FaultContext::SuccessorAction)?
                 }
