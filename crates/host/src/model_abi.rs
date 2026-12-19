@@ -57,7 +57,10 @@
 //! extends the runtime table with the effects TLC repeats during recovery. Version 20 appends
 //! `unanswered` to the `intern` table, which says when an operation the model asked of its
 //! arena got neither a value nor TLC's error, so the runner gives no verdict for that run; a
-//! table of an older version with an `intern` table is refused
+//! table of an older version with an `intern` table is refused. Version 21 appends
+//! `traced_ordered`, the ordered trace walk, which hands every enabled build of a state to the
+//! runner in `successors`' order, so the claim search takes each build's evidence from it; an
+//! older table runs no claim search past its initial states
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
@@ -73,7 +76,8 @@
 //! and acts on it once they return, so a model may hold a lock across those calls. A model
 //! with a `runtime` table is the exception: TLC checks each successor's CONSTRAINT and
 //! invariants as Next generates it, so the runner acts on each `successors` event, calling
-//! `invariants_hold`, from inside the emit callback
+//! `invariants_hold`, from inside the emit callback. So does `traced_ordered`'s `emit`, which
+//! stops the walk where the runner stops it, as the walk does any effect TLC makes there
 //!
 //! A model that breaks the contract (an event kind the ABI lacks, a zero fingerprint, a
 //! nonzero status from `canonicalize` or `traced_successors`) stops the runner with a panic
@@ -268,6 +272,11 @@ pub type EmitTraced = unsafe extern "C" fn(user: *mut c_void, slot: u32, state: 
 /// `SUCC_PRUNED` carries it, and the slot's cursor (`it_len` words at `it`), which
 /// `ModelPruned::decode_var` takes back
 pub type EmitPruned = unsafe extern "C" fn(user: *mut c_void, slot: u32, code: u32, it: *const u64, it_len: usize);
+/// Receives one enabled build of the ordered walk: the slot that made it, the copies TLC counts
+/// of it, its `trace_build` outcome, code and site, the slot's cursor before it (`cursor_len`
+/// words) and the successor it built (`words` words, partial for a failed build or a fork);
+/// nonzero stops the walk
+pub type EmitBuild = unsafe extern "C" fn(user: *mut c_void, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: *const u64, cursor_len: usize, state: *const u64) -> u32;
 
 /// Receives a decoded TLA+ value, depth first, as a generated model's `trace::Visit`
 #[repr(C)]
@@ -410,6 +419,12 @@ pub struct ModelVTable {
     pub fingerprint_hi: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
     /// Version 18, ordered TLC action index per slot, empty for legacy models
     pub tlc_action_ids: U32Slice,
+    /// Version 21, optional: the ordered walk over `state`, which emits every enabled build in
+    /// the order `successors` makes them, one `emit` call each, until `emit` returns nonzero;
+    /// returns the copies it counted through the last build it emitted, saturating at
+    /// `u32::MAX`. The runner checks each build from inside `emit`. Without it the runner's
+    /// claim search stops at the first state it would expand
+    pub traced_ordered: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, emit: EmitBuild, user: *mut c_void) -> u32>,
 }
 
 /// One TLC liveness solution in the ABI: its `checkAction` entries (`atom << 1 | step`), its
@@ -533,6 +548,7 @@ type TracedPrunedFn = unsafe extern "C" fn(*mut c_void, *const u64, EmitPruned, 
 type DecodePrunedFn = unsafe extern "C" fn(*mut c_void, *const u64, u32, *const u64, usize, usize, *const ValueVisitor, *mut c_void) -> u32;
 type DecodeInitPrunedFn = unsafe extern "C" fn(*mut c_void, usize, usize, *const ValueVisitor, *mut c_void) -> u32;
 type OverflowNextFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u32) -> u32;
+type OrderedFn = unsafe extern "C" fn(*mut c_void, *const u64, EmitBuild, *mut c_void) -> u32;
 
 /// A model's `overflow_fault`, and whether its table's version lets the code flag a stage
 #[derive(Clone, Copy)]
@@ -615,6 +631,8 @@ struct Loaded {
     overflow_site: Option<OverflowSiteFn>,
     decode_overflow_var: Option<DecodeFn>,
     overflow_next: Option<OverflowNextFn>,
+    /// The ordered walk, from version 21
+    traced_ordered: Option<OrderedFn>,
     meta: &'static SpecMeta,
     /// Init's states, `words` words each
     init: Vec<u64>,
@@ -871,14 +889,34 @@ impl Width {
 
 /// Uninstalls the session's model and clears the checker's runtime as the session ends, a
 /// panic included, so nothing of one run reaches the next
-struct Installed;
+///
+/// It frees the model it installed, with the initial states padded for its drivers: the
+/// session still holds `SESSION`, the search has returned and its threads have ended, so
+/// nothing borrows them once `CURRENT` is null. The model's `SpecMeta` and the names it
+/// interned stay, as `Spec::meta` hands them out as `&'static`
+struct Installed(*mut Loaded);
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        // the model stays leaked, as every installed model is: a `&'static` borrow of it may
-        // outlive the swap, but nothing reaches it once it is no longer current
-        CURRENT.store(std::ptr::null_mut(), Ordering::Release);
+        if self.0.is_null() {
+            // the table was refused before anything was installed
+            fresh_runtime();
+            return;
+        }
+        let mine = CURRENT.compare_exchange(self.0, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok();
         fresh_runtime();
+        if !mine {
+            // only this session installs while it holds the lock, so this never runs; a model
+            // someone else made current is never freed here
+            return;
+        }
+        // SAFETY: `self.0` came from `Box::into_raw` in `claim_alone` and is no longer current
+        let loaded = unsafe { Box::from_raw(self.0) };
+        let padded = loaded.padded.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, flat) in padded {
+            // SAFETY: each entry is a `Box::leak(v.into_boxed_slice())` of `init`, which nothing borrows any more
+            drop(unsafe { Box::from_raw(std::ptr::from_ref(flat).cast_mut()) });
+        }
     }
 }
 
@@ -893,7 +931,8 @@ fn fresh_runtime() {
 /// alone: no other claim search or install runs in this process meanwhile, and the model is
 /// uninstalled and the checker's runtime cleared once it ends, so two calls share nothing but
 /// the interned names. Refuses a table whose states are not `width`'s words before any
-/// callback runs, and runs it at exactly `width`'s driver, never a narrower one
+/// callback runs, and runs it at exactly `width`'s driver, never a narrower one. Refuses to
+/// run while another model is installed for good ([`install`]), which it would replace
 ///
 /// # Safety
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
@@ -901,11 +940,15 @@ fn fresh_runtime() {
 pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request) -> Result<crate::HostExit> {
     use crate::generated::WithModel;
     let _alone = alone();
+    // a model installed for good is another run's, which this one must not replace
+    ensure!(CURRENT.load(Ordering::Acquire).is_null(), "another model is installed in this process");
     fresh_runtime();
-    let _installed = Installed;
+    // clears what a refused table's Init did to the runtime too
+    let mut installed = Installed(std::ptr::null_mut());
     // SAFETY: the caller's contract
     let loaded = unsafe { parse_checked(vt, None, code, extras, Some(width.words))? };
-    CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
+    installed.0 = Box::into_raw(Box::new(loaded));
+    CURRENT.store(installed.0, Ordering::Release);
     crate::model_abi::with_width!(width.driver, P, crate::generated::ClaimSearch(request).run::<P>())
 }
 
@@ -1001,6 +1044,7 @@ unsafe fn parse_checked(
         15 => std::mem::offset_of!(ModelVTable, live_safety_sinks),
         16 => std::mem::offset_of!(ModelVTable, fingerprint_hi),
         17 => std::mem::offset_of!(ModelVTable, tlc_action_ids),
+        18..=20 => std::mem::offset_of!(ModelVTable, traced_ordered),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -1211,6 +1255,7 @@ unsafe fn parse_checked(
         overflow_site,
         decode_overflow_var,
         overflow_next,
+        traced_ordered: vt.traced_ordered,
         meta,
         init: init.states,
         padded: Mutex::new(HashMap::new()),
@@ -1770,7 +1815,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             for (dst, src) in v.as_chunks_mut::<W>().0.iter_mut().zip(l.init.chunks_exact(l.words)) {
                 dst[..l.words].copy_from_slice(src);
             }
-            Vec::leak(v)
+            Box::leak(v.into_boxed_slice())
         });
         // SAFETY: `flat` holds a whole number of W-word states, and [u64; W] has u64's alignment
         unsafe { std::slice::from_raw_parts(flat.as_ptr().cast::<[u64; W]>(), flat.len() / W) }
@@ -2014,6 +2059,61 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             f(slot, &t);
         }
         e.give_back();
+    }
+
+    fn ordered_builds(s: &[u64; W], visit: &mut dyn FnMut(crate::generated::OrderedBuild<'_, [u64; W]>) -> bool) -> crate::generated::OrderedWalk {
+        use crate::generated::{BuildOutcome, OrderedBuild, OrderedWalk};
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        let l = model::<W>();
+        let Some(walk) = l.traced_ordered else {
+            return OrderedWalk::Missing;
+        };
+        /// What `build_emit` reaches: the runner's visitor, and how the walk ended when it
+        /// ended early
+        struct Walk<'v, const W: usize> {
+            visit: &'v mut dyn FnMut(OrderedBuild<'_, [u64; W]>) -> bool,
+            words: usize,
+            slots: usize,
+            end: Option<OrderedWalk>,
+            /// A panic of the visitor, held across the model's frames and raised again once
+            /// the walk returns
+            panic: Option<Box<dyn std::any::Any + Send>>,
+        }
+        #[allow(clippy::too_many_arguments, reason = "the model ABI's callback signature")]
+        unsafe extern "C" fn build_emit<const W: usize>(user: *mut c_void, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: *const u64, cursor_len: usize, state: *const u64) -> u32 {
+            // SAFETY: `user` is the `Walk` `ordered_builds` passed
+            let w = unsafe { &mut *user.cast::<Walk<'_, W>>() };
+            if w.end.is_some() || w.panic.is_some() {
+                return 1;
+            }
+            // SAFETY: the ABI's emit contract: `cursor` holds `cursor_len` words and `state` holds `w.words` words
+            let cursor = unsafe { items(cursor, cursor_len, "an ordered build's cursor") };
+            let state = unsafe { items(state, w.words, "an ordered build's state") };
+            let outcome = BuildOutcome::of_event(outcome, code, site);
+            let (Ok(cursor), Ok(state), Some(outcome), false, true) =
+                (cursor, state, outcome, copies == 0, (slot as usize) < w.slots)
+            else {
+                w.end = Some(OrderedWalk::Malformed);
+                return 1;
+            };
+            let mut t = [0u64; W];
+            t[..w.words].copy_from_slice(state);
+            let build = OrderedBuild { slot, copies, cursor, outcome, state: &t };
+            match catch_unwind(AssertUnwindSafe(|| (w.visit)(build))) {
+                Ok(stop) => u32::from(stop),
+                Err(p) => {
+                    w.panic = Some(p);
+                    1
+                }
+            }
+        }
+        let mut w = Walk::<W> { visit, words: l.words, slots: l.meta.slot_names.len(), end: None, panic: None };
+        // SAFETY: the ABI's traced_ordered contract; `w` outlives the call
+        let count = unsafe { walk(l.ctx, s.as_ptr(), build_emit::<W>, (&raw mut w).cast()) };
+        if let Some(p) = w.panic {
+            resume_unwind(p);
+        }
+        w.end.unwrap_or(OrderedWalk::Walked(count))
     }
 
     fn traced_pruned(s: &[u64; W], f: &mut dyn FnMut(u32, u32, &[u64])) {
@@ -2450,6 +2550,23 @@ mod tests {
             0
         }
 
+        // the runner checks each build inside emit, as the ABI lets it, so this is no reentry
+        unsafe extern "C" fn traced_ordered(_: *mut c_void, s: *const u64, emit: EmitBuild, user: *mut c_void) -> u32 {
+            enter();
+            let mut count = 0u32;
+            let walk = P::ordered_builds(&Self::state(s), &mut |b| {
+                count = count.saturating_add(b.copies);
+                let (outcome, code, site) = b.outcome.operands();
+                // SAFETY: the ABI's emit contract
+                unsafe { emit(user, b.slot, b.copies, outcome, code, site, b.cursor.as_ptr(), b.cursor.len(), b.state.as_ref().as_ptr()) != 0 }
+            });
+            match walk {
+                crate::generated::OrderedWalk::Walked(_) => count,
+                // a generated model without the walk reports none, which the runner refuses
+                crate::generated::OrderedWalk::Missing | crate::generated::OrderedWalk::Malformed => u32::MAX,
+            }
+        }
+
         unsafe extern "C" fn overflow_slot(_: *mut c_void, s: *const u64) -> u32 {
             enter();
             match P::overflow_action(&Self::state(s), crate::trace::PrunedChecks::Checked) {
@@ -2699,6 +2816,7 @@ mod tests {
                     Some(InitStop::View | InitStop::Eval(_)) | None => "",
                 }),
                 live_safety_sinks: if l.on { u32s(l.safety_sinks) } else { u32s(&[]) },
+                traced_ordered: Some(Self::traced_ordered),
             }))
         }
     }
@@ -3420,6 +3538,7 @@ mod tests {
                 live_safety_sinks: u32s(&[]),
                 fingerprint_hi: None,
                 tlc_action_ids: u32s(ids),
+                traced_ordered: None,
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
             let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };
@@ -3434,5 +3553,72 @@ mod tests {
         assert_eq!(run_case(14, &[], None), Some(crate::generated::TraceRebuild::Unknown));
         assert_eq!(run_case(ABI_VERSION, &[], Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
         assert_eq!(run_case(ABI_VERSION, &[0, 1, 2], Some(overflow_next::<2>)), None);
+    }
+
+    #[test]
+    fn misaligned_ordered_build_state_is_malformed_and_claim_alone_refuses_installed_model() {
+        use std::num::NonZeroU64;
+        use warpspec_abi::wire::claim::{Request, Search};
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        type P = generated::trace_diehard::Params;
+        type D = DynamicSpec<1>;
+
+        unsafe extern "C" fn misaligned_ordered(
+            _: *mut c_void,
+            _: *const u64,
+            emit: EmitBuild,
+            user: *mut c_void,
+        ) -> u32 {
+            let words = [0u64; 2];
+            let bad = unsafe { words.as_ptr().cast::<u8>().add(1).cast::<u64>() };
+            unsafe {
+                emit(
+                    user,
+                    0,
+                    1,
+                    warpspec_abi::trace_recovery::TracedBuild::Kept.as_wire(),
+                    0,
+                    warpspec_abi::NO_SITE,
+                    std::ptr::null(),
+                    0,
+                    bad,
+                );
+            }
+            1
+        }
+
+        let vt = Bridge::<P>::vtable(true).cast_mut();
+        unsafe { (*vt).traced_ordered = Some(misaligned_ordered) };
+        unsafe { install(vt, None, ModelCode::Library(0)) }.unwrap();
+
+        let walk = D::ordered_builds(&D::init()[0], &mut |_| {
+            panic!("misaligned state must fail closed before reaching the visitor");
+        });
+        assert_eq!(walk, crate::generated::OrderedWalk::Malformed);
+
+        // while a model is installed for good, claim_alone refuses without disturbing it
+        let before = D::meta().name;
+        let req = Request {
+            model: before.to_owned().try_into().unwrap(),
+            words: NonZeroU64::MIN,
+            deadlock: D::meta().check_deadlock,
+            liveness: false,
+            search: Search::Bfs,
+        };
+        let err = unsafe {
+            claim_alone(
+                Bridge::<P>::vtable(true),
+                Width::of(1).unwrap(),
+                ModelCode::Library(0),
+                Extras::default(),
+                &req,
+            )
+        }
+        .expect_err("claim_alone must refuse while another model is installed");
+        assert!(
+            err.to_string().contains("another model is installed"),
+            "{err:#}"
+        );
+        assert_eq!(D::meta().name, before);
     }
 }

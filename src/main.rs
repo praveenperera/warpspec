@@ -12,7 +12,6 @@ mod sany;
 mod sany_xml;
 mod tlc;
 mod upgrade;
-mod zero_rustc;
 
 use dispatch::tlc_check as check;
 use request::{Cmd, Cpu};

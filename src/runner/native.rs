@@ -3,17 +3,18 @@
 //! compiled here, settled through the child runner's decoder ([`super::in_process`])
 //!
 //! This module walks no state and builds no trace: the host's drivers search, and the
-//! supervisor alone turns the [`HostExit`] into a report. It owns what admits a table to a
-//! run: the state width the host's drivers take and the model the request names, both checked
-//! before any of the model's code runs. The host keeps one installed model per process, so a
-//! run holds it alone and leaves nothing installed behind it
+//! supervisor alone turns the [`HostExit`] into a report. It owns what admits a model to a
+//! run ([`Admission`]): the state width the host's drivers take, and the request's model,
+//! width, deadlock and liveness checking and search, all checked before any of the model's
+//! code is compiled or runs. The host keeps one installed model per process, so a run holds it
+//! alone and leaves nothing installed behind it
 
 use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use color_eyre::eyre::{Report, eyre};
-use warpspec_abi::wire::claim::Request;
+use warpspec_abi::wire::claim::{Request, SearchRefusal};
 use warpspec_host::HostExit;
 use warpspec_host::generated::ModelCode;
 use warpspec_host::model_abi::{self, Extras, ModelVTable, Width, WidthRefusal};
@@ -47,6 +48,12 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl From<SearchRefusal> for Refusal {
+    fn from(r: SearchRefusal) -> Self {
+        Self::Request(r.what())
+    }
+}
+
 /// Why a native run gave no [`HostExit`]
 #[derive(Debug)]
 pub enum NativeError {
@@ -73,8 +80,70 @@ impl From<Refusal> for NativeError {
     }
 }
 
-/// A model ABI table built in this process, admitted to one claim request: its width is one the
-/// host's drivers take and the request's, and the request names it
+/// What a model checks, as its package says, which a claim request must match
+#[derive(Clone, Copy, Debug)]
+pub struct Checks<'a> {
+    /// The model's name, which the host finds it by
+    pub name: &'a str,
+    /// Words per state
+    pub words: usize,
+    /// Whether the model checks for deadlock
+    pub deadlock: bool,
+    /// Whether a run of the model checks temporal properties
+    pub liveness: bool,
+}
+
+impl Checks<'_> {
+    /// Whether `request` asks for exactly what the model checks, or its first mismatch: the
+    /// request's width, its model, its deadlock and liveness checking, then its search
+    /// ([`Request::admit_search`]). Every CPU runner admits a request through this alone
+    pub fn admit(&self, request: &Request) -> Result<(), Refusal> {
+        if request.words.get() != self.words as u64 {
+            return Err(Refusal::Words {
+                request: request.words.get(),
+                model: self.words,
+            });
+        }
+        if request.model.as_str() != self.name {
+            return Err(Refusal::Model {
+                request: request.model.as_str().to_owned(),
+                model: self.name.to_owned(),
+            });
+        }
+        if request.deadlock != self.deadlock {
+            return Err(Refusal::Request("deadlock checking"));
+        }
+        if request.liveness != self.liveness {
+            return Err(Refusal::Request("liveness checking"));
+        }
+        request.admit_search()?;
+        Ok(())
+    }
+}
+
+/// A model of [`Checks`] admitted to one claim request: the host's drivers take its width,
+/// and the request names it and asks for exactly what it checks, in a search a runner answers
+#[derive(Clone, Copy, Debug)]
+pub struct Admission {
+    width: Width,
+}
+
+impl Admission {
+    /// Admits a model checking `checks` to `request`, or refuses it with the first mismatch:
+    /// the state width the host's drivers take, then what [`Checks::admit`] checks
+    pub fn check(checks: Checks<'_>, request: &Request) -> Result<Self, Refusal> {
+        let width = Width::of(checks.words).map_err(Refusal::Width)?;
+        checks.admit(request)?;
+        Ok(Self { width })
+    }
+
+    /// The width the host's drivers run the model at
+    pub fn width(self) -> Width {
+        self.width
+    }
+}
+
+/// A model ABI table built in this process, admitted to one claim request ([`Admission`])
 pub struct Admitted<'t> {
     vt: &'t ModelVTable,
     width: Width,
@@ -84,34 +153,21 @@ pub struct Admitted<'t> {
 }
 
 impl<'t> Admitted<'t> {
-    /// Admits the table `vt` of a model named `name` whose states are `words` words to the run
-    /// `request` asks for, or refuses it, before any callback of the table runs
+    /// Admits the table `vt` of a model checking `checks` to the run `request` asks for, or
+    /// refuses it, before any callback of the table runs
     ///
     /// # Safety
     /// `vt` and everything it points at, and `extras`' callbacks, must follow the host's model
     /// ABI (`warpspec_host::model_abi::install_with`) for as long as `'t` lasts, over
-    /// `words`-word states, with `code` naming the model's code
+    /// `checks.words`-word states, with `code` naming the model's code
     pub unsafe fn new(
         vt: &'t ModelVTable,
-        name: &str,
-        words: usize,
+        checks: Checks<'_>,
         code: ModelCode,
         extras: Extras,
         request: &Request,
     ) -> Result<Self, Refusal> {
-        let width = Width::of(words).map_err(Refusal::Width)?;
-        if request.words.get() != words as u64 {
-            return Err(Refusal::Words {
-                request: request.words.get(),
-                model: words,
-            });
-        }
-        if request.model.as_str() != name {
-            return Err(Refusal::Model {
-                request: request.model.as_str().to_owned(),
-                model: name.to_owned(),
-            });
-        }
+        let width = Admission::check(checks, request)?.width();
         Ok(Self {
             vt,
             width,

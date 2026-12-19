@@ -1666,6 +1666,9 @@ pub mod claim {
     pub enum Predicate {
         /// Returned FALSE
         Violated {},
+        /// Evaluation needed a value the compiled encoding cannot hold, so the run has no
+        /// verdict of TLC's and stops at this state
+        EncodingOverflow {},
         /// Evaluation did not return a Boolean
         Raised {
             #[serde(deserialize_with = "object")]
@@ -1958,6 +1961,7 @@ pub mod claim {
             }
             match self {
                 Self::Violated {} => Ok(continuation_of(mode, violation)),
+                Self::EncodingOverflow {} => Ok(SearchContinuation::Ending),
                 Self::Raised { fault } => fault
                     .admit(fault_context)
                     .map(|()| SearchContinuation::Ending),
@@ -2089,6 +2093,57 @@ pub mod claim {
         pub liveness: bool,
         /// Requested execution
         pub search: Search,
+    }
+
+    /// Why a request asks for a search no runner answers
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SearchRefusal {
+        /// Depth-limited search under temporal checks, or to a bound below 2
+        DepthLimited,
+        /// A walk selected past the walks requested
+        WalkSelection,
+    }
+
+    impl SearchRefusal {
+        /// What the refused setting is, as a runner's refusal names it
+        pub fn what(self) -> &'static str {
+            match self {
+                Self::DepthLimited => "depth-limited search",
+                Self::WalkSelection => "walk selection",
+            }
+        }
+    }
+
+    impl fmt::Display for SearchRefusal {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.what())
+        }
+    }
+
+    impl Request {
+        /// Whether the search the request selects is one a runner answers: depth-limited
+        /// search only to a bound of at least 2 and without temporal checks, and a walk
+        /// selected among the walks requested. Every runner and the claim decoder admit a
+        /// request through this check alone
+        pub fn admit_search(&self) -> Result<(), SearchRefusal> {
+            match &self.search {
+                Search::Bfs | Search::Continue => Ok(()),
+                Search::Dfid { bound } => {
+                    if self.liveness || bound.get() < 2 {
+                        Err(SearchRefusal::DepthLimited)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Search::Simulate(w) | Search::Generate(w) => {
+                    if w.selected_walk.is_some_and(|i| i >= w.requested.get()) {
+                        Err(SearchRefusal::WalkSelection)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
     }
     /// Settings that select a search
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3353,9 +3408,7 @@ pub mod claim {
         }
 
         fn exit(&mut self, x: &'a SearchExit) -> ResultOf<ClosingTotals> {
-            if let Search::Simulate(w) | Search::Generate(w) = &self.request.search {
-                require(w.selected_walk.is_none_or(|i| i < w.requested.get()))?;
-            }
+            require(self.request.admit_search().is_ok())?;
             match x {
                 SearchExit::Startup(start) => {
                     if matches!(start, Startup::TemporalError { .. }) {

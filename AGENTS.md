@@ -112,7 +112,8 @@ place left open somewhere else.
   retired module, a compiled backend that walks slots or decodes `build`'s packed result
   itself, a legacy staging mechanism in `crates/gen/src`, or a job done outside its single
   owner (`SINGLE_OWNERS`: record normalization, settling kept states, the VIEW key, calling
-  and resolving the finalizers, splicing prints, and the interpreter's host access). The
+  and resolving the finalizers, splicing prints, the interpreter's host access, and the CPU
+  runners' claim search, successor table and result decoding, with no slot walk in the CLI). The
   typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
   rule to make a change pass; move the code to its owner instead.
 

@@ -17,10 +17,11 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use warpspec_abi::FaultKind;
-use warpspec_abi::wire::claim::{Request, Search};
+use warpspec_abi::wire::claim::Request;
 use warpspec_cranelift::{
     EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, SinkEvent,
     StateBuf, TracedModel,
@@ -29,23 +30,24 @@ use warpspec_gen::pipeline::{CompileTarget, CompiledPackage, ModelPurpose};
 use warpspec_host::HostExit;
 use warpspec_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
 use warpspec_host::model_abi::{
-    ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Extras, Fairness, KIND_FUN,
-    KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions, LivenessCheck, LivenessTables,
-    ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable, PRUNED_TRUNCATED,
-    PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, StrRef, SuccessorBatch,
-    TableauNode, U32Slice, ValueVisitor, WidthRefusal, WriteBytes,
+    ABI_VERSION, EmitBuild, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Extras, Fairness,
+    KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions, LivenessCheck,
+    LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable,
+    PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
+    StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
 };
 use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::cpu::{CpuLowered, lower_cpu_module};
 use warpspec_lir::interp;
-use warpspec_lir::ir::{ArenaFn, HostFn, InitStop, Liveness as IrLiveness, VisitOp};
+use warpspec_lir::ir::{ArenaFn, HostFn, InitStop, VisitOp};
 use warpspec_lir::meta::{LiveMeta, Liveness, ModelMeta};
 use warpspec_lir::pruned::{ArenaHost, Decoder};
+use warpspec_lir::traced::{Event as WalkEvent, TraceWalk};
 use warpspec_lir::{Blocker, VerifiedModule};
 use warpspec_trace::{Layout, Val};
 
-use super::native::Admitted;
+use super::native::{Admission, Admitted, Checks};
 pub use super::native::{NativeError, Refusal};
 
 /// Why the JIT runner gave no [`HostExit`]
@@ -96,14 +98,17 @@ pub struct JitRun {
     /// Reference-counted so moving `JitRun` never invalidates the raw `ctx` pointer held by `tables.vt`
     model: Arc<JitModel>,
     request: Request,
+    /// What the package checks, which the request was admitted against
+    deadlock: bool,
+    liveness: bool,
 }
 
 impl JitRun {
     /// Admits `package` to the run `request` asks for, then compiles it under `request.model`.
     /// Refuses, before lowering or compiling anything, a probe, a package compiled for another
-    /// target than the CPU, a state wider than the host's drivers take, and a request whose
-    /// width, deadlock, liveness, or search mode disagrees with the package (model-name
-    /// identity on a pre-built vtable is enforced by [`Admitted::new`])
+    /// target than the CPU, and a model [`Admission`] refuses: a state wider than the host's
+    /// drivers take, or a request whose width, deadlock, liveness or search disagrees with the
+    /// package
     pub fn new(package: &CompiledPackage, request: &Request) -> Result<Self, JitError> {
         let target = package.request().target();
         if !matches!(target, CompileTarget::Cpu(_)) {
@@ -113,36 +118,18 @@ impl JitRun {
             return Err(JitError::Probe);
         }
         let m = package.lir().ok_or(JitError::Probe)?;
-        let words = m.meta.words as usize;
-        // check driver width and request compatibility before cloning, lowering or compiling
-        model_abi_width(words)?;
-        if request.words.get() != words as u64 {
-            return Err(JitError::Refused(Refusal::Words {
-                request: request.words.get(),
-                model: words,
-            }));
-        }
-        if request.deadlock != m.meta.check_deadlock {
-            return Err(JitError::Refused(Refusal::Request("deadlock checking")));
-        }
-        let has_liveness = package.plan().has_liveness || !matches!(m.live, IrLiveness::Off);
-        if request.liveness != has_liveness {
-            return Err(JitError::Refused(Refusal::Request("liveness checking")));
-        }
-        match &request.search {
-            Search::Bfs | Search::Continue => {}
-            Search::Dfid { bound } => {
-                if request.liveness || bound.get() < 2 {
-                    return Err(JitError::Refused(Refusal::Request("depth-limited search")));
-                }
-            }
-            Search::Simulate(w) | Search::Generate(w) => {
-                if w.selected_walk.is_some_and(|i| i >= w.requested.get()) {
-                    return Err(JitError::Refused(Refusal::Request("walk selection")));
-                }
-            }
-        }
         let name = request.model.as_str();
+        let words = usize::try_from(m.meta.words)
+            .map_err(|_| JitError::Refused(Refusal::Request("state width")))?;
+        let checks = Checks {
+            // the model is compiled under the request's name, which is the run's identity
+            name,
+            words,
+            deadlock: m.meta.check_deadlock,
+            liveness: package.checks_liveness(),
+        };
+        // admitted before cloning, lowering or compiling anything
+        Admission::check(checks, request).map_err(JitError::Refused)?;
         let CpuLowered { meta, .. } =
             lower_cpu_module(m.clone(), name).map_err(JitError::Lowering)?;
         let model = Arc::new(JitModel::compile(m, &meta, package.layout().clone())?);
@@ -151,6 +138,8 @@ impl JitRun {
             tables,
             model,
             request: request.clone(),
+            deadlock: checks.deadlock,
+            liveness: checks.liveness,
         })
     }
 
@@ -163,8 +152,12 @@ impl JitRun {
         let admitted = unsafe {
             Admitted::new(
                 &self.tables.vt,
-                &self.tables.name,
-                self.model.words,
+                Checks {
+                    name: &self.tables.name,
+                    words: self.model.words,
+                    deadlock: self.deadlock,
+                    liveness: self.liveness,
+                },
                 // a claim search takes no checkpoint, which is what the code identifies
                 ModelCode::Library(0),
                 extras,
@@ -186,12 +179,6 @@ impl JitRun {
             live_atom_fault: live.and_then(LiveModel::atom_fault_entry),
         }
     }
-}
-
-fn model_abi_width(words: usize) -> Result<(), JitError> {
-    warpspec_host::model_abi::Width::of(words)
-        .map(|_| ())
-        .map_err(|w: WidthRefusal| JitError::Refused(Refusal::Width(w)))
 }
 
 /// What the callbacks reach through the table's context: the compiled code, all of it against
@@ -422,6 +409,7 @@ impl Tables {
             live_safety_sinks: h.u32s(liveness.map_or(&[], |t| &t.safety_sinks)),
             fingerprint_hi: entry.fingerprint_hi,
             tlc_action_ids: h.u32s(&meta.tlc_action_ids),
+            traced_ordered: Some(traced_ordered),
         };
         Ok(Self {
             vt,
@@ -895,6 +883,53 @@ unsafe extern "C" fn traced_successors(
         unsafe { emit(user, slot, t.as_ptr()) }
     });
     0
+}
+
+/// The ordered walk over one state: every enabled build, in Next's order, handed to the host
+/// as the shared walk reports it, until the host stops it
+unsafe extern "C" fn traced_ordered(
+    ctx: *mut c_void,
+    s: *const u64,
+    emit: EmitBuild,
+    user: *mut c_void,
+) -> u32 {
+    let m = model(ctx);
+    // SAFETY: the ABI passes one state
+    let st = unsafe { state(m, s) };
+    m.traced.walk(TraceWalk::Ordered, st, &mut |ev| {
+        let WalkEvent::Build {
+            slot,
+            copies,
+            outcome,
+            cursor,
+            state,
+        } = ev
+        else {
+            // the ordered walk reports builds alone; the host refuses a walk that stops early
+            // with fewer copies than it counted
+            return ControlFlow::Break(());
+        };
+        let (outcome, code, site) = outcome.operands();
+        // SAFETY: the ABI's emit contract: the cursor and the state outlive the call
+        let stop = unsafe {
+            emit(
+                user,
+                slot,
+                copies,
+                outcome,
+                code,
+                site,
+                cursor.as_ptr(),
+                cursor.len(),
+                state.as_ptr(),
+            )
+        };
+        if stop == 0 {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })
 }
 
 /// The first build, in Next's order and a family's copy by copy, whose action from `st`

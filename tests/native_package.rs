@@ -2,15 +2,17 @@
 //! model ABI, whose claim the reference machine then verifies
 //!
 //! Each run goes startup → `pipeline::compile` (`CompileTarget::Cpu`) → the JIT runner →
-//! `ReadyRun::accept_claim`. The expected verdicts and traces are TLC's. The host's claim search
-//! takes no build evidence from a model loaded through the ABI yet, so a run that expands a state
-//! stops with a typed refusal and no part of an answer, while one Init settles is verified whole.
-//! A package or request the runner was not admitted for is refused with a typed reason before any
-//! code runs
+//! `ReadyRun::bind_packed_claim` → `ReadyRun::accept_claim`. The expected verdicts, counts and
+//! traces are TLC's. The host's claim search takes each build's evidence from the model's ordered
+//! trace walk, and the claim's states are packed in the package's layout, which the reference
+//! machine reads back through it. A package or request the runner was not admitted for is refused
+//! with a typed reason before any code runs
 
-// the runners are reached only through the tests until the dispatcher runs models in-process
 #[path = "support/pipeline.rs"]
 mod pipeline;
+#[path = "support/settled.rs"]
+mod settled;
+// the tests reach only some of the runners' items
 #[allow(dead_code)]
 #[path = "../src/runner.rs"]
 mod runner;
@@ -23,7 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pipeline::Fixture;
 use runner::jit::{JitError, JitRun, Refusal};
-use runner::native::{Admitted, NativeError};
+use runner::native::{Admitted, Checks, NativeError};
+use settled::{Settled, p_kept, p_pruned, ring_passes};
 use warpspec_abi::wire::claim::{self, Request, Search, SearchExit, WalkRequest};
 use warpspec_gen::pipeline::{
     self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
@@ -36,8 +39,8 @@ use warpspec_host::model_abi::{
 };
 use warpspec_host::rt;
 use warpspec_interp::{
-    CompiledRegisters, CompiledSeenStates, Limits, Report, RunConfig, StartupOutcome, Stop,
-    Verdict, startup,
+    CompiledRegisters, CompiledSeenStates, Limits, RunConfig, StartupOutcome, Stop, Verdict,
+    startup,
 };
 
 const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
@@ -79,14 +82,6 @@ Inv == x < 2
 ====
 ";
 
-/// What one search through the JIT runner settled, as the reference machine verified it
-#[derive(Debug, PartialEq)]
-struct Settled {
-    verdict: Verdict,
-    counts: (u64, u64, u64),
-    trace: Option<Vec<i64>>,
-}
-
 /// Why a search through the JIT runner gave no verified answer
 #[derive(Debug, PartialEq)]
 enum Unsettled {
@@ -109,22 +104,6 @@ fn write(
     (spec, config)
 }
 
-/// The values of the one variable along the trace TLC prints, in order
-fn xs(report: &Report) -> Option<Vec<i64>> {
-    let trace = report.trace.as_ref()?;
-    Some(
-        trace
-            .text
-            .lines()
-            .filter_map(|l| {
-                let l = l.trim();
-                let (var, value) = l.strip_prefix("/\\ ").unwrap_or(l).split_once(" = ")?;
-                (var.len() == 1).then(|| value.trim().parse().unwrap())
-            })
-            .collect(),
-    )
-}
-
 /// Run startup, compile for the CPU, search with the JIT runner and settle the claim
 fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
     let dir = tempfile::tempdir().unwrap();
@@ -141,7 +120,8 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
             let input = snap.compiler_input(CPU).unwrap();
             let package = compiler::compile(&input, Default::default()).unwrap();
             let bound = ready.bind_input(&input).unwrap();
-            let request = ready.claim_request(&bound)?;
+            let words = package.lir().unwrap().meta.words;
+            let request = ready.claim_request_words(&bound, words)?;
             let exit = match JitRun::new(&package, &request).and_then(|run| run.search()) {
                 Ok(exit) => exit,
                 Err(JitError::Refused(refusal)) => return Ok(Err(Unsettled::Refused(refusal))),
@@ -153,23 +133,19 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
                 return Ok(Err(Unsettled::Stopped(stop.reason.clone())));
             }
             assert_eq!(registers, Registers::Unchanged {});
-            let exit = ready.bind_claim(
+            let layout = package.layout();
+            let tree = &input.startup.tree;
+            let exit = ready.bind_packed_claim(
                 &bound,
+                words,
                 claim,
                 CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                 CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                |state| runner::canonical(layout, tree, state),
             )?;
             let (searched, verified) = ready.accept_claim(exit)?;
             let report = searched.finish(verified)?.report;
-            Ok(Ok(Settled {
-                counts: (
-                    report.stats.generated,
-                    report.stats.distinct,
-                    report.stats.depth,
-                ),
-                trace: xs(&report),
-                verdict: report.verdict,
-            }))
+            Ok(Ok(Settled::of(&report)))
         },
     )
     .unwrap_or_else(|e: Stop| panic!("{name}: {e:?}"))
@@ -192,14 +168,26 @@ fn request(model: &str, words: u64) -> Request {
     }
 }
 
-/// The typed stop of a run whose search expanded a state
-fn no_evidence() -> Result<Settled, Unsettled> {
-    Err(Unsettled::Stopped(claim::Stop::Refusal {
-        reason: "missing original build evidence"
-            .to_owned()
-            .try_into()
-            .unwrap(),
-    }))
+/// A model checking `words`-word states named `name`, with deadlock checking and no liveness
+fn checks(name: &str, words: usize) -> Checks<'_> {
+    Checks {
+        name,
+        words,
+        deadlock: true,
+        liveness: false,
+    }
+}
+
+/// TLC exits 12 on the two-variable chain with `Inv` violated at `x = 2`: 4 generated, 4
+/// distinct, trace x = -1, 0, 1, 2
+fn two_violated() -> Settled {
+    Settled {
+        verdict: Verdict::Violated {
+            invariant: "Inv".into(),
+        },
+        counts: (4, 4, 4),
+        trace: Some(vec![-1, 0, 1, 2]),
+    }
 }
 
 /// TLC exits 12 with `Moved` violated by the initial state `x = 0`
@@ -237,19 +225,31 @@ fn an_initial_violation_settles_with_tlc_trace() {
 }
 
 /// TLC passes `Inv` (4 generated, 3 distinct, depth 3), fails `P` at the kept `x = 2` (3, 3,
-/// trace 0, 1, 2) and at the pruned `x = 2` (3, 2, trace 0, 1, 2); every one expands a state, so
-/// each stops with the typed refusal and gives no part of an answer
+/// trace 0, 1, 2) and at the pruned `x = 2` (3, 2, trace 0, 1, 2); the host's search takes each
+/// build from the ordered walk, and the reference machine verifies the claim whole
 #[test]
-fn an_expanded_state_stops_without_an_answer() {
-    for extra in [
-        "INVARIANT Inv",
-        "PROPERTY P",
-        "PROPERTY P\nCONSTRAINT Keep",
-        "PROPERTY P\nACTION_CONSTRAINT Step",
+fn expanded_states_settle_through_the_ordered_walk() {
+    for (extra, expected) in [
+        ("INVARIANT Inv", ring_passes()),
+        ("PROPERTY P", p_kept()),
+        ("PROPERTY P\nCONSTRAINT Keep", p_pruned()),
+        ("PROPERTY P\nACTION_CONSTRAINT Step", p_pruned()),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\n{extra}\n");
-        assert_eq!(settle("Cut", CUT, &cfg), no_evidence(), "{extra}");
+        assert_eq!(settle("Cut", CUT, &cfg), Ok(expected), "{extra}");
     }
+}
+
+/// Two variables packed in one word settle through the package's layout, which the claim's
+/// states are read back through
+#[test]
+fn packed_states_settle_through_the_layout() {
+    let two = package("Two", TWO, "INIT Init\nNEXT Next\nINVARIANT Inv\n", CPU);
+    assert_eq!(two.lir().unwrap().meta.words, 1);
+    assert_eq!(
+        settle("Two", TWO, "INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+        Ok(two_violated())
+    );
 }
 
 /// One process runs one installed model at a time; each run sees only its own model and a
@@ -263,11 +263,7 @@ fn sequential_runs_are_isolated() {
         );
         assert_eq!(
             settle("Two", TWO, "INIT Init\nNEXT Next\nINVARIANT Inv\n"),
-            // the claim takes a word per variable and the model packs both in one
-            Err(Unsettled::Refused(Refusal::Words {
-                request: 2,
-                model: 1
-            }))
+            Ok(two_violated())
         );
         assert_eq!(
             settle(
@@ -275,7 +271,7 @@ fn sequential_runs_are_isolated() {
                 CUT,
                 "INIT Init\nNEXT Next\nPROPERTY P\nCONSTRAINT Keep\n"
             ),
-            no_evidence()
+            Ok(p_pruned())
         );
         assert_eq!(
             settle("Pick", PICK, "INIT Init\nNEXT Next\nINVARIANT Small\n"),
@@ -442,6 +438,7 @@ impl FakeVTable {
             live_safety_sinks: empty_u32s,
             fingerprint_hi: None,
             tlc_action_ids: empty_u32s,
+            traced_ordered: None,
         };
         Self {
             vt,
@@ -522,8 +519,7 @@ fn admitted_refuses_wrong_width_and_model_name() {
         let res = unsafe {
             Admitted::new(
                 &fake.vt,
-                "Fake",
-                bad_words,
+                checks("Fake", bad_words),
                 ModelCode::Library(0),
                 Extras::default(),
                 &request("Fake", 1),
@@ -537,8 +533,7 @@ fn admitted_refuses_wrong_width_and_model_name() {
     let wrong_model = unsafe {
         Admitted::new(
             &fake.vt,
-            "Fake",
-            1,
+            checks("Fake", 1),
             ModelCode::Library(0),
             Extras::default(),
             &request("Other", 1),
@@ -566,15 +561,17 @@ fn claim_alone_checks_width_before_callbacks_and_cleans_up_after_errors_and_pani
     let admitted = unsafe {
         Admitted::new(
             &wrong_width.vt,
-            "Fake",
-            1,
+            checks("Fake", 1),
             ModelCode::Library(0),
             Extras::default(),
             &request("Fake", 1),
         )
     }
     .unwrap();
-    assert!(matches!(admitted.search(), Err(NativeError::Host(_))));
+    assert_eq!(
+        host_error(admitted.search()),
+        "the table's states are 2 words, not the 1 its run was admitted for"
+    );
     assert!(
         !init_called.load(Ordering::SeqCst),
         "init ran despite mismatched table width"
@@ -585,15 +582,14 @@ fn claim_alone_checks_width_before_callbacks_and_cleans_up_after_errors_and_pani
     let admitted = unsafe {
         Admitted::new(
             &failing.vt,
-            "Fake",
-            1,
+            checks("Fake", 1),
             ModelCode::Library(0),
             Extras::default(),
             &request("Fake", 1),
         )
     }
     .unwrap();
-    assert!(matches!(admitted.search(), Err(NativeError::Host(_))));
+    assert_eq!(host_error(admitted.search()), "init failed with status 1");
     assert!(rt::snapshot().is_empty());
 
     // 3. A host panic inside `claim_alone` is caught, resets the runtime, and leaves the
@@ -603,18 +599,28 @@ fn claim_alone_checks_width_before_callbacks_and_cleans_up_after_errors_and_pani
     let admitted = unsafe {
         Admitted::new(
             &panicking.vt,
-            "Fake",
-            1,
+            checks("Fake", 1),
             ModelCode::Library(0),
             Extras::default(),
             &request("Fake", 1),
         )
     }
     .unwrap();
-    assert!(matches!(admitted.search(), Err(NativeError::Host(_))));
+    assert_eq!(
+        host_error(admitted.search()),
+        "the model stopped the host: model library Fake: fingerprint returned 0, which the model ABI reserves"
+    );
     assert!(rt::snapshot().is_empty());
     assert_eq!(
         settle("Cut", CUT, "INIT Init\nNEXT Next\nINVARIANT Moved\n"),
         Ok(moved())
     );
+}
+
+/// The full text of the host's error, failing on anything but a host stop
+fn host_error<T: std::fmt::Debug>(result: Result<T, NativeError>) -> String {
+    match result {
+        Err(NativeError::Host(e)) => format!("{e:#}"),
+        other => panic!("expected a host error: {other:?}"),
+    }
 }

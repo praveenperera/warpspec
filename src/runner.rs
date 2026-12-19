@@ -9,12 +9,11 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use warpspec_abi::wire::claim::{ExitClaim, Request};
 use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenStates};
+use warpspec_trace::{Layout, Val};
+use warpspec_value::canon::{CanonValue, Tree};
 
-// the dispatcher does not run models in-process yet, so only the tests reach these runners
-#[allow(dead_code)]
 #[path = "runner/jit.rs"]
 pub mod jit;
-#[allow(dead_code)]
 #[path = "runner/native.rs"]
 pub mod native;
 
@@ -121,11 +120,76 @@ pub fn in_process(
     receive(expected, &run(expected.clone())?)
 }
 
-/// Reject a failed child even if it wrote a complete claim
+/// Reject a failed child even if it wrote a complete claim, naming what it wrote to stderr
 pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
     let output = command
         .env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?)
         .output()?;
-    ensure!(output.status.success(), "runner failed: {}", output.status);
+    ensure!(
+        output.status.success(),
+        "runner failed ({}):\n{}",
+        output.status,
+        tail(&String::from_utf8_lossy(&output.stderr), 60)
+    );
     receive(expected, &output.stdout)
+}
+
+/// The last `n` lines of `text`
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// One state of a compiled `layout` as its variables' canonical values in the projection's
+/// `tree`, which a packed claim binds through
+pub fn canonical(layout: &Layout, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
+    layout
+        .try_decode(state)?
+        .into_iter()
+        .map(|(_, v)| canon(v, tree))
+        .collect()
+}
+
+/// A value of the compiled layout as a canonical value of the projection's `tree`
+fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
+    let ranked = |s: &str| {
+        tree.names()
+            .get(s)
+            .ok_or_else(|| format!("unranked compiled name {s:?}"))
+    };
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match v {
+        Val::Int(i) => Ok(tree.int(i.try_into().map_err(|e| err(&e))?)),
+        Val::Bool(b) => Ok(tree.bool(b)),
+        Val::Str(s) => tree.str(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Model(s) => tree.model(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Set(xs) => {
+            let members = xs
+                .into_iter()
+                .map(|x| canon(x, tree))
+                .collect::<Result<Vec<_>, _>>()?;
+            tree.set(members).map_err(|e| err(&e))
+        }
+        Val::Seq(xs) => {
+            let elems = xs
+                .into_iter()
+                .map(|x| canon(x, tree))
+                .collect::<Result<Vec<_>, _>>()?;
+            tree.seq(elems).map_err(|e| err(&e))
+        }
+        Val::Rec(fs) => {
+            let fields = fs
+                .into_iter()
+                .map(|(k, x)| Ok((ranked(&k)?, canon(x, tree)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            tree.record(fields).map_err(|e| err(&e))
+        }
+        Val::Fun(kvs) => {
+            let graph = kvs
+                .into_iter()
+                .map(|(k, x)| Ok((canon(k, tree)?, canon(x, tree)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            tree.function(graph).map_err(|e| err(&e))
+        }
+    }
 }

@@ -88,46 +88,48 @@ pub(crate) struct Overflow {
     path: warpspec_trace::Rendered,
 }
 
+/// The path to a state whose invariant left the compiled encoding, as the runner's claim
+/// carries it: its states in the compiled layout, the slot of each step, and the pruned
+/// successor it ends at when the CONSTRAINT or ACTION_CONSTRAINT pruned that state
+pub(crate) struct OverflowPath {
+    pub states: Vec<Vec<u64>>,
+    pub slots: Vec<u32>,
+    pub pruned: Option<(warpspec_trace::PrunedEnd, Vec<u64>)>,
+}
+
+/// The stop of a run whose invariant `which` left the compiled encoding along `path`, with the
+/// compiled search's counts at that point, rendered through the package's `layout`
 pub(crate) fn overflow(
-    found: crate::zero_rustc::Found,
-    model: &warpspec_lir::VerifiedModule,
     layout: &warpspec_trace::Layout,
-    name: String,
-    code: u32,
-    pruned: Option<(warpspec_trace::PrunedEnd, Vec<warpspec_trace::Val>)>,
+    which: &warpspec_abi::wire::claim::Check,
+    path: OverflowPath,
+    mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
     use warpspec_trace::{End, Failure, InvKind, Path, render};
-    let mut slots = Vec::new();
-    if found.path.len() > 1 {
-        let tracer = warpspec_cranelift::TracedModel::compile(model)
-            .map_err(|e| Stop::Unsupported(e.to_string()))?;
-        for pair in found.path.windows(2) {
-            let mut first = None;
-            tracer.traced_successors(&pair[0], &mut |slot, state| {
-                if state == pair[1] {
-                    first.get_or_insert(slot);
-                }
-            });
-            slots.push(
-                first.ok_or_else(|| Stop::Unsupported("broken encoding overflow path".into()))?,
-            );
+    let undecodable = |e: String| Stop::Unsupported(format!("decode the overflow trace: {e}"));
+    let (end, values) = match path.pruned {
+        Some((end, state)) => {
+            let values = layout
+                .try_decode(&state)
+                .map_err(undecodable)?
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>();
+            (End::Pruned(end), Some(values))
         }
-    }
-    let (end, values) = match pruned {
-        Some((end, values)) => (End::Pruned(end), Some(values)),
         None => (End::Last, None),
     };
     let path = Path {
-        states: found.path,
-        slots,
+        states: path.states,
+        slots: path.slots,
         end,
     };
+    let name = which.name.as_str().to_owned();
     let failure = Failure::Invariant {
-        code,
+        code: warpspec_abi::INV_OVERFLOW | which.index.saturating_add(1),
         kind: InvKind::Overflow,
         name: name.clone(),
     };
-    let mut stats = found.stats;
     if path.len() == 1 {
         stats.init = None;
     }

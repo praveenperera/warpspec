@@ -142,7 +142,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 # reads the files a cargo config includes, whose flags key the runner cache
 toml = "1"
-# the CPU drivers, run in-process over models compiled without rustc (src/zero_rustc.rs); the
+# the CPU drivers, run in-process over models compiled without rustc (src/runner/jit.rs); the
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
 warpspec-abi = { workspace = true, features = ["wire"] }
 warpspec-host = { workspace = true, features = ["dynamic", "sweep", "lean"] }

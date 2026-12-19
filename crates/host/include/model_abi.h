@@ -35,8 +35,10 @@
  * WS_FAULT_UNDEFINED and appends live_safety_sinks, each safety-temporal check's accepting sink.
  * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. Version 18
  * adds tlc_action_ids for trace recovery. Version 19 separates the runtime operations of Init
- * and Next from those of checks. Version 20 appends unanswered to ws_model_intern. A runner
- * reads all twenty versions, but refuses an intern table from a version before 20.
+ * and Next from those of checks. Version 20 appends unanswered to ws_model_intern. Version 21
+ * appends traced_ordered, the ordered trace walk the runner's claim search takes each build's
+ * evidence from. A runner reads all twenty-one versions, but refuses an intern table from a
+ * version before 20.
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -45,7 +47,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 20u
+#define WS_ABI_VERSION 21u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -169,6 +171,13 @@ typedef void (*ws_emit_state)(void *user, const uint64_t *state);
 typedef void (*ws_emit_successor)(void *user, uint32_t kind, const uint64_t *state);
 typedef void (*ws_emit_traced)(void *user, uint32_t slot, const uint64_t *state);
 typedef void (*ws_emit_pruned)(void *user, uint32_t slot, uint32_t code, const uint64_t *it, size_t it_len);
+/* version 21: one enabled build of the ordered walk: its slot, the copies TLC counts of it, its
+   trace_build outcome, code and site, the slot's cursor before it (cursor_len words) and the
+   successor it built (words words, partial for a failed build or a fork); nonzero stops the
+   walk */
+typedef uint32_t (*ws_emit_build)(void *user, uint32_t slot, uint32_t copies, uint32_t outcome, uint32_t code,
+                                  uint64_t site, const uint64_t *cursor, size_t cursor_len,
+                                  const uint64_t *state);
 
 typedef struct {
     void (*int_)(void *user, int64_t v);
@@ -354,6 +363,12 @@ typedef struct {
     uint64_t (*fingerprint_hi)(void *ctx, const uint64_t *state);
     /* version 18: ordered TLC action index per slot, empty when unavailable */
     ws_u32_slice tlc_action_ids;
+    /* version 21, optional: the ordered walk over state, which emits every enabled build in the
+       order successors makes them until emit returns nonzero; returns the copies it counted
+       through the last build it emitted, saturating at UINT32_MAX. The runner checks each build
+       from inside emit. Without it the runner's claim search stops at the first state it
+       would expand */
+    uint32_t (*traced_ordered)(void *ctx, const uint64_t *state, ws_emit_build emit, void *user);
 } ws_model_vtable;
 
 #endif
