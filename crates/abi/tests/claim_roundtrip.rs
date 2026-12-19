@@ -8,7 +8,7 @@ use warpspec_abi::search_counts::{
 };
 use warpspec_abi::wire::claim::*;
 use warpspec_abi::wire::{NonEmpty, RunnerSummary};
-use warpspec_abi::{DeadlockAfterError, INCOMPLETE_SITE, NO_SLOT, RaisedKind};
+use warpspec_abi::{INCOMPLETE_SITE, NO_SLOT, RaisedKind};
 
 fn nz(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
@@ -137,32 +137,16 @@ fn history(rows: Vec<Expansion>) -> History {
         rows,
     }
 }
-fn worker(history: History, original: ExpansionFault, replay: ExpansionReplay) -> ExpansionExit {
-    ExpansionExit {
+fn stopped(history: History, failure: ExpansionFault) -> SearchExit {
+    SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
         history,
-        original,
-        recovery: vec![],
-        replay,
-    }
+        failure,
+    }))
 }
-fn stopped(history: History, f: ExpansionFault) -> SearchExit {
-    SearchExit::Bfs(BfsExit::ExpansionFailure(worker(
-        history,
-        f,
-        ExpansionReplay::Skipped(SkipReason::NotRaised),
-    )))
-}
-fn interrupted(earlier: Vec<Event>, e: ExpansionExit) -> SearchExit {
+fn interrupted(earlier: Vec<Event>, terminal: FatalEvent) -> SearchExit {
     SearchExit::Continue(ContinueExit::Interrupted {
         earlier,
-        terminal: Box::new(FatalEvent::Expansion {
-            history: e.history,
-            original: e.original,
-        }),
-        diagnostic: DiagnosticRecovery::Expansion {
-            passes: e.recovery,
-            replay: e.replay,
-        },
+        terminal: Box::new(terminal),
     })
 }
 fn event(row: u64, emission: u64) -> Event {
@@ -172,88 +156,30 @@ fn event(row: u64, emission: u64) -> Event {
         failure: invariant(violated()),
     }
 }
-fn replay(end: Option<ExpansionFault>, events: Vec<Event>, last: u32) -> ExpansionReplay {
-    let mut emissions = vec![emit(1, seen(1))];
-    emissions.extend((2..=last).map(child));
-    ExpansionReplay::Bfs(DiagnosticExpansion {
-        emissions,
-        events,
-        end,
-    })
-}
-fn original(replay: ExpansionReplay) -> ExpansionExit {
-    worker(
-        history(vec![row(0, vec![child(1)])]),
-        ExpansionFault::Check(invariant(raised())),
-        replay,
-    )
-}
-
 #[test]
-fn temporary_worker_retains_fingerprints_but_not_generations() {
-    let e = original(replay(None, vec![], 4));
-    assert_eq!(
-        round(
-            Search::Bfs,
-            SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone()))
-        ),
-        bfs(1, 2, 5, 3, 2)
-    );
-    assert_eq!(
-        round(Search::Continue, interrupted(vec![], e)),
-        bfs(1, 2, 5, 3, 2)
-    );
-    let e = original(replay(
-        Some(ExpansionFault::Check(invariant(violated()))),
-        vec![],
-        2,
-    ));
-    assert_eq!(
-        round(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e))),
-        bfs(1, 2, 3, 0, 2)
-    );
-    let e = original(replay(None, vec![event(0, 1)], 4));
-    assert_eq!(
-        round(Search::Continue, interrupted(vec![], e)),
-        bfs(1, 2, 5, 3, 2)
-    );
-    reject(
-        Search::Continue,
-        interrupted(vec![event(0, 0)], original(replay(None, vec![], 4))),
-    );
-    reject(
-        Search::Bfs,
-        SearchExit::Bfs(BfsExit::ExpansionFailure(original(
-            ExpansionReplay::Skipped(SkipReason::NotRaised),
-        ))),
-    );
-}
-
-#[test]
-fn dfid_charges_vectors_and_replays_only_before_the_bound() {
-    for (limit, expected) in [(2, dfid(5, 2)), (3, dfid(9, 5))] {
-        let mut e = original(ExpansionReplay::Skipped(SkipReason::BoundReached));
+fn dfid_credits_the_original_vector_once_even_before_the_bound() {
+    for limit in [2, 3] {
+        let mut e = ExpansionExit {
+            history: history(vec![Expansion {
+                parent: 0,
+                visit: Visit::Iteration {
+                    limit: nz(2),
+                    depth: nz(1),
+                    unchecked: 3,
+                },
+                emissions: vec![child(1)],
+            }]),
+            failure: ExpansionFault::Check(invariant(raised())),
+        };
+        let search = Search::Dfid { bound: nz(limit) };
+        let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
+        assert_eq!(round(search.clone(), exit(e.clone())), dfid(5, 2));
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),
-            unchecked: 3,
+            unchecked: u64::MAX,
         };
-        let search = Search::Dfid { bound: nz(limit) };
-        if limit == 3 {
-            reject(
-                search.clone(),
-                SearchExit::Dfid(DfidExit::ExpansionFailure(e.clone())),
-            );
-            e.replay = ExpansionReplay::Dfid(RecordedExpansion {
-                emissions: vec![emit(1, seen(1)), child(2), child(3), child(4)],
-                unchecked: 0,
-                end: None,
-            });
-        }
-        assert_eq!(
-            round(search, SearchExit::Dfid(DfidExit::ExpansionFailure(e))),
-            expected
-        );
+        reject(search, exit(e));
     }
     for completion in [Completion::BoundReached, Completion::Exhausted] {
         let end = SearchExit::Dfid(DfidExit::Finished {
@@ -272,132 +198,80 @@ fn dfid_charges_vectors_and_replays_only_before_the_bound() {
     }
 }
 
-fn snapshot(checked: Vec<Candidate>) -> InitSnapshot {
-    InitSnapshot {
-        checked,
-        tail: InitTail::Immediate,
-    }
-}
-fn init_raised(original: InitFault, first_pass: InitSnapshot, snapshot: InitSnapshot) -> InitExit {
-    InitExit::Raised {
-        original,
-        first_pass,
-        second_pass: InitReplay {
-            snapshot,
-            events: vec![],
-            end: None,
-        },
-    }
-}
 #[test]
-fn second_init_resets_emissions_not_queue_or_fingerprints() {
-    for original in [
+fn init_errors_preserve_the_original_prefix_and_discoveries() {
+    // a second Init in TLC can reset generated below distinct
+    for failure in [
         InitFault::Generation(fault()),
         InitFault::Check(init_inv(Fate::Kept, raised())),
     ] {
-        let i = init_raised(
-            original,
-            snapshot(vec![new(0), new(1), new(2)]),
-            snapshot(vec![seen(0)]),
-        );
-        assert_eq!(
-            round(Search::Bfs, SearchExit::Bfs(BfsExit::InitFailure(i))),
-            bfs(1, 1, 3, 3, 1)
-        );
-    }
-    let mut i = init_raised(
-        InitFault::Check(init_inv(Fate::Kept, raised())),
-        InitSnapshot {
-            checked: vec![new(0)],
-            tail: InitTail::Batch { remaining: 3 },
-        },
-        InitSnapshot {
-            checked: vec![seen(0), new(1), new(2), new(3)],
-            tail: InitTail::Batch { remaining: 0 },
-        },
-    );
-    let mode = Search::Dfid { bound: nz(3) };
-    assert_eq!(
-        round(
-            mode.clone(),
-            SearchExit::Dfid(DfidExit::InitFailure(i.clone()))
-        ),
-        dfid(4, 4)
-    );
-    let InitExit::Raised { second_pass, .. } = &mut i else {
-        unreachable!()
-    };
-    second_pass.snapshot.checked.truncate(1);
-    second_pass.end = Some(InitFault::Check(init_inv(Fate::Seen, raised())));
-    reject(mode, SearchExit::Dfid(DfidExit::InitFailure(i)));
-}
-#[test]
-fn continuation_restarts_init_checks_on_seen_states() {
-    let i = InitExit::Raised {
-        original: InitFault::Check(init_inv(Fate::Kept, raised())),
-        first_pass: InitSnapshot {
-            checked: vec![new(0), new(1)],
-            tail: InitTail::Deferred { remaining: 2 },
-        },
-        second_pass: InitReplay {
-            snapshot: snapshot(vec![seen(0), seen(1)]),
-            events: vec![Event::Initial {
-                ordinal: 0,
-                failure: init_inv(Fate::Seen, violated()),
-            }],
-            end: Some(InitFault::Check(init_inv(Fate::Seen, raised()))),
-        },
-    };
-    let x = SearchExit::Continue(ContinueExit::Interrupted {
-        earlier: vec![Event::Initial {
+        let init = InitExit {
+            failure,
+            checked: vec![new(0), new(1), new(2)],
+            tail: InitTail::Immediate,
+        };
+        let exit = SearchExit::Bfs(BfsExit::InitFailure(init.clone()));
+        assert_eq!(round(Search::Bfs, exit.clone()), bfs(3, 3, 3, 3, 1));
+        let r = request(Search::Bfs);
+        let mut bad = record(&r, &exit);
+        bad["outcome"]["data"]["data"]["second_pass"] = json!({"checked":[seen(0)]});
+        assert!(matches!(
+            ExitClaim::decode(&serde_json::to_vec(&bad).unwrap(), &r),
+            Err(ClaimError::Malformed(_))
+        ));
+        let earlier = Event::Initial {
             ordinal: 0,
             failure: init_inv(Fate::Kept, violated()),
-        }],
-        terminal: Box::new(FatalEvent::Init(i)),
-        diagnostic: DiagnosticRecovery::Trace(vec![]),
-    });
-    let mut invalid = x.clone();
-    let SearchExit::Continue(ContinueExit::Interrupted { diagnostic, .. }) = &mut invalid else {
-        unreachable!()
-    };
-    *diagnostic = DiagnosticRecovery::Trace(vec![recovered()]);
-    reject(Search::Continue, invalid);
-    assert_eq!(round(Search::Continue, x), bfs(2, 2, 2, 2, 1));
+        };
+        assert_eq!(
+            round(
+                Search::Continue,
+                interrupted(vec![earlier], FatalEvent::Init(init))
+            ),
+            bfs(3, 3, 3, 3, 1)
+        );
+    }
 }
+
+#[test]
+fn a_seen_initial_state_cannot_fail_an_unseen_check() {
+    let init = InitExit {
+        failure: InitFault::Check(init_inv(Fate::Seen, raised())),
+        checked: vec![new(0), seen(0)],
+        tail: InitTail::Immediate,
+    };
+    reject(
+        Search::Continue,
+        interrupted(vec![], FatalEvent::Init(init)),
+    );
+}
+
 #[test]
 fn streamed_and_whole_init_stops_and_incomplete_contents() {
-    let i = InitReturn {
-        original: InitFault::Incomplete(PartialState { words: vec![None] }),
-        first_pass: snapshot(vec![new(0)]),
+    let i = InitExit {
+        failure: InitFault::Incomplete(PartialState { words: vec![None] }),
+        checked: vec![new(0)],
+        tail: InitTail::Immediate,
     };
-    assert_eq!(
-        round(
-            Search::Bfs,
-            SearchExit::Bfs(BfsExit::InitFailure(InitExit::Returned(i.clone())))
-        ),
-        bfs(2, 2, 1, 1, 1)
-    );
+    let bfs_exit = |i| SearchExit::Bfs(BfsExit::InitFailure(i));
+    assert_eq!(round(Search::Bfs, bfs_exit(i.clone())), bfs(2, 2, 1, 1, 1));
     let mut batch = i.clone();
-    batch.first_pass.tail = InitTail::Batch { remaining: 2 };
-    assert_eq!(
-        round(
-            Search::Dfid { bound: nz(2) },
-            SearchExit::Dfid(DfidExit::InitFailure(InitExit::Returned(batch.clone())))
-        ),
-        dfid(4, 1)
-    );
-    reject(
-        Search::Bfs,
-        SearchExit::Bfs(BfsExit::InitFailure(InitExit::Returned(batch))),
-    );
+    batch.tail = InitTail::Batch { remaining: 2 };
+    let mode = Search::Dfid { bound: nz(2) };
+    let exit = |i| SearchExit::Dfid(DfidExit::InitFailure(i));
+    assert_eq!(round(mode.clone(), exit(batch.clone())), dfid(4, 1));
+    reject(Search::Bfs, bfs_exit(batch.clone()));
+    batch.failure = InitFault::Check(init_inv(Fate::Kept, raised()));
+    assert_eq!(round(mode.clone(), exit(batch.clone())), dfid(3, 1));
+    batch.tail = InitTail::Batch {
+        remaining: u64::MAX,
+    };
+    reject(mode, exit(batch));
     let mut bad = i;
-    bad.original = InitFault::Incomplete(PartialState {
+    bad.failure = InitFault::Incomplete(PartialState {
         words: vec![Some(1)],
     });
-    reject(
-        Search::Bfs,
-        SearchExit::Bfs(BfsExit::InitFailure(InitExit::Returned(bad))),
-    );
+    reject(Search::Bfs, bfs_exit(bad));
 }
 
 fn frontier() -> BfsFrontier {
@@ -527,40 +401,27 @@ fn cycle() -> Lasso {
 fn chain() -> History {
     history((0..3).map(|i| row(i.into(), vec![child(i + 1)])).collect())
 }
-fn invalid_liveness_walks() -> [Vec<RecoveryPass>; 2] {
-    [
-        vec![recovered(); 2],
-        vec![RecoveryPass::Exited {
-            message: text("missing transition"),
-        }],
-    ]
-}
 
 #[test]
 fn finite_temporal_trace_ends_before_the_worker_frontier() {
-    let exit = |trace, recovery| SearchExit::Bfs(BfsExit::SafetyTemporal { trace, recovery });
+    let exit = |trace| SearchExit::Bfs(BfsExit::SafetyTemporal(trace));
     let mut f = FiniteTemporalExit {
         history: chain(),
         path: path(2),
         property: check(),
         status: TemporalStatus::Partial,
     };
-    assert_eq!(
-        round(Search::Bfs, exit(f.clone(), vec![recovered()])),
-        bfs(1, 4, 4, 1, 4)
-    );
-    for recovery in invalid_liveness_walks() {
-        reject(Search::Bfs, exit(f.clone(), recovery));
-    }
+    assert_eq!(round(Search::Bfs, exit(f.clone())), bfs(1, 4, 4, 1, 4));
+
     f.status = TemporalStatus::Complete;
-    reject(Search::Bfs, exit(f.clone(), vec![recovered()]));
+    reject(Search::Bfs, exit(f.clone()));
     f.status = TemporalStatus::Partial;
     f.path.steps[0].state = vec![9];
-    reject(Search::Bfs, exit(f, vec![recovered()]));
+    reject(Search::Bfs, exit(f));
 }
 #[test]
 fn lasso_uses_real_transitions_and_not_product_node_count() {
-    let exit = |trace, recovery| SearchExit::Bfs(BfsExit::Lasso { trace, recovery });
+    let exit = |trace| SearchExit::Bfs(BfsExit::Lasso(trace));
     let mut h = chain();
     h.rows.push(row(3, vec![emit(0, seen(0))]));
     let mut l = LassoExit {
@@ -568,33 +429,24 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
         lasso: cycle(),
         status: TemporalStatus::Complete,
     };
-    assert_eq!(
-        round(Search::Bfs, exit(l.clone(), vec![recovered()])),
-        bfs(1, 5, 4, 0, 4)
-    );
-    for recovery in invalid_liveness_walks() {
-        reject(Search::Bfs, exit(l.clone(), recovery));
-    }
+    assert_eq!(round(Search::Bfs, exit(l.clone())), bfs(1, 5, 4, 0, 4));
+
     let x = SearchExit::Continue(ContinueExit::Interrupted {
         earlier: vec![Event::Initial {
             ordinal: 0,
             failure: init_inv(Fate::Kept, violated()),
         }],
         terminal: Box::new(FatalEvent::Lasso(l.clone())),
-        diagnostic: DiagnosticRecovery::Trace(vec![]),
     });
     assert_eq!(round(Search::Continue, x), bfs(1, 5, 4, 0, 4));
     l.lasso.nodes.extend(cycle().nodes);
-    assert_eq!(
-        round(Search::Bfs, exit(l.clone(), vec![recovered()])),
-        bfs(1, 5, 4, 0, 4)
-    );
+    assert_eq!(round(Search::Bfs, exit(l.clone())), bfs(1, 5, 4, 0, 4));
     l.lasso.nodes[5].state = vec![3];
-    reject(Search::Bfs, exit(l.clone(), vec![recovered()]));
+    reject(Search::Bfs, exit(l.clone()));
     l.lasso = cycle();
     l.history.rows.truncate(1);
     l.status = TemporalStatus::Partial;
-    reject(Search::Bfs, exit(l, vec![recovered()]));
+    reject(Search::Bfs, exit(l));
 }
 
 fn walks(selected_walk: Option<u64>) -> Search {
@@ -736,23 +588,6 @@ fn queue_depth_and_remaining_roots_come_from_dequeues() {
         Search::Bfs,
         stopped(expanded.clone(), ExpansionFault::Deadlock),
     );
-    let next = ExpansionFault::Next {
-        occurrence: occ(4),
-        fault: fault(),
-        deadlock: DeadlockAfterError::Reported,
-    };
-    let skip = ExpansionReplay::Skipped(SkipReason::ReplacedByDeadlock);
-    assert_eq!(
-        round(
-            Search::Continue,
-            interrupted(vec![], worker(h, next.clone(), skip.clone()))
-        ),
-        bfs(1, 1, 1, 0, 1)
-    );
-    reject(
-        Search::Continue,
-        interrupted(vec![], worker(expanded, next, skip)),
-    );
 }
 
 fn branch() -> History {
@@ -888,7 +723,7 @@ fn envelope_is_named_versioned_and_cannot_downgrade_to_a_summary() {
     let raw = value.to_string();
     for bad in [
         format!("{raw}true"),
-        raw.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        raw.replace("\"version\":2", "\"version\":2,\"version\":2"),
         raw.replace("\"width\":1", "\"width\":1,\"width\":1"),
         raw.replace(
             "\"kind\":\"paused\"",
@@ -898,8 +733,8 @@ fn envelope_is_named_versioned_and_cannot_downgrade_to_a_summary() {
         assert!(ExitClaim::decode(bad.as_bytes(), &r).is_err(), "{bad}");
     }
     assert!(matches!(
-        ExitClaim::decode(br#"{"version":2,"future":1}"#, &r),
-        Err(ClaimError::Version(2))
+        ExitClaim::decode(br#"{"version":1,"legacy":1}"#, &r),
+        Err(ClaimError::Version(1))
     ));
     let mut mixed = value;
     mixed["status"] = json!("ok");
@@ -938,83 +773,6 @@ fn no_extra_counts_or_progress_can_override_the_stop() {
         progress: Progress::Unavailable,
     });
     reject(Search::Bfs, x);
-}
-#[test]
-fn failed_recovery_suppresses_replay_and_keeps_its_own_effects() {
-    let mut e = original(ExpansionReplay::Skipped(SkipReason::RecoveryExited));
-    e.history.rows.push(row(1, vec![child(2)]));
-    e.recovery = vec![
-        recovered(),
-        RecoveryPass::Exited {
-            message: text("missing transition"),
-        },
-    ];
-    reject(
-        Search::Bfs,
-        SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone())),
-    );
-    e.recovery.remove(0);
-    assert_eq!(
-        round(
-            Search::Bfs,
-            SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone()))
-        ),
-        bfs(1, 3, 3, 0, 3)
-    );
-    e.replay = replay(None, vec![], 4);
-    reject(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e)));
-}
-
-#[test]
-fn initial_parents_cannot_exit_during_recovery() {
-    let mut e = original(ExpansionReplay::Skipped(SkipReason::RecoveryExited));
-    e.recovery.push(RecoveryPass::Exited {
-        message: text("missing"),
-    });
-    for failure in [e.original.clone(), temporal_next()] {
-        e.original = failure;
-        reject(
-            Search::Bfs,
-            SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone())),
-        );
-        reject(Search::Continue, interrupted(vec![], e.clone()));
-    }
-    e.original = ExpansionFault::Check(invariant(raised()));
-    e.recovery = vec![RecoveryPass::Interrupted { fault: fault() }];
-    reject(
-        Search::Bfs,
-        SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone())),
-    );
-    e.replay = replay(None, vec![], 1);
-    assert_eq!(
-        round(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e))),
-        bfs(1, 2, 2, 0, 2)
-    );
-}
-
-#[test]
-fn recovery_limits_follow_the_printer_and_worker_walks() {
-    let mut e = original(replay(None, vec![], 1));
-    e.recovery = vec![recovered(); 2];
-    assert_eq!(
-        round(Search::Continue, interrupted(vec![], e.clone())),
-        bfs(1, 2, 2, 0, 2)
-    );
-    e.recovery.push(recovered());
-    reject(Search::Continue, interrupted(vec![], e.clone()));
-    e.history.rows.push(row(1, vec![]));
-    e.original = ExpansionFault::Next {
-        occurrence: occ(1),
-        fault: fault(),
-        deadlock: DeadlockAfterError::Reported,
-    };
-    e.replay = ExpansionReplay::Skipped(SkipReason::ReplacedByDeadlock);
-    assert_eq!(
-        round(Search::Continue, interrupted(vec![], e.clone())),
-        bfs(1, 2, 2, 0, 2)
-    );
-    e.recovery.push(recovered());
-    reject(Search::Continue, interrupted(vec![], e));
 }
 
 #[test]
@@ -1140,6 +898,33 @@ fn simulation_and_worker_place_unassigned_on_opposite_sides_of_the_increment() {
     }
 }
 #[test]
+fn dfid_rebuilds_each_occurrence_in_each_iteration() {
+    // TLCSet supplied a new target for the root's single action at each depth
+    let rows = (2..=4)
+        .map(|limit| Expansion {
+            parent: 0,
+            visit: Visit::Iteration {
+                limit: nz(limit),
+                depth: nz(1),
+                unchecked: 0,
+            },
+            emissions: vec![emit(0, new(limit))],
+        })
+        .collect();
+    let search = Search::Dfid { bound: nz(4) };
+    let mut e = ExpansionExit {
+        history: history(rows),
+        failure: ExpansionFault::Check(invariant(violated())),
+    };
+    let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
+    assert_eq!(round(search.clone(), exit(e.clone())), dfid(4, 4));
+    let mut copy = emit(0, new(8));
+    copy.occurrence.copy = 1;
+    e.history.rows[0].emissions.push(copy);
+    reject(search, exit(e));
+}
+
+#[test]
 fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
     let iteration = |limit, depth| Visit::Iteration {
         limit: nz(limit),
@@ -1165,11 +950,10 @@ fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
     ]);
     let mode = Search::Dfid { bound: nz(3) };
     let exit = |h| {
-        SearchExit::Dfid(DfidExit::ExpansionFailure(worker(
-            h,
-            ExpansionFault::Deadlock,
-            ExpansionReplay::Skipped(SkipReason::NotRaised),
-        )))
+        SearchExit::Dfid(DfidExit::ExpansionFailure(ExpansionExit {
+            history: h,
+            failure: ExpansionFault::Deadlock,
+        }))
     };
     assert_eq!(round(mode.clone(), exit(h.clone())), dfid(3, 2));
     h.rows[2].visit = iteration(3, 1);
@@ -1204,19 +988,13 @@ fn arrival_at_a_finished_queue_and_fault_sites_are_checked_natively() {
             ..fault()
         },
     ] {
-        let mut e = original(replay(None, vec![], 4));
-        e.original = ExpansionFault::Check(invariant(Predicate::Raised { fault: f }));
-        reject(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e)));
-    }
-}
-
-fn recovered() -> RecoveryPass {
-    RecoveryPass::Recovered {
-        prints: vec!["x".into()],
-        writes: vec![RegisterWrite {
-            register: 1,
-            value: 2,
-        }],
+        reject(
+            Search::Bfs,
+            stopped(
+                history(vec![row(0, vec![child(1)])]),
+                ExpansionFault::Check(invariant(Predicate::Raised { fault: f })),
+            ),
+        );
     }
 }
 
@@ -1265,199 +1043,210 @@ fn partial_lasso_stutters_only_after_dequeue() {
     l.acceptance = Acceptance::Sets { witnesses: vec![3] };
     let mut h = chain();
     let exit = |history| {
-        SearchExit::Bfs(BfsExit::Lasso {
-            trace: LassoExit {
-                history,
-                status: TemporalStatus::Partial,
-                lasso: l.clone(),
-            },
-            recovery: vec![recovered()],
-        })
+        SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+            history,
+            status: TemporalStatus::Partial,
+            lasso: l.clone(),
+        }))
     };
     reject(Search::Bfs, exit(h.clone()));
     h.rows.push(row(3, vec![child(4)]));
     assert_eq!(round(Search::Bfs, exit(h)), bfs(1, 5, 5, 1, 5));
 }
 
-fn temporal_next() -> ExpansionFault {
-    ExpansionFault::TemporalNext {
-        edge: Edge::Stutter {},
-        atom: check(),
+#[test]
+fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
+    let next = ExpansionFault::Next {
+        occurrence: occ(3),
         fault: fault(),
-    }
-}
-
-#[test]
-fn continued_deadlock_recovers_before_temporal_failure() {
-    let exited = RecoveryPass::Exited {
-        message: text("missing transition"),
     };
-    for (rows, walks, expected) in [
-        (vec![row(0, vec![])], 1, bfs(1, 1, 1, 0, 1)),
-        (
-            vec![row(0, vec![child(1)]), row(1, vec![])],
-            3,
-            bfs(1, 2, 2, 0, 2),
-        ),
-    ] {
-        let mut e = worker(
-            history(rows),
-            temporal_next(),
-            ExpansionReplay::Bfs(DiagnosticExpansion {
-                emissions: vec![],
-                events: vec![],
-                end: Some(ExpansionFault::Deadlock),
-            }),
-        );
-        for count in 0..=walks + 1 {
-            e.recovery = vec![recovered(); count];
-            let exit = interrupted(vec![], e.clone());
-            if count == walks {
-                assert_eq!(round(Search::Continue, exit), expected);
-            } else {
-                reject(Search::Continue, exit);
-            }
-        }
-        e.replay = ExpansionReplay::Skipped(SkipReason::RecoveryExited);
-        for index in 0..walks {
-            e.recovery = vec![recovered(); index];
-            e.recovery.push(exited.clone());
-            let exit = interrupted(vec![], e.clone());
-            if walks == 3 && index != 1 {
-                assert_eq!(round(Search::Continue, exit), expected);
-            } else {
-                reject(Search::Continue, exit);
-            }
-            e.recovery.push(recovered());
-            reject(Search::Continue, interrupted(vec![], e.clone()));
-        }
-    }
-}
-
-#[test]
-fn deadlock_precedes_liveness_and_diagnostics_skip_liveness() {
-    let exit = |emissions, diagnostic| {
-        SearchExit::Bfs(BfsExit::ExpansionFailure(worker(
-            history(vec![row(0, emissions)]),
-            temporal_next(),
-            diagnostic,
-        )))
-    };
-    reject(
-        Search::Bfs,
-        exit(
-            vec![],
-            ExpansionReplay::Bfs(DiagnosticExpansion {
-                emissions: vec![child(1)],
-                events: vec![],
-                end: None,
-            }),
-        ),
-    );
-    reject(
-        Search::Bfs,
-        exit(
-            vec![child(1)],
-            ExpansionReplay::Skipped(SkipReason::Cleared),
-        ),
-    );
-    assert_eq!(
-        round(Search::Bfs, exit(vec![child(1)], replay(None, vec![], 1))),
-        bfs(1, 2, 2, 1, 2)
-    );
-    let mut e = original(replay(None, vec![], 1));
-    e.original = temporal_next();
-    assert_eq!(
-        round(Search::Continue, interrupted(vec![], e.clone())),
-        bfs(1, 2, 2, 1, 2)
-    );
-    e.history.rows.push(row(1, vec![child(2)]));
-    e.recovery.push(RecoveryPass::Exited {
-        message: text("missing"),
-    });
-    e.replay = ExpansionReplay::Skipped(SkipReason::RecoveryExited);
-    assert_eq!(
-        round(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e))),
-        bfs(1, 3, 3, 1, 3)
-    );
-    for diagnostic in [
-        replay(Some(temporal_next()), vec![], 1),
-        ExpansionReplay::Bfs(DiagnosticExpansion {
-            emissions: vec![],
-            events: vec![],
-            end: None,
-        }),
-    ] {
-        reject(
-            Search::Bfs,
-            SearchExit::Bfs(BfsExit::ExpansionFailure(original(diagnostic))),
-        );
-    }
-}
-
-#[test]
-fn liveness_can_clear_only_an_earlier_latched_bfs_error() {
-    let earlier = original(ExpansionReplay::Skipped(SkipReason::Cleared));
-    let mut next = earlier.clone();
-    next.original = ExpansionFault::Next {
-        occurrence: occ(2),
-        fault: fault(),
-        deadlock: DeadlockAfterError::NotReported,
-    };
-    let mut constraint = earlier.clone();
-    constraint.history.rows[0].emissions[0].candidate.admission = Admission::BeforeInsertion;
-    constraint.original = ExpansionFault::Check(SuccessorCheck::Constraint {
+    let constraint = ExpansionFault::Check(SuccessorCheck::Constraint {
         which: check(),
         fault: fault(),
     });
-    for (e, totals) in [
-        (earlier, bfs(1, 2, 2, 0, 2)),
-        (next, bfs(1, 2, 2, 1, 2)),
-        (constraint, bfs(1, 2, 1, 0, 1)),
+    let unassigned = ExpansionFault::SuccessorUnassigned {
+        occurrence: occ(2),
+        state: PartialState { words: vec![None] },
+    };
+    let inv = ExpansionFault::Check(invariant(raised()));
+    let action = ExpansionFault::Check(SuccessorCheck::ActionProperty {
+        which: check(),
+        fate: Fate::Kept,
+        predicate: raised(),
+    });
+    let inserted = bfs(1, 3, 3, 0, 3);
+    let incomplete = bfs(1, 3, 2, 0, 2);
+    let empty = bfs(1, 2, 2, 0, 2);
+    // TLC can report a deadlock after Next raises, then replace either error
+    // during liveness. Neither check can use an unfinished expansion here
+    for (failure, emissions, totals) in [
+        (ExpansionFault::Deadlock, vec![], empty),
+        (next.clone(), vec![], empty),
+        (next, vec![child(2)], bfs(1, 3, 3, 1, 3)),
+        (
+            constraint,
+            vec![emit(2, candidate(2, Admission::BeforeInsertion))],
+            incomplete,
+        ),
+        (unassigned, vec![], incomplete),
+        (inv, vec![child(2)], inserted),
+        (action, vec![child(2)], inserted),
     ] {
-        reject(Search::Continue, interrupted(vec![], e.clone()));
-        let exit = SearchExit::Bfs(BfsExit::ExpansionFailure(e));
-        let mut r = request(Search::Bfs);
-        r.liveness = false;
-        assert!(ExitClaim::new(r, exit.clone()).is_err());
-        assert_eq!(round(Search::Bfs, exit), totals);
+        let e = ExpansionExit {
+            history: history(vec![row(0, vec![child(1)]), row(1, emissions)]),
+            failure,
+        };
+        for (mode, exit, path) in [
+            (
+                Search::Bfs,
+                SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone())),
+                "/outcome/data/data",
+            ),
+            (
+                Search::Continue,
+                interrupted(vec![], FatalEvent::Expansion(e.clone())),
+                "/outcome/data/data/terminal/data",
+            ),
+        ] {
+            assert_eq!(round(mode.clone(), exit.clone()), totals);
+            let mut r = request(mode);
+            r.liveness = false;
+            r.deadlock = !matches!(e.failure, ExpansionFault::Next { .. });
+            assert_eq!(
+                ExitClaim::new(r.clone(), exit.clone())
+                    .unwrap()
+                    .unverified_totals(),
+                totals
+            );
+            r.liveness = true;
+            let exited = json!({"kind":"exited","data":{"message":"missing transition"}});
+            let returned = json!({"kind":"recovered","data":{"prints":[],"writes":[]}});
+            for (field, value) in [
+                (
+                    "temporal_next",
+                    json!({"edge":Edge::Stutter {}, "atom":check(), "fault":fault()}),
+                ),
+                ("recovery", json!([exited, returned])),
+                ("recovery", json!([returned, exited])),
+                ("recovery", json!([returned, returned])),
+                (
+                    "replay",
+                    json!({"kind":"bfs","data":{"emissions":[child(3)],"events":[],"end":null}}),
+                ),
+                (
+                    "replay",
+                    json!({"kind":"skipped","data":{"kind":"cleared"}}),
+                ),
+            ] {
+                let mut bad = record(&r, &exit);
+                bad.pointer_mut(path).unwrap()[field] = value;
+                assert!(
+                    matches!(
+                        ExitClaim::decode(&serde_json::to_vec(&bad).unwrap(), &r),
+                        Err(ClaimError::Malformed(_))
+                    ),
+                    "{field}"
+                );
+            }
+        }
     }
 }
 
 #[test]
-fn dfid_requires_direct_replay_before_the_bound() {
-    let search = Search::Dfid { bound: nz(3) };
-    let mut e = original(ExpansionReplay::Dfid(RecordedExpansion {
-        emissions: vec![],
-        unchecked: 0,
-        end: None,
-    }));
-    e.history.rows[0].visit = Visit::Iteration {
-        limit: nz(2),
-        depth: nz(1),
-        unchecked: 0,
+fn a_missing_transition_cannot_become_a_temporal_verdict() {
+    // TLC's printer can exit before liveness runs. The verifier must refuse a
+    // missing transition, not certify a later fault or accept printer effects
+    let search = Search::Continue;
+    let r = request(search.clone());
+    let e = TemporalNextExit {
+        history: history(vec![row(0, vec![child(1)]), row(1, vec![child(2)])]),
+        edge: real(2),
+        atom: check(),
+        fault: fault(),
     };
-    let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
-    reject(search.clone(), exit(e.clone()));
-    e.replay = ExpansionReplay::Dfid(RecordedExpansion {
-        emissions: vec![emit(1, seen(1))],
-        unchecked: 0,
-        end: Some(temporal_next()),
+    let exit = |e| interrupted(vec![event(1, 0)], FatalEvent::TemporalNext(e));
+    assert_eq!(round(search.clone(), exit(e.clone())), bfs(1, 3, 3, 1, 3));
+    let mut missing = e.clone();
+    missing.history.rows[1].emissions[0].occurrence = occ(3);
+    reject(search.clone(), exit(missing));
+    let mut bad = record(&r, &exit(e));
+    bad["outcome"]["data"]["data"]["diagnostic"] = json!({
+        "kind":"expansion",
+        "data":{"passes":[{"kind":"exited","data":{"message":"missing transition"}}],
+                "replay":{"kind":"skipped","data":{"kind":"recovery_exited"}}}
     });
-    reject(search.clone(), exit(e.clone()));
-    e.replay = ExpansionReplay::Dfid(RecordedExpansion {
-        emissions: vec![emit(1, seen(1))],
-        unchecked: 0,
-        end: None,
+    assert!(matches!(
+        ExitClaim::decode(&serde_json::to_vec(&bad).unwrap(), &r),
+        Err(ClaimError::Malformed(_))
+    ));
+    let stop = SearchExit::Stopped(EngineStop {
+        reason: Stop::Refusal {
+            reason: text("missing transition"),
+        },
+        progress: Progress::Unavailable,
     });
-    assert_eq!(round(search.clone(), exit(e.clone())), dfid(3, 2));
-    e.recovery.push(recovered());
-    reject(search.clone(), exit(e.clone()));
-    e.recovery = vec![RecoveryPass::Exited {
-        message: text("missing"),
-    }];
-    e.replay = ExpansionReplay::Skipped(SkipReason::RecoveryExited);
-    reject(search, exit(e));
+    assert_eq!(round(search, stop), ClosingTotals::Unavailable);
+}
+
+#[test]
+fn continuation_keeps_earlier_violations_but_cannot_pass_a_fatal_error() {
+    let e = ExpansionExit {
+        history: history(vec![row(0, vec![child(1), child(2)])]),
+        failure: ExpansionFault::Check(invariant(raised())),
+    };
+    let exit = |events| interrupted(events, FatalEvent::Expansion(e.clone()));
+    assert_eq!(
+        round(Search::Continue, exit(vec![event(0, 0)])),
+        bfs(1, 3, 3, 1, 2)
+    );
+    reject(Search::Continue, exit(vec![event(0, 1)]));
+    reject(
+        Search::Continue,
+        exit(vec![Event::Successor {
+            row: 0,
+            emission: 0,
+            failure: invariant(raised()),
+        }]),
+    );
+}
+
+#[test]
+fn temporal_next_requires_a_completed_parent_and_an_admitted_edge() {
+    let temporal = |rows, edge| TemporalNextExit {
+        history: history(rows),
+        edge,
+        atom: check(),
+        fault: fault(),
+    };
+    let rows = vec![row(0, vec![child(1)]), row(1, vec![child(2)])];
+    for mode in [Search::Bfs, Search::Continue] {
+        let exit = |t| {
+            if mode == Search::Bfs {
+                SearchExit::Bfs(BfsExit::TemporalNext(t))
+            } else {
+                interrupted(vec![], FatalEvent::TemporalNext(t))
+            }
+        };
+        for edge in [real(2), Edge::Stutter {}] {
+            let x = exit(temporal(rows.clone(), edge));
+            assert_eq!(round(mode.clone(), x.clone()), bfs(1, 3, 3, 1, 3));
+            let mut r = request(mode.clone());
+            r.liveness = false;
+            assert!(ExitClaim::new(r, x).is_err());
+        }
+        reject(mode.clone(), exit(temporal(vec![], Edge::Stutter {})));
+        reject(mode.clone(), exit(temporal(rows.clone(), real(1))));
+        let pruned = vec![row(0, vec![emit(1, candidate(1, Admission::Pruned))])];
+        reject(mode.clone(), exit(temporal(pruned, real(1))));
+        let empty = exit(temporal(vec![row(0, vec![])], Edge::Stutter {}));
+        reject(mode.clone(), empty.clone());
+        let mut r = request(mode.clone());
+        r.deadlock = false;
+        assert_eq!(
+            ExitClaim::new(r, empty).unwrap().unverified_totals(),
+            bfs(1, 1, 1, 0, 1)
+        );
+    }
 }
 
 #[test]
@@ -1525,23 +1314,23 @@ fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
         Err(ClaimError::WrongMode)
     ));
     for temporal in [
-        BfsExit::Lasso {
-            trace: LassoExit {
-                history: chain(),
-                lasso: cycle(),
-                status: TemporalStatus::Partial,
-            },
-            recovery: vec![recovered()],
-        },
-        BfsExit::SafetyTemporal {
-            trace: FiniteTemporalExit {
-                history: chain(),
-                path: path(2),
-                property: check(),
-                status: TemporalStatus::Partial,
-            },
-            recovery: vec![recovered()],
-        },
+        BfsExit::Lasso(LassoExit {
+            history: chain(),
+            lasso: cycle(),
+            status: TemporalStatus::Partial,
+        }),
+        BfsExit::SafetyTemporal(FiniteTemporalExit {
+            history: chain(),
+            path: path(2),
+            property: check(),
+            status: TemporalStatus::Partial,
+        }),
+        BfsExit::TemporalNext(TemporalNextExit {
+            history: chain(),
+            edge: Edge::Stutter {},
+            atom: check(),
+            fault: fault(),
+        }),
     ] {
         let mut bad = record(&r, &x);
         bad["outcome"]["data"] = json!(temporal);

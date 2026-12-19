@@ -1393,24 +1393,26 @@ impl Continued {
 /// [`claim::History`] numbers discoveries by insertion, not by emission. Each
 /// expansion refers to a parent ID and lists its emissions once. A continued
 /// check indexes that tape; the terminal check uses its last occurrence. The
-/// diagnostic tape starts at zero and shares only the retained fingerprints and
-/// check names. Counts are derived, not additional assertions on these tapes
+/// first fatal error ends the tape, even under continuation. Only nonfatal
+/// violations may precede it. A failed Next does not prove deadlock, and an
+/// incomplete expansion cannot supply a successor set for liveness.
+///
+/// Unlike TLC's worker loop, a claim cannot replace a failure with a later
+/// deadlock or temporal error, clear it, or restart Init or Next for diagnostics.
+/// TLC's repeated trace printers and process exits are not model transitions.
+/// The interpreter verifies the original history and any temporal witness;
+/// missing evidence must stop verification, not produce a different verdict.
+/// Counts come only from that search, never from diagnostic queue or set changes
 pub mod claim {
     use super::NonEmpty;
-    use crate::check_order::{
-        CheckMode, Fate, InitStep, ParentStep, ReplayRule, StepRole, SuccStep,
-    };
+    use crate::check_order::{CheckMode, Fate, InitStep, ParentStep, StepRole, SuccStep};
     use crate::search_counts::{
         BfsFrontier, BreadthFirst, ClosingTotals, DfidCounts, ExpansionDelta, InitBatch, InitEnd,
         InitPrefix, VisitEnd, WalkStats, WorkerStop,
     };
-    use crate::trace_recovery::{
-        EvalErrorSite, RecoverySequence, StackReplay, WalkExit, worker_replay,
-    };
     use crate::{
-        CapacityKind, DeadlockAfterError, ExpandedState, InvariantSite, RaisedKind,
-        SearchContinuation, SiteRef, TemporalFailureKind, TraceFailure, classify_site,
-        continuation_of,
+        CapacityKind, ExpandedState, InvariantSite, RaisedKind, SearchContinuation, SiteRef,
+        TemporalFailureKind, TraceFailure, classify_site, continuation_of,
     };
     use core::{fmt, num::NonZeroU64};
     use serde::de::{
@@ -1423,7 +1425,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 1;
+    pub const VERSION: u64 = 2;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -1955,15 +1957,8 @@ pub mod claim {
             }
         }
 
-        fn admit(&self, mode: CheckMode, pass: Pass) -> Result<SearchContinuation, ClaimError> {
+        fn admit(&self, mode: CheckMode) -> Result<SearchContinuation, ClaimError> {
             let step = self.step();
-            let effective = |fate| {
-                if pass == Pass::Diagnostic && mode.force_init_checks() && fate == Fate::Seen {
-                    Fate::Kept
-                } else {
-                    fate
-                }
-            };
             let order = mode.init_order();
             let pos = order
                 .iter()
@@ -1986,7 +1981,7 @@ pub mod claim {
                     fate, predicate, ..
                 } => predicate.admit(
                     mode,
-                    effective(*fate),
+                    *fate,
                     before,
                     step.role(),
                     TraceFailure::Invariant(InvariantSite::InitialState),
@@ -1996,7 +1991,7 @@ pub mod claim {
                     fate, predicate, ..
                 } => predicate.admit(
                     mode,
-                    effective(*fate),
+                    *fate,
                     before,
                     step.role(),
                     TraceFailure::InitialProperty,
@@ -2151,20 +2146,12 @@ pub mod claim {
         InitFailure(InitExit),
         /// During a worker expansion
         ExpansionFailure(ExpansionExit),
+        /// A temporal atom raised on a completed expansion
+        TemporalNext(TemporalNextExit),
         /// Finite temporal counterexample
-        SafetyTemporal {
-            /// Counterexample at the liveness check
-            trace: FiniteTemporalExit,
-            /// Fingerprint recovery by the liveness worker
-            recovery: Vec<RecoveryPass>,
-        },
+        SafetyTemporal(FiniteTemporalExit),
         /// Infinite behavior
-        Lasso {
-            /// Counterexample at the liveness check
-            trace: LassoExit,
-            /// Fingerprint recovery by the liveness worker
-            recovery: Vec<RecoveryPass>,
-        },
+        Lasso(LassoExit),
         /// Committed frontier
         Paused(Checkpoint),
     }
@@ -2225,11 +2212,10 @@ pub mod claim {
             violations: Vec<Event>,
             counts: FinishedCounts,
         },
-        /// Worker or liveness stop and its trace walks
+        /// First fatal error or temporal counterexample
         Interrupted {
             earlier: Vec<Event>,
             terminal: Box<FatalEvent>,
-            diagnostic: DiagnosticRecovery,
         },
     }
     /// Completion does not imply that counts were retained
@@ -2258,59 +2244,13 @@ pub mod claim {
         /// Init stop
         Init(InitExit),
         /// Worker stop
-        Expansion {
-            history: History,
-            original: ExpansionFault,
-        },
+        Expansion(ExpansionExit),
+        /// A temporal atom raised on a completed expansion
+        TemporalNext(TemporalNextExit),
         /// Finite temporal failure
         SafetyTemporal(FiniteTemporalExit),
         /// Temporal counterexample
         Lasso(LassoExit),
-    }
-    /// Diagnostic work after the original continued search stops
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(
-        deny_unknown_fields,
-        tag = "kind",
-        content = "data",
-        rename_all = "snake_case"
-    )]
-    pub enum DiagnosticRecovery {
-        /// The worker recovered its trace and decided whether to repeat the expansion
-        Expansion {
-            passes: Vec<RecoveryPass>,
-            replay: ExpansionReplay,
-        },
-        /// Recovery without a diagnostic expansion
-        Trace(Vec<RecoveryPass>),
-    }
-    /// One ordered trace recovery, distinct from re-expanding the worker
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(
-        deny_unknown_fields,
-        tag = "kind",
-        content = "data",
-        rename_all = "snake_case"
-    )]
-    pub enum RecoveryPass {
-        /// Visible effects in this walk
-        Recovered {
-            prints: Vec<String>,
-            writes: Vec<RegisterWrite>,
-        },
-        /// The walk raised
-        Interrupted { fault: Fault },
-        /// Recovery ended the run
-        Exited { message: NonEmpty },
-    }
-    /// A recovery register update
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct RegisterWrite {
-        /// Register number
-        pub register: i64,
-        /// New value
-        pub value: i64,
     }
     /// Discoveries are numbered in insertion order, roots first
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2404,40 +2344,15 @@ pub mod claim {
             failure: SuccessorCheck,
         },
     }
-    /// The original failure is never replaced by the second pass
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(
-        deny_unknown_fields,
-        tag = "kind",
-        content = "data",
-        rename_all = "snake_case"
-    )]
-    pub enum InitExit {
-        /// False predicate or incomplete state
-        Returned(InitReturn),
-        /// Exception followed by diagnostic Init
-        Raised {
-            original: InitFault,
-            first_pass: InitSnapshot,
-            second_pass: InitReplay,
-        },
-    }
-    /// An immediate Init stop
+    /// First fatal failure in Init, with no diagnostic re-enumeration
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub struct InitReturn {
-        /// Original event
-        pub original: InitFault,
-        /// First enumeration
-        pub first_pass: InitSnapshot,
-    }
-    /// Checked prefix and accounting for any remaining emissions
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct InitSnapshot {
+    pub struct InitExit {
+        /// What stopped Init
+        pub failure: InitFault,
         /// Through the failing occurrence if complete
         pub checked: Vec<Candidate>,
-        /// Unchecked remainder
+        /// Unchecked remainder of an already generated batch
         pub tail: InitTail,
     }
 
@@ -2464,32 +2379,31 @@ pub mod claim {
         /// Absent words were unassigned
         pub words: Vec<Option<u64>>,
     }
-    /// Diagnostic enumeration with retained fingerprints
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct InitReplay {
-        /// Second pass only
-        pub snapshot: InitSnapshot,
-        /// Continued checks during this pass
-        pub events: Vec<Event>,
-        /// Absent on successful return, including DFID success
-        pub end: Option<InitFault>,
-    }
-    /// The last row is the original worker stop
+    /// The last row stops during generation or at the deadlock check
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ExpansionExit {
-        /// Registered work
+        /// Search through the failing row
         pub history: History,
-        /// Why the worker stopped
-        pub original: ExpansionFault,
-        /// Worker trace recovery, in order. A continued deadlock followed by a temporal
-        /// fault includes both sets of walks up to the first exit
-        pub recovery: Vec<RecoveryPass>,
-        /// Diagnostic expansion after recovery
-        pub replay: ExpansionReplay,
+        /// First fatal failure
+        pub failure: ExpansionFault,
     }
-    /// Local stop within the last expansion
+
+    /// Liveness can fail only after a complete row, never after an expansion failure
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct TemporalNextExit {
+        /// Search through the completed row
+        pub history: History,
+        /// Admitted transition or implicit stutter of the expanded parent
+        pub edge: Edge,
+        /// Temporal predicate that raised
+        pub atom: Check,
+        /// Evaluation error
+        pub fault: Fault,
+    }
+
+    /// Where generation or the deadlock check stopped, before any liveness check
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(
         deny_unknown_fields,
@@ -2502,7 +2416,6 @@ pub mod claim {
         Next {
             occurrence: Occurrence,
             fault: Fault,
-            deadlock: DeadlockAfterError,
         },
         /// Incomplete emission after the complete prefix
         SuccessorUnassigned {
@@ -2513,70 +2426,6 @@ pub mod claim {
         Check(SuccessorCheck),
         /// No emissions
         Deadlock,
-        /// Temporal atom evaluation
-        TemporalNext {
-            edge: Edge,
-            atom: Check,
-            fault: Fault,
-        },
-    }
-    /// Accounting depends on which worker owns the replay
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(
-        deny_unknown_fields,
-        tag = "kind",
-        content = "data",
-        rename_all = "snake_case"
-    )]
-    pub enum ExpansionReplay {
-        /// No second expansion
-        Skipped(SkipReason),
-        /// Temporary worker
-        Bfs(DiagnosticExpansion),
-        /// Shared vector counter
-        Dfid(RecordedExpansion),
-    }
-    /// Why diagnostic expansion did not run
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(
-        deny_unknown_fields,
-        tag = "kind",
-        content = "data",
-        rename_all = "snake_case"
-    )]
-    pub enum SkipReason {
-        /// Ordinary terminal check
-        NotRaised,
-        /// No next DFID iteration
-        BoundReached,
-        /// Trace reconstruction ended execution
-        RecoveryExited,
-        /// A later liveness error cleared the stack of an earlier latched BFS error
-        Cleared,
-        /// Continue recorded deadlock instead
-        ReplacedByDeadlock,
-    }
-    /// One temporary worker expansion
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct DiagnosticExpansion {
-        /// Visited copies
-        pub emissions: Vec<Emission>,
-        /// Continued checks in diagnostic order
-        pub events: Vec<Event>,
-        /// Diagnostic result
-        pub end: Option<ExpansionFault>,
-    }
-    /// DFID credits complete action vectors again
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct RecordedExpansion {
-        /// Checked prefix
-        pub emissions: Vec<Emission>,
-        /// Remaining credited vector entries
-        pub unchecked: u64,
-        /// First diagnostic failure
-        pub end: Option<ExpansionFault>,
     }
     /// A finite bad behavior at a liveness check
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2873,18 +2722,6 @@ pub mod claim {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Pass {
-        Original,
-        Diagnostic,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Decision {
-        Returned,
-        Raised,
-    }
-
     impl<'a> AdmissionContext<'a> {
         fn new(request: &'a Request) -> Self {
             Self {
@@ -2916,81 +2753,60 @@ pub mod claim {
             &mut self,
             admission: &Admission,
             f: &'a InitialCheck,
-            pass: Pass,
-        ) -> ResultOf<(Decision, SearchContinuation)> {
-            let (list, check, fate, predicate) = match f {
-                InitialCheck::Constraint { which, .. } => (List::Constraint, which, None, None),
+        ) -> ResultOf<SearchContinuation> {
+            let (list, check, fate) = match f {
+                InitialCheck::Constraint { which, .. } => (List::Constraint, which, None),
                 InitialCheck::View { .. } => {
                     require(*admission == Admission::BeforeInsertion)?;
-                    return Ok((Decision::Raised, f.admit(self.mode, pass)?));
+                    return f.admit(self.mode);
                 }
                 InitialCheck::Atom { which, .. } => {
                     require(self.request.liveness)?;
-                    (List::Atom, which, Some(Fate::Kept), None)
+                    (List::Atom, which, Some(Fate::Kept))
                 }
-                InitialCheck::Invariant {
-                    which,
-                    fate,
-                    predicate,
-                    ..
-                } => (List::Invariant, which, Some(*fate), Some(predicate)),
-                InitialCheck::Property {
-                    which,
-                    fate,
-                    predicate,
-                    ..
-                } => (List::Initial, which, Some(*fate), Some(predicate)),
+                InitialCheck::Invariant { which, fate, .. } => {
+                    (List::Invariant, which, Some(*fate))
+                }
+                InitialCheck::Property { which, fate, .. } => (List::Initial, which, Some(*fate)),
             };
             self.name(list, check)?;
             require(admission.fate() == fate)?;
-            let continuation = f.admit(self.mode, pass)?;
-            Ok((decision(predicate), continuation))
+            f.admit(self.mode)
         }
-        fn register_successor(
-            &mut self,
-            f: &'a SuccessorCheck,
-        ) -> ResultOf<(Option<Fate>, Option<&'a Predicate>)> {
-            let (list, check, fate, predicate) = match f {
-                SuccessorCheck::Constraint { which, .. } => (List::Constraint, which, None, None),
+        fn register_successor(&mut self, f: &'a SuccessorCheck) -> ResultOf<Option<Fate>> {
+            let (list, check, fate) = match f {
+                SuccessorCheck::Constraint { which, .. } => (List::Constraint, which, None),
                 SuccessorCheck::ActionConstraint { which, .. } => {
-                    (List::ActionConstraint, which, None, None)
+                    (List::ActionConstraint, which, None)
                 }
-                SuccessorCheck::View { .. } => {
-                    return Ok((None, None));
+                SuccessorCheck::View { .. } => return Ok(None),
+                SuccessorCheck::Invariant { which, fate, .. } => {
+                    (List::Invariant, which, Some(*fate))
                 }
-                SuccessorCheck::Invariant {
-                    which,
-                    fate,
-                    predicate,
-                } => (List::Invariant, which, Some(*fate), Some(predicate)),
-                SuccessorCheck::ActionProperty {
-                    which,
-                    fate,
-                    predicate,
-                } => (List::Action, which, Some(*fate), Some(predicate)),
+                SuccessorCheck::ActionProperty { which, fate, .. } => {
+                    (List::Action, which, Some(*fate))
+                }
             };
             self.name(list, check)?;
-            Ok((fate, predicate))
+            Ok(fate)
         }
         fn successor(
             &mut self,
             c: &Candidate,
             f: &'a SuccessorCheck,
             from: ExpandedState,
-        ) -> ResultOf<(Decision, SearchContinuation)> {
-            let (fate, predicate) = self.register_successor(f)?;
-            require(c.admission.fate() == fate)?;
-            Ok((decision(predicate), f.admit(self.mode, from)?))
+        ) -> ResultOf<SearchContinuation> {
+            require(c.admission.fate() == self.register_successor(f)?)?;
+            f.admit(self.mode, from)
         }
 
         // the row index already orders level and parent: BFS rows must dequeue the
-        // next discovery. each pass gets a fresh cursor, never a shared ordinal
+        // next discovery
         fn events(
             &mut self,
             roots: &[Candidate],
             rows: &[Expansion],
             events: &'a [Event],
-            pass: Pass,
         ) -> ResultOf<Order> {
             let initial_count = root_count(roots);
             let mut order = Order::default();
@@ -2998,8 +2814,7 @@ pub mod claim {
                 let continuation = match event {
                     Event::Initial { ordinal, failure } => {
                         order.init(*ordinal, failure)?;
-                        self.initial(&at(roots, *ordinal)?.admission, failure, pass)?
-                            .1
+                        self.initial(&at(roots, *ordinal)?.admission, failure)?
                     }
                     Event::Successor {
                         row,
@@ -3013,7 +2828,6 @@ pub mod claim {
                             failure,
                             source(parent.parent, initial_count),
                         )?
-                        .1
                     }
                 };
                 if continuation != SearchContinuation::Continuing {
@@ -3023,85 +2837,39 @@ pub mod claim {
             Ok(order)
         }
 
-        fn init_pass(
-            &mut self,
-            s: &'a InitSnapshot,
-            end: Option<&'a InitFault>,
-            events: &'a [Event],
-            pass: Pass,
-        ) -> ResultOf<(InitEnd, ClosingTotals)> {
-            let mut order = self.events(&s.checked, &[], events, pass)?;
-            let retained = size(&self.graph.discoveries);
-            let emitted = size(&s.checked);
-            let timing = match end {
-                None => InitEnd::Complete,
-                Some(InitFault::Generation(f)) => {
+        fn init(&mut self, exit: &'a InitExit, events: &'a [Event]) -> ResultOf<ClosingTotals> {
+            let mut order = self.events(&exit.checked, &[], events)?;
+            let emitted = size(&exit.checked);
+            let timing = match &exit.failure {
+                InitFault::Generation(f) => {
                     f.admit(FaultContext::State)?;
                     InitEnd::Generation
                 }
-                Some(InitFault::Incomplete(state)) => {
+                InitFault::Incomplete(state) => {
                     self.partial(state)?;
                     InitEnd::Incomplete
                 }
-                Some(InitFault::Check(f)) => {
-                    let c = s.checked.last().ok_or(ClaimError::Evidence)?;
+                InitFault::Check(f) => {
+                    let c = exit.checked.last().ok_or(ClaimError::Evidence)?;
                     order.init(emitted - 1, f)?;
-                    let (d, continuation) = self.initial(&c.admission, f, pass)?;
-                    require(continuation == SearchContinuation::Ending)?;
-                    match d {
-                        Decision::Returned => InitEnd::Returned,
-                        Decision::Raised => InitEnd::Raised,
-                    }
+                    require(self.initial(&c.admission, f)? == SearchContinuation::Ending)?;
+                    InitEnd::Check
                 }
             };
-            for (i, c) in s.checked.iter().enumerate() {
+            for (i, c) in exit.checked.iter().enumerate() {
                 self.state(&c.state)?;
                 require(
                     c.admission != Admission::BeforeInsertion
-                        || (i + 1 == s.checked.len() && matches!(end, Some(InitFault::Check(_)))),
+                        || (i + 1 == exit.checked.len() && timing == InitEnd::Check),
                 )?;
                 self.graph.insert(c)?;
             }
-            let inserted = size(&self.graph.discoveries) - retained;
-            let total = s
-                .tail
-                .close(self.mode, emitted, inserted, retained, timing)
-                .ok_or(ClaimError::Counts)?;
-            Ok((timing, total))
-        }
-        fn init(&mut self, exit: &'a InitExit, events: &'a [Event]) -> ResultOf<ClosingTotals> {
-            match exit {
-                InitExit::Returned(r) => {
-                    let (d, t) =
-                        self.init_pass(&r.first_pass, Some(&r.original), events, Pass::Original)?;
-                    require(matches!(d, InitEnd::Returned | InitEnd::Incomplete))?;
-                    Ok(t)
-                }
-                InitExit::Raised {
-                    original,
-                    first_pass,
-                    second_pass,
-                } => {
-                    let (d, _) =
-                        self.init_pass(first_pass, Some(original), events, Pass::Original)?;
-                    require(matches!(d, InitEnd::Generation | InitEnd::Raised))?;
-                    Ok(self
-                        .init_pass(
-                            &second_pass.snapshot,
-                            second_pass.end.as_ref(),
-                            &second_pass.events,
-                            Pass::Diagnostic,
-                        )?
-                        .1)
-                }
-            }
+            exit.tail
+                .close(self.mode, emitted, size(&self.graph.discoveries), timing)
+                .ok_or(ClaimError::Counts)
         }
 
-        fn visit(
-            &mut self,
-            visit: VisitInput<'a>,
-            order: &mut Order,
-        ) -> ResultOf<(ExpansionDelta, Option<RecoverySequence>)> {
+        fn visit(&mut self, visit: VisitInput<'a>, order: &mut Order) -> ResultOf<ExpansionDelta> {
             let VisitInput {
                 source,
                 from,
@@ -3109,7 +2877,6 @@ pub mod claim {
                 emissions,
                 unchecked,
                 end,
-                pass,
             } = visit;
             let before = size(&self.graph.discoveries);
             let mut builds = Builds::default();
@@ -3123,7 +2890,8 @@ pub mod claim {
                             && matches!(end, Some(ExpansionFault::Check(_)))),
                 )?;
                 self.graph.insert(c)?;
-                if pass == Pass::Original
+                // DFID re-evaluates Next at each depth and needs no temporal graph
+                if self.mode != CheckMode::Dfid
                     && matches!(c.admission, Admission::New | Admission::Seen { .. })
                 {
                     let target = self
@@ -3136,82 +2904,31 @@ pub mod claim {
             }
             let deadlocked = self.request.deadlock && emissions.is_empty();
             require(!deadlocked || end.is_some())?;
-            let mut placement = VisitEnd::Settled;
-            let d = match end {
-                None => None,
-                Some(ExpansionFault::Next {
-                    occurrence,
-                    fault,
-                    deadlock,
-                }) => {
+            let placement = match end {
+                None => VisitEnd::Settled,
+                Some(ExpansionFault::Next { occurrence, fault }) => {
                     builds.incomplete(occurrence)?;
                     fault.admit(FaultContext::Next)?;
-                    let reported = deadlocked
-                        && matches!(self.mode, CheckMode::Bfs | CheckMode::Continue)
-                        && pass == Pass::Original;
-                    require((*deadlock == DeadlockAfterError::Reported) == reported)?;
-                    Some(RecoverySequence::Single(TraceFailure::EvalError(
-                        EvalErrorSite::Expansion(from, *deadlock),
-                    )))
+                    VisitEnd::Settled
                 }
                 Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
                     builds.incomplete(occurrence)?;
                     self.partial(state)?;
-                    placement = VisitEnd::Incomplete;
-                    Some(RecoverySequence::Single(TraceFailure::EvalError(
-                        EvalErrorSite::SuccessorUnassigned(from),
-                    )))
+                    VisitEnd::Incomplete
                 }
                 Some(ExpansionFault::Deadlock) => {
                     require(deadlocked)?;
-                    Some(RecoverySequence::Single(TraceFailure::Deadlock(from)))
-                }
-                Some(ExpansionFault::TemporalNext { edge, atom, fault }) => {
-                    require(
-                        self.request.liveness
-                            && pass == Pass::Original
-                            && self
-                                .mode
-                                .parent_order()
-                                .contains(&ParentStep::TemporalNextAtoms),
-                    )?;
-                    self.name(List::Atom, atom)?;
-                    fault.admit(FaultContext::TemporalAction)?;
-                    edge.admit()?;
-                    if let Edge::Real { occurrence } = edge {
-                        require(self.graph.transitions.contains_key(&(source, occurrence)))?
-                    }
-                    // Worker.run reports this through doNextFailed after the deadlock check
-                    Some(
-                        RecoverySequence::temporal_next(self.mode, from, deadlocked)
-                            .ok_or(ClaimError::Evidence)?,
-                    )
+                    VisitEnd::Settled
                 }
                 Some(ExpansionFault::Check(f)) => {
                     let last = &emissions.last().ok_or(ClaimError::Evidence)?.candidate;
                     order.succ(row, size(emissions) - 1, f)?;
-                    let (d, continuation) = self.successor(last, f, from)?;
-                    require(continuation == SearchContinuation::Ending)?;
+                    require(self.successor(last, f, from)? == SearchContinuation::Ending)?;
                     if last.admission == Admission::New {
-                        placement = VisitEnd::Inserted
+                        VisitEnd::Inserted
+                    } else {
+                        VisitEnd::Settled
                     }
-                    Some(RecoverySequence::Single(match f {
-                        SuccessorCheck::Constraint { .. }
-                        | SuccessorCheck::ActionConstraint { .. }
-                        | SuccessorCheck::View { .. } => {
-                            TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from))
-                        }
-                        SuccessorCheck::Invariant { .. } if d == Decision::Returned => {
-                            TraceFailure::Invariant(InvariantSite::Successor(from))
-                        }
-                        SuccessorCheck::ActionProperty { .. } if d == Decision::Returned => {
-                            TraceFailure::ActionProperty(from)
-                        }
-                        SuccessorCheck::Invariant { .. }
-                        | SuccessorCheck::ActionProperty { .. } => {
-                            TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(from))
-                        }
-                    }))
                 }
             };
             counts(
@@ -3221,14 +2938,13 @@ pub mod claim {
                         Some(ExpansionFault::Check(_) | ExpansionFault::SuccessorUnassigned { .. })
                     ),
             )?;
-            let delta = ExpansionDelta::from_visit(
+            ExpansionDelta::from_visit(
                 size(emissions),
                 unchecked,
                 size(&self.graph.discoveries) - before,
                 placement,
             )
-            .ok_or(ClaimError::Counts)?;
-            Ok((delta, d))
+            .ok_or(ClaimError::Counts)
         }
 
         fn history(
@@ -3236,8 +2952,9 @@ pub mod claim {
             h: &'a History,
             events: &'a [Event],
             end: Option<&'a ExpansionFault>,
-        ) -> ResultOf<(ClosingTotals, Option<RecoverySequence>)> {
-            let mut order = self.events(&h.roots, &h.rows, events, Pass::Original)?;
+        ) -> ResultOf<ClosingTotals> {
+            require(end.is_none() || !h.rows.is_empty())?;
+            let mut order = self.events(&h.roots, &h.rows, events)?;
             for c in &h.roots {
                 self.state(&c.state)?;
                 require(c.admission != Admission::BeforeInsertion)?;
@@ -3254,15 +2971,14 @@ pub mod claim {
                         size: init.emitted,
                         inserted: init.inserted,
                     }
-                    .close(0)
+                    .close()
                     .ok_or(ClaimError::Counts)?,
                 ),
                 Search::Bfs | Search::Continue => {
-                    ClosingTotals::Bfs(init.close(0).ok_or(ClaimError::Counts)?)
+                    ClosingTotals::Bfs(init.close().ok_or(ClaimError::Counts)?)
                 }
                 Search::Simulate(_) | Search::Generate(_) => return Err(ClaimError::WrongMode),
             };
-            let mut decision = None;
             let mut marks = DepthMarks::default();
             for (i, row) in h.rows.iter().enumerate() {
                 let parent = *at(&self.graph.discoveries, row.parent)?;
@@ -3284,7 +3000,7 @@ pub mod claim {
                     }
                 };
                 let stop = if i + 1 == h.rows.len() { end } else { None };
-                let (delta, d) = self.visit(
+                let delta = self.visit(
                     VisitInput {
                         source: parent,
                         from: source(row.parent, init.inserted),
@@ -3292,11 +3008,9 @@ pub mod claim {
                         emissions: &row.emissions,
                         unchecked,
                         end: stop,
-                        pass: Pass::Original,
                     },
                     &mut order,
                 )?;
-                decision = d;
                 if let Visit::Iteration { depth, .. } = row.visit {
                     marks.record(depth, row, &self.graph)?;
                 }
@@ -3314,135 +3028,32 @@ pub mod claim {
                     ClosingTotals::Unavailable => return Err(ClaimError::Counts),
                 };
             }
-            require(end.is_some() == decision.is_some())?;
-            Ok((totals, decision))
+            Ok(totals)
         }
 
-        fn expansion(
+        fn temporal_next(
             &mut self,
-            exit: &'a ExpansionExit,
+            exit: &'a TemporalNextExit,
             earlier: &'a [Event],
         ) -> ResultOf<ClosingTotals> {
-            self.worker(
-                &exit.history,
-                &exit.original,
-                &exit.recovery,
-                &exit.replay,
-                earlier,
-            )
-        }
-        fn worker(
-            &mut self,
-            history: &'a History,
-            original: &'a ExpansionFault,
-            passes: &[RecoveryPass],
-            replay: &'a ExpansionReplay,
-            earlier: &'a [Event],
-        ) -> ResultOf<ClosingTotals> {
-            let (stop, d) = self.history(history, earlier, Some(original))?;
-            let parent = history.rows.last().ok_or(ClaimError::Evidence)?;
-            let sequence = d.ok_or(ClaimError::Evidence)?;
-            let recovery = recover(self.mode, sequence, passes)?;
-            let failure = sequence.terminal();
-            let reason = match failure {
-                TraceFailure::Invariant(_)
-                | TraceFailure::ActionProperty(_)
-                | TraceFailure::Deadlock(_)
-                | TraceFailure::InitialProperty
-                | TraceFailure::EvalError(
-                    EvalErrorSite::SuccessorUnassigned(_) | EvalErrorSite::InitialState,
-                ) => Some(SkipReason::NotRaised),
-                TraceFailure::Liveness => return Err(ClaimError::Evidence),
-                TraceFailure::EvalError(
-                    EvalErrorSite::Expansion(..)
-                    | EvalErrorSite::SuccessorConstraint(_)
-                    | EvalErrorSite::SuccessorCheck(_),
-                ) => {
-                    if recovery == Recovery::Exited {
-                        Some(SkipReason::RecoveryExited)
-                    } else if let (Visit::Iteration { limit, .. }, Search::Dfid { bound }) =
-                        (&parent.visit, &self.request.search)
-                    {
-                        (limit == bound).then_some(SkipReason::BoundReached)
-                    } else {
-                        match worker_replay(self.mode, failure) {
-                            StackReplay::None => Some(SkipReason::ReplacedByDeadlock),
-                            StackReplay::Actions(_) => None,
-                        }
-                    }
-                }
-            };
-            let (emissions, unchecked, events, end) = match replay {
-                ExpansionReplay::Skipped(why) => {
-                    // only a later error can clear a latched diagnostic
-                    require(match reason {
-                        Some(required) => *why == required,
-                        None => {
-                            *why == SkipReason::Cleared
-                                && self.mode == CheckMode::Bfs
-                                && self.request.liveness
-                                && !matches!(original, ExpansionFault::TemporalNext { .. })
-                        }
-                    })?;
-                    return Ok(stop);
-                }
-                ExpansionReplay::Bfs(r) => {
-                    require(
-                        reason.is_none()
-                            && matches!(self.mode.replay_rule(), ReplayRule::Override { .. }),
-                    )?;
-                    (
-                        r.emissions.as_slice(),
-                        0,
-                        r.events.as_slice(),
-                        r.end.as_ref(),
-                    )
-                }
-                ExpansionReplay::Dfid(r) => {
-                    require(reason.is_none() && self.mode.replay_rule() == ReplayRule::Recorded)?;
-                    (r.emissions.as_slice(), r.unchecked, &[][..], r.end.as_ref())
-                }
-            };
-            let mut order = Order::default();
-            let from = source(parent.parent, root_count(&history.roots));
-            for event in events {
-                let Event::Successor {
-                    row: 0,
-                    emission,
-                    failure,
-                } = event
-                else {
-                    return Err(ClaimError::Continuation);
-                };
-                order.succ(0, *emission, failure)?;
-                require(
-                    self.successor(&at(emissions, *emission)?.candidate, failure, from)?
-                        .1
-                        == SearchContinuation::Continuing,
-                )?;
-            }
-            let (delta, _) = self.visit(
-                VisitInput {
-                    source: at(&self.graph.discoveries, parent.parent)?,
-                    from,
-                    row: 0,
-                    emissions,
-                    unchecked,
-                    end,
-                    pass: Pass::Diagnostic,
-                },
-                &mut order,
+            require(
+                self.request.liveness
+                    && self
+                        .mode
+                        .parent_order()
+                        .contains(&ParentStep::TemporalNextAtoms),
             )?;
-            match stop {
-                ClosingTotals::Bfs(t) => Ok(ClosingTotals::Bfs(
-                    t.diagnostic(delta).ok_or(ClaimError::Counts)?,
-                )),
-                ClosingTotals::Dfid(t) => Ok(ClosingTotals::Dfid(
-                    t.credit(delta.generated, delta.inserted)
-                        .ok_or(ClaimError::Counts)?,
-                )),
-                ClosingTotals::Unavailable => Err(ClaimError::Counts),
+            let parent = exit.history.rows.last().ok_or(ClaimError::Evidence)?;
+            // a complete row proves that generation and deadlock checks returned
+            let totals = self.history(&exit.history, earlier, None)?;
+            self.name(List::Atom, &exit.atom)?;
+            exit.fault.admit(FaultContext::TemporalAction)?;
+            exit.edge.admit()?;
+            if let Edge::Real { occurrence } = &exit.edge {
+                let source = *at(&self.graph.discoveries, parent.parent)?;
+                require(self.graph.transitions.contains_key(&(source, occurrence)))?;
             }
+            Ok(totals)
         }
 
         fn lasso(&mut self, l: &'a Lasso, history: Option<&History>) -> ResultOf<u64> {
@@ -3502,27 +3113,16 @@ pub mod claim {
             h: &'a History,
             events: &'a [Event],
             status: &TemporalStatus,
-            recovery: &[RecoveryPass],
         ) -> ResultOf<ClosingTotals> {
             require(self.request.liveness)?;
-            recover(
-                self.mode,
-                RecoverySequence::Single(TraceFailure::Liveness),
-                recovery,
-            )?;
-            let (t, _) = self.history(h, events, None)?;
+            let t = self.history(h, events, None)?;
             if let ClosingTotals::Bfs(b) = t {
                 counts((b.queue == 0) == (*status == TemporalStatus::Complete))?
             }
             Ok(t)
         }
-        fn cycle(
-            &mut self,
-            l: &'a LassoExit,
-            events: &'a [Event],
-            recovery: &[RecoveryPass],
-        ) -> ResultOf<ClosingTotals> {
-            let t = self.temporal(&l.history, events, &l.status, recovery)?;
+        fn cycle(&mut self, l: &'a LassoExit, events: &'a [Event]) -> ResultOf<ClosingTotals> {
+            let t = self.temporal(&l.history, events, &l.status)?;
             self.lasso(&l.lasso, Some(&l.history))?;
             Ok(t)
         }
@@ -3530,9 +3130,8 @@ pub mod claim {
             &mut self,
             f: &'a FiniteTemporalExit,
             events: &'a [Event],
-            recovery: &[RecoveryPass],
         ) -> ResultOf<ClosingTotals> {
-            let t = self.temporal(&f.history, events, &f.status, recovery)?;
+            let t = self.temporal(&f.history, events, &f.status)?;
             self.name(List::Temporal, &f.property)?;
             self.graph.path(&f.path, &f.history)?;
             Ok(t)
@@ -3544,7 +3143,7 @@ pub mod claim {
                     counts: finished,
                 } => match finished {
                     FinishedCounts::Recorded(h) => {
-                        let (t, _) = self.history(h, violations, None)?;
+                        let t = self.history(h, violations, None)?;
                         counts(matches!(t,ClosingTotals::Bfs(b) if b.queue==0))?;
                         Ok(t)
                     }
@@ -3553,30 +3152,12 @@ pub mod claim {
                         Ok(ClosingTotals::Unavailable)
                     }
                 },
-                ContinueExit::Interrupted {
-                    earlier,
-                    terminal,
-                    diagnostic,
-                } => match (terminal.as_ref(), diagnostic) {
-                    (
-                        FatalEvent::Expansion { history, original },
-                        DiagnosticRecovery::Expansion { passes, replay },
-                    ) => self.worker(history, original, passes, replay, earlier),
-                    (FatalEvent::Expansion { .. }, DiagnosticRecovery::Trace(_))
-                    | (
-                        FatalEvent::Init(_) | FatalEvent::Lasso(_) | FatalEvent::SafetyTemporal(_),
-                        DiagnosticRecovery::Expansion { .. },
-                    ) => Err(ClaimError::Continuation),
-                    (FatalEvent::Init(x), DiagnosticRecovery::Trace(p)) => {
-                        require(p.is_empty())?;
-                        self.init(x, earlier)
-                    }
-                    (FatalEvent::SafetyTemporal(x), DiagnosticRecovery::Trace(p)) => {
-                        self.finite(x, earlier, p)
-                    }
-                    (FatalEvent::Lasso(x), DiagnosticRecovery::Trace(p)) => {
-                        self.cycle(x, earlier, p)
-                    }
+                ContinueExit::Interrupted { earlier, terminal } => match terminal.as_ref() {
+                    FatalEvent::Expansion(e) => self.history(&e.history, earlier, Some(&e.failure)),
+                    FatalEvent::Init(x) => self.init(x, earlier),
+                    FatalEvent::TemporalNext(x) => self.temporal_next(x, earlier),
+                    FatalEvent::SafetyTemporal(x) => self.finite(x, earlier),
+                    FatalEvent::Lasso(x) => self.cycle(x, earlier),
                 },
             }
         }
@@ -3640,7 +3221,7 @@ pub mod claim {
                                     return Err(ClaimError::WrongMode);
                                 }
                             };
-                            self.initial(&admission, f, Pass::Original)?;
+                            self.initial(&admission, f)?;
                         }
                     }
                 }
@@ -3681,12 +3262,7 @@ pub mod claim {
                                 builds.emit(&step.occurrence, &step.state)?;
                             }
                             match failure {
-                                ExpansionFault::Next {
-                                    occurrence,
-                                    fault,
-                                    deadlock,
-                                } => {
-                                    require(*deadlock == DeadlockAfterError::NotReported)?;
+                                ExpansionFault::Next { occurrence, fault } => {
                                     builds.incomplete(occurrence)?;
                                     fault.admit(FaultContext::Next)?;
                                 }
@@ -3707,9 +3283,6 @@ pub mod claim {
                                     )?;
                                 }
                                 ExpansionFault::Deadlock => require(self.request.deadlock)?,
-                                ExpansionFault::TemporalNext { .. } => {
-                                    return Err(ClaimError::WrongMode);
-                                }
                             }
                             if stats.completed_walks == 0 && path.steps.is_empty() {
                                 counts(size(successors) == available)?
@@ -3750,9 +3323,9 @@ pub mod claim {
                     let bfs = matches!(self.mode, CheckMode::Bfs | CheckMode::Continue);
                     counts(match s.progress {
                         Progress::BeforeInit | Progress::Unavailable => true,
-                        Progress::InitPrefix(p) => bfs && p.close(0).is_some(),
+                        Progress::InitPrefix(p) => bfs && p.close().is_some(),
                         Progress::InitBatch(b) => {
-                            !bfs && b.close(0).is_some()
+                            !bfs && b.close().is_some()
                                 && (self.mode == CheckMode::Dfid || b.inserted == 0)
                         }
                         Progress::BfsFrontier(f) => {
@@ -3785,11 +3358,12 @@ pub mod claim {
                             Ok(ClosingTotals::Unavailable)
                         }
                         BfsExit::InitFailure(i) => self.init(i, &[]),
-                        BfsExit::ExpansionFailure(e) => self.expansion(e, &[]),
-                        BfsExit::Lasso { trace, recovery } => self.cycle(trace, &[], recovery),
-                        BfsExit::SafetyTemporal { trace, recovery } => {
-                            self.finite(trace, &[], recovery)
+                        BfsExit::ExpansionFailure(e) => {
+                            self.history(&e.history, &[], Some(&e.failure))
                         }
+                        BfsExit::TemporalNext(x) => self.temporal_next(x, &[]),
+                        BfsExit::Lasso(x) => self.cycle(x, &[]),
+                        BfsExit::SafetyTemporal(x) => self.finite(x, &[]),
                     }
                 }
                 SearchExit::Dfid(d) => {
@@ -3813,7 +3387,9 @@ pub mod claim {
                             Ok(ClosingTotals::Dfid(*t))
                         }
                         DfidExit::InitFailure(i) => self.init(i, &[]),
-                        DfidExit::ExpansionFailure(e) => self.expansion(e, &[]),
+                        DfidExit::ExpansionFailure(e) => {
+                            self.history(&e.history, &[], Some(&e.failure))
+                        }
                     }
                 }
                 SearchExit::Continue(c) => {
@@ -3904,7 +3480,6 @@ pub mod claim {
         emissions: &'a [Emission],
         unchecked: u64,
         end: Option<&'a ExpansionFault>,
-        pass: Pass,
     }
     fn root_count(roots: &[Candidate]) -> u64 {
         roots
@@ -3919,45 +3494,6 @@ pub mod claim {
             ExpandedState::Reached
         }
     }
-    fn decision(p: Option<&Predicate>) -> Decision {
-        match p {
-            Some(Predicate::Violated {}) => Decision::Returned,
-            Some(Predicate::Raised { .. }) | None => Decision::Raised,
-        }
-    }
-
-    #[derive(PartialEq, Eq)]
-    enum Recovery {
-        Returned,
-        Exited,
-    }
-    fn recover(
-        mode: CheckMode,
-        sequence: RecoverySequence,
-        passes: &[RecoveryPass],
-    ) -> ResultOf<Recovery> {
-        let mut walks = sequence.walks(mode);
-        let mut result = Recovery::Returned;
-        for pass in passes {
-            let walk = walks.next().ok_or(ClaimError::Evidence)?;
-            require(result == Recovery::Returned)?;
-            match pass {
-                RecoveryPass::Exited { .. } => {
-                    require(walk == WalkExit::MayExitRun)?;
-                    result = Recovery::Exited;
-                }
-                RecoveryPass::Interrupted { fault } => {
-                    fault.admit(FaultContext::SuccessorAction)?
-                }
-                RecoveryPass::Recovered { .. } => {}
-            }
-        }
-        if sequence.requires_all_walks() && result == Recovery::Returned {
-            require(walks.next().is_none())?;
-        }
-        Ok(result)
-    }
-
     #[derive(Default)]
     struct Order(Option<Position>);
     #[derive(PartialOrd, Ord, PartialEq, Eq)]

@@ -20,6 +20,11 @@
 //! code ([`later_invariant_error_exit`]), and
 //! which TLC skips where its liveness step on that state raises ([`KeepCallStack`]), leaving
 //! the code the error recorded ([`DoNextError::recorded_exit`]).
+//!
+//! The latch and diagnostic replay rules describe TLC compatibility output only.
+//! A compiled exit claim uses the check order, not those overrides. A fatal check
+//! ends the search even under continuation. Parent checks run only after all
+//! successors were processed, and a deadlock stops before temporal evaluation.
 
 use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
@@ -380,14 +385,6 @@ impl SuccStep {
 }
 
 impl CheckMode {
-    /// Whether diagnostic Init repeats predicates on retained fingerprints
-    pub const fn force_init_checks(self) -> bool {
-        match self {
-            Self::Bfs | Self::Continue => true,
-            Self::Dfid | Self::Simulate | Self::Generate | Self::Conform => false,
-        }
-    }
-
     /// Every mode, for tests that cover each one
     pub const ALL: [CheckMode; 6] = [
         Self::Bfs,

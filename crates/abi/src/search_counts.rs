@@ -1,4 +1,9 @@
-//! Search accounting before model replay. No snapshot here grants finalizer access
+//! Search accounting before model replay. No snapshot here grants finalizer access.
+//!
+//! Only original search work counts. TLC can reset the Init count while retaining
+//! fingerprints, add discoveries from a temporary worker without counting its
+//! generations, or charge diagnostic vectors to DFID. Those mixtures describe no
+//! single search. A completed batch counts once, even if a check stops in its prefix.
 use core::num::NonZeroU64;
 #[cfg(feature = "wire")]
 use serde::{Deserialize, Serialize};
@@ -46,13 +51,11 @@ pub enum Progress {
 pub enum InitTail {
     /// No unchecked states
     Immediate,
-    /// Stream continued after a deferred exception
-    Deferred { remaining: u64 },
     /// Completed vector suffix
     Batch { remaining: u64 },
 }
 
-/// Streamed Init emissions, including any unchecked suffix after a deferred exception
+/// Streamed Init emissions up to the first fatal error
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "wire",
@@ -166,37 +169,36 @@ pub struct DfidIteration {
 pub enum ClosingTotals {
     /// No exhaustive statistics
     Unavailable,
-    /// Registered worker and shared queue after diagnostics
+    /// Worker and queue at the search exit
     Bfs(WorkerStop),
-    /// Shared DFID counters after diagnostics
+    /// DFID counters at the search exit
     Dfid(DfidCounts),
 }
 
 impl InitPrefix {
-    /// Starts or repeats streamed Init with the retained fingerprint set
-    pub fn close(self, retained: u64) -> Option<WorkerStop> {
+    /// Counts the streamed Init prefix
+    pub fn close(self) -> Option<WorkerStop> {
         if self.inserted > self.emitted {
             return None;
         }
-        let distinct = retained.checked_add(self.inserted)?;
         Some(WorkerStop {
             initial: self.emitted,
             generated: self.emitted,
-            distinct,
-            queue: distinct,
+            distinct: self.inserted,
+            queue: self.inserted,
             diameter: 1,
         })
     }
 }
 impl InitBatch {
-    /// Replaces the generated count but not the DFID fingerprint set
-    pub fn close(self, retained: u64) -> Option<DfidCounts> {
+    /// Counts the initial vector and its checked discoveries
+    pub fn close(self) -> Option<DfidCounts> {
         if self.inserted > self.size {
             return None;
         }
         Some(DfidCounts {
             generated: self.size,
-            distinct: retained.checked_add(self.inserted)?,
+            distinct: self.inserted,
         })
     }
 }
@@ -214,21 +216,6 @@ impl WorkerStop {
             } else {
                 self.diameter <= self.distinct && self.generated - self.initial >= self.diameter - 1
             }
-    }
-
-    /// Temporary workers change the shared queue and set, never registered work or depth
-    pub fn diagnostic(self, delta: ExpansionDelta) -> Option<Self> {
-        if delta.enqueued > delta.inserted
-            || delta.inserted > delta.generated
-            || delta.inserted - delta.enqueued > 1
-        {
-            return None;
-        }
-        Some(Self {
-            distinct: self.distinct.checked_add(delta.inserted)?,
-            queue: self.queue.checked_add(delta.enqueued)?,
-            ..self
-        })
     }
 }
 impl BfsFrontier {
@@ -282,7 +269,7 @@ impl BfsFrontier {
     }
 }
 impl DfidCounts {
-    /// Includes diagnostic vectors in the same shared counters
+    /// Credits one generated search vector
     pub fn credit(self, vector: u64, inserted: u64) -> Option<Self> {
         if inserted > vector {
             return None;
@@ -327,7 +314,7 @@ pub struct BreadthFirst {
 impl BreadthFirst {
     /// Opens the first nonempty frontier
     pub fn begin(init: InitPrefix) -> Option<Self> {
-        init.close(0)?;
+        init.close()?;
         Some(Self {
             start: BfsFrontier {
                 initial: init.emitted,
@@ -409,26 +396,21 @@ impl WorkerStop {
 /// Which occurrence stopped an Init enumeration
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitEnd {
-    /// All states were checked
-    Complete,
     /// The generator raised
     Generation,
     /// Assignment failed before the state was checked
     Incomplete,
-    /// A predicate returned false
-    Returned,
-    /// A check raised
-    Raised,
+    /// A check failed on the last complete state
+    Check,
 }
 
 impl InitTail {
-    /// Credits only the current enumeration, retaining prior fingerprints
+    /// Credits the first and only enumeration
     pub fn close(
         self,
         mode: crate::check_order::CheckMode,
         checked: u64,
         inserted: u64,
-        retained: u64,
         end: InitEnd,
     ) -> Option<ClosingTotals> {
         use crate::check_order::CheckMode;
@@ -438,39 +420,24 @@ impl InitTail {
         let emitted = checked.checked_add(u64::from(end == InitEnd::Incomplete))?;
         match (mode, self) {
             (CheckMode::Dfid, Self::Batch { remaining }) => {
-                match end {
-                    InitEnd::Generation if checked != 0 => return None,
-                    InitEnd::Generation | InitEnd::Complete if remaining != 0 => return None,
-                    InitEnd::Generation
-                    | InitEnd::Complete
-                    | InitEnd::Raised
-                    | InitEnd::Incomplete
-                    | InitEnd::Returned => {}
+                // DFID checks only a fully constructed vector
+                if end == InitEnd::Generation && (checked != 0 || remaining != 0) {
+                    return None;
                 }
                 InitBatch {
                     size: emitted.checked_add(remaining)?,
                     inserted,
                 }
-                .close(retained)
+                .close()
                 .map(ClosingTotals::Dfid)
             }
             (CheckMode::Bfs | CheckMode::Continue, Self::Immediate) => {
                 InitPrefix { emitted, inserted }
-                    .close(retained)
+                    .close()
                     .map(ClosingTotals::Bfs)
             }
-            (CheckMode::Bfs | CheckMode::Continue, Self::Deferred { remaining })
-                if end == InitEnd::Raised =>
-            {
-                InitPrefix {
-                    emitted: emitted.checked_add(remaining)?,
-                    inserted,
-                }
-                .close(retained)
-                .map(ClosingTotals::Bfs)
-            }
-            (CheckMode::Bfs | CheckMode::Continue, Self::Deferred { .. } | Self::Batch { .. })
-            | (CheckMode::Dfid, Self::Immediate | Self::Deferred { .. })
+            (CheckMode::Bfs | CheckMode::Continue, Self::Batch { .. })
+            | (CheckMode::Dfid, Self::Immediate)
             | (CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform, _) => None,
         }
     }

@@ -1,6 +1,12 @@
 //! When TLC recovers a counterexample trace, what that recovery does, and when a run must stop
 //! unresolved, shared by every engine that prints a trace
 //!
+//! The recovery passes and process exits below describe TLC's printer, not transitions
+//! in a compiled exit claim. A claim carries concrete search evidence, not another run
+//! of Next to reconstruct it. A printer can consume random draws or change registers;
+//! neither its errors nor its effects may replace the original failure. If the evidence
+//! cannot establish a trace, verification must stop without a verdict.
+//!
 //! TLC does not print the states its search held. Under a breadth-first search, `-continue`
 //! included, it keeps only fingerprints and a parent pointer for each state, and prints a trace
 //! by recovering its states one by one: the first among Init's states and each later one among
@@ -183,11 +189,6 @@ pub enum SecondTrace {
 
 /// Whether `Worker.run`'s deadlock check runs on a state after its expansion raised
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "wire",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(rename_all = "snake_case")
-)]
 pub enum DeadlockAfterError {
     /// Deadlock is not checked, or a successor reached `Worker.addElement` before the error
     NotReported,
@@ -678,102 +679,7 @@ pub enum CounterexampleRecovery {
     HeldParent,
 }
 
-/// How a recovery walk can end when it cannot find a transition
-#[cfg(feature = "wire")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WalkExit {
-    Returns,
-    MayExitRun,
-}
-
-/// A continued deadlock can precede a second failure in the same expansion
-#[cfg(feature = "wire")]
-#[derive(Clone, Copy)]
-pub(crate) enum RecoverySequence {
-    Single(TraceFailure),
-    DeadlockThenTemporal(ExpandedState),
-}
-
-#[cfg(feature = "wire")]
-impl RecoverySequence {
-    pub(crate) fn temporal_next(
-        mode: CheckMode,
-        from: ExpandedState,
-        deadlocked: bool,
-    ) -> Option<Self> {
-        match (mode, deadlocked) {
-            (_, false) => Some(Self::Single(Self::temporal_failure(from))),
-            (CheckMode::Continue, true) => Some(Self::DeadlockThenTemporal(from)),
-            (_, true) => None,
-        }
-    }
-
-    pub(crate) fn requires_all_walks(self) -> bool {
-        matches!(self, Self::DeadlockThenTemporal(_))
-    }
-
-    fn temporal_failure(from: ExpandedState) -> TraceFailure {
-        TraceFailure::EvalError(EvalErrorSite::Expansion(
-            from,
-            DeadlockAfterError::NotReported,
-        ))
-    }
-
-    pub(crate) fn terminal(self) -> TraceFailure {
-        match self {
-            Self::Single(failure) => failure,
-            Self::DeadlockThenTemporal(from) => Self::temporal_failure(from),
-        }
-    }
-
-    pub(crate) fn walks(self, mode: CheckMode) -> impl Iterator<Item = WalkExit> {
-        // only mode and failure determine TLC's walks, independent of engine and display
-        let walks = move |failure| {
-            plan_trace_recovery(&RecoveryContext {
-                mode,
-                failure,
-                features: SpecFeatures::default(),
-                storage: StorageMode::Exact,
-                engine_states: StateSource::HeldState,
-                display: TraceDisplayPolicy::Full,
-            })
-            .recovery_walks()
-        };
-        let preceding = match self {
-            Self::Single(_) => None,
-            Self::DeadlockThenTemporal(from) => Some(TraceFailure::Deadlock(from)),
-        };
-        preceding
-            .into_iter()
-            .flat_map(walks)
-            .chain(walks(self.terminal()))
-    }
-}
-
 impl RecoveryPlan {
-    /// Trace walks that can supply recovery evidence, in execution order
-    #[cfg(feature = "wire")]
-    fn recovery_walks(self) -> impl Iterator<Item = WalkExit> {
-        // only the trace printer can exit on a missing transition, not the
-        // worker's later counterexample walk or LiveWorker's behavior walk
-        let can_exit = !matches!(self.requirements.shape(), TraceShape::Behavior)
-            && RecoveryPhase::TLC.into_iter().any(|phase| {
-                self.performs(phase)
-                    && self.exhausted_actions(phase).tlc_effect() == TlcRecoveryEffect::ExitsRun
-            });
-        let prints = match self.passes() {
-            RecoveryPasses::Once => 1,
-            RecoveryPasses::Twice(_) => 2,
-        };
-        let printer = if can_exit {
-            WalkExit::MayExitRun
-        } else {
-            WalkExit::Returns
-        };
-        core::iter::repeat_n(printer, if self.tlc_evaluates() { prints } else { 0 })
-            .chain(self.worker_walk(false).map(|_| WalkExit::Returns))
-    }
-
     /// The separate walk made by Worker.doNextSetErr. Continued violations go
     /// directly to printTrace, while deadlocks still go through doNextSetErr
     const fn worker_walk(&self, pruned: bool) -> Option<CounterexampleRecovery> {
@@ -1384,42 +1290,35 @@ impl DecidedRecovery {
         {
             return StackReplay::None;
         }
-        worker_replay(self.plan.context.mode, self.plan.context.failure)
-    }
-}
-
-/// Diagnostic work after successful recovery with an intact call stack
-pub const fn worker_replay(mode: CheckMode, failure: TraceFailure) -> StackReplay {
-    let recover_again = match mode {
-        CheckMode::Continue => true,
-        CheckMode::Bfs => false,
-        CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => {
-            return StackReplay::None;
+        let recover_again = match self.plan.context.mode {
+            CheckMode::Continue => true,
+            CheckMode::Bfs => false,
+            CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => {
+                return StackReplay::None;
+            }
+        };
+        match self.plan.context.failure {
+            TraceFailure::EvalError(site) => match site {
+                // doNextSetErr records an incomplete successor with keepCallStack false
+                EvalErrorSite::InitialState | EvalErrorSite::SuccessorUnassigned(_) => {
+                    StackReplay::None
+                }
+                EvalErrorSite::Expansion(_, DeadlockAfterError::Reported) if recover_again => {
+                    StackReplay::None
+                }
+                EvalErrorSite::Expansion(..) | EvalErrorSite::SuccessorConstraint(_) => {
+                    StackReplay::Actions(ReplayOrigin::BeforeAdmission { recover_again })
+                }
+                EvalErrorSite::SuccessorCheck(_) => StackReplay::Actions(ReplayOrigin::Check),
+            },
+            TraceFailure::Deadlock(_)
+            | TraceFailure::Invariant(_)
+            | TraceFailure::InitialProperty
+            | TraceFailure::ActionProperty(_)
+            | TraceFailure::Liveness => StackReplay::None,
         }
-    };
-    match failure {
-        TraceFailure::EvalError(site) => match site {
-            // doNextSetErr records an incomplete successor with keepCallStack false
-            EvalErrorSite::InitialState | EvalErrorSite::SuccessorUnassigned(_) => {
-                StackReplay::None
-            }
-            EvalErrorSite::Expansion(_, DeadlockAfterError::Reported) if recover_again => {
-                StackReplay::None
-            }
-            EvalErrorSite::Expansion(..) | EvalErrorSite::SuccessorConstraint(_) => {
-                StackReplay::Actions(ReplayOrigin::BeforeAdmission { recover_again })
-            }
-            EvalErrorSite::SuccessorCheck(_) => StackReplay::Actions(ReplayOrigin::Check),
-        },
-        TraceFailure::Deadlock(_)
-        | TraceFailure::Invariant(_)
-        | TraceFailure::InitialProperty
-        | TraceFailure::ActionProperty(_)
-        | TraceFailure::Liveness => StackReplay::None,
     }
-}
 
-impl DecidedRecovery {
     /// A failed printer does not prove that the worker also missed the successor
     pub fn with_worker(mut self, worker: PassEvidence) -> Option<Self> {
         use RecoveryFailureKind as K;
