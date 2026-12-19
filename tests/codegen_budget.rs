@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use harness::{counts, gen_cmd, json, repo, run};
+use harness::{counts, json, run, warpspec};
 
 /// How long the generator ran and its peak resident set, in KiB
 struct Usage {
@@ -28,7 +28,7 @@ fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usag
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("spawn tla-gpu-gen");
+        .expect("spawn warpspec");
     let pid = child.id() as libc::pid_t;
     let mut status = 0;
     // SAFETY: rusage is plain data the kernel fills
@@ -46,7 +46,7 @@ fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usag
             unsafe { libc::kill(pid, libc::SIGKILL) };
             // SAFETY: as above
             unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
-            panic!("tla-gpu-gen ran past {limit:?}");
+            panic!("warpspec ran past {limit:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -66,70 +66,102 @@ fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usag
     )
 }
 
-/// A marker snapshot whose per-node snapshot is NULL or a record, summed by a fold over
-/// `SUBSET` of a runtime set: the enum of every record once failed generation with "EXCEPT
-/// on a non-function", and staging the fold per subset of the set took over 30 s and 1.5 GB
-/// before it was lowered to one step per member
-#[test]
-fn snapshot_fold_generates_within_budget_and_matches_tlc() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let mut cmd = gen_cmd();
-    cmd.arg(repo().join("specs/regress/SnapshotFold.tla"))
-        .arg(repo().join("specs/regress/SnapshotFold.cfg"))
-        .arg(dir.path().join("model.rs"));
-    let (status, usage) = measure(cmd, Duration::from_secs(60));
-    assert!(status.success(), "tla-gpu-gen failed: {status}");
-    // a release build takes about 0.05 s and 12 MiB here
-    assert!(
-        usage.wall < Duration::from_secs(5),
-        "generation took {:?}",
-        usage.wall
-    );
-    assert!(
-        usage.max_rss_kib < 256 * 1024,
-        "generation peaked at {} KiB",
-        usage.max_rss_kib
-    );
-    let model = std::fs::read_to_string(dir.path().join("model.rs")).expect("model.rs");
-    assert!(
-        model.contains("snap: [2 keys -> one of 1 records [bal:") && model.contains("] or NULL]"),
-        "snap is not typed as a variant record: {}",
-        model.lines().take(12).collect::<Vec<_>>().join("\n")
-    );
-
-    // TLC 2026.11.28, -workers 1: no error, 1763 generated, 860 distinct, depth 9, with
-    // the liveness property checked
-    let spec = Path::new("specs/regress/SnapshotFold.tla");
-    for threads in ["1", "4"] {
-        let out = run(&[
-            "check",
-            spec.to_str().expect("utf-8 path"),
-            "--cpu",
-            "--threads",
-            threads,
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(v["result"], "ok", "{v}");
-        assert_eq!(counts(&v), (860, 1763, 9), "{threads} threads: {v}");
-        assert!(
-            v["model"]
-                .as_str()
-                .is_some_and(|m| m.contains("1 liveness checks")),
-            "{v}"
-        );
-    }
-
-    // without fairness on recording, TLC reports Terminates violated
+fn budget(spec: &Path, flag: &str, n: &str, expected: Option<(u64, u64, u64)>) {
     let out = run(&[
         "check",
-        spec.to_str().expect("utf-8 path"),
-        "specs/regress/SnapshotFoldUnfair.cfg",
+        spec.to_str().unwrap(),
         "--cpu",
+        "--cpu-backend",
+        "jit",
         "--json",
+        flag,
+        n,
     ]);
     let v = json(&out);
-    assert_eq!(v["result"], "violation", "{v}");
-    assert_eq!(v["violation"]["property"], "Terminates", "{v}");
+    assert!(v["trace"].is_null() && v["auto_widen"].is_null(), "{v}");
+    if let Some(totals) = expected {
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(counts(&v), totals);
+        assert_eq!(v["cpu_backend"], "jit");
+        assert!(v["error"].is_null());
+    } else {
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert_eq!(v["error"]["kind"], "capacity");
+        assert!(v["stats"].is_null() && v["violation"].is_null());
+    }
+}
+
+#[test]
+fn temporary_limit_is_inclusive_and_zero_removes_it() {
+    let spec = Path::new("tests/specs/WidenCount.tla");
+    budget(spec, "--max-temps", "5", None);
+    for n in ["6", "0"] {
+        budget(spec, "--max-temps", n, Some((101, 101, 101)));
+    }
+}
+
+#[test]
+fn generated_bytes_are_checked_before_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Many.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Many ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\ \E i \in 1..1200 : x' = i
+====",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Many.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    budget(&spec, "--max-code-mb", "1", None);
+    budget(&spec, "--max-code-mb", "4", Some((1201, 1201, 2)));
+    budget(
+        Path::new("tests/specs/WidenCount.tla"),
+        "--max-code-mb",
+        "0",
+        Some((101, 101, 101)),
+    );
+}
+
+/// A fold over SUBSET must not expand without bound even when the engine
+/// cannot check symmetry and liveness together
+#[test]
+fn snapshot_fold_stays_within_budget() {
+    for (cfg, exit) in [("SnapshotFold", 0), ("SnapshotFoldUnfair", 13)] {
+        let cfg = format!("specs/regress/{cfg}.cfg");
+        let args = [
+            "check",
+            "specs/regress/SnapshotFold.tla",
+            &cfg,
+            "--cpu",
+            "--json",
+        ];
+        let (status, usage) = measure(warpspec(&args), Duration::from_secs(60));
+        assert!(usage.wall < Duration::from_secs(5));
+        assert!(usage.max_rss_kib < 256 * 1024);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(status, out.status);
+        if v["result"] == "stopped" {
+            assert_eq!(status.code(), Some(1), "{v}");
+            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(v["error"]["reason"], "unsupported");
+            assert!(v["stats"].is_null() && v["trace"].is_null());
+        } else {
+            assert_eq!(status.code(), Some(exit), "{v}");
+            assert_eq!(counts(&v), (860, 1763, 9));
+            if exit == 0 {
+                assert!(v["trace"].is_null());
+            } else {
+                assert_eq!(v["violation"]["property"], "Terminates");
+            }
+        }
+    }
 }

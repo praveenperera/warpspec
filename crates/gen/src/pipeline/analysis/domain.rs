@@ -69,7 +69,15 @@ impl Iv {
 
     /// The one integer a closed interval of width one holds
     pub fn single(self) -> Option<i64> {
-        (self.min() == self.max()).then_some(self.lo)
+        (self.min() == self.max()).then_some(self.min())
+    }
+
+    /// The least closed interval covering the exact integer values
+    pub fn enclosing(mut values: impl Iterator<Item = i64>) -> Option<Self> {
+        let first = values.next()?;
+        Some(values.fold(Self::closed(first, first), |iv, n| {
+            iv.join(Self::closed(n, n))
+        }))
     }
 
     /// The least interval holding both
@@ -131,6 +139,20 @@ pub(crate) enum Val {
     Set { card: Iv, elem: Option<Rc<Cover>> },
     /// An infinite set TLC holds unconverted
     Lazy(Lazy),
+}
+
+impl Val {
+    /// The length a sequence temporary needs, apart from the stored states
+    pub fn sequence_room(&self) -> Option<u32> {
+        match self {
+            Self::Canon(c) => match c.node() {
+                Node::Seq(items) => u32::try_from(items.len()).ok(),
+                _ => None,
+            },
+            Self::Seq { len, .. } if !len.open_hi => u32::try_from(len.hi).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// Every value a state variable (or the VIEW) may hold
@@ -324,8 +346,9 @@ fn generalize(vs: &[CanonValue]) -> Result<Cover, Lost> {
                 Node::Int(i) => Some(i64::from(i)),
                 _ => None,
             });
-            let (lo, hi) = ints.fold((INT_MAX, INT_MIN), |(l, h), i| (l.min(i), h.max(i)));
-            Ok(Cover::Int(Iv::closed(lo, hi)))
+            Ok(Cover::Int(
+                Iv::enclosing(ints).expect("nonempty integer cover"),
+            ))
         }
         Kind::Seq | Kind::Set => {
             let mut parts: Vec<CanonValue> = Vec::new();

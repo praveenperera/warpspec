@@ -63,6 +63,7 @@ enum Class {
 /// A set as membership tests it, its parts evaluated
 enum SetVal<'a> {
     Value(CoreVal),
+    Listed(Vec<CoreVal>),
     Nat,
     Int,
     Interval(CoreVal, CoreVal),
@@ -492,7 +493,23 @@ impl<'a> Spec<'a> {
             }
             ExprKind::FuncSet(d, r) => {
                 let d = self.set_val(d, env, st)?;
-                let r = self.set_val(r, env, st)?;
+                // evaluate a listed range once, without packing a temporary set whose
+                // members need not occur in any stored set's universe
+                let r = if let ExprKind::SetEnum(xs) = &r.kind {
+                    let values = xs
+                        .iter()
+                        .map(|x| self.value(x, env, st))
+                        .collect::<R<Vec<_>>>()?;
+                    if values.iter().all(|v| matches!(v, CoreVal::Static(_))) {
+                        SetVal::Value(self.make_set(values, Some(r.id()))?)
+                    } else {
+                        self.set_budget(values.len())?;
+                        self.member_sort(&values, Some(r.id()))?;
+                        SetVal::Listed(values)
+                    }
+                } else {
+                    self.set_val(r, env, st)?
+                };
                 Ok(SetVal::FuncSet(Box::new(d), Box::new(r)))
             }
             ExprKind::RecordSet(fs) => {
@@ -718,6 +735,13 @@ impl<'a> Spec<'a> {
     fn member(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
         match s {
             SetVal::Value(set) => self.contains(x, set.clone(), id),
+            SetVal::Listed(values) => {
+                let mut found = self.bool(false);
+                for v in values {
+                    found = self.short(false, found, |s| s.eq(x.clone(), v.clone(), id))?;
+                }
+                Ok(found)
+            }
             SetVal::Nat | SetVal::Int => {
                 let Some(i) = self.int_member(&x, id)? else {
                     return Ok(self.bool(false));
@@ -730,6 +754,7 @@ impl<'a> Spec<'a> {
                     SetVal::Int
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
+                    | SetVal::Listed(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::RecordSet(_)

@@ -17,7 +17,7 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
-    EffectGrant, lower::LowerError,
+    EffectGrant, lower::LowerError, types::GenerationLimit,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -73,9 +73,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         return Err(Refusal::Storage("WARPSPEC_LIVE_SPILL_RAM"));
     }
     let Features {
-        seq_cap_room,
-        max_code_mb,
-        max_temps,
         install_nvrtc,
         fp128,
         no_dense_bitmap,
@@ -86,7 +83,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint_interval,
         recover,
         unsafe_symmetry_liveness,
-        no_auto_widen,
         trace_limit,
         dump_dot,
         dump_states,
@@ -109,11 +105,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         (checkpoint.is_some(), "--checkpoint"),
         (recover.is_some(), "--recover"),
         (checkpoint_interval.is_some(), "--checkpoint-interval"),
-        (*seq_cap_room, "--seq-cap-room"),
-        (max_code_mb.is_some(), "--max-code-mb"),
-        (max_temps.is_some(), "--max-temps"),
         (*unsafe_symmetry_liveness, "--unsafe-symmetry-liveness"),
-        (*no_auto_widen, "--no-auto-widen"),
         (trace_limit.is_some(), "--trace-limit"),
         (dump_dot.is_some(), "--dump-dot"),
         (dump_states.is_some(), "--dump-states"),
@@ -275,6 +267,20 @@ fn execute(
     };
     let package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
+        // no state exists for a runner; let the original Init walk report its exact fault
+        Err(LowerError::Declined(DeclineReason::InitialEvaluation)) => {
+            return interpret(ready, None, output);
+        }
+        Err(LowerError::Declined(DeclineReason::Encoding { name, limit })) => {
+            return Ok(report::Completion::Encoding { name, limit });
+        }
+        Err(LowerError::Declined(d @ DeclineReason::Budget { limit, .. })) => {
+            let stop = Stop::Limit(d.to_string());
+            return match limit {
+                GenerationLimit::Automatic(_) => policy.decline(ready, stop, output),
+                GenerationLimit::Requested(_) => Err(stop),
+            };
+        }
         Err(LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }))
             if !policy.permits_fallback() =>
         {

@@ -145,7 +145,7 @@ impl<'p> Solver<'_, 'p> {
             let expr = action.root.expr;
             let mut cx = Cx::next(pre.to_vec());
             cx.env = environment(&action.frames);
-            let f = self.rules.act(expr, cx)?.complete(expr);
+            let f = self.rules.successor(expr, cx)?.complete(expr);
             let proof = f.summary();
             self.rules.prove(expr, proof);
             summary = summary.join(proof);
@@ -167,7 +167,7 @@ impl<'p> Solver<'_, 'p> {
     /// ones before it may
     fn all_may_hold(&mut self, preds: &'p [Expr], cx: impl Fn() -> Cx<'p>) -> R<bool> {
         for p in preds {
-            let f = self.rules.predicate(p, cx())?;
+            let f = self.rules.constraint(p, cx())?;
             if !holds_somewhere(f) {
                 return Ok(false);
             }

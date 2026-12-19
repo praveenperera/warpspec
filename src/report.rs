@@ -13,6 +13,10 @@ use warpspec_interp::Stop;
 pub(crate) enum Completion {
     Answer(Box<Answer>),
     Overflow(stop::Overflow),
+    Encoding {
+        name: String,
+        limit: warpspec_gen::pipeline::types::EncodingLimit,
+    },
 }
 
 struct Invocation {
@@ -83,6 +87,9 @@ impl Output {
         match run {
             Ok(Completion::Answer(answer)) => answer.publish(&self, startup),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
+            Ok(Completion::Encoding { name, limit }) => {
+                stop::encoding(&self, &startup, name, limit)
+            }
             Err(stop) => stop::show(&self, stop, startup, None),
         }
     }

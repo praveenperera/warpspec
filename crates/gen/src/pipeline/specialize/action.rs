@@ -23,10 +23,11 @@ use crate::pipeline::analysis::{Application, OperatorCall};
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::Walk;
 use warpspec_sema::hir::{Bind, Expr, ExprKind, VarId};
+use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::{Stream, push_frames};
-use super::{Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
+use super::{Cover, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreExpr, CoreVal, EffectPhase, Generated, IterPlan, Judge,
 };
@@ -65,7 +66,65 @@ enum Cont<'a> {
 impl<'a> Spec<'a> {
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
-        self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
+        let mut cases = Vec::new();
+        if st.mode == Mode::Next
+            && let Some(reads) = self.applications.domain_reads.get(&e.id())
+        {
+            let mut count = 1usize;
+            for &v in reads {
+                if let Some(Some(Cover::Exact(values))) = self.generated.get(v.index())
+                    && !values.is_empty()
+                {
+                    count = count.saturating_mul(values.len());
+                    if count > 64 {
+                        return unsupported(
+                            "too many current states for static domain enumeration",
+                        );
+                    }
+                    cases.push((v, values.as_slice()));
+                }
+            }
+        }
+        self.region(|s| s.split_current(&cases, e, env, st))
+    }
+
+    /// Branch on the pre-state, not on the name of a LET. A primed use of that
+    /// same definition still evaluates against the assignments on its own path
+    fn split_current(
+        &mut self,
+        cases: &[(VarId, &[CanonValue])],
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: St,
+    ) -> A {
+        let Some((&(v, values), rest)) = cases.split_first() else {
+            return self.act(e, env, Rc::new(Cont::Done), st);
+        };
+        let branch = |s: &mut Self, value: &CanonValue| {
+            s.current.insert(v, value.clone());
+            let result = s.region(|s| s.split_current(rest, e, env, st.clone()));
+            s.current.remove(&v);
+            result
+        };
+        // the exact cover is exhaustive, so the last arm needs no test
+        let (last, others) = values.split_last().expect("nonempty exact cover");
+        let mut action = branch(self, last)?;
+        if !others.is_empty() {
+            let read = self.b.bind(CoreExpr::ReadVar(v), self.var_sort(v));
+            for value in others.iter().rev() {
+                let cond = match self.eq(read.clone(), CoreVal::Static(value.clone()), Some(e.id()))
+                {
+                    Ok(c) => c,
+                    Err(h) => return halted(h),
+                };
+                action = Action::If {
+                    cond,
+                    then: Box::new(branch(self, value)?),
+                    els: Box::new(action),
+                };
+            }
+        }
+        Ok(action)
     }
 
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
@@ -169,7 +228,10 @@ impl<'a> Spec<'a> {
                     },
                 };
             }
-            Application::Value | Application::SelectSeq(..) | Application::EagerOperands(..) => {
+            Application::Value
+            | Application::LazyDomain(_)
+            | Application::SelectSeq(..)
+            | Application::EagerOperands(..) => {
                 return unsupported("value without an action entry");
             }
         }

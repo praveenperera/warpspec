@@ -51,8 +51,8 @@ use super::core_ir::{
     Action, CoreProgram, Effect, Slot, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
 };
 use super::types::{
-    CompiledArtifact, CompiledPackage, DeclineReason, LayoutPlan, ModelPurpose, StateSchema,
-    VarRepr,
+    Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
+    ModelPurpose, StateSchema, VarRepr,
 };
 
 fn unsupported(why: impl Into<String>) -> DeclineReason {
@@ -73,6 +73,10 @@ const WRONG_REBUILD: u32 = warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVER
 /// Lowers `core` into a verified LIR module for the purpose its input requests, declines it,
 /// or reports a defect in the compiler
 pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> {
+    let opts = core.layout().solved().options();
+    if let Some(limit) = opts.max_temps {
+        stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
+    }
     let (raw, decoder) = lower_raw(&core)?;
     let request = core.layout().input().request;
     let m = match raw {
@@ -80,6 +84,19 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
         CompiledArtifact::Probe(m) => m.into_module(),
     };
     let artifact = verified(warpspec_lir::opt::optimize_lowered(&m), request.purpose())?;
+    if let Some(limit) = opts.max_code_bytes {
+        use warpspec_lir::rust_emit::emit_rust;
+        let source = match &artifact {
+            CompiledArtifact::Verdict(m) => emit_rust(m),
+            CompiledArtifact::Probe(m) => emit_rust(m),
+        }
+        .map_err(|why| unsupported(why.to_string()))?;
+        stop::budget(
+            Budget::CodeBytes,
+            source.len(),
+            GenerationLimit::Requested(limit),
+        )?;
+    }
     if request.target().is_gpu() {
         gpu_admitted(&artifact)?;
     }
@@ -163,7 +180,10 @@ fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
     if let Some(v) = &layout.view {
         check_schema(v, &input.startup.tree)?;
     }
-    let u = Universes::collect(program, layout, &input.startup.tree)?;
+    let solved = core.layout().solved();
+    // the storage limit applies to states, not to an intermediate consumed by Len or Tail
+    let sequence_room = solved.applications.sequence_room;
+    let u = Universes::collect(program, layout, &input.startup.tree, sequence_room)?;
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {

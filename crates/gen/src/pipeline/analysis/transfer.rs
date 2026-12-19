@@ -518,6 +518,30 @@ impl<'p, T> Flow<'p, T> {
 }
 
 impl<'p> Flow<'p, Val> {
+    /// The largest bounded result a sequence expression can produce
+    pub fn sequence_room(&self) -> u32 {
+        self.0
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Return(v, ..) => v.sequence_room(),
+                Outcome::Fault(..) | Outcome::Prune(_) => None,
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Every successful path supplies a set TLC materializes outside KeepLazy
+    pub fn builds_entries(&self) -> bool {
+        Constructor::of(
+            false,
+            self.0.iter().filter_map(|o| match o {
+                Outcome::Return(_, _, form) => Some(matches!(form, SetForm::Reducible)),
+                Outcome::Fault(..) | Outcome::Prune(_) => None,
+            }),
+        )
+        .builds(FunctionTarget::Reduce)
+    }
+
     /// Only producers of TLC enumerations and intervals can supply this evidence
     fn reducible(mut self) -> Self {
         for outcome in &mut self.0 {
@@ -2553,6 +2577,9 @@ impl<'a> Kit<'a> {
             }
             fault |= s.may_fault;
             let mut rets: Vec<T> = p.returns().map(|(v, _)| v).collect();
+            if !lazy && rets.is_empty() && s.may_fault {
+                return Ok(Flow::fault(at, &cx));
+            }
             if rets.len() != 1 {
                 return gap(at, "a construct whose part has several values or none");
             }

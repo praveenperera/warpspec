@@ -49,6 +49,18 @@ pub fn compile(
     options: CompileOptions,
 ) -> Result<CompiledPackage, LowerError> {
     let solved = analysis::analyze(input, options)?;
+    if matches!(
+        solved.proof(solved.search.init.id()),
+        analysis::Proof::Proven {
+            may_fault: true,
+            ..
+        }
+    ) && matches!(
+        schema::state_shape(&solved),
+        schema::StateShape::Unassigned { .. }
+    ) {
+        return Err(DeclineReason::InitialEvaluation.into());
+    }
     let layout = schema::infer_schema(solved)?;
     let specialized = specialize::specialize(layout)?;
     let core =

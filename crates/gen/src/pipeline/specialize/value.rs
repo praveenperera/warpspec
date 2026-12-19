@@ -30,11 +30,13 @@ use super::{
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, Sort, Stmt, each_stmt,
 };
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, ExprClass};
 
 /// What a walk wants of the value it computes
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Demand {
+    /// The function's domain, without building a lazy constructor's entries
+    Domain,
     /// The value as it is
     Value,
     /// A set whose canonical members must preserve the assignment stream
@@ -147,6 +149,9 @@ impl<'a> Spec<'a> {
                     return self.call_local(*slot, args, env, st, d);
                 }
                 Application::EagerOperands(b, args) => self.builtin(*b, args, env, st, e)?,
+                Application::LazyDomain(operand) => {
+                    self.value_by(operand, env, st, Demand::Domain)?
+                }
                 Application::Walk | Application::Predicate | Application::Value => {
                     return unsupported("call without a value application proof");
                 }
@@ -232,6 +237,12 @@ impl<'a> Spec<'a> {
             }
             ExprKind::SetFilter(b, p) => self.filter_value(b, p, env, st, e)?,
             ExprKind::SetMap(body, binds) => self.map(body, binds, env, st, e)?,
+            ExprKind::FuncCons(binds, _) if matches!(d, Demand::Domain) => {
+                let [bind] = binds.as_slice() else {
+                    return unsupported("a lazy domain of several bounds");
+                };
+                return self.value(&bind.set, env, st);
+            }
             ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e)?,
             ExprKind::Tuple(xs) => {
                 let mut vs = Vec::with_capacity(xs.len());
@@ -274,6 +285,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
+            Demand::Domain => self.domain(v, id),
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
         }
@@ -355,6 +367,9 @@ impl<'a> Spec<'a> {
     fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
+            Mode::Next if self.current.contains_key(&v) => {
+                Ok(CoreVal::Static(self.current[&v].clone()))
+            }
             Mode::Next | Mode::State | Mode::Step => {
                 let sort = self.var_sort(v);
                 Ok(self.b.bind(CoreExpr::ReadVar(v), sort))
@@ -490,6 +505,10 @@ impl<'a> Spec<'a> {
 
     /// Whether specializing `e` in `env` may perform an effect
     pub(super) fn has_effects(&self, e: &Expr, env: &Env<'a>) -> bool {
+        // the solve sees through nested binder frames, unlike a structural scan
+        if let Some(class) = self.analysis.expr_classes.get(&e.id()) {
+            return !matches!(class, ExprClass::ValuePure | ExprClass::ValueFault);
+        }
         let mut hit = false;
         self.scan_effects(e, env, Frames::Known, &mut hit, 0);
         hit
@@ -1098,11 +1117,24 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         match plan {
             Selection::Constructor {
-                bind, key, body, ..
+                scope,
+                bind,
+                key,
+                body,
+                ..
             } => {
+                let base = match scope {
+                    Some(slot) => {
+                        let Some((_, frame)) = lookup(env, *slot) else {
+                            return unsupported("a constructor outside its LET frame");
+                        };
+                        frame
+                    }
+                    None => env.clone(),
+                };
                 let inner = self.lambda_frames(
                     std::slice::from_ref(*bind),
-                    env,
+                    &base,
                     std::slice::from_ref(*key),
                     env,
                     st,
@@ -1315,6 +1347,14 @@ impl<'a> Spec<'a> {
                 .op(self.tree.set(cs), FaultCause::EvalError, id)
                 .map(CoreVal::Static);
         }
+        let sort = self.member_sort(&vs, id)?;
+        Ok(self
+            .b
+            .bind(CoreExpr::MakeSet(vs), Sort::Set(Box::new(sort))))
+    }
+
+    /// A runtime enumeration must admit the same comparisons even if only tested for membership
+    pub(super) fn member_sort(&self, vs: &[CoreVal], id: Option<ExprId>) -> R<Sort> {
         let sort = sorts::join_all(vs.iter().map(sorts::of));
         if sorts::has_dynamic(&sort) || !comparable(&sort, &sort, self.typed_models) {
             return Err(Halt::Decline(DeclineReason::IdentitySensitive {
@@ -1323,9 +1363,7 @@ impl<'a> Spec<'a> {
                 why: "a set of members TLC may compare by receiver".into(),
             }));
         }
-        Ok(self
-            .b
-            .bind(CoreExpr::MakeSet(vs), Sort::Set(Box::new(sort))))
+        Ok(sort)
     }
 
     pub(super) fn make_seq(&mut self, vs: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {

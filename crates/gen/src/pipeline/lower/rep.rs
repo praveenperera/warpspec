@@ -90,9 +90,10 @@ impl Universes {
         program: &CoreProgram,
         layout: &LayoutPlan,
         tree: &Tree,
+        sequence_room: u32,
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
-        let mut cap = 0u32;
+        let mut cap = sequence_room;
         for var in layout
             .schema
             .vars

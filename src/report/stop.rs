@@ -3,6 +3,7 @@ use super::Output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::stop::StopKind;
+use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::Stop;
 
 pub(crate) fn usage(message: &str) {
@@ -78,6 +79,15 @@ fn publish(
             Evidence::None => {}
             Evidence::Post(post) => out["postcondition"] = post,
             Evidence::Overflow(overflow) => overflow.write(output, &mut out),
+            Evidence::Encoding { name, limit } => {
+                let kind = match limit {
+                    EncodingLimit::Integer { .. } => "int",
+                    EncodingLimit::Sequence { .. } => "seq_len",
+                };
+                out["error"]["kind"] = json!("encoding_overflow");
+                out["error"]["invariant"] = Value::Null;
+                out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
+            }
         }
         println!("{out}");
     } else {
@@ -97,6 +107,24 @@ enum Evidence {
     None,
     Post(Value),
     Overflow(Overflow),
+    Encoding { name: String, limit: EncodingLimit },
+}
+
+pub(super) fn encoding(
+    output: &Output,
+    startup: &[Vec<String>],
+    name: String,
+    limit: EncodingLimit,
+) -> ExitCode {
+    publish(
+        output,
+        StopKind::Generation,
+        None,
+        &format!("Encoding overflow: {name} {limit}"),
+        None,
+        startup,
+        Evidence::Encoding { name, limit },
+    )
 }
 
 pub(crate) struct Overflow {
