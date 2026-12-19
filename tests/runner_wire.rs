@@ -1,6 +1,6 @@
 //! The same message must pass or fail on either side of a process boundary
 #[path = "../src/runner.rs"]
-mod runner;
+pub mod runner;
 
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -170,4 +170,32 @@ fn both_transports_reject_corruption_and_noncanonical_options() {
     reject(&wrong, &bytes);
     #[cfg(unix)]
     assert!(runner::child(expected, &mut output(&bytes, 1)).is_err());
+}
+
+/// serde reads an internally tagged enum from an array whose first element is the tag, a
+/// second spelling of the same evidence the host never writes; only the object form decodes
+#[test]
+fn registers_and_seen_states_decode_only_from_objects() {
+    let run = walks();
+    let expected = run.claim().request();
+    let original: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
+    assert_eq!(
+        original["registers"],
+        json!({"kind":"recorded","entries":[[7,-9],[11,42]]})
+    );
+    assert_eq!(original["seen_states"], json!({"kind":"not_tracked"}));
+    for (key, value) in [
+        ("registers", json!(["recorded", [[7, -9], [11, 42]]])),
+        ("seen_states", json!(["not_tracked"])),
+    ] {
+        let mut bad = original.clone();
+        bad[key] = value;
+        reject(expected, &serde_json::to_vec(&bad).unwrap());
+    }
+    // the same evidence as objects is the original exit
+    let again = serde_json::to_vec(&original).unwrap();
+    assert_eq!(
+        runner::in_process(expected, |_| Ok(again.clone())).unwrap(),
+        run
+    );
 }
