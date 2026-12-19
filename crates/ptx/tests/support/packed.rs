@@ -150,6 +150,31 @@ fn source(name: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+fn isolated_imports(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        // keep any local Java override for Bits out of the fixture, matching xtask's catalog
+        "trace_hanoi" => Some(&["Hanoi.tla", "Bits.tla"]),
+        _ => None,
+    }
+}
+
+fn stage_source(name: &str) -> (Option<tempfile::TempDir>, PathBuf, PathBuf) {
+    let (spec, cfg) = source(name);
+    let Some(imports) = isolated_imports(name) else {
+        return (None, spec, cfg);
+    };
+    let tmp = tempfile::tempdir().expect("stage isolated imports");
+    let src_dir = spec.parent().expect("spec directory");
+    let spec_dst = tmp.path().join(spec.file_name().expect("spec filename"));
+    let cfg_dst = tmp.path().join(cfg.file_name().expect("cfg filename"));
+    std::fs::copy(&spec, &spec_dst).expect("copy spec");
+    std::fs::copy(&cfg, &cfg_dst).expect("copy cfg");
+    for extra in imports {
+        std::fs::copy(src_dir.join(extra), tmp.path().join(extra)).expect("copy isolated import");
+    }
+    (Some(tmp), spec_dst, cfg_dst)
+}
+
 /// Only a compiler capability decline (or the one fixture whose startup intentionally asserts
 /// FALSE during liveness tableau construction) can exclude a model from the differential sweep
 #[derive(Debug)]
@@ -169,7 +194,7 @@ impl std::fmt::Display for Refusal {
 
 /// Compile the named source with both check policies
 pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
-    let (spec, cfg) = source(name);
+    let (_staged, spec, cfg) = stage_source(name);
     let options = CompileOptions {
         int_bits: match name {
             "abi_faults" => Some(4),
@@ -181,15 +206,7 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
     let interp_opts = Options {
         skip_liveness: matches!(
             name,
-            "voting"
-                | "german_control"
-                | "german_data"
-                | "german_cmp"
-                | "ewd998_n3"
-                | "ewd998_n4"
-                | "ewd998big_n2"
-                | "ewd998big_n4"
-                | "ewd998p5_n4"
+            "voting" | "german_control" | "german_data" | "german_cmp"
         ),
         ..Options::default()
     };
@@ -230,7 +247,11 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
     match out {
         Ok(res) => res,
         // LiveReviewMixed intentionally asserts FALSE in its constant liveness property at startup
-        Err(Stop::Unsupported(why)) if name == "live_review_mixed" => {
+        Err(Stop::Unsupported(why))
+            if name == "live_review_mixed"
+                && why.contains("PROPERTY Mix")
+                && why.contains("Assert evaluated to FALSE") =>
+        {
             Err(Refusal::ExpectedStartupStop(why))
         }
         Err(err) => panic!("{name}: unexpected startup error: {err:?}"),

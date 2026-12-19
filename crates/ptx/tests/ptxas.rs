@@ -95,7 +95,9 @@ fn every_model_assembles() {
         return;
     };
     let dir = scratch("ptxas-models");
-    let failed: Vec<String> = packed::corpus()
+    let models = packed::corpus();
+    assert!(models.len() >= 30, "{} models", models.len());
+    let failed: Vec<String> = models
         .iter()
         .filter_map(|(name, m, _)| {
             assemble(&ptxas, &dir, name, m)

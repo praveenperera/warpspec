@@ -443,15 +443,20 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
 
 /// Locate the cursor of the first build on `slot` that stops the search
 fn failing_cursor(m: &Module, it: &Interp, s: &[u64], slot: u32) -> Vec<u64> {
+    let kv = Value::Int(Int::U32, i128::from(slot));
+    if m.func("cursor_done").is_none() {
+        let mut args = [state(s), state(s), kv];
+        let r = scalar(&it.call("build", &mut args, None).expect("build runs")) as u32;
+        assert!(
+            warpspec_abi::decode_build(r).stops_search(),
+            "slot {slot} finished without stopping the search"
+        );
+        return vec![0];
+    }
     let famw = match it.constant("FAM") {
         Some(Value::Int(_, v)) => (*v as usize).max(1),
         _ => panic!("missing FAM constant for trace fault cursor"),
     };
-    assert!(
-        m.func("cursor_done").is_some(),
-        "missing cursor_done for trace fault cursor"
-    );
-    let kv = Value::Int(Int::U32, i128::from(slot));
     let mut cursor = vec![0u64; famw];
     for _ in 0..100_000 {
         let mut args = [state(s), state(s), kv.clone(), state(&cursor)];
