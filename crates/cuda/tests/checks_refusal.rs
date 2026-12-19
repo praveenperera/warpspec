@@ -114,6 +114,18 @@ fn runnable_artifact_requires_cuda_dialect_and_compiles_directly() {
             actual: warpspec_lir::Dialect::Msl,
         }
     );
+
+    let mut empty_init = warpspec_gen::fixtures::width(1).into_module();
+    empty_init.meta.init.clear();
+    empty_init.meta.init_generated = 0;
+    empty_init.meta.init_at.clear();
+    let verified = warpspec_lir::verify(empty_init).expect("verified empty init");
+    let empty_cuda =
+        warpspec_lir::lower_module(verified, "empty_init", warpspec_lir::Dialect::Cuda)
+            .expect("empty-init slot fixture lowers to CUDA")
+            .into_runnable();
+    let empty_model = Model::from_runnable(&empty_cuda).expect("sealed empty-init CUDA model");
+    assert!(empty_model.meta().init.is_empty());
 }
 
 #[test]

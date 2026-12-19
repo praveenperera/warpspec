@@ -2,7 +2,7 @@
 //! same way: what blocks it, the TLA+ name or setting it concerns, where that is in the spec
 //! when known, and what to change so the model runs on the GPU
 //!
-//! The lowering produces the blockers it finds itself ([`crate::lower`] and [`crate::emit`]);
+//! The lowering produces the blockers it finds itself ([`crate::lower_module`] and [`crate::emit`]);
 //! the generator adds the ones only it can see (liveness PROPERTIES, the constraints that
 //! prune checked states) and the checker CLI those of the machine and the command line (no
 //! device, a flag the backend lacks). The JSON form, `{"kind": "liveness", "subject": ...}`, is what

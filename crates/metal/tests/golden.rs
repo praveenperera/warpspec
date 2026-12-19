@@ -6,7 +6,7 @@ use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options};
 
 fn golden(n: u32) -> Model {
-    Model::golden_ewd998(n)
+    Model::golden_ewd998(n).expect("valid golden_ewd998 node count")
 }
 
 #[test]

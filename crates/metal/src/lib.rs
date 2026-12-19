@@ -117,8 +117,16 @@ impl Model {
         })
     }
 
-    /// Build the checked-in hand-ported EWD998 golden model for `n` nodes
-    pub fn golden_ewd998(n: u32) -> Self {
+    /// Build the checked-in hand-ported EWD998 golden model for `1..=5` nodes (the 64-bit
+    /// state layout allocates 5 bits each for active/color masks, 5×5 bits for counters, and
+    /// 5×3 bits for pending counts)
+    pub fn golden_ewd998(n: u32) -> Result<Self, String> {
+        const MAX_NODES: u32 = 5;
+        if !(1..=MAX_NODES).contains(&n) {
+            return Err(format!(
+                "golden_ewd998 supports 1..={MAX_NODES} nodes, got {n}"
+            ));
+        }
         let put = |s: u64, off: u32, width: u32, v: u64| {
             let m = ((1u64 << width) - 1) << off;
             (s & !m) | ((v << off) & m)
@@ -158,13 +166,13 @@ impl Model {
             dense_key_bits: 0,
             int_bits: 64,
         };
-        Self {
+        Ok(Self {
             inner: ModelInner::GoldenEwd998 {
                 meta: Box::new(meta),
                 n,
             },
             pipeline_cache: None,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -318,6 +326,15 @@ mod tests {
                 "live.metal missing {name} = {v}"
             );
         }
+    }
+
+    #[test]
+    fn golden_ewd998_rejects_out_of_range_node_counts() {
+        assert!(Model::golden_ewd998(0).is_err());
+        assert!(Model::golden_ewd998(6).is_err());
+        let m = Model::golden_ewd998(5).expect("5 nodes fit in the 64-bit layout");
+        let unique: std::collections::HashSet<u64> = m.meta().init.iter().copied().collect();
+        assert_eq!(unique.len(), m.meta().init.len());
     }
 
     #[test]

@@ -93,19 +93,81 @@ pub unsafe trait Device {
     unsafe fn launch(&self, name: &str, args: &[Arg<'_, Self::Buf>], n: u64) -> R<()>;
 }
 
-/// The liveness module of a model, written as PTX by warpspec-ptx
+/// The sealed liveness PTX module of a model, bound to the [`Model`] it was compiled from.
+/// Only [`compile_direct_live`] constructs one, so the PTX kernels and host metadata cannot
+/// be mismatched.
+///
+/// ```compile_fail
+/// use warpspec_cuda::Model;
+/// use warpspec_cuda::live::LiveKernels;
+/// fn forge(model: Model, ptx: String) -> LiveKernels {
+///     LiveKernels {
+///         model,
+///         ptx,
+///         arch: String::new(),
+///         key: String::new(),
+///         cached: false,
+///         cache_written: false,
+///         compile_s: 0.0,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use warpspec_cuda::live::LiveKernels;
+/// fn mutate(mut kernels: LiveKernels, other_ptx: String) {
+///     kernels.ptx = other_ptx;
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct LiveKernels {
-    pub model: Model,
-    pub ptx: String,
-    pub arch: String,
+    model: Model,
+    ptx: String,
+    arch: String,
     /// The cache key the PTX is stored under
-    pub key: String,
+    key: String,
     /// Whether the PTX came from the cache
-    pub cached: bool,
+    cached: bool,
     /// Whether this compile actually wrote a new cache file on disk
-    pub cache_written: bool,
-    pub compile_s: f64,
+    cache_written: bool,
+    compile_s: f64,
+}
+
+impl LiveKernels {
+    /// The sealed model these liveness kernels were compiled from
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The compiled liveness PTX source
+    pub fn ptx(&self) -> &str {
+        &self.ptx
+    }
+
+    /// The target architecture they were compiled for, such as `sm_120`
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// The cache key the PTX is stored under
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Whether the PTX came from the cache
+    pub fn cached(&self) -> bool {
+        self.cached
+    }
+
+    /// Whether this compile actually wrote a new cache file on disk
+    pub fn cache_written(&self) -> bool {
+        self.cache_written
+    }
+
+    /// Seconds spent compiling, or reading the cache
+    pub fn compile_s(&self) -> f64 {
+        self.compile_s
+    }
 }
 
 /// The liveness kernels of a sealed [`Model`] for `arch`, compiled directly from its verified
@@ -232,11 +294,23 @@ fn live_header(key: &str) -> String {
     format!("// warpspec liveness tables {key}\n")
 }
 
-/// A CUDA device with a liveness module loaded
+/// A CUDA device with a liveness module loaded, bound to the [`Model`] its kernels were
+/// compiled from.
+///
+/// ```compile_fail
+/// use warpspec_cuda::Model;
+/// use warpspec_cuda::live::{self, Cuda, Options};
+/// fn mix_models(gpu: &Cuda, other: &Model, opts: &Options) {
+///     let _ = live::run(gpu, other, opts);
+/// }
+/// ```
 pub struct Cuda {
     dev: driver::Device,
+    model: Model,
     fns: HashMap<String, (Function, usize)>,
 }
+
+struct BoundCuda<'a>(&'a Cuda);
 
 fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
     warpspec_gpu::checks_pruned(model.meta()).map_err(|e| LiveError::Load(e.to_string()))?;
@@ -248,12 +322,12 @@ fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
 impl Cuda {
     /// Opens CUDA device `device` and loads `kernels`' module, every kernel of its checks
     pub fn open(kernels: &LiveKernels, device: usize) -> R<Self> {
-        let live = checked_live_meta(&kernels.model)?;
+        let live = checked_live_meta(kernels.model())?;
         let drv = Driver::load().map_err(|e| LiveError::Device(e.to_string()))?;
         let dev = drv
             .device(device)
             .map_err(|e| LiveError::Device(e.to_string()))?;
-        let image = Image::ptx(&kernels.ptx).map_err(|e| LiveError::Load(e.to_string()))?;
+        let image = Image::ptx(kernels.ptx()).map_err(|e| LiveError::Load(e.to_string()))?;
         let module = dev
             .load_module(image)
             .map_err(|e| LiveError::Load(e.to_string()))?;
@@ -266,27 +340,42 @@ impl Cuda {
                 Ok((n, (f, params)))
             })
             .collect::<R<_>>()?;
-        Ok(Cuda { dev, fns })
+        Ok(Cuda {
+            dev,
+            model: kernels.model().clone(),
+            fns,
+        })
+    }
+
+    /// The sealed model bound to this loaded CUDA liveness module
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Records the state graph of the bound model on this CUDA device and checks its liveness
+    /// properties
+    pub fn run(&self, opts: &Options) -> R<Outcome> {
+        run(&BoundCuda(self), &self.model, opts)
     }
 }
 
 // SAFETY: buffers are the driver's allocations of the words asked for, on this device, and
-// the kernels are the liveness module `open` loaded
-unsafe impl Device for Cuda {
+// the kernels are the liveness module `open` loaded for `self.0.model`
+unsafe impl Device for BoundCuda<'_> {
     type Buf = Buffer;
 
     fn name(&self) -> String {
-        self.dev.name().to_string()
+        self.0.dev.name().to_string()
     }
 
     fn free_bytes(&self) -> R<u64> {
-        Ok(self.dev.mem_info().map_err(drv_live_err)?.0 as u64)
+        Ok(self.0.dev.mem_info().map_err(drv_live_err)?.0 as u64)
     }
 
     fn alloc(&self, words: u64) -> R<Buffer> {
         let words = usize::try_from(words)
             .map_err(|_| LiveError::TooLarge(format!("a buffer of {words} words")))?;
-        self.dev.alloc(words).map_err(drv_live_err)
+        self.0.dev.alloc(words).map_err(drv_live_err)
     }
 
     fn zero(&self, b: &mut Buffer) -> R<()> {
@@ -305,6 +394,7 @@ unsafe impl Device for Cuda {
 
     unsafe fn launch(&self, name: &str, args: &[Arg<'_, Buffer>], n: u64) -> R<()> {
         let (f, params) = self
+            .0
             .fns
             .get(name)
             .ok_or_else(|| LiveError::Load(format!("no kernel {name}")))?;
@@ -323,7 +413,7 @@ unsafe impl Device for Cuda {
             .collect();
         let grid = n.div_ceil(u64::from(BLOCK)).clamp(1, u64::from(u32::MAX)) as u32;
         // SAFETY: every kernel takes u64 parameters only, checked against `params` above
-        unsafe { self.dev.launch(f, grid, BLOCK, &args) }.map_err(drv_live_err)
+        unsafe { self.0.dev.launch(f, grid, BLOCK, &args) }.map_err(drv_live_err)
     }
 }
 
@@ -817,8 +907,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
 
 /// [`run`] on CUDA device `opts.device` with `kernels`.
 pub fn run_cuda(kernels: &LiveKernels, opts: &Options) -> R<Outcome> {
-    let dev = Cuda::open(kernels, opts.device)?;
-    run(&dev, &kernels.model, opts)
+    Cuda::open(kernels, opts.device)?.run(opts)
 }
 
 #[cfg(test)]
