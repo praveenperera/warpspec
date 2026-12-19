@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use warpspec_abi::trace_recovery::{self as tr, ExpandedState, TraceFailure, EvalErrorSite, RecoveryPhase, StepEvidence, RecoveryFailureKind};
 use warpspec_abi::check_order::CheckMode;
-use crate::generated::{TraceArgs, TraceRebuild, ExpandFrom, Failed, Fault, FpKey, GenSink, InitReplay, InvFailure, NextOverflow, OverflowAction, Placed, Spec, Stage};
+use crate::generated::{TraceArgs, TraceRebuild, ExpandFrom, Failed, Fault, FpKey, GenSink, InitReplay, InvFailure, NextOverflow, OverflowAction, Spec, Stage};
 use warpspec_trace::{End as SharedEnd, Expand, Expansion, Goal, Keep, PrunedEnd as SharedPruned, PrunedKid, Reached as SearchReached, Seen, States, reconstruct_goals};
 
 /// The kind of a compound TLA+ value, as a model's `trace::Kind`
@@ -1086,6 +1086,74 @@ impl<St> Path<St> {
     }
 }
 
+/// When the host can skip invariant checks or stop collecting later successors in a batch
+/// because no open goal reads kept codes or a single invariant goal is already satisfied
+#[derive(Clone, Copy)]
+enum StopPolicy {
+    /// General search (multiple goals, deadlock, or overflow); `check_kept` is false when no
+    /// goal inspects kept-state invariant codes
+    General { check_kept: bool },
+    /// Single invariant-failure search (`first_inv_event` or single-target `reconstruct`):
+    /// once a matching kept or pruned failure is met, later siblings skip `invariants_hold`,
+    /// and once distinct unseen states in the batch pass `limit` (or immediately when `None`)
+    /// no more successors need to be collected
+    SingleInv {
+        code: Option<u32>,
+        kept: bool,
+        pruned: bool,
+        limit: Option<usize>,
+    },
+}
+
+impl StopPolicy {
+    fn for_targets(targets: &[Target], checks: PrunedChecks, limit: u64) -> Self {
+        if let [target] = targets
+            && let Some((code, kept, pruned)) = target.inv_filter()
+        {
+            return Self::SingleInv {
+                code: Some(code),
+                kept,
+                pruned: pruned && checks == PrunedChecks::Checked,
+                limit: Some(usize::try_from(limit).unwrap_or(usize::MAX)),
+            };
+        }
+        Self::General { check_kept: targets.iter().any(|t| t.inv_filter().is_some_and(|(_, k, _)| k)) }
+    }
+
+    fn check_kept(self, hit: bool) -> bool {
+        match self {
+            Self::General { check_kept } => check_kept,
+            Self::SingleInv { kept, .. } => kept && !hit,
+        }
+    }
+
+    fn matches_kept(self, code: u32) -> bool {
+        match self {
+            Self::General { .. } => false,
+            Self::SingleInv { kept: true, code: want, .. } => code != 0 && want.is_none_or(|w| code == w),
+            Self::SingleInv { kept: false, .. } => false,
+        }
+    }
+
+    fn matches_pruned(self, code: u32) -> bool {
+        match self {
+            Self::General { .. } => false,
+            Self::SingleInv { pruned: true, code: Some(want), .. } => code == want,
+            Self::SingleInv { pruned: true, code: None, .. } => {
+                code != 0 && crate::generated::PrunedFail::parse(code).invariant_code() != 0
+            }
+            Self::SingleInv { pruned: false, .. } => false,
+        }
+    }
+
+    fn can_stop_collecting(self, distinct_in_batch: usize) -> bool {
+        match self {
+            Self::General { .. } => false,
+            Self::SingleInv { limit, .. } => limit.is_none_or(|l| distinct_in_batch > l),
+        }
+    }
+}
+
 /// What Next emits from the states of one batch, for the shared search: each successor the
 /// search has not seen, with its invariant code checked as Next emits it, the pruned
 /// successors that fail a check with how many kept successors came before each, and the
@@ -1099,11 +1167,26 @@ struct Collect<'a, P: Spec> {
     parent: u32,
     kept: u32,
     overflowed: bool,
+    stop: StopPolicy,
+    /// True once a failing successor satisfied `StopPolicy::FirstInv`
+    hit: bool,
+    /// True once `hit` is set and no further successors are needed to decide the path limit
+    done_collecting: bool,
 }
 
 impl<'a, P: Spec> Collect<'a, P> {
-    fn new(seen: &'a (dyn Seen + Sync)) -> Self {
-        Self { seen, here: FpSet::default(), out: Expansion::default(), parent: 0, kept: 0, overflowed: false }
+    fn new(seen: &'a (dyn Seen + Sync), stop: StopPolicy) -> Self {
+        Self {
+            seen,
+            here: FpSet::default(),
+            out: Expansion::default(),
+            parent: 0,
+            kept: 0,
+            overflowed: false,
+            stop,
+            hit: false,
+            done_collecting: false,
+        }
     }
 
     /// Expands `s`, the state at index `i` of the batch
@@ -1128,19 +1211,31 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
     fn generated(&mut self) {}
 
     fn emit(&mut self, t: &P::St) {
+        if self.done_collecting {
+            return;
+        }
         let fp = P::fp(t);
         let key = key_of(fp);
         if self.seen.contains(key) {
             return;
         }
-        // the search checks a state only once, where it first meets it, as TLC does
-        let code = if self.here.insert(fp) { P::invariants_hold(t) } else { 0 };
+        // the search checks a state only once, where it first meets it, as TLC does;
+        // skip invariant checks when no open goal reads kept codes or the single goal
+        // already hit a matching failure in this batch
+        let fresh = self.here.insert(fp);
+        let code = if fresh && self.stop.check_kept(self.hit) { P::invariants_hold(t) } else { 0 };
         self.out.kids.words.extend_from_slice(&t.as_ref()[..P::W]);
         self.out.kids.fingerprints.push(key);
         self.out.kids.codes.push(code);
         self.out.parents.push(self.parent);
         self.out.slots.push(warpspec_abi::NO_SLOT);
         self.kept += 1;
+        if self.stop.matches_kept(code) {
+            self.hit = true;
+        }
+        if self.hit && self.stop.can_stop_collecting(self.here.len()) {
+            self.done_collecting = true;
+        }
     }
 
     fn overflow(&mut self) {
@@ -1148,8 +1243,17 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
     }
 
     fn pruned(&mut self, code: u32) {
+        if self.done_collecting {
+            return;
+        }
         if code != 0 {
             self.out.pruned.push(PrunedKid { parent: self.parent, slot: warpspec_abi::NO_SLOT, code, after_kids: self.kept, it: Vec::new() });
+            if self.stop.matches_pruned(code) {
+                self.hit = true;
+                if self.stop.can_stop_collecting(self.here.len()) {
+                    self.done_collecting = true;
+                }
+            }
         }
     }
 }
@@ -1177,6 +1281,8 @@ struct HostExpand<P: Spec> {
     init_checks: bool,
     /// Whether only the frontier's registers are kept
     frontier: bool,
+    /// Early-stop policy for single first-failure searches
+    stop: StopPolicy,
     /// Each kept initial state's invariant failures, in the cfg's order
     init_failures: Vec<Vec<u32>>,
     init_at: Vec<u32>,
@@ -1185,12 +1291,13 @@ struct HostExpand<P: Spec> {
 }
 
 impl<P: Spec> HostExpand<P> {
-    fn new(threads: usize, init_checks: bool, frontier: bool) -> Self {
+    fn new(threads: usize, init_checks: bool, frontier: bool, stop: StopPolicy) -> Self {
         Self {
             threads: threads.max(1),
             in_order: P::meta().runtime.is_some_and(|r| r.one_worker),
             init_checks,
             frontier,
+            stop,
             init_failures: Vec::new(),
             init_at: Vec::new(),
             regs: FpMap::default(),
@@ -1236,6 +1343,14 @@ impl<P: Spec> Expand for HostExpand<P> {
         crate::rt::set_level(depth as u64 + 1);
         if self.frontier {
             self.regs.clear();
+        }
+    }
+
+    fn drop_paths(&mut self) {
+        self.frontier = true;
+        self.regs.clear();
+        if let StopPolicy::SingleInv { limit, .. } = &mut self.stop {
+            *limit = None;
         }
     }
 
@@ -1289,36 +1404,49 @@ impl<P: Spec> Expand for HostExpand<P> {
         let w = P::W.max(1);
         let n = states.len() / w;
         if self.in_order {
-            let mut c = Collect::<P>::new(seen);
+            let mut c = Collect::<P>::new(seen, self.stop);
+            let mut done = 0;
             for (i, words) in states.chunks_exact(w).enumerate() {
                 let s = P::load(words);
                 self.regs.insert(P::fp(&s), crate::rt::snapshot());
                 c.expand(i, &s);
+                done = i + 1;
+                if c.done_collecting {
+                    break;
+                }
             }
-            c.out.done = n;
+            c.out.done = done;
             return Ok(c.out);
         }
         let chunks = n.div_ceil(CHUNK);
         let idx = AtomicUsize::new(0);
+        let stop_at = AtomicUsize::new(usize::MAX);
+        let stop = self.stop;
         let work = || {
             let mut mine = Vec::new();
             loop {
                 let k = idx.fetch_add(1, Ordering::Relaxed);
-                if k >= chunks {
+                if k >= chunks || k >= stop_at.load(Ordering::Acquire) {
                     break;
                 }
-                let mut c = Collect::<P>::new(seen);
+                let mut c = Collect::<P>::new(seen, stop);
+                let mut last = k * CHUNK;
                 for (i, words) in states.chunks_exact(w).enumerate().skip(k * CHUNK).take(CHUNK) {
                     c.expand(i, &P::load(words));
+                    last = i + 1;
+                    if c.done_collecting {
+                        stop_at.fetch_min(k + 1, Ordering::AcqRel);
+                        break;
+                    }
                 }
-                mine.push((k, c.out));
+                mine.push((k, last, c.done_collecting, c.out));
             }
             mine
         };
         // a narrow batch, or one worker, runs here: a deep chain of levels would otherwise
         // start a thread for each
         let workers = self.threads.clamp(1, chunks.max(1));
-        let mut outs: Placed<Expansion> = if workers == 1 {
+        let mut outs: Vec<(usize, usize, bool, Expansion)> = if workers == 1 {
             work()
         } else {
             std::thread::scope(|sc| {
@@ -1326,10 +1454,12 @@ impl<P: Spec> Expand for HostExpand<P> {
                 handles.into_iter().flat_map(|h| h.join().expect("trace worker panicked")).collect()
             })
         };
-        outs.sort_by_key(|(k, _)| *k);
-        // the chunks' parents already index the whole batch, so they join in order
-        let mut all = Expansion { done: n, ..Expansion::default() };
-        for (_, o) in outs {
+        outs.sort_by_key(|(k, ..)| *k);
+        // the chunks' parents already index the whole batch, so they join in order; stop at
+        // the earliest chunk that settled the search so later chunks' dropped parents never leak
+        let mut all = Expansion::default();
+        for (_, last, stopped, o) in outs {
+            all.done = last;
             all.dead = all.dead.or(o.dead);
             all.over = all.over.or(o.over);
             all.pruned.extend(o.pruned);
@@ -1338,6 +1468,9 @@ impl<P: Spec> Expand for HostExpand<P> {
             all.kids.codes.extend(o.kids.codes);
             all.parents.extend(o.parents);
             all.slots.extend(o.slots);
+            if stopped {
+                break;
+            }
         }
         Ok(all)
     }
@@ -1404,7 +1537,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     let codes: Vec<u32> = targets.iter().map(|t| t.inv_filter().map_or(0, |(c, _, _)| c)).collect();
     let tests: Vec<Box<dyn Fn(u32) -> bool>> = codes.iter().map(|&c| Box::new(move |code| code == c) as Box<dyn Fn(u32) -> bool>).collect();
     let goals: Vec<Goal<'_>> = targets.iter().zip(&tests).map(|(&t, test)| goal_of(t, checks, &**test)).collect();
-    let mut x = HostExpand::<P>::new(threads, true, false);
+    let mut x = HostExpand::<P>::new(threads, true, false, StopPolicy::for_targets(targets, checks, limit));
     let found = match reconstruct_goals(&mut x, &goals, Keep::Paths(limit)) {
         Ok(found) => found,
         Err(e) => {
@@ -1437,7 +1570,7 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
 pub fn overflow_stop<P: Spec>(threads: usize, checks: PrunedChecks, deadlock: bool) -> (Option<Failed>, bool) {
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    let mut x = HostExpand::<P>::new(threads, false, true);
+    let mut x = HostExpand::<P>::new(threads, false, true, StopPolicy::General { check_kept: false });
     let reached = match reconstruct_goals(&mut x, &[Goal::Overflow], Keep::Frontier) {
         Ok(mut found) => found.pop().and_then(Result::ok),
         // the host expands on the CPU and never fails, so only a contradiction of its own lands here
@@ -1529,7 +1662,13 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, tra
         None => Keep::Frontier,
     };
     // Init's failures are settled above, so its states are not checked a second time
-    let mut x = HostExpand::<P>::new(threads, false, trace_limit.is_none());
+    let stop = StopPolicy::SingleInv {
+        code: None,
+        kept: true,
+        pruned: checks == PrunedChecks::Checked,
+        limit: trace_limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX)),
+    };
+    let mut x = HostExpand::<P>::new(threads, false, trace_limit.is_none(), stop);
     let reached = match reconstruct_goals(&mut x, &[goal], keep) {
         Ok(mut found) => found.pop().expect("one result per goal"),
         Err(e) => bail!("{e}"),
@@ -3132,5 +3271,310 @@ pub(crate) mod tests {
         assert_eq!(Reach::of(&names, 2, 0), Reach::Skipped);
         assert_eq!(Reach::of(&names, warpspec_abi::NO_SLOT, 0), Reach::Unknown);
         assert_eq!(Reach::of(&names, 5, 2), Reach::Unknown);
+    }
+
+    #[test]
+    fn first_inv_event_stops_checking_after_first_failure() {
+        use std::sync::atomic::AtomicU64;
+        use crate::generated::{LiveMeta, ModelCode, SpecMeta};
+
+        static INV_CHECKS: AtomicU64 = AtomicU64::new(0);
+        struct WideFail;
+        impl Spec for WideFail {
+            const W: usize = 1;
+            type St = [u64; 1];
+            type Fp = u64;
+            fn meta() -> &'static SpecMeta {
+                static META: SpecMeta = SpecMeta {
+                    name: "wide_fail",
+                    code: ModelCode::Generated(b"wide_fail"),
+                    check_deadlock: false,
+                    symmetry: false,
+                    init_generated: 1,
+                    init_error: None,
+                    view: false,
+                    invariant_names: &["Inv"],
+                    inv_one_code: false,
+                    dense_key_bits: 0,
+                    var_names: &["x"],
+                    slot_names: &["Step"],
+                    tlc_action_ids: &[],
+                    init_pruned: &[],
+                    init_replay: InitReplay::Indexed(&[0]),
+                    pruned_checks: true,
+                    live: LiveMeta {
+                        on: false,
+                        state_atoms: 0,
+                        step_atoms: 0,
+                        atom_names: &[],
+                        fair: &[],
+                        init: &[],
+                        action: &[],
+                        checks: &[],
+                        tableau: None,
+                        solutions: &[],
+                        safety_sinks: &[],
+                    },
+                    intern: None,
+                    runtime: None,
+                    labels_each_copy: true,
+                };
+                &META
+            }
+            fn init() -> &'static [Self::St] {
+                static INIT: [[u64; 1]; 1] = [[0]];
+                &INIT
+            }
+            fn load(w: &[u64]) -> Self::St {
+                [w[0]]
+            }
+            fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+                if s[0] == 0 {
+                    for x in 1..=10_000u64 {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    10_000
+                } else {
+                    0
+                }
+            }
+            fn invariants_hold(s: &Self::St) -> u32 {
+                INV_CHECKS.fetch_add(1, Ordering::Relaxed);
+                u32::from(s[0] != 0)
+            }
+            fn fingerprint(s: &Self::St) -> u64 {
+                s[0] + 1
+            }
+            fn fingerprint_hi(s: &Self::St) -> u64 {
+                Self::fingerprint(s)
+            }
+            fn fp(s: &Self::St) -> u64 {
+                Self::fingerprint(s)
+            }
+            fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+                Some(v.run())
+            }
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+            fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+                None
+            }
+            fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+                0
+            }
+            fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+                0
+            }
+            fn decode_var(_: &Self::St, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_var(_: &Self::St, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+                if s[0] == 0 {
+                    f(0, &[1]);
+                }
+            }
+            fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+            fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+                None
+            }
+            fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+        }
+
+        for limit in [None, Some(16), Some(100_000)] {
+            INV_CHECKS.store(0, Ordering::Relaxed);
+            let settled = first_inv_event::<WideFail>(PrunedChecks::Checked, 1, limit)
+                .unwrap()
+                .unwrap();
+            assert_eq!(settled.first.code(), 1);
+            // only Init (0) and the first failing successor (1) are checked, never the other 9,999
+            assert_eq!(INV_CHECKS.load(Ordering::Relaxed), 2, "first_inv_event limit={limit:?}");
+        }
+        INV_CHECKS.store(0, Ordering::Relaxed);
+        let path = reconstruct::<WideFail>(Target::Invariant(1), PrunedChecks::Checked, 1, 100_000)
+            .unwrap();
+        assert_eq!(path.states.len(), 2);
+        assert_eq!(INV_CHECKS.load(Ordering::Relaxed), 2, "reconstruct single target");
+    }
+
+    #[test]
+    fn settle_past_limit_drops_host_register_snapshots() {
+        use crate::generated::{LiveMeta, ModelCode, SpecMeta};
+        use crate::rt::RuntimeMeta;
+
+        struct RegChain;
+        impl Spec for RegChain {
+            const W: usize = 1;
+            type St = [u64; 1];
+            type Fp = u64;
+            fn meta() -> &'static SpecMeta {
+                static RT: RuntimeMeta = RuntimeMeta {
+                    one_worker: true,
+                    prints: false,
+                    recovery: None,
+                    start: || {},
+                };
+                static META: SpecMeta = SpecMeta {
+                    name: "reg_chain",
+                    code: ModelCode::Generated(b"reg_chain"),
+                    check_deadlock: false,
+                    symmetry: false,
+                    init_generated: 1,
+                    init_error: None,
+                    view: false,
+                    invariant_names: &["Inv"],
+                    inv_one_code: false,
+                    dense_key_bits: 0,
+                    var_names: &["x"],
+                    slot_names: &["Step"],
+                    tlc_action_ids: &[],
+                    init_pruned: &[],
+                    init_replay: InitReplay::Indexed(&[0]),
+                    pruned_checks: true,
+                    live: LiveMeta {
+                        on: false,
+                        state_atoms: 0,
+                        step_atoms: 0,
+                        atom_names: &[],
+                        fair: &[],
+                        init: &[],
+                        action: &[],
+                        checks: &[],
+                        tableau: None,
+                        solutions: &[],
+                        safety_sinks: &[],
+                    },
+                    intern: None,
+                    runtime: Some(RT),
+                    labels_each_copy: true,
+                };
+                &META
+            }
+            fn init() -> &'static [Self::St] {
+                static INIT: [[u64; 1]; 1] = [[0]];
+                &INIT
+            }
+            fn load(w: &[u64]) -> Self::St {
+                [w[0]]
+            }
+            fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+                if s[0] < 64 {
+                    crate::rt::reg_set(true, 0, 1, s[0] as i64);
+                    sink.generated();
+                    sink.emit(&[s[0] + 1]);
+                    1
+                } else {
+                    0
+                }
+            }
+            fn invariants_hold(s: &Self::St) -> u32 {
+                u32::from(s[0] == 64)
+            }
+            fn fingerprint(s: &Self::St) -> u64 {
+                s[0] + 1
+            }
+            fn fingerprint_hi(s: &Self::St) -> u64 {
+                Self::fingerprint(s)
+            }
+            fn fp(s: &Self::St) -> u64 {
+                Self::fingerprint(s)
+            }
+            fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+                Some(v.run())
+            }
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+            fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+                None
+            }
+            fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+                0
+            }
+            fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+                0
+            }
+            fn decode_var(_: &Self::St, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_var(_: &Self::St, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+                if s[0] == 0 {
+                    f(0, &[1]);
+                }
+            }
+            fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+            fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+                None
+            }
+            fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+        }
+
+        let kept = |c: u32| c != 0;
+        let goal = Goal::Invariant { kept: Some(&kept), pruned: None };
+        let stop = StopPolicy::SingleInv { code: None, kept: true, pruned: true, limit: Some(1) };
+        let mut x = HostExpand::<RegChain>::new(1, false, false, stop);
+        let reached = reconstruct_goals(&mut x, &[goal], Keep::Settle(1))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reached.code, Some(1));
+        assert!(reached.path.is_none());
+        // Keep::Settle dropped paths past limit=1 and told HostExpand to keep only the frontier
+        assert!(x.frontier);
+        assert!(x.regs.len() <= 1, "expected <=1 frontier snapshot, got {}", x.regs.len());
     }
 }

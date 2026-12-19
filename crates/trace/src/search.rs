@@ -338,6 +338,10 @@ pub trait Expand {
         let _ = depth;
     }
 
+    /// Called when the search drops ancestor path history (for example once `Keep::Settle`
+    /// passes its limit or `Keep::Frontier` begins) and keeps only the frontier from then on
+    fn drop_paths(&mut self) {}
+
     /// Every invariant code kept initial state `i` (by index into `init`'s states) fails, in
     /// the cfg's order, where the backend checks each as TLC's `-continue` does on an initial
     /// state; None where it knows only `codes[i]`, the first
@@ -935,6 +939,7 @@ trait Visit<X: Expand> {
     ) -> Result<usize, Error<X::Error>>;
     fn finish(
         &mut self,
+        x: &mut X,
         q: &mut Queue<Self::History>,
         level_done: bool,
     ) -> Result<Option<Self::Output>, Error<X::Error>>;
@@ -958,7 +963,7 @@ fn walk<X: Expand, V: Visit<X>>(
     let mut depth = 0;
     loop {
         let level_done = start == q.level_end;
-        if let Some(path) = visit.finish(&mut q, level_done)? {
+        if let Some(path) = visit.finish(x, &mut q, level_done)? {
             return Ok(path);
         }
         if level_done {
@@ -1110,6 +1115,7 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
     fn seed(&mut self, x: &mut X, q: &mut Queue<Self::History>) -> Result<(), Error<X::Error>> {
         if self.keep == Keep::Frontier {
             q.history.drop_paths();
+            x.drop_paths();
         }
         let init = x.init().map_err(Error::Expand)?;
         if init.words.len() != init.len() * q.width || init.codes.len() != init.len() {
@@ -1276,6 +1282,7 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
 
     fn finish(
         &mut self,
+        x: &mut X,
         q: &mut Queue<Display>,
         level_done: bool,
     ) -> Result<Option<()>, Error<X::Error>> {
@@ -1305,6 +1312,7 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
             // the rest of the search keeps only its frontier, which no limit bounds
             q.history.drop_paths();
             q.limit = u64::MAX;
+            x.drop_paths();
         }
         Ok(self.done.iter().all(Option::is_some).then_some(()))
     }
@@ -1561,7 +1569,12 @@ impl<X: Expand> Visit<X> for Recording {
         Ok(done)
     }
 
-    fn finish(&mut self, q: &mut Queue, _: bool) -> Result<Option<OrderedPath>, Error<X::Error>> {
+    fn finish(
+        &mut self,
+        _: &mut X,
+        q: &mut Queue,
+        _: bool,
+    ) -> Result<Option<OrderedPath>, Error<X::Error>> {
         if q.history.origins.len() as u64 > q.limit {
             return Err(Error::Limit(q.limit));
         }
@@ -2272,18 +2285,53 @@ mod tests {
 
     #[test]
     fn settles_a_goal_past_the_limit_without_its_path() {
+        struct TrackDrop {
+            inner: Counter,
+            dropped: usize,
+        }
+        impl Expand for TrackDrop {
+            type Error = String;
+            fn check_deadlock(&self) -> bool {
+                self.inner.check_deadlock()
+            }
+            fn words(&self) -> usize {
+                self.inner.words()
+            }
+            fn init(&mut self) -> Result<States, String> {
+                self.inner.init()
+            }
+            fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
+                self.inner.expand(states)
+            }
+            fn max_run(&self) -> usize {
+                self.inner.max_run()
+            }
+            fn init_pruned(&self) -> &[u32] {
+                self.inner.init_pruned()
+            }
+            fn drop_paths(&mut self) {
+                self.dropped += 1;
+            }
+        }
         let want = one(1);
         let goal = [Goal::Invariant {
             kept: Some(&want),
             pruned: Some(&want),
         }];
         let run = |keep| {
-            reconstruct_goals(&mut counter(&[0], 30, 7, 2), &goal, keep)
+            let mut x = TrackDrop {
+                inner: counter(&[0], 30, 7, 2),
+                dropped: 0,
+            };
+            let res = reconstruct_goals(&mut x, &goal, keep)
                 .unwrap()
                 .pop()
-                .unwrap()
+                .unwrap();
+            (res, x.dropped)
         };
-        let whole = run(Keep::Paths(1000)).unwrap();
+        let (whole, dropped) = run(Keep::Paths(1000));
+        let whole = whole.unwrap();
+        assert_eq!(dropped, 0);
         let last = Some(Last {
             state: vec![7],
             depth: 4,
@@ -2291,12 +2339,14 @@ mod tests {
         });
         assert_eq!((whole.code, &whole.last), (Some(1), &last));
         assert_eq!(whole.path.as_ref().map(Path::len), Some(5));
-        // under the same limit Settle keeps the path
-        assert_eq!(run(Keep::Settle(1000)), Ok(whole.clone()));
-        // past a limit Paths misses the goal, while Settle and Frontier still reach it
-        assert_eq!(run(Keep::Paths(4)), Err(Missed::Limit(4)));
+        // under the same limit Settle keeps the path and never drops history
+        assert_eq!(run(Keep::Settle(1000)), (Ok(whole.clone()), 0));
+        // past a limit Paths misses the goal, while Settle and Frontier drop paths and reach it
+        assert_eq!(run(Keep::Paths(4)), (Err(Missed::Limit(4)), 0));
         for keep in [Keep::Settle(4), Keep::Frontier] {
-            let r = run(keep).unwrap();
+            let (r, dropped) = run(keep);
+            let r = r.unwrap();
+            assert_eq!(dropped, 1, "{keep:?}");
             assert_eq!(
                 (r.code, r.last, r.path),
                 (Some(1), last.clone(), None),
