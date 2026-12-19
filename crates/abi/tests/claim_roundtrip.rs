@@ -692,3 +692,133 @@ fn rejects_incomplete_walks_empty_continuations_and_witnesses_after_a_fatal_erro
         ClaimError::Counts
     ));
 }
+
+#[test]
+fn rejects_contradictory_counts_empty_pause_wrong_deadlock_mode_and_init_order() {
+    // Diameter past level 1 requires at least diameter - 1 generated successors
+    let bad_diameter = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":5,"distinct":5,"diameter":5,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(Bfs, json!({"kind":"success","counts":bad_diameter})),
+        ClaimError::Counts
+    ));
+
+    // Pause requires a non-empty frontier at the level boundary
+    let empty_pause = json!({"provenance":"level_start","progress":{
+        "generated":2,"initial":2,"distinct":2,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"pause","dir":"checkpoints/run","sequence":4,"counts":empty_pause})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Initial Kept/Atom proves distinct >= 1, and initial.ordinal < totals.initial
+    let zero_distinct_init = json!({"provenance":"exact","totals":{
+        "generated":1,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    for failure in [
+        json!({"phase":"initial","initial":init_at_0,
+            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}),
+        json!({"phase":"initial","initial":init_at_0,
+            "failure":{"check":"atom","which":which(),"fault":fault()}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":zero_distinct_init,"failure":failure})
+            ),
+            ClaimError::Counts
+        ));
+    }
+    let one_init = json!({"provenance":"exact","totals":{
+        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":one_init,"failure":{
+                "phase":"initial","initial":initial(),
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+            }})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Successor proves generated > initial, and Kept proves distinct >= 2
+    let no_succ = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":2,"distinct":2,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":no_succ,"failure":successor()})
+        ),
+        ClaimError::Counts
+    ));
+    let one_distinct_succ = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":one_distinct_succ,"failure":{
+                "phase":"successor","path":{"initial":init_at_0,"steps":[]},
+                "successor":{"occurrence":occurrence(),"state":[17,19]},
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+            }})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Post-error deadlock reporting applies only to Bfs and Continue
+    let mut reported_next = next();
+    reported_next["deadlock"] = json!("reported");
+    for mode in [Dfid, Simulate, Generate] {
+        let outcome = if mode == Dfid {
+            ordered(reported_next.clone())
+        } else {
+            simulation(json!({"kind":"failure","failure":reported_next}))
+        };
+        assert!(matches!(reject(mode, outcome), ClaimError::WrongMode));
+    }
+
+    // Truncated future-version envelope reports Truncated, not Malformed
+    assert!(matches!(
+        ExitClaim::decode(br#"{"version":2,"future":[1,2"#, Bfs),
+        Err(ClaimError::Truncated)
+    ));
+
+    // Continuation init witnesses must have non-decreasing Initial ordinals and Init > last Initial
+    let init_at = |ord: u64| {
+        json!({
+            "phase":"initial",
+            "initial":{"ordinal":ord,"state":[10,11]},
+            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
+        })
+    };
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":1,"failure":init_at(5)},
+                {"ordinal":2,"failure":init_at(2)}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
+                {"ordinal":1,"failure":init_at(5)},
+                {"ordinal":2,"failure":{"phase":"init","ordinal":5,"fault":fault()}}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+}

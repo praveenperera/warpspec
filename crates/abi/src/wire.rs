@@ -1565,11 +1565,19 @@ pub mod claim {
         }
     }
 
-    fn peek_other_version(bytes: &[u8]) -> Option<u64> {
-        serde_json::from_slice::<VersionPeek>(bytes)
-            .ok()?
-            .0
-            .filter(|&v| v != VERSION)
+    enum PeekVersion {
+        Other(u64),
+        Truncated,
+        None,
+    }
+
+    fn peek_other_version(bytes: &[u8]) -> PeekVersion {
+        match serde_json::from_slice::<VersionPeek>(bytes) {
+            Ok(VersionPeek(Some(v))) if v != VERSION => PeekVersion::Other(v),
+            Ok(_) => PeekVersion::None,
+            Err(e) if e.is_eof() => PeekVersion::Truncated,
+            Err(_) => PeekVersion::None,
+        }
     }
 
     /// A claim bound to one search mode, with no mutable access to the evidence
@@ -1616,12 +1624,11 @@ pub mod claim {
             let record: Named<Record> = match serde_json::from_slice(bytes) {
                 Ok(record) => record,
                 Err(e) if e.is_eof() => return Err(ClaimError::Truncated),
-                Err(e) => {
-                    if let Some(version) = peek_other_version(bytes) {
-                        return Err(ClaimError::Version(version));
-                    }
-                    return Err(ClaimError::Malformed(e));
-                }
+                Err(e) => match peek_other_version(bytes) {
+                    PeekVersion::Other(version) => return Err(ClaimError::Version(version)),
+                    PeekVersion::Truncated => return Err(ClaimError::Truncated),
+                    PeekVersion::None => return Err(ClaimError::Malformed(e)),
+                },
             };
             let claim = Self::try_from(record)?;
             if claim.mode() != expected {
@@ -2084,6 +2091,7 @@ pub mod claim {
                 || (c.distinct == 0 && c.generated > c.initial)
                 || c.diameter == 0
                 || c.diameter > crate::finalization::reporting_diameter(c.distinct)
+                || c.diameter - 1 > c.generated - c.initial
             {
                 return Err(ClaimError::Counts);
             }
@@ -2096,17 +2104,45 @@ pub mod claim {
                 (Self::Exact { .. } | Self::LevelStart { .. }, OrderedFailure::Init { .. }) => {
                     Ok(())
                 }
-                (Self::Exact { totals }, OrderedFailure::Initial { .. }) => {
-                    if totals.initial == 0 {
+                (Self::Exact { totals }, OrderedFailure::Initial { initial, failure }) => {
+                    if totals.initial == 0 || initial.ordinal >= totals.initial {
+                        return Err(ClaimError::Counts);
+                    }
+                    let proves_seen = match failure {
+                        InitialCheck::Atom { .. } => true,
+                        InitialCheck::Invariant { fate, .. }
+                        | InitialCheck::Property { fate, .. } => *fate == Fate::Kept,
+                        InitialCheck::Constraint { .. } | InitialCheck::View { .. } => false,
+                    };
+                    if proves_seen && totals.distinct == 0 {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
                 }
                 (Self::LevelStart { .. }, OrderedFailure::Initial { .. }) => Ok(()),
-                (
+                (Self::Exact { totals }, OrderedFailure::Successor { failure, .. }) => {
+                    if totals.initial == 0
+                        || totals.distinct == 0
+                        || totals.generated <= totals.initial
+                    {
+                        return Err(ClaimError::Counts);
+                    }
+                    let proves_new_distinct = match failure {
+                        SuccessorCheck::Invariant { fate, .. }
+                        | SuccessorCheck::ActionProperty { fate, .. } => *fate == Fate::Kept,
+                        SuccessorCheck::Constraint { .. }
+                        | SuccessorCheck::ActionConstraint { .. }
+                        | SuccessorCheck::View { .. } => false,
+                    };
+                    if proves_new_distinct && totals.distinct < 2 {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (Self::LevelStart { progress: c }, OrderedFailure::Successor { .. })
+                | (
                     Self::Exact { totals: c } | Self::LevelStart { progress: c },
                     OrderedFailure::Next { .. }
-                    | OrderedFailure::Successor { .. }
                     | OrderedFailure::Deadlock { .. }
                     | OrderedFailure::TemporalNext { .. },
                 ) => {
@@ -2203,9 +2239,9 @@ pub mod claim {
                     counts: Counts::Exact { totals },
                 } if totals.queue == 0 => Ok(()),
                 Self::Pause {
-                    counts: Counts::LevelStart { .. },
+                    counts: Counts::LevelStart { progress },
                     ..
-                } => Ok(()),
+                } if progress.queue >= 1 => Ok(()),
                 Self::Success { .. }
                 | Self::Pause { .. }
                 | Self::Stop {
@@ -2266,6 +2302,28 @@ pub mod claim {
                 Self::Continuation { counts, witnesses } => {
                     let (last, earlier) = witnesses.split_last().ok_or(ClaimError::Continuation)?;
                     let mut seen_post_init = false;
+                    let mut last_init_ordinal: Option<u64> = None;
+                    let check_init_order =
+                        |failure: &OrderedFailure, last_ord: &mut Option<u64>| match failure {
+                            OrderedFailure::Initial { initial, .. } => {
+                                if last_ord.is_some_and(|prev| initial.ordinal < prev) {
+                                    return Err(ClaimError::Continuation);
+                                }
+                                *last_ord = Some(initial.ordinal);
+                                Ok(())
+                            }
+                            OrderedFailure::Init { ordinal, .. } => {
+                                if last_ord.is_some_and(|prev| *ordinal <= prev) {
+                                    return Err(ClaimError::Continuation);
+                                }
+                                *last_ord = Some(*ordinal);
+                                Ok(())
+                            }
+                            OrderedFailure::Next { .. }
+                            | OrderedFailure::Successor { .. }
+                            | OrderedFailure::Deadlock { .. }
+                            | OrderedFailure::TemporalNext { .. } => Ok(()),
+                        };
                     for (w, next) in earlier.iter().zip(&witnesses[1..]) {
                         if seen_post_init && w.failure.is_init_phase() {
                             return Err(ClaimError::Continuation);
@@ -2273,6 +2331,7 @@ pub mod claim {
                         if !w.failure.is_init_phase() {
                             seen_post_init = true;
                         }
+                        check_init_order(&w.failure, &mut last_init_ordinal)?;
                         counts.admit_failure(&w.failure)?;
                         if w.ordinal >= next.ordinal
                             || evidence.failure(mode, &w.failure)? == SearchContinuation::Ending
@@ -2283,6 +2342,7 @@ pub mod claim {
                     if seen_post_init && last.failure.is_init_phase() {
                         return Err(ClaimError::Continuation);
                     }
+                    check_init_order(&last.failure, &mut last_init_ordinal)?;
                     counts.admit_failure(&last.failure)?;
                     let tail = evidence.failure(mode, &last.failure)?;
                     if tail == SearchContinuation::Continuing {
@@ -2403,8 +2463,13 @@ pub mod claim {
                     path,
                     occurrence,
                     fault,
-                    ..
+                    deadlock,
                 } => {
+                    if *deadlock == DeadlockAfterError::Reported
+                        && !matches!(mode, CheckMode::Bfs | CheckMode::Continue)
+                    {
+                        return Err(ClaimError::WrongMode);
+                    }
                     self.path(path)?;
                     occurrence.admit()?;
                     fault.admit()?;
