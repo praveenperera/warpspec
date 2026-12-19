@@ -2308,9 +2308,24 @@ Next == x = 0 /\ F[{1}] /\ x' = 1
             if code == Some(0) {
                 assert_eq!(counts(&v), expected_counts, "{case}: {v}");
             } else {
+                assert_eq!(
+                    code,
+                    Some(1),
+                    "{case}: expected exit 1 clean refusal, got {code:?}: {v}"
+                );
+                assert_eq!(
+                    v["result"], "stopped",
+                    "{case}: expected stopped report, got {v}"
+                );
+                assert!(v.get("totals").is_none(), "{case}: unexpected totals: {v}");
+                assert!(v.get("trace").is_none(), "{case}: unexpected trace: {v}");
                 assert!(
-                    matches!(v["result"].as_str(), Some("stopped" | "error")),
-                    "{case}: expected clean refusal or exact TLC counts, got {code:?}: {v}"
+                    v.get("violation").is_none(),
+                    "{case}: unexpected violation: {v}"
+                );
+                assert!(
+                    v.get("prints").is_none() || v["prints"] == serde_json::json!([]),
+                    "{case}: unexpected search prints: {v}"
                 );
             }
         }
