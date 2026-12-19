@@ -492,10 +492,15 @@ impl<'a> Spec<'a> {
         Err(self.raise(cause, label, expr))
     }
 
-    /// The outcome of a static operator: its value, TLC's error raised here as `cause`, or the
-    /// whole check declined
-    fn op<T>(&mut self, r: Result<T, OpError>, cause: FaultCause, expr: Option<ExprId>) -> R<T> {
-        match r {
+    /// Only TLC faults become executable raises. Preserve a refusal or a resource stop
+    /// as a distinct reason to stop compilation, even in a conditional arm
+    fn op<T>(
+        &mut self,
+        r: Result<T, impl Into<OpError>>,
+        cause: FaultCause,
+        expr: Option<ExprId>,
+    ) -> R<T> {
+        match r.map_err(Into::into) {
             Ok(v) => Ok(v),
             Err(OpError::Tlc(f)) => self.fail(cause, f.to_string(), expr),
             Err(OpError::Decline(d)) => Err(decline(d, expr).into()),

@@ -21,7 +21,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Node, OpError, Reader, ops};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::value::Demand;
@@ -104,16 +104,12 @@ impl<'a> Spec<'a> {
     }
 
     /// `v` as a domain TLC can enumerate, its error for one it cannot
-    fn enumerable(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn enumerable(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match &v {
-            CoreVal::Static(c) => match members(c) {
-                Some(_) => Ok(v),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    format!("TLC encountered a non-enumerable quantifier bound\n{c}"),
-                    id,
-                ),
-            },
+            CoreVal::Static(c) => {
+                self.set_members(c, id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
@@ -140,40 +136,24 @@ impl<'a> Spec<'a> {
     /// The contexts of bounds over the static `sets`, in TLC's `ContextEnumerator` order (the
     /// first bound varies fastest), each the member of each set
     pub(super) fn contexts(&mut self, sets: &[CanonValue]) -> R<Vec<Vec<CanonValue>>> {
-        let mut dims = Vec::with_capacity(sets.len());
-        for s in sets {
-            let Some(m) = members(s) else {
-                return unsupported("a bound over a value that is no set");
-            };
-            dims.push(m);
-        }
-        let total = dims
+        let dims = sets
             .iter()
-            .try_fold(1usize, |acc, d| acc.checked_mul(d.len()));
-        match total {
-            Some(n) if n <= MAX_UNROLL => {}
-            Some(_) | None => return too_large("the contexts of a bound", total, None),
-        }
-        if dims.iter().any(Vec::is_empty) {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        let mut at = vec![0usize; dims.len()];
-        loop {
-            out.push(at.iter().zip(&dims).map(|(&i, d)| d[i].clone()).collect());
-            let mut k = 0;
-            loop {
-                let Some(i) = at.get_mut(k) else {
-                    return Ok(out);
-                };
-                *i += 1;
-                if *i < dims[k].len() {
-                    break;
-                }
-                *i = 0;
-                k += 1;
-            }
-        }
+            .map(|s| self.set_members(s, None))
+            .collect::<R<_>>()?;
+        let rows = ops::product_rows(dims, MAX_UNROLL, "the contexts of a bound");
+        Ok(self.op(rows, FaultCause::EvalError, None)?.collect())
+    }
+
+    pub(super) fn set_members<'v>(
+        &mut self,
+        set: &'v CanonValue,
+        id: Option<ExprId>,
+    ) -> R<&'v [CanonValue]> {
+        self.op(
+            ops::set_members(&Reader, set, "enumeration"),
+            FaultCause::EvalError,
+            id,
+        )
     }
 
     /// The frames one context of `binds` pushes, each tuple bound destructured now, TLC's
@@ -339,11 +319,11 @@ impl<'a> Spec<'a> {
         let v = self.value_by(e, env, st, Demand::Assignment)?;
         match self.enumerable(v, id)? {
             CoreVal::Static(c) => {
-                let ms = members(&c).unwrap_or_default();
+                let ms = self.set_members(&c, id)?;
                 if ms.len() > MAX_UNROLL {
                     return too_large("an assignment's members", Some(ms.len()), id);
                 }
-                Ok(Stream::Static(ms))
+                Ok(Stream::Static(ms.to_vec()))
             }
             v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
         }
@@ -458,7 +438,7 @@ impl<'a> Spec<'a> {
                 }
                 let all = ops::subset::<_, OpError>(self.tree, &c);
                 let all = self.op(all, FaultCause::EvalError, id)?;
-                Ok(Stream::Static(members(&all).unwrap_or_default()))
+                Ok(Stream::Static(self.set_members(&all, id)?.to_vec()))
             }
             CoreVal::Dynamic(..) => unsupported("the subsets of a set known only at run time"),
         }
@@ -1057,60 +1037,5 @@ impl<'a> Spec<'a> {
                 .bind(CoreExpr::Binary(CoreBinOp::SetUnion, acc, part), sort);
         }
         Ok(acc)
-    }
-
-    /// The environment of a function constructor's body applied to `args`: its domains
-    /// evaluated, then the arguments in `aenv`, each checked in its domain
-    pub(super) fn lambda_frames(
-        &mut self,
-        binds: &'a [Bind],
-        fenv: &Env<'a>,
-        args: &'a [Expr],
-        aenv: &Env<'a>,
-        st: &St,
-        id: Option<ExprId>,
-    ) -> R<Env<'a>> {
-        let doms = self.bind_sets(binds, fenv, st, id)?;
-        let mut keys = Vec::with_capacity(args.len());
-        for a in args {
-            keys.push(self.value(a, aenv, st)?);
-        }
-        let comps = if binds.len() == 1 {
-            match <[CoreVal; 1]>::try_from(keys) {
-                Ok([k]) => vec![k],
-                Err(ks) => vec![self.make_seq(ks, id)?],
-            }
-        } else if keys.len() == binds.len() {
-            keys
-        } else {
-            match keys.as_slice() {
-                [CoreVal::Static(t)] => match super::tuple_parts(t) {
-                    Some(xs) if xs.len() == binds.len() => {
-                        xs.into_iter().map(CoreVal::Static).collect()
-                    }
-                    Some(_) | None => {
-                        return self.fail(
-                            FaultCause::EvalError,
-                            "Attempted to apply a function to an argument not in its domain".into(),
-                            id,
-                        );
-                    }
-                },
-                _ => return unsupported("a function of several bounds applied to one value"),
-            }
-        };
-        let mut ok = self.bool(true);
-        for (c, d) in comps.iter().zip(&doms) {
-            let m = self.contains(c.clone(), d.clone(), id)?;
-            ok = self.connect(true, ok, m);
-        }
-        self.check(
-            ok,
-            FaultCause::EvalError,
-            "Attempted to apply a function to an argument not in its domain".into(),
-            id,
-        )?;
-        let frames = comps.into_iter().map(|c| vec![Bound::Val(c)]).collect();
-        Ok(push_frames(fenv, frames))
     }
 }

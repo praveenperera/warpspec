@@ -40,15 +40,16 @@ impl<'a> Spec<'a> {
         if let B::Nat | B::IntSet | B::Real | B::Strings | B::Seq = b {
             return unsupported("an infinite set as a value");
         }
-        let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            vals.push(self.value(a, env, st)?);
-        }
+        // higher-order Java calls require an operand proof, not eager value arguments
         let Some(arity) = arity(b) else {
             return unsupported(format!("the operator {b:?}"));
         };
-        if vals.len() != arity {
-            return unsupported(format!("{b:?} applied to {} arguments", vals.len()));
+        if args.len() != arity {
+            return unsupported(format!("{b:?} applied to {} arguments", args.len()));
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.value(a, env, st)?);
         }
         let arg = |i: usize| vals[i].clone();
         match b {
@@ -101,7 +102,8 @@ impl<'a> Spec<'a> {
                     }
                     let r = ops::subset::<_, OpError>(self.tree, &s);
                     let r = self.op(r, FaultCause::EvalError, id)?;
-                    self.set_budget(members(&r).map_or(0, |m| m.len()))?;
+                    let size = self.set_members(&r, id)?.len();
+                    self.set_budget(size)?;
                     Ok(CoreVal::Static(r))
                 }
                 CoreVal::Dynamic(..) => unsupported("the subsets of a set known only at run time"),
@@ -117,7 +119,7 @@ impl<'a> Spec<'a> {
             B::Cardinality => match arg(0) {
                 CoreVal::Static(s) => {
                     let n = ops::cardinality(self.tree, &s);
-                    let n = self.op(n.map_err(OpError::Tlc), FaultCause::ModuleError, id)?;
+                    let n = self.op(n, FaultCause::ModuleError, id)?;
                     let Ok(n) = i32::try_from(n) else {
                         return unsupported("a cardinality past 32 bits");
                     };
@@ -137,7 +139,7 @@ impl<'a> Spec<'a> {
             },
             B::Len => match arg(0) {
                 CoreVal::Static(s) => {
-                    let n = ops::len(self.tree, &s).map_err(OpError::Tlc);
+                    let n = ops::len(self.tree, &s);
                     let n = self.op(n, FaultCause::ModuleError, id)?;
                     let Ok(n) = i32::try_from(n) else {
                         return unsupported("a length past 32 bits");
@@ -407,7 +409,8 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Or => return unsupported("a set operation of another operator"),
             };
             let r = self.op(r, FaultCause::EvalError, id)?;
-            self.set_budget(members(&r).map_or(0, |m| m.len()))?;
+            let size = self.set_members(&r, id)?.len();
+            self.set_budget(size)?;
             return Ok(CoreVal::Static(r));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));

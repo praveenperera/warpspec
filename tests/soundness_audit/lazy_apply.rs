@@ -2331,3 +2331,38 @@ Next == x = 0 /\ F[{1}] /\ x' = 1
         }
     }
 }
+
+#[test]
+fn a_tuple_binder_requires_a_tuple_not_just_an_equal_function() {
+    let dir = tempfile::tempdir().unwrap();
+    for (member, tuple) in [(r"[i \in 1..2 |-> i]", false), ("<<1,2>>", true)] {
+        let source = format!(
+            r"---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == (\E <<a,b>> \in {{{member}}} : TRUE) /\ x' = (x+1)%3
+===="
+        );
+        let (spec, cfg) = write_spec(dir.path(), "M", &source, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+            let case = format!("{backend} {member}: {v}");
+            if tuple {
+                assert_eq!(code, Some(0), "{case}");
+                assert_eq!(counts(&v), (3, 4, 3), "{case}");
+                assert!(v["trace"].is_null(), "{case}");
+            } else if compiled_refusal(!matches!(backend, "jit" | "rustc"), code, &v, &case) {
+                assert_eq!(v["error"]["reason"], "unsupported", "{case}");
+                assert!(v["cpu_backend"].is_null(), "{case}");
+                assert_eq!(v["prints"], json!([]), "{case}");
+            } else {
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(counts(&v), (1, 1, 1), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{case}");
+                assert_eq!(v["trace"][0]["vars"], json!({"x":0}), "{case}");
+            }
+        }
+    }
+}

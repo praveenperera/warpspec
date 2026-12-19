@@ -19,7 +19,8 @@ use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
 };
-use warpspec_value::canon::{CanonValue, CheckError, OpError, ops};
+use warpspec_value::canon::ops::{self, FunctionParts};
+use warpspec_value::canon::{CanonValue, OpError};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::sets::push_frames;
@@ -43,6 +44,18 @@ pub(super) enum Demand {
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
+}
+
+/// A predicate may have already emitted a raise at its own site
+enum CallbackError {
+    Halt(Halt),
+    Op(OpError),
+}
+
+impl<T: Into<OpError>> From<T> for CallbackError {
+    fn from(error: T) -> Self {
+        Self::Op(error.into())
+    }
 }
 
 /// How an arm of a conditional ended: the statements it wrote and the value it yields, or the
@@ -855,11 +868,8 @@ impl<'a> Spec<'a> {
     /// TLC's `a = b`
     pub(super) fn eq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            return match self.tree.eq(x, y) {
-                Ok(r) => Ok(self.bool(r)),
-                Err(CheckError::Tlc(f)) => self.fail(FaultCause::EvalError, f.to_string(), id),
-                Err(CheckError::Decline(d)) => Err(Halt::Decline(decline(d, id))),
-            };
+            let equal = self.op(self.tree.eq(x, y), FaultCause::EvalError, id)?;
+            return Ok(self.bool(equal));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
         if !comparable(&sa, &sb, self.typed_models) {
@@ -970,17 +980,10 @@ impl<'a> Spec<'a> {
     /// `v` as an integer, TLC's error for a value of another kind
     pub(super) fn integer(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match &v {
-            CoreVal::Static(c) => match static_int(&v) {
-                Some(_) => Ok(v),
-                None => {
-                    let shown = c.to_string();
-                    self.fail(
-                        FaultCause::EvalError,
-                        format!("{shown} is not an integer"),
-                        id,
-                    )
-                }
-            },
+            CoreVal::Static(c) => {
+                self.op(ops::as_int(self.tree, c), FaultCause::EvalError, id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Int) => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
                 unsupported("an arithmetic operand whose shape varies across states")
@@ -1068,13 +1071,7 @@ impl<'a> Spec<'a> {
             return unsupported("an application of a value whose sort is no function");
         }
         let dom = self.domain(f.clone(), id)?;
-        let inside = self.contains(k.clone(), dom, id)?;
-        self.check(
-            inside,
-            FaultCause::EvalError,
-            "Attempted to apply a function to an argument not in its domain".into(),
-            id,
-        )?;
+        self.check_domain(k.clone(), dom, id)?;
         let sort = match (&fs, &k) {
             (Sort::Record(fields), CoreVal::Static(n)) => static_str(n)
                 .and_then(|s| fields.get(&s).cloned())
@@ -1115,7 +1112,9 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<(&'a Expr, Env<'a>)> {
         let id = Some(e.id());
-        match plan {
+        // the solver proves a single scalar bound. A saved domain is already
+        // evaluated; a constructor's bound still runs in its definition's frame
+        let (domain, key, body, outer) = match plan {
             Selection::Constructor {
                 scope,
                 bind,
@@ -1123,7 +1122,7 @@ impl<'a> Spec<'a> {
                 body,
                 ..
             } => {
-                let base = match scope {
+                let outer = match scope {
                     Some(slot) => {
                         let Some((_, frame)) = lookup(env, *slot) else {
                             return unsupported("a constructor outside its LET frame");
@@ -1132,30 +1131,26 @@ impl<'a> Spec<'a> {
                     }
                     None => env.clone(),
                 };
-                let inner = self.lambda_frames(
-                    std::slice::from_ref(*bind),
-                    &base,
-                    std::slice::from_ref(*key),
-                    env,
-                    st,
-                    id,
-                )?;
-                Ok((body, inner))
+                let domain = self.value(&bind.set, &outer, st)?;
+                (self.enumerable(domain, id)?, *key, *body, outer)
             }
             Selection::SavedDomain {
                 domain, key, body, ..
-            } => {
-                let key = self.value(key, env, st)?;
-                let ok = self.contains(key.clone(), CoreVal::Static(domain.clone()), id)?;
-                self.check(
-                    ok,
-                    FaultCause::EvalError,
-                    "Attempted to apply a function to an argument not in its domain".into(),
-                    id,
-                )?;
-                Ok((body, push(&None, vec![Bound::Val(key)])))
-            }
-        }
+            } => (CoreVal::Static(domain.clone()), *key, *body, None),
+        };
+        let key = self.value(key, env, st)?;
+        self.check_domain(key.clone(), domain, id)?;
+        Ok((body, push(&outer, vec![Bound::Val(key)])))
+    }
+
+    fn check_domain(&mut self, key: CoreVal, domain: CoreVal, id: Option<ExprId>) -> R<()> {
+        let inside = self.contains(key, domain, id)?;
+        self.check(
+            inside,
+            FaultCause::EvalError,
+            "Attempted to apply a function to an argument not in its domain".into(),
+            id,
+        )
     }
 
     /// SelectSeq returns its empty argument before checking the operator
@@ -1172,31 +1167,31 @@ impl<'a> Spec<'a> {
         let CoreVal::Static(v) = &value else {
             return unsupported("SelectSeq on a run-time sequence");
         };
-        let Some(xs) = super::tuple_parts(v) else {
-            return unsupported("SelectSeq without a known sequence");
-        };
-        if xs.is_empty() {
-            return Ok(value);
-        }
-        if operand == JavaOperator::Literal {
-            return unsupported("SelectSeq with a literal instead of an operator");
-        }
+        // the operand proof carries TLC's literal conversion. Resolve the lexical
+        // binding even if the method never invokes the predicate
         let (body, outer) = match self.callable(test, env)? {
             Callable::Global(id) => (&self.input.program.ops[id].body, None),
             Callable::Lambda(l, outer) => (&l.body, outer),
             Callable::Let(def, outer) => (&def.body, outer),
         };
-        let mut kept = Vec::new();
-        for x in xs {
+        let tree = self.tree;
+        let mut predicate = |x: &CanonValue| -> R<bool> {
+            if operand == JavaOperator::Literal {
+                return unsupported("SelectSeq with a literal instead of an operator");
+            }
             let inner = push(&outer, vec![Bound::Val(CoreVal::Static(x.clone()))]);
             let ok = self.unfold(|s| s.truth(body, &inner, st, "a sequence predicate"))?;
             match static_bool(&ok) {
-                Some(true) => kept.push(CoreVal::Static(x)),
-                Some(false) => {}
-                None => return unsupported("SelectSeq with a run-time predicate"),
+                Some(keep) => Ok(keep),
+                None => unsupported("SelectSeq with a run-time predicate"),
             }
+        };
+        let selected = ops::select_seq(tree, v, |x| predicate(x).map_err(CallbackError::Halt));
+        match selected {
+            Ok(v) => Ok(CoreVal::Static(v)),
+            Err(CallbackError::Halt(h)) => Err(h),
+            Err(CallbackError::Op(e)) => self.op(Err(e), FaultCause::ModuleError, id),
         }
-        self.make_seq(kept, id)
     }
 
     /// The argument `args` give a function: the one value, or the tuple of several
@@ -1250,49 +1245,35 @@ impl<'a> Spec<'a> {
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
+        let update = |s: &mut Self, at| {
+            let new = if rest.is_empty() {
+                let xenv = push(env, vec![Bound::Val(at)]);
+                s.value(x, &xenv, st)?
+            } else {
+                s.except_at(at, rest, x, env, st, id)?
+            };
+            s.except_one(f.clone(), k.clone(), new, id)
+        };
+        if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
+            let old = ops::except_value::<_, OpError>(self.tree, g, key);
+            return match self.op(old, FaultCause::EvalError, id)? {
+                Some(at) => update(self, CoreVal::Static(at)),
+                None => Ok(f),
+            };
+        }
         let has = self.has_key(&f, k, id)?;
-        let kept = f.clone();
         self.cond(
             has,
             |s| {
                 let at = s.apply(f.clone(), k.clone(), id)?;
-                let new = if rest.is_empty() {
-                    let xenv = push(env, vec![Bound::Val(at)]);
-                    s.value(x, &xenv, st)?
-                } else {
-                    s.except_at(at, rest, x, env, st, id)?
-                };
-                s.except_one(f.clone(), k.clone(), new, id)
+                update(s, at)
             },
-            |_| Ok(kept),
+            |_| Ok(f.clone()),
         )
     }
 
-    /// Whether `k` is in `DOMAIN f`, declined where TLC's answer for a key of another kind
-    /// depends on the form it holds the function in
+    /// Whether a dynamic EXCEPT reaches its update
     fn has_key(&mut self, f: &CoreVal, k: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        if let (CoreVal::Static(g), CoreVal::Static(key)) = (f, k) {
-            // the canonical EXCEPT owns which key kinds TLC answers by the function's form;
-            // probing it with the function's own value changes nothing
-            let probe = ops::except::<_, OpError>(self.tree, g, key, g);
-            self.op(probe, FaultCause::EvalError, id)?;
-            let dom = ops::domain::<_, OpError>(self.tree, g);
-            let dom = self.op(dom, FaultCause::EvalError, id)?;
-            return match ops::mem::<_, OpError>(self.tree, key, &dom) {
-                Ok(b) => Ok(self.bool(b)),
-                Err(OpError::Tlc(_) | OpError::Decline(_)) => {
-                    Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                        op: None,
-                        expr: id,
-                        why: "an EXCEPT key of another kind than the function's domain".into(),
-                    }))
-                }
-                Err(OpError::Stop(stop)) => Err(Halt::Decline(DeclineReason::ResourceLimit {
-                    expr: id,
-                    stop,
-                })),
-            };
-        }
         // a tuple or record fails on a key of another kind where a function with the same
         // graph compares it, and the sort does not say which form TLC holds
         let same_kind = match sorts::of(f) {
@@ -1382,35 +1363,52 @@ impl<'a> Spec<'a> {
             let s = self.string(n)?;
             named.push((s, v));
         }
-        if named.iter().all(|(_, v)| matches!(v, CoreVal::Static(_))) {
-            let mut graph = Vec::with_capacity(named.len());
-            for (n, v) in named {
-                if let CoreVal::Static(c) = v {
-                    graph.push((n, c));
-                }
-            }
+        self.make_function(named, id)
+    }
+
+    /// Keep evaluation in source order and normalize the keys only after the last result
+    fn make_function(
+        &mut self,
+        keyed: Vec<(CanonValue, CoreVal)>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let Some(graph) = keyed
+            .iter()
+            .map(|(key, value)| match value {
+                CoreVal::Static(v) => Some((key.clone(), v.clone())),
+                CoreVal::Dynamic(..) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        {
             return self
                 .op(self.tree.function(graph), FaultCause::EvalError, id)
                 .map(CoreVal::Static);
         }
-        let mut sorted: Vec<(String, CoreVal)> = Vec::with_capacity(named.len());
-        for (n, v) in named {
-            let Some(text) = static_str(&n) else {
-                return unsupported("a record field that is no string");
-            };
-            sorted.push((text, v));
+        match self.op(
+            FunctionParts::new(self.tree, keyed),
+            FaultCause::EvalError,
+            id,
+        )? {
+            FunctionParts::Sequence(xs) => self.make_seq(xs, id),
+            FunctionParts::Record(fs) => {
+                // the IR uses lexical field order, independent of TLC's name ranks
+                let mut fields: Vec<_> = fs
+                    .into_iter()
+                    .map(|(n, v)| (n.as_str().to_owned(), v))
+                    .collect();
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                let sort = Sort::Record(
+                    fields
+                        .iter()
+                        .map(|(n, v)| (n.clone(), sorts::of(v)))
+                        .collect(),
+                );
+                Ok(self.b.bind(CoreExpr::MakeRecord(fields), sort))
+            }
+            FunctionParts::Graph(_) => unsupported(
+                "a function constructor with run-time values over keys that are neither 1..n nor strings",
+            ),
         }
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
-            return unsupported("a record that names a field twice");
-        }
-        let sort = Sort::Record(
-            sorted
-                .iter()
-                .map(|(n, v)| (n.clone(), sorts::of(v)))
-                .collect(),
-        );
-        Ok(self.b.bind(CoreExpr::MakeRecord(sorted), sort))
     }
 
     // binders
@@ -1624,74 +1622,19 @@ impl<'a> Spec<'a> {
             let v = self.value(body, &benv, st)?;
             keyed.push((key, v));
         }
-        if keyed.iter().all(|(_, v)| matches!(v, CoreVal::Static(_))) {
-            let mut graph = Vec::with_capacity(keyed.len());
-            for (k, v) in keyed {
-                if let CoreVal::Static(c) = v {
-                    graph.push((k, c));
-                }
-            }
-            return self
-                .op(self.tree.function(graph), FaultCause::EvalError, id)
-                .map(CoreVal::Static);
-        }
-        let mut order = Vec::with_capacity(keyed.len());
-        for (k, v) in keyed {
-            order.push((k, v));
-        }
-        let mut failed = false;
-        order.sort_by(|a, b| match self.tree.cmp(&a.0, &b.0) {
-            Ok(o) => o,
-            Err(_) => {
-                failed = true;
-                std::cmp::Ordering::Equal
-            }
-        });
-        if failed {
-            return unsupported("a function constructor over keys TLC compares by receiver");
-        }
-        let ints: Option<Vec<i32>> = order
-            .iter()
-            .map(|(k, _)| static_int(&CoreVal::Static(k.clone())))
-            .collect();
-        if let Some(ints) = ints
-            && ints
-                .iter()
-                .enumerate()
-                .all(|(i, &k)| i32::try_from(i + 1) == Ok(k))
-        {
-            return self.make_seq(order.into_iter().map(|(_, v)| v).collect(), id);
-        }
-        let fields: Option<Vec<(String, CoreVal)>> = order
-            .iter()
-            .map(|(k, v)| static_str(k).map(|s| (s, v.clone())))
-            .collect();
-        if let Some(mut fields) = fields {
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
-            let sort = Sort::Record(
-                fields
-                    .iter()
-                    .map(|(n, v)| (n.clone(), sorts::of(v)))
-                    .collect(),
-            );
-            return Ok(self.b.bind(CoreExpr::MakeRecord(fields), sort));
-        }
-        unsupported(
-            "a function constructor with run-time values over keys that are neither 1..n nor \
-             strings",
-        )
+        self.make_function(keyed, id)
     }
 
     /// A set of functions, records or tuples, its parts evaluated once in order and listed
     fn static_set(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CanonValue> {
         let id = Some(e.id());
         let mut keys: Vec<CanonValue> = Vec::new();
-        let mut choices: Vec<Vec<CanonValue>> = Vec::new();
+        let mut choices = Vec::new();
         let what = if let ExprKind::FuncSet(d, r) = &e.kind {
             let dom = self.listed(d, env, st, id)?;
             let rng = self.listed(r, env, st, id)?;
-            choices = vec![rng; dom.len()];
-            keys = dom;
+            keys = self.set_members(&dom, id)?.to_vec();
+            choices = vec![rng; keys.len()];
             "a set of functions"
         } else if let ExprKind::RecordSet(fs) = &e.kind {
             for (n, x) in fs {
@@ -1711,57 +1654,28 @@ impl<'a> Spec<'a> {
         } else {
             return unsupported("a set of functions of another form");
         };
-        let total = choices
+        let factors = choices
             .iter()
-            .try_fold(1usize, |acc, c| acc.checked_mul(c.len()));
-        let Some(total) = total.filter(|n| *n <= super::MAX_UNROLL) else {
-            return super::too_large(what, total, id);
-        };
-        self.set_budget(total)?;
-        let mut out = Vec::with_capacity(total);
-        if total > 0 {
-            let mut at = vec![0usize; choices.len()];
-            loop {
-                let graph: Vec<(CanonValue, CanonValue)> = keys
-                    .iter()
-                    .zip(&choices)
-                    .zip(&at)
-                    .map(|((k, c), &i)| (k.clone(), c[i].clone()))
-                    .collect();
-                out.push(self.op(self.tree.function(graph), FaultCause::EvalError, id)?);
-                let mut k = 0;
-                loop {
-                    let Some(i) = at.get_mut(k) else {
-                        return self.op(self.tree.set(out), FaultCause::EvalError, id);
-                    };
-                    *i += 1;
-                    if *i < choices[k].len() {
-                        break;
-                    }
-                    *i = 0;
-                    k += 1;
-                }
-            }
+            .map(|set| self.set_members(set, id))
+            .collect::<R<_>>()?;
+        let rows = ops::product_rows(factors, super::MAX_UNROLL, what);
+        let rows = self.op(rows, FaultCause::EvalError, id)?;
+        self.set_budget(rows.len())?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let graph = keys.iter().cloned().zip(row).collect();
+            out.push(self.op(self.tree.function(graph), FaultCause::EvalError, id)?);
         }
         self.op(self.tree.set(out), FaultCause::EvalError, id)
     }
 
-    /// The members of the set `x` evaluates to, TLC's error for a value that is no set
-    fn listed(
-        &mut self,
-        x: &'a Expr,
-        env: &Env<'a>,
-        st: &St,
-        id: Option<ExprId>,
-    ) -> R<Vec<CanonValue>> {
+    /// Evaluate each factor once and reject a non-set before entering the next
+    fn listed(&mut self, x: &'a Expr, env: &Env<'a>, st: &St, id: Option<ExprId>) -> R<CanonValue> {
         match self.value(x, env, st)? {
-            CoreVal::Static(c) => match members(&c) {
-                Some(m) => Ok(m),
-                None => {
-                    let shown = c.to_string();
-                    self.fail(FaultCause::EvalError, format!("{shown} is not a set"), id)
-                }
-            },
+            CoreVal::Static(c) => {
+                self.set_members(&c, id)?;
+                Ok(c)
+            }
             CoreVal::Dynamic(..) => {
                 unsupported("a set of functions over a set known only at run time")
             }
