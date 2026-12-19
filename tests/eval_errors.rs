@@ -521,19 +521,18 @@ Next ==
 
         // force each compiler so the interpreter cannot mask a failure
         for backend in ["jit", "rustc"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .args([
-                    "check",
-                    spec_path.to_str().expect("spec path"),
-                    cfg_path.to_str().expect("cfg path"),
-                    "--cpu",
-                    "--cpu-backend",
-                    backend,
-                    "--json",
-                ])
-                .env("WARPSPEC_TIER0", "off")
-                .output()
-                .expect("run warpspec");
+            let out = harness::warpspec(&[
+                "check",
+                spec_path.to_str().expect("spec path"),
+                cfg_path.to_str().expect("cfg path"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .env("WARPSPEC_TIER0", "off")
+            .output()
+            .expect("run warpspec");
             assert_eq!(
                 out.status.code(),
                 Some(0),
@@ -571,14 +570,23 @@ Inv == y = 0 \/ y = -x
     .expect("write spec");
     std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
     for (backend, tier0) in [("jit", "off"), ("rustc", "off"), ("auto", "on")] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        cmd.args([
-            "check",
-            ok_spec.to_str().expect("spec"),
-            ok_cfg.to_str().expect("cfg"),
-            "--cpu",
-            "--json",
-        ]);
+        let mut cmd = if tier0 == "on" {
+            harness::tier0(&[
+                "check",
+                ok_spec.to_str().expect("spec"),
+                ok_cfg.to_str().expect("cfg"),
+                "--cpu",
+                "--json",
+            ])
+        } else {
+            harness::warpspec(&[
+                "check",
+                ok_spec.to_str().expect("spec"),
+                ok_cfg.to_str().expect("cfg"),
+                "--cpu",
+                "--json",
+            ])
+        };
         if backend != "auto" {
             cmd.args(["--cpu-backend", backend]);
         }
@@ -609,19 +617,18 @@ Next == x' = x % (-1)
     .expect("write spec");
     std::fs::write(&mod_err_cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
     for backend in ["jit", "rustc"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                mod_err_spec.to_str().expect("spec"),
-                mod_err_cfg.to_str().expect("cfg"),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ])
-            .env("WARPSPEC_TIER0", "off")
-            .output()
-            .expect("run warpspec");
+        let out = harness::warpspec(&[
+            "check",
+            mod_err_spec.to_str().expect("spec"),
+            mod_err_cfg.to_str().expect("cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .env("WARPSPEC_TIER0", "off")
+        .output()
+        .expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");

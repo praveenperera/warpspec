@@ -860,10 +860,11 @@ fn symmetry_lir_uses_values_not_handle_order() {
     }
     let spec = "specs/regress/SymQueueGrow.tla";
     let cfg = "specs/regress/SymQueueGrow.cfg";
+    let root = crate::harness::repo();
     let fixture = pipeline::Fixture::load(
         "SymQueueGrow",
-        &std::fs::read_to_string(spec).unwrap(),
-        &std::fs::read_to_string(cfg).unwrap(),
+        &std::fs::read_to_string(root.join(spec)).unwrap(),
+        &std::fs::read_to_string(root.join(cfg)).unwrap(),
     )
     .unwrap();
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));

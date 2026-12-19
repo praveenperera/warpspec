@@ -788,6 +788,9 @@ mod interrupted {
                 cmd.arg("check");
             }
             cmd.arg(&spec)
+                .env_remove("WARPSPEC_CACHE_DIR")
+                .env_remove("WARPSPEC_CACHE_MAX")
+                .env_remove("WARPSPEC_CODE_CACHE_MAX")
                 .env_remove("WARPSPEC_CPU_BACKEND")
                 .env_remove("WARPSPEC_TIER0")
                 .env_remove("WARPSPEC_TIER0_MAX_STATES")
@@ -853,10 +856,12 @@ mod interrupted {
                 let snapshot = ready.snapshot().unwrap();
                 let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
                 let input = snapshot.compiler_input(request).unwrap();
-                assert!(matches!(
-                    pipeline::compile(&input, Default::default()),
-                    Err(LowerError::Declined(_))
-                ));
+                let err = pipeline::compile(&input, Default::default())
+                    .expect_err("SymView with symmetry declines compilation");
+                assert!(
+                    matches!(err, LowerError::Declined(_)),
+                    "expected compiler decline, got {err:?}"
+                );
                 assert_eq!(ready.startup_prints(), [vec![r#""startup""#]]);
                 Ok(())
             },

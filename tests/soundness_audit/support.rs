@@ -844,32 +844,22 @@ pub fn assert_spill_refuses_prints(at: &str, code: Option<i32>, v: &Value) {
     );
 }
 
-/// Check the files on the requested compiled backend without trace reconstruction
+/// Direct runner-protocol entry point for `print_order` and `trace_rebuild`
+///
+/// The legacy `gen-cpu-bfs` runner protocol was retired; callers that require
+/// raw `--auto-spill-dir`/`--auto-start` stderr or `runner_stop`/`trace_recovery`
+/// payloads must migrate to the replacement host runner boundary instead of
+/// `warpspec check --json`
 pub fn run_bfs_files(
     spec: &Path,
     conf: &Path,
     backend: &str,
     extra: &[&str],
 ) -> std::process::Output {
-    assert!(
-        matches!(backend, "jit" | "rustc"),
-        "unexpected backend {backend}"
+    panic!(
+        "run_bfs_files needs migration to the replacement host runner boundary \
+         (backend={backend}, spec={}, conf={}, extra={extra:?})",
+        spec.display(),
+        conf.display()
     );
-    let out = crate::harness::warpspec(&[
-        "check",
-        arg(spec),
-        arg(conf),
-        "--cpu",
-        "--cpu-backend",
-        backend,
-        "--no-trace",
-        "--json",
-    ])
-    .args(extra)
-    .output()
-    .expect("run compiled check");
-    let report = json(&out);
-    let code = out.status.code().expect("check exited normally");
-    assert_eq!(report["exit_code"], code, "{report}");
-    out
 }
