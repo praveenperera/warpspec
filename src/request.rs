@@ -1,7 +1,6 @@
 //! Resolve CLI and environment choices before loading a specification
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use serde_json::json;
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
@@ -60,7 +59,7 @@ fn has_json_flag(args: &[OsString]) -> bool {
         .any(|a| *a == "--json")
 }
 
-fn usage_message(err: &clap::Error) -> String {
+fn pcal_usage_message(err: &clap::Error) -> String {
     let rendered = err.render().to_string();
     rendered
         .lines()
@@ -70,24 +69,10 @@ fn usage_message(err: &clap::Error) -> String {
         .to_owned()
 }
 
-fn usage_error_json(message: &str) -> String {
-    json!({
-        "result": "stopped",
-        "exit_code": StopKind::Usage.exit_code(),
-        "error": {
-            "kind": StopKind::Usage.as_wire(),
-            "reason": "usage",
-            "message": message,
-        },
-        "prints": [],
-    })
-    .to_string()
-}
-
 pub(crate) fn show_usage_error(err: &UsageError) -> ExitCode {
     eprintln!("error: {}", err.message);
     if err.json {
-        println!("{}", usage_error_json(&err.message));
+        crate::report::usage(&err.message);
     }
     ExitCode::from(StopKind::Usage.exit_code())
 }
@@ -104,11 +89,10 @@ pub(crate) fn parse() -> Result<Cmd, ExitCode> {
                 return Err(ExitCode::SUCCESS);
             }
             if json {
-                let msg = usage_message(&e);
                 if is_pcal {
-                    println!("{}", pcal::usage_error_json(&msg));
+                    println!("{}", pcal::usage_error_json(&pcal_usage_message(&e)));
                 } else {
-                    println!("{}", usage_error_json(&msg));
+                    crate::report::usage(&e.render().to_string());
                 }
             }
             Err(ExitCode::from(StopKind::Usage.exit_code()))

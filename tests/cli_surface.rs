@@ -111,7 +111,7 @@ fn unsupported_requests_stop_without_search_results() {
         assert_eq!(r["error"]["reason"], "unsupported", "{flags:?}: {r}");
         assert_eq!(r["prints"], json!([]));
         for key in ["stats", "trace", "violation", "cpu_backend", "simulation"] {
-            assert!(r.get(key).is_none(), "{flags:?}: {r}");
+            assert_eq!(r.get(key), Some(&Value::Null), "{flags:?}: {r}");
         }
     }
     assert!(!dir.path().join("x.dot").exists());
@@ -166,7 +166,7 @@ fn usage_errors_exit_1_and_report_json_when_requested() {
         let r = run(check(&dir).args(args), 1);
         assert_eq!(r["result"], "stopped", "{args:?}: {r}");
         assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
-        assert_eq!(r["error"]["reason"], "usage", "{args:?}: {r}");
+        assert!(r["error"].get("reason").is_none(), "{args:?}: {r}");
         assert_eq!(r["prints"], json!([]));
     }
     let text_out = check_text(&dir).args(["--cpu", "--gpu"]).output().unwrap();
@@ -234,14 +234,15 @@ fn only_auto_can_fall_back_from_compiled_execution() {
     for flags in [&["--slots", "2^6"][..], &["--threads", "2"]] {
         let r = run(check(&dir).args(flags), 0);
         assert_eq!(r["cpu_backend"], "interp");
-        assert!(r["decline"].is_string());
+        assert_eq!(r["backend"], "cpu");
+        assert!(r.get("decline").is_none());
         assert_eq!(r["stats"]["generated"], 4);
         assert_eq!(r["stats"]["distinct"], 3);
         for cpu in ["jit", "rustc"] {
             let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 1);
             assert_eq!(r["result"], "stopped");
             assert_eq!(r["error"]["reason"], "unsupported");
-            assert!(r.get("stats").is_none());
+            assert_eq!(r.get("stats"), Some(&Value::Null));
         }
     }
 }
@@ -259,7 +260,7 @@ fn check_options_reach_the_search_and_report() {
     assert_eq!(r["trace"].as_array().unwrap().len(), 3);
     let r = run(check(&dir).args(["Inv.cfg", "--no-trace"]), 12);
     assert_eq!(r["violation"]["property"], "Inv");
-    assert!(r.get("trace").is_none());
+    assert_eq!(r.get("trace"), Some(&Value::Null));
 
     // --no-deadlock suppresses exit 11 on a deadlocking spec
     fs::write(
@@ -427,7 +428,7 @@ fn environment_policies_cannot_be_silently_ignored() {
             r["error"]["message"].as_str().unwrap().contains(key),
             "{key}={value}: {r}"
         );
-        assert!(r.get("stats").is_none());
+        assert_eq!(r.get("stats"), Some(&Value::Null));
     }
     // whitespace-only values are treated as unset
     for key in [
