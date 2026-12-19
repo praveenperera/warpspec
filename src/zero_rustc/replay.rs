@@ -91,13 +91,18 @@ impl Sink for Pruned {
     }
 }
 
+pub enum Outcome {
+    Resolved(CompiledOutcome),
+    EncodingOverflow(&'static str),
+}
+
 impl Found {
     pub fn outcome(
         &self,
         m: &VerifiedModule,
         layout: &Layout,
         tree: &Tree,
-    ) -> Result<CompiledOutcome, Stop> {
+    ) -> Result<Outcome, Stop> {
         let mismatch = || error("invalid compiled failure path");
         let mut path = Self::decode(&self.path, layout, tree)?;
         if let End::Pruned(expected) = self.end {
@@ -129,28 +134,34 @@ impl Found {
             path.push(state);
         }
         Ok(match self.end {
-            End::Passed => CompiledOutcome::Passed,
-            End::Deadlock => CompiledOutcome::SafetyViolation {
+            End::Passed => Outcome::Resolved(CompiledOutcome::Passed),
+            End::Deadlock => Outcome::Resolved(CompiledOutcome::SafetyViolation {
                 kind: CompiledSafetyKind::Deadlock,
                 path,
-            },
-            End::Fault => CompiledOutcome::RuntimeReplay {
+            }),
+            End::Fault => Outcome::Resolved(CompiledOutcome::RuntimeReplay {
                 kind: CompiledReplayKind::NextError,
                 path,
-            },
+            }),
             End::Invariant(code) | End::Pruned(code) => {
                 match InvFailure::decode(code, |i| m.meta.invariant_names.get(i).cloned())
                     .ok_or_else(mismatch)?
                 {
-                    InvFailure::Violated(name) => CompiledOutcome::SafetyViolation {
-                        kind: CompiledSafetyKind::Invariant { name },
-                        path,
-                    },
-                    InvFailure::EvalError(name) => CompiledOutcome::RuntimeReplay {
-                        kind: CompiledReplayKind::InvariantError { name },
-                        path,
-                    },
-                    InvFailure::Overflow(_) => return Err(error("invariant encoding overflow")),
+                    InvFailure::Violated(name) => {
+                        Outcome::Resolved(CompiledOutcome::SafetyViolation {
+                            kind: CompiledSafetyKind::Invariant { name },
+                            path,
+                        })
+                    }
+                    InvFailure::EvalError(name) => {
+                        Outcome::Resolved(CompiledOutcome::RuntimeReplay {
+                            kind: CompiledReplayKind::InvariantError { name },
+                            path,
+                        })
+                    }
+                    InvFailure::Overflow(_) => {
+                        Outcome::EncodingOverflow("invariant encoding overflow")
+                    }
                 }
             }
         })

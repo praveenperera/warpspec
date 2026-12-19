@@ -125,6 +125,12 @@ impl Decoder<'_, '_> {
                 Ok(Lay::Map(Map::Seq(xs)))
             }
             (Field::Record(fs), Rep::Record(rs)) => {
+                if fs.len() != rs.len() {
+                    return bug("record field count mismatch");
+                }
+                if rs.is_empty() {
+                    return Ok(Lay::Map(Map::Seq(Vec::new())));
+                }
                 let mut out = Vec::new();
                 for i in self.l.record_order(rs)? {
                     let (name, r) = &rs[i];
@@ -133,9 +139,7 @@ impl Decoder<'_, '_> {
                     };
                     out.push((name.clone(), self.field(field, r)?));
                 }
-                if out.is_empty() {
-                    Ok(Lay::Map(Map::Seq(Vec::new())))
-                } else if out.iter().all(|(name, _)| is_name(name)) {
+                if out.iter().all(|(name, _)| is_name(name)) {
                     Ok(Lay::Map(Map::Rec(out)))
                 } else {
                     Ok(Lay::Map(Map::Fun(

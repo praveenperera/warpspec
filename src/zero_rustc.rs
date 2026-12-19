@@ -1,5 +1,6 @@
 mod replay;
 pub mod search;
+pub use replay::Outcome;
 use search::{End, Event, Model};
 use std::fmt::Display;
 use std::{fs, process::Command};

@@ -363,3 +363,50 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         }
     }
 }
+
+#[test]
+fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("InvOverflow.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE InvOverflow ----\n\
+         EXTENDS Sequences\n\
+         VARIABLE q\n\
+         Init == q = <<1, 2>>\n\
+         Next == q' = q\n\
+         Inv == Len(Append(q, 3)) = 3\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "auto"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_eq!(r["cpu_backend"], "interp", "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 2, "{backend}: {r}");
+    }
+
+    for backend in ["jit", "rustc"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "stopped", "{backend}: {r}");
+    }
+}

@@ -311,8 +311,15 @@ fn execute(
     if policy.permits_fallback() && found.end == End::Fault {
         return fallback(ready, "fault requires interpreter evaluation".into());
     }
-    // after execution, a damaged or undecodable runner result must stop rather than retry
-    let outcome = found.outcome(model, layout, &input.startup.tree)?;
+    // after execution, only a verified encoding limit may fall back; damaged or undecodable
+    // runner output must stop rather than retry
+    let outcome = match found.outcome(model, layout, &input.startup.tree)? {
+        zero_rustc::Outcome::Resolved(outcome) => outcome,
+        zero_rustc::Outcome::EncodingOverflow(why) if policy.permits_fallback() => {
+            return fallback(ready, why.into());
+        }
+        zero_rustc::Outcome::EncodingOverflow(why) => return Err(Stop::Unsupported(why.into())),
+    };
     let result = {
         let seen_states = match seen {
             None if found.end != End::Passed => CompiledSeenStates::Replay,

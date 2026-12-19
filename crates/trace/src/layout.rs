@@ -795,13 +795,42 @@ impl Layout {
                     .iter()
                     .map(|x| self.lay(s, x, h))
                     .collect::<Option<Vec<_>>>()?;
-                if matches!(lay, Lay::Members { .. })
-                    && values
-                        .iter()
-                        .enumerate()
-                        .any(|(i, v)| values[..i].contains(v))
-                {
-                    return None;
+                if matches!(lay, Lay::Members { .. }) {
+                    let ordered = match elems[..n].first() {
+                        Some(Lay::Leaf {
+                            ty: Ty::Enum { univ },
+                            ..
+                        }) if elems[..n].iter().all(
+                            |x| matches!(x, Lay::Leaf { ty: Ty::Enum { univ: u }, .. } if u == univ),
+                        ) =>
+                        {
+                            elems[..n].windows(2).all(|w| match (&w[0], &w[1]) {
+                                (Lay::Leaf { at: a, .. }, Lay::Leaf { at: b, .. }) => {
+                                    Self::leaf(s, a) < Self::leaf(s, b)
+                                }
+                                _ => false,
+                            })
+                        }
+                        _ if values.iter().all(|v| matches!(v, Val::Bool(_))) => {
+                            values.windows(2).all(|w| match (&w[0], &w[1]) {
+                                (Val::Bool(a), Val::Bool(b)) => a < b,
+                                _ => false,
+                            })
+                        }
+                        _ if values.iter().all(|v| matches!(v, Val::Int(_))) => {
+                            values.windows(2).all(|w| match (&w[0], &w[1]) {
+                                (Val::Int(a), Val::Int(b)) => a < b,
+                                _ => false,
+                            })
+                        }
+                        _ => !values
+                            .iter()
+                            .enumerate()
+                            .any(|(i, v)| values[..i].contains(v)),
+                    };
+                    if !ordered {
+                        return None;
+                    }
                 }
                 Some(if matches!(lay, Lay::Sequence { .. }) {
                     Val::Seq(values)
@@ -1264,11 +1293,47 @@ mod tests {
         // count = 2, elem0 = 1 (value 2), elem1 = 1 (value 2) -> duplicate member rejected
         let dup = 2u64 | (1u64 << 2) | (1u64 << 4);
         assert!(layout.try_decode(&[dup]).is_err());
-        // count = 2, elem0 = 0 (value 1), elem1 = 2 (value 3) -> distinct members accepted
+        // count = 2, elem0 = 2 (value 3), elem1 = 0 (value 1) -> out-of-order members rejected
+        let reversed = 2u64 | (2u64 << 2);
+        assert!(layout.try_decode(&[reversed]).is_err());
+        // count = 2, elem0 = 0 (value 1), elem1 = 2 (value 3) -> strictly ascending accepted
         let distinct = 2u64 | (2u64 << 4);
         assert_eq!(
             layout.try_decode(&[distinct]).unwrap(),
             [("s", Val::Set(vec![Val::Int(1), Val::Int(3)]))]
+        );
+
+        let enum_layout = Layout::new(
+            1,
+            vec![Var {
+                name: "s".into(),
+                lay: Lay::Members {
+                    count: pos(0, 0, 2),
+                    elems: vec![
+                        Lay::Leaf {
+                            at: pos(0, 2, 2),
+                            ty: Ty::Enum { univ: 0 },
+                        },
+                        Lay::Leaf {
+                            at: pos(0, 4, 2),
+                            ty: Ty::Enum { univ: 0 },
+                        },
+                    ],
+                },
+            }],
+            vec![],
+            vec![vec![Val::Model("a".into()), Val::Model("b".into())]],
+        )
+        .unwrap();
+        let reversed_enum = 2u64 | (1u64 << 2);
+        assert!(enum_layout.try_decode(&[reversed_enum]).is_err());
+        let ordered_enum = 2u64 | (1u64 << 4);
+        assert_eq!(
+            enum_layout.try_decode(&[ordered_enum]).unwrap(),
+            [(
+                "s",
+                Val::Set(vec![Val::Model("a".into()), Val::Model("b".into())])
+            )]
         );
     }
 }
