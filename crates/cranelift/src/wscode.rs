@@ -26,7 +26,7 @@
 //!
 //! A probe's body has no liveness part: it ends after the model image
 
-use warpspec_lir::ir::{Intern, Meta};
+use warpspec_lir::ir::Intern;
 
 use crate::image::{Image, Reader, put_bytes, put_u32};
 use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
@@ -39,7 +39,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 10 assigns stable import IDs and checks the import table hash
 /// 11 stores a single optional initial stop in the metadata
 /// 12 records the image's purpose, verdict or probe, in the header
-pub const FORMAT: u32 = 12;
+/// 13 requires an explicit dropped-check declaration
+pub const FORMAT: u32 = 13;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write
@@ -54,6 +55,14 @@ pub struct Artifact {
 }
 
 impl Artifact {
+    /// Whether all host-visible state agrees with the freshly verified program
+    pub fn matches_module(&self, module: &warpspec_lir::VerifiedModule) -> bool {
+        let parts = self.model.parts();
+        parts.meta == module.meta
+            && parts.intern == module.intern
+            && self.live.is_some() == matches!(module.live, warpspec_lir::ir::Liveness::Lowered(_))
+    }
+
     /// The file's bytes, stamped with this host's CPU target, `key` and the verdict purpose; an
     /// error only when Cranelift has no target for this host, which compiled nothing
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
@@ -152,7 +161,7 @@ fn body(parts: &ImageParts) -> Vec<u8> {
     let init = std::mem::take(&mut bare.init);
     put_bytes(
         &mut body,
-        &serde_json::to_vec(&bare).expect("Meta serializes"),
+        &serde_json::to_vec(&warpspec_lir::wire::stored_meta(&bare)).expect("Meta serializes"),
     );
     put_u32(&mut body, init.len() as u32);
     for w in &init {
@@ -169,7 +178,8 @@ fn body(parts: &ImageParts) -> Vec<u8> {
 
 /// The image [`body`] wrote
 fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
-    let mut meta: Meta = serde_json::from_slice(r.bytes()?)
+    let mut meta = serde_json::from_slice::<warpspec_lir::wire::RequiredMeta>(r.bytes()?)
+        .map(warpspec_lir::wire::RequiredMeta::into_meta)
         .map_err(|e| format!("the .wscode file's metadata: {e}"))?;
     let n = r.u32()? as usize;
     let init = r.take(n.checked_mul(8).ok_or("too many initial words")?)?;
@@ -286,6 +296,25 @@ mod tests {
             body.push(0);
         }
         frame(purpose, b"key", &body).expect("a host target")
+    }
+
+    #[test]
+    fn a_missing_check_policy_is_not_a_verdict_even_with_a_valid_checksum() {
+        let image = ModelImage::compile(&width(1), false).unwrap();
+        let mut bytes = body(image.parts());
+        let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut meta: serde_json::Value = serde_json::from_slice(&bytes[4..4 + size]).unwrap();
+        assert_eq!(
+            meta.as_object_mut().unwrap().remove("dropped_checks"),
+            Some(false.into())
+        );
+        let mut changed = vec![];
+        super::put_bytes(&mut changed, &serde_json::to_vec(&meta).unwrap());
+        changed.extend_from_slice(&bytes.split_off(4 + size));
+        changed.push(0);
+        let file = frame(ImagePurpose::Verdict, b"key", &changed).unwrap();
+        // SAFETY: only the check declaration was removed from an image this test compiled
+        assert!(unsafe { Artifact::decode(&file, b"key") }.is_err());
     }
 
     #[test]

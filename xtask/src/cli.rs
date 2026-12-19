@@ -196,7 +196,7 @@ pub enum BuildCmd {
 pub enum GenCmd {
     /// Regenerate every model/gen/*.rs from the specs and cfgs
     Models {
-        /// Use this generator instead of building gen/
+        /// Use this warpspec CLI instead of building it
         #[arg(long)]
         gen_bin: Option<PathBuf>,
         /// The generator's cargo target directory
@@ -211,7 +211,7 @@ pub enum GenCmd {
     },
     /// Run the generator on every corpus model and write results/gen/sweep.tsv
     Sweep {
-        /// The generator binary
+        /// The warpspec CLI binary
         #[arg(long, env = "SWEEP_GEN")]
         gen_bin: Option<PathBuf>,
         /// The output file (default results/gen/sweep.tsv)
@@ -224,7 +224,7 @@ pub enum GenCmd {
     /// Emit every exhaustive corpus model and regression fixture the CUDA lowering takes as
     /// direct PTX (warpspec-ptx) and assemble it with ptxas; writes results/gen/ptx-sweep.tsv
     PtxSweep {
-        /// The generator binary
+        /// The warpspec CLI binary
         #[arg(long, env = "SWEEP_GEN")]
         gen_bin: Option<PathBuf>,
         /// ptxas
@@ -510,7 +510,7 @@ pub struct SweepArgs {
     /// Check these comma-separated cfg paths instead
     #[arg(long, env = "SWEEP_CFGS", value_delimiter = ',')]
     pub cfgs: Option<Vec<String>>,
-    /// The generator binary
+    /// The warpspec CLI binary
     #[arg(long, env = "SWEEP_GEN")]
     pub gen_bin: Option<PathBuf>,
     /// The prefix of the per-slot cargo target directories

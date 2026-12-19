@@ -1,4 +1,4 @@
-//! `cargo xtask verify sweep-check`: checks every corpus model warpspec-gen accepts against
+//! `cargo xtask verify sweep-check`: checks every corpus model warpspec accepts against
 //! TLC. Generates each into `model/sweep/`, builds the host with the sweep feature in small
 //! batches, runs the generated CPU checker and writes `results/gen/sweep-check.tsv`
 
@@ -270,7 +270,8 @@ impl Sweep<'_> {
             .ok_or_else(|| eyre!("{cfg}: spec has no name"))?;
         let run = |extra: &[&str]| -> Result<util::Captured> {
             let mut cmd = Command::new(&self.opts.gen_bin);
-            cmd.arg(spec)
+            cmd.arg("__gen")
+                .arg(spec)
                 .arg(&m.cfg)
                 .arg(self.out_dir.join(format!("{name}.rs")));
             // left out unless widening, since an explicit --int-bits also lets an

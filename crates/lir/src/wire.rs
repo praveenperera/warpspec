@@ -36,7 +36,7 @@ struct Out<'a> {
     source: String,
     consts: &'a [Const],
     funcs: Vec<&'a Func>,
-    meta: &'a Meta,
+    meta: StoredMeta<'a>,
     live: WireLive<LiveOut<'a>, &'a str>,
     pruned_trace: Option<&'a Result<PrunedTrace, String>>,
     intern: Option<&'a Intern>,
@@ -65,7 +65,7 @@ struct In {
     source: String,
     consts: Vec<Const>,
     funcs: Vec<Func>,
-    meta: Meta,
+    meta: RequiredMeta,
     live: WireLive<LiveIn, String>,
     pruned_trace: Option<Result<PrunedTrace, String>>,
     intern: Option<Intern>,
@@ -87,7 +87,7 @@ pub fn module_digest(module: &Module) -> Result<String, String> {
         format: String,
         consts: &'a [Const],
         funcs: &'a [Func],
-        meta: &'a Meta,
+        meta: StoredMeta<'a>,
         live: WireLive<LiveOut<'a>, &'a str>,
         pruned_trace: Option<&'a Result<PrunedTrace, String>>,
         intern: Option<&'a Intern>,
@@ -97,7 +97,7 @@ pub fn module_digest(module: &Module) -> Result<String, String> {
         format: format(),
         consts: &module.consts,
         funcs: &module.funcs,
-        meta: &module.meta,
+        meta: stored_meta(&module.meta),
         live,
         pruned_trace: module.pruned_trace.as_ref(),
         intern: module.intern.as_ref(),
@@ -134,7 +134,7 @@ pub fn to_string(module: &Module, src: &str) -> Result<String, serde_json::Error
             .iter()
             .filter(|f| !traced::is_generated(&f.name))
             .collect(),
-        meta: &module.meta,
+        meta: stored_meta(&module.meta),
         live: wire_live(module),
         pruned_trace: module.pruned_trace.as_ref(),
         intern: module.intern.as_ref(),
@@ -162,12 +162,13 @@ pub fn from_str(text: &str, src: &str) -> Result<VerifiedModule, String> {
     if wire.source != source_digest(src) {
         return Err("the lowered model is of other generated Rust".into());
     }
-    crate::build::validate_meta_consts(&wire.consts, &wire.meta)
+    let meta = wire.meta.into_meta();
+    crate::build::validate_meta_consts(&wire.consts, &meta)
         .map_err(|(name, _)| format!("inconsistent metadata constant {name}"))?;
     let module = Module {
         consts: wire.consts,
         funcs: wire.funcs,
-        meta: wire.meta,
+        meta,
         live: match wire.live {
             WireLive::Off => Liveness::Off,
             WireLive::Unsupported(reason) => Liveness::Unsupported(reason),
@@ -192,11 +193,61 @@ pub fn read_gpu(path: &std::path::Path) -> Result<VerifiedModule, String> {
     from_str(&read(&path.with_extension("gpu.lir"))?, &read(path)?)
 }
 
+/// Metadata for persisted code, including an explicit negative check declaration
+#[derive(Serialize)]
+pub struct StoredMeta<'a> {
+    #[serde(flatten)]
+    meta: &'a Meta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_checks: Option<bool>,
+}
+
+/// Bind even a full-check image to the check policy, which in-memory metadata defaults
+pub fn stored_meta(meta: &Meta) -> StoredMeta<'_> {
+    StoredMeta {
+        meta,
+        dropped_checks: (!meta.dropped_checks).then_some(false),
+    }
+}
+
+/// Read persisted metadata without inferring the check policy of an older writer
+#[derive(Deserialize)]
+pub struct RequiredMeta {
+    dropped_checks: bool,
+    #[serde(flatten)]
+    meta: Meta,
+}
+
+impl RequiredMeta {
+    /// Restore the explicit policy after deserializing the remaining fields
+    pub fn into_meta(self) -> Meta {
+        Meta {
+            dropped_checks: self.dropped_checks,
+            ..self.meta
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{from_str, to_string};
     use crate::build::ModuleBuilder;
     use crate::ir::InitStop;
+
+    #[test]
+    fn missing_check_policy_is_not_a_verdict() {
+        let module = ModuleBuilder::new().finish().unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&to_string(&module, "model").unwrap()).unwrap();
+        assert_eq!(
+            value["meta"]
+                .as_object_mut()
+                .unwrap()
+                .remove("dropped_checks"),
+            Some(false.into())
+        );
+        assert!(from_str(&value.to_string(), "model").is_err());
+    }
 
     #[test]
     fn empty_messages_cannot_hide_initial_stops() {

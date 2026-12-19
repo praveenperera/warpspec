@@ -1,4 +1,4 @@
-//! The GPU verification pass for the corpus models warpspec-gen lowers, in two halves so
+//! The GPU verification pass for the corpus models warpspec lowers, in two halves so
 //! that no rented GPU time is spent compiling
 //!
 //! `cargo xtask verify gpu-build` runs on a CPU box from a clean checkout of HEAD. It takes
@@ -365,7 +365,8 @@ pub fn gpu_build(root: &Path, opts: &BuildOpts) -> Result<()> {
                 .file_name()
                 .ok_or_else(|| eyre!("{}: spec has no name", r.cfg))?;
             let mut cmd = Command::new(&gen_bin);
-            cmd.arg(spec)
+            cmd.arg("__gen")
+                .arg(spec)
                 .arg(&m.cfg)
                 .arg(&file)
                 .arg("--skip-liveness")

@@ -14,6 +14,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
+    /// Generate code from a verified model
+    #[command(alias = "__gen")]
+    Gen(Box<crate::commands::generate::Gen>),
+    /// Inspect or remove cached files
+    Cache(crate::commands::cache::Cache),
+    /// Check the embedded runtime, toolchain and cached code
+    Doctor(crate::commands::doctor::Doctor),
     Upgrade(upgrade::UpgradeArgs),
     /// Check a TLA+ model
     Check(Box<Check>),
@@ -146,7 +153,7 @@ fn cuda_backend(env: &impl Fn(&str) -> Option<OsString>) -> Result<Option<CudaBa
     }
 }
 
-fn env_cache_limit(
+pub(crate) fn env_cache_limit(
     env: &impl Fn(&str) -> Option<OsString>,
     key: &str,
 ) -> Result<Option<CacheLimit>, String> {
@@ -353,7 +360,7 @@ pub(crate) enum CacheLimit {
     Unlimited,
     Bytes(u64),
 }
-fn parse_bytes(s: &str) -> Result<u64, String> {
+pub(crate) fn parse_bytes(s: &str) -> Result<u64, String> {
     let t = s.trim();
     let digits = t
         .find(|c: char| !c.is_ascii_digit() && c != '_')
@@ -575,6 +582,13 @@ impl Check {
                 .filter(|v| !v.is_empty())
                 .map(|v| (PathBuf::from(v), CacheOrigin::Env)),
         };
+        if let Some((path, _)) = &dir
+            && path.as_os_str().to_string_lossy().trim().is_empty()
+        {
+            return Err(err(
+                "WARPSPEC_CACHE_DIR or --cache-dir must not be blank".into()
+            ));
+        }
         let limit = match self.cache_max {
             Some(limit) => Some((limit, CacheOrigin::Flag)),
             None => env_cache_limit(&env, "WARPSPEC_CACHE_MAX")

@@ -1,10 +1,7 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
     report,
-    request::{
-        Backend, Cache, CacheOrigin, CachePolicy, Cpu, Effects, Features, Mode, Output, Request,
-        Storage, Table,
-    },
+    request::{Backend, Cache, Cpu, Effects, Features, Mode, Output, Request, Storage, Table},
     runner::{
         canonical,
         jit::{JitError, JitRun},
@@ -33,7 +30,6 @@ use warpspec_trace::PrunedEnd;
 enum Refusal {
     Search(&'static str),
     Storage(&'static str),
-    Cache(&'static str),
     Feature(&'static str),
 }
 
@@ -42,7 +38,6 @@ impl Refusal {
         let (kind, flag) = match self {
             Self::Search(f) => ("search mode", f),
             Self::Storage(f) => ("storage mode", f),
-            Self::Cache(f) => ("cache policy", f),
             Self::Feature(f) => ("option", f),
         };
         Stop::Unsupported(format!("{kind} {flag} is not supported"))
@@ -76,25 +71,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
     }
     if r.storage.live_spill_ram.is_some() {
         return Err(Refusal::Storage("WARPSPEC_LIVE_SPILL_RAM"));
-    }
-    match &r.effects.cache.policy {
-        CachePolicy::Default => (),
-        CachePolicy::Bypass => return Err(Refusal::Cache("--no-cache")),
-        CachePolicy::Directory { dir_origin, .. } => {
-            return Err(Refusal::Cache(match dir_origin {
-                CacheOrigin::Flag => "--cache-dir",
-                CacheOrigin::Env => "WARPSPEC_CACHE_DIR",
-            }));
-        }
-        CachePolicy::Limit { origin, .. } => {
-            return Err(Refusal::Cache(match origin {
-                CacheOrigin::Flag => "--cache-max",
-                CacheOrigin::Env => "WARPSPEC_CACHE_MAX",
-            }));
-        }
-    }
-    if r.effects.cache.code_limit.is_some() {
-        return Err(Refusal::Cache("WARPSPEC_CODE_CACHE_MAX"));
     }
     let Features {
         seq_cap_room,
@@ -170,6 +146,7 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
     };
     r.options.slots = plan.slots;
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
+    let cache = crate::cache::Store::for_check(&r);
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -191,7 +168,14 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
             }
             StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
-                eligibility::dispatch(ready, r.backend, bounded, r.compile, &mut output)
+                eligibility::dispatch(
+                    ready,
+                    r.backend,
+                    bounded,
+                    r.compile,
+                    cache.as_ref(),
+                    &mut output,
+                )
             }
         },
     );
@@ -261,6 +245,7 @@ fn execute(
     cpu: Cpu,
     bounded: bool,
     opts: CompileOptions,
+    cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     let policy = match cpu {
@@ -317,7 +302,13 @@ fn execute(
         Policy::Require(engine) => engine,
     };
     // a package or request the runner refuses never ran any of the model's code
-    let exit = match run(engine, &package, &request, output) {
+    let exit = match run(
+        engine,
+        &package,
+        &request,
+        || cache.and_then(|store| store.artifact(&input, opts, &package)),
+        output,
+    ) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Unsupported(why)),
@@ -394,11 +385,12 @@ fn run(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
+    image: impl FnOnce() -> Option<warpspec_cranelift::wscode::Artifact>,
     output: &mut report::Output,
 ) -> Result<HostExit, Run> {
     match engine {
         Engine::Jit => {
-            let jit = JitRun::new(package, request).map_err(|e| match e {
+            let jit = JitRun::with_image(package, request, image).map_err(|e| match e {
                 JitError::Host(_) => Run::Failed(format!("the JIT runner failed: {e}")),
                 _ => Run::Declined(e.to_string()),
             })?;

@@ -1,7 +1,11 @@
 //! Check a specification from a single interpreter startup
+mod cache;
+mod commands;
 pub mod device;
 mod dispatch;
 mod download;
+#[path = "gen.rs"]
+mod generate;
 mod java;
 mod jvm;
 mod pcal;
@@ -24,6 +28,9 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
     match cmd {
+        Cmd::Gen(args) => commands::finish(generate::run(*args)),
+        Cmd::Cache(args) => commands::finish(commands::cache::run(args)),
+        Cmd::Doctor(args) => commands::finish(commands::doctor::run(args)),
         Cmd::Upgrade(a) => upgrade::run(&a),
         Cmd::Pcal(p) => pcal::run(&p),
         Cmd::Sany(a) => sany::main(&a.args, sany::Search::Warpspec),

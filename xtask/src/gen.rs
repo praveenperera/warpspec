@@ -17,15 +17,33 @@ use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, sa
 mod catalog;
 pub use catalog::{GEN_MODELS, GenModel};
 
-/// The standalone generator is no longer part of the workspace
-pub fn build_generator(_root: &Path, _target: &Path) -> Result<PathBuf> {
-    bail!("the standalone generator was removed; supply an external generator binary")
+/// Build the CLI that owns the verified generator
+pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {
+    let target = util::absolute(target)?;
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--bin",
+            "warpspec",
+            "--target-dir",
+        ])
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        bail!("build warpspec: {status}")
+    }
+    Ok(target
+        .join("release")
+        .join(format!("warpspec{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Where `gen models` writes and what it does with the files
 #[derive(Clone, Debug)]
 pub struct ModelsOpts {
-    /// The generator; built from `gen/` into `target` when absent
+    /// The generator; built with the CLI into `target` when absent
     pub gen_bin: Option<PathBuf>,
     /// The generator's cargo target directory (`GEN_TARGET`)
     pub target: PathBuf,
@@ -46,7 +64,7 @@ pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
     let committed = root.join("model/gen");
     let out = match (&opts.out, opts.check) {
         (Some(o), _) => util::absolute(o)?,
-        (None, true) => opts.target.join("gen-models-check"),
+        (None, true) => util::absolute(&opts.target)?.join("gen-models-check"),
         (None, false) => committed.clone(),
     };
     if opts.check && out == committed {
@@ -59,13 +77,11 @@ pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
         let source = root.join("specs").join(g.dir);
         let staged = g.stage_sources(&source)?;
         let mut cmd = Command::new(&bin);
-        // the committed models keep the `--inline` ablation, which the kernels' expand_inline
-        // and the hand-versus-generated benchmarks run
-        cmd.args([g.spec, g.cfg])
+        cmd.args(["__gen", g.spec, g.cfg])
             .arg(out.join(format!("{}.rs", g.name)))
-            .arg("--inline")
-            .args(g.extra)
-            .current_dir(staged.as_ref().map_or(source.as_path(), TempDir::path));
+            .args(["--target", "rust"])
+            .args(g.extra);
+        cmd.current_dir(staged.as_ref().map_or(source.as_path(), TempDir::path));
         let (status, log) = merged_now(&mut cmd)?;
         // as `log=$(...)` did: trailing newlines go, and an empty log is one empty line
         let log = log.trim_end_matches('\n');
@@ -209,7 +225,8 @@ pub fn sweep(root: &Path, gen_bin: &Path, out: &Path, limit: Duration) -> Result
                 .file_name()
                 .ok_or_else(|| eyre!("{}: spec path has no file name", model.cfg_path))?;
             let mut cmd = Command::new(&gen_bin);
-            cmd.arg(spec_name)
+            cmd.arg("__gen")
+                .arg(spec_name)
                 .arg(&model.cfg)
                 .arg("/dev/null")
                 .arg("--skip-liveness")

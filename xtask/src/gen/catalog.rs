@@ -13,7 +13,7 @@ pub struct GenModel {
     pub spec: &'static str,
     /// The cfg
     pub cfg: &'static str,
-    /// Extra generator flags; `--int-bits` widens a leaf whose range has an unbounded side
+    /// Shared CLI and Metal fixture options; `--int-bits` widens a leaf whose range has an unbounded side
     /// after a run reported encoding overflow
     pub extra: &'static [&'static str],
     /// When present, stage only the spec, cfg and these imported modules

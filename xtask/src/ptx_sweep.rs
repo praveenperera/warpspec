@@ -81,12 +81,13 @@ fn sweep_one(opts: &PtxSweepOpts, model: &util::ManifestModel, k: usize) -> Resu
         .file_name()
         .ok_or_else(|| eyre!("{}: spec path has no file name", model.cfg_path))?;
     let mut cmd = Command::new(&opts.gen_bin);
-    cmd.arg(spec_name)
+    cmd.arg("__gen")
+        .arg(spec_name)
         .arg(&model.cfg)
         .arg(&rs)
         .arg("--skip-liveness")
-        .arg("--emit-cuda")
-        .arg(&cu)
+        .arg("--target")
+        .arg("rust,lir,cuda")
         .current_dir(spec_dir);
     match capture(&mut cmd, Some(opts.timeout))? {
         Waited::TimedOut => {

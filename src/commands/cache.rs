@@ -1,0 +1,152 @@
+use crate::cache::{
+    self,
+    eviction::{self, Area, Limit},
+};
+use crate::request::parse_bytes as bytes;
+use clap::{Args, Subcommand};
+use color_eyre::eyre::{Result, eyre};
+use serde_json::json;
+use std::{path::PathBuf, time::Duration};
+
+#[derive(Args)]
+pub(crate) struct Cache {
+    /// Cache directory (defaults to WARPSPEC_CACHE_DIR or the OS cache)
+    #[arg(long, global = true)]
+    cache_dir: Option<PathBuf>,
+    /// Output JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Show managed entries and their sizes
+    Status,
+    /// Remove selected areas (default: all except NVRTC)
+    Clean(Scope),
+    /// Remove unused entries, oldest first
+    Prune {
+        #[command(flatten)]
+        scope: Scope,
+        /// Remove entries unused for more than DAYS days
+        #[arg(long, value_name = "DAYS", conflicts_with = "max_bytes")]
+        max_age: Option<u64>,
+        /// Maximum bytes to keep, e.g. 128M or 2G
+        #[arg(long,value_parser=bytes)]
+        max_bytes: Option<u64>,
+    },
+}
+#[derive(Args)]
+struct Scope {
+    #[arg(long)]
+    models: bool,
+    #[arg(long)]
+    code: bool,
+    #[arg(long)]
+    target: bool,
+    #[arg(long)]
+    nvrtc: bool,
+    /// Only entries from the old layout
+    #[arg(long, alias = "legacy")]
+    old: bool,
+    #[arg(long,conflicts_with_all=["models","code","target","nvrtc","old"])]
+    all: bool,
+    /// Report the selection without deleting files
+    #[arg(long)]
+    dry_run: bool,
+}
+impl Scope {
+    fn includes(&self, entry: &eviction::Entry, clean: bool) -> bool {
+        if self.all {
+            return true;
+        }
+        if self.old && !entry.old || entry.old && !clean && !self.old {
+            return false;
+        }
+        match entry.area {
+            Area::Nvrtc => self.nvrtc,
+            _ if !(self.models || self.code || self.target || self.nvrtc) => true,
+            Area::Models => self.models,
+            Area::Code => self.code,
+            Area::Target => self.target,
+        }
+    }
+}
+
+fn prune_limit(age: Option<u64>, size: Option<u64>) -> Result<Limit> {
+    use crate::request::{CacheLimit, env_cache_limit};
+    if let Some(days) = age {
+        return Ok(Limit::Age(Duration::from_secs(
+            days.checked_mul(86400)
+                .ok_or_else(|| eyre!("age too large"))?,
+        )));
+    }
+    if let Some(bytes) = size {
+        return Ok(Limit::Bytes(bytes));
+    }
+    let limit = env_cache_limit(&|k| std::env::var_os(k), "WARPSPEC_CACHE_MAX")
+        .map_err(|e| eyre!(e))?
+        .unwrap_or(cache::DEFAULT_LIMIT);
+    Ok(Limit::Bytes(match limit {
+        CacheLimit::Unlimited => u64::MAX,
+        CacheLimit::Bytes(n) => n,
+    }))
+}
+
+pub(crate) fn run(args: Cache) -> Result<()> {
+    let root = cache::root(args.cache_dir)?;
+    let (scope, limit) = match args.action {
+        Action::Status => {
+            let entries = eviction::scan(&root)?;
+            let total = entries.iter().fold(0u64, |n, e| n.saturating_add(e.size));
+            if args.json {
+                let areas: Vec<_> = entries
+                    .iter()
+                    .map(|e| json!({"area":e.area,"path":e.path,"bytes":e.size,"old":e.old}))
+                    .collect();
+                println!(
+                    "{}",
+                    json!({"cache_dir":root,"exists":root.exists(),"total_bytes":total,"entries":areas})
+                );
+            } else {
+                println!("Cache: {} ({total} bytes)", root.display());
+                for e in entries {
+                    println!("{} bytes  {}", e.size, e.path.display());
+                }
+            }
+            return Ok(());
+        }
+        Action::Clean(scope) => (scope, Limit::Clean),
+        Action::Prune {
+            scope,
+            max_age,
+            max_bytes,
+        } => (scope, prune_limit(max_age, max_bytes)?),
+    };
+    let _lock = if !scope.dry_run && root.try_exists()? {
+        Some(cache::lock(&root, true)?)
+    } else {
+        None
+    };
+    let mut entries = eviction::scan(&root)?;
+    entries.retain(|e| scope.includes(e, matches!(limit, Limit::Clean)));
+    let (count, size) = eviction::trim(entries, limit, scope.dry_run)?;
+    if args.json {
+        println!(
+            "{}",
+            json!({"cache_dir":root,"dry_run":scope.dry_run,"removed_entries":count,"removed_bytes":size})
+        );
+    } else {
+        let action = if scope.dry_run {
+            "Would remove"
+        } else {
+            "Removed"
+        };
+        println!(
+            "{action} {count} entries ({size} bytes) from {}",
+            root.display()
+        );
+    }
+    Ok(())
+}

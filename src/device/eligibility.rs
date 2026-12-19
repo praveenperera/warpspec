@@ -163,15 +163,16 @@ pub(super) fn dispatch(
     selection: Selection,
     bounded: bool,
     opts: CompileOptions,
+    cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     let (cuda, fallback_cpu, forced) = match selection {
-        Selection::Cpu(cpu) => return execute(ready, cpu, bounded, opts, output),
+        Selection::Cpu(cpu) => return execute(ready, cpu, bounded, opts, cache, output),
         // an explicit non-auto --cpu-backend selects that CPU engine directly
         Selection::Automatic {
             cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
             ..
-        } => return execute(ready, cpu, bounded, opts, output),
+        } => return execute(ready, cpu, bounded, opts, cache, output),
         Selection::Automatic {
             cpu: Cpu::Auto,
             cuda,
@@ -210,7 +211,7 @@ pub(super) fn dispatch(
             let (run, verified) = ready.accept_claim(claim)?;
             Ok(report::Completion::finished(run.finish(verified)?))
         },
-        |ready, output| execute(ready, fallback_cpu, bounded, opts, output),
+        |ready, output| execute(ready, fallback_cpu, bounded, opts, cache, output),
     )
 }
 
