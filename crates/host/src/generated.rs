@@ -2299,6 +2299,9 @@ macro_rules! models {
                             self.malformed()
                         }
                         fn trace_build(&mut self, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: &[u64], state: &$name::State) -> bool {
+                            if copies == 0 {
+                                return self.malformed();
+                            }
                             match $crate::generated::BuildOutcome::of_event(outcome, code, site) {
                                 Some(outcome) => (self.visit)($crate::generated::OrderedBuild { slot, copies, cursor, outcome, state }),
                                 None => self.malformed(),
@@ -2312,6 +2315,9 @@ macro_rules! models {
                             struct Kept<'b, 'a>(&'b mut Builds<'a>);
                             impl $name::TraceSink for Kept<'_, '_> {
                                 fn trace_kept(&mut self, slot: u32, copies: u32, state: &$name::State) -> bool {
+                                    if copies == 0 {
+                                        return self.0.malformed();
+                                    }
                                     let outcome = $crate::generated::BuildOutcome::Kept;
                                     (self.0.visit)($crate::generated::OrderedBuild { slot, copies, cursor: &[], outcome, state })
                                 }
@@ -2340,13 +2346,14 @@ macro_rules! models {
                     fn traced_ordered<S: $crate::generated::MissingOrderedWalk<$name::State>>(s: &$name::State, sink: &mut S) -> u32 {
                         sink.without_walk(s)
                     }
-                    let mut builds = Builds { visit, end: None };
+                    let ws_s = s;
+                    let mut ws_builds = Builds { visit, end: None };
                     let count = {
                         #[allow(unused_imports)]
                         use $name::*;
-                        traced_ordered(s, &mut builds)
+                        traced_ordered(ws_s, &mut ws_builds)
                     };
-                    builds.end.unwrap_or($crate::generated::OrderedWalk::Walked(count))
+                    ws_builds.end.unwrap_or($crate::generated::OrderedWalk::Walked(count))
                 }
 
                 fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {

@@ -2976,6 +2976,10 @@ pub(crate) fn original_search<P: Spec>(
         let mut built = 0u64;
         let mut replay = ReplayCursor::default();
         let walk = P::ordered_builds(&state, &mut |b| {
+            if b.copies == 0 {
+                stop = Some(RowStop::Refusal("malformed original build evidence"));
+                return true;
+            }
             built = built.saturating_add(u64::from(b.copies));
             let Some(action) = meta
                 .tlc_action_ids

@@ -604,7 +604,7 @@ fn an_error_in_next_settles_at_its_replay_occurrence() {
 fn an_encoding_limit_stops_without_an_answer() {
     use warpspec_abi::wire::claim::Stop;
     use warpspec_abi::{SiteRef, classify_site};
-    // with 4-bit integers x = 16 leaves the encoding, where TLC goes on to 41 distinct states
+    // x = 277 leaves the 9-bit encoding (0..=276) where TLC keeps advancing without bound
     let run = ordered_claim("ordered_overflow");
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
     let Stop::Encoding { site } = &stop.reason else { panic!("{stop:?}") };

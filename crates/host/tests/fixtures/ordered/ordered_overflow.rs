@@ -7,7 +7,7 @@
 //!     Next == x' = x + 1
 //!     ====
 //!
-//! OrderedOverflow.cfg, with --int-bits 4:
+//! OrderedOverflow.cfg (compiled with 9-bit x in 0..=276 so x = 277 leaves the encoding):
 //!
 //!     INIT Init
 //!     NEXT Next
