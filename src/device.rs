@@ -16,6 +16,16 @@ use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Check, Request, Search};
 use warpspec_lir::meta::{ChecksRefusal, ModelMeta, check_model_checks};
 
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the mock device harness also includes this module"
+    )
+)]
+#[path = "device/cuda.rs"]
+pub mod cuda;
+
 #[path = "device/result.rs"]
 mod result;
 

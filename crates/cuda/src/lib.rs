@@ -1,17 +1,8 @@
-//! The CUDA C++ backend of warpspec: breadth-first model checking on NVIDIA GPUs with no
-//! per-spec rustc
+//! CUDA breadth-first search and simulation on NVIDIA GPUs
 //!
-//! A model is CUDA C++ (the generator's `--emit-cuda` output, lowered by warpspec-lir) plus
-//! [`ModelMeta`], the facts the host needs. [`compile`] puts it together with cu/prelude.cuh
-//! and cu/bfs.cuh and compiles that in-process with NVRTC, which [`nvrtc`] loads at run time,
-//! caching the PTX on disk; the search drives the kernels through the CUDA driver API, which
-//! [`driver`] loads the same way. Nothing of CUDA is linked, so warpspec builds and runs
-//! where no toolkit is installed until a check needs the GPU. [`compile_direct_program`]
-//! writes the kernels as PTX with warpspec-ptx instead, which the driver compiles itself: the
-//! CLI's default, which needs no NVRTC at all. `--simulate` compiles the model with
-//! cu/sim.cuh in place of cu/bfs.cuh, or has warpspec-ptx write the same kernels
-//! ([`Program::Simulate`]), whose threads each walk one random behavior ([`sim::run`]). A
-//! violation the search finds is traced on the GPU by its trace kernels ([`trace`])
+//! [`Model::from_module`] derives the host tables from verified IR. [`compile_direct`]
+//! emits PTX from that same IR. [`compile`] lowers it to CUDA C++ on demand and
+//! invokes NVRTC. Both load their kernels through the CUDA driver at run time.
 
 pub mod compile;
 pub mod driver;
@@ -22,7 +13,8 @@ pub mod sim;
 mod spill;
 pub mod trace;
 
-// the compact visited set the --compact search keeps, shared with host/ and kernels/
+use std::sync::OnceLock;
+use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady, gpu::Blocker};
 use warpspec_store::cset;
 
 pub use compile::{
@@ -64,15 +56,16 @@ pub fn format_program_source(words: usize, symmetry: bool, cu: &str, program: Pr
 
 #[derive(Clone, Debug)]
 enum ModelInner {
-    Runnable(Box<warpspec_lir::RunnableGpu>),
-    #[cfg(test)]
-    Raw {
+    Verified {
+        module: Box<GpuModule<VerdictReady>>,
         meta: Box<ModelMeta>,
-        cu: String,
+        source: OnceLock<Result<String, Blocker>>,
     },
+    #[cfg(test)]
+    Raw { meta: Box<ModelMeta>, cu: String },
 }
 
-/// A verdict-ready CUDA model sealed from a verified [`warpspec_lir::RunnableGpu`]. Code,
+/// A verdict-ready CUDA model sealed from a verified GPU module. Code,
 /// host metadata, and verified LIR remain bound together and read-only.
 ///
 /// ```compile_fail
@@ -94,14 +87,38 @@ pub struct Model {
 }
 
 impl Model {
+    /// Bind the host tables to the verified module without emitting CUDA C++
+    pub fn from_module(module: GpuModule<VerdictReady>, name: &str) -> Self {
+        Self::verified(module, name, OnceLock::new())
+    }
+
+    fn verified(
+        module: GpuModule<VerdictReady>,
+        name: &str,
+        source: OnceLock<Result<String, Blocker>>,
+    ) -> Self {
+        let meta = ModelMeta::new(
+            name,
+            &module,
+            warpspec_lir::meta::Liveness::of_module(&module.live),
+        );
+        Self {
+            inner: ModelInner::Verified {
+                module: Box::new(module),
+                meta: Box::new(meta),
+                source,
+            },
+        }
+    }
+
     /// Build a CUDA model from a sealed verdict-ready GPU artifact, refusing any other dialect
-    pub fn from_runnable(
-        gpu: &warpspec_lir::RunnableGpu,
-    ) -> Result<Self, warpspec_lir::DialectMismatch> {
-        gpu.require_dialect(warpspec_lir::Dialect::Cuda)?;
-        Ok(Self {
-            inner: ModelInner::Runnable(Box::new(gpu.clone())),
-        })
+    pub fn from_runnable(gpu: &RunnableGpu) -> Result<Self, warpspec_lir::DialectMismatch> {
+        gpu.require_dialect(Dialect::Cuda)?;
+        Ok(Self::verified(
+            gpu.module().clone(),
+            &gpu.meta().name,
+            OnceLock::from(Ok(gpu.code().to_owned())),
+        ))
     }
 
     #[cfg(test)]
@@ -117,25 +134,45 @@ impl Model {
     /// Host tables bound to this sealed model
     pub fn meta(&self) -> &ModelMeta {
         match &self.inner {
-            ModelInner::Runnable(gpu) => gpu.meta(),
+            ModelInner::Verified { meta, .. } => meta,
             #[cfg(test)]
             ModelInner::Raw { meta, .. } => meta,
         }
     }
 
-    /// CUDA C++ source bound to this sealed model
+    /// CUDA C++ for callers that already lowered a runnable model
+    /// Panics if the module cannot be lowered to CUDA C++
     pub fn cu(&self) -> &str {
+        self.try_cu().expect("CUDA C++ lowering failed")
+    }
+
+    /// Lower to CUDA C++ only when the caller needs source
+    pub fn try_cu(&self) -> Result<&str, Blocker> {
         match &self.inner {
-            ModelInner::Runnable(gpu) => gpu.code(),
+            ModelInner::Verified {
+                module,
+                meta,
+                source,
+            } => source
+                .get_or_init(|| {
+                    warpspec_lir::lower_module(
+                        module.as_ref().clone().into_verified(),
+                        &meta.name,
+                        Dialect::Cuda,
+                    )
+                    .map(|output| output.code().to_owned())
+                })
+                .as_deref()
+                .map_err(Clone::clone),
             #[cfg(test)]
-            ModelInner::Raw { cu, .. } => cu,
+            ModelInner::Raw { cu, .. } => Ok(cu),
         }
     }
 
     /// Verified GPU LIR module bound to this sealed model
     pub(crate) fn module(&self) -> Option<&warpspec_lir::GpuModule<warpspec_lir::VerdictReady>> {
         match &self.inner {
-            ModelInner::Runnable(gpu) => Some(gpu.module()),
+            ModelInner::Verified { module, .. } => Some(module),
             #[cfg(test)]
             ModelInner::Raw { .. } => None,
         }

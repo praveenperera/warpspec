@@ -225,11 +225,32 @@ pub fn compile_program(
     check_nvrtc_model(model, NVRTC_INT_BITS)?;
     let start = Instant::now();
     let version = format!("{}.{}", nvrtc.version.0, nvrtc.version.1);
-    let src = model.program_source(program);
+    let meta = model.meta();
+    let module = model.module().ok_or_else(|| CompileError::Compile {
+        log: "missing verified module".into(),
+    })?;
+    let digest =
+        warpspec_lir::wire::module_digest(module).map_err(|log| CompileError::Compile { log })?;
+    let src = crate::format_program_source(
+        meta.words,
+        meta.symmetry,
+        model
+            .try_cu()
+            .map_err(|e| CompileError::Compile { log: e.to_string() })?,
+        program,
+    );
     let opts = options(arch);
     let key = {
         let mut h = Sha256::new();
-        for part in [version.as_str(), arch, &opts.join(" "), &src] {
+        for part in [
+            "warpspec-nvrtc",
+            &digest,
+            &meta.name,
+            version.as_str(),
+            arch,
+            &opts.join(" "),
+            &src,
+        ] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
         }
@@ -334,12 +355,15 @@ fn compile_direct_program_parts(
     // validate the IR against the host metadata before touching the cache so a mismatched
     // module never receives cached kernels; a verdict module kept its pruned checks
     agrees(&lir.meta, meta).map_err(CompileError::Direct)?;
+    if model.module() != Some(lir) {
+        return Err(CompileError::Direct(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "another GPU module owns this model",
+        )));
+    }
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
-    let agreed = format!(
-        "words={} view={} init_error={} symmetry={} pruned={:?}",
-        meta.words, meta.view, meta.view_init_error, meta.symmetry, meta.pruned
-    );
+
     let which = match program {
         Program::Search => "search",
         Program::Simulate => "simulate",
@@ -351,7 +375,7 @@ fn compile_direct_program_parts(
             warpspec_ptx::SOURCES,
             which,
             arch,
-            &agreed,
+            &meta.name,
             &ir_digest,
         ] {
             h.update((part.len() as u64).to_le_bytes());
@@ -861,6 +885,20 @@ mod tests {
             options("sm_89").contains(&"--device-int128".to_string()),
             NVRTC_INT_BITS == 128
         );
+    }
+
+    #[test]
+    fn direct_search_does_not_lower_cuda_source() {
+        let module = GpuModule::try_from(warpspec_gen::fixtures::width(1)).unwrap();
+        let model = Model::from_module(module, "Direct");
+        let kernels = compile_direct(&model, "sm_89", None).unwrap();
+        assert_eq!(kernels.compiler(), &Compiler::DirectPtx);
+        for m in [&model, kernels.model()] {
+            let crate::ModelInner::Verified { source, .. } = &m.inner else {
+                panic!("expected verified module")
+            };
+            assert!(source.get().is_none());
+        }
     }
 
     /// The direct PTX of each program of a model that checks pruned states: the simulation's
