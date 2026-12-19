@@ -137,18 +137,9 @@ pub(super) struct Applications<'p> {
 }
 
 impl<'p> Applications<'p> {
-    const ENTRIES: [Entry; 6] = [
-        Entry::Init,
-        Entry::PartialNext,
-        Entry::BoundInit,
-        Entry::BoundNext,
-        Entry::EnumerateNext,
-        Entry::Value,
-    ];
-
     /// An argument never entered in any mode can have no deferred effects
     pub(super) fn demanded(&self, id: ExprId) -> bool {
-        Self::ENTRIES
+        Entry::ALL
             .iter()
             .any(|&entry| self.sites.contains_key(&(id, entry)))
     }
@@ -178,7 +169,7 @@ impl<'p> Applications<'p> {
             if let Some(plan) = rules::Rules::stored_target(e, layout) {
                 apps.sites.entry((e.id(), Entry::Value)).or_insert(plan);
             }
-            for entry in Applications::ENTRIES {
+            for entry in Entry::ALL {
                 if let Ok(plan) = application(input, &mut apps.domains, e, entry) {
                     apps.sites.entry((e.id(), entry)).or_insert(plan);
                 }
@@ -308,7 +299,6 @@ fn application<'p>(
             _,
         ) => gap(e, "a Java method without a proven operand plan"),
         ExprKind::Builtin(b, args) => Ok(Application::EagerOperands(*b, args)),
-        _ if entry.evaluates_value() => Ok(Application::Value),
         ExprKind::And(_)
         | ExprKind::Or(_)
         | ExprKind::Label(_)
@@ -321,13 +311,55 @@ fn application<'p>(
         | ExprKind::Eq(..)
         | ExprKind::In(..)
         | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..) => Ok(Application::Walk),
+        | ExprKind::SquareAct(..) => {
+            if entry.evaluates_value() {
+                Ok(Application::Value)
+            } else {
+                Ok(Application::Walk)
+            }
+        }
         ExprKind::AngleAct(..)
         | ExprKind::Compose(..)
         | ExprKind::Enabled(_)
         | ExprKind::Temporal(..)
-        | ExprKind::Fresh(_) => gap(e, "an unsupported action entry"),
-        _ => Ok(Application::Predicate),
+        | ExprKind::Fresh(_) => {
+            if entry.evaluates_value() {
+                Ok(Application::Value)
+            } else {
+                gap(e, "an unsupported action entry")
+            }
+        }
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Not(_)
+        | ExprKind::Equiv(..)
+        | ExprKind::Neq(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::Choose(..)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(..)
+        | ExprKind::SetMap(..)
+        | ExprKind::FuncCons(..)
+        | ExprKind::FuncSet(..)
+        | ExprKind::Record(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(..)
+        | ExprKind::Field(..)
+        | ExprKind::Tuple(_)
+        | ExprKind::Product(_) => {
+            if entry.evaluates_value() {
+                Ok(Application::Value)
+            } else {
+                Ok(Application::Predicate)
+            }
+        }
     }
 }
 

@@ -55,6 +55,38 @@ impl Walk {
 }
 
 impl Entry {
+    /// Every evaluation entry mode in canonical order
+    pub const ALL: [Self; 6] = [
+        Self::Init,
+        Self::PartialNext,
+        Self::EnumerateNext,
+        Self::BoundInit,
+        Self::BoundNext,
+        Self::Value,
+    ];
+
+    /// Exhaustive index into [`Self::ALL`] so adding a variant requires updating `ALL`
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Init => 0,
+            Self::PartialNext => 1,
+            Self::EnumerateNext => 2,
+            Self::BoundInit => 3,
+            Self::BoundNext => 4,
+            Self::Value => 5,
+        }
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < Entry::ALL.len() {
+        assert!(Entry::ALL[i].index() == i);
+        i += 1;
+    }
+};
+
+impl Entry {
     /// Whether the expression must return a value rather than extend a state
     pub fn evaluates_value(self) -> bool {
         matches!(self, Self::Value | Self::BoundInit | Self::BoundNext)

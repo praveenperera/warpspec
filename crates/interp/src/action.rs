@@ -19,7 +19,7 @@ use crate::eval::{
 };
 use crate::list::List;
 use crate::value::{self, Value};
-use warpspec_sema::evaluation::{AfterAssigned, Walk};
+use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
 
 /// TLC prints operator arguments as part of the call but they are not state values
@@ -827,7 +827,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             && !matches!(value, Value::Bool(_))
             && let Some(source) = self.init_source(e)
         {
-            let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
+            let assigned = self.walk.entry(self.next, Option::is_some) == Entry::BoundInit;
             let nested = assigned || !source.literal;
             let message = if nested {
                 format!(
@@ -1028,9 +1028,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return Ok(false);
         }
         // only initial predicates entered before allAssigned are on CallStackTool’s stack
-        let building = self.walk == Walk::Init
+        let building = !self.next.is_empty()
             && !self.m.prog.init_sources.is_empty()
-            && self.next.iter().any(Option::is_none);
+            && self.walk.entry(self.next, Option::is_some) == Entry::Init;
         let r = self.step(e, env, k, act);
         if self.walk == Walk::Init
             && r.is_err()
