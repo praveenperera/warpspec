@@ -482,7 +482,8 @@ fn runtime_claim_records_startup_registers() {
 }
 
 #[test]
-fn family_builds_require_ordered_cursors() {
+fn family_models_without_the_ordered_walk_refuse() {
+    // trace_familycut predates the ordered walk, and its full walk names no family cursor
     use warpspec_abi::wire::claim::Stop;
     let run = search_model::<warpspec_host::generated::Models>("trace_familycut", 3);
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
@@ -498,4 +499,125 @@ fn successor_failure_binds_discovery_order() {
     assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv2"));
     assert_eq!(states, SeenStates::Recorded { states: vec![vec![0], vec![1]] });
     assert!(HostExit::admit(claim, registers, SeenStates::Recorded { states: vec![vec![1], vec![0]] }).is_err());
+}
+
+#[path = "fixtures/ordered.rs"]
+mod ordered;
+
+/// A BFS claim for the runner model `model` of `ordered::Models`
+fn ordered_claim(model: &str) -> warpspec_host::HostExit {
+    search_model::<ordered::Models>(model, 1)
+}
+
+/// The occurrence the interpreter replays: TLC action `action`, its `n`th emission from the
+/// parent with an empty cursor for the first, and never a copy
+fn replayed(action: u32, n: u64) -> warpspec_abi::wire::claim::Occurrence {
+    warpspec_abi::wire::claim::Occurrence { slot: action, cursor: if n == 0 { vec![] } else { vec![n] }, copy: 0 }
+}
+
+/// The occurrence, state and admission of each emission of `row`
+fn emissions(row: &warpspec_abi::wire::claim::Expansion) -> Vec<(warpspec_abi::wire::claim::Occurrence, Vec<u64>, warpspec_abi::wire::claim::Admission)> {
+    row.emissions.iter().map(|e| (e.occurrence.clone(), e.candidate.state.clone(), e.candidate.admission.clone())).collect()
+}
+
+#[test]
+fn a_string_named_model_binds_to_its_claim_name() {
+    use warpspec_host::generated::{Registry, Spec};
+    assert_eq!(<ordered::ordered_family::Params as Spec>::meta().name, "1:0123abcd");
+    assert!(<ordered::Models as Registry>::NAMES.contains(&"1:0123abcd"));
+    assert!(!<ordered::Models as Registry>::NAMES.contains(&"ordered_family"));
+    assert!(<ordered::Models as Registry>::NAMES.contains(&"ordered_cut"));
+    // the claim names the model by that string, and the run settles without rewriting it
+    let run = ordered_claim("1:0123abcd");
+    assert_eq!(run.claim().request().model.as_str(), "1:0123abcd");
+    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch(run.claim().request())).is_err());
+}
+
+#[test]
+fn an_ordered_family_model_settles_a_pass() {
+    // TLC v1.8.0: 6 states generated, 4 distinct, depth 3
+    let run = ordered_claim("1:0123abcd");
+    let SearchExit::Bfs(BfsExit::Finished { totals, roots }) = run.claim().outcome() else { panic!("{run:?}") };
+    assert_eq!(*roots, 1);
+    assert_eq!(*totals, WorkerStop { initial: 1, generated: 6, distinct: 4, queue: 0, diameter: 3 });
+    assert_eq!(run.claim().unverified_totals(), ClosingTotals::Bfs(*totals));
+    let (_, _, states) = run.into_parts();
+    let warpspec_host::SeenStates::Recorded { states } = states else { panic!("{states:?}") };
+    assert_eq!(states.len(), 4);
+}
+
+#[test]
+fn an_ordered_family_model_settles_a_kept_violation_in_replay_coordinates() {
+    use warpspec_abi::check_order::Fate;
+    use warpspec_abi::wire::claim::{Admission, SuccessorCheck};
+    // TLC v1.8.0: Inv fails at x = 2 after 3 generated and 3 distinct, one state left on the
+    // queue, the trace x = 0, then Take's second successor x = 2
+    let run = ordered_claim("ordered_family_inv");
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
+    assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Kept, .. }) if which.name.as_str() == "Inv" && which.index == 0), "{exit:?}");
+    assert_eq!(exit.history.rows.len(), 1);
+    // Take emits twice from the initial state, the second with the ordinal cursor
+    // `Cursor::matches` replays rather than the family cursor its slot walked
+    let row = emissions(&exit.history.rows[0]);
+    assert_eq!(row.iter().map(|(o, _, a)| (o.clone(), a.clone())).collect::<Vec<_>>(), [(replayed(0, 0), Admission::New), (replayed(0, 1), Admission::New)]);
+    assert_ne!(row[0].1, row[1].1);
+    assert_eq!(run.claim().unverified_totals(), ClosingTotals::Bfs(WorkerStop { initial: 1, generated: 3, distinct: 3, queue: 1, diameter: 2 }));
+}
+
+#[test]
+fn an_ordered_model_settles_a_pruned_violation() {
+    use warpspec_abi::wire::claim::{Admission, SuccessorCheck};
+    use warpspec_abi::check_order::Fate;
+    // TLC v1.8.0 on both: Inv fails on x = 2, which Keep prunes, exit 12, 3 generated and 2
+    // distinct. OrderedCut's trace is 0, 1, 2 and OrderedFamilyCut's 0, 2
+    for (model, rows) in [
+        ("ordered_cut", vec![vec![(replayed(0, 0), vec![1], Admission::New)], vec![(replayed(0, 0), vec![2], Admission::Pruned)]]),
+        ("ordered_family_cut", vec![vec![(replayed(0, 0), vec![1], Admission::New), (replayed(1, 0), vec![2], Admission::Pruned)]]),
+    ] {
+        let run = ordered_claim(model);
+        let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{model}: {run:?}") };
+        assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Pruned, .. }) if which.name.as_str() == "Inv"), "{model}: {exit:?}");
+        assert_eq!(exit.history.rows.iter().map(emissions).collect::<Vec<_>>(), rows, "{model}");
+        let ClosingTotals::Bfs(totals) = run.claim().unverified_totals() else { panic!("{model}") };
+        assert_eq!((totals.initial, totals.generated, totals.distinct), (1, 3, 2), "{model}");
+        let (_, _, states) = run.into_parts();
+        assert_eq!(states, warpspec_host::SeenStates::Recorded { states: vec![vec![0], vec![1]] }, "{model}");
+    }
+}
+
+#[test]
+fn an_error_in_next_settles_at_its_replay_occurrence() {
+    use warpspec_abi::RaisedKind;
+    // TLC v1.8.0: Up divides by zero from x = 1, exit 255, 2 generated and 2 distinct
+    let run = ordered_claim("ordered_div");
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
+    let ExpansionFault::Next { occurrence, fault } = &exit.failure else { panic!("{exit:?}") };
+    assert_eq!(*occurrence, replayed(0, 0));
+    assert_eq!(fault.raised, RaisedKind::Module);
+    // the failed build is no emission
+    assert_eq!(exit.history.rows.iter().map(|r| r.emissions.len()).collect::<Vec<_>>(), [1, 0]);
+    let ClosingTotals::Bfs(totals) = run.claim().unverified_totals() else { panic!("{run:?}") };
+    assert_eq!((totals.initial, totals.generated, totals.distinct), (1, 2, 2));
+}
+
+#[test]
+fn an_encoding_limit_stops_without_an_answer() {
+    use warpspec_abi::wire::claim::Stop;
+    use warpspec_abi::{SiteRef, classify_site};
+    // with 4-bit integers x = 16 leaves the encoding, where TLC goes on to 41 distinct states
+    let run = ordered_claim("ordered_overflow");
+    let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
+    let Stop::Encoding { site } = &stop.reason else { panic!("{stop:?}") };
+    assert!(matches!(classify_site(site.get()), SiteRef::Table(_) | SiteRef::None), "{site}");
+    assert_eq!(run.claim().unverified_totals(), ClosingTotals::Unavailable);
+}
+
+#[test]
+fn a_raising_constraint_is_refused() {
+    use warpspec_abi::wire::claim::Stop;
+    // TLC v1.8.0 stops on C's Assert at x = 2 with exit 14; the ordered build names a
+    // constraint that raised, which the claim does not carry
+    let run = ordered_claim("ordered_constraint_fault");
+    let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
+    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing constraint fault evidence"), "{stop:?}");
 }
