@@ -2206,11 +2206,8 @@ macro_rules! models {
                 }
 
                 fn original_builds(s: &Self::St, visit: &mut dyn FnMut(u32, u32, &Self::St) -> bool) -> Option<u32> {
-                    // the trace callback for a family omits its starting cursor
-                    #[allow(dead_code)]
-                    const FAM: u64 = 0;
-                    let families = { #[allow(unused_imports)] use $name::*; FAM };
-                    if families != 0 { return None; }
+                    // family callbacks omit the starting cursor needed to identify a build
+                    if $name::trace::FAMILY { return None; }
                     struct Builds<'a> {
                         visit: &'a mut dyn FnMut(u32, u32, &$name::State) -> bool,
                         complete: bool,

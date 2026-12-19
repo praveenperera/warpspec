@@ -4,6 +4,7 @@
 //! build time, which `cargo xtask verify sweep-check` writes for a batch of corpus models and
 //! `warpspec check` for the one model it checks. Only this file changes between runners, so
 //! a new model recompiles the model and the drivers' instances for it, not the library
+//! When `EXIT_REQUEST_ENV` is set, the runner executes the encoded exit request instead of CLI arguments.
 
 #[cfg(not(feature = "sweep"))]
 use warpspec_host::generated::Models;

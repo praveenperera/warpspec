@@ -4,7 +4,7 @@ use std::process::Command;
 use color_eyre::eyre::{Result, ensure};
 use serde::Deserialize;
 use warpspec_abi::wire::claim::{ExitClaim, Request};
-use warpspec_host::{HOST_VERSION, HostExit, Registers, SeenStates};
+use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenStates};
 
 // remote derivation keeps the host independent of serde's derive dependency
 #[derive(Deserialize)]
@@ -68,7 +68,7 @@ pub fn in_process(
 /// Reject a failed child even if it wrote a complete claim
 pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
     let output = command
-        .env("WARPSPEC_EXIT_REQUEST", serde_json::to_string(expected)?)
+        .env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?)
         .output()?;
     ensure!(output.status.success(), "runner failed: {}", output.status);
     receive(expected, &output.stdout)

@@ -240,7 +240,7 @@ fn both(model: &str, search: Search) -> ExitClaim {
         .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
         .env(
-            "WARPSPEC_EXIT_REQUEST",
+            warpspec_host::EXIT_REQUEST_ENV,
             serde_json::to_string(&request).unwrap(),
         )
         .output()
@@ -366,6 +366,22 @@ fn continued_history_preserves_checks_and_seen_discovery() {
         panic!("{claim:?}")
     };
     assert_eq!(violations.len(), 2);
+    let prefix = ExitClaim::new(
+        claim.request().clone(),
+        SearchExit::Continue(ContinueExit::Finished {
+            violations: violations.clone(),
+            counts: FinishedCounts::Unavailable(history.clone()),
+        }),
+    ).unwrap();
+    assert_eq!(prefix.unverified_totals(), ClosingTotals::Unavailable);
+    for (state, accepted) in [(0, true), (1, false)] {
+        let result = warpspec_host::HostExit::admit(
+            prefix.clone(),
+            warpspec_host::Registers::Unchanged {},
+            warpspec_host::SeenStates::Recorded { states: vec![vec![state]] },
+        );
+        assert_eq!(result.is_ok(), accepted);
+    }
     for (event, name) in violations.iter().zip(["Inv1", "Inv2"]) {
         assert!(
             matches!(event,Event::Initial{ordinal:0,failure:InitialCheck::Invariant{which,..}} if which.name.as_str()==name)
@@ -407,9 +423,7 @@ fn missing_pruned_words_stop_at_the_original_init_position() {
 #[test]
 fn recorded_registers_and_invalid_state_sets() {
     use warpspec_abi::wire::claim::BfsExit;
-    use warpspec_host::{HostExit, Registers, SeenStates, rt};
-    rt::begin();
-    rt::reg_set(true, 0, 3, -8);
+    use warpspec_host::{HostExit, Registers, SeenStates};
     let request = Request {
         model: "counter".to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
@@ -426,7 +440,7 @@ fn recorded_registers_and_invalid_state_sets() {
     };
     let claim = ExitClaim::new(request, SearchExit::Bfs(BfsExit::Finished(totals))).unwrap();
     let registers = || Registers::Recorded {
-        entries: rt::snapshot().into_iter().collect(),
+        entries: vec![(3, -8)],
     };
     for states in [
         vec![vec![1]],
@@ -441,5 +455,43 @@ fn recorded_registers_and_invalid_state_sets() {
     let wire: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
     assert_eq!(wire["registers"]["entries"], serde_json::json!([[3, -8]]));
     assert_eq!(wire["seen_states"]["kind"], "verify");
-    rt::begin();
+}
+
+warpspec_host::models!(register_model => "fixtures/register_model.rs" [runtime]);
+
+fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) -> warpspec_host::HostExit {
+    let request = Request {
+        model: model.to_owned().try_into().unwrap(),
+        words: words.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    M::with(model, warpspec_host::generated::ClaimSearch(&request)).unwrap().unwrap()
+}
+
+#[test]
+fn runtime_claim_records_startup_registers() {
+    let (claim, registers, _) = search_model::<Models>("register_model", 1).into_parts();
+    assert!(matches!(claim.outcome(), SearchExit::Bfs(BfsExit::InitFailure(_))));
+    assert_eq!(registers, warpspec_host::Registers::Recorded { entries: vec![(3, -8)] });
+}
+
+#[test]
+fn family_builds_require_ordered_cursors() {
+    use warpspec_abi::wire::claim::Stop;
+    let run = search_model::<warpspec_host::generated::Models>("trace_familycut", 3);
+    let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
+    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing original build evidence"), "{stop:?}");
+}
+
+#[test]
+fn successor_failure_binds_discovery_order() {
+    use warpspec_abi::wire::claim::SuccessorCheck;
+    use warpspec_host::{HostExit, SeenStates};
+    let (claim, registers, states) = search_model::<warpspec_host::generated::Models>("trace_invdepths", 1).into_parts();
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = claim.outcome() else { panic!("{claim:?}") };
+    assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv2"));
+    assert_eq!(states, SeenStates::Recorded { states: vec![vec![0], vec![1]] });
+    assert!(HostExit::admit(claim, registers, SeenStates::Recorded { states: vec![vec![1], vec![0]] }).is_err());
 }

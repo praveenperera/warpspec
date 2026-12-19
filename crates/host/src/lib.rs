@@ -1023,7 +1023,7 @@ mod gpu {
 /// The runner's whole run: parses the command line, runs the command with the generated
 /// models `M` lists, and prints its JSON
 pub fn main<M: Registry>() -> Result<()> {
-    if let Some(request) = std::env::var_os("WARPSPEC_EXIT_REQUEST") {
+    if let Some(request) = std::env::var_os(EXIT_REQUEST_ENV) {
         use std::io::Write;
         let request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
         std::io::stdout().lock().write_all(&generated_claim::<M>(request)?)?;
@@ -1363,6 +1363,9 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
     })
 }
 
+/// Environment variable that carries the encoded exit request
+pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
+
 /// Version of the host context, independent of the embedded search ABI
 pub const HOST_VERSION: u64 = 1;
 
@@ -1399,6 +1402,40 @@ pub struct HostExit {
     registers: Registers,
     /// Original discoveries or the obligation to establish them
     seen_states: SeenStates,
+}
+
+/// The checked candidates in discovery order, including incomplete Init prefixes
+fn recorded_discoveries(outcome: &warpspec_abi::wire::claim::SearchExit) -> Option<impl Iterator<Item = &Vec<u64>>> {
+    use warpspec_abi::wire::claim::{
+        Admission, BfsExit, Candidate, Expansion, ContinueExit, DfidExit, FatalEvent, FinishedCounts, History, SearchExit,
+    };
+
+    fn parts(h: &History) -> (&[Candidate], &[Expansion]) { (&h.roots, &h.rows) }
+    let (roots, rows) = match outcome {
+        SearchExit::Bfs(BfsExit::InitFailure(i)) | SearchExit::Dfid(DfidExit::InitFailure(i)) =>
+            (i.checked.as_slice(), &[][..]),
+        SearchExit::Bfs(BfsExit::ExpansionFailure(e)) | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::TemporalNext(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::Lasso(e)) => parts(&e.history),
+        SearchExit::Continue(ContinueExit::Finished {
+            counts: FinishedCounts::Recorded(h) | FinishedCounts::Unavailable(h), ..
+        }) => parts(h),
+        SearchExit::Continue(ContinueExit::Interrupted { terminal, .. }) => match terminal.as_ref() {
+            FatalEvent::Init(i) => (i.checked.as_slice(), &[][..]),
+            FatalEvent::Expansion(e) => parts(&e.history),
+            FatalEvent::TemporalNext(e) => parts(&e.history),
+            FatalEvent::SafetyTemporal(e) => parts(&e.history),
+            FatalEvent::Lasso(e) => parts(&e.history),
+        },
+        SearchExit::Bfs(BfsExit::Finished(_) | BfsExit::Paused(_))
+        | SearchExit::Dfid(DfidExit::Finished { .. })
+        | SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Simulate(_) => return None,
+    };
+    Some(roots.iter()
+        .chain(rows.iter().flat_map(|row| row.emissions.iter().map(|e| &e.candidate)))
+        .filter(|c| c.admission == Admission::New)
+        .map(|c| &c.state))
 }
 
 impl HostExit {
@@ -1447,15 +1484,22 @@ impl HostExit {
                     .all(|s| s.len() as u64 == claim.request().words.get() && distinct.insert(s)),
                 "invalid seen states"
             );
+            let discoveries = recorded_discoveries(claim.outcome());
             let count = match claim.unverified_totals() {
                 ClosingTotals::Bfs(t) => Some(t.distinct),
                 ClosingTotals::Dfid(t) => Some(t.distinct),
-                ClosingTotals::Unavailable => None,
+                ClosingTotals::Unavailable => {
+                    ensure!(discoveries.is_some(), "missing discovery evidence");
+                    None
+                }
             };
             ensure!(
                 count.is_none_or(|n| n == states.len() as u64),
                 "wrong discovery count"
             );
+            if let Some(expected) = discoveries {
+                ensure!(expected.eq(states), "wrong discovery sequence");
+            }
         }
         Ok(Self {
             claim,

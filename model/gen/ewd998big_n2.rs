@@ -1716,7 +1716,7 @@ pub mod trace {
     const FAMW: usize = 1;
 
     /// Whether the slots build one successor per value a cursor walks
-    const FAMILY: bool = false;
+    pub const FAMILY: bool = false;
 
     /// `it` as a cursor of the module's width, zero past its end
     fn ws_cursor(it: &[u64]) -> [u64; FAMW] {
