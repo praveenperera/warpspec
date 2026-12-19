@@ -310,6 +310,11 @@ fn feature(stem: &str, int_bits: Option<u32>, handles: &[&str]) {
         cmd
     };
     let mut build = rustc();
+    if reference == "support/packed.rs"
+        && warpspec_lir::traced::SlotShape::of(module).is_ok_and(|s| s.family)
+    {
+        build.args(["--cfg", "family"]);
+    }
     if module.intern.is_some() {
         // the arena's crate and the value core it builds on, as the runner's tree holds them
         run(rustc()

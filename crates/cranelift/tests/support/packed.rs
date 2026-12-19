@@ -37,9 +37,14 @@ impl model::TraceSink for Trace<'_> {
         } else {
             model::FAULT_OVERFLOW
         };
+        let recorded = if cfg!(family) {
+            cursor.to_vec()
+        } else {
+            Vec::new()
+        };
         self.1
             .fault
-            .get_or_insert_with(|| (slot, code, site, cursor.to_vec()));
+            .get_or_insert_with(|| (slot, code, site, recorded));
         false
     }
 

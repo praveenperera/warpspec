@@ -39,12 +39,13 @@ pub fn compile(
     request: CompileRequest,
     options: CompileOptions,
 ) -> Result<CompiledPackage, Failure> {
-    compile_with(spec, cfg, request, Options::default(), options)
+    compile_with(spec, cfg, None, request, Options::default(), options)
 }
 
 fn compile_with(
     spec: &str,
     cfg: Option<&str>,
+    isolated_imports: Option<&[&str]>,
     request: CompileRequest,
     interp_options: Options,
     options: CompileOptions,
@@ -55,6 +56,21 @@ fn compile_with(
         || spec.with_extension("cfg"),
         |name| spec.with_file_name(name).with_extension("cfg"),
     );
+    let (_staged, spec, cfg) = if let Some(imports) = isolated_imports {
+        let tmp = tempfile::tempdir().expect("stage isolated imports");
+        let src_dir = spec.parent().expect("spec directory");
+        let spec_dst = tmp.path().join(spec.file_name().expect("spec filename"));
+        let cfg_dst = tmp.path().join(cfg.file_name().expect("cfg filename"));
+        std::fs::copy(&spec, &spec_dst).expect("copy spec");
+        std::fs::copy(&cfg, &cfg_dst).expect("copy cfg");
+        for extra in imports {
+            std::fs::copy(src_dir.join(extra), tmp.path().join(extra))
+                .expect("copy isolated import");
+        }
+        (Some(tmp), spec_dst, cfg_dst)
+    } else {
+        (None, spec, cfg)
+    };
     let snapshot = startup(
         &spec,
         &cfg,
@@ -97,7 +113,19 @@ fn package(name: &str, request: CompileRequest) -> Result<CompiledPackage, Failu
         int_bits: matches!(name, "ewd998_n4" | "ewd998big_n4" | "ewd998p5_n4").then_some(6),
         ..Default::default()
     };
-    compile_with(spec, cfg, request, interp_options, options)
+    let isolated_imports = match name {
+        // keep any local Java override for Bits out of the fixture, matching xtask's catalog
+        "trace_hanoi" => Some(&["Hanoi.tla", "Bits.tla"][..]),
+        _ => None,
+    };
+    compile_with(
+        spec,
+        cfg,
+        isolated_imports,
+        request,
+        interp_options,
+        options,
+    )
 }
 
 /// A verified verdict module from the named source
