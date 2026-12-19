@@ -1205,3 +1205,96 @@ mod tests {
         assert!(e.downcast::<Stopped>().expect("a stop").trace.is_none());
     }
 }
+
+/// The ordered claim walk numbers roots at depth one and visits only shortest paths
+pub(crate) struct Iterations {
+    bound: std::num::NonZeroU64,
+    limit: u64,
+    roots: usize,
+    marks: Vec<VisitMark>,
+    pending: Vec<usize>,
+    counts: warpspec_abi::search_counts::DfidCounts,
+    found: bool,
+}
+
+#[derive(Clone, Copy)]
+struct VisitMark {
+    depth: u64,
+    expanded: u64,
+    done: bool,
+}
+
+impl Iterations {
+    pub(crate) fn begin(bound: std::num::NonZeroU64, roots: usize, generated: u64) -> Result<Self> {
+        use warpspec_abi::search_counts::InitBatch;
+        let counts = InitBatch { size: generated, inserted: roots as u64 }.close()
+            .ok_or_else(|| color_eyre::eyre::eyre!("invalid initial vector"))?;
+        Ok(Self {
+            bound, limit: 1, roots, counts, found: roots != 0, pending: Vec::new(),
+            marks: vec![VisitMark { depth: 1, expanded: 0, done: false }; roots],
+        })
+    }
+
+    pub(crate) fn next(&mut self) -> Option<(usize, warpspec_abi::wire::claim::Visit)> {
+        loop {
+            while let Some(id) = self.pending.pop() {
+                let mark = &mut self.marks[id];
+                if mark.done || mark.expanded == self.limit {
+                    continue;
+                }
+                mark.expanded = self.limit;
+                return Some((id, warpspec_abi::wire::claim::Visit::Iteration {
+                    depth: mark.depth.try_into().expect("depths start at one"),
+                    limit: self.limit.try_into().expect("limits start at two"),
+                    unchecked: 0,
+                }));
+            }
+            if !self.found || self.limit == self.bound.get() {
+                return None;
+            }
+            self.limit += 1;
+            self.found = false;
+            self.pending.extend((0..self.roots).rev());
+        }
+    }
+
+    pub(crate) fn expanded(&mut self, parent: usize, row: &warpspec_abi::wire::claim::Expansion) -> Result<()> {
+        use warpspec_abi::wire::claim::Admission;
+        let depth = self.marks[parent].depth + 1;
+        let before = self.marks.len();
+        let start = self.pending.len();
+        let mut done = true;
+        for e in &row.emissions {
+            let id = match e.candidate.admission {
+                Admission::New => {
+                    self.marks.push(VisitMark { depth, expanded: 0, done: false });
+                    self.marks.len() - 1
+                }
+                Admission::Seen { discovery } => usize::try_from(discovery)?,
+                Admission::Pruned => continue,
+                Admission::BeforeInsertion => color_eyre::eyre::bail!("unfinished depth-first row"),
+            };
+            let child = self.marks[id];
+            done &= child.done;
+            if depth < self.limit && child.depth == depth && !child.done {
+                self.pending.push(id);
+            }
+        }
+        self.pending[start..].reverse();
+        self.marks[parent].done = done;
+        let added = self.marks.len() - before;
+        self.found |= added != 0;
+        self.counts = self.counts.credit(row.emissions.len() as u64, added as u64)
+            .ok_or_else(|| color_eyre::eyre::eyre!("depth-first count overflow"))?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> warpspec_abi::wire::claim::DfidExit {
+        use warpspec_abi::wire::claim::{Completion, DfidExit};
+        DfidExit::Finished {
+            bound: self.bound,
+            counts: self.counts,
+            completion: if self.found { Completion::BoundReached } else { Completion::Exhausted },
+        }
+    }
+}

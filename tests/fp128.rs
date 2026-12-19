@@ -188,3 +188,165 @@ fn a_checkpoint_resumes_only_at_the_width_it_was_saved_with() {
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{v}");
     }
 }
+
+#[path = "support/pipeline.rs"]
+mod pipeline;
+#[path = "../src/runner.rs"]
+pub mod runner;
+
+#[test]
+fn ordered_runner_keeps_counts_and_capacity_stops_across_storage_modes() {
+    use runner::{
+        jit::JitRun,
+        storage::{Storage, Table, search},
+    };
+    use warpspec_abi::{
+        CapacityKind,
+        search_counts::ClosingTotals,
+        wire::claim::{Request, Search, SearchExit, Stop},
+    };
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
+    let fixture = pipeline::Fixture::load(
+        "Ring",
+        "---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+====",
+        "INIT Init\nNEXT Next",
+    )
+    .unwrap();
+    let package = fixture
+        .compile(
+            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
+            Default::default(),
+        )
+        .unwrap();
+    let request = Request {
+        model: "Ring".to_owned().try_into().unwrap(),
+        words: package.lir().unwrap().meta.words.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    let run = JitRun::new(&package, &request).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for table in [
+        Table::Automatic,
+        Table::Exact,
+        Table::Wide,
+        Table::Compact(16.try_into().unwrap()),
+    ] {
+        for spill in [
+            None,
+            Some((dir.path().to_owned(), 0)),
+            Some((dir.path().to_owned(), 32)),
+        ] {
+            let policy = Storage {
+                table: table.clone(),
+                spill,
+                workers: std::num::NonZeroUsize::new(2),
+                ..Default::default()
+            };
+            let exit = search(&run, &policy).unwrap();
+            let ClosingTotals::Bfs(t) = exit.claim().unverified_totals() else {
+                panic!("{exit:?}")
+            };
+            assert_eq!((t.generated, t.distinct, t.diameter), (4, 3, 3));
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+    }
+    let small = Storage {
+        slots: std::num::NonZeroU64::new(2),
+        ..Default::default()
+    };
+    let stopped = search(&run, &small).unwrap();
+    assert!(
+        matches!(stopped.claim().outcome(),SearchExit::Stopped(e) if e.reason == Stop::Capacity {limit:CapacityKind::TableFull})
+    );
+    assert_eq!(
+        stopped.claim().unverified_totals(),
+        ClosingTotals::Unavailable
+    );
+}
+
+#[test]
+fn ordered_runner_keeps_the_first_parent_when_workers_find_two_failures() {
+    use runner::{
+        jit::JitRun,
+        storage::{Memory, Storage, Table, policy, search},
+    };
+    use warpspec_abi::{
+        CapacityKind,
+        search_counts::ClosingTotals,
+        wire::claim::{BfsExit, ExpansionFault, Request, Search, SearchExit, Stop},
+    };
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    let fixture = pipeline::Fixture::load(
+        "Branch",
+        r"---- MODULE Branch ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN x' \in 1..2 ELSE x' = x + 2
+Inv == x < 3
+====",
+        "INIT Init\nNEXT Next\nINVARIANT Inv",
+    )
+    .unwrap();
+    let package = fixture
+        .compile(
+            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
+            Default::default(),
+        )
+        .unwrap();
+    let request = Request {
+        model: "Branch".to_owned().try_into().unwrap(),
+        words: package.lir().unwrap().meta.words.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    let run = JitRun::new(&package, &request).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (table, memory) in [
+        (Table::Exact, Memory::Automatic),
+        (Table::Wide, Memory::AutoRam(32)),
+        (
+            Table::Compact(16.try_into().unwrap()),
+            Memory::Spill {
+                dir: dir.path().to_owned(),
+                ram: Some(0),
+            },
+        ),
+    ] {
+        let mut storage = policy(
+            Storage {
+                table,
+                workers: std::num::NonZeroUsize::new(2),
+                ..Default::default()
+            },
+            memory,
+        )
+        .unwrap();
+        let exit = search(&run, &storage).unwrap();
+        let ClosingTotals::Bfs(t) = exit.claim().unverified_totals() else {
+            panic!("{exit:?}")
+        };
+        assert_eq!((t.generated, t.distinct, t.queue), (4, 4, 1));
+        let SearchExit::Bfs(BfsExit::ExpansionFailure(e)) = exit.claim().outcome() else {
+            panic!("{exit:?}")
+        };
+        assert!(matches!(e.failure, ExpansionFault::Check(_)));
+        assert_eq!(e.history.rows.len(), 2);
+        assert_eq!(e.history.rows[1].parent, 1);
+        assert_eq!(e.history.rows[1].emissions[0].candidate.state, [3]);
+        storage.frontier = std::num::NonZeroU64::new(1);
+        let stopped = search(&run, &storage).unwrap();
+        assert!(
+            matches!(stopped.claim().outcome(),SearchExit::Stopped(e) if e.reason == Stop::Capacity {limit:CapacityKind::FrontierFull})
+        );
+    }
+}

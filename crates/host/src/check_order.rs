@@ -2604,36 +2604,30 @@ where
 
 /// Record admissions in generation order, not in fingerprint table order
 pub(crate) struct Discoveries<P: Spec> {
-    ids: std::collections::HashMap<P::Fp, u64>,
     states: Vec<P::St>,
 }
 
 impl<P: Spec> Discoveries<P> {
     pub(crate) fn new() -> Self {
-        Self { ids: Default::default(), states: vec![] }
+        Self { states: vec![] }
     }
 
     pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
         self.states.into_iter().map(|s| s.as_ref()[..P::words()].to_vec()).collect()
     }
 
-    fn admit(&mut self, state: P::St) -> warpspec_abi::wire::claim::Candidate {
-        use std::collections::hash_map::Entry;
+    fn admit(&mut self, index: &mut crate::explore::ClaimIndex, state: P::St)
+        -> Result<warpspec_abi::wire::claim::Candidate, crate::explore::IndexStop>
+    {
         use warpspec_abi::wire::claim::{Admission, Candidate};
-        let admission = match self.ids.entry(P::fp(&state)) {
-            Entry::Occupied(id) => Admission::Seen {
-                discovery: *id.get(),
-            },
-            Entry::Vacant(id) => {
-                id.insert(self.states.len() as u64);
+        let admission = match index.admit::<P>(&self.states, &state)? {
+            Some(discovery) => Admission::Seen { discovery },
+            None => {
                 self.states.push(state);
                 Admission::New
             }
         };
-        Candidate {
-            state: state.as_ref()[..P::words()].to_vec(),
-            admission,
-        }
+        Ok(Candidate { state: state.as_ref()[..P::words()].to_vec(), admission })
     }
 }
 
@@ -2704,6 +2698,7 @@ impl ReplayCursor {
 
 /// What stops a claim's expansion row at an ordered build
 enum RowStop {
+    Storage(crate::explore::IndexStop),
     /// A failure the claim states as TLC's answer
     Fault(warpspec_abi::wire::claim::ExpansionFault),
     /// A value outside the state encoding, at its site
@@ -2832,6 +2827,13 @@ pub(crate) fn original_search<P: Spec>(
     use crate::generated::{BuildOutcome, OrderedWalk};
     let mode = request.search.mode();
     let meta = P::meta();
+    let mut table = crate::explore::ClaimIndex::new::<P>()?;
+    let capacity = |stop| match stop {
+        crate::explore::IndexStop::Error(e) => Err(e),
+        crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
+            reason: Stop::Capacity { limit }, progress: Progress::Unavailable,
+        })),
+    };
     let batch = mode.init_batch() == InitBatch::Whole;
     use crate::generated::claim_refusal as refusal;
     if batch && meta.init_error.is_some() {
@@ -2870,7 +2872,10 @@ pub(crate) fn original_search<P: Spec>(
         }
         let state = P::init()[index];
         if !walk {
-            let root = seen.admit(state);
+            let root = match seen.admit(&mut table, state) {
+                Ok(root) => root,
+                Err(stop) => return capacity(stop),
+            };
             let new = root.admission == Admission::New;
             history.roots.push(root);
             if !new {
@@ -2948,7 +2953,7 @@ pub(crate) fn original_search<P: Spec>(
             end: WalkEnd::EmptyInit,
         }));
     }
-    if meta.init_error.is_some() || meta.init_generated != history.roots.len() as u64 || batch {
+    if meta.init_error.is_some() || meta.init_generated != history.roots.len() as u64 || walk {
         return Ok(refusal(
             "missing search evidence after Init",
             crate::init_order::claim_progress::<P>(
@@ -2966,14 +2971,29 @@ pub(crate) fn original_search<P: Spec>(
     let mut frontier = BreadthFirst::begin(prefix);
     let mut level_end = seen.states.len();
     let mut level = 1u64;
-    while history.rows.len() < seen.states.len() {
-        let index = history.rows.len();
-        if index == level_end {
+    let mut dfid = match request.search {
+        Search::Dfid { bound } => Some(crate::dfid::Iterations::begin(bound, level_end, prefix.emitted)?),
+        _ => None,
+    };
+    table.start_level(level_end);
+    let mut rows = crate::explore::OrderedRows::new(dfid.is_none() && meta.runtime.is_none());
+    loop {
+        let (index, visit) = if let Some(iterations) = &mut dfid {
+            let Some(next) = iterations.next() else { break };
+            next
+        } else if history.rows.len() < seen.states.len() {
+            (history.rows.len(), Visit::Dequeue)
+        } else {
+            break;
+        };
+        if dfid.is_none() && index == level_end {
             level_end = seen.states.len();
+            table.start_level(level_end);
             level = level
                 .checked_add(1)
                 .ok_or_else(|| eyre!("level overflow"))?;
         }
+        if let Visit::Iteration { depth, .. } = visit { level = depth.get(); }
         if meta.runtime.is_some() {
             crate::rt::set_level(level);
             crate::rt::expand_begin();
@@ -2982,18 +3002,24 @@ pub(crate) fn original_search<P: Spec>(
         let before = seen.states.len();
         let mut row = Expansion {
             parent: index as u64,
-            visit: Visit::Dequeue,
+            visit,
             emissions: vec![],
         };
         let mut stop = None;
         let mut built = 0u64;
+        let mut failed_action = None;
         let mut replay = ReplayCursor::default();
-        let walk = P::ordered_builds(&state, &mut |b| {
+        if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
+        let walk = rows.walk::<P>(&state, &mut |b| {
             if b.copies == 0 {
                 stop = Some(RowStop::Refusal("malformed original build evidence"));
                 return true;
             }
             built = built.saturating_add(u64::from(b.copies));
+            if built >= u64::from(u32::MAX) {
+                stop = Some(RowStop::Refusal("missing original build evidence"));
+                return true;
+            }
             let Some(action) = meta
                 .tlc_action_ids
                 .get(b.slot as usize)
@@ -3003,14 +3029,34 @@ pub(crate) fn original_search<P: Spec>(
                 stop = Some(RowStop::Refusal("missing TLC action evidence"));
                 return true;
             };
+            // DFID builds the entire action vector before checking its first element
+            if let Some(failed) = failed_action {
+                if action != failed {
+                    return true;
+                }
+                if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
+                    stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
+                    return true;
+                }
+                if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                    *unchecked += u64::from(b.copies);
+                }
+                return false;
+            }
             match b.outcome {
                 BuildOutcome::Kept => {
-                    for _ in 0..b.copies {
+                    for copy in 0..b.copies {
                         let Some(occurrence) = replay.next(action) else {
                             stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        let candidate = seen.admit(*b.state);
+                        let candidate = match seen.admit(&mut table, *b.state) {
+                            Ok(c) => c,
+                            Err(error) => {
+                                stop = Some(RowStop::Storage(error));
+                                return true;
+                            }
+                        };
                         let new = candidate.admission == Admission::New;
                         let emission = row.emissions.len() as u64;
                         row.emissions.push(Emission {
@@ -3044,6 +3090,11 @@ pub(crate) fn original_search<P: Spec>(
                                 });
                             } else {
                                 stop = Some(RowStop::Fault(ExpansionFault::Check(failure)));
+                                if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                                    *unchecked = u64::from(b.copies - copy - 1);
+                                    failed_action = Some(action);
+                                    return false;
+                                }
                                 return true;
                             }
                         }
@@ -3051,7 +3102,7 @@ pub(crate) fn original_search<P: Spec>(
                     false
                 }
                 BuildOutcome::Pruned { code } => {
-                    for _ in 0..b.copies {
+                    for copy in 0..b.copies {
                         let Some(occurrence) = replay.next(action) else {
                             stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
                             return true;
@@ -3066,6 +3117,11 @@ pub(crate) fn original_search<P: Spec>(
                         // TLC stops at the first copy whose check fails
                         if code != 0 {
                             stop = Some(pruned_failure::<P>(mode, code));
+                            if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                                *unchecked = u64::from(b.copies - copy - 1);
+                                failed_action = Some(action);
+                                return false;
+                            }
                             return true;
                         }
                     }
@@ -3115,9 +3171,20 @@ pub(crate) fn original_search<P: Spec>(
         }
         match stop {
             None => {}
+            Some(RowStop::Storage(error)) => return capacity(error),
             Some(RowStop::Fault(failure)) => {
+                if let (Search::Dfid { bound }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
+                    let last = history.rows.last().expect("failed row");
+                    if last.emissions.last().is_some_and(|e| e.occurrence.slot == occurrence.slot)
+                        || emitted > 0 && matches!(last.visit, Visit::Iteration { limit, .. } if limit < *bound)
+                    {
+                        return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
+                    }
+                }
                 let exit = ExpansionExit { history, failure };
-                return Ok(if mode == CheckMode::Continue {
+                return Ok(if dfid.is_some() {
+                    SearchExit::Dfid(DfidExit::ExpansionFailure(exit))
+                } else if mode == CheckMode::Continue {
                     SearchExit::Continue(ContinueExit::Interrupted {
                         earlier: events,
                         terminal: Box::new(FatalEvent::Expansion(exit)),
@@ -3129,14 +3196,14 @@ pub(crate) fn original_search<P: Spec>(
             Some(RowStop::Unchecked) => {
                 let delta =
                     ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Inserted);
-                let progress = delta
+                let progress = delta.filter(|_| dfid.is_none())
                     .and_then(|d| frontier.as_mut()?.expand(d))
                     .map_or(Progress::Unavailable, Progress::WorkerStop);
                 return Ok(refusal("missing successor invariant evidence", progress));
             }
             Some(RowStop::Encoding(site)) => {
                 let delta = ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Settled);
-                let progress = delta
+                let progress = delta.filter(|_| dfid.is_none())
                     .and_then(|d| frontier.as_mut()?.expand(d))
                     .filter(|counts| counts.reachable())
                     .map_or(Progress::Unavailable, Progress::WorkerStop);
@@ -3147,6 +3214,10 @@ pub(crate) fn original_search<P: Spec>(
             }
             Some(RowStop::Refusal(why)) => return Ok(refusal(why, Progress::Unavailable)),
         }
+        if let Some(iterations) = &mut dfid {
+            iterations.expanded(index, history.rows.last().expect("just pushed"))?;
+            continue;
+        }
         let delta = ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Settled)
             .ok_or_else(|| eyre!("invalid expansion counts"))?;
         totals = frontier
@@ -3154,7 +3225,9 @@ pub(crate) fn original_search<P: Spec>(
             .and_then(|f| f.expand(delta))
             .ok_or_else(|| eyre!("invalid BFS counts"))?;
     }
-    Ok(if mode == CheckMode::Continue {
+    Ok(if let Some(iterations) = dfid {
+        SearchExit::Dfid(iterations.finish())
+    } else if mode == CheckMode::Continue {
         SearchExit::Continue(ContinueExit::Finished {
             violations: events,
             counts: FinishedCounts::Recorded(history),
@@ -4097,7 +4170,7 @@ mod tests {
                     view: false,
                     invariant_names: &["Inv"],
                     inv_one_code: false,
-                    dense_key_bits: 0,
+                    dense_key_bits: 8,
                     var_names: &["x"],
                     slot_names: &["A", "B", "Hidden"],
                     // slot 2 names no TLC action
@@ -4151,7 +4224,7 @@ mod tests {
             }
 
             fn fingerprint(s: &Self::St) -> u64 {
-                s[0] + 1
+                warpspec_store::dense::DenseKey::fingerprint(s[0] & 255)
             }
 
             fn fingerprint_hi(s: &Self::St) -> u64 {
@@ -4161,7 +4234,7 @@ mod tests {
             type Fp = u64;
 
             fn fp(s: &Self::St) -> u64 {
-                s[0] + 1
+                Self::fingerprint(s)
             }
 
             fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
@@ -4321,6 +4394,23 @@ mod tests {
             assert_eq!(refusal(&settle(vec![(1, 1, KEPT, 1), (0, 1, KEPT, 2)])), ACTIONS_OUT_OF_ORDER);
             assert_eq!(refusal(&settle(vec![(2, 1, KEPT, 1)])), "missing TLC action evidence");
             assert_eq!(refusal(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
+        }
+
+        #[test]
+        fn wide_claims_keep_colliding_low_words_after_the_index_moves_to_disk() {
+            use crate::{Storage, StorageTable};
+            let dir = std::env::temp_dir().join(format!("warpspec-wide-{}", std::process::id()));
+            // x = 256 has the same low hash as the root but a different high word
+            for spill in [None, Some((dir.clone(), 32))] {
+                let storage = Storage { table: StorageTable::Wide, spill, ..Default::default() };
+                let exit = storage.scope(|| settle(vec![(0, 2, KEPT, 256), (1, 1, KEPT, 9)]));
+                let row = &expansion(&exit).history.rows[0];
+                assert_eq!(row.emissions[0].candidate.admission, Admission::New);
+                assert_eq!(row.emissions[1].candidate.admission, Admission::Seen { discovery: 1 });
+                assert_eq!(row.emissions[2].candidate.state, [9]);
+            }
+            assert_eq!(dir.read_dir().unwrap().count(), 0);
+            std::fs::remove_dir(dir).unwrap();
         }
 
         #[test]

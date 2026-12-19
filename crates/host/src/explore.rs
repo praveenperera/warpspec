@@ -1874,3 +1874,309 @@ mod tests {
         assert!(align(&[[1u64], [2]], &[1, 2], &[(0, [1])], |_, _, _| {}).is_err());
     }
 }
+
+/// Visited keys for an ordered host search
+#[derive(Clone, Debug, Default)]
+pub enum Table {
+    /// Use a bitmap when the model proves that each state is its key
+    #[default]
+    Automatic,
+    /// Use one fingerprint word
+    Exact,
+    /// Use both independent fingerprint words
+    Wide,
+    /// Keep narrow keys in fixed-size buckets
+    Compact(std::num::NonZeroU64),
+}
+
+/// Resource limits for a single ordered search, independent of its verdict request
+#[derive(Clone, Debug, Default)]
+pub struct Storage {
+    /// Key representation
+    pub table: Table,
+    /// Fixed capacity, per level for compact searches
+    pub slots: Option<std::num::NonZeroU64>,
+    /// Maximum discoveries on a single level
+    pub frontier: Option<std::num::NonZeroU64>,
+    /// Maximum workers for independent parent expansions
+    pub workers: Option<std::num::NonZeroUsize>,
+    /// Spill directory and resident index budget in bytes
+    pub spill: Option<(PathBuf, u64)>,
+}
+
+thread_local! {
+    static POLICY: std::cell::RefCell<Storage> = std::cell::RefCell::default();
+}
+
+impl Storage {
+    /// Bind the policy to the synchronous model callback and restore it even on unwind
+    pub fn scope<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore(Storage);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                POLICY.replace(std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(POLICY.replace(self.clone()));
+        run()
+    }
+
+    /// Pass this search's policy to an isolated generated runner
+    pub fn configure(&self, cmd: &mut std::process::Command) {
+        match self.table {
+            Table::Automatic => {}
+            Table::Exact => { cmd.arg("--no-dense-bitmap"); }
+            Table::Wide => { cmd.arg("--fp128"); }
+            Table::Compact(n) => { cmd.arg("--compact").arg(n.to_string()); }
+        }
+        if let Some(n) = self.slots { cmd.arg("--slots").arg(n.to_string()); }
+        if let Some(n) = self.frontier { cmd.arg("--frontier").arg(n.to_string()); }
+        if let Some(n) = self.workers { cmd.arg("--workers").arg(n.to_string()); }
+        if let Some((dir, ram)) = &self.spill {
+            cmd.arg("--spill").arg(dir).arg("--spill-ram").arg(ram.to_string());
+        }
+    }
+
+    pub(crate) fn child() -> Result<Self> {
+        use clap::Parser;
+        use std::num::{NonZeroU64, NonZeroUsize};
+        #[derive(Parser)]
+        struct Args {
+            #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap"])]
+            fp128: bool,
+            #[arg(long, conflicts_with = "compact")]
+            no_dense_bitmap: bool,
+            #[arg(long)]
+            compact: Option<NonZeroU64>,
+            #[arg(long)]
+            slots: Option<NonZeroU64>,
+            #[arg(long)]
+            frontier: Option<NonZeroU64>,
+            #[arg(long)]
+            workers: Option<NonZeroUsize>,
+            #[arg(long, requires = "spill_ram")]
+            spill: Option<PathBuf>,
+            #[arg(long, requires = "spill")]
+            spill_ram: Option<u64>,
+        }
+        let args = Args::try_parse()?;
+        let table = if let Some(n) = args.compact { Table::Compact(n) }
+            else if args.fp128 { Table::Wide }
+            else if args.no_dense_bitmap { Table::Exact }
+            else { Table::Automatic };
+        Ok(Self { table, slots: args.slots, frontier: args.frontier, workers: args.workers,
+            spill: args.spill.zip(args.spill_ram) })
+    }
+}
+
+use crate::generated::{CSet, Fp128};
+use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
+use warpspec_abi::CapacityKind;
+
+enum Index {
+    Narrow(std::collections::HashMap<u64, u64>),
+    Wide(std::collections::HashMap<Fp128, u64>),
+    Bitmap(AtomicBitmap),
+    Compact(CSet),
+    Disk(crate::spill::cpu::DiskIndex),
+}
+
+pub(crate) enum IndexStop {
+    Full(CapacityKind),
+    Error(Report),
+}
+
+impl From<Report> for IndexStop {
+    fn from(error: Report) -> Self { Self::Error(error) }
+}
+
+/// IDs are assigned by the ordered walk, never by a table's iteration order
+pub(crate) struct ClaimIndex {
+    policy: Storage,
+    index: Index,
+    level_start: u64,
+    // membership-only sets need the discovery number when a key repeats
+    representatives: Vec<Vec<usize>>,
+}
+
+impl ClaimIndex {
+    pub(crate) fn new<P: Spec>() -> Result<Self> {
+        let mut policy = POLICY.with_borrow(Clone::clone);
+        let meta = P::meta();
+        if policy.slots.is_none() && policy.spill.is_none() && !matches!(policy.table, Table::Compact(_)) {
+            let auto = crate::generated::AutoArgs::default().config()?;
+            policy.spill = Some((auto.dir, auto.ram));
+        }
+        let dense = DenseKey::new(meta.dense_key_bits).filter(|key| {
+            policy.slots.is_none() && policy.spill.as_ref().is_some_and(|(_, ram)| key.bytes() <= ram / 4)
+                && P::words() == 1 && !meta.symmetry && !meta.view && meta.intern.is_none()
+                && P::init().iter().all(|s| key.fingerprints(s.as_ref()[0], P::fingerprint(s)))
+        });
+        let index = match policy.table {
+            Table::Automatic => match dense {
+                Some(key) => Index::Bitmap(AtomicBitmap::new(key)),
+                None => Index::Narrow(Default::default()),
+            },
+            Table::Exact => Index::Narrow(Default::default()),
+            Table::Wide => Index::Wide(Default::default()),
+            Table::Compact(n) => {
+                color_eyre::eyre::ensure!((crate::cset::MIN_NB..=1 << 32).contains(&n.get()), "invalid compact bucket count");
+                match &policy.spill {
+                    Some((dir, ram)) if n.get() * 64 >= *ram => Index::Disk(crate::spill::cpu::DiskIndex::create(dir)?),
+                    _ => Index::Compact(CSet::new(n.get())?),
+                }
+            }
+        };
+        Ok(Self { policy, index, level_start: 0, representatives: Vec::new() })
+    }
+
+    pub(crate) fn start_level(&mut self, start: usize) { self.level_start = start as u64; }
+
+    fn key<P: Spec>(&self, state: &P::St) -> Fp128 {
+        let hi = if matches!(self.policy.table, Table::Wide) { P::fingerprint_hi(state).max(1) } else { 0 };
+        Fp128 { lo: P::fingerprint(state), hi }
+    }
+
+    fn spill<P: Spec>(&mut self, states: &[P::St]) -> Result<(), IndexStop> {
+        let Some((dir, _)) = &self.policy.spill else {
+            return Err(IndexStop::Full(CapacityKind::CompactSetFull));
+        };
+        let mut disk = crate::spill::cpu::DiskIndex::create(dir)?;
+        for (id, s) in states.iter().enumerate() {
+            if disk.admit(self.key::<P>(s), id as u64)?.is_some() {
+                return Err(IndexStop::Error(eyre!("duplicate discovery during spill")));
+            }
+        }
+        self.representatives = Vec::new();
+        self.index = Index::Disk(disk);
+        Ok(())
+    }
+
+    pub(crate) fn admit<P: Spec>(&mut self, states: &[P::St], state: &P::St) -> Result<Option<u64>, IndexStop> {
+        let key = self.key::<P>(state);
+        let id = states.len() as u64;
+        let resident = match &self.index {
+            Index::Bitmap(bits) => bits.bytes(),
+            Index::Compact(_) => match self.policy.table {
+                Table::Compact(n) => n.get().saturating_mul(64),
+                _ => unreachable!(),
+            },
+            Index::Narrow(map) => (map.capacity() as u64).saturating_mul(16),
+            Index::Wide(map) => (map.capacity() as u64).saturating_mul(24),
+            Index::Disk(_) => 0,
+        };
+        if !matches!(self.index, Index::Disk(_)) && self.policy.spill.as_ref().is_some_and(|(_, ram)| resident.saturating_add(if self.representatives.is_empty() { 0 } else { id.saturating_mul(8) }) >= *ram) {
+            self.spill::<P>(states)?;
+        }
+        let prior = match &mut self.index {
+            Index::Narrow(ids) => if let Some(&old) = ids.get(&key.lo) { Some(old) } else { ids.insert(key.lo, id) },
+            Index::Wide(ids) => if let Some(&old) = ids.get(&key) { Some(old) } else { ids.insert(key, id) },
+            Index::Disk(disk) => disk.admit(key, id)?,
+            Index::Bitmap(bits) => {
+                if !bits.key().fingerprints(state.as_ref()[0], key.lo) {
+                    return Err(IndexStop::Error(eyre!("invalid dense key")));
+                }
+                match bits.insert(state.as_ref()[0]) {
+                    Insert::Added => None,
+                    Insert::Present => Some(self.representative::<P>(states, key)?),
+                    Insert::Outside => return Err(IndexStop::Full(CapacityKind::TableFull)),
+                }
+            }
+            Index::Compact(set) if set.has(key.lo) => Some(self.representative::<P>(states, key)?),
+            Index::Compact(set) if set.add(key.lo) => None,
+            Index::Compact(_) => {
+                self.spill::<P>(states)?;
+                return self.admit::<P>(states, state);
+            }
+        };
+        if prior.is_none() {
+            let level = id - self.level_start;
+            let used = if matches!(self.policy.table, Table::Compact(_)) { level } else { id };
+            if self.policy.slots.is_some_and(|n| used >= n.get()) {
+                return Err(IndexStop::Full(CapacityKind::TableFull));
+            }
+            if self.policy.frontier.is_some_and(|n| level >= n.get()) {
+                return Err(IndexStop::Full(CapacityKind::FrontierFull));
+            }
+            if matches!(self.index, Index::Bitmap(_) | Index::Compact(_)) {
+                if states.len() == self.representatives.len().saturating_mul(16) {
+                    let size = self.representatives.len().saturating_mul(2).max(1);
+                    self.representatives = vec![Vec::new(); size];
+                    for (i, s) in states.iter().enumerate() {
+                        self.representatives[Self::bucket(P::fingerprint(s), size)].push(i);
+                    }
+                }
+                let bucket = Self::bucket(key.lo, self.representatives.len());
+                self.representatives[bucket].push(states.len());
+            }
+        }
+        Ok(prior)
+    }
+
+    fn bucket(lo: u64, size: usize) -> usize {
+        (lo ^ (lo >> 32)) as usize & (size - 1)
+    }
+
+    fn representative<P: Spec>(&self, states: &[P::St], key: Fp128) -> Result<u64> {
+        let bucket = Self::bucket(key.lo, self.representatives.len());
+        self.representatives[bucket].iter().copied()
+            .find(|&i| P::fingerprint(&states[i]) == key.lo)
+            .map(|id| id as u64).ok_or_else(|| eyre!("missing discovery for visited key"))
+    }
+}
+
+/// Only effect-free walks can run ahead. Admission and checks always consume
+/// their results in the original parent and build order
+pub(crate) struct OrderedRows<St> {
+    workers: usize,
+    ready: std::collections::VecDeque<RecordedRow<St>>,
+}
+
+struct RecordedRow<St> {
+    builds: Vec<(u32, u32, crate::generated::BuildOutcome, St)>,
+    end: crate::generated::OrderedWalk,
+}
+
+impl<St: Copy + Sync + Send> OrderedRows<St> {
+    pub(crate) fn new(parallel: bool) -> Self {
+        let workers = if parallel { POLICY.with_borrow(|p| p.workers.map_or(1, |n| n.get())) } else { 1 };
+        Self { workers, ready: Default::default() }
+    }
+
+    pub(crate) fn prepare<P: Spec<St = St>>(&mut self, remaining: &[St]) {
+        use crate::generated::par_chunks_ordered;
+        if self.workers > 1 && remaining.len() > 1 && self.ready.is_empty() {
+            let batch = &remaining[..remaining.len().min(self.workers.saturating_mul(32))];
+            self.ready = par_chunks_ordered(&[batch], 1, self.workers, |_: &mut (), _, states| {
+                let mut builds = Vec::new();
+                let end = P::ordered_builds(&states[0], &mut |b| {
+                    builds.push((b.slot, b.copies, b.outcome, *b.state));
+                    false
+                });
+                RecordedRow { builds, end }
+            }).into();
+        }
+    }
+
+    pub(crate) fn walk<P: Spec<St = St>>(&mut self, parent: &St,
+        visit: &mut dyn FnMut(crate::generated::OrderedBuild<'_, St>) -> bool,
+    ) -> crate::generated::OrderedWalk {
+        use crate::generated::{OrderedBuild, OrderedWalk};
+        let Some(row) = self.ready.pop_front() else {
+            return P::ordered_builds(parent, visit);
+        };
+        let count = row.builds.iter().fold(0u32, |n, b| n.saturating_add(b.1));
+        if row.end != OrderedWalk::Walked(count) || count == u32::MAX {
+            return OrderedWalk::Malformed;
+        }
+        let mut visited = 0u32;
+        for (slot, copies, outcome, state) in row.builds {
+            visited += copies;
+            // the claim owner assigns replay coordinates from TLC action order
+            if visit(OrderedBuild { slot, copies, outcome, state: &state, cursor: &[] }) {
+                break;
+            }
+        }
+        OrderedWalk::Walked(visited)
+    }
+}

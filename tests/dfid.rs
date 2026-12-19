@@ -349,3 +349,107 @@ fn an_error_computing_a_successor_keeps_tlc_counts() {
         }
     }
 }
+
+#[path = "support/pipeline.rs"]
+mod pipeline;
+#[path = "../src/runner.rs"]
+pub mod runner;
+
+#[test]
+fn ordered_runner_deepens_until_the_ring_closes_or_an_invariant_fails() {
+    use runner::{dfid, jit::JitRun};
+    use warpspec_abi::search_counts::{ClosingTotals, DfidCounts};
+    use warpspec_abi::wire::claim::{
+        Completion, DfidExit, ExpansionFault, Request, Search, SearchExit, Visit,
+    };
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
+    let spec = "---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Inv == x < 2
+====";
+    for (cfg, depth, generated, distinct) in [
+        ("", 2, 2, 2),
+        ("", 3, 4, 3),
+        ("", 4, 7, 3),
+        ("INVARIANT Inv", 3, 4, 3),
+        ("INVARIANT First", 3, 4, 2),
+    ] {
+        let batch = cfg == "INVARIANT First";
+        let source = if batch {
+            spec.replace("x' = (x + 1) % 3", "x' \\in 1..3")
+                .replace("Inv == x < 2", "First == x < 1")
+        } else {
+            spec.to_owned()
+        };
+        let fixture =
+            pipeline::Fixture::load("Ring", &source, &format!("INIT Init\nNEXT Next\n{cfg}"))
+                .unwrap();
+        let package = fixture
+            .compile(
+                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
+                Default::default(),
+            )
+            .unwrap();
+        let request = Request {
+            model: "Ring".to_owned().try_into().unwrap(),
+            words: package.lir().unwrap().meta.words.try_into().unwrap(),
+            deadlock: true,
+            liveness: false,
+            search: Search::Bfs,
+        };
+        assert!(dfid::request(request.clone(), 1.try_into().unwrap()).is_err());
+        let request = dfid::request(request, depth.try_into().unwrap()).unwrap();
+        let exit = JitRun::new(&package, &request).unwrap().search().unwrap();
+        let claim = exit.claim();
+        assert_eq!(
+            claim.unverified_totals(),
+            ClosingTotals::Dfid(DfidCounts {
+                generated,
+                distinct
+            })
+        );
+        match claim.outcome() {
+            SearchExit::Dfid(DfidExit::Finished { completion, .. }) if cfg.is_empty() => {
+                assert_eq!(
+                    *completion,
+                    if depth == 4 {
+                        Completion::Exhausted
+                    } else {
+                        Completion::BoundReached
+                    }
+                );
+            }
+            SearchExit::Dfid(DfidExit::ExpansionFailure(e)) if !cfg.is_empty() => {
+                assert!(matches!(e.failure, ExpansionFault::Check(_)));
+                if batch {
+                    assert_eq!(e.history.rows.len(), 1);
+                    assert!(matches!(
+                        e.history.rows[0].visit,
+                        Visit::Iteration { unchecked: 2, .. }
+                    ));
+                    assert_eq!(e.history.rows[0].emissions[0].candidate.state, [1]);
+                    continue;
+                }
+                let path: Vec<_> = e
+                    .history
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row.visit {
+                        Visit::Iteration { limit, depth, .. } if limit.get() == 3 => Some((
+                            depth.get(),
+                            row.parent,
+                            row.emissions[0].candidate.state.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(path, [(1, 0, vec![1]), (2, 1, vec![2])]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

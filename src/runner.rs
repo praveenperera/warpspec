@@ -12,10 +12,14 @@ use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenSta
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{CanonValue, Tree};
 
+#[path = "runner/dfid.rs"]
+pub mod dfid;
 #[path = "runner/jit.rs"]
 pub mod jit;
 #[path = "runner/native.rs"]
 pub mod native;
+#[path = "runner/storage.rs"]
+pub mod storage;
 
 // remote derivation keeps the host independent of serde's derive dependency
 #[derive(Deserialize)]

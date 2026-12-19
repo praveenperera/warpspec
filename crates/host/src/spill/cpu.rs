@@ -806,3 +806,66 @@ mod tests {
         assert_eq!(eng.hot_grows, 1);
     }
 }
+
+/// Disk index for ordered claims. Chain links are discovery IDs plus one, so
+/// moving the index never changes a parent or a witness already in the claim
+pub(crate) struct DiskIndex {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+}
+
+impl DiskIndex {
+    const HEADS: u64 = 65536;
+
+    pub(crate) fn create(dir: &std::path::Path) -> Result<Self> {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(dir)?;
+        let pid = std::process::id();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("warpspec-{pid}-{n}.idx"));
+        let file = std::fs::File::options().read(true).write(true).create_new(true).open(&path)?;
+        let index = Self { file, path };
+        index.file.set_len(Self::HEADS * 8)?;
+        Ok(index)
+    }
+
+    fn offset(id: u64) -> Result<u64> {
+        id.checked_mul(24).and_then(|n| n.checked_add(Self::HEADS * 8))
+            .ok_or_else(|| color_eyre::eyre::eyre!("spill index overflow"))
+    }
+
+    pub(crate) fn admit(&mut self, key: crate::generated::Fp128, id: u64) -> Result<Option<u64>> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let bucket = (key.lo ^ key.hi) % Self::HEADS * 8;
+        let mut word = [0; 8];
+        self.file.seek(SeekFrom::Start(bucket))?;
+        self.file.read_exact(&mut word)?;
+        let head = u64::from_le_bytes(word);
+        let mut link = head;
+        while let Some(prior) = link.checked_sub(1) {
+            color_eyre::eyre::ensure!(prior < id, "invalid spill chain");
+            self.file.seek(SeekFrom::Start(Self::offset(prior)?))?;
+            self.file.read_exact(&mut word)?;
+            let lo = u64::from_le_bytes(word);
+            self.file.read_exact(&mut word)?;
+            if key.lo == lo && key.hi == u64::from_le_bytes(word) {
+                return Ok(Some(prior));
+            }
+            self.file.read_exact(&mut word)?;
+            link = u64::from_le_bytes(word);
+            color_eyre::eyre::ensure!(link <= prior, "invalid spill link");
+        }
+        self.file.seek(SeekFrom::Start(Self::offset(id)?))?;
+        for n in [key.lo, key.hi, head] { self.file.write_all(&n.to_le_bytes())?; }
+        self.file.seek(SeekFrom::Start(bucket))?;
+        self.file.write_all(&(id + 1).to_le_bytes())?;
+        Ok(None)
+    }
+}
+
+impl Drop for DiskIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
