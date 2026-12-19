@@ -2,202 +2,18 @@
 //! they decode into TLA+ values, so a backend can print a state without compiling decoder
 //! code for its spec
 //!
-//! The generator binds one to the verified model, mirroring the
-//! decoders emitted into the generated Rust (`crates/lir/src/rust_emit/decode.rs`), so a state
-//! decodes and prints here exactly as the CPU runner prints it
-
-use std::{borrow::Cow, cmp::Ordering};
+//! The same reader runs here and in standalone Rust models. Only this crate constructs
+//! layouts from external data; models embed the checked positions and universes
 
 use serde::{Deserialize, Serialize};
 
 use crate::value::Val;
 
-fn function(v: &Val) -> Vec<(Cow<'_, Val>, &Val)> {
-    match v {
-        Val::Seq(xs) => xs
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (Cow::Owned(Val::Int(i as i64 + 1)), x))
-            .collect(),
-        Val::Rec(xs) => xs
-            .iter()
-            .map(|(k, x)| (Cow::Owned(Val::Str(k.clone())), x))
-            .collect(),
-        Val::Fun(xs) => xs.iter().map(|(k, x)| (Cow::Borrowed(k), x)).collect(),
-        _ => unreachable!("function-like value"),
-    }
-}
+/// Dependency-free reader compiled into standalone Rust models
+pub const READER_SOURCE: &str = include_str!("layout/reader.rs");
 
-/// Bits `off..off + width` of state word `word`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pos {
-    pub word: usize,
-    pub off: u32,
-    pub width: u32,
-}
-
-/// The members of a function-like value by key, keyed as TLC prints the function: one on
-/// `1..n` as a sequence, one on names as a record, any other as `k :> v` pairs
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Map<T> {
-    Seq(Vec<T>),
-    Rec(Vec<(String, T)>),
-    Fun(Vec<(Val, T)>),
-}
-
-impl<T> Map<T> {
-    fn members(&self) -> Box<dyn Iterator<Item = &T> + '_> {
-        match self {
-            Map::Seq(xs) => Box::new(xs.iter()),
-            Map::Rec(xs) => Box::new(xs.iter().map(|(_, x)| x)),
-            Map::Fun(xs) => Box::new(xs.iter().map(|(_, x)| x)),
-        }
-    }
-
-    /// The value with each member decoded by `f`
-    fn decode(&self, mut f: impl FnMut(&T) -> Option<Val>) -> Option<Val> {
-        Some(match self {
-            Map::Seq(xs) => Val::Seq(xs.iter().map(f).collect::<Option<_>>()?),
-            Map::Rec(xs) => Val::Rec(
-                xs.iter()
-                    .map(|(n, x)| Some((n.clone(), f(x)?)))
-                    .collect::<Option<_>>()?,
-            ),
-            Map::Fun(xs) => Val::Fun(
-                xs.iter()
-                    .map(|(k, x)| Some((k.clone(), f(x)?)))
-                    .collect::<Option<_>>()?,
-            ),
-        })
-    }
-}
-
-/// A packed value's type: how the bits of one leaf, or of a wide sequence's two leaves, decode
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Ty {
-    /// The bits plus `lo`
-    Int {
-        lo: i64,
-    },
-    /// An integer with a closed upper bound, excluding unused bit patterns
-    Range {
-        lo: i64,
-        hi: i64,
-    },
-    Bool,
-    /// An index into universe `univ`
-    Enum {
-        univ: usize,
-    },
-    /// A bitset over the first `len` members of universe `univ`
-    Set {
-        univ: usize,
-        len: u32,
-    },
-    /// A length of `len_bits` bits, at most `cap`, then the elements head first, `elem_bits` each
-    Seq {
-        elem: Box<Ty>,
-        cap: u64,
-        len_bits: u32,
-        elem_bits: u32,
-    },
-    /// A record whose fields differ between values: the index of its field set in `tag_bits`
-    /// bits, then every field any field set has, a field present when its `shapes` list the index.
-    /// An index in `atoms` is a plain value, such as a `NULL` the records stand in for
-    Var {
-        tag_bits: u32,
-        fields: Vec<VarField>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        atoms: Vec<(u64, Val)>,
-    },
-    /// A record or function with a fixed domain, its members packed in order from bit 0
-    Map(Map<Field>),
-    /// A function whose domain varies, such as a bag: a bitset over universe `univ` (its
-    /// domain), then each key's value in `val.bits` bits, in universe order
-    Dom(Dom<Box<Field>>),
-    /// A handle into the model's interned-value arena, which only the arena decodes
-    /// ([`Layout::decode_var_with`])
-    Handle,
-}
-
-/// A function whose domain is a subset of universe `univ`, decoded as the generated model
-/// decodes it: a sequence when its domain is `1..n`, else a record when every key in it is
-/// a name (`names`, one per key of `univ`), else `k :> v` pairs
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Dom<T> {
-    pub univ: usize,
-    pub names: Vec<bool>,
-    pub val: T,
-}
-
-/// A member of a packed record or function
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Field {
-    pub bits: u32,
-    pub ty: Ty,
-}
-
-/// A field of a `Ty::Var` record
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VarField {
-    pub name: String,
-    /// The field set indices whose records have this field
-    pub shapes: Vec<u64>,
-    pub bits: u32,
-    pub ty: Ty,
-}
-
-/// One part of a sparse set member's order key: the `width` bits at `key_off` of the key are
-/// the member's bits at `off`, reversed and complemented when they are a bitset, as TLC
-/// orders sets by their least differing member
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyPart {
-    pub key_off: u32,
-    pub off: u32,
-    pub width: u32,
-    pub set: bool,
-}
-
-/// Where a variable's value sits in the state
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Lay {
-    /// A value stored whole in one leaf
-    Leaf { at: Pos, ty: Ty },
-    /// A sequence wider than a word, its bits from the lowest in `parts`: each part but the
-    /// last fills its word, and the last holds the rest
-    Wide { parts: Vec<Pos>, ty: Ty },
-    /// A bitset over universe `univ` split into chunks, chunk `c` holding members from `64 * c`
-    Set { univ: usize, chunks: Vec<Pos> },
-    /// A set over a large universe: a member count, then one slot per possible member, the
-    /// first `count` holding the members' order keys in value order, each mapped back to the
-    /// member's packed bits through `key`
-    Sparse {
-        count: Pos,
-        slots: Vec<Pos>,
-        key: Vec<KeyPart>,
-        ty: Ty,
-    },
-    /// A record or function whose members are placed apart
-    Map(Map<Lay>),
-    /// A length followed by independently placed sequence elements
-    Sequence { len: Pos, elems: Vec<Lay> },
-    /// A count followed by independently placed members in TLC order
-    Members { count: Pos, elems: Vec<Lay> },
-    /// A function whose domain varies: its domain as bitset chunks over the universe, chunk
-    /// `c` holding keys from `64 * c`, then one leaf of type `val` per key in universe order
-    Dom {
-        dom: Dom<Ty>,
-        chunks: Vec<Pos>,
-        vals: Vec<Pos>,
-    },
-}
-
-/// A state variable and where it sits
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Var {
-    pub name: String,
-    pub lay: Lay,
-}
+include!("layout/reader.rs");
+layout_types!(String; Serialize, Deserialize; #[serde(default, skip_serializing_if = "Vec::is_empty")]);
 
 /// How a model's states decode: its variables, in the order TLC's traces name them by, the
 /// action each successor slot belongs to, and the constants enums and sets index into. Built
@@ -224,27 +40,6 @@ impl Pos {
     }
 }
 
-impl Lay {
-    fn positions(&self, f: &mut impl FnMut(&Pos) -> Result<(), String>) -> Result<(), String> {
-        match self {
-            Self::Leaf { at, .. } => f(at),
-            Self::Wide { parts, .. } | Self::Set { chunks: parts, .. } => {
-                parts.iter().try_for_each(f)
-            }
-            Self::Sparse { count, slots, .. } => {
-                f(count)?;
-                slots.iter().try_for_each(f)
-            }
-            Self::Map(m) => m.members().try_for_each(|x| x.positions(f)),
-            Self::Sequence { len, elems } | Self::Members { count: len, elems } => {
-                f(len)?;
-                elems.iter().try_for_each(|x| x.positions(f))
-            }
-            Self::Dom { chunks, vals, .. } => chunks.iter().chain(vals).try_for_each(f),
-        }
-    }
-}
-
 /// A layout as read, before `Layout::new` checks it
 #[derive(Deserialize)]
 struct Unchecked {
@@ -260,32 +55,6 @@ impl TryFrom<Unchecked> for Layout {
     fn try_from(u: Unchecked) -> Result<Self, String> {
         Layout::new(u.words, u.vars, u.slots, u.univs)
     }
-}
-
-/// Bits `off..off + width` of the words `ws`, low word first, for `width` at most 64; 0
-/// past them
-fn words_bits(ws: &[u64], off: u32, width: u32) -> u128 {
-    let i = (off / 64) as usize;
-    let Some(&lo) = ws.get(i) else { return 0 };
-    let hi = ws.get(i + 1).copied().unwrap_or(0);
-    bits(
-        u128::from(lo) | (u128::from(hi) << 64),
-        off % 64,
-        width.min(64),
-    )
-}
-
-/// Bits `off..off + width` of `x`, 0 for an empty field
-fn bits(x: u128, off: u32, width: u32) -> u128 {
-    if width == 0 {
-        return 0;
-    }
-    let mask = if width >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << width) - 1
-    };
-    x.checked_shr(off).unwrap_or(0) & mask
 }
 
 /// The longest sequence a layout may hold. Elements of one value take no bits, so the
@@ -352,6 +121,13 @@ impl Layout {
     fn check_dom<T>(&self, d: &Dom<T>) -> Result<(), String> {
         self.check_univ(d.univ)?;
         let n = self.univs[d.univ].len();
+        if d.names
+            .iter()
+            .zip(&self.univs[d.univ])
+            .any(|(name, key)| *name && !matches!(key, Val::Str(_)))
+        {
+            return Err("a non-string domain key marked as a field name".into());
+        }
         if d.names.len() != n {
             return Err(format!(
                 "a map over {n} keys with {} name flags",
@@ -365,19 +141,25 @@ impl Layout {
         match lay {
             Lay::Leaf { at, ty } => {
                 self.check_pos(at)?;
-                self.check_ty(ty)
+                self.check_ty(ty, at.width)
             }
             Lay::Wide { parts, ty } => {
                 if parts.len() < 2 {
                     return Err("a wide value of fewer than two parts".into());
                 }
                 parts.iter().try_for_each(|p| self.check_pos(p))?;
+                if parts[..parts.len() - 1].iter().any(|p| p.width != 64) {
+                    return Err("a short interior word in a wide value".into());
+                }
                 if parts.len() == 2 {
-                    return self.check_ty(ty);
+                    return self.check_ty(ty, 64 + parts[1].width);
                 }
                 // past two words the decoder reads a sequence's fields word by word, each
                 // inside the parts' bits
-                let held: u64 = parts.iter().map(|p| u64::from(p.width)).sum();
+                let held = parts
+                    .iter()
+                    .try_fold(0u32, |n, p| n.checked_add(p.width))
+                    .ok_or("wide sequence exceeds the offset width")?;
                 match ty {
                     Ty::Seq {
                         elem,
@@ -388,12 +170,12 @@ impl Layout {
                         let bits = cap
                             .checked_mul(u64::from(*elem_bits))
                             .and_then(|b| b.checked_add(u64::from(*len_bits)));
-                        if bits.is_none_or(|b| b > held) || *cap > MAX_SEQ_LEN {
+                        if bits.is_none_or(|b| b > u64::from(held)) || *cap > MAX_SEQ_LEN {
                             return Err(format!(
                                 "a sequence of up to {cap} {elem_bits}-bit elements in {held} bits"
                             ));
                         }
-                        self.check_ty(elem)
+                        self.check_ty(elem, *elem_bits)
                     }
                     _ => Err(format!(
                         "a value of {} words that is no sequence of elements of a word",
@@ -422,7 +204,7 @@ impl Layout {
                         ));
                     }
                 }
-                self.check_ty(ty)
+                self.check_ty(ty, 64)
             }
             Lay::Sequence { len, elems } | Lay::Members { count: len, elems } => {
                 self.check_pos(len)?;
@@ -441,7 +223,7 @@ impl Layout {
                 }
                 chunks.iter().try_for_each(|p| self.check_pos(p))?;
                 vals.iter().try_for_each(|p| self.check_pos(p))?;
-                self.check_ty(&dom.val)
+                self.check_ty(&dom.val, vals.iter().map(|p| p.width).min().unwrap_or(64))
             }
         }
     }
@@ -449,9 +231,10 @@ impl Layout {
     /// Every value is packed into at most 128 bits, so a type whose parts need more, or a
     /// sequence that could decode more elements than its bits hold, is no layout the
     /// generator writes; refusing it bounds what decoding one value builds
-    fn check_ty(&self, ty: &Ty) -> Result<(), String> {
+    fn check_ty(&self, ty: &Ty, width: u32) -> Result<(), String> {
         let fits = |what: &str, bits: Option<u64>| match bits {
-            Some(b) if b <= 128 => Ok(()),
+            Some(b) if b <= u64::from(width) => Ok(()),
+            Some(b) if b <= 128 => Err(format!("{what} needs {b} bits in a {width}-bit field")),
             _ => Err(format!("{what} needs more than 128 bits")),
         };
         match ty {
@@ -495,23 +278,37 @@ impl Layout {
                         "a sequence of up to {cap} elements, past the {MAX_SEQ_LEN} a state can hold"
                     ));
                 }
-                self.check_ty(elem)
+                self.check_ty(elem, *elem_bits)
             }
             Ty::Var {
-                tag_bits, fields, ..
+                tag_bits,
+                fields,
+                atoms,
             } => {
                 let total = fields.iter().try_fold(u64::from(*tag_bits), |t, f| {
                     t.checked_add(u64::from(f.bits))
                 });
                 fits("a variant record", total)?;
-                fields.iter().try_for_each(|f| self.check_ty(&f.ty))
+                let mut tags = std::collections::BTreeSet::new();
+                let fits_tag = |tag: u64| tag.checked_shr(*tag_bits).unwrap_or(0) == 0;
+                if atoms
+                    .iter()
+                    .any(|(tag, _)| !fits_tag(*tag) || !tags.insert(*tag))
+                    || fields
+                        .iter()
+                        .flat_map(|f| &f.shapes)
+                        .any(|tag| !fits_tag(*tag) || tags.contains(tag))
+                {
+                    return Err("ambiguous or oversized variant tag".into());
+                }
+                fields.iter().try_for_each(|f| self.check_ty(&f.ty, f.bits))
             }
             Ty::Map(m) => {
                 let total = m
                     .members()
                     .try_fold(0u64, |t, f| t.checked_add(u64::from(f.bits)));
                 fits("a record or function", total)?;
-                m.members().try_for_each(|f| self.check_ty(&f.ty))
+                m.members().try_for_each(|f| self.check_ty(&f.ty, f.bits))
             }
             Ty::Dom(d) => {
                 self.check_dom(d)?;
@@ -521,7 +318,7 @@ impl Layout {
                     n.checked_mul(u64::from(d.val.bits))
                         .and_then(|b| b.checked_add(n)),
                 )?;
-                self.check_ty(&d.val.ty)
+                self.check_ty(&d.val.ty, d.val.bits)
             }
         }
     }
@@ -541,10 +338,24 @@ impl Layout {
         &self.slots
     }
 
-    /// Decode one variable, rejecting an invalid index, state or code
+    /// Variables in trace order for standalone reader generation
+    pub fn variables(&self) -> &[Var] {
+        &self.vars
+    }
+
+    /// Member tables in the order their indices address them
+    pub fn universes(&self) -> &[Vec<Val>] {
+        &self.univs
+    }
+
+    /// Occupied bits by word, excluding words with no leaves
+    pub fn masks(&self) -> &std::collections::BTreeMap<usize, u64> {
+        &self.masks
+    }
+
+    /// Decode a variable for the optional-value callback
     pub fn decode_var(&self, state: &[u64], i: usize) -> Option<Val> {
-        self.check_state(state).ok()?;
-        self.lay(state, &self.vars.get(i)?.lay, None)
+        self.try_decode_var(state, i).ok()
     }
 
     /// Decode one variable, resolving handles through the model's arena
@@ -554,24 +365,7 @@ impl Layout {
         i: usize,
         handle: &dyn Fn(u32) -> Val,
     ) -> Option<Val> {
-        self.check_state(state).ok()?;
-        self.lay(state, &self.vars.get(i)?.lay, Some(handle))
-    }
-
-    fn check_state(&self, state: &[u64]) -> Result<(), String> {
-        if state.len() != self.words {
-            return Err(format!(
-                "expected {} state words, got {}",
-                self.words,
-                state.len()
-            ));
-        }
-        for (i, word) in state.iter().enumerate() {
-            if word & !self.masks.get(&i).copied().unwrap_or(0) != 0 {
-                return Err(format!("nonzero padding in state word {i}"));
-            }
-        }
-        Ok(())
+        self.read_var(state, i, Some(handle)).ok()
     }
 
     /// Look up a slot from an untrusted trace without inventing an action
@@ -584,343 +378,16 @@ impl Layout {
         self.try_slot_name(k).unwrap_or("Next")
     }
 
-    /// Member `i` of universe `u`; a code past the universe is no value the encoding writes
-    fn member(&self, u: usize, i: u128) -> Option<Val> {
-        self.univs.get(u)?.get(usize::try_from(i).ok()?).cloned()
-    }
-
-    fn leaf(s: &[u64], p: &Pos) -> u128 {
-        bits(u128::from(s[p.word]), p.off, p.width)
-    }
-
-    /// The sequence of type `ty` whose fields `get(off, width)` reads
-    fn seq(
-        &self,
-        ty: &Ty,
-        get: impl Fn(u32, u32) -> u128,
-        h: Option<&dyn Fn(u32) -> Val>,
-    ) -> Option<Val> {
-        let Ty::Seq {
-            elem,
-            cap,
-            len_bits,
-            elem_bits,
-        } = ty
-        else {
-            unreachable!("only a sequence is decoded as one")
-        };
-        let n = u32::try_from(get(0, *len_bits)).ok()?;
-        if u64::from(n) > *cap {
-            return None;
-        }
-        if *elem_bits != 0
-            && (u64::from(n)..*cap).any(|i| {
-                let at = u64::from(*len_bits) + i * u64::from(*elem_bits);
-                u32::try_from(at).map_or(true, |at| get(at, *elem_bits) != 0)
-            })
-        {
-            return None;
-        }
-        Some(Val::Seq(
-            (0..n)
-                .map(|i| {
-                    let at = elem_bits
-                        .checked_mul(i)
-                        .and_then(|o| o.checked_add(*len_bits))
-                        .unwrap_or(u32::MAX);
-                    self.ty(elem, get(at, *elem_bits), h)
-                })
-                .collect::<Option<_>>()?,
-        ))
-    }
-
-    fn ty(&self, ty: &Ty, raw: u128, h: Option<&dyn Fn(u32) -> Val>) -> Option<Val> {
-        Some(match ty {
-            Ty::Handle => h?(u32::try_from(raw).ok()?),
-            // the generated decoder adds in i64, which wraps in a release build
-            Ty::Int { lo } => Val::Int((raw as u64 as i64).wrapping_add(*lo)),
-            Ty::Range { lo, hi } => {
-                let i = i128::from(*lo)
-                    .checked_add(i128::try_from(raw).ok()?)
-                    .and_then(|n| i64::try_from(n).ok())?;
-                if i > *hi {
-                    return None;
-                }
-                Val::Int(i)
-            }
-            Ty::Bool if raw > 1 => return None,
-            Ty::Bool => Val::Bool(raw != 0),
-            Ty::Enum { univ } => return self.member(*univ, raw),
-            Ty::Set { len, .. } if raw != bits(raw, 0, *len) => return None,
-            Ty::Set { univ, len } => Val::Set(
-                (0..*len)
-                    .filter(|&i| bits(raw, i, 1) != 0)
-                    .map(|i| self.member(*univ, u128::from(i)))
-                    .collect::<Option<_>>()?,
-            ),
-            Ty::Seq { .. } => return self.seq(ty, |off, width| bits(raw, off, width), h),
-            Ty::Var {
-                tag_bits,
-                fields,
-                atoms,
-            } => {
-                let k = bits(raw, 0, *tag_bits);
-                if let Some((_, v)) = atoms.iter().find(|(i, _)| u128::from(*i) == k) {
-                    return Some(v.clone());
-                }
-                let mut off = *tag_bits;
-                let mut out = Vec::new();
-                for f in fields {
-                    if f.shapes.iter().any(|&s| u128::from(s) == k) {
-                        out.push((f.name.clone(), self.ty(&f.ty, bits(raw, off, f.bits), h)?));
-                    }
-                    off = off.saturating_add(f.bits);
-                }
-                if out.is_empty() && !fields.is_empty() {
-                    return None;
-                }
-                Val::Rec(out)
-            }
-            Ty::Map(m) => {
-                let mut off = 0u32;
-                return m.decode(|f| {
-                    let v = self.ty(&f.ty, bits(raw, off, f.bits), h);
-                    off = off.saturating_add(f.bits);
-                    v
-                });
-            }
-            Ty::Dom(d) => {
-                let n = self.univs[d.univ].len() as u32;
-                return self.dom(
-                    d.univ,
-                    &d.names,
-                    |i| bits(raw, i as u32, 1) != 0,
-                    |i| {
-                        let at = d
-                            .val
-                            .bits
-                            .checked_mul(i as u32)
-                            .and_then(|o| o.checked_add(n))
-                            .unwrap_or(u32::MAX);
-                        self.ty(&d.val.ty, bits(raw, at, d.val.bits), h)
-                    },
-                );
-            }
-        })
-    }
-
-    /// The function with domain `{k \in univ : has(k)}` and values `val(k)`, keyed as the
-    /// generated decoder keys it (`crates/lir/src/rust_emit/decode.rs`)
-    fn dom(
-        &self,
-        univ: usize,
-        names: &[bool],
-        has: impl Fn(usize) -> bool,
-        mut val: impl FnMut(usize) -> Option<Val>,
-    ) -> Option<Val> {
-        let keys = &self.univs[univ];
-        // the universe positions of keys 1, 2, ..., as far as it holds them
-        let mut pre = Vec::new();
-        while let Some(i) = keys
-            .iter()
-            .position(|k| *k == Val::Int(pre.len() as i64 + 1))
-        {
-            pre.push(i);
-        }
-        let n = (0..keys.len()).filter(|&i| has(i)).count();
-        if n <= pre.len() && pre[..n].iter().all(|&i| has(i)) {
-            return Some(Val::Seq(
-                pre[..n].iter().map(|&i| val(i)).collect::<Option<_>>()?,
-            ));
-        }
-        let present: Vec<usize> = (0..keys.len()).filter(|&i| has(i)).collect();
-        Some(if present.iter().all(|&i| names[i]) {
-            Val::Rec(
-                present
-                    .into_iter()
-                    .map(|i| {
-                        let name = match &keys[i] {
-                            Val::Str(n) => n.clone(),
-                            other => other.to_string(),
-                        };
-                        Some((name, val(i)?))
-                    })
-                    .collect::<Option<_>>()?,
-            )
-        } else {
-            Val::Fun(
-                present
-                    .into_iter()
-                    .map(|i| Some((keys[i].clone(), val(i)?)))
-                    .collect::<Option<_>>()?,
-            )
-        })
-    }
-
-    // names follow TLC's intern order, not their spelling; without a common
-    // universe there is no evidence for the order of two different names
-    fn compare(&self, a: &Val, b: &Val) -> Option<Ordering> {
-        use Val::{Bool, Fun, Int, Model, Rec, Seq, Set, Str};
-        if a == b {
-            return Some(Ordering::Equal);
-        }
-        let typed = |s: &str| {
-            let mut chars = s.chars();
-            match (chars.next(), chars.next(), chars.next()) {
-                (Some(c), Some('_'), Some(_)) => Some(c),
-                _ => None,
-            }
-        };
-        match (a, b) {
-            (Int(x), Int(y)) => Some(x.cmp(y)),
-            (Bool(x), Bool(y)) => Some(x.cmp(y)),
-            (Model(x), Model(y)) if matches!((typed(x),typed(y)), (Some(t),Some(u)) if t != u) => {
-                None
-            }
-            (Str(_), Str(_)) | (Model(_), Model(_)) => self.univs.iter().find_map(|u| {
-                let i = u.iter().position(|v| v == a)?;
-                let j = u.iter().position(|v| v == b)?;
-                Some(i.cmp(&j))
-            }),
-            (Model(x), _) => typed(x).is_none().then_some(Ordering::Less),
-            (_, Model(y)) => typed(y).is_none().then_some(Ordering::Greater),
-            (Set(x), Set(y)) | (Seq(x), Seq(y)) => {
-                if x.len() != y.len() {
-                    return Some(x.len().cmp(&y.len()));
-                }
-                self.lex(x.iter().zip(y))
-            }
-            (Seq(_) | Rec(_) | Fun(_), Seq(_) | Rec(_) | Fun(_)) => {
-                let (x, y) = (function(a), function(b));
-                if x.len() != y.len() {
-                    return Some(x.len().cmp(&y.len()));
-                }
-                let keys = self.lex(x.iter().zip(&y).map(|(l, r)| (l.0.as_ref(), r.0.as_ref())))?;
-                if keys.is_ne() {
-                    return Some(keys);
-                }
-                self.lex(x.iter().zip(&y).map(|(l, r)| (l.1, r.1)))
-            }
-            _ => None,
-        }
-    }
-
-    fn lex<'a>(&self, pairs: impl Iterator<Item = (&'a Val, &'a Val)>) -> Option<Ordering> {
-        for (a, b) in pairs {
-            let order = self.compare(a, b)?;
-            if order.is_ne() {
-                return Some(order);
-            }
-        }
-        Some(Ordering::Equal)
-    }
-
-    fn lay(&self, s: &[u64], lay: &Lay, h: Option<&dyn Fn(u32) -> Val>) -> Option<Val> {
-        match lay {
-            Lay::Leaf { at, ty } => self.ty(ty, Self::leaf(s, at), h),
-            Lay::Wide { parts, ty } if parts.len() > 2 => {
-                let ws: Vec<u64> = parts.iter().map(|p| Self::leaf(s, p) as u64).collect();
-                self.seq(ty, |off, width| words_bits(&ws, off, width), h)
-            }
-            Lay::Wide { parts, ty } => self.ty(
-                ty,
-                Self::leaf(s, &parts[0]) | (Self::leaf(s, &parts[1]) << 64),
-                h,
-            ),
-            Lay::Set { univ, chunks } => {
-                let mut out = Vec::new();
-                for (c, p) in chunks.iter().enumerate() {
-                    let b = Self::leaf(s, p);
-                    for i in (0..p.width).filter(|&i| bits(b, i, 1) != 0) {
-                        out.push(self.member(*univ, 64 * c as u128 + u128::from(i))?);
-                    }
-                }
-                Some(Val::Set(out))
-            }
-            Lay::Sparse {
-                count,
-                slots,
-                key,
-                ty,
-            } => {
-                let n = usize::try_from(Self::leaf(s, count)).ok()?;
-                if slots.get(n..)?.iter().any(|p| Self::leaf(s, p) != 0) {
-                    return None;
-                }
-                Some(Val::Set(
-                    slots[..n]
-                        .iter()
-                        .map(|p| self.ty(ty, Self::member_bits(key, Self::leaf(s, p)), h))
-                        .collect::<Option<_>>()?,
-                ))
-            }
-            Lay::Sequence { len, elems } | Lay::Members { count: len, elems } => {
-                let n = usize::try_from(Self::leaf(s, len)).ok()?;
-                for unused in elems.get(n..)? {
-                    unused
-                        .positions(&mut |p| {
-                            if Self::leaf(s, p) == 0 {
-                                Ok(())
-                            } else {
-                                Err("unused element".into())
-                            }
-                        })
-                        .ok()?;
-                }
-                let values = elems[..n]
-                    .iter()
-                    .map(|x| self.lay(s, x, h))
-                    .collect::<Option<Vec<_>>>()?;
-                if matches!(lay, Lay::Members { .. })
-                    && !values
-                        .windows(2)
-                        .all(|v| self.compare(&v[0], &v[1]) == Some(Ordering::Less))
-                {
-                    return None;
-                }
-                Some(if matches!(lay, Lay::Sequence { .. }) {
-                    Val::Seq(values)
-                } else {
-                    Val::Set(values)
-                })
-            }
-            Lay::Map(m) => m.decode(|x| self.lay(s, x, h)),
-            Lay::Dom { dom, chunks, vals } => self.dom(
-                dom.univ,
-                &dom.names,
-                |i| bits(Self::leaf(s, &chunks[i / 64]), (i % 64) as u32, 1) != 0,
-                |i| self.ty(&dom.val, Self::leaf(s, &vals[i]), h),
-            ),
-        }
-    }
-
-    /// A sparse set member's packed bits from its order key (`gen/src/stage/sparse.rs`,
-    /// `code_bits`)
-    fn member_bits(key: &[KeyPart], k: u128) -> u128 {
-        key.iter().fold(0, |c, p| {
-            let b = bits(k, p.key_off, p.width);
-            let b = if p.set {
-                // the complement, reversed within the part's width
-                (!b & bits(u128::MAX, 0, p.width))
-                    .reverse_bits()
-                    .checked_shr(128 - p.width)
-                    .unwrap_or(0)
-            } else {
-                b
-            };
-            c | b << p.off
-        })
-    }
-
     /// Decode a complete state or identify the invalid word or variable
     pub fn try_decode(&self, state: &[u64]) -> Result<Vec<(&str, Val)>, String> {
-        self.check_state(state)?;
+        self.check_state(state)
+            .map_err(|e| format!("invalid packed state: {e:?}"))?;
         self.vars
             .iter()
             .map(|v| {
                 let value = self
                     .lay(state, &v.lay, None)
-                    .ok_or_else(|| format!("invalid packed value for {}", v.name))?;
+                    .map_err(|e| format!("invalid packed value for {}: {e:?}", v.name))?;
                 Ok((v.name.as_str(), value))
             })
             .collect()
@@ -944,6 +411,185 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn packed(ty: Ty, width: u32) -> Result<Layout, String> {
+        Layout::new(
+            1,
+            vec![Var {
+                name: "x".into(),
+                lay: Lay::Leaf {
+                    at: pos(0, 0, width),
+                    ty,
+                },
+            }],
+            vec![],
+            vec![vec![
+                Val::Str("a".into()),
+                Val::Str("b".into()),
+                Val::Str("c".into()),
+            ]],
+        )
+    }
+
+    #[test]
+    fn nullable_records_reject_unknown_tags_and_absent_payloads() {
+        let null = Val::Model("NULL".into());
+        let variant = Ty::Var {
+            tag_bits: 2,
+            fields: vec![
+                VarField {
+                    name: "a".into(),
+                    shapes: vec![1],
+                    bits: 2,
+                    ty: Ty::Enum { univ: 0 },
+                },
+                VarField {
+                    name: "b".into(),
+                    shapes: vec![2],
+                    bits: 3,
+                    ty: Ty::Set { univ: 0, len: 3 },
+                },
+            ],
+            atoms: vec![(0, null.clone())],
+        };
+        let layout = packed(
+            Ty::Seq {
+                elem: Box::new(variant),
+                cap: 2,
+                len_bits: 2,
+                elem_bits: 8,
+            },
+            20,
+        )
+        .unwrap();
+        let decode = |x| layout.try_decode_var(&[x], 0);
+        assert_eq!(decode(0), Ok(Val::Seq(vec![])));
+        assert_eq!(
+            decode(2 | (9 << 10)),
+            Ok(Val::Seq(vec![
+                null,
+                Val::Rec(vec![("a".into(), Val::Str("c".into()))])
+            ]))
+        );
+        assert_eq!(
+            decode(1 | ((2 | (5 << 4)) << 2)),
+            Ok(Val::Seq(vec![Val::Rec(vec![(
+                "b".into(),
+                Val::Set(vec![Val::Str("a".into()), Val::Str("c".into())])
+            )])]))
+        );
+        assert_eq!(
+            decode(3),
+            Err(DecodeError::Length {
+                count: 3,
+                capacity: 2
+            })
+        );
+        assert_eq!(decode(1 | (3 << 2)), Err(DecodeError::Tag(3)));
+        assert_eq!(
+            decode(1 | (13 << 2)),
+            Err(DecodeError::Member {
+                universe: 0,
+                index: 3
+            })
+        );
+        // null payload, absent field, element padding, inactive element, outer padding
+        for x in [
+            1 | (4 << 2),
+            1 | (17 << 2),
+            1 | (129 << 2),
+            1 << 10,
+            1 << 19,
+        ] {
+            assert_eq!(decode(x), Err(DecodeError::NonzeroTail));
+        }
+    }
+
+    #[test]
+    fn packed_domains_and_records_reject_unused_bits() {
+        let layout = packed(
+            Ty::Map(Map::Rec(vec![(
+                "m".into(),
+                Field {
+                    bits: 10,
+                    ty: Ty::Dom(Dom {
+                        univ: 0,
+                        names: vec![true; 3],
+                        val: Box::new(Field {
+                            bits: 2,
+                            ty: Ty::Enum { univ: 0 },
+                        }),
+                    }),
+                },
+            )])),
+            12,
+        )
+        .unwrap();
+        let decode = |x| layout.try_decode_var(&[x], 0);
+        let one = 2 | (2 << 5);
+        assert_eq!(
+            decode(one),
+            Ok(Val::Rec(vec![(
+                "m".into(),
+                Val::Rec(vec![("b".into(), Val::Str("c".into()))])
+            )]))
+        );
+        for extra in [1 << 3, 1 << 7, 1 << 9, 1 << 11] {
+            assert_eq!(decode(one | extra), Err(DecodeError::NonzeroTail));
+        }
+        let set = packed(Ty::Set { univ: 0, len: 2 }, 3).unwrap();
+        assert_eq!(set.try_decode_var(&[4], 0), Err(DecodeError::NonzeroTail));
+    }
+
+    #[test]
+    fn indices_and_widths_never_wrap_or_truncate() {
+        let layout = packed(Ty::Int { lo: 1 }, 64).unwrap();
+        assert_eq!(
+            layout.try_decode_var(&[u64::MAX], 0),
+            Err(DecodeError::Scalar(u64::MAX.into()))
+        );
+        assert_eq!(
+            layout.try_decode_var(&[0], 1),
+            Err(DecodeError::Variable(1))
+        );
+        assert_eq!(
+            layout.try_decode_var(&[], 0),
+            Err(DecodeError::WordCount {
+                expected: 1,
+                actual: 0
+            })
+        );
+        for (cap, elem_bits) in [(u64::MAX, 2), (2, u32::MAX), (2, 32)] {
+            assert!(
+                packed(
+                    Ty::Seq {
+                        elem: Box::new(Ty::Bool),
+                        cap,
+                        len_bits: 2,
+                        elem_bits
+                    },
+                    64
+                )
+                .is_err()
+            );
+        }
+        for atoms in [
+            vec![(0, Val::Bool(true)), (0, Val::Bool(false))],
+            vec![(2, Val::Bool(true))],
+        ] {
+            assert!(
+                packed(
+                    Ty::Var {
+                        tag_bits: 1,
+                        fields: vec![],
+                        atoms
+                    },
+                    1
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn nested_members_compare_size_then_values() {
@@ -1216,6 +862,10 @@ mod tests {
         raw = (raw & !(0xffu128 << 60)) | (99u128 << 60);
         let st = [raw as u64, (raw >> 64) as u64];
         assert_eq!(l.fmt_state(&st), "s = <<10, 11, 12, 13, 14, 15, 16, 99>>");
+        assert_eq!(
+            l.try_decode_var(&[st[0], st[1] | 0x80], 0),
+            Err(DecodeError::NonzeroTail)
+        );
     }
 
     #[test]

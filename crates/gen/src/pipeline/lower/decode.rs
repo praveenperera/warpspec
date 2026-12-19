@@ -23,7 +23,7 @@ use warpspec_trace::{
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::text::is_name;
 
-use super::rep::{Kind, Rep};
+use super::rep::{Kind, Rep, index};
 use super::state::Field;
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, Role, u64v};
@@ -36,6 +36,9 @@ pub(super) fn layout(
     schema: &StateSchema,
     slots: &[ExecutableSlot<'_>],
 ) -> LR<Layout> {
+    if schema.vars.len() != l.fields.len() || l.fields.len() != l.var_reps.len() {
+        return bug("decoder variable count disagrees with the packed layout");
+    }
     let mut decoder = Decoder {
         univs: Vec::new(),
         l,
@@ -74,14 +77,28 @@ fn pos(leaf: Option<Leaf>) -> LR<Pos> {
     })
 }
 
-fn atom(v: &CanonValue) -> LR<Val> {
-    Ok(match v.node() {
+/// An enum index can select a whole value, not just a scalar
+fn constant(v: &CanonValue) -> Val {
+    match v.node() {
         Node::Int(i) => Val::Int(i64::from(i)),
         Node::Bool(b) => Val::Bool(b),
         Node::Str(_) => Val::Str(atom_text(v)),
         Node::Model(_) => Val::Model(atom_text(v)),
-        _ => return bug("a non-scalar packed universe member"),
-    })
+        Node::Set(xs) => Val::Set(xs.iter().map(constant).collect()),
+        Node::Seq(xs) => Val::Seq(xs.iter().map(constant).collect()),
+        Node::Rec([]) => Val::Seq(Vec::new()),
+        Node::Rec(fs) if fs.iter().all(|(n, _)| is_name(n.as_str())) => Val::Rec(
+            fs.iter()
+                .map(|(n, x)| (n.as_str().to_owned(), constant(x)))
+                .collect(),
+        ),
+        Node::Rec(fs) => Val::Fun(
+            fs.iter()
+                .map(|(n, x)| (Val::Str(n.as_str().to_owned()), constant(x)))
+                .collect(),
+        ),
+        Node::Fun(xs) => Val::Fun(xs.iter().map(|(k, x)| (constant(k), constant(x))).collect()),
+    }
 }
 
 struct Decoder<'a, 'm> {
@@ -90,13 +107,13 @@ struct Decoder<'a, 'm> {
 }
 
 impl Decoder<'_, '_> {
-    fn universe<'v>(&mut self, values: impl Iterator<Item = &'v CanonValue>) -> LR<usize> {
-        let members = values.map(atom).collect::<LR<Vec<_>>>()?;
+    fn universe<'v>(&mut self, values: impl Iterator<Item = &'v CanonValue>) -> usize {
+        let members = values.map(constant).collect::<Vec<_>>();
         if let Some(i) = self.univs.iter().position(|u| *u == members) {
-            return Ok(i);
+            return i;
         }
         self.univs.push(members);
-        Ok(self.univs.len() - 1)
+        self.univs.len() - 1
     }
 
     fn field(&mut self, f: &Field, rep: &Rep) -> LR<Lay> {
@@ -107,13 +124,13 @@ impl Decoder<'_, '_> {
             (Field::Enum { leaf: p, values }, _) => leaf(
                 *p,
                 Packed::Enum {
-                    univ: self.universe(values.all())?,
+                    univ: self.universe(values.all()),
                 },
             ),
             (Field::BitSet { leaf: p, universe }, _) => leaf(
                 *p,
                 Packed::Set {
-                    univ: self.universe(universe.iter())?,
+                    univ: self.universe(universe.iter()),
                     len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
                 },
             ),
@@ -175,8 +192,8 @@ impl Decoder<'_, '_> {
                     Map::Fun(
                         keys.iter()
                             .zip(xs)
-                            .map(|(k, x)| Ok((atom(k)?, x)))
-                            .collect::<LR<_>>()?,
+                            .map(|(k, x)| (constant(k), x))
+                            .collect(),
                     )
                 };
                 Ok(Lay::Map(map))
@@ -318,7 +335,7 @@ pub fn pruned_trace(
     for (j, vals) in init.iter().enumerate() {
         for (i, v) in vals.iter().enumerate() {
             let mut ops = Vec::new();
-            constant_ops(v, &mut ops);
+            constant_ops(constant(v), &mut ops);
             trace.init.push(((j, i), ops));
         }
     }
@@ -339,46 +356,28 @@ fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
 }
 
 /// The visitor calls that decode `v`, as TLC prints it
-fn constant_ops(v: &CanonValue, out: &mut Vec<VisitOp>) {
-    match v.node() {
-        Node::Bool(b) => out.push(VisitOp::Bool(b)),
-        Node::Int(i) => out.push(VisitOp::Int(i64::from(i))),
-        Node::Str(s) => out.push(VisitOp::String(Reader.str_text(s).to_owned())),
-        Node::Model(_) => out.push(VisitOp::ModelValue(to_tlc_string(&Reader, v))),
-        Node::Set(xs) | Node::Seq(xs) => {
-            let kind = if matches!(v.node(), Node::Set(_)) {
-                warpspec_abi::KIND_SET
-            } else {
-                warpspec_abi::KIND_SEQ
-            };
-            out.push(VisitOp::Open(kind));
-            xs.iter().for_each(|x| constant_ops(x, out));
+fn constant_ops(v: Val, out: &mut Vec<VisitOp>) {
+    let list = |kind, xs: Vec<Val>, out: &mut Vec<VisitOp>| {
+        out.push(VisitOp::Open(kind));
+        xs.into_iter().for_each(|x| constant_ops(x, out));
+        out.push(VisitOp::Close);
+    };
+    match v {
+        Val::Bool(b) => out.push(VisitOp::Bool(b)),
+        Val::Int(i) => out.push(VisitOp::Int(i)),
+        Val::Str(s) => out.push(VisitOp::String(s)),
+        Val::Model(s) => out.push(VisitOp::ModelValue(s)),
+        Val::Set(xs) => list(warpspec_abi::KIND_SET, xs, out),
+        Val::Seq(xs) => list(warpspec_abi::KIND_SEQ, xs, out),
+        Val::Rec(fs) => {
+            out.push(VisitOp::Open(warpspec_abi::KIND_REC));
+            for (name, x) in fs {
+                out.push(VisitOp::Field(name));
+                constant_ops(x, out);
+            }
             out.push(VisitOp::Close);
         }
-        Node::Rec(fs) => {
-            if fs.is_empty() {
-                out.push(VisitOp::Open(warpspec_abi::KIND_SEQ));
-                out.push(VisitOp::Close);
-            } else {
-                let as_rec = fs.iter().all(|(n, _)| is_name(Reader.str_text(n)));
-                out.push(VisitOp::Open(if as_rec {
-                    warpspec_abi::KIND_REC
-                } else {
-                    warpspec_abi::KIND_FUN
-                }));
-                for (n, x) in fs {
-                    let text = Reader.str_text(n).to_owned();
-                    if as_rec {
-                        out.push(VisitOp::Field(text));
-                    } else {
-                        out.push(VisitOp::String(text));
-                    }
-                    constant_ops(x, out);
-                }
-                out.push(VisitOp::Close);
-            }
-        }
-        Node::Fun(kvs) => {
+        Val::Fun(kvs) => {
             out.push(VisitOp::Open(warpspec_abi::KIND_FUN));
             for (k, x) in kvs {
                 constant_ops(k, out);
@@ -483,7 +482,7 @@ impl Visit<'_> {
             Rep::Tuple(rs) => {
                 Self::open(b, warpspec_abi::KIND_SEQ)?;
                 for (i, r) in rs.iter().enumerate() {
-                    self.rep(b, x.clone().field(i as u32)?, r)?;
+                    self.rep(b, x.clone().field(index(i)?)?, r)?;
                 }
                 Self::close(b)
             }
@@ -514,7 +513,7 @@ impl Visit<'_> {
                         },
                         vec![name],
                     )?;
-                    self.rep(b, x.clone().field(j as u32)?, r)?;
+                    self.rep(b, x.clone().field(index(j)?)?, r)?;
                 }
                 Self::close(b)
             }
@@ -615,5 +614,38 @@ impl Visit<'_> {
             }
         };
         carry(|held| b.if_else(seq, |b| held.hold(as_seq(b)), |b| held.hold(as_keyed(b))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_value::canon::{NameTable, Tree};
+
+    #[test]
+    fn enum_members_keep_nested_values_and_distinguish_model_atoms_from_strings() {
+        let tree = Tree::new(NameTable::new(["NULL", "node-1"]));
+        let null = tree.names().name("NULL");
+        let model = tree.model(null.clone()).unwrap();
+        let text = tree.str(null).unwrap();
+        let record = tree
+            .record(vec![(
+                tree.names().name("node-1"),
+                tree.seq(vec![tree.set(vec![tree.int(2), tree.int(1)]).unwrap()])
+                    .unwrap(),
+            )])
+            .unwrap();
+        let members = [&model, &text, &record].map(constant);
+        assert_eq!(
+            members,
+            [
+                Val::Model("NULL".into()),
+                Val::Str("NULL".into()),
+                Val::Fun(vec![(
+                    Val::Str("node-1".into()),
+                    Val::Seq(vec![Val::Set(vec![Val::Int(1), Val::Int(2)])])
+                )]),
+            ]
+        );
     }
 }

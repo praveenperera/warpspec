@@ -686,15 +686,20 @@ impl<W: Write> Visit for Text<'_, W> {
     }
 }
 
-/// Decodes variable `i` (an index into `VAR_NAMES`) of `s`
+/// Visit a complete value or return its decode error without calling the visitor
+pub fn try_var<V: Visit>(s: &State, i: usize, v: &mut V) -> Result<(), DecodeError> {
+    packed::read(s, i, v)
+}
+
+/// The host builder rejects an empty visit when a variable cannot be decoded
 pub fn var<V: Visit>(s: &State, i: usize, v: &mut V) {
-    ws_var(s, i, v)
+    let _ = try_var(s, i, v);
 }
 
 /// Writes variable `i` of `s` as TLA+ text
 pub fn fmt_var<W: Write>(s: &State, i: usize, w: &mut W) -> fmt::Result {
     let mut t = Text::new(w);
-    var(s, i, &mut t);
+    try_var(s, i, &mut t).map_err(|_| fmt::Error)?;
     t.finish()
 }
 

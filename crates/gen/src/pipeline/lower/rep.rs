@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use warpspec_lir::build::{BuildResult, StagedVal};
+use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
@@ -425,6 +425,11 @@ fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
+/// A register field or universe index must fit the LIR operand
+pub(super) fn index(i: usize) -> BuildResult<u32> {
+    u32::try_from(i).map_err(|_| BuildError::InvalidLayout("register index exceeds u32".into()))
+}
+
 /// How a value of one sort lives in a register
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rep {
@@ -557,7 +562,7 @@ impl Rep {
             (Rep::Bool, Node::Bool(b)) => Some(StagedVal::bool(b)),
             (Rep::Int, Node::Int(i)) => Some(StagedVal::i64(i64::from(i))),
             (Rep::Atom(k), _) if Kind::of_value(v) == Some(*k) => {
-                u.index(v).map(|i| StagedVal::u32(i as u32))
+                u.index(v).map(index).transpose()?.map(StagedVal::u32)
             }
             (Rep::Set(k), Node::Set(xs)) => {
                 let mut mask = 0u64;
