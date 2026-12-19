@@ -1,10 +1,13 @@
 //! The lowering that keeps the checks on pruned states: the trace module's decoders lower,
 //! and the interpreter runs them as the generated Rust does
 
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 
-use warpspec_gen::fixtures::module as model;
+use fixtures::module as model;
 
 /// Records the visitor calls a decoder makes
 struct Calls<'a>(Vec<VisitOp>, &'a [String]);

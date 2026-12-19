@@ -2,11 +2,14 @@
 //! and on Unix the MSL of two of them, built for the host with metal/msl/prelude.metal behind
 //! a small MSL shim (tests/host), searches to TLC's counts
 
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 
-use warpspec_gen::fixtures::{gpu, gpu_probe, module, probe};
+use fixtures::{gpu, gpu_probe, module, probe};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::Pruned;
 use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};

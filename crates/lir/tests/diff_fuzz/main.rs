@@ -18,6 +18,9 @@ mod curated;
 mod random;
 mod sequencing;
 
+#[path = "../support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -157,7 +160,7 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-use warpspec_gen::fixtures::probe as model;
+use fixtures::probe as model;
 
 /// The search's JSON line from the model's `d` code built for the host under the
 /// sanitizers with tests/host/bfs.h

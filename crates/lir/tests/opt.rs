@@ -4,6 +4,9 @@
 //! written to hit each rewrite (a fold, a forwarded local, an identity, a constant branch,
 //! dead code) gives the same results on every argument while the rewrite visibly happens
 
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
@@ -30,7 +33,7 @@ fn models() -> Vec<(String, Module)> {
                 .to_string_lossy()
                 .into_owned();
             // its trace walks too, which the backends optimize with the rest
-            let m = warpspec_gen::fixtures::probe(&name).into_executable();
+            let m = fixtures::probe(&name).into_executable();
             (name, m)
         })
         .collect()
@@ -197,6 +200,23 @@ fn module_stmts(m: &Module) -> usize {
 }
 
 #[test]
+fn optimization_preserves_the_three_initial_steps() {
+    use Call::{Emit, Generated};
+
+    let m = fixtures::probe("trace_samelevel").into_executable();
+    let optimized = optimize(&m);
+    let init = &m.meta.init;
+    assert_eq!(init.len() as u64, m.meta.words);
+    let raw = outcome(&Interp::new(&m).unwrap(), init);
+    assert_eq!(raw[2].0, Ok(Value::Int(Int::U32, 3)));
+    assert!(matches!(
+        raw[2].1.as_slice(),
+        [Generated, Emit(_), Generated, Emit(_), Generated, Emit(_)]
+    ));
+    assert_eq!(outcome(&Interp::new(&optimized).unwrap(), init), raw);
+}
+
+#[test]
 fn every_model_means_the_same_optimized() {
     let (mut failed, mut states, mut shrunk, mut grew) = (Vec::new(), 0, 0, Vec::new());
     let all = models();
@@ -234,7 +254,7 @@ fn every_model_means_the_same_optimized() {
 
 #[test]
 fn folding_keeps_panics_and_short_circuit_order() {
-    let m = warpspec_gen::fixtures::traps();
+    let m = traps();
     let o = optimize(&m);
     for module in [&m, &o] {
         let it = Interp::new(module).unwrap();
@@ -539,4 +559,53 @@ fn masked_tests_keep_the_meaning() {
             }
         }
     }
+}
+
+/// Dead writes and short-circuited reads whose indices fold to constants
+fn traps() -> warpspec_lir::VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    let ty = Ty::Int(Int::U64);
+    for name in [
+        "dead_oob",
+        "dead_oob_inner",
+        "dead_in_bounds",
+        "guarded_oob",
+        "tabled_oob",
+    ] {
+        m.func(name, ty.clone(), false, |f| {
+            let x = f.param("x", ty.clone(), Pass::Value)?.get();
+            let mut b = f.body();
+            let i = x
+                .clone()
+                .bit_and(V::u64(0))?
+                .wrapping_add(V::u64(if name == "dead_oob_inner" { 2 } else { 1 }))?;
+            let a = b.let_val("a", V::fill(V::u64(0), 1))?;
+            match name {
+                "guarded_oob" | "tabled_oob" => {
+                    let read = a.get().index(i)?.eq(V::u64(0))?;
+                    let cond = if name == "guarded_oob" {
+                        x.ne(V::u64(0))?.and(read)?
+                    } else {
+                        read.and(V::bool(false))?
+                    };
+                    b.ret(cond.cast(Int::U64)?)
+                }
+                "dead_oob" => {
+                    b.assign(a.place().index(i)?, V::u64(42))?;
+                    b.ret(V::u64(7))
+                }
+                _ => {
+                    let g = b.let_val("g", V::fill(V::fill(V::u64(0), 2), 1))?;
+                    b.assign(g.place().index(V::u64(0))?.index(i)?, x)?;
+                    b.ret(V::u64(7))
+                }
+            }
+        })
+        .unwrap();
+    }
+    warpspec_lir::verify(m.finish().unwrap()).unwrap()
 }

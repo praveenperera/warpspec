@@ -2,6 +2,9 @@
 //! emitter, and CUDA emitter preserve TLC's initial generation count, repeated successors,
 //! operand-swap first failing successor, and lazy-filter `ENABLED` witness
 
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int};
@@ -38,7 +41,7 @@ impl Sink for Capture {
 
 #[test]
 fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
-    let m = warpspec_gen::fixtures::module("lazy_union");
+    let m = fixtures::module("lazy_union");
 
     // Init: {<<0,0>>, <<2,2>>} \cup ((0..0) \X (0..0)) generates 3 initial states, 2 distinct
     assert_eq!(m.meta.init_generated, 3);
@@ -114,7 +117,7 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
 
 #[test]
 fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
-    let m = warpspec_gen::fixtures::module("pruned_cup");
+    let m = fixtures::module("pruned_cup");
     assert_eq!(m.meta.init_generated, 1);
     assert_eq!(m.meta.init, [0]);
 

@@ -3,7 +3,10 @@
 //! the checks on pruned states; the GPU emitters take only a module it found free of CPU-only
 //! calls
 
-use warpspec_gen::fixtures::{module, probe};
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
+use fixtures::{module, probe};
 use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::ir::{
@@ -143,7 +146,11 @@ fn control_flow_a_c_backend_cannot_express_is_refused() {
 /// CPU calls
 #[test]
 fn a_gpu_module_calls_no_cpu_only_function() {
-    let gpu = GpuModule::try_from(module("trace_pruned")).expect("a GPU module");
+    check_gpu(module("trace_pruned"));
+}
+
+fn check_gpu(m: warpspec_lir::VerifiedModule) {
+    let gpu = GpuModule::try_from(m).expect("a GPU module");
     assert!(gpu.func(TraceWalk::Full.name()).is_some());
     let mut b = ModuleBuilder::new();
     b.func("level", Ty::Int(Int::I64), false, |f| {
@@ -159,7 +166,10 @@ fn a_gpu_module_calls_no_cpu_only_function() {
 /// lowers a search function against the trace sink's layout, or a walk against the search's
 #[test]
 fn trace_events_belong_to_the_verifier_s_walks_alone() {
-    let verified = module("trace_hanoi");
+    check_trace_protocol(module("trace_hanoi"));
+}
+
+fn check_trace_protocol(verified: warpspec_lir::VerifiedModule) {
     let walk = verified.func(TraceWalk::Full.name()).unwrap().clone();
     let raw = verified.into_module();
     let refusal = |m: Module| match verify(m) {
@@ -216,4 +226,42 @@ fn trace_events_belong_to_the_verifier_s_walks_alone() {
             "slot functions over states of no words".to_string()
         )
     );
+}
+
+/// A single enabled self-loop exercises the sink protocols independently of source lowering
+#[test]
+fn slot_protocols_are_checked_on_direct_ir() {
+    use warpspec_lir::ir::Pass;
+
+    let mut b = ModuleBuilder::new();
+    b.set_init(1, vec![0], 1);
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    let count = Ty::Int(Int::U32);
+    b.func("enabled", state.clone(), false, |f| {
+        f.param("s", state.clone(), Pass::Ref)?;
+        f.body().ret(V::fill(V::u64(1), 1))
+    })
+    .unwrap();
+    b.func("build", count.clone(), false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        let t = f.param("t", state.clone(), Pass::RefMut)?;
+        f.param("k", count.clone(), Pass::Value)?;
+        let mut body = f.body();
+        body.assign(t.place(), s.get())?;
+        body.ret(V::u32(
+            warpspec_abi::BUILT | (1 << warpspec_abi::COUNT_SHIFT),
+        ))
+    })
+    .unwrap();
+    b.func("successors", count, true, |f| {
+        let s = f.param("s", state, Pass::Ref)?;
+        let mut body = f.body();
+        body.sink_generated()?;
+        body.sink_emit(s.get())?;
+        body.ret(V::u32(1))
+    })
+    .unwrap();
+    let verified = verify(b.finish().unwrap()).unwrap();
+    check_gpu(verified.clone());
+    check_trace_protocol(verified);
 }

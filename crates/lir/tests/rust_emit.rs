@@ -1,11 +1,16 @@
 //! Typed modules emitted as Rust, compiled under strict warnings and compared to TLC and the interpreter
 
+#[path = "support/pipeline_fixtures.rs"]
+pub mod fixtures;
+
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use warpspec_gen::fixtures::{module, probe, rust_model};
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+use fixtures::{module, probe};
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
@@ -693,7 +698,7 @@ fn main() {{
 }
 
 #[test]
-fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing_and_pruned_round_trip() {
+fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing() {
     use std::collections::BTreeMap;
     use warpspec_lir::build::{StagedArg, TypedVal};
     use warpspec_lir::ir::Table;
@@ -1564,8 +1569,13 @@ fn main() {{
         "Visit::handle must not have a silent no-op default"
     );
 
-    // 3c. `pruned_checks=true, pruned_lowered=false` never verifies as a verdict module, and
-    //     emits only as a probe
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitted_rust_pruned_round_trip() {
+    let dir = scratch("pruned-round-trip");
+    // only a probe may omit checks on discarded states
     let pruned_skipped = probe("trace_pruned");
     assert!(pruned_skipped.meta.pruned_checks && !pruned_skipped.meta.pruned_lowered);
     assert_eq!(
@@ -2117,33 +2127,41 @@ fn the_runner_decodes_states_only_by_the_layout_its_module_was_lowered_with() {
 
 /// The generated model file of the module `tla` checked under `cfg`, with its verdict
 /// module and state layout
-fn swapped_run(tla: &str, cfg: &str) -> warpspec_gen::direct_lir::RustModel {
-    let dir = std::env::temp_dir().join(format!(
-        "warpspec_swapped_run_{}_{:016x}",
-        std::process::id(),
-        cfg.bytes()
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b))
-                .wrapping_mul(0x100_0000_01b3))
-    ));
-    std::fs::create_dir_all(&dir).expect("a spec directory");
-    let (spec, conf) = (dir.join("Swap.tla"), dir.join("Swap.cfg"));
-    std::fs::write(&spec, tla).expect("write the spec");
-    std::fs::write(&conf, cfg).expect("write the cfg");
-    let out = dir.join("out.rs");
-    let staged = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            // the generator recurses as deep as the spec's expressions
-            .stack_size(1 << 28)
-            .spawn_scoped(s, || {
-                let args = [PathBuf::from("gen"), spec, conf, out];
-                let (model, report) =
-                    warpspec_gen::direct_lir::stage_model(args).expect("the spec stages");
-                warpspec_gen::direct_lir::rust_model(&model, &report).expect("a Rust model")
-            })
-            .expect("a generator thread")
-            .join()
-            .expect("the generator finishes")
-    });
-    std::fs::remove_dir_all(&dir).expect("remove the spec directory");
-    staged
+fn swapped_run(tla: &str, cfg: &str) -> RustModel {
+    let fixture = pipeline::Fixture::load("Swap", tla, cfg).unwrap();
+    runner(
+        "Swap",
+        fixture
+            .compile(fixtures::VERDICT, Default::default())
+            .unwrap(),
+    )
+}
+
+struct RustModel {
+    module: VerifiedModule,
+    layout: warpspec_trace::Layout,
+    src: String,
+}
+
+fn rust_model(name: &str) -> RustModel {
+    runner(name, fixtures::compile(name, fixtures::VERDICT))
+}
+
+fn runner(name: &str, package: warpspec_gen::pipeline::CompiledPackage) -> RustModel {
+    let layout = package.layout().expect("compiled state layout");
+    let module = package.lir().expect("verdict artifact").clone();
+    let src = emit_runner(
+        &module,
+        &RunnerSource {
+            header: &[name.to_owned()],
+            layout: &layout,
+        },
+    )
+    .unwrap()
+    .code;
+    RustModel {
+        module,
+        layout,
+        src,
+    }
 }
