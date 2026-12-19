@@ -40,6 +40,7 @@ pub mod init_order;
 mod lamport;
 mod liveness;
 use warpspec_store::memory;
+mod numa;
 pub mod progress;
 pub mod rt;
 mod simulate;

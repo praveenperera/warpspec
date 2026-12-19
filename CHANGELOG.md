@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- On Linux, the CPU search interleaves its memory over the machine's NUMA nodes, so the kernel's automatic NUMA balancing leaves the fingerprint table, the compact set and the frontier alone: every worker reads them at random, so no node suits a page, and the balancing's sampling faults and page moves only cost time. On a two-socket node Realm's MCDeepSwitch took 6.5 million hint faults instead of 59 million, moved 21 thousand pages instead of 3.8 million, and searched in 3% fewer cycles. `WARPSPEC_NUMA=default` keeps the system's memory policy.
+
 ## [0.5.0] - 2026-12-13
 
 ### Model support
