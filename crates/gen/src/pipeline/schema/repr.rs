@@ -513,90 +513,245 @@ fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> 
     }
 }
 
-/// The bit just past `r`'s packed leaves when its first leaf goes at bit `at` or after
-///
-/// The leaves are placed in the order the lowering reads them (a sequence's or sparse set's
-/// count before its elements, a function's range once per key, a tuple's or record's parts in
-/// order), and a leaf that does not fit in what is left of its 64-bit word starts the next
-/// one, so no leaf ever spans two words
-pub(crate) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<u64, DeclineReason> {
-    let leaf = |bits: u32| place_leaf(at, bits, var);
-    let repeat = |elem: &VarRepr, n: u32, from: u64| repeat(elem, n, from, var);
-    match r {
-        VarRepr::Bool => leaf(1),
-        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
-            leaf(bits.bits())
-        }
-        VarRepr::Interned => leaf(HANDLE_BITS),
-        VarRepr::Tuple(parts) => parts.iter().try_fold(at, |end, p| place(p, end, var)),
-        VarRepr::Record(fields) => fields.iter().try_fold(at, |end, (_, p)| place(p, end, var)),
-        VarRepr::Function { keys, range } => {
-            let n = u32::try_from(keys.len()).map_err(|_| limit(var))?;
-            repeat(range, n, at)
-        }
-        VarRepr::Seq { max_len, elem, .. } => {
-            repeat(elem, *max_len, leaf(count_bits(*max_len, var)?)?)
-        }
-        VarRepr::SparseSet { cap, elem } => repeat(elem, *cap, leaf(count_bits(*cap, var)?)?),
+/// One scalar position, including zero-bit constants that occupy no storage
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    word: u64,
+    offset: u32,
+    width: Width,
+}
+
+impl Position {
+    /// Zero-based state word
+    pub fn word(self) -> u64 {
+        self.word
+    }
+
+    /// Low bit within the word
+    pub fn offset(self) -> u32 {
+        self.offset
+    }
+
+    /// Stored bits, zero for a constant
+    pub fn width(self) -> Width {
+        self.width
     }
 }
 
-/// The bit just past `n` copies of `elem` placed one after another from bit `from`
-///
-/// Where an element ends depends only on where in its word it starts, so the starts repeat
-/// within [`WORD_BITS`] + 1 elements and every later cycle advances by the same number of
-/// bits; the run is placed in time bounded by the word size, not by `n`
-fn repeat(elem: &VarRepr, n: u32, from: u64, var: Option<VarId>) -> Result<u64, DeclineReason> {
-    const PHASES: usize = WORD_BITS as usize;
-    let mut seen: [Option<(u32, u64)>; PHASES] = [None; PHASES];
-    let mut end = from;
-    let mut i = 0;
-    while i < n {
-        let phase = (end % WORD_BITS) as usize;
-        if let Some((j, was)) = seen[phase] {
-            let period = i - j;
-            let cycles = (n - i) / period;
-            end = u64::from(cycles)
-                .checked_mul(end - was)
-                .and_then(|d| end.checked_add(d))
-                .ok_or_else(|| limit(var))?;
-            // fewer than one period is left, which no longer repeats a start
-            for _ in i + cycles * period..n {
-                end = place(elem, end, var)?;
+/// Ordered leaf positions with repeated runs stored as a prefix and one cycle
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    end: u64,
+    leaves: u64,
+    parts: Parts,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Parts {
+    Scalar(Position),
+    Group(Vec<Placement>),
+    Run {
+        samples: Vec<Placement>,
+        cycle_start: usize,
+        stride_words: u64,
+    },
+}
+
+impl Placement {
+    /// First bit after the placed value, including all padding
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Number of scalar positions, including lengths and constants
+    pub fn len(&self) -> u64 {
+        self.leaves
+    }
+
+    /// Whether this value has no scalar positions
+    pub fn is_empty(&self) -> bool {
+        self.leaves == 0
+    }
+
+    pub(crate) fn ends_at(&self, start: Width, width: Width) -> bool {
+        self.end == u64::from(start.bits()) + u64::from(width.bits())
+    }
+
+    /// Look up a scalar without expanding the preceding repetitions
+    pub fn get(&self, mut index: u64) -> Option<Position> {
+        if index >= self.leaves {
+            return None;
+        }
+        match &self.parts {
+            Parts::Scalar(pos) => Some(*pos),
+            Parts::Group(parts) => {
+                for part in parts {
+                    if index < part.leaves {
+                        return part.get(index);
+                    }
+                    index -= part.leaves;
+                }
+                None
             }
-            return Ok(end);
+            Parts::Run {
+                samples,
+                cycle_start,
+                stride_words,
+            } => {
+                let per = samples.first()?.leaves;
+                let element = usize::try_from(index / per).ok()?;
+                let local = index % per;
+                if element < samples.len() {
+                    return samples[element].get(local);
+                }
+                let period = samples.len() - cycle_start;
+                let relative = element - cycle_start;
+                let cycles = u64::try_from(relative / period).ok()?;
+                let mut pos = samples[cycle_start + relative % period].get(local)?;
+                pos.word = pos.word.checked_add(cycles.checked_mul(*stride_words)?)?;
+                Some(pos)
+            }
         }
-        seen[phase] = Some((i, end));
-        end = place(elem, end, var)?;
-        i += 1;
     }
-    Ok(end)
 }
 
-/// The bit just past a leaf of `bits` bits placed at `at` or at the start of the next word
-fn place_leaf(at: u64, bits: u32, var: Option<VarId>) -> Result<u64, DeclineReason> {
-    let bits = u64::from(bits);
-    if bits == 0 {
-        return Ok(at);
-    }
-    if bits > WORD_BITS {
-        return Err(DeclineReason::LayoutLimit {
-            var,
-            why: format!("a {bits}-bit part is wider than a state word"),
-        });
-    }
-    let start = match at % WORD_BITS + bits > WORD_BITS {
-        true => at.checked_next_multiple_of(WORD_BITS),
-        false => Some(at),
+/// Place a representation from a checked bit offset
+pub fn placement(r: &VarRepr, start: Width) -> Result<Placement, DeclineReason> {
+    let plan = place(r, u64::from(start.bits()), None)?;
+    super::width_of(plan.end, None)?;
+    Ok(plan)
+}
+
+pub(super) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<Placement, DeclineReason> {
+    let leaf = |width: Width| {
+        let bits = u64::from(width.bits());
+        if bits > WORD_BITS {
+            return Err(DeclineReason::LayoutLimit {
+                var,
+                why: format!("a {bits}-bit part is wider than a state word"),
+            });
+        }
+        let start = if at % WORD_BITS + bits > WORD_BITS {
+            at.checked_next_multiple_of(WORD_BITS)
+                .ok_or_else(|| limit(var))?
+        } else {
+            at
+        };
+        Ok(Placement {
+            end: start.checked_add(bits).ok_or_else(|| limit(var))?,
+            leaves: 1,
+            parts: Parts::Scalar(Position {
+                word: start / WORD_BITS,
+                offset: u32::try_from(start % WORD_BITS).map_err(|_| limit(var))?,
+                width,
+            }),
+        })
     };
-    start
-        .and_then(|s| s.checked_add(bits))
-        .ok_or_else(|| limit(var))
+    let group = |parts: Vec<Placement>| {
+        let leaves = parts
+            .iter()
+            .try_fold(0u64, |n, p| n.checked_add(p.leaves))
+            .ok_or_else(|| limit(var))?;
+        Ok(Placement {
+            end: parts.last().map_or(at, Placement::end),
+            leaves,
+            parts: Parts::Group(parts),
+        })
+    };
+    match r {
+        VarRepr::Bool => leaf(Width::new(1)),
+        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
+            leaf(*bits)
+        }
+        VarRepr::Interned => leaf(Width::new(HANDLE_BITS)),
+        VarRepr::Tuple(xs) => group(place_parts(xs, at, var)?),
+        VarRepr::Record(fs) => group(place_parts(fs.iter().map(|(_, x)| x), at, var)?),
+        VarRepr::Function { keys, range } => repeat(
+            range,
+            u32::try_from(keys.len()).map_err(|_| limit(var))?,
+            at,
+            var,
+        ),
+        VarRepr::Seq {
+            max_len: n, elem, ..
+        }
+        | VarRepr::SparseSet { cap: n, elem } => {
+            let length = leaf(Width::try_bits_for_count(u64::from(*n) + 1, var)?)?;
+            let run = repeat(elem, *n, length.end, var)?;
+            group(vec![length, run])
+        }
+    }
 }
 
-/// The width of a count from 0 to `max`
-fn count_bits(max: u32, var: Option<VarId>) -> Result<u32, DeclineReason> {
-    Width::try_bits_for_count(u64::from(max) + 1, var).map(Width::bits)
+fn place_parts<'a>(
+    parts: impl IntoIterator<Item = &'a VarRepr>,
+    mut at: u64,
+    var: Option<VarId>,
+) -> Result<Vec<Placement>, DeclineReason> {
+    parts
+        .into_iter()
+        .map(|part| {
+            let placed = place(part, at, var)?;
+            at = placed.end;
+            Ok(placed)
+        })
+        .collect()
+}
+
+/// A repeated start within a word fixes all later positions up to a whole-word shift
+fn repeat(
+    elem: &VarRepr,
+    n: u32,
+    from: u64,
+    var: Option<VarId>,
+) -> Result<Placement, DeclineReason> {
+    let mut seen = [None; 64];
+    let mut samples: Vec<Placement> = Vec::new();
+    let mut end = from;
+    let mut cycle_start = 0;
+    let mut stride_words = 0;
+    let count = usize::try_from(n).map_err(|_| limit(var))?;
+    while samples.len() < count {
+        let slot = &mut seen[usize::try_from(end % WORD_BITS).map_err(|_| limit(var))?];
+        if let Some((first, start)) = *slot {
+            cycle_start = first;
+            let stride = end - start;
+            stride_words = stride / WORD_BITS;
+            let period = samples.len() - first;
+            let remaining = count - samples.len();
+            let cycles = u64::try_from(remaining / period).map_err(|_| limit(var))?;
+            let tail = remaining % period;
+            let extra = if tail == 0 {
+                0
+            } else {
+                samples[first + tail - 1].end - start
+            };
+            end = cycles
+                .checked_mul(stride)
+                .and_then(|d| end.checked_add(d))
+                .and_then(|e| e.checked_add(extra))
+                .ok_or_else(|| limit(var))?;
+            break;
+        }
+        *slot = Some((samples.len(), end));
+        let sample = place(elem, end, var)?;
+        end = sample.end;
+        samples.push(sample);
+    }
+    let leaves = samples
+        .first()
+        .map_or(0, Placement::len)
+        .checked_mul(u64::from(n))
+        .ok_or_else(|| limit(var))?;
+    Ok(Placement {
+        end,
+        leaves,
+        parts: Parts::Run {
+            samples,
+            cycle_start,
+            stride_words,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -605,19 +760,23 @@ mod tests {
     use crate::pipeline::types::{CompileOptions, VarRepr, Width};
 
     /// Placement one element at a time, the rule `place` must agree with
-    fn naive(r: &VarRepr, at: u64) -> u64 {
-        let leaf = |at: u64, bits: u64| match bits {
-            0 => at,
-            _ if at % 64 + bits > 64 => at.next_multiple_of(64) + bits,
-            _ => at + bits,
+    fn naive(r: &VarRepr, at: u64, out: &mut Vec<(u64, u64)>) -> u64 {
+        let mut leaf = |at: u64, bits: u64| {
+            let start = if at % 64 + bits > 64 {
+                at.next_multiple_of(64)
+            } else {
+                at
+            };
+            out.push((start, bits));
+            start + bits
         };
         match r {
             VarRepr::Bool => leaf(at, 1),
             VarRepr::Int { bits, .. } => leaf(at, u64::from(bits.bits())),
-            VarRepr::Tuple(parts) => parts.iter().fold(at, |end, p| naive(p, end)),
+            VarRepr::Tuple(parts) => parts.iter().fold(at, |end, p| naive(p, end, out)),
             VarRepr::SparseSet { cap, elem } => {
                 let count = u64::from(32 - cap.leading_zeros());
-                (0..*cap).fold(leaf(at, count), |end, _| naive(elem, end))
+                (0..*cap).fold(leaf(at, count), |end, _| naive(elem, end, out))
             }
             _ => unreachable!("only the shapes these tests build"),
         }
@@ -649,11 +808,22 @@ mod tests {
                         cap,
                         elem: Box::new(elem.clone()),
                     };
-                    assert_eq!(
-                        place(&set, at, None).unwrap(),
-                        naive(&set, at),
-                        "{elem:?} x {cap} from {at}"
-                    );
+                    let mut expected = Vec::new();
+                    let end = naive(&set, at, &mut expected);
+                    let plan = place(&set, at, None).unwrap();
+                    assert_eq!(plan.end(), end, "{elem:?} x {cap} from {at}");
+                    assert_eq!(plan.len(), u64::try_from(expected.len()).unwrap());
+                    for (i, want) in (0..).zip(expected) {
+                        let p = plan.get(i).unwrap();
+                        assert_eq!(
+                            (
+                                p.word() * 64 + u64::from(p.offset()),
+                                u64::from(p.width().bits())
+                            ),
+                            want,
+                            "{elem:?} x {cap} from {at} at leaf {i}"
+                        );
+                    }
                 }
             }
         }
@@ -671,7 +841,7 @@ mod tests {
         let whole = rest / 21;
         let tail = rest % 21;
         let end = 64 + whole * 64 + tail * 3;
-        assert_eq!(place(&set, 0, None).unwrap(), end);
+        assert_eq!(place(&set, 0, None).unwrap().end(), end);
         // a run nested in a run multiplies past what the placement counts in
         let nested = VarRepr::SparseSet {
             cap: u32::MAX,

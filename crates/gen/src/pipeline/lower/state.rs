@@ -21,6 +21,7 @@ use super::rep::{Kind, Rep, Universes, graph};
 use super::stop::{LR, bug, carry};
 use warpspec_sema::hir::VarId;
 
+use crate::pipeline::schema::Placement;
 use crate::pipeline::types::{DeclineReason, VarLayout, VarRepr};
 
 /// One part of a variable's packed form
@@ -69,55 +70,51 @@ fn limit(var: VarId, why: impl Into<String>) -> DeclineReason {
     }
 }
 
-struct Alloc {
+struct Fields<'a> {
     var: VarId,
     words: u64,
-    at: u64,
-    end: u64,
+    placement: &'a Placement,
+    next: u64,
+    remaining_slots: usize,
 }
 
-impl Alloc {
-    /// A leaf of `width` bits, none for a part of one value
-    fn leaf(&mut self, width: u32) -> LR<Option<Leaf>> {
-        if width == 0 {
+impl Fields<'_> {
+    fn leaf(&mut self) -> LR<Option<Leaf>> {
+        let Some(pos) = self.placement.get(self.next) else {
+            return bug("missing scalar position");
+        };
+        self.next += 1;
+        if pos.width().bits() == 0 {
             return Ok(None);
         }
-        self.place(width).map(Some)
+        match Leaf::new(self.words, pos.word(), pos.offset(), pos.width().bits()) {
+            Ok(l) => Ok(Some(l)),
+            Err(e) => bug(format!("invalid scalar position: {e}")),
+        }
     }
 
-    /// The next `width` bits, `width` at least one
-    fn place(&mut self, width: u32) -> LR<Leaf> {
-        if width == 0 || width > 64 {
-            return Err(limit(self.var, format!("a {width}-bit part")).into());
-        }
-        // the layout starts a leaf that would span two words on the next one, as analysis
-        // places it
-        if self.at % 64 + u64::from(width) > 64 {
-            self.at = self.at.next_multiple_of(64);
-        }
-        let (word, off) = (self.at / 64, (self.at % 64) as u32);
-        let end = self.at + u64::from(width);
-        if end > self.end {
-            return bug(format!(
-                "the layout of variable {} gives parts wider than its width",
-                self.var.index()
-            ));
-        }
-        self.at = end;
-        match Leaf::new(self.words, word, off, width) {
-            Ok(l) => Ok(l),
-            Err(e) => bug(format!(
-                "the layout of variable {} places a part outside the state: {e}",
-                self.var.index()
-            )),
-        }
+    fn elements(&mut self, elem: &VarRepr, count: u32) -> LR<Vec<Field>> {
+        // lowering unrolls each slot, even when a singleton element takes no state bits
+        self.remaining_slots = usize::try_from(count)
+            .ok()
+            .and_then(|n| self.remaining_slots.checked_sub(n))
+            .ok_or_else(|| {
+                limit(
+                    self.var,
+                    "too many element slots to unroll in a packed state",
+                )
+            })?;
+        (0..count).map(|_| self.field(elem)).collect()
     }
 
     fn field(&mut self, r: &VarRepr) -> LR<Field> {
         Ok(match r {
-            VarRepr::Bool => Field::Bool(self.place(1)?),
+            VarRepr::Bool => match self.leaf()? {
+                Some(l) => Field::Bool(l),
+                None => return bug("a boolean without a bit"),
+            },
             VarRepr::Int { min, bits } => Field::Int {
-                leaf: self.leaf(bits.bits())?,
+                leaf: self.leaf()?,
                 min: *min,
                 bits: bits.bits(),
             },
@@ -135,7 +132,7 @@ impl Alloc {
                     ));
                 }
                 Field::Enum {
-                    leaf: self.leaf(bits.bits())?,
+                    leaf: self.leaf()?,
                     values,
                 }
             }
@@ -153,7 +150,7 @@ impl Alloc {
                     ));
                 }
                 Field::BitSet {
-                    leaf: self.leaf(bits.bits())?,
+                    leaf: self.leaf()?,
                     universe: universe.clone(),
                 }
             }
@@ -186,14 +183,13 @@ impl Alloc {
                     range: keys.iter().map(|_| self.field(range)).collect::<LR<_>>()?,
                 }
             }
-            // each element's leaves follow the last, so a word boundary can change the stride
             VarRepr::Seq { max_len, elem, .. } => Field::Seq {
-                len: self.leaf(count_bits(*max_len))?,
-                elems: (0..*max_len).map(|_| self.field(elem)).collect::<LR<_>>()?,
+                len: self.leaf()?,
+                elems: self.elements(elem, *max_len)?,
             },
             VarRepr::SparseSet { cap, elem } => Field::Sparse {
-                count: self.leaf(count_bits(*cap))?,
-                elems: (0..*cap).map(|_| self.field(elem)).collect::<LR<_>>()?,
+                count: self.leaf()?,
+                elems: self.elements(elem, *cap)?,
             },
             VarRepr::Interned => {
                 return Err(limit(self.var, "an interned value").into());
@@ -269,37 +265,27 @@ fn unmatched<T>() -> LR<T> {
     bug("a layout part used in a form the check proved it agrees with")
 }
 
-/// Bits for a count from 0 to `max`
-fn count_bits(max: u32) -> u32 {
-    u32::BITS - max.leading_zeros()
-}
-
 impl Field {
     /// The packed form of variable `v` in a state of `words` words
     pub fn of(v: &VarLayout, words: u64) -> LR<Field> {
-        let at = u64::from(v.bit_offset.bits());
-        let end = at + u64::from(v.bit_width.bits());
-        if end > words.saturating_mul(64) {
+        let placement = v.placement()?;
+        if !placement.ends_at(v.bit_offset, v.bit_width) {
             return bug(format!(
-                "the layout places {} past the state's {words} words",
+                "the placement of {} disagrees with its span",
                 v.name
             ));
         }
-        let mut a = Alloc {
+        let mut fields = Fields {
             var: v.var,
             words,
-            at,
-            end,
+            placement: &placement,
+            next: 0,
+            // one slot per bit of the largest state the LIR can represent
+            remaining_slots: warpspec_abi::MAX_WORDS * 64,
         };
-        let f = a.field(&v.repr)?;
-        // a width past the last leaf means the plan placed the parts by another rule
-        if a.at != a.end {
-            return bug(format!(
-                "the layout gives {} {} bits where its parts take {}",
-                v.name,
-                v.bit_width.bits(),
-                a.at - u64::from(v.bit_offset.bits())
-            ));
+        let f = fields.field(&v.repr)?;
+        if fields.next != placement.len() {
+            return bug(format!("unused scalar positions for {}", v.name));
         }
         Ok(f)
     }
