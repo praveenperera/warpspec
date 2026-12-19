@@ -287,6 +287,21 @@ fn execute(
     {
         return fallback(ready, "unsupported initial states or VIEW".into());
     }
+    let registers = match ready.prove_unused() {
+        Some(proof) => CompiledRegisters::Unused(proof),
+        None => {
+            let Ok(entries) = input
+                .startup
+                .registers
+                .into_iter()
+                .map(|(k, v)| v.map(|v| (k, v)))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return fallback(ready, "noncanonical startup register".into());
+            };
+            CompiledRegisters::Supplied(entries)
+        }
+    };
     let seen = ready.prove_unused();
     let engine = match policy {
         Policy::PreferJit => Engine::Jit,
@@ -296,35 +311,15 @@ fn execute(
     if policy.permits_fallback() && found.end == End::Fault {
         return fallback(ready, "fault requires interpreter evaluation".into());
     }
-    let outcome = match found.outcome(model, layout, &input.startup.tree) {
-        Ok(o) => o,
-        Err(Stop::Unsupported(why)) => return fallback(ready, why),
-        Err(e) => return Err(e),
-    };
+    // after execution, a damaged or undecodable runner result must stop rather than retry
+    let outcome = found.outcome(model, layout, &input.startup.tree)?;
     let result = {
-        let registers = match ready.prove_unused() {
-            Some(proof) => CompiledRegisters::Unused(proof),
-            None => {
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .into_iter()
-                    .map(|(k, v)| v.map(|v| (k, v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    return fallback(ready, "noncanonical startup register".into());
-                };
-                CompiledRegisters::Supplied(entries)
-            }
-        };
         let seen_states = match seen {
             None if found.end != End::Passed => CompiledSeenStates::Replay,
             Some(proof) => CompiledSeenStates::Unused(proof),
-            None => match found.canonical_states(layout, &input.startup.tree) {
-                Ok(states) => CompiledSeenStates::Supplied(states),
-                Err(Stop::Unsupported(why)) => return fallback(ready, why),
-                Err(e) => return Err(e),
-            },
+            None => {
+                CompiledSeenStates::Supplied(found.canonical_states(layout, &input.startup.tree)?)
+            }
         };
         let exit = CompiledSearchExit {
             diameter: Some(found.stats.depth),

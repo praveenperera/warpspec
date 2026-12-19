@@ -221,7 +221,7 @@ impl Found {
     }
 }
 
-fn val_to_canon(
+pub(super) fn val_to_canon(
     v: warpspec_trace::Val,
     tree: &warpspec_value::canon::Tree,
 ) -> Result<warpspec_value::canon::CanonValue, Stop> {

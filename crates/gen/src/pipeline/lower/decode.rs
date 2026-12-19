@@ -340,22 +340,27 @@ fn constant_ops(v: &CanonValue, out: &mut Vec<VisitOp>) {
             out.push(VisitOp::Close);
         }
         Node::Rec(fs) => {
-            let as_rec = !fs.is_empty() && fs.iter().all(|(n, _)| is_name(Reader.str_text(n)));
-            out.push(VisitOp::Open(if as_rec {
-                warpspec_abi::KIND_REC
+            if fs.is_empty() {
+                out.push(VisitOp::Open(warpspec_abi::KIND_SEQ));
+                out.push(VisitOp::Close);
             } else {
-                warpspec_abi::KIND_FUN
-            }));
-            for (n, x) in fs {
-                let text = Reader.str_text(n).to_owned();
-                if as_rec {
-                    out.push(VisitOp::Field(text));
+                let as_rec = fs.iter().all(|(n, _)| is_name(Reader.str_text(n)));
+                out.push(VisitOp::Open(if as_rec {
+                    warpspec_abi::KIND_REC
                 } else {
-                    out.push(VisitOp::String(text));
+                    warpspec_abi::KIND_FUN
+                }));
+                for (n, x) in fs {
+                    let text = Reader.str_text(n).to_owned();
+                    if as_rec {
+                        out.push(VisitOp::Field(text));
+                    } else {
+                        out.push(VisitOp::String(text));
+                    }
+                    constant_ops(x, out);
                 }
-                constant_ops(x, out);
+                out.push(VisitOp::Close);
             }
-            out.push(VisitOp::Close);
         }
         Node::Fun(kvs) => {
             out.push(VisitOp::Open(warpspec_abi::KIND_FUN));
@@ -460,8 +465,12 @@ impl Visit<'_> {
                 Self::close(b)
             }
             Rep::Record(fs) => {
+                if fs.is_empty() {
+                    Self::open(b, warpspec_abi::KIND_SEQ)?;
+                    return Self::close(b);
+                }
                 let order = self.l.record_order(fs)?;
-                let as_rec = !fs.is_empty() && fs.iter().all(|(n, _)| is_name(n));
+                let as_rec = fs.iter().all(|(n, _)| is_name(n));
                 Self::open(
                     b,
                     if as_rec {

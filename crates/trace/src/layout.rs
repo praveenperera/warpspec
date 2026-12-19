@@ -794,7 +794,15 @@ impl Layout {
                 let values = elems[..n]
                     .iter()
                     .map(|x| self.lay(s, x, h))
-                    .collect::<Option<_>>()?;
+                    .collect::<Option<Vec<_>>>()?;
+                if matches!(lay, Lay::Members { .. })
+                    && values
+                        .iter()
+                        .enumerate()
+                        .any(|(i, v)| values[..i].contains(v))
+                {
+                    return None;
+                }
                 Some(if matches!(lay, Lay::Sequence { .. }) {
                     Val::Seq(values)
                 } else {
@@ -1227,5 +1235,40 @@ mod tests {
         assert_eq!(layout.try_decode(&[u64::MAX, i64::MAX as u64]).ok(), None);
         assert_eq!(layout.try_decode(&[u64::MAX, u64::MAX]).ok(), None);
         assert_eq!(layout.try_decode(&[0, 0]).unwrap(), [("x", Val::Int(1))]);
+    }
+
+    #[test]
+    fn members_rejects_duplicate_decoded_elements() {
+        let layout = Layout::new(
+            1,
+            vec![Var {
+                name: "s".into(),
+                lay: Lay::Members {
+                    count: pos(0, 0, 2),
+                    elems: vec![
+                        Lay::Leaf {
+                            at: pos(0, 2, 2),
+                            ty: Ty::Range { lo: 1, hi: 3 },
+                        },
+                        Lay::Leaf {
+                            at: pos(0, 4, 2),
+                            ty: Ty::Range { lo: 1, hi: 3 },
+                        },
+                    ],
+                },
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        // count = 2, elem0 = 1 (value 2), elem1 = 1 (value 2) -> duplicate member rejected
+        let dup = 2u64 | (1u64 << 2) | (1u64 << 4);
+        assert!(layout.try_decode(&[dup]).is_err());
+        // count = 2, elem0 = 0 (value 1), elem1 = 2 (value 3) -> distinct members accepted
+        let distinct = 2u64 | (2u64 << 4);
+        assert_eq!(
+            layout.try_decode(&[distinct]).unwrap(),
+            [("s", Val::Set(vec![Val::Int(1), Val::Int(3)]))]
+        );
     }
 }

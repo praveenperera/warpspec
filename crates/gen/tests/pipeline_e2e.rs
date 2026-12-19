@@ -311,4 +311,55 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
             interp_trace = Some(trace);
         }
     }
+
+    // Non-scalar pruned invariant violation decodes through compiled pruned replay on all engines
+    let pruned_spec = dir.path().join("NonScalarPruned.tla");
+    std::fs::write(
+        &pruned_spec,
+        "---- MODULE NonScalarPruned ----\n\
+         VARIABLES s, rec, flags\n\
+         Init == s = \"start\" /\\ rec = [count |-> 0, label |-> \"red\"] /\\ flags = {1, 3}\n\
+         Next == s' = \"bad\" /\\ rec' = [count |-> 1, label |-> \"blue\"] /\\ flags' = {2}\n\
+         C == s # \"bad\"\n\
+         Inv == s # \"bad\"\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pruned_spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let mut pruned_interp_trace: Option<Value> = None;
+    for (backend, expected_engine) in [
+        ("interp", "interp"),
+        ("auto", "jit"),
+        ("jit", "jit"),
+        ("rustc", "rustc"),
+    ] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu-backend", backend])
+            .arg(&pruned_spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
+        let trace = r["trace"].clone();
+        assert_eq!(
+            trace.as_array().map(Vec::len),
+            Some(2),
+            "{backend}: expected 2-state pruned trace, got {r}"
+        );
+        if let Some(expected) = &pruned_interp_trace {
+            assert_eq!(
+                &trace, expected,
+                "{backend}: pruned trace diverged from interp"
+            );
+        } else {
+            pruned_interp_trace = Some(trace);
+        }
+    }
 }
