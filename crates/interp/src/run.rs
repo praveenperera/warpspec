@@ -101,16 +101,15 @@ use std::time::Instant;
 use warpspec_abi::wire::claim;
 use warpspec_sema::startup::ModelPurpose;
 
-use warpspec_abi::finalization::LassoClose;
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    BoundEvidence, ClaimReplay, DispatchCause, DispatchEnd, Ending, Finalizing, Found, Lasso,
-    Limits, Lookups, PropertyKind, Report, SeenInput, Stats, Stop, TraceRequest, UnderSymmetry,
-    Verdict, WireReplay, after_startup, conclude, run_started, settle, stop,
+    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SeenInput, StateWords, Stop,
+    TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude, run_started, settle,
+    stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -143,6 +142,9 @@ impl RunIdentity<'_> {
         }
     }
 }
+
+/// Reads one packed state as its variables' values in a projection's tree
+type PackedDecode<'d> = &'d dyn Fn(&[u64]) -> Result<Vec<CanonValue>, String>;
 
 /// A compiler projection checked against the ready machine's own startup
 pub struct BoundInput<'run, 's> {
@@ -350,49 +352,6 @@ pub struct FinalReport {
     pub finalized: Finalized,
 }
 
-/// Which safety violation a compiled search reported
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompiledSafetyKind {
-    Invariant { name: String },
-    Deadlock,
-    Property { kind: PropertyKind, name: String },
-}
-
-/// Which runtime error a compiled search stopped on, for replay on the reference machine
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompiledReplayKind {
-    InitError,
-    InvariantError { name: String },
-    NextError,
-    PropertyError { name: String },
-    LivenessError,
-}
-
-/// The search outcome a compiled backend hands to [`ReadyRun::accept_compiled_exit`]
-#[derive(Clone, Debug)]
-pub enum CompiledOutcome {
-    /// Every reachable state held
-    Passed,
-    /// A safety violation reached along `path` (decoded canonical states from an initial state)
-    SafetyViolation {
-        kind: CompiledSafetyKind,
-        path: Vec<Vec<CanonValue>>,
-    },
-    /// A temporal property violation whose lasso runs through `states`, cycling from `stem`
-    LivenessViolation {
-        property: String,
-        states: Vec<Vec<CanonValue>>,
-        stem: usize,
-        close: LassoClose,
-        lasso: Lasso,
-    },
-    /// A runtime error raised along `path`, to be replayed by the reference machine
-    RuntimeReplay {
-        kind: CompiledReplayKind,
-        path: Vec<Vec<CanonValue>>,
-    },
-}
-
 /// Registers a compiled search hands to the finalizer: canonical values or proof unused
 #[derive(Debug)]
 pub enum CompiledRegisters<'run> {
@@ -403,39 +362,8 @@ pub enum CompiledRegisters<'run> {
 /// Seen states a compiled search hands to the finalizer: canonical states or proof unused
 #[derive(Debug)]
 pub enum CompiledSeenStates<'run> {
-    /// Reconstruct the full set from a dispatcher failure path or an uncounted failure's
-    /// ordered recount. Wire claims and passes require supplied states or proof of nonuse
-    Replay,
     Supplied(Vec<Vec<CanonValue>>),
     Unused(UnusedProof<'run, SeenStates>),
-}
-
-/// Where a compiled search took its counts, which it states where it counts them, as
-/// [`warpspec_abi::finalization::StopCounts`] does: only counts taken at TLC's own stop point are TLC's
-/// totals, which the finalizers read through `TLCGet`
-#[derive(Clone, Debug)]
-pub enum CompiledCounts {
-    /// Counted state by state up to the point TLC stops, as TLC counts them
-    AtStop(Stats),
-    /// Counted at the start of the level the search stopped in, as a level-synchronous (GPU)
-    /// search counts: a diagnostic, never TLC's totals
-    LevelStart(Stats),
-    /// Not counted as TLC counts
-    NotCounted,
-}
-
-/// The sequential dispatcher's evidence at its stop point
-pub struct CompiledSearchExit<'run> {
-    /// The search's counts and where it took them
-    pub counts: CompiledCounts,
-    /// Reporting diameter if the search recorded one
-    pub diameter: Option<u64>,
-    pub outcome: CompiledOutcome,
-    /// Prints emitted during the compiled search, in TLC order
-    pub search_prints: Vec<Vec<String>>,
-    pub registers: CompiledRegisters<'run>,
-    pub seen_states: CompiledSeenStates<'run>,
-    pub under_symmetry: Option<UnderSymmetry>,
 }
 
 /// Loads the spec `spec` under the cfg `cfg`, runs TLC's startup once in a check's order with
@@ -707,6 +635,25 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// Slots are startup action splits, with the first build at
     /// the empty cursor and later builds at their zero-based ordinal within that split
     pub fn claim_request(&self, input: &BoundInput<'run, '_>) -> Result<claim::Request, Stop> {
+        self.request_with(input, self.prog.hir.vars.len() as u64)
+    }
+
+    /// The request for this run's verdict projection over states packed in a compiled layout
+    /// of `words` words each, which [`Self::bind_packed_claim`] reads back through the
+    /// layout's decoder
+    pub fn claim_request_words(
+        &self,
+        input: &BoundInput<'run, '_>,
+        words: u64,
+    ) -> Result<claim::Request, Stop> {
+        self.request_with(input, words)
+    }
+
+    fn request_with(
+        &self,
+        input: &BoundInput<'run, '_>,
+        words: u64,
+    ) -> Result<claim::Request, Stop> {
         if input.input.request.purpose() != ModelPurpose::VerdictReady
             || self.prog.dump.is_some()
             || self.prog.coverage
@@ -720,8 +667,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .clone()
                 .try_into()
                 .map_err(|_| self.rejected())?,
-            words: NonZeroU64::new(self.prog.hir.vars.len() as u64)
-                .ok_or_else(|| self.rejected())?,
+            words: NonZeroU64::new(words).ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
             liveness: self.phase.started.plan.is_some(),
             search: if self.prog.continue_search {
@@ -732,7 +678,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         })
     }
 
-    /// Bind the wire evidence to the active checks before consuming the machine
+    /// Bind the wire evidence, a word per variable ([`Self::claim_request`]), to the active
+    /// checks before consuming the machine
     pub fn bind_claim(
         &self,
         input: &BoundInput<'run, '_>,
@@ -740,29 +687,76 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
     ) -> Result<BoundClaim<'run>, Stop> {
-        if claim.request() != &self.claim_request(input)? {
-            return Err(self.rejected());
-        }
-        if matches!(seen, CompiledSeenStates::Replay) {
+        let words = self.prog.hir.vars.len() as u64;
+        self.bind_claim_with(input, words, claim, registers, seen, None)
+    }
+
+    /// Bind the wire evidence of states packed `words` words each
+    /// ([`Self::claim_request_words`]) to the active checks before consuming the machine:
+    /// `decode` reads one packed state as its variables' values in the projection's tree, and
+    /// reads each state the claim carries once
+    pub fn bind_packed_claim(
+        &self,
+        input: &BoundInput<'run, '_>,
+        words: u64,
+        claim: claim::ExitClaim,
+        registers: CompiledRegisters<'run>,
+        seen: CompiledSeenStates<'run>,
+        decode: impl Fn(&[u64]) -> Result<Vec<CanonValue>, String>,
+    ) -> Result<BoundClaim<'run>, Stop> {
+        self.bind_claim_with(input, words, claim, registers, seen, Some(&decode))
+    }
+
+    /// The one binding of wire evidence: a scalar claim's words read one per variable, a
+    /// packed claim's through `packed`
+    fn bind_claim_with(
+        &self,
+        input: &BoundInput<'run, '_>,
+        words: u64,
+        claim: claim::ExitClaim,
+        registers: CompiledRegisters<'run>,
+        seen: CompiledSeenStates<'run>,
+        packed: Option<PackedDecode<'_>>,
+    ) -> Result<BoundClaim<'run>, Stop> {
+        if claim.request() != &self.request_with(input, words)? {
             return Err(self.rejected());
         }
         let value = self.decoder(input);
         let lookups = self.decode_lookups(registers, seen, value)?;
-        let atoms = if matches!(
-            claim.outcome(),
-            claim::SearchExit::Bfs(claim::BfsExit::Finished { .. })
-        ) {
-            Vec::new()
-        } else {
-            input
-                .input
-                .names
-                .iter()
-                .map(|name| self.prog.interner.get(name).ok_or_else(|| self.rejected()))
-                .collect::<Result<_, _>>()?
+        let states = match packed {
+            Some(decode) => {
+                let vars = self.prog.hir.vars.len();
+                let mut table = HashMap::new();
+                for state in
+                    WireReplay::claim_states(&claim).map_err(|f| after_startup(&self.m, stop(f)))?
+                {
+                    let row = decode(&state).map_err(|_| self.rejected())?;
+                    if row.len() != vars {
+                        return Err(self.rejected());
+                    }
+                    let row = row.iter().map(value).collect::<Result<Vec<_>, _>>()?;
+                    table.insert(state, row);
+                }
+                StateWords::Packed(table)
+            }
+            None if matches!(
+                claim.outcome(),
+                claim::SearchExit::Bfs(claim::BfsExit::Finished { .. })
+            ) =>
+            {
+                StateWords::Scalar(Vec::new())
+            }
+            None => StateWords::Scalar(
+                input
+                    .input
+                    .names
+                    .iter()
+                    .map(|name| self.prog.interner.get(name).ok_or_else(|| self.rejected()))
+                    .collect::<Result<_, _>>()?,
+            ),
         };
-        let evidence =
-            WireReplay::bind(claim, atoms, lookups).map_err(|f| after_startup(&self.m, stop(f)))?;
+        let evidence = WireReplay::bind(claim, states, lookups)
+            .map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
             evidence,
             brand: PhantomData,
@@ -862,7 +856,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return Err(self.rejected());
         }
         let seen = match seen {
-            CompiledSeenStates::Replay => SeenInput::Reconstruct,
             CompiledSeenStates::Unused(_) => SeenInput::Unused,
             CompiledSeenStates::Supplied(states) => {
                 let mut decoded = RunSeenStates {
@@ -894,95 +887,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
         }
         Ok(Lookups { registers, seen })
-    }
-
-    /// Admit an exact dispatcher result or recount a failure without stop counts
-    ///
-    /// A pass has no trace. A failure must replay its concrete path before recovery
-    pub fn accept_compiled_exit(
-        self,
-        input: &BoundInput<'run, '_>,
-        exit: CompiledSearchExit<'run>,
-    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        use CompiledOutcome::{Passed, RuntimeReplay, SafetyViolation};
-        self.claim_request(input)?;
-        if !exit.search_prints.is_empty()
-            || exit.under_symmetry.is_some()
-            || self.prog.continue_search
-            || self.phase.started.plan.is_some()
-            || self.prog.plan.view.is_some()
-            || !self.phase.started.perms.is_empty()
-        {
-            return Err(self.rejected());
-        }
-        let value = self.decoder(input);
-        let decode = |path: Vec<Vec<CanonValue>>| -> Result<Vec<Vec<Value>>, Stop> {
-            if path.is_empty() {
-                return Err(self.rejected());
-            }
-            path.into_iter()
-                .map(|row| {
-                    if row.len() != self.prog.hir.vars.len() {
-                        return Err(self.rejected());
-                    }
-                    row.iter().map(value).collect()
-                })
-                .collect()
-        };
-        let lookups = self.decode_lookups(exit.registers, exit.seen_states, value)?;
-        let passed = matches!(exit.outcome, Passed);
-        let counts = match exit.counts {
-            CompiledCounts::AtStop(c) => {
-                let init = c.init.ok_or_else(|| self.rejected())?;
-                let totals = warpspec_abi::search_counts::WorkerStop {
-                    initial: init.generated,
-                    generated: c.generated,
-                    distinct: c.distinct,
-                    queue: c.queue,
-                    diameter: c.depth,
-                };
-                if exit.diameter != Some(c.depth)
-                    || !totals.matches_levels(
-                        init.distinct,
-                        c.widest_level,
-                        passed,
-                        self.prog.check_deadlock,
-                    )
-                    || !lookups.seen.cardinality_matches(c.distinct)
-                {
-                    return Err(self.rejected());
-                }
-                Some(c)
-            }
-            CompiledCounts::NotCounted | CompiledCounts::LevelStart(_) if !passed => None,
-            _ => return Err(self.rejected()),
-        };
-        let (cause, path) = match exit.outcome {
-            Passed => {
-                if matches!(lookups.seen, SeenInput::Reconstruct) {
-                    return Err(self.rejected());
-                }
-                let stats = counts.ok_or_else(|| self.rejected())?;
-                let initial = stats.init.ok_or_else(|| self.rejected())?.generated;
-                return self.complete(Some(BoundEvidence::Passed {
-                    stats,
-                    initial,
-                    lookups,
-                }));
-            }
-            SafetyViolation { kind, path } => (DispatchCause::Safety(kind), decode(path)?),
-            RuntimeReplay { kind, path } => (DispatchCause::Runtime(kind), decode(path)?),
-            CompiledOutcome::LivenessViolation { .. } => return Err(self.rejected()),
-        };
-        let end = DispatchEnd {
-            cause,
-            path,
-            counts,
-            diameter: exit.diameter,
-        };
-        self.complete(Some(BoundEvidence::Witness(Box::new(
-            ClaimReplay::dispatcher(end, lookups),
-        ))))
     }
 }
 
@@ -1219,12 +1123,8 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
             "seen",
             "duplicate",
             "width",
-            "bridge",
-            "bad_queue",
-            "bad_total",
             "foreign_register",
             "foreign",
-            "missing",
             "valid",
         ] {
             let result = startup(
@@ -1249,61 +1149,6 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         .unwrap();
                     let bound = ready.bind_input(&input).unwrap();
                     assert!(ready.prove_unused::<SeenStates>().is_none());
-                    if matches!(
-                        change,
-                        "bridge" | "foreign" | "bad_queue" | "bad_total" | "foreign_register"
-                    ) {
-                        let other = snapshot
-                            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                                EffectGrant::Denied,
-                            )))
-                            .unwrap();
-                        let tree = if change == "foreign" {
-                            &other.startup.tree
-                        } else {
-                            &input.startup.tree
-                        };
-                        let exit = CompiledSearchExit {
-                            counts: CompiledCounts::AtStop(Stats {
-                                init: Some(crate::InitCount {
-                                    generated: 1,
-                                    distinct: 1,
-                                }),
-                                generated: if change == "bad_total" { 2 } else { 3 },
-                                distinct: 3,
-                                depth: 3,
-                                queue: u64::from(change == "bad_queue"),
-                                widest_level: 1,
-                                seconds: 0.0,
-                            }),
-                            diameter: Some(3),
-                            outcome: CompiledOutcome::SafetyViolation {
-                                kind: CompiledSafetyKind::Invariant { name: "Inv".into() },
-                                path: (0..3).map(|x| vec![tree.int(x)]).collect(),
-                            },
-                            search_prints: vec![],
-                            registers: CompiledRegisters::Supplied(
-                                if change == "foreign_register" {
-                                    vec![(StartupRegister::Index(1), other.startup.tree.int(7))]
-                                } else {
-                                    vec![]
-                                },
-                            ),
-                            seen_states: CompiledSeenStates::Replay,
-                            under_symmetry: None,
-                        };
-                        let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
-                        let report = run.finish(verified)?.report;
-                        assert_eq!((report.stats.generated, report.stats.distinct), (3, 3));
-                        assert_eq!(
-                            report.trace.unwrap().json["trace"]
-                                .as_array()
-                                .unwrap()
-                                .len(),
-                            3
-                        );
-                        return Ok(report.verdict);
-                    }
                     let mut request = ready.claim_request(&bound)?;
                     if change == "request" {
                         request.liveness = !request.liveness;
@@ -1375,10 +1220,18 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                     };
                     let claim = ExitClaim::new(request, SearchExit::Bfs(outcome)).unwrap();
                     let tree = &input.startup.tree;
-                    let registers = CompiledRegisters::Supplied(if change == "register" {
-                        vec![(StartupRegister::Index(1), tree.int(1))]
-                    } else {
-                        vec![]
+                    // a second projection's values live in a store of their own
+                    let other = snapshot
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
+                        .unwrap();
+                    let registers = CompiledRegisters::Supplied(match change {
+                        "register" => vec![(StartupRegister::Index(1), tree.int(1))],
+                        "foreign_register" => {
+                            vec![(StartupRegister::Index(1), other.startup.tree.int(7))]
+                        }
+                        _ => vec![],
                     });
                     let mut seen = vec![vec![tree.int(0)], vec![tree.int(1)], vec![tree.int(2)]];
                     match change {
@@ -1388,19 +1241,20 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         "duplicate" => seen[2] = vec![tree.int(0)],
                         "seen" => seen[2] = vec![tree.int(8)],
                         "width" => seen[2].clear(),
+                        "foreign" => seen[0] = vec![other.startup.tree.int(0)],
                         _ => {}
                     }
-                    let seen = if change == "missing" {
-                        CompiledSeenStates::Replay
-                    } else {
-                        CompiledSeenStates::Supplied(seen)
-                    };
-                    let exit = ready.bind_claim(&bound, claim, registers, seen)?;
+                    let exit = ready.bind_claim(
+                        &bound,
+                        claim,
+                        registers,
+                        CompiledSeenStates::Supplied(seen),
+                    )?;
                     let (run, verified) = ready.accept_claim(exit)?;
                     Ok(run.finish(verified)?.report.verdict)
                 },
             );
-            if matches!(change, "valid" | "bridge") {
+            if change == "valid" {
                 assert_eq!(
                     result.unwrap(),
                     Verdict::Violated {

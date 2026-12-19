@@ -334,11 +334,8 @@ fn main() {
         Layout::Packaged { manifest } => {
             // a registry's crates never change under one version, which Cargo.lock pins, so
             // the lock file and this crate's own glue name the compiled code
-            let mut files = vec![
-                PathBuf::from("Cargo.lock"),
-                PathBuf::from("src/zero_rustc.rs"),
-            ];
-            files.extend(walk(&manifest, "src/zero_rustc", true, "rs"));
+            let mut files = vec![PathBuf::from("Cargo.lock"), PathBuf::from("src/runner.rs")];
+            files.extend(walk(&manifest, "src/runner", true, "rs"));
             files.retain(|f| manifest.join(f).is_file());
             code_build(&manifest, &files, &out_dir);
         }
@@ -427,14 +424,14 @@ fn runtime_files(mut files: Vec<Entry>, kernels: bool, out_dir: &Path) {
 
 /// The repository's source directories whose code names a build's compiled code: the
 /// Cranelift backend and the IR it compiles, the arena whose seeded handles that code names as
-/// constants, the value core that orders and builds the arena's values, and the zero-rustc JIT
+/// constants, the value core that orders and builds the arena's values, and the CPU runners
 const CODE_BUILD_DIRS: [&str; 6] = [
     "crates/abi/src",
     "crates/cranelift/src",
     "crates/lir/src",
     "crates/intern/src",
     "crates/value/src",
-    "src/zero_rustc",
+    "src/runner",
 ];
 
 /// The repository files, relative to its root, whose contents name a build's compiled code
@@ -446,7 +443,7 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("crates/lir/Cargo.toml"),
         PathBuf::from("crates/intern/Cargo.toml"),
         PathBuf::from("crates/value/Cargo.toml"),
-        PathBuf::from("src/zero_rustc.rs"),
+        PathBuf::from("src/runner.rs"),
         PathBuf::from("crates/host/src/model_abi.rs"),
         PathBuf::from("crates/host/src/rt.rs"),
     ];

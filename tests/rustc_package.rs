@@ -1,12 +1,16 @@
 //! A verified CPU package built by rustc into a standalone runner, outside the repository: the
 //! embedded runtime is written under a temporary directory, the runner builds there against
-//! its pinned Cargo.lock, and the child's claim is admitted against exactly its request
+//! its pinned Cargo.lock, and the child's claim is admitted against exactly its request, then
+//! verified by the reference machine through `ReadyRun::bind_packed_claim` and
+//! `ReadyRun::accept_claim` to TLC's verdict, counts and trace
 //!
 //! Every runner builds under one directory outside the checkout, so the host driver and its
 //! dependencies compile once and each model recompiles alone
 
 #[path = "../src/runner.rs"]
 pub mod runner;
+#[path = "support/settled.rs"]
+mod settled;
 
 use std::fs;
 use std::num::NonZeroU64;
@@ -15,6 +19,7 @@ use std::process::Command;
 
 use runner::runtime::Tree;
 use runner::rustc::{self, Refused};
+use settled::{Settled, p_kept, p_pruned, ring_passes};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{ClosingTotals, WorkerStop};
 use warpspec_abi::wire::claim::{
@@ -25,7 +30,9 @@ use warpspec_gen::pipeline::{
     self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
 };
 use warpspec_host::{Registers, SeenStates};
-use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+use warpspec_interp::{
+    CompiledRegisters, CompiledSeenStates, Limits, Options, RunConfig, StartupOutcome, startup,
+};
 
 const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
 
@@ -60,24 +67,17 @@ fn outside_checkout(dir: &Path) {
     );
 }
 
-/// What one standalone run gave: the child's evidence, admitted against its request
+/// What one standalone run gave: the child's evidence, admitted against its request, and the
+/// answer the reference machine verified from it
 struct Checked {
     claim: ExitClaim,
     registers: Registers,
     seen_states: SeenStates,
-}
-
-/// The run's request under the runner's model name: the host finds a model by its module's
-/// name, which a run's identity is not, until the host names models by string
-fn named(request: Request) -> Request {
-    Request {
-        model: rustc::MODEL.to_owned().try_into().unwrap(),
-        ..request
-    }
+    settled: Settled,
 }
 
 /// Starts `tla` under `cfg` from a temporary directory, compiles it for the CPU, builds and
-/// runs its standalone runner there
+/// runs its standalone runner there, and settles the claim it printed
 fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
     let dir = tempfile::tempdir().unwrap();
     outside_checkout(&fs::canonicalize(dir.path()).unwrap());
@@ -98,7 +98,8 @@ fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
             let package = compiler::compile(&input, Default::default())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let bound = ready.bind_input(&input).unwrap();
-            let request = named(ready.claim_request(&bound)?);
+            let words = package.lir().unwrap().meta.words;
+            let request = ready.claim_request_words(&bound, words)?;
             let runner = rustc::prepare(&package, &request)
                 .unwrap()
                 .build(work)
@@ -109,10 +110,23 @@ fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let (claim, registers, seen_states) = exit.into_parts();
             assert_eq!(claim.request(), &request);
+            let layout = package.layout();
+            let tree = &input.startup.tree;
+            let exit = ready.bind_packed_claim(
+                &bound,
+                words,
+                claim.clone(),
+                CompiledRegisters::Unused(ready.prove_unused().unwrap()),
+                CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                |state| runner::canonical(layout, tree, state),
+            )?;
+            let (searched, verified) = ready.accept_claim(exit)?;
+            let settled = Settled::of(&searched.finish(verified)?.report);
             Ok(Checked {
                 claim,
                 registers,
                 seen_states,
+                settled,
             })
         },
     )
@@ -144,6 +158,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
 
     // pass: TLC exit 0, 4 generated, 3 distinct, depth 3
     let pass = check(work.path(), "Cut", CUT, RING_CHECKS[0]);
+    assert_eq!(pass.settled, ring_passes());
     let SearchExit::Bfs(BfsExit::Finished { totals, roots }) = pass.claim.outcome() else {
         panic!("pass: {:?}", pass.claim.outcome());
     };
@@ -169,6 +184,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
 
     // kept violation of promoted P: TLC exit 12, 3 generated, 3 distinct, trace 0 -> 1 -> 2
     let kept = check(work.path(), "Cut", CUT, RING_CHECKS[1]);
+    assert_eq!(kept.settled, p_kept());
     let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = kept.claim.outcome() else {
         panic!("kept: {:?}", kept.claim.outcome());
     };
@@ -215,6 +231,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     // TLC exit 12, 3 generated, 2 distinct, trace 0 -> 1 -> pruned 2
     for cfg in &RING_CHECKS[2..] {
         let pruned = check(work.path(), "Cut", CUT, cfg);
+        assert_eq!(pruned.settled, p_pruned(), "{cfg}");
         let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = pruned.claim.outcome() else {
             panic!("{cfg}: {:?}", pruned.claim.outcome());
         };
@@ -259,8 +276,9 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     }
 }
 
-/// A runner built for a four-state ring, a model of its own, inside its own work directory
-fn ring_runner(work: &Path, dir: &Path) -> rustc::Runner {
+/// A runner built for a four-state ring, a model of its own, inside its own work directory,
+/// under `model` when given or else the run's own identity, which each startup numbers anew
+fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runner {
     let fixture = dir.join("Ring.tla");
     let config = dir.join("Ring.cfg");
     // a model of its own, which no other test's runner shares a directory with
@@ -279,7 +297,15 @@ fn ring_runner(work: &Path, dir: &Path) -> rustc::Runner {
             };
             let input = ready.snapshot().unwrap().compiler_input(CPU).unwrap();
             let package = compiler::compile(&input, Default::default()).unwrap();
-            let request = named(ready.claim_request(&ready.bind_input(&input).unwrap())?);
+            let words = package.lir().unwrap().meta.words;
+            let request = ready.claim_request_words(&ready.bind_input(&input).unwrap(), words)?;
+            let request = match model {
+                Some(earlier) => Request {
+                    model: earlier.model.clone(),
+                    ..request
+                },
+                None => request,
+            };
             Ok(rustc::prepare(&package, &request)
                 .unwrap()
                 .build(work)
@@ -295,7 +321,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     use std::os::unix::fs::PermissionsExt;
     let work = work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let runner = ring_runner(work.path(), dir.path());
+    let runner = ring_runner(work.path(), dir.path(), None);
     let request = serde_json::to_string(runner.request()).unwrap();
     // the runner's own answer, as a passing run prints it
     let good = runner.run(dir.path()).unwrap();
@@ -346,8 +372,9 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     assert_eq!(damaged.status.code(), Some(1));
     assert_eq!(damaged.stdout, answered.stdout);
     assert!(runner.run(dir.path()).is_err());
-    // the next build replaces the damaged runner
-    let rebuilt = ring_runner(work.path(), dir.path());
+    // the next build of the same request replaces the damaged runner
+    let rebuilt = ring_runner(work.path(), dir.path(), Some(runner.request()));
+    assert_eq!(rebuilt.path(), runner.path());
     assert_eq!(rebuilt.request(), runner.request());
     assert_eq!(rebuilt.run(dir.path()).unwrap(), good);
 }
@@ -390,23 +417,15 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
                 .unwrap()
             };
             let cpu = compile(CPU);
-            let request = ring_request(rustc::MODEL, &cpu);
-            assert!(rustc::prepare(&cpu, &request).is_ok());
-            // the run's identity is no name the runner's model has
+            // the runner's model takes the run's identity as its name, whatever it is
             let identity = ready.claim_request(
                 &ready
                     .bind_input(&snapshot.compiler_input(CPU).unwrap())
                     .unwrap(),
             )?;
-            for name in [identity.model.as_str(), "Cut"] {
-                assert!(
-                    matches!(
-                        rustc::prepare(&cpu, &ring_request(name, &cpu)),
-                        Err(Refused::ModelName(n)) if n == name
-                    ),
-                    "{name}"
-                );
-            }
+            let request = ring_request(identity.model.as_str(), &cpu);
+            assert!(rustc::prepare(&cpu, &request).is_ok());
+            assert!(rustc::prepare(&cpu, &ring_request("Cut \"quoted\"", &cpu)).is_ok());
             for probe in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
                 let package = compile(CompileRequest::probe(probe));
                 let refused = rustc::prepare(&package, &request).unwrap_err();

@@ -7,7 +7,7 @@ use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::Answer;
 use serde_json::{Value, json};
 use std::{process::ExitCode, time::Instant};
-pub(crate) use stop::{overflow, usage};
+pub(crate) use stop::{OverflowPath, overflow, usage};
 use warpspec_interp::Stop;
 
 pub(crate) enum Completion {

@@ -2641,9 +2641,9 @@ fn violations<P: Spec>(
     mode: CheckMode,
     initial: bool,
     state: &P::St,
-) -> Result<Vec<warpspec_abi::wire::claim::Check>> {
+) -> Result<Vec<(warpspec_abi::wire::claim::Check, warpspec_abi::wire::claim::Predicate)>> {
     use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
-    use warpspec_abi::wire::claim::Check;
+    use warpspec_abi::wire::claim::{Check, Predicate};
     let mut codes = Vec::new();
     scan_invariants::<P>(state, mode.invariant_scan(initial), |code, _| {
         codes.push(code)
@@ -2653,20 +2653,26 @@ fn violations<P: Spec>(
         .map(|code| {
             let decoded = decode_inv_code(code)
                 .ok_or_else(|| color_eyre::eyre::eyre!("invalid invariant code"))?;
-            if decoded.kind != InvFailureKind::Violated {
-                color_eyre::eyre::bail!("missing invariant fault evidence");
-            }
+            let predicate = match decoded.kind {
+                InvFailureKind::Violated => Predicate::Violated {},
+                // a value past the compiled encoding is no verdict of TLC's: the run stops on it
+                InvFailureKind::Overflow => Predicate::EncodingOverflow {},
+                InvFailureKind::EvalError => {
+                    color_eyre::eyre::bail!("missing invariant fault evidence")
+                }
+            };
             let name = P::meta()
                 .invariant_names
                 .get(decoded.index)
                 .ok_or_else(|| color_eyre::eyre::eyre!("missing invariant"))?;
-            Ok(Check {
+            let which = Check {
                 index: u32::try_from(decoded.index)?,
                 name: (*name)
                     .to_owned()
                     .try_into()
                     .map_err(|e: &'static str| color_eyre::eyre::eyre!(e))?,
-            })
+            };
+            Ok((which, predicate))
         })
         .collect()
 }
@@ -2734,12 +2740,17 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
     let Some(decoded) = decode_inv_code(code) else {
         return RowStop::Refusal("invalid pruned check code");
     };
-    match decoded.kind {
+    let predicate = match decoded.kind {
         // a pruned code names one invariant, where -continue checks them all
-        InvFailureKind::Violated if mode == CheckMode::Continue => {
-            RowStop::Refusal("missing continued pruned invariant evidence")
+        InvFailureKind::Violated | InvFailureKind::Overflow if mode == CheckMode::Continue => {
+            return RowStop::Refusal("missing continued pruned invariant evidence");
         }
-        InvFailureKind::Violated => {
+        InvFailureKind::Violated => Predicate::Violated {},
+        // a value past the compiled encoding is no verdict of TLC's: the run stops on it
+        InvFailureKind::Overflow => Predicate::EncodingOverflow {},
+        InvFailureKind::EvalError => return RowStop::Refusal("missing pruned invariant fault evidence"),
+    };
+    {
             let which = P::meta()
                 .invariant_names
                 .get(decoded.index)
@@ -2753,13 +2764,10 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
                 Some(which) => RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
                     which,
                     fate: Fate::Pruned,
-                    predicate: Predicate::Violated {},
+                    predicate,
                 })),
                 None => RowStop::Refusal("missing invariant"),
             }
-        }
-        InvFailureKind::EvalError => RowStop::Refusal("missing pruned invariant fault evidence"),
-        InvFailureKind::Overflow => RowStop::encoding(warpspec_abi::NO_SITE),
     }
 }
 
@@ -2872,13 +2880,18 @@ pub(crate) fn original_search<P: Spec>(
         let Ok(checks) = violations::<P>(mode, true, &state) else {
             return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
         };
-        for which in checks {
+        for (which, predicate) in checks {
+            let overflow = predicate == (Predicate::EncodingOverflow {});
             let failure = InitialCheck::Invariant {
                 which,
                 fate: Fate::Kept,
-                predicate: Predicate::Violated {},
+                predicate,
             };
             match request.search {
+                // a continued search records no stop that ends it
+                Search::Continue if overflow => {
+                    return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
+                }
                 Search::Continue => events.push(Event::Initial { ordinal, failure }),
                 Search::Bfs | Search::Dfid { .. } => {
                     let tail = if batch {
@@ -3011,11 +3024,17 @@ pub(crate) fn original_search<P: Spec>(
                             stop = Some(RowStop::Unchecked);
                             return true;
                         };
-                        for which in checks {
+                        for (which, predicate) in checks {
+                            let overflow = predicate == (Predicate::EncodingOverflow {});
+                            if overflow && mode == CheckMode::Continue {
+                                // a continued search records no stop that ends it
+                                stop = Some(RowStop::Unchecked);
+                                return true;
+                            }
                             let failure = SuccessorCheck::Invariant {
                                 which,
                                 fate: Fate::Kept,
-                                predicate: Predicate::Violated {},
+                                predicate,
                             };
                             if mode == CheckMode::Continue {
                                 events.push(Event::Successor {
@@ -4038,8 +4057,8 @@ mod tests {
         use warpspec_abi::check_order::Fate;
         use std::cell::RefCell;
         use warpspec_abi::wire::claim::{
-            Admission, BfsExit, Candidate, Emission, EngineStop, ExpansionFault, Fault as ClaimFault,
-            Occurrence, Request, Search, SearchExit, Stop, SuccessorCheck,
+            Admission, BfsExit, Candidate, Check, Emission, EngineStop, ExpansionFault, Fault as ClaimFault,
+            Occurrence, Predicate, Request, Search, SearchExit, Stop, SuccessorCheck,
         };
         use warpspec_abi::{FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_EVAL, FAULT_MODULE, FAULT_OVERFLOW};
 
@@ -4322,7 +4341,18 @@ mod tests {
                 Emission { occurrence: at(1, 0), candidate: Candidate { state: vec![5], admission: Admission::Pruned } }
             );
             assert_eq!(encoding(&pruned(PRUNED_TRUNC)), warpspec_abi::TRUNCATED_SITE);
-            assert_eq!(encoding(&pruned(1 | INV_OVF)), warpspec_abi::NO_SITE);
+            // an invariant past the encoding ends the search at the pruned successor, with its path
+            let exit = pruned(1 | INV_OVF);
+            let e = expansion(&exit);
+            assert_eq!(
+                e.failure,
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which: Check { index: 0, name: "Inv".to_owned().try_into().unwrap() },
+                    fate: Fate::Pruned,
+                    predicate: Predicate::EncodingOverflow {},
+                })
+            );
+            assert_eq!(e.history.rows[0].emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });
             assert_eq!(refusal(&pruned(1 | INV_EVAL)), "missing pruned invariant fault evidence");
             assert_eq!(refusal(&pruned(PRUNED_PROP | 1)), "missing pruned property evidence");
             assert_eq!(refusal(&pruned(PRUNED_PROP)), "invalid pruned check code");

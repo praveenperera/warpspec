@@ -65,6 +65,16 @@ impl CompiledPackage {
         }
     }
 
+    /// Whether a run of the package checks temporal properties: its PROPERTIES or fairness
+    /// need a liveness pass, or its verdict module carries one, lowered or not. Every runner
+    /// admits a claim request's `liveness` against this alone
+    pub fn checks_liveness(&self) -> bool {
+        self.plan().has_liveness
+            || self
+                .lir()
+                .is_some_and(|m| !matches!(m.live, warpspec_lir::ir::Liveness::Off))
+    }
+
     /// The verdict module sealed for the GPU emitters, when the package was compiled for a
     /// GPU verdict: lowering admitted it already, so a package compiled for the GPU always
     /// has one, and a CPU or probe package never does

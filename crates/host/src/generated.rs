@@ -91,6 +91,19 @@ impl BuildOutcome {
             TracedBuild::Kept | TracedBuild::Pruned | TracedBuild::Fork => return None,
         })
     }
+
+    /// The `outcome`, `code` and `site` operands of the event this outcome reads from, the
+    /// inverse of [`Self::of_event`]
+    pub fn operands(self) -> (u32, u32, u64) {
+        use warpspec_abi::trace_recovery::{TraceSlots, TracedBuild};
+        let none = warpspec_abi::NO_SITE;
+        match self {
+            Self::Kept => (TracedBuild::Kept.as_wire(), 0, none),
+            Self::Pruned { code } => (TracedBuild::Pruned.as_wire(), code, none),
+            Self::Failed { fault, site } => (TracedBuild::Failed.as_wire(), fault, site),
+            Self::Fork => (TracedBuild::Fork.as_wire(), 0, TraceSlots::FORK_SITE),
+        }
+    }
 }
 
 /// One enabled build the ordered walk reports: the physical slot that made it, the copies

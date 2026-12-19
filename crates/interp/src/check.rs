@@ -891,19 +891,6 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
     }
 }
 
-/// A dispatcher failure without a wire occurrence tape
-pub(crate) struct DispatchEnd {
-    pub cause: DispatchCause,
-    pub path: Vec<Vec<Value>>,
-    pub counts: Option<Stats>,
-    pub diameter: Option<u64>,
-}
-
-pub(crate) enum DispatchCause {
-    Safety(crate::CompiledSafetyKind),
-    Runtime(crate::CompiledReplayKind),
-}
-
 pub(crate) struct Lookups {
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
     pub seen: SeenInput,
@@ -912,16 +899,6 @@ pub(crate) struct Lookups {
 pub(crate) enum SeenInput {
     Supplied(HashSet<Vec<Value>>),
     Unused,
-    Reconstruct,
-}
-
-impl SeenInput {
-    pub(crate) fn cardinality_matches(&self, distinct: u64) -> bool {
-        match self {
-            Self::Supplied(seen) => seen.len() as u64 == distinct,
-            Self::Unused | Self::Reconstruct => true,
-        }
-    }
 }
 
 fn first_invariant<'p>(
@@ -985,131 +962,8 @@ impl Lookups {
                     && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
             )?;
             *s.m.seen_states.borrow_mut() = seen;
-        } else if matches!(self.seen, SeenInput::Reconstruct) {
-            // a legacy path can supply the set only when it accounted for every discovery
-            require(s.nodes.len() as u64 == s.stats.distinct)?;
         }
         Ok(())
-    }
-}
-
-pub(crate) enum ClaimReplay {
-    Wire(WireReplay),
-    Dispatcher {
-        end: DispatchEnd,
-        lookups: Cell<Option<Lookups>>,
-        verified: Cell<bool>,
-    },
-}
-
-impl ClaimReplay {
-    pub(crate) fn dispatcher(end: DispatchEnd, lookups: Lookups) -> Self {
-        Self::Dispatcher {
-            end,
-            lookups: Cell::new(Some(lookups)),
-            verified: Cell::new(false),
-        }
-    }
-
-    fn wire(&self) -> R<&WireReplay> {
-        match self {
-            Self::Wire(w) => Ok(w),
-            Self::Dispatcher { .. } => Err(mismatch()),
-        }
-    }
-
-    fn verified(&self) -> bool {
-        match self {
-            Self::Wire(w) => w.verified.get(),
-            Self::Dispatcher { verified, .. } => verified.get(),
-        }
-    }
-
-    fn failure(&self, s: &Search<'_, '_>, f: &Failure, path: &[Step]) -> R<()> {
-        require(!self.verified())?;
-        match self {
-            Self::Wire(w) => w.failure(s, f),
-            Self::Dispatcher {
-                end,
-                lookups,
-                verified,
-            } => {
-                end.failure(s, f, path)?;
-                lookups.take().ok_or_else(mismatch)?.verify(s)?;
-                verified.set(true);
-                Ok(())
-            }
-        }
-    }
-
-    fn counts(&self) -> Option<Stats> {
-        match self {
-            Self::Dispatcher { end, .. } => end.counts.clone(),
-            Self::Wire(w) => Some(w.stats()),
-        }
-    }
-}
-
-impl DispatchEnd {
-    fn failure(&self, s: &Search<'_, '_>, f: &Failure, path: &[Step]) -> R<()> {
-        use crate::{CompiledReplayKind as Runtime, CompiledSafetyKind as Safety};
-        use DispatchCause::{Runtime as Raised, Safety as Violation};
-        require(
-            path.iter()
-                .map(|step| &step.0[..])
-                .eq(self.path.iter().map(Vec::as_slice)),
-        )?;
-        let level = path.len() as u64;
-        let pruned = path.last().is_some_and(|step| step.2);
-        let depth = level - u64::from(pruned && level > 1);
-        if let Some(c) = &self.counts {
-            let expanded = match f {
-                Failure::Next(_) | Failure::Deadlock(_) => level,
-                _ => level.saturating_sub(1),
-            };
-            let pending = c
-                .distinct
-                .checked_sub(expanded + u64::from(f.kept().is_some()))
-                .ok_or_else(mismatch)?;
-            require(
-                c.queue <= pending
-                    && c.depth >= depth
-                    && c.depth <= expanded.saturating_add(1)
-                    && c.distinct >= s.nodes.len() as u64,
-            )?;
-            if expanded == 0 {
-                require(
-                    (c.generated, c.distinct, c.queue)
-                        == (s.stats.generated, s.stats.distinct, s.stats.queue),
-                )?;
-            }
-        } else {
-            require(self.diameter.is_none_or(|d| d == depth))?;
-        }
-        require(match (&self.cause, f) {
-            (Violation(Safety::Invariant { name }), Failure::Invariant(k, _, Breach::False))
-            | (
-                Raised(Runtime::InvariantError { name }),
-                Failure::Invariant(k, _, Breach::Error { .. }),
-            ) => s.props.invariants[*k].name == *name,
-            (Violation(Safety::Deadlock), Failure::Deadlock(_)) => true,
-            (Violation(Safety::Property { kind, name }), Failure::Property(actual, k, _)) => {
-                kind == actual
-                    && match kind {
-                        PropertyKind::Initial => s.props.init_props[*k].name == *name,
-                        PropertyKind::Action => s.props.action_props[*k].name == *name,
-                        PropertyKind::SafetyTemporal => false,
-                    }
-            }
-            (Raised(Runtime::NextError), Failure::Next(b)) => b.successor.is_none(),
-            (Raised(Runtime::PropertyError { name }), Failure::InitPropertyError { k, .. }) => {
-                s.props.init_props[*k].name == *name
-            }
-            (Raised(Runtime::PropertyError { name }), Failure::ActionPropertyError { k, .. }) => {
-                s.props.action_props[*k].name == *name
-            }
-            _ => false,
-        })
     }
 }
 
@@ -1154,14 +1008,76 @@ pub(crate) enum BoundEvidence {
         initial: u64,
         lookups: Lookups,
     },
-    Witness(Box<ClaimReplay>),
+    Witness(Box<WireReplay>),
+}
+
+/// How a claim's state words read as the run's values
+pub(crate) enum StateWords {
+    /// One word per variable: a sign-extended TLC integer, or a high half of 1 (Boolean), 2
+    /// (string) or 3 (model value) over a low half of 0/1 or the atom's startup rank
+    Scalar(Vec<Atom>),
+    /// Packed in the compiled layout: every state the claim carries, decoded once when the
+    /// claim was bound
+    Packed(HashMap<Vec<u64>, Vec<Value>>),
+}
+
+impl StateWords {
+    fn decode(&self, words: &[u64]) -> R<Vec<Value>> {
+        match self {
+            Self::Scalar(atoms) => words.iter().map(|&w| word_value(atoms, w)).collect(),
+            Self::Packed(table) => table.get(words).cloned().ok_or_else(mismatch),
+        }
+    }
+
+    /// Whether `values`, some unassigned, are the incomplete state `state`: word by word for
+    /// scalar words; a packed state is read only whole, so an incomplete one never matches
+    fn partial_matches(&self, values: &[Option<Value>], state: &claim::PartialState) -> R<bool> {
+        match self {
+            Self::Scalar(atoms) => {
+                if values.len() != state.words.len() {
+                    return Ok(false);
+                }
+                for (v, w) in values.iter().zip(&state.words) {
+                    if *v != w.map(|n| word_value(atoms, n)).transpose()? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Packed(table) => {
+                let Some(words) = state.words.iter().copied().collect::<Option<Vec<u64>>>() else {
+                    return Ok(false);
+                };
+                let Some(row) = table.get(&words) else {
+                    return Ok(false);
+                };
+                Ok(values.len() == row.len()
+                    && values.iter().zip(row).all(|(v, r)| v.as_ref() == Some(r)))
+            }
+        }
+    }
+}
+
+fn word_value(atoms: &[Atom], word: u64) -> R<Value> {
+    let rank = word & u64::from(u32::MAX);
+    let atom = || atoms.get(rank as usize).cloned().ok_or_else(mismatch);
+    match word >> 32 {
+        1 if rank <= 1 => Ok(Value::Bool(rank != 0)),
+        2 => Ok(Value::Str(atom()?)),
+        3 => Ok(Value::Model(atom()?)),
+        _ => {
+            let n = i64::from_ne_bytes(word.to_ne_bytes());
+            require(i32::try_from(n).is_ok())?;
+            Ok(Value::Int(n))
+        }
+    }
 }
 
 /// Only the terminal row needs an emission cursor. Parent links were indexed on admission
 pub(crate) struct WireReplay {
     claim: Box<claim::ExitClaim>,
     expected: WorkerStop,
-    atoms: Vec<Atom>,
+    states: StateWords,
     lookups: Cell<Option<Lookups>>,
     emitted: usize,
     cursor: Cursor,
@@ -1203,9 +1119,61 @@ impl Cursor {
 }
 
 impl WireReplay {
+    /// Every complete state `claim` carries that a replay reads, each once: the history's roots
+    /// and emissions, Init's checked states, a lasso's nodes and a complete partial state
+    pub(crate) fn claim_states(claim: &claim::ExitClaim) -> R<Vec<Vec<u64>>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut add = |words: &[u64]| {
+            if seen.insert(words.to_vec()) {
+                out.push(words.to_vec());
+            }
+        };
+        let history = |h: &claim::History, add: &mut dyn FnMut(&[u64])| {
+            for root in &h.roots {
+                add(&root.state);
+            }
+            for row in &h.rows {
+                for e in &row.emissions {
+                    add(&e.candidate.state);
+                }
+            }
+        };
+        let partial = |p: &claim::PartialState, add: &mut dyn FnMut(&[u64])| {
+            if let Some(words) = p.words.iter().copied().collect::<Option<Vec<u64>>>() {
+                add(&words);
+            }
+        };
+        match Terminal::of(claim.outcome())? {
+            Terminal::Pass(None) => {}
+            Terminal::Pass(Some(h)) => history(h, &mut add),
+            Terminal::Init(i) => {
+                for c in &i.checked {
+                    add(&c.state);
+                }
+                if let claim::InitFault::Incomplete(p) = &i.failure {
+                    partial(p, &mut add);
+                }
+            }
+            Terminal::Expansion(e) => {
+                history(&e.history, &mut add);
+                if let claim::ExpansionFault::SuccessorUnassigned { state, .. } = &e.failure {
+                    partial(state, &mut add);
+                }
+            }
+            Terminal::Cycle(e) => {
+                history(&e.history, &mut add);
+                for node in &e.lasso.nodes {
+                    add(&node.state);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn bind(
         claim: claim::ExitClaim,
-        atoms: Vec<Atom>,
+        states: StateWords,
         lookups: Lookups,
     ) -> R<BoundEvidence> {
         let ClosingTotals::Bfs(expected) = claim.unverified_totals() else {
@@ -1214,7 +1182,7 @@ impl WireReplay {
         let w = Self {
             claim: Box::new(claim),
             expected,
-            atoms,
+            states,
             lookups: Cell::new(None),
             emitted: 0,
             cursor: Cursor::default(),
@@ -1250,7 +1218,7 @@ impl WireReplay {
             });
         }
         w.lookups.set(Some(lookups));
-        Ok(BoundEvidence::Witness(Box::new(ClaimReplay::Wire(w))))
+        Ok(BoundEvidence::Witness(Box::new(w)))
     }
 
     fn terminal(&self) -> R<Terminal<'_>> {
@@ -1275,7 +1243,7 @@ impl WireReplay {
     }
 
     fn decode(&self, words: &[u64]) -> R<Vec<Value>> {
-        words.iter().map(|&word| self.word_value(word)).collect()
+        self.states.decode(words)
     }
 
     fn prior(&self) -> R<Option<(u64, List<Value>)>> {
@@ -1368,6 +1336,7 @@ impl WireReplay {
 
     fn failure(&self, s: &Search<'_, '_>, f: &Failure) -> R<()> {
         use claim::{ExpansionFault as X, InitFault, InitialCheck as I, SuccessorCheck as S};
+        require(!self.verified.get())?;
         self.evidence(s)?;
         let (initial, expansion) = match self.terminal()? {
             Terminal::Init(i) => (Some(&i.failure), None),
@@ -1471,50 +1440,18 @@ impl WireReplay {
         self.verified.set(true);
         Ok(())
     }
-    fn word_value(&self, word: u64) -> R<Value> {
-        let rank = word & u64::from(u32::MAX);
-        let atom = || self.atoms.get(rank as usize).cloned().ok_or_else(mismatch);
-        match word >> 32 {
-            1 if rank <= 1 => Ok(Value::Bool(rank != 0)),
-            2 => Ok(Value::Str(atom()?)),
-            3 => Ok(Value::Model(atom()?)),
-            _ => {
-                let n = i64::from_ne_bytes(word.to_ne_bytes());
-                require(i32::try_from(n).is_ok())?;
-                Ok(Value::Int(n))
-            }
-        }
-    }
-
-    fn same_words<'a>(
-        &self,
-        mut values: impl Iterator<Item = &'a Value>,
-        words: &[u64],
-    ) -> R<bool> {
-        for &word in words {
-            if values.next() != Some(&self.word_value(word)?) {
-                return Ok(false);
-            }
-        }
-        Ok(values.next().is_none())
+    fn same_words<'a>(&self, values: impl Iterator<Item = &'a Value>, words: &[u64]) -> R<bool> {
+        Ok(values.eq(self.decode(words)?.iter()))
     }
 
     fn partial_matches(&self, values: &[Option<Value>], state: &claim::PartialState) -> R<bool> {
-        if values.len() != state.words.len() {
-            return Ok(false);
-        }
-        for (v, w) in values.iter().zip(&state.words) {
-            if *v != w.map(|n| self.word_value(n)).transpose()? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.states.partial_matches(values, state)
     }
 }
 
 /// The part of the discovery chain before the failing expansion
 struct Stem {
-    ordinal: Option<usize>,
+    ordinal: usize,
     states: Vec<Vec<Value>>,
     edges: Vec<claim::Occurrence>,
 }
@@ -1546,7 +1483,7 @@ impl WireReplay {
         states.reverse();
         edges.reverse();
         Ok(Stem {
-            ordinal: Some(ordinal),
+            ordinal,
             states,
             edges,
         })
@@ -1584,7 +1521,7 @@ impl WireReplay {
             }));
         }
         require(states.len() as u64 <= self.expected.distinct)?;
-        s.witness_root(Some(l.initial as usize), &states[walk[0] as usize])?;
+        s.witness_root(l.initial as usize, &states[walk[0] as usize])?;
         let mut labels = HashMap::new();
         let mut cycle = Vec::new();
         let atoms = plan
@@ -1601,7 +1538,7 @@ impl WireReplay {
             match &node.edge {
                 claim::Edge::Stutter {} => require(a == b)?,
                 claim::Edge::Real { occurrence } => {
-                    let label = s.witness_edge(from, to, Some(occurrence), i as u64 + 1)?;
+                    let label = s.witness_edge(from, to, occurrence, i as u64 + 1)?;
                     labels.entry((a, b)).or_insert(label);
                 }
             }
@@ -1662,12 +1599,12 @@ impl Search<'_, '_> {
         self.m.diameter.set(Some(self.stats.depth));
     }
 
-    fn witness_root(&self, ordinal: Option<usize>, want: &[Value]) -> R<()> {
+    fn witness_root(&self, ordinal: usize, want: &[Value]) -> R<()> {
         let mut next = vec![None; want.len()];
         let mut found = false;
         let mut pos = 0;
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
-            if ordinal.map_or_else(|| t.same_as(want), |n| pos == n) {
+            if pos == ordinal {
                 require(t.same_as(want))?;
                 found = true;
                 return Ok(false);
@@ -1697,21 +1634,17 @@ impl Search<'_, '_> {
         &self,
         from: &[Value],
         want: &[Value],
-        occurrence: Option<&claim::Occurrence>,
+        occurrence: &claim::Occurrence,
         level: u64,
     ) -> R<Label> {
         let mut next = vec![None; from.len()];
         let mut cursor = Cursor::default();
         let mut found = None;
         let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
-            if let Some(o) = occurrence {
-                if !cursor.matches(act.split(), o)? {
-                    return Ok(true);
-                }
-                require(t.same_as(want))?;
-            } else if !t.same_as(want) {
+            if !cursor.matches(act.split(), occurrence)? {
                 return Ok(true);
             }
+            require(t.same_as(want))?;
             require(
                 matches!(
                     self.in_model(Some(from), t.st(), level + 1, known)?,
@@ -1733,7 +1666,8 @@ impl Search<'_, '_> {
         for (i, state) in stem.states.into_iter().enumerate() {
             let label = if let Some(id) = parent {
                 let from = &self.nodes[id as usize].state;
-                Some(self.witness_edge(from, &state, stem.edges.get(i - 1), i as u64)?)
+                let occurrence = stem.edges.get(i - 1).ok_or_else(mismatch)?;
+                Some(self.witness_edge(from, &state, occurrence, i as u64)?)
             } else {
                 self.witness_root(stem.ordinal, &state)?;
                 None
@@ -1807,13 +1741,13 @@ struct Search<'m, 'p> {
     cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     finalizing: Option<Finalizing>,
-    replay: Option<Box<ClaimReplay>>,
+    replay: Option<Box<WireReplay>>,
 }
 
 /// Trace finalization and optional raw rows to verify before ALIAS
 pub(crate) struct TraceRequest {
     pub finalizing: Option<Finalizing>,
-    pub replay: Option<Box<ClaimReplay>>,
+    pub replay: Option<Box<WireReplay>>,
 }
 
 pub(crate) struct Finalizing {
@@ -2213,51 +2147,29 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         replay: request.replay,
     };
     if s.replay.is_some() {
-        // neither verification nor an ordered recount can publish a search effect
+        // verification cannot publish a search effect
         m.effects.set(Effects::Deferred(Deferral::Verification));
     }
     let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
     let r = match s.replay.as_deref() {
         None => s.search(&mut publish),
-        Some(ClaimReplay::Dispatcher {
-            end: DispatchEnd { counts: None, .. },
-            ..
-        }) => {
-            // only an explicitly uncounted dispatcher failure needs a recount
-            s.search(&mut publish)
-        }
-        Some(replay) => {
-            let stem = match replay {
-                ClaimReplay::Wire(w) => match w.terminal().map_err(stop)? {
-                    Terminal::Cycle(exit) => {
-                        let plan = &s.live.as_ref().ok_or_else(|| stop(mismatch()))?.plan;
-                        s.stats = w.stats();
-                        let (verdict, states) = w.cycle(&s, plan, exit).map_err(stop)?;
-                        s.install_counts();
-                        m.effects.set(Effects::Run);
-                        s.stats.seconds = start.elapsed().as_secs_f64();
-                        return Ok((
-                            (verdict, s.stats, None, under_symmetry, None, None),
-                            s.finalizing.map(|_| Ending::Lasso(states)),
-                        ));
-                    }
-                    Terminal::Expansion(e) => Some(w.stem(e).map_err(stop)?),
-                    Terminal::Init(_) => None,
-                    Terminal::Pass(_) => return Err(stop(mismatch())),
-                },
-                ClaimReplay::Dispatcher { end, .. } => {
-                    let parent_only = matches!(
-                        end.cause,
-                        DispatchCause::Safety(crate::CompiledSafetyKind::Deadlock)
-                            | DispatchCause::Runtime(crate::CompiledReplayKind::NextError)
-                    );
-                    let len = end.path.len() - usize::from(!parent_only);
-                    (len > 0).then(|| Stem {
-                        ordinal: None,
-                        states: end.path[..len].to_vec(),
-                        edges: vec![],
-                    })
+        Some(w) => {
+            let stem = match w.terminal().map_err(stop)? {
+                Terminal::Cycle(exit) => {
+                    let plan = &s.live.as_ref().ok_or_else(|| stop(mismatch()))?.plan;
+                    s.stats = w.stats();
+                    let (verdict, states) = w.cycle(&s, plan, exit).map_err(stop)?;
+                    s.install_counts();
+                    m.effects.set(Effects::Run);
+                    s.stats.seconds = start.elapsed().as_secs_f64();
+                    return Ok((
+                        (verdict, s.stats, None, under_symmetry, None, None),
+                        s.finalizing.map(|_| Ending::Lasso(states)),
+                    ));
                 }
+                Terminal::Expansion(e) => Some(w.stem(e).map_err(stop)?),
+                Terminal::Init(_) => None,
+                Terminal::Pass(_) => return Err(stop(mismatch())),
             };
             // the graph limit bounds exploration, not the supplied witness
             s.limits.max_distinct = None;
@@ -2316,7 +2228,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         ending = ending.map(|_| Ending::Lasso(states));
     }
     if let Some(a) = &s.replay {
-        require(a.verified()).map_err(stop)?;
+        require(a.verified.get()).map_err(stop)?;
         m.effects.set(Effects::Run);
     }
     let mut stats = std::mem::take(&mut s.stats);
@@ -3638,8 +3550,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     if f.partial.is_some() =>
                 {
                     let partial = f.partial.unwrap();
-                    if let Some(replay) = &self.replay {
-                        let a = replay.wire()?;
+                    if let Some(a) = self.replay.as_deref() {
                         let Terminal::Init(i) = a.terminal()? else {
                             return Err(mismatch());
                         };
@@ -3677,8 +3588,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     ));
                 }
                 fault if fault.is_tlc_error() => {
-                    if let Some(replay) = &self.replay {
-                        let a = replay.wire()?;
+                    if let Some(a) = self.replay.as_deref() {
                         let Terminal::Init(exit) = a.terminal()? else {
                             return Err(mismatch());
                         };
@@ -3997,7 +3907,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .is_some_and(|id| next_level.contains(&id));
         let queued = next_level.len() - usize::from(failed);
         self.stats.queue = (level_len - at - 1 + queued) as u64;
-        if let Some(recorded) = self.replay.as_deref().and_then(ClaimReplay::counts) {
+        if let Some(recorded) = self.replay.as_deref().map(WireReplay::stats) {
             require(
                 recorded.generated >= self.stats.generated
                     && recorded.distinct >= self.stats.distinct
@@ -4009,7 +3919,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
-            if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
+            if let Some(a) = self.replay.as_deref_mut() {
                 a.generation(f.split)?;
             }
             let (message, cause) = match (f.fault, &f.partial) {
@@ -5471,7 +5381,7 @@ impl<'m, 'p> Search<'m, 'p> {
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
         if kept.is_none()
-            && let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut()
+            && let Some(a) = self.replay.as_deref_mut()
         {
             a.candidate(State::Built(&t), None, claim::Admission::Pruned)?;
         }
@@ -5480,7 +5390,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let norm = derived.state.clone();
                 self.room(Some(level))?;
                 let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
-                if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
+                if let Some(a) = self.replay.as_deref_mut() {
                     a.candidate(State::Built(&t), None, admitted.disposition())?;
                 }
                 let Admitted::New(id) = admitted else {
@@ -6068,7 +5978,7 @@ impl<'m, 'p> Search<'m, 'p> {
             norm_t = derived.state.clone();
             // a repeat can name a discovery outside the witness. Check its original
             // representative with the same key policy as the running search
-            if let Some(ClaimReplay::Wire(w)) = self.replay.as_deref()
+            if let Some(w) = self.replay.as_deref()
                 && let Some((discovery, prior)) = w.prior()?
             {
                 let raw = State::Built(&prior);
@@ -6134,7 +6044,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
-        if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
+        if let Some(a) = self.replay.as_deref_mut() {
             a.candidate(
                 State::Held(t),
                 Some(act.split()),
@@ -6735,7 +6645,7 @@ impl<'m, 'p> Search<'m, 'p> {
             | Failure::ActionPropertyError { at, .. } => self.path(at),
         };
         if let Some(a) = &self.replay {
-            a.failure(self, f, &path)?;
+            a.failure(self, f)?;
             self.m.effects.set(Effects::Run);
         }
         let parent = expanded(path.len().saturating_sub(1));
@@ -6823,7 +6733,7 @@ impl<'m, 'p> Search<'m, 'p> {
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
         if let Some(a) = &self.replay {
-            require(a.verified())?;
+            require(a.verified.get())?;
         }
         let finalizing = self
             .finalizing

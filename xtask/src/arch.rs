@@ -20,8 +20,9 @@
 //!   in attributes such as `link_name`, but not in doc comments or `cfg` attributes
 //! - legacy staging mechanisms ([`Legacy`]) anywhere in [`GEN_SRC`], tests included
 //! - single owners ([`SINGLE_OWNERS`]): a job one module does, such as normalizing record
-//!   order, settling kept states, calling the finalizers or reaching the host, matched by token
-//!   shape in the production code of the crates a rule reads, so a second owner fails
+//!   order, settling kept states, calling the finalizers, reaching the host, or starting a
+//!   compiled CPU model's search and reading its runner's answer, matched by token shape in
+//!   the production code of the crates a rule reads, so a second owner fails
 //!
 //! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
 //! comments never match, and only the slot-name rule reads string literals. A rule whose subject is missing (a crate that was renamed,
@@ -252,6 +253,13 @@ pub const RETIRED_MODULES: &[RetiredModule] = &[
         crate_dir: "crates/intern",
         module: "fmt",
         owner: "TLC value formatting belongs to warpspec-value",
+    },
+    RetiredModule {
+        crate_dir: ".",
+        module: "zero_rustc",
+        owner: "compiled CPU models run through src/runner, in process by the JIT or as a \
+                standalone rustc runner, and settle through the host's claim search and the \
+                reference machine",
     },
     RetiredModule {
         crate_dir: "crates/interp",
@@ -523,6 +531,60 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
               live authority reaches, so a machine with no host cannot reach one; load.rs \
               reads the spec and cfg before any evaluation, and diag.rs writes the dump its \
               caller asks for",
+    },
+    SingleOwner {
+        job: "cpu-claim-search",
+        scope: Scope::Crate("."),
+        owners: &["src/runner/native.rs"],
+        patterns: &[
+            Pattern::Ident("claim_alone"),
+            Pattern::Ident("install_with"),
+        ],
+        why: "the host's claim search is the one search a compiled CPU model runs, and the \
+              native runner alone starts it; the CLI never searches a model itself",
+    },
+    SingleOwner {
+        job: "cpu-successors",
+        scope: Scope::Crate("."),
+        owners: &["src/runner/jit.rs"],
+        patterns: &[
+            Pattern::Ident("successors"),
+            Pattern::Ident("successors_batch"),
+            Pattern::Method {
+                receiver: "traced",
+                methods: &["walk"],
+            },
+        ],
+        why: "the JIT's model table alone hands a compiled model's successors and ordered \
+              walk to the host's search; a CLI loop over successors would be a second search",
+    },
+    SingleOwner {
+        job: "runner-result",
+        scope: Scope::Crate("."),
+        owners: &["src/runner.rs"],
+        patterns: &[
+            Pattern::Path("ExitClaim", "decode"),
+            Pattern::Path("HostExit", "admit"),
+            Pattern::Ident("EXIT_REQUEST_ENV"),
+            Pattern::Ident("split_whitespace"),
+            Pattern::Path("str", "parse"),
+        ],
+        why: "a runner answers only with the claim envelope the runner module decodes against \
+              its request; the CLI never reads a runner's output as numbers or text",
+    },
+    SingleOwner {
+        job: "cpu-slot-walk",
+        scope: Scope::Crate("."),
+        owners: &[],
+        patterns: &[
+            Pattern::Ident("cursor_done"),
+            Pattern::Ident("COUNT_SHIFT"),
+            Pattern::Ident("OUTCOME_MASK"),
+            Pattern::Ident("PACKING"),
+            Pattern::Ident("build_raw_count"),
+        ],
+        why: "the CPU runners consume the ordered trace walk warpspec-lir lowers once; the CLI \
+              never drives a model's slots or decodes build's packed result",
     },
 ];
 
@@ -2461,7 +2523,32 @@ mod tests {
                 }
                 "#,
             );
-            f.write("src/main.rs", "mod interp;\nmod report;\nfn main() {}\n");
+            f.write(
+                "src/main.rs",
+                "mod dispatch;\nmod interp;\nmod report;\nmod runner;\nfn main() {}\n",
+            );
+            f.write(
+                "src/runner.rs",
+                r#"
+                pub mod jit;
+                pub mod native;
+                pub fn receive(r: &R, b: &[u8]) -> E {
+                    let _ = warpspec_host::EXIT_REQUEST_ENV;
+                    HostExit::admit(ExitClaim::decode(b, r))
+                }
+                "#,
+            );
+            f.write(
+                "src/runner/native.rs",
+                "pub fn search(r: &R) -> E { model_abi::claim_alone(r) }\n",
+            );
+            f.write(
+                "src/runner/jit.rs",
+                r#"
+                pub fn table() -> T { T { successors: Some(successors) } }
+                fn successors(m: &M) { m.traced.walk(1) }
+                "#,
+            );
             f.write(
                 "src/report.rs",
                 r#"
@@ -2475,6 +2562,7 @@ mod tests {
                 "src/interp.rs",
                 "pub fn count(r: &crate::report::Report) -> usize { r.prints.len() }\n",
             );
+            f.write("src/dispatch.rs", "pub fn run() {}\n");
             f
         }
 
@@ -2758,7 +2846,16 @@ mod tests {
                 crate_dir: retired.crate_dir,
                 module: retired.module,
             });
-            let src = format!("{}/src", retired.crate_dir);
+            let src = match retired.crate_dir {
+                "." => "src".to_owned(),
+                dir => format!("{dir}/src"),
+            };
+            // the CLI's crate root is its binary
+            let crate_root = if retired.crate_dir == "." {
+                "main.rs"
+            } else {
+                "lib.rs"
+            };
 
             let f = Fixture::clean();
             f.write(&format!("{src}/{}.rs", retired.module), "pub fn x() {}\n");
@@ -2774,7 +2871,7 @@ mod tests {
             // a `#[path]` relocation keeps the retired module's name
             let f = Fixture::clean();
             f.append(
-                &format!("{src}/lib.rs"),
+                &format!("{src}/{crate_root}"),
                 &format!("#[path = \"moved.rs\"]\nmod {};\n", retired.module),
             );
             f.write(&format!("{src}/moved.rs"), "pub fn x() {}\n");
@@ -2782,7 +2879,7 @@ mod tests {
             assert_eq!(report.kinds(), expected, "{} declaration", retired.module);
             assert_eq!(
                 report.violations()[0].at,
-                Location::Path(PathBuf::from(format!("{src}/lib.rs")))
+                Location::Path(PathBuf::from(format!("{src}/{crate_root}")))
             );
         }
     }
@@ -3456,6 +3553,26 @@ mod tests {
                 "crates/interp/src/check.rs",
                 "use std::{fs, io};\npub fn w() { let _ = fs::write(\"x\", \"\"); }",
             ),
+            (
+                "cpu-claim-search",
+                "src/dispatch.rs",
+                "pub fn s(r: &R) -> E { warpspec_host::model_abi::claim_alone(r) }",
+            ),
+            (
+                "cpu-successors",
+                "src/dispatch.rs",
+                "pub fn bfs(m: &M, s: &[u64]) { let mut q = vec![]; (m.successors)(s, &mut q); }",
+            ),
+            (
+                "runner-result",
+                "src/dispatch.rs",
+                "pub fn r(t: &str) -> Vec<u64> { t.split_whitespace().map(str::parse).collect::<Result<_, _>>().unwrap() }",
+            ),
+            (
+                "cpu-slot-walk",
+                "src/runner/jit.rs",
+                "pub fn n(r: u32) -> u32 { r >> COUNT_SHIFT }",
+            ),
         ];
         for &(job, file, code) in cases {
             let f = Fixture::clean();
@@ -3627,6 +3744,19 @@ mod tests {
             },
             RuleKind::SingleOwner { job: "print-order" },
             RuleKind::SingleOwner { job: "host-access" },
+        ]);
+        // the CLI searched compiled CPU models itself, over their successors, and read the
+        // standalone runner's answer as whitespace-separated numbers
+        expected.extend([
+            RuleKind::SingleOwner {
+                job: "cpu-claim-search",
+            },
+            RuleKind::SingleOwner {
+                job: "cpu-successors",
+            },
+            RuleKind::SingleOwner {
+                job: "runner-result",
+            },
         ]);
         // every lattice but OrderLog, which lived in warpspec-value rather than the stager
         expected.extend(

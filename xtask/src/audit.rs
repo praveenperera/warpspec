@@ -705,7 +705,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
     (
-        "src/zero_rustc",
+        "src/runner",
         &[
             "emitted_stop",
             "trace_rebuild",
@@ -977,7 +977,7 @@ mod tests {
             ("src/report.rs", "hostile_text"),
             ("src/main.rs", "runtime_effects"),
             ("src/report.rs", "stop_totals"),
-            ("src/zero_rustc/jit.rs", "trace_rebuild"),
+            ("src/runner/jit.rs", "trace_rebuild"),
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
             assert!(selected.contains(module), "{path}: {selected:?}");

@@ -5,17 +5,30 @@ use crate::{
         Backend, Cache, CacheOrigin, CachePolicy, Cpu, Effects, Features, Mode, Output, Request,
         Storage, Table,
     },
-    zero_rustc::{self, search::End},
+    runner::{
+        canonical,
+        jit::{JitError, JitRun},
+        rustc,
+    },
 };
 use std::{path::PathBuf, process::ExitCode};
+use warpspec_abi::check_order::Fate;
+use warpspec_abi::search_counts::ClosingTotals;
+use warpspec_abi::wire::claim::{
+    BfsExit, Check, Discovery, ExitClaim, ExpansionExit, ExpansionFault, InitExit, InitFault,
+    InitialCheck, Predicate, Request as ClaimRequest, SearchExit, SuccessorCheck,
+};
 use warpspec_gen::pipeline::{
-    self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
-    lower::LowerError,
+    self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
+    EffectGrant, lower::LowerError,
 };
+use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledSearchExit,
-    CompiledSeenStates, Options, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
+    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, Options, ReadyRun, Recorded,
+    RunConfig, StartupOutcome, Stats, Stop,
 };
+use warpspec_lir::VerifiedModule;
+use warpspec_trace::PrunedEnd;
 
 enum Refusal {
     Search(&'static str),
@@ -196,6 +209,15 @@ pub(crate) enum Engine {
     Rustc,
 }
 
+impl Engine {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Jit => "JIT",
+            Self::Rustc => "rustc",
+        }
+    }
+}
+
 pub(crate) enum Path {
     Compiled(Engine),
     Interpreter,
@@ -291,80 +313,257 @@ fn execute(
     {
         return fallback(ready, "unsupported initial states or VIEW".into(), output);
     }
-    let registers = match ready.prove_unused() {
-        Some(proof) => CompiledRegisters::Unused(proof),
-        None => {
+    let bound = ready
+        .bind_input(&input)
+        .ok_or_else(|| Stop::Unsupported("the compiler input is not this run's".into()))?;
+    let request = ready.claim_request_words(&bound, model.meta.words)?;
+    let engine = match policy {
+        Policy::PreferJit => Engine::Jit,
+        Policy::Require(engine) => engine,
+    };
+    // a package or request the runner refuses never ran any of the model's code
+    let exit = match run(engine, &package, &request) {
+        Ok(exit) => exit,
+        Err(Run::Declined(why)) => return fallback(ready, why, output),
+        Err(Run::Failed(why)) => return Err(Stop::Unsupported(why)),
+    };
+    output.start(Path::Compiled(engine));
+    let (claim, registers, seen_states) = exit.into_parts();
+    // after execution only the runner's own typed stop or a verified encoding limit may fall
+    // back; a damaged runner or undecodable evidence stops rather than retry
+    if let SearchExit::Stopped(stop) = claim.outcome() {
+        let why = format!("the {} runner stopped: {:?}", engine.name(), stop.reason);
+        return policy.decline(ready, Stop::Unsupported(why), output);
+    }
+    if let Some((which, path)) = invariant_overflow(&claim, model)? {
+        if policy.permits_fallback() {
+            return fallback(ready, "invariant encoding overflow".into(), output);
+        }
+        return report::overflow(layout, which, path, stats_at(&claim)?);
+    }
+    let registers = match (registers, ready.prove_unused()) {
+        (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
+        (Registers::Unchanged {}, None) => {
+            // the search runs with no effects, so the registers are startup's
             let Ok(entries) = input
                 .startup
                 .registers
-                .into_iter()
-                .map(|(k, v)| v.map(|v| (k, v)))
+                .iter()
+                .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
                 .collect::<Result<Vec<_>, _>>()
             else {
                 return fallback(ready, "noncanonical startup register".into(), output);
             };
             CompiledRegisters::Supplied(entries)
         }
+        (other, _) => {
+            return Err(Stop::Unsupported(format!(
+                "the {} runner changed registers it may not: {other:?}",
+                engine.name()
+            )));
+        }
     };
-    let seen = ready.prove_unused();
-    let engine = match policy {
-        Policy::PreferJit => Engine::Jit,
-        Policy::Require(engine) => engine,
+    let tree = &input.startup.tree;
+    let decode = |state: &[u64]| canonical(layout, tree, state);
+    let seen = match (ready.prove_unused(), seen_states) {
+        (Some(proof), _) => CompiledSeenStates::Unused(proof),
+        (None, SeenStates::Recorded { states }) => CompiledSeenStates::Supplied(
+            states
+                .iter()
+                .map(|s| decode(s))
+                .collect::<Result<_, _>>()
+                .map_err(|e| Stop::Unsupported(format!("decode the seen states: {e}")))?,
+        ),
+        (None, other) => {
+            return Err(Stop::Unsupported(format!(
+                "the {} runner kept no seen states: {other:?}",
+                engine.name()
+            )));
+        }
     };
-    output.start(Path::Compiled(engine));
-    let found = zero_rustc::run(model, matches!(engine, Engine::Rustc), seen.is_none())?;
-    if policy.permits_fallback() && found.end == End::Fault {
-        return fallback(
-            ready,
-            "fault requires interpreter evaluation".into(),
-            output,
-        );
+    let bound =
+        ready.bind_packed_claim(&bound, model.meta.words, claim, registers, seen, decode)?;
+    let (run, verified) = ready.accept_claim(bound)?;
+    Ok(report::Completion::finished(run.finish(verified)?))
+}
+
+/// Why a compiled runner gave no exit
+enum Run {
+    /// Refused before any of the model's code ran, which the interpreter may answer instead
+    Declined(String),
+    /// The runner ran and failed, or gave evidence that cannot be admitted
+    Failed(String),
+}
+
+/// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request
+fn run(engine: Engine, package: &CompiledPackage, request: &ClaimRequest) -> Result<HostExit, Run> {
+    match engine {
+        Engine::Jit => {
+            let jit = JitRun::new(package, request).map_err(|e| match e {
+                JitError::Host(_) => Run::Failed(format!("the JIT runner failed: {e}")),
+                _ => Run::Declined(e.to_string()),
+            })?;
+            jit.search()
+                .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))
+        }
+        Engine::Rustc => {
+            let source =
+                rustc::prepare(package, request).map_err(|e| Run::Declined(e.to_string()))?;
+            let failed =
+                |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
+            let work = runner_dir().map_err(failed)?;
+            let runner = source.build(&work).map_err(failed)?;
+            let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
+            let exit = runner.run(&cwd);
+            // the runner answers only this run's random identity, so no other check, now or
+            // later, can use its directory; keeping it would add a runner to the cache per check
+            if let Some(dir) = runner.path().parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            exit.map_err(failed)
+        }
     }
-    // after execution, only a verified encoding limit may fall back; damaged or undecodable
-    // runner output must stop rather than retry
-    let outcome = match found.outcome(model, layout, &input.startup.tree)? {
-        zero_rustc::Outcome::Resolved(outcome) => outcome,
-        zero_rustc::Outcome::EncodingOverflow { .. } if policy.permits_fallback() => {
-            return fallback(ready, "invariant encoding overflow".into(), output);
+}
+
+/// Where standalone runners build: the user's cache directory, so the embedded runtime and
+/// its dependencies compile once and each model recompiles alone
+fn runner_dir() -> color_eyre::Result<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("warpspec").join("runner");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The invariant whose evaluation left the compiled encoding, and the claim's path to the
+/// state it failed on, when that is how the claim's search ended
+fn invariant_overflow<'c>(
+    claim: &'c ExitClaim,
+    model: &VerifiedModule,
+) -> Result<Option<(&'c Check, report::OverflowPath)>, Stop> {
+    let broken = || Stop::Unsupported("a malformed encoding overflow claim".into());
+    match claim.outcome() {
+        SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+            failure:
+                InitFault::Check(InitialCheck::Invariant {
+                    which,
+                    predicate: Predicate::EncodingOverflow {},
+                    ..
+                }),
+            checked,
+            ..
+        })) => {
+            let last = checked.last().ok_or_else(broken)?;
+            Ok(Some((
+                which,
+                report::OverflowPath {
+                    states: vec![last.state.clone()],
+                    slots: vec![],
+                    pruned: None,
+                },
+            )))
         }
-        zero_rustc::Outcome::EncodingOverflow { name, code, pruned } => {
-            return report::overflow(found, model, layout, name, code, pruned);
+        SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+            history,
+            failure:
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which,
+                    fate,
+                    predicate: Predicate::EncodingOverflow {},
+                }),
+        })) => {
+            // the physical slot that builds a TLC action's successors, first in Next's order
+            let slot = |action: u32| {
+                model
+                    .meta
+                    .tlc_action_ids
+                    .iter()
+                    .position(|&a| a == action)
+                    .and_then(|s| u32::try_from(s).ok())
+                    .ok_or_else(broken)
+            };
+            let last = history.rows.len().checked_sub(1).ok_or_else(broken)?;
+            let failing = history.rows[last].emissions.last().ok_or_else(broken)?;
+            // the discovery chain from the failing row's parent back to its root
+            let mut states = vec![];
+            let mut slots = vec![];
+            let mut row = last;
+            loop {
+                match claim.discovery(row).ok_or_else(broken)? {
+                    Discovery::Root(i) => {
+                        states.push(history.roots.get(i).ok_or_else(broken)?.state.clone());
+                        break;
+                    }
+                    Discovery::Successor {
+                        row: parent,
+                        emission,
+                    } => {
+                        let step = history
+                            .rows
+                            .get(parent)
+                            .and_then(|r| r.emissions.get(emission))
+                            .ok_or_else(broken)?;
+                        states.push(step.candidate.state.clone());
+                        slots.push(slot(step.occurrence.slot)?);
+                        row = parent;
+                    }
+                }
+            }
+            states.reverse();
+            slots.reverse();
+            let at = slot(failing.occurrence.slot)?;
+            let pruned = match fate {
+                Fate::Kept => {
+                    states.push(failing.candidate.state.clone());
+                    slots.push(at);
+                    None
+                }
+                Fate::Pruned => Some((
+                    PrunedEnd::Successor {
+                        slot: at,
+                        it: failing.occurrence.cursor.clone(),
+                    },
+                    failing.candidate.state.clone(),
+                )),
+                // a seen state was checked when it was first found
+                Fate::Seen => return Err(broken()),
+            };
+            Ok(Some((
+                which,
+                report::OverflowPath {
+                    states,
+                    slots,
+                    pruned,
+                },
+            )))
         }
+        _ => Ok(None),
+    }
+}
+
+/// The compiled search's counts where its claim stopped
+fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
+    let ClosingTotals::Bfs(t) = claim.unverified_totals() else {
+        return Err(Stop::Unsupported(
+            "an encoding overflow claim without totals".into(),
+        ));
     };
-    let result = {
-        let seen_states = match seen {
-            // recovery can reconstruct a complete set from a single chain, not a branch
-            None if found.end != End::Passed
-                && (found.path.len() as u64 == found.stats.distinct
-                    || matches!(outcome, CompiledOutcome::RuntimeReplay { .. })) =>
-            {
-                CompiledSeenStates::Replay
-            }
-            Some(proof) => CompiledSeenStates::Unused(proof),
-            None => {
-                CompiledSeenStates::Supplied(found.canonical_states(layout, &input.startup.tree)?)
-            }
-        };
-        let exit = CompiledSearchExit {
-            diameter: Some(found.stats.depth),
-            counts: if matches!(outcome, CompiledOutcome::RuntimeReplay { .. })
-                || (matches!(found.end, End::Invariant(_)) && found.path.len() == 1)
-            {
-                CompiledCounts::NotCounted
-            } else {
-                CompiledCounts::AtStop(found.stats)
-            },
-            outcome,
-            search_prints: vec![],
-            registers,
-            seen_states,
-            under_symmetry: None,
-        };
-        let bound = ready.bind_input(&input).expect("input from this run");
-        let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
-        run.finish(verified)?
-    };
-    Ok(report::Completion::finished(result))
+    let (initial, widest) = claim.history_widths();
+    Ok(Stats {
+        init: Some(InitCount {
+            generated: t.initial,
+            distinct: initial,
+        }),
+        generated: t.generated,
+        distinct: t.distinct,
+        depth: t.diameter,
+        queue: t.queue,
+        widest_level: widest,
+        seconds: 0.0,
+    })
 }
 
 // the TLC entry point already resolved module paths and JVM properties

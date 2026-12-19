@@ -222,17 +222,6 @@ impl WorkerStop {
             && (!deadlock || self.generated - self.initial >= self.distinct)
     }
 
-    /// A dispatcher stop with recorded level widths, on success or during expansion
-    pub fn matches_levels(self, roots: u64, widest: u64, passed: bool, deadlock: bool) -> bool {
-        (roots..=self.distinct).contains(&widest)
-            && if passed {
-                self.finished_with_roots(roots, deadlock)
-                    && widest.saturating_mul(self.diameter) >= self.distinct
-            } else {
-                self.reachable() && self.fits_roots(roots)
-            }
-    }
-
     /// Whether this can be an exhausted search before any replay
     pub fn finished(self) -> bool {
         self.queue == 0
