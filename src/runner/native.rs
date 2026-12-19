@@ -27,6 +27,8 @@ pub enum Refusal {
     Words { request: u64, model: usize },
     /// The request names another model
     Model { request: String, model: String },
+    /// The request disagrees with the package on what it checks
+    Request(&'static str),
 }
 
 impl fmt::Display for Refusal {
@@ -40,6 +42,7 @@ impl fmt::Display for Refusal {
             Self::Model { request, model } => {
                 write!(f, "the request names model {request}, not {model}")
             }
+            Self::Request(why) => write!(f, "the request does not match the package: {why}"),
         }
     }
 }
@@ -129,8 +132,9 @@ impl<'t> Admitted<'t> {
     }
 
     /// Runs the host's claim search over the model, alone in this process, and settles its
-    /// exit through the child runner's decoder; a panic of the host or the model's callbacks
-    /// stops the run with no exit, and leaves no model installed
+    /// exit through the child runner's decoder; a panic in host code stops the run with no
+    /// exit and leaves no model installed (the table's `extern "C"` callbacks cannot unwind
+    /// across FFI)
     pub fn search(&self) -> Result<HostExit, NativeError> {
         super::in_process(&self.request, |request| {
             let exit = catch_unwind(AssertUnwindSafe(|| {

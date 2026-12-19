@@ -15,15 +15,26 @@ mod pipeline;
 #[path = "../src/runner.rs"]
 mod runner;
 
-use std::{fs, num::NonZeroU64};
+use std::ffi::c_void;
+use std::fs;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pipeline::Fixture;
 use runner::jit::{JitError, JitRun, Refusal};
-use warpspec_abi::wire::claim::{self, Request, Search, SearchExit};
+use runner::native::{Admitted, NativeError};
+use warpspec_abi::wire::claim::{self, Request, Search, SearchExit, WalkRequest};
 use warpspec_gen::pipeline::{
     self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
 };
 use warpspec_host::Registers;
+use warpspec_host::generated::ModelCode;
+use warpspec_host::model_abi::{
+    ABI_VERSION, EmitState, EmitSuccessor, EmitTraced, Extras, MAX_WORDS, ModelAbiMeta,
+    ModelVTable, StrRef, U32Slice, ValueVisitor, WidthRefusal,
+};
+use warpspec_host::rt;
 use warpspec_interp::{
     CompiledRegisters, CompiledSeenStates, Limits, Report, RunConfig, StartupOutcome, Stop,
     Verdict, startup,
@@ -298,4 +309,312 @@ fn probes_and_other_targets_are_refused() {
         JitRun::new(&gpu, &request("Cut", 1)),
         Err(JitError::Target(CompileTarget::Gpu))
     ));
+}
+
+#[test]
+fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
+    let cut = package("Cut", CUT, "INIT Init\nNEXT Next\nINVARIANT Inv\n", CPU);
+    let base = request("Cut", 1);
+
+    let mut deadlock = base.clone();
+    deadlock.deadlock = !deadlock.deadlock;
+    assert!(matches!(
+        JitRun::new(&cut, &deadlock),
+        Err(JitError::Refused(Refusal::Request("deadlock checking")))
+    ));
+
+    let mut live = base.clone();
+    live.liveness = true;
+    assert!(matches!(
+        JitRun::new(&cut, &live),
+        Err(JitError::Refused(Refusal::Request("liveness checking")))
+    ));
+
+    let mut dfid_small = base.clone();
+    dfid_small.search = Search::Dfid {
+        bound: NonZeroU64::new(1).unwrap(),
+    };
+    assert!(matches!(
+        JitRun::new(&cut, &dfid_small),
+        Err(JitError::Refused(Refusal::Request("depth-limited search")))
+    ));
+
+    for bad_walk in [
+        Search::Simulate(WalkRequest {
+            requested: NonZeroU64::new(2).unwrap(),
+            selected_walk: Some(2),
+        }),
+        Search::Generate(WalkRequest {
+            requested: NonZeroU64::new(2).unwrap(),
+            selected_walk: Some(5),
+        }),
+    ] {
+        let mut walk = base.clone();
+        walk.search = bad_walk;
+        assert!(matches!(
+            JitRun::new(&cut, &walk),
+            Err(JitError::Refused(Refusal::Request("walk selection")))
+        ));
+    }
+}
+
+/// Dummy ABI callbacks for testing `Admitted` admission and `claim_alone` cleanup paths
+struct FakeVTable {
+    vt: ModelVTable,
+    _meta: Rc<ModelAbiMeta>,
+    _vars: Rc<[StrRef]>,
+}
+
+impl FakeVTable {
+    fn new(
+        words: usize,
+        init: unsafe extern "C" fn(*mut c_void, EmitState, *mut c_void) -> u32,
+        successors: unsafe extern "C" fn(
+            *mut c_void,
+            *const u64,
+            EmitSuccessor,
+            *mut c_void,
+        ) -> u32,
+        ctx: *mut c_void,
+    ) -> Self {
+        static NAME: &[u8] = b"Fake";
+        static VAR: &[u8] = b"x";
+        let empty_str = StrRef {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        let empty_u32s = U32Slice {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        let vars: Rc<[StrRef]> = Rc::from([StrRef {
+            ptr: VAR.as_ptr(),
+            len: VAR.len(),
+        }]);
+        let meta = Rc::new(ModelAbiMeta {
+            name: StrRef {
+                ptr: NAME.as_ptr(),
+                len: NAME.len(),
+            },
+            words,
+            init_generated: 1,
+            check_deadlock: true,
+            has_symmetry: false,
+            has_view: false,
+            var_names: Rc::as_ptr(&vars).cast::<StrRef>(),
+            n_vars: vars.len(),
+            slot_names: std::ptr::null(),
+            n_slots: 0,
+            invariant_names: std::ptr::null(),
+            n_invariants: 0,
+            liveness: std::ptr::null(),
+        });
+        let meta_ptr = Rc::as_ptr(&meta);
+        let vt = ModelVTable {
+            abi_version: ABI_VERSION,
+            meta: meta_ptr,
+            ctx,
+            init: Some(init),
+            successors: Some(successors),
+            traced_successors: Some(noop_traced),
+            invariants_hold: Some(always_hold),
+            decode_var: Some(noop_decode),
+            fingerprint: None,
+            canonicalize: None,
+            live_state: None,
+            live_step: None,
+            overflow_slot: None,
+            runtime: std::ptr::null(),
+            pruned: std::ptr::null(),
+            invariant_failed: None,
+            intern: std::ptr::null(),
+            overflow_fault: None,
+            action_fault: None,
+            init_error: empty_str,
+            successors_batch: None,
+            overflow_site: None,
+            live_tableau: None,
+            init_at: empty_u32s,
+            live_solutions: std::ptr::null(),
+            decode_overflow_var: None,
+            overflow_next: None,
+            init_constraint_error: empty_str,
+            live_safety_sinks: empty_u32s,
+            fingerprint_hi: None,
+            tlc_action_ids: empty_u32s,
+        };
+        Self {
+            vt,
+            _meta: meta,
+            _vars: vars,
+        }
+    }
+}
+
+unsafe extern "C" fn always_hold(_ctx: *mut c_void, _s: *const u64) -> u32 {
+    0
+}
+
+unsafe extern "C" fn noop_traced(
+    _ctx: *mut c_void,
+    _s: *const u64,
+    _emit: EmitTraced,
+    _user: *mut c_void,
+) -> u32 {
+    0
+}
+
+unsafe extern "C" fn noop_decode(
+    _ctx: *mut c_void,
+    _s: *const u64,
+    _var: usize,
+    _v: *const ValueVisitor,
+    _user: *mut c_void,
+) -> u32 {
+    0
+}
+
+unsafe extern "C" fn noop_succ(
+    _ctx: *mut c_void,
+    _s: *const u64,
+    _emit: EmitSuccessor,
+    _user: *mut c_void,
+) -> u32 {
+    0
+}
+
+unsafe extern "C" fn mark_called_init(
+    ctx: *mut c_void,
+    _emit: EmitState,
+    _user: *mut c_void,
+) -> u32 {
+    // SAFETY: `ctx` points to an `AtomicBool` in the test
+    unsafe { &*ctx.cast::<AtomicBool>() }.store(true, Ordering::SeqCst);
+    0
+}
+
+unsafe extern "C" fn dirty_error_init(
+    _ctx: *mut c_void,
+    _emit: EmitState,
+    _user: *mut c_void,
+) -> u32 {
+    rt::reg_set(true, 1, 7, 42);
+    1
+}
+
+unsafe extern "C" fn dirty_emit_init(_ctx: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
+    rt::reg_set(true, 1, 9, 99);
+    let state = [0u64];
+    // SAFETY: `emit` is the host's init callback for 1-word states
+    unsafe { emit(user, state.as_ptr()) };
+    0
+}
+
+unsafe extern "C" fn zero_fingerprint(_ctx: *mut c_void, _s: *const u64) -> u64 {
+    // 0 is reserved by the model ABI and triggers a host-side `model_abi::fault` panic
+    0
+}
+
+#[test]
+fn admitted_refuses_wrong_width_and_model_name() {
+    let fake = FakeVTable::new(1, mark_called_init, noop_succ, std::ptr::null_mut());
+    for bad_words in [0, MAX_WORDS + 1] {
+        let res = unsafe {
+            Admitted::new(
+                &fake.vt,
+                "Fake",
+                bad_words,
+                ModelCode::Library(0),
+                Extras::default(),
+                &request("Fake", 1),
+            )
+        };
+        assert_eq!(
+            res.err(),
+            Some(Refusal::Width(WidthRefusal { words: bad_words }))
+        );
+    }
+    let wrong_model = unsafe {
+        Admitted::new(
+            &fake.vt,
+            "Fake",
+            1,
+            ModelCode::Library(0),
+            Extras::default(),
+            &request("Other", 1),
+        )
+    };
+    assert_eq!(
+        wrong_model.err(),
+        Some(Refusal::Model {
+            request: "Other".into(),
+            model: "Fake".into(),
+        })
+    );
+}
+
+#[test]
+fn claim_alone_checks_width_before_callbacks_and_cleans_up_after_errors_and_panics() {
+    // 1. A table whose metadata disagrees with the admitted width is refused before `init` runs
+    let init_called = AtomicBool::new(false);
+    let wrong_width = FakeVTable::new(
+        2,
+        mark_called_init,
+        noop_succ,
+        std::ptr::from_ref(&init_called).cast_mut().cast(),
+    );
+    let admitted = unsafe {
+        Admitted::new(
+            &wrong_width.vt,
+            "Fake",
+            1,
+            ModelCode::Library(0),
+            Extras::default(),
+            &request("Fake", 1),
+        )
+    }
+    .unwrap();
+    assert!(matches!(admitted.search(), Err(NativeError::Host(_))));
+    assert!(
+        !init_called.load(Ordering::SeqCst),
+        "init ran despite mismatched table width"
+    );
+
+    // 2. An init error after mutating registers still resets the runtime via `Installed::drop`
+    let failing = FakeVTable::new(1, dirty_error_init, noop_succ, std::ptr::null_mut());
+    let admitted = unsafe {
+        Admitted::new(
+            &failing.vt,
+            "Fake",
+            1,
+            ModelCode::Library(0),
+            Extras::default(),
+            &request("Fake", 1),
+        )
+    }
+    .unwrap();
+    assert!(matches!(admitted.search(), Err(NativeError::Host(_))));
+    assert!(rt::snapshot().is_empty());
+
+    // 3. A host panic inside `claim_alone` is caught, resets the runtime, and leaves the
+    //    session lock usable by a subsequent real JIT run
+    let mut panicking = FakeVTable::new(1, dirty_emit_init, noop_succ, std::ptr::null_mut());
+    panicking.vt.fingerprint = Some(zero_fingerprint);
+    let admitted = unsafe {
+        Admitted::new(
+            &panicking.vt,
+            "Fake",
+            1,
+            ModelCode::Library(0),
+            Extras::default(),
+            &request("Fake", 1),
+        )
+    }
+    .unwrap();
+    assert!(matches!(admitted.search(), Err(NativeError::Host(_))));
+    assert!(rt::snapshot().is_empty());
+    assert_eq!(
+        settle("Cut", CUT, "INIT Init\nNEXT Next\nINVARIANT Moved\n"),
+        Ok(moved())
+    );
 }

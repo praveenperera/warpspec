@@ -892,9 +892,8 @@ fn fresh_runtime() {
 /// Runs the claim search `request` over the model at `vt`, of `width`, installed for this call
 /// alone: no other claim search or install runs in this process meanwhile, and the model is
 /// uninstalled and the checker's runtime cleared once it ends, so two calls share nothing but
-/// the interned names. Refuses a table whose states are not `width`'s words, before any
-/// callback but the table's `init` and `runtime.install` runs, and runs it at exactly
-/// `width`'s driver, never a narrower one
+/// the interned names. Refuses a table whose states are not `width`'s words before any
+/// callback runs, and runs it at exactly `width`'s driver, never a narrower one
 ///
 /// # Safety
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
@@ -903,10 +902,9 @@ pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode,
     use crate::generated::WithModel;
     let _alone = alone();
     fresh_runtime();
-    // SAFETY: the caller's contract
-    let loaded = unsafe { parse(vt, None, code, extras)? };
-    ensure!(loaded.words == width.words, "the table's states are {} words, not the {} its run was admitted for", loaded.words, width.words);
     let _installed = Installed;
+    // SAFETY: the caller's contract
+    let loaded = unsafe { parse_checked(vt, None, code, extras, Some(width.words))? };
     CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
     crate::model_abi::with_width!(width.driver, P, crate::generated::ClaimSearch(request).run::<P>())
 }
@@ -963,6 +961,19 @@ fn intern(s: &str) -> &'static str {
 /// # Safety
 /// As `install`
 unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<Loaded> {
+    // SAFETY: the caller's contract
+    unsafe { parse_checked(vt, lib, code, extras, None) }
+}
+
+/// # Safety
+/// As `install`
+unsafe fn parse_checked(
+    vt: *const ModelVTable,
+    lib: Option<libloading::Library>,
+    code: ModelCode,
+    extras: Extras,
+    expected_words: Option<usize>,
+) -> Result<Loaded> {
     let version = vt.cast::<u32>();
     ensure!(!version.is_null() && version.is_aligned(), "{ENTRY_SYMBOL} returned an invalid table pointer");
     // SAFETY: every version's table starts with its version, so these 4 bytes are the table's
@@ -1002,6 +1013,9 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     // SAFETY: the caller's contract
     let m = unsafe { *vt.meta };
     ensure!((1..=MAX_WORDS).contains(&m.words), "a state of {} words; the runner takes 1 to {MAX_WORDS}", m.words);
+    if let Some(expected) = expected_words {
+        ensure!(m.words == expected, "the table's states are {} words, not the {expected} its run was admitted for", m.words);
+    }
     ensure!(m.has_view || !extras.init_error, "an error evaluating the VIEW of an initial state, for a model without a VIEW");
     let required = |name: &str| eyre!("the table has no {name} callback");
     let init_fn: InitFn = vt.init.ok_or_else(|| required("init"))?;

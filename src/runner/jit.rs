@@ -17,14 +17,15 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
+use std::sync::Arc;
 
 use warpspec_abi::FaultKind;
-use warpspec_abi::wire::claim::Request;
+use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_cranelift::{
     EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, SinkEvent,
     StateBuf, TracedModel,
 };
-use warpspec_gen::pipeline::{CompileTarget, CompiledPackage};
+use warpspec_gen::pipeline::{CompileTarget, CompiledPackage, ModelPurpose};
 use warpspec_host::HostExit;
 use warpspec_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
 use warpspec_host::model_abi::{
@@ -38,7 +39,7 @@ use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::cpu::{CpuLowered, lower_cpu_module};
 use warpspec_lir::interp;
-use warpspec_lir::ir::{ArenaFn, HostFn, InitStop, VisitOp};
+use warpspec_lir::ir::{ArenaFn, HostFn, InitStop, Liveness as IrLiveness, VisitOp};
 use warpspec_lir::meta::{LiveMeta, Liveness, ModelMeta};
 use warpspec_lir::pruned::{ArenaHost, Decoder};
 use warpspec_lir::{Blocker, VerifiedModule};
@@ -91,40 +92,64 @@ impl From<NativeError> for JitError {
 
 /// A verified CPU package compiled for one claim request, ready for the host to search
 pub struct JitRun {
-    /// Boxed, so the table's context keeps its address
-    model: Box<JitModel>,
     tables: Tables,
+    /// Reference-counted so moving `JitRun` never invalidates the raw `ctx` pointer held by `tables.vt`
+    model: Arc<JitModel>,
     request: Request,
 }
 
 impl JitRun {
-    /// Admits `package` to the run `request` asks for, then compiles it. Refuses, before
-    /// compiling anything, a probe, a package compiled for another target than the CPU, a
-    /// state wider than the host's drivers take and a request for another width or model
+    /// Admits `package` to the run `request` asks for, then compiles it under `request.model`.
+    /// Refuses, before lowering or compiling anything, a probe, a package compiled for another
+    /// target than the CPU, a state wider than the host's drivers take, and a request whose
+    /// width, deadlock, liveness, or search mode disagrees with the package (model-name
+    /// identity on a pre-built vtable is enforced by [`Admitted::new`])
     pub fn new(package: &CompiledPackage, request: &Request) -> Result<Self, JitError> {
         let target = package.request().target();
         if !matches!(target, CompileTarget::Cpu(_)) {
             return Err(JitError::Target(target));
         }
+        if package.request().purpose() != ModelPurpose::VerdictReady {
+            return Err(JitError::Probe);
+        }
         let m = package.lir().ok_or(JitError::Probe)?;
         let words = m.meta.words as usize;
-        // the width first, so a model the drivers cannot take is refused as one, whatever else
-        // its lowering would say
+        // check driver width and request compatibility before cloning, lowering or compiling
         model_abi_width(words)?;
-        let name = request.model.as_str();
-        let CpuLowered { meta, .. } =
-            lower_cpu_module(m.clone(), name).map_err(JitError::Lowering)?;
         if request.words.get() != words as u64 {
             return Err(JitError::Refused(Refusal::Words {
                 request: request.words.get(),
                 model: words,
             }));
         }
-        let model = Box::new(JitModel::compile(m, &meta, package.layout().clone())?);
+        if request.deadlock != m.meta.check_deadlock {
+            return Err(JitError::Refused(Refusal::Request("deadlock checking")));
+        }
+        let has_liveness = package.plan().has_liveness || !matches!(m.live, IrLiveness::Off);
+        if request.liveness != has_liveness {
+            return Err(JitError::Refused(Refusal::Request("liveness checking")));
+        }
+        match &request.search {
+            Search::Bfs | Search::Continue => {}
+            Search::Dfid { bound } => {
+                if request.liveness || bound.get() < 2 {
+                    return Err(JitError::Refused(Refusal::Request("depth-limited search")));
+                }
+            }
+            Search::Simulate(w) | Search::Generate(w) => {
+                if w.selected_walk.is_some_and(|i| i >= w.requested.get()) {
+                    return Err(JitError::Refused(Refusal::Request("walk selection")));
+                }
+            }
+        }
+        let name = request.model.as_str();
+        let CpuLowered { meta, .. } =
+            lower_cpu_module(m.clone(), name).map_err(JitError::Lowering)?;
+        let model = Arc::new(JitModel::compile(m, &meta, package.layout().clone())?);
         let tables = Tables::new(&model, &meta)?;
         Ok(Self {
-            model,
             tables,
+            model,
             request: request.clone(),
         })
     }
@@ -237,7 +262,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn new(model: &JitModel, meta: &ModelMeta) -> Result<Self, JitError> {
+    fn new(model: &Arc<JitModel>, meta: &ModelMeta) -> Result<Self, JitError> {
         let mut h = Hold::default();
         let liveness = match &meta.liveness {
             Some(Liveness::Lowered(t)) => Some(t),
@@ -361,7 +386,7 @@ impl Tables {
         let vt = ModelVTable {
             abi_version: ABI_VERSION,
             meta: abi_meta,
-            ctx: std::ptr::from_ref(model).cast_mut().cast(),
+            ctx: Arc::as_ptr(model).cast_mut().cast(),
             init: Some(init),
             successors: Some(successors),
             traced_successors: Some(traced_successors),
@@ -409,25 +434,25 @@ impl Tables {
     }
 }
 
-/// Allocations a table points into: each is boxed apart and never touched again, so its address
-/// holds however the holder moves
+/// Allocations a table points into: each lives behind an `Arc` so moving the holder never
+/// retags or invalidates the raw pointers stored in `ModelVTable`
 #[derive(Default)]
-struct Hold(Vec<Box<dyn Any>>);
+struct Hold(Vec<Arc<dyn Any>>);
 
 impl Hold {
     /// `v`, kept; its pointer and length
     fn slice<T: 'static>(&mut self, v: Vec<T>) -> (*const T, usize) {
-        let b = v.into_boxed_slice();
-        let out = (b.as_ptr(), b.len());
-        self.0.push(Box::new(b));
+        let a: Arc<[T]> = Arc::from(v);
+        let out = (Arc::as_ptr(&a).cast::<T>(), a.len());
+        self.0.push(Arc::new(a));
         out
     }
 
     /// `v`, kept; its pointer
     fn one<T: 'static>(&mut self, v: T) -> *const T {
-        let b = Box::new(v);
-        let p = std::ptr::from_ref(&*b);
-        self.0.push(b);
+        let a: Arc<T> = Arc::new(v);
+        let p = Arc::as_ptr(&a);
+        self.0.push(a);
         p
     }
 
@@ -545,7 +570,7 @@ fn runtime() -> Runtime {
 }
 
 fn model<'a>(ctx: *mut c_void) -> &'a JitModel {
-    // SAFETY: `ctx` is the boxed JitModel the table was built with, which outlives the run
+    // SAFETY: `ctx` is the `Arc<JitModel>` address the table was built with, which outlives the run
     unsafe { &*ctx.cast::<JitModel>() }
 }
 
