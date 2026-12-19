@@ -1095,8 +1095,8 @@ enum StopPolicy {
     General { check_kept: bool },
     /// Single invariant-failure search (`first_inv_event` or single-target `reconstruct`):
     /// once a guaranteed-unseen kept failure (chunk 0 / sequential only) or pruned failure is
-    /// met, later siblings skip `invariants_hold`, and once distinct unseen states in the
-    /// batch pass `limit` (or immediately when `None`) no more successors need to be collected
+    /// met, later siblings skip `invariants_hold`, and once buffered successors in the batch
+    /// pass `limit` (or immediately when `None`) no more successors need to be collected
     SingleInv {
         code: Option<u32>,
         kept: bool,
@@ -1164,10 +1164,10 @@ impl StopPolicy {
         }
     }
 
-    fn can_stop_collecting(self, distinct_in_batch: usize) -> bool {
+    fn can_stop_collecting(self, buffered_in_batch: usize) -> bool {
         match self {
             Self::General { .. } => false,
-            Self::SingleInv { limit, .. } => limit.is_none_or(|l| distinct_in_batch > l),
+            Self::SingleInv { limit, .. } => limit.is_none_or(|l| buffered_in_batch > l),
         }
     }
 }
@@ -1238,9 +1238,9 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
             return;
         }
         // the search checks a state only once, where it first meets it, as TLC does;
-        // skip invariant checks when no open goal reads kept codes or the single goal
-        // already hit a matching failure in this batch
-        let fresh = self.here.insert(fp);
+        // earlier-level keys are skipped above, while same-level duplicates stay in `kids`
+        // so the buffered limit counts them identically across thread counts and backends
+        let fresh = !self.seen.in_level(key) && self.here.insert(fp);
         let code = if fresh && self.stop.check_kept(self.hit) { P::invariants_hold(t) } else { 0 };
         self.out.kids.words.extend_from_slice(&t.as_ref()[..P::W]);
         self.out.kids.fingerprints.push(key);
@@ -1251,7 +1251,7 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
         if self.stop.matches_kept(code) {
             self.hit = true;
         }
-        if self.hit && self.stop.can_stop_collecting(self.here.len()) {
+        if self.hit && self.stop.can_stop_collecting(self.out.kids.len()) {
             self.done_collecting = true;
         }
     }
@@ -1268,7 +1268,7 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
             self.out.pruned.push(PrunedKid { parent: self.parent, slot: warpspec_abi::NO_SLOT, code, after_kids: self.kept, it: Vec::new() });
             if self.stop.matches_pruned(code) {
                 self.hit = true;
-                if self.stop.can_stop_collecting(self.here.len()) {
+                if self.stop.can_stop_collecting(self.out.kids.len()) {
                     self.done_collecting = true;
                 }
             }
@@ -1412,6 +1412,9 @@ impl<P: Spec> Expand for HostExpand<P> {
         struct Nothing;
         impl Seen for Nothing {
             fn contains(&self, _: u128) -> bool {
+                false
+            }
+            fn in_level(&self, _: u128) -> bool {
                 false
             }
         }

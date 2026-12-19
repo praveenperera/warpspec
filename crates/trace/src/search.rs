@@ -705,8 +705,14 @@ impl std::error::Error for Missed {}
 /// The keys a display search holds, so a backend can skip work on a successor it has
 /// already seen, such as checking its invariants
 pub trait Seen {
-    /// Whether the search already holds a state with this key
+    /// Whether an earlier level already holds a state with this key; such a successor never
+    /// counts against the current level's buffered limit and may be omitted from the expansion
     fn contains(&self, key: u128) -> bool;
+
+    /// Whether an earlier batch of the current level already holds a state with this key; such
+    /// a successor still counts against the current level's buffered limit, so the backend
+    /// keeps emitting it, but its invariants need not be checked again
+    fn in_level(&self, key: u128) -> bool;
 }
 
 /// One breadth-first search for every goal in `goals` at once, which runs to the depth of
@@ -774,7 +780,65 @@ impl Hasher for IdHash {
     }
 }
 
-type Keys = HashSet<u128, BuildHasherDefault<IdHash>>;
+/// Visited keys for a display search: 64-bit by default (matching GPU and narrow CPU models)
+/// and promoted to 128-bit only if a wide fingerprint is inserted
+enum Keys {
+    Narrow(HashSet<u64, BuildHasherDefault<IdHash>>),
+    Wide(HashSet<u128, BuildHasherDefault<IdHash>>),
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self::Narrow(HashSet::default())
+    }
+}
+
+impl Keys {
+    fn contains(&self, key: &u128) -> bool {
+        match self {
+            Self::Narrow(set) => u64::try_from(*key).is_ok_and(|k| set.contains(&k)),
+            Self::Wide(set) => set.contains(key),
+        }
+    }
+
+    fn insert(&mut self, key: u128) -> bool {
+        match self {
+            Self::Narrow(set) => {
+                if let Ok(k) = u64::try_from(key) {
+                    return set.insert(k);
+                }
+                let mut wide: HashSet<u128, BuildHasherDefault<IdHash>> =
+                    HashSet::with_capacity_and_hasher(set.len() + 1, BuildHasherDefault::default());
+                wide.extend(set.drain().map(u128::from));
+                let inserted = wide.insert(key);
+                *self = Self::Wide(wide);
+                inserted
+            }
+            Self::Wide(set) => set.insert(key),
+        }
+    }
+
+    fn absorb(&mut self, other: &mut Self) {
+        match (self, other) {
+            (Self::Narrow(a), Self::Narrow(b)) => a.extend(b.drain()),
+            (Self::Wide(a), Self::Wide(b)) => a.extend(b.drain()),
+            (Self::Wide(a), Self::Narrow(b)) => a.extend(b.drain().map(u128::from)),
+            (this @ Self::Narrow(_), Self::Wide(b)) => {
+                let Self::Narrow(a) = std::mem::take(this) else {
+                    unreachable!();
+                };
+                let mut wide: HashSet<u128, BuildHasherDefault<IdHash>> =
+                    HashSet::with_capacity_and_hasher(
+                        a.len() + b.len(),
+                        BuildHasherDefault::default(),
+                    );
+                wide.extend(a.into_iter().map(u128::from));
+                wide.extend(b.drain());
+                *this = Self::Wide(wide);
+            }
+        }
+    }
+}
 
 struct Display {
     seen: Keys,
@@ -876,7 +940,11 @@ struct SeenView<'a> {
 
 impl Seen for SeenView<'_> {
     fn contains(&self, key: u128) -> bool {
-        self.seen.contains(&key) || self.fresh.contains(&key)
+        self.seen.contains(&key)
+    }
+
+    fn in_level(&self, key: u128) -> bool {
+        self.fresh.contains(&key)
     }
 }
 
@@ -1097,7 +1165,7 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
     type History = Display;
     fn advance(q: &mut Queue<Display>) -> usize {
         let h = &mut q.history;
-        h.seen.extend(h.fresh.drain());
+        h.seen.absorb(&mut h.fresh);
         if !h.paths {
             // only the level about to be expanded is needed
             let cut = (q.level_end - h.base) * q.width;
@@ -2059,6 +2127,128 @@ mod tests {
             both[1].as_ref().unwrap().path.as_ref().map(|p| &p.states),
             Some(&vec![vec![9]])
         );
+    }
+
+    #[test]
+    fn expand_unseen_keeps_trace_limit_independent_of_batch_size() {
+        // 0 -> {1, 2, 3, 4}, each of {1..=4} -> {10, 11}, state 11 fails invariant 1;
+        // level 2 receives 8 non-earlier-level emissions across its 4 parents (> limit 7),
+        // so both a non-skipping GPU expander and an expand_unseen host expander must hit
+        // Error::Limit(7) regardless of batch size (1 vs 4)
+        struct FanIn {
+            run: usize,
+            skip_seen: bool,
+        }
+
+        impl Expand for FanIn {
+            type Error = String;
+
+            fn check_deadlock(&self) -> bool {
+                false
+            }
+
+            fn words(&self) -> usize {
+                1
+            }
+
+            fn max_run(&self) -> usize {
+                self.run
+            }
+
+            fn init(&mut self) -> Result<States, String> {
+                Ok(States {
+                    words: vec![0],
+                    fingerprints: vec![0],
+                    codes: vec![0],
+                })
+            }
+
+            fn init_pruned(&self) -> &[u32] {
+                &[]
+            }
+
+            fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
+                struct Nothing;
+                impl Seen for Nothing {
+                    fn contains(&self, _: u128) -> bool {
+                        false
+                    }
+                    fn in_level(&self, _: u128) -> bool {
+                        false
+                    }
+                }
+                self.expand_unseen(states, &Nothing)
+            }
+
+            fn expand_unseen(
+                &mut self,
+                states: &[u64],
+                seen: &(dyn Seen + Sync),
+            ) -> Result<Expansion, String> {
+                let mut e = Expansion {
+                    done: states.len(),
+                    ..Expansion::default()
+                };
+                for (i, &s) in states.iter().enumerate() {
+                    let kids: &[u64] = match s {
+                        0 => &[1, 2, 3, 4],
+                        1..=4 => &[10, 11],
+                        _ => &[],
+                    };
+                    for &k in kids {
+                        if self.skip_seen && seen.contains(u128::from(k)) {
+                            continue;
+                        }
+                        let code = if self.skip_seen && seen.in_level(u128::from(k)) {
+                            0
+                        } else {
+                            u32::from(k == 11)
+                        };
+                        e.kids.words.push(k);
+                        e.kids.fingerprints.push(u128::from(k));
+                        e.kids.codes.push(code);
+                        e.parents.push(i as u32);
+                        e.slots.push(0);
+                    }
+                }
+                Ok(e)
+            }
+        }
+
+        for skip_seen in [false, true] {
+            for run in [1, 4] {
+                let err = reconstruct(&mut FanIn { run, skip_seen }, Target::Invariant(1), 7)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, Error::Limit(7)),
+                    "skip_seen={skip_seen}, run={run}: {err:?}"
+                );
+                let path = reconstruct(&mut FanIn { run, skip_seen }, Target::Invariant(1), 8)
+                    .unwrap_or_else(|e| panic!("skip_seen={skip_seen}, run={run}: {e}"));
+                assert_eq!(path.states, vec![vec![0], vec![1], vec![11]]);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_stay_narrow_for_64bit_and_promote_for_wide() {
+        let mut a = Keys::default();
+        let mut b = Keys::default();
+        assert!(a.insert(1));
+        assert!(!a.insert(1));
+        assert!(b.insert(u128::from(u64::MAX)));
+        a.absorb(&mut b);
+        assert!(matches!(a, Keys::Narrow(_)));
+        assert!(a.contains(&1));
+        assert!(a.contains(&u128::from(u64::MAX)));
+
+        let wide = (1u128 << 64) | 7;
+        assert!(!a.contains(&wide));
+        assert!(a.insert(wide));
+        assert!(matches!(a, Keys::Wide(_)));
+        assert!(a.contains(&1));
+        assert!(a.contains(&u128::from(u64::MAX)));
+        assert!(a.contains(&wide));
     }
 
     #[test]

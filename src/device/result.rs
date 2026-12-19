@@ -582,7 +582,7 @@ fn ordered(
     path: &OrderedPath,
 ) -> Result<DeviceExit, DeviceStop> {
     let ordered_at = matches!(path.end, OrderedEnd::Init).then_some(InitCutoff {
-        generated: path.roots.len() as u64,
+        generated: path.roots().len() as u64,
         distinct: path.counts.distinct,
     });
     if ordered_at != stop.init {
@@ -663,7 +663,7 @@ fn init_failure(
     path: &OrderedPath,
 ) -> Result<(Settled, u64), DeviceStop> {
     let (last, before) = path
-        .roots
+        .roots()
         .split_last()
         .ok_or(Evidence::Ordered("an Init failure with no initial state"))?;
     let mut checked = before
@@ -785,15 +785,15 @@ fn expansion_failure(
     path: &OrderedPath,
 ) -> Result<(Settled, u64), DeviceStop> {
     let roots = path
-        .roots
+        .roots()
         .iter()
         .map(|r| passed(&r.result))
         .collect::<Result<Vec<_>, _>>()?;
     let (last, before) = path
-        .rows
+        .rows()
         .split_last()
         .ok_or(Evidence::Ordered("a successor failure with no expansion"))?;
-    let mut rows = Vec::with_capacity(path.rows.len());
+    let mut rows = Vec::with_capacity(path.rows().len());
     for (parent, row) in before.iter().enumerate() {
         rows.push(Expansion {
             parent: parent as u64,
