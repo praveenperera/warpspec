@@ -1378,8 +1378,7 @@ impl<P: Spec> Expand for HostExpand<P> {
         let mut pruned_at = Vec::new();
         self.init_failures.clear();
         self.init_at.clear();
-        for (at, item) in crate::init_order::items::<P>() {
-            crate::init_order::start_through::<P>(at);
+        for (at, item) in crate::init_order::replay::<P>(CheckMode::Bfs) {
             match item {
                 crate::init_order::Item::Kept(k) => {
                     let s = &P::init()[k];

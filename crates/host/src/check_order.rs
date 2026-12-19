@@ -2837,22 +2837,21 @@ pub(crate) fn original_search<P: Spec>(
     };
     let mut events = Vec::new();
     let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
-    for (position, (at, item)) in init_items::<P>().into_iter().enumerate() {
-        let ordinal = position as u64;
+    for (position, (at, item)) in replay_init::<P>(mode).enumerate() {
+        let ordinal = u64::from(at);
         let Item::Kept(index) = item else {
             return Ok(refusal(
                 "missing pruned Init state",
-                crate::init_order::claim_progress::<P>(mode, ordinal, seen.states.len()),
+                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
             ));
         };
-        if ordinal != u64::from(at) {
+        // histories require every root, but a walk names the failing state by its
+        // original place in the batch, including any passing pruned states before it
+        if !walk && ordinal != position as u64 {
             return Ok(refusal(
                 "missing Init occurrence",
-                crate::init_order::claim_progress::<P>(mode, ordinal, seen.states.len()),
+                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
             ));
-        }
-        if meta.runtime.is_some() {
-            start_through::<P>(at);
         }
         let state = P::init()[index];
         if !walk {

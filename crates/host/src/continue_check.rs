@@ -779,8 +779,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, cap: u64, 
     // pruned, and any that fails to evaluate stops it inside Init
     let mut before = FirstMet::default();
     let mut traced_before = Vec::new();
-    for (at, item) in crate::init_order::items::<P>() {
-        crate::init_order::start_through::<P>(at);
+    for (_, item) in crate::init_order::replay::<P>(CheckMode::Continue) {
         let mut init_fatal = false;
         match item {
             crate::init_order::Item::Kept(i) => {

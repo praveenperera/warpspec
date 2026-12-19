@@ -27,13 +27,19 @@ fn ordered(
     mut advance: impl FnMut(u32),
 ) -> impl Iterator<Item = (u32, Item)> {
     let constraint_first = mode.constraint_before_invariants();
+    let mut through = None;
     items.into_iter().flat_map(move |(at, item)| {
-        let effects = Event::EffectsThrough(at);
-        let candidate = Event::Candidate(at, item);
-        if constraint_first { [effects, candidate] } else { [candidate, effects] }
+        // passing pruned states have no candidate, but their constraints still ran
+        let before = if constraint_first { Some(at) } else { at.checked_sub(1) };
+        before.map(Event::EffectsThrough).into_iter()
+            .chain([Event::Candidate(at, item)])
+            .chain((!constraint_first).then_some(Event::EffectsThrough(at)))
     }).filter_map(move |event| match event {
         Event::EffectsThrough(at) => {
-            advance(at);
+            if through.is_none_or(|last| at > last) {
+                advance(at);
+                through = Some(at);
+            }
             None
         }
         Event::Candidate(at, item) => Some((at, item)),
@@ -96,6 +102,24 @@ mod tests {
         let failed = ordered(CheckMode::Simulate, occurrences, |at| effects.push(at))
             .find(|(_, item)| *item == Item::Kept(1));
         assert_eq!(failed, Some((2, Item::Kept(1))));
+        assert_eq!(effects, [0, 1]);
+    }
+
+    #[test]
+    fn a_pruned_first_state_runs_its_constraint_before_the_first_candidate() {
+        let mut effects = Vec::new();
+        let first = ordered(CheckMode::Simulate, [(1, Item::Kept(0))], |at| effects.push(at))
+            .next();
+        assert_eq!(first, Some((1, Item::Kept(0))));
         assert_eq!(effects, [0]);
+    }
+
+    #[test]
+    fn consecutive_candidates_advance_each_constraint_only_once() {
+        let mut effects = Vec::new();
+        let items = [(0, Item::Kept(0)), (1, Item::Kept(1)), (2, Item::Kept(2))];
+        let checked = ordered(CheckMode::Generate, items, |at| effects.push(at)).collect::<Vec<_>>();
+        assert_eq!(checked, items);
+        assert_eq!(effects, [0, 1, 2]);
     }
 }
