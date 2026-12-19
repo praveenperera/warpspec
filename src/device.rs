@@ -3,10 +3,11 @@
 //! Metal, CUDA through direct PTX and CUDA through NVRTC each run the plain breadth-first
 //! search of `warpspec_gpu::bfs` and, when it stops at a check, the ordered trace walk of
 //! `warpspec_trace`. A [`DeviceRequest`] binds a run to the supervisor's claim request and to
-//! the verified artifact, its kernel code and metadata, before any kernel runs, so a run never
-//! settles against a model or options it was not admitted for. [`settle`] is the single
-//! owner that turns what the device reported into the canonical [`ExitClaim`] or a typed
-//! [`DeviceStop`]
+//! the verified artifact before any kernel runs: a lowered kernel's dialect, code and metadata
+//! for Metal and NVRTC, the verified module and its host tables for direct PTX. The backend
+//! follows from that artifact, so a run never settles against a model, compiler or options it
+//! was not admitted for. [`settle`] is the single owner that turns what the device reported
+//! into the canonical [`ExitClaim`] or a typed [`DeviceStop`]
 //!
 //! [`ExitClaim`]: warpspec_abi::wire::claim::ExitClaim
 
@@ -15,8 +16,8 @@ use std::num::NonZeroU64;
 
 use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Check, Request, Search};
-use warpspec_lir::RunnableGpu;
 use warpspec_lir::meta::{ChecksRefusal, ModelMeta, check_model_checks};
+use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady};
 
 // each test crate that includes this boundary drives only its own backend's runner
 #[allow(dead_code, unused_imports)]
@@ -39,6 +40,26 @@ pub enum Backend {
     Metal,
     /// NVIDIA's CUDA, through the compiler that produced its kernels
     Cuda(CudaCompiler),
+}
+
+impl Backend {
+    /// The backend that compiles a kernel lowered to `dialect`: MSL runs only on Metal and
+    /// CUDA C++ only through NVRTC, so no request pairs a dialect with another backend
+    pub fn of_dialect(dialect: Dialect) -> Self {
+        match dialect {
+            Dialect::Msl => Self::Metal,
+            Dialect::Cuda => Self::Cuda(CudaCompiler::Nvrtc),
+        }
+    }
+}
+
+/// Which runner a request was handed to
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runner {
+    /// The Metal runner
+    Metal,
+    /// The CUDA runner, which compiles with the request's compiler
+    Cuda,
 }
 
 /// How the CUDA kernels were compiled
@@ -69,6 +90,8 @@ pub enum Metadata {
     Checks(ChecksRefusal),
     /// An invariant has no name to report it by
     UnnamedInvariant(usize),
+    /// The model maps no slot to a TLC action, so no trace can name a step's action
+    NoSlots,
 }
 
 impl From<ChecksRefusal> for Metadata {
@@ -90,6 +113,7 @@ impl fmt::Display for Metadata {
             Self::Init(e) => write!(f, "{e}"),
             Self::Checks(r) => write!(f, "{r}"),
             Self::UnnamedInvariant(i) => write!(f, "invariant {} has no name", i + 1),
+            Self::NoSlots => f.write_str("the model maps no slot to a TLC action"),
         }
     }
 }
@@ -105,8 +129,12 @@ pub enum Mismatch {
     Deadlock { request: bool, model: bool },
     /// Temporal verdicts do not cross this boundary
     Liveness,
+    /// The device settles only the exact in-memory search, not `--compact` or `--spill`
+    Storage,
     /// The request was admitted for another backend than the runner's
-    Backend { request: Backend, runner: Backend },
+    Backend { request: Backend, runner: Runner },
+    /// The package was not compiled for a GPU verdict, so it has no verified GPU artifact
+    Package,
     /// The runner was handed a model other than the verified one the request admitted
     Model,
     /// The request binds only the model's metadata, which no GPU runner runs: equal metadata
@@ -127,10 +155,14 @@ impl fmt::Display for Mismatch {
                 "the request checks deadlock {request} and the model {model}"
             ),
             Self::Liveness => f.write_str("the GPU search reports no temporal verdict"),
+            Self::Storage => f.write_str(
+                "the GPU settles only the exact in-memory search, not --compact or --spill",
+            ),
             Self::Backend { request, runner } => write!(
                 f,
                 "the request was admitted for {request:?}, not the {runner:?} runner"
             ),
+            Self::Package => f.write_str("the package was not compiled for a GPU verdict"),
             Self::Model => f.write_str(
                 "the runner's model is not the verified GPU artifact the request admitted",
             ),
@@ -148,6 +180,41 @@ enum Admitted<'m> {
     Meta(&'m ModelMeta),
     /// The verified artifact whose code and metadata a runner must run
     Runnable(&'m RunnableGpu),
+    /// The verified module direct PTX emits from, with the host tables sealed from it
+    Module(Module<'m>),
+}
+
+/// A verified GPU module and the host tables sealed from it, the artifact direct PTX runs:
+/// only a sealed CUDA model gives one ([`cuda::sealed`]), so its tables are the module's
+#[derive(Clone, Copy, Debug)]
+pub struct Module<'m> {
+    module: &'m GpuModule<VerdictReady>,
+    meta: &'m ModelMeta,
+}
+
+/// The verified artifact a runner was handed, which [`DeviceRequest::binds`] matches against
+/// the one the request admitted
+#[derive(Clone, Copy, Debug)]
+pub enum Artifact<'a> {
+    /// A kernel lowered to `dialect`, with its code and host tables
+    Lowered {
+        dialect: Dialect,
+        code: &'a str,
+        meta: &'a ModelMeta,
+    },
+    /// A verified module and its host tables, for direct PTX
+    Module(Module<'a>),
+}
+
+impl<'a> Artifact<'a> {
+    /// The lowered artifact `gpu` is
+    pub fn runnable(gpu: &'a RunnableGpu) -> Self {
+        Self::Lowered {
+            dialect: gpu.dialect(),
+            code: gpu.code(),
+            meta: gpu.meta(),
+        }
+    }
 }
 
 /// A GPU run bound to the supervisor's request and to the model it was admitted for
@@ -162,18 +229,18 @@ pub struct DeviceRequest<'m> {
 }
 
 impl<'m> DeviceRequest<'m> {
-    /// Admits `claim` on `backend` for the verified artifact `gpu`, before any kernel runs,
-    /// as [`Self::new`] admits its metadata. A runner runs only the artifact whose dialect, code
-    /// and metadata are this one's ([`Self::binds`])
+    /// Admits `claim` for the verified artifact `gpu`, before any kernel runs, as
+    /// [`Self::new`] admits its metadata, on the one backend its dialect compiles on
+    /// ([`Backend::of_dialect`]). A runner runs only the artifact whose dialect, code and
+    /// metadata are this one's ([`Self::binds`])
     pub fn for_runnable(
-        backend: Backend,
         claim: Request,
         gpu: &'m RunnableGpu,
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
         Self::admit(
-            backend,
+            Backend::of_dialect(gpu.dialect()),
             claim,
             Admitted::Runnable(gpu),
             constraints,
@@ -181,11 +248,30 @@ impl<'m> DeviceRequest<'m> {
         )
     }
 
+    /// Admits `claim` for CUDA through direct PTX, bound to the verified `module` and the
+    /// host tables sealed from it, as [`Self::for_runnable`] binds a lowered kernel. A runner
+    /// runs only that module with those tables ([`Self::binds`])
+    pub fn for_module(
+        claim: Request,
+        module: Module<'m>,
+        constraints: ConstraintNames,
+        trace_limit: NonZeroU64,
+    ) -> Result<Self, DeviceStop> {
+        Self::admit(
+            Backend::Cuda(CudaCompiler::DirectPtx),
+            claim,
+            Admitted::Module(module),
+            constraints,
+            trace_limit,
+        )
+    }
+
     /// Admits `claim` on `backend` for the model `meta`, before any kernel runs: the model
-    /// must keep every check TLC makes, name each invariant, and match the request's width
-    /// and deadlock setting, and the request must be a breadth-first search without temporal
-    /// checks. `trace_limit` bounds the states an ordered trace walk keeps. Metadata alone
-    /// settles a device's report, but no GPU runner admits it: see [`Self::for_runnable`]
+    /// must keep every check TLC makes, map its slots to TLC actions, name each invariant,
+    /// carry the request's name, width and deadlock setting and no liveness pass, and the
+    /// request must be a breadth-first search without temporal checks. `trace_limit` bounds
+    /// the states an ordered trace walk keeps. Metadata alone settles a device's report, but
+    /// no GPU runner admits it: see [`Self::for_runnable`]
     pub fn new(
         backend: Backend,
         claim: Request,
@@ -211,6 +297,10 @@ impl<'m> DeviceRequest<'m> {
     ) -> Result<Self, DeviceStop> {
         let meta = admitted.meta();
         check_model_checks(meta).map_err(|r| DeviceStop::Metadata(r.into()))?;
+        // the ordered trace walk names each build's TLC action through this table
+        if meta.tlc_action_ids.is_empty() {
+            return Err(DeviceStop::Metadata(Metadata::NoSlots));
+        }
         let invariants = meta
             .invariant_names
             .iter()
@@ -227,6 +317,7 @@ impl<'m> DeviceRequest<'m> {
             | Search::Simulate(_)
             | Search::Generate(_)) => Some(Mismatch::Search(other.clone())),
         }
+        .or_else(|| (claim.model.as_str() != meta.name).then_some(Mismatch::Model))
         .or_else(|| {
             (claim.words.get() != meta.words as u64).then_some(Mismatch::Words {
                 request: claim.words.get(),
@@ -239,7 +330,9 @@ impl<'m> DeviceRequest<'m> {
                 model: meta.check_deadlock,
             })
         })
-        .or_else(|| claim.liveness.then_some(Mismatch::Liveness));
+        // a model with a liveness pass needs a temporal verdict whether or not the request
+        // asks for one, and none crosses this boundary
+        .or_else(|| (claim.liveness || meta.live()).then_some(Mismatch::Liveness));
         if let Some(m) = mismatch {
             return Err(DeviceStop::Request(m));
         }
@@ -268,19 +361,29 @@ impl<'m> DeviceRequest<'m> {
         self.admitted.meta()
     }
 
-    /// Whether a runner may run `gpu` under this request: the request was admitted for a
-    /// verified artifact, and `gpu` has its dialect, kernel code and metadata. A request for
-    /// metadata alone binds no artifact
-    pub fn binds(&self, gpu: &RunnableGpu) -> Result<(), Mismatch> {
-        match self.admitted {
-            Admitted::Meta(_) => Err(Mismatch::Unbound),
-            Admitted::Runnable(admitted) => {
-                let same = admitted.dialect() == gpu.dialect()
-                    && admitted.code() == gpu.code()
-                    && admitted.meta() == gpu.meta();
-                if same { Ok(()) } else { Err(Mismatch::Model) }
+    /// Whether a runner may run `artifact` under this request: the request was admitted for
+    /// a verified artifact of the same kind, and `artifact` has its dialect, kernel code and
+    /// metadata, or its module and metadata. A request for metadata alone binds no artifact
+    pub fn binds(&self, artifact: Artifact<'_>) -> Result<(), Mismatch> {
+        let same = match (self.admitted, artifact) {
+            (Admitted::Meta(_), _) => return Err(Mismatch::Unbound),
+            (
+                Admitted::Runnable(admitted),
+                Artifact::Lowered {
+                    dialect,
+                    code,
+                    meta,
+                },
+            ) => {
+                admitted.dialect() == dialect && admitted.code() == code && admitted.meta() == meta
             }
-        }
+            (Admitted::Module(admitted), Artifact::Module(handed)) => {
+                admitted.module == handed.module && admitted.meta == handed.meta
+            }
+            (Admitted::Runnable(_), Artifact::Module(_))
+            | (Admitted::Module(_), Artifact::Lowered { .. }) => false,
+        };
+        if same { Ok(()) } else { Err(Mismatch::Model) }
     }
 
     /// The most states an ordered trace walk keeps
@@ -314,6 +417,7 @@ impl<'m> Admitted<'m> {
         match self {
             Self::Meta(meta) => meta,
             Self::Runnable(gpu) => gpu.meta(),
+            Self::Module(m) => m.meta,
         }
     }
 }

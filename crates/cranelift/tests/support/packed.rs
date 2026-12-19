@@ -51,6 +51,10 @@ impl model::TraceSink for Trace<'_> {
     fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
         unreachable!("the builds-only walk does not run pruned checks")
     }
+
+    fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
+        unreachable!("the builds-only walk reports no ordered builds")
+    }
 }
 
 fn probe(s: &[u64], _: bool) -> Row {

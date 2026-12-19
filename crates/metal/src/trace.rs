@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use eyre::{Result, eyre};
 use warpspec_gpu::SearchError;
-use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer as SharedTracer};
-use warpspec_trace::twopass::{Emitted, Offsets};
-use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
+use warpspec_gpu::trace::{OrderedRecords, TraceCounts, TraceDevice, Tracer as SharedTracer};
+use warpspec_trace::twopass::{Emitted, Offsets, OrderedOffsets};
+use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
 
 pub use warpspec_gpu::trace::MAX_RUN;
 
@@ -43,6 +43,7 @@ struct MetalTraceDev {
     gpu: Gpu,
     count: Kernel,
     emit: Kernel,
+    ordered: Kernel,
     eval: Kernel,
     gpu_s: f64,
 }
@@ -62,6 +63,72 @@ impl TraceDevice for MetalTraceDev {
 
     fn stopped_error(msg: String) -> eyre::Report {
         eyre!("{msg}")
+    }
+
+    // `fingerprint` is one ulong, which ws_tr_eval reads back whole
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
+    // Init's kept states come from the model's table and ws_tr_eval
+    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>> {
+        Ok(None)
+    }
+
+    fn emit_ordered(
+        &mut self,
+        cur: &Buffer,
+        o: &OrderedOffsets,
+        w: usize,
+        cw: usize,
+    ) -> Result<Vec<Build>> {
+        let (n, total) = (o.ends().len(), o.total());
+        let room = total.max(1);
+        let starts = self.upload(&o.starts(), "ordered record offsets")?;
+        let slot = self.gpu.buffer(room * 4, "build slots")?;
+        let copy = self.gpu.buffer(room * 4, "build copies")?;
+        let outcome = self.gpu.buffer(room * 4, "build outcomes")?;
+        let code = self.gpu.buffer(room * 4, "build codes")?;
+        let site = self.gpu.buffer(room * 8, "build sites")?;
+        let cursor = self.gpu.buffer(room * cw * 8, "build cursors")?;
+        let words = self.gpu.buffer(room * w * 8, "build successors")?;
+        let key = self.gpu.buffer(room * 8, "kept fingerprints")?;
+        let inv = self.gpu.buffer(room * 4, "kept invariant codes")?;
+        let args = TrArgs { n: n as u64 };
+        self.gpu_s += run(
+            &self.gpu,
+            &self.ordered,
+            &[
+                Arg::Buf(cur),
+                Arg::Buf(&starts),
+                Arg::Buf(&slot),
+                Arg::Buf(&copy),
+                Arg::Buf(&outcome),
+                Arg::Buf(&code),
+                Arg::Buf(&site),
+                Arg::Buf(&cursor),
+                Arg::Buf(&words),
+                Arg::Buf(&key),
+                Arg::Buf(&inv),
+                Arg::Bytes(bytes_of(&args)),
+            ],
+            n,
+        )?;
+        // SAFETY: the dispatch finished
+        let records = unsafe {
+            OrderedRecords {
+                slot: read(&slot, total),
+                copy: read(&copy, total),
+                outcome: read(&outcome, total),
+                code: read(&code, total),
+                site: read(&site, total),
+                cursor: read(&cursor, total * cw),
+                words: read(&words, total * w),
+                key: read(&key, total),
+                inv: read(&inv, total),
+            }
+        };
+        records.builds(w, cw).map_err(|e| eyre!("{e}"))
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>)> {
@@ -198,6 +265,7 @@ impl Tracer {
         let dev = MetalTraceDev {
             count: gpu.kernel(&lib, "ws_tr_count")?,
             emit: gpu.kernel(&lib, "ws_tr_emit")?,
+            ordered: gpu.kernel(&lib, "ws_tr_ordered")?,
             eval: gpu.kernel(&lib, "ws_tr_eval")?,
             gpu,
             gpu_s: 0.0,

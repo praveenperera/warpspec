@@ -14,6 +14,15 @@
 // what `successors` returns (0 is a deadlock). One thread expands one state; the host lays the
 // successors out by parent, so the order a level's states are found in is the CPU runner's,
 // whatever order threads run in
+//
+// The model's ordered walk,
+//
+//   template <typename F> uint traced_ordered(thread const State& s, thread F& f);
+//
+// calls f.trace_build(k, j, o, code, site, from, t) once for each enabled build instead, with
+// the outcome `o` it decided (TRACED_KEPT for a kept successor) and the code and site that
+// outcome reads, and ws_tr_ordered writes one record per copy of each from the offsets the
+// count pass's generated counts give
 
 /// The number of states a dispatch covers
 struct TrArgs {
@@ -124,6 +133,50 @@ struct TrEmit {
     }
 };
 
+/// Writes one record per copy of each build the ordered walk reports, from `at` on: its slot,
+/// copy, outcome, code, site, the cursor before the build and the successor's words, and a
+/// kept successor's fingerprint and invariant code (0 for any other, whose words may be
+/// partial)
+struct TrOrdered {
+    ulong at;
+    device uint* slot;
+    device uint* copy;
+    device uint* outcome;
+    device uint* code;
+    device ulong* site;
+    device ulong* cursor;
+    device ulong* words;
+    device ulong* key;
+    device uint* inv;
+
+    // the cursor's N words per record: FAM, at least 1
+    template <size_t N>
+    bool trace_build(uint k, uint j, uint o, uint c, ulong at_site, thread const array<ulong, N>& from,
+                     thread const State& t) {
+        ulong h = 0;
+        uint v = 0;
+        if (o == TRACED_KEPT) {
+            h = fingerprint(t);
+            v = invariants_hold(t);
+        }
+        for (uint i = 0; i < j; i++) {
+            slot[at] = k;
+            copy[at] = i;
+            outcome[at] = o;
+            code[at] = c;
+            site[at] = at_site;
+            for (ulong w = 0; w < N; w++) {
+                cursor[at * N + w] = from[w];
+            }
+            ws_store(words + at * WS_W, t);
+            key[at] = h;
+            inv[at] = v;
+            at += 1;
+        }
+        return false;
+    }
+};
+
 /// Per state of `cur`: its kept successors, what `successors` returns, the slot of its first
 /// build that overflows (WS_NO_SLOT for none) and its overflow site, as the CPU runner's
 /// `overflow_action` names them, a sequence a pruned successor cuts short included, and its
@@ -206,4 +259,39 @@ kernel void ws_tr_eval(
     State s = ws_load(cur + ulong(tid) * WS_W);
     fp[tid] = fingerprint(s);
     code[tid] = invariants_hold(s);
+}
+
+/// Writes the ordered records of each state of `cur` from `first[tid]` on, the offsets the
+/// generated counts of ws_tr_count give
+kernel void ws_tr_ordered(
+    device const ulong* cur [[buffer(0)]],
+    device const ulong* first [[buffer(1)]],
+    device uint* slot [[buffer(2)]],
+    device uint* copy [[buffer(3)]],
+    device uint* outcome [[buffer(4)]],
+    device uint* code [[buffer(5)]],
+    device ulong* site [[buffer(6)]],
+    device ulong* cursor [[buffer(7)]],
+    device ulong* words [[buffer(8)]],
+    device ulong* key [[buffer(9)]],
+    device uint* inv [[buffer(10)]],
+    constant TrArgs& a [[buffer(11)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (ulong(tid) >= a.n) {
+        return;
+    }
+    State s = ws_load(cur + ulong(tid) * WS_W);
+    TrOrdered o;
+    o.at = first[tid];
+    o.slot = slot;
+    o.copy = copy;
+    o.outcome = outcome;
+    o.code = code;
+    o.site = site;
+    o.cursor = cursor;
+    o.words = words;
+    o.key = key;
+    o.inv = inv;
+    traced_ordered(s, o);
 }

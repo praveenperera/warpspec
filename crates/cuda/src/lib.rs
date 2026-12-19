@@ -13,7 +13,9 @@ pub mod sim;
 mod spill;
 pub mod trace;
 
+use std::fmt;
 use std::sync::OnceLock;
+use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady, gpu::Blocker};
 use warpspec_store::cset;
 
@@ -54,6 +56,26 @@ pub fn format_program_source(words: usize, symmetry: bool, cu: &str, program: Pr
     )
 }
 
+/// Why a verified GPU module seals into no CUDA model a verdict can come from
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelRefusal {
+    /// The kernels skip or lack a check TLC makes
+    Checks(ChecksRefusal),
+    /// The module maps no slot to a TLC action, so no trace can name the action of a step
+    NoSlots,
+}
+
+impl fmt::Display for ModelRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Checks(r) => write!(f, "{r}"),
+            Self::NoSlots => f.write_str("the model maps no slot to a TLC action"),
+        }
+    }
+}
+
+impl std::error::Error for ModelRefusal {}
+
 #[derive(Clone, Debug)]
 enum ModelInner {
     Verified {
@@ -87,9 +109,17 @@ pub struct Model {
 }
 
 impl Model {
-    /// Bind the host tables to the verified module without emitting CUDA C++
-    pub fn from_module(module: GpuModule<VerdictReady>, name: &str) -> Self {
-        Self::verified(module, name, OnceLock::new())
+    /// Bind the host tables to the verified module without emitting CUDA C++, refused when
+    /// they skip a check TLC makes or map no slot to an action, so a sealed model always
+    /// carries its own checks
+    pub fn from_module(module: GpuModule<VerdictReady>, name: &str) -> Result<Self, ModelRefusal> {
+        let model = Self::verified(module, name, OnceLock::new());
+        let meta = model.meta();
+        check_model_checks(meta).map_err(ModelRefusal::Checks)?;
+        if meta.tlc_action_ids.is_empty() {
+            return Err(ModelRefusal::NoSlots);
+        }
+        Ok(model)
     }
 
     fn verified(
@@ -121,6 +151,18 @@ impl Model {
         ))
     }
 
+    /// `module` bound to host tables that may disagree with it, as no constructor allows
+    #[cfg(test)]
+    pub(crate) fn mismatched_for_test(module: GpuModule<VerdictReady>, meta: ModelMeta) -> Self {
+        Self {
+            inner: ModelInner::Verified {
+                module: Box::new(module),
+                meta: Box::new(meta),
+                source: OnceLock::new(),
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn raw_for_test(meta: ModelMeta, cu: String) -> Self {
         Self {
@@ -140,13 +182,7 @@ impl Model {
         }
     }
 
-    /// CUDA C++ for callers that already lowered a runnable model
-    /// Panics if the module cannot be lowered to CUDA C++
-    pub fn cu(&self) -> &str {
-        self.try_cu().expect("CUDA C++ lowering failed")
-    }
-
-    /// Lower to CUDA C++ only when the caller needs source
+    /// The model's CUDA C++, lowered only when a caller first needs it
     pub fn try_cu(&self) -> Result<&str, Blocker> {
         match &self.inner {
             ModelInner::Verified {
@@ -169,8 +205,8 @@ impl Model {
         }
     }
 
-    /// Verified GPU LIR module bound to this sealed model
-    pub(crate) fn module(&self) -> Option<&warpspec_lir::GpuModule<warpspec_lir::VerdictReady>> {
+    /// Verified GPU LIR module bound to this sealed model, None for a test's raw source
+    pub fn module(&self) -> Option<&warpspec_lir::GpuModule<warpspec_lir::VerdictReady>> {
         match &self.inner {
             ModelInner::Verified { module, .. } => Some(module),
             #[cfg(test)]
@@ -181,14 +217,20 @@ impl Model {
     /// The whole program NVRTC compiles: the word count and seed order, prelude, model and
     /// kernels. Under SYMMETRY the seed kernel inserts Init's states in order (`ws_seed` on one
     /// thread), as TLC keeps the first state Init lists for an orbit
-    pub fn source(&self) -> String {
+    pub fn source(&self) -> Result<String, Blocker> {
         self.program_source(Program::Search)
     }
 
-    /// The whole program for `program`'s kernels
-    pub fn program_source(&self, program: Program) -> String {
+    /// The whole program for `program`'s kernels, refused when the module does not lower to
+    /// CUDA C++
+    pub fn program_source(&self, program: Program) -> Result<String, Blocker> {
         let meta = self.meta();
-        format_program_source(meta.words, meta.symmetry, self.cu(), program)
+        Ok(format_program_source(
+            meta.words,
+            meta.symmetry,
+            self.try_cu()?,
+            program,
+        ))
     }
 
     /// The tables of the liveness pass the PROPERTIES need, when its atoms lowered

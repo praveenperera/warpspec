@@ -1,12 +1,12 @@
 //! The Metal runner: a verified model's plain breadth-first search on Apple silicon, settled
 //! through [`super::settle_with`]
 //!
-//! The runner takes a [`DeviceRequest`] admitted for [`Backend::Metal`] and bound to a verified
-//! MSL artifact ([`DeviceRequest::for_runnable`]), and the `warpspec_metal::Model` sealed from
-//! that very artifact, its kernel code as well as its metadata, and refuses anything else
-//! before a kernel compiles. It runs `warpspec_metal::bfs::search` and hands the result to
-//! [`super::settle_with`], the one owner of the claim, which compiles the ordered tracer only
-//! for an end the trace walk settles. A host without Metal gets a typed
+//! The runner takes a [`DeviceRequest`] bound to a verified MSL artifact, which admits it
+//! for [`Backend::Metal`] ([`DeviceRequest::for_runnable`]), and the `warpspec_metal::Model`
+//! sealed from that very artifact, its kernel code as well as its metadata, and refuses
+//! anything else before a kernel compiles. It runs `warpspec_metal::bfs::search` and hands the
+//! result to [`super::settle_with`], the one owner of the claim, which compiles the ordered
+//! tracer only for an end the trace walk settles. A host without Metal gets a typed
 //! [`DeviceStop::Device`], never a claim
 //!
 //! [`DeviceRequest`]: super::DeviceRequest
@@ -21,7 +21,7 @@ pub use unavailable::run;
 
 use warpspec_lir::{Dialect, RunnableGpu};
 
-use super::{Backend, DeviceRequest, DeviceStop, Mismatch};
+use super::{Artifact, Backend, DeviceRequest, DeviceStop, Mismatch, Runner};
 
 /// Why a host without Metal gives no claim
 pub const UNAVAILABLE: &str = "the Metal backend runs only in a macOS build with Metal";
@@ -34,14 +34,16 @@ fn admit(request: &DeviceRequest<'_>, sealed: Option<&RunnableGpu>) -> Result<()
         other @ Backend::Cuda(_) => {
             return Err(DeviceStop::Request(Mismatch::Backend {
                 request: other,
-                runner: Backend::Metal,
+                runner: Runner::Metal,
             }));
         }
     }
     let gpu = sealed
         .filter(|gpu| gpu.dialect() == Dialect::Msl)
         .ok_or(DeviceStop::Request(Mismatch::Model))?;
-    request.binds(gpu).map_err(DeviceStop::Request)
+    request
+        .binds(Artifact::runnable(gpu))
+        .map_err(DeviceStop::Request)
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]

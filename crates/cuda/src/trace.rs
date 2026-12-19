@@ -3,9 +3,9 @@
 
 use std::time::Instant;
 
-use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer as SharedTracer};
-use warpspec_trace::twopass::{Emitted, Offsets};
-use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
+use warpspec_gpu::trace::{OrderedRecords, TraceCounts, TraceDevice, Tracer as SharedTracer};
+use warpspec_trace::twopass::{Emitted, Offsets, OrderedOffsets};
+use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
 
 pub use warpspec_gpu::trace::MAX_RUN;
 
@@ -25,6 +25,7 @@ struct CudaTraceDev {
     dev: Device,
     count: Function,
     emit: Function,
+    ordered: Function,
     eval: Function,
 }
 
@@ -65,6 +66,74 @@ impl TraceDevice for CudaTraceDev {
 
     fn stopped_error(msg: String) -> SearchError {
         SearchError::Stopped(msg)
+    }
+
+    // `fingerprint` is one u64 word, which ws_tr_eval reads back whole
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
+    // Init's kept states come from the model's table and ws_tr_eval
+    fn initial_stream(&mut self) -> R<Option<Vec<Candidate>>> {
+        Ok(None)
+    }
+
+    fn emit_ordered(
+        &mut self,
+        cur: &Buffer,
+        o: &OrderedOffsets,
+        w: usize,
+        cw: usize,
+    ) -> R<Vec<Build>> {
+        let (n, total) = (o.ends().len(), o.total());
+        let starts = self.upload(&o.starts())?;
+        let (slot, copy, outcome, code) = (
+            self.u32s(total)?,
+            self.u32s(total)?,
+            self.u32s(total)?,
+            self.u32s(total)?,
+        );
+        let site = self.dev.alloc(total.max(1)).map_err(drv_err)?;
+        let cursor = self.dev.alloc((total * cw).max(1)).map_err(drv_err)?;
+        let words = self.dev.alloc((total * w).max(1)).map_err(drv_err)?;
+        let key = self.dev.alloc(total.max(1)).map_err(drv_err)?;
+        let inv = self.u32s(total)?;
+        // SAFETY: ws_tr_ordered(cur, n, first, slot, copy, outcome, code, site, cursor, words,
+        // key, inv), each record buffer sized for the `total` records the counts lay out
+        unsafe {
+            self.run(
+                &self.ordered,
+                n,
+                &[
+                    Arg::Buf(cur),
+                    Arg::U64(n as u64),
+                    Arg::Buf(&starts),
+                    Arg::Buf(&slot),
+                    Arg::Buf(&copy),
+                    Arg::Buf(&outcome),
+                    Arg::Buf(&code),
+                    Arg::Buf(&site),
+                    Arg::Buf(&cursor),
+                    Arg::Buf(&words),
+                    Arg::Buf(&key),
+                    Arg::Buf(&inv),
+                ],
+            )
+        }?;
+        let records = OrderedRecords {
+            slot: read_u32s(&slot, total)?,
+            copy: read_u32s(&copy, total)?,
+            outcome: read_u32s(&outcome, total)?,
+            code: read_u32s(&code, total)?,
+            site: site.download_prefix(total).map_err(drv_err)?,
+            cursor: cursor.download_prefix(total * cw).map_err(drv_err)?,
+            words: words.download_prefix(total * w).map_err(drv_err)?,
+            key: key.download_prefix(total).map_err(drv_err)?,
+            inv: read_u32s(&inv, total)?,
+        };
+        records
+            .builds(w, cw)
+            .map_err(|e| SearchError::Stopped(e.to_string()))
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> R<(Vec<u64>, Vec<u32>)> {
@@ -215,6 +284,7 @@ impl Tracer {
             dev,
             count: f("ws_tr_count")?,
             emit: f("ws_tr_emit")?,
+            ordered: f("ws_tr_ordered")?,
             eval: f("ws_tr_eval")?,
         };
         Ok(Self {

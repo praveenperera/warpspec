@@ -364,18 +364,29 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
         m.meta.pruned_property, m.meta.pruned_truncated
     )
     .unwrap();
+    // the outcome of a kept build in the ordered walk's events, the one the counterexample
+    // kernels fingerprint and check
+    writeln!(
+        out,
+        "{k} {u32_} TRACED_KEPT = {}u;",
+        warpspec_abi::TracedBuild::Kept.as_wire()
+    )
+    .unwrap();
     writeln!(
         out,
         "template <typename S> {f} {u32_} successors({t}const State& s, {t}S& sink) {{ return m_successors(s, sink); }}"
     )
     .unwrap();
-    // the counterexample kernels' walk, which their functors' trace_* methods take events of
-    if m.func(TraceWalk::Full.name()).is_some() {
-        writeln!(
-            out,
-            "template <typename S> {f} {u32_} traced_successors({t}const State& s, {t}S& sink) {{ return m_traced_successors(s, sink); }}"
-        )
-        .unwrap();
+    // the counterexample kernels' walks, which their functors' trace_* methods take events of
+    for walk in [TraceWalk::Full, TraceWalk::Ordered] {
+        if m.func(walk.name()).is_some() {
+            let name = walk.name();
+            writeln!(
+                out,
+                "template <typename S> {f} {u32_} {name}({t}const State& s, {t}S& sink) {{ return m_{name}(s, sink); }}"
+            )
+            .unwrap();
+        }
     }
     writeln!(
         out,

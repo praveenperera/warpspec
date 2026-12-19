@@ -23,6 +23,7 @@ fn packed_walk_emits_search_and_simulation_kernels() {
         "ws_tr_eval",
         "ws_tr_count",
         "ws_tr_emit",
+        "ws_tr_ordered",
     ] {
         assert!(search.contains(&format!(".entry {entry}(")), "{entry}");
     }

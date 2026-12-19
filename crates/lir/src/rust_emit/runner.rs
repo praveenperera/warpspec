@@ -761,6 +761,9 @@ impl<F: FnMut(u32, &State)> super::TraceSink for WsKept<'_, F> {
     fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
         false
     }
+    fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
+        false
+    }
 }
 
 /// Every successor of `s` that Next builds and the CONSTRAINT keeps, each with the slot that
@@ -784,6 +787,9 @@ impl<F: FnMut(u32, u32, &[u64])> super::TraceSink for WsPruned<'_, F> {
 
     fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool {
         (self.0)(slot, code, ws_named(cursor));
+        false
+    }
+    fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
         false
     }
 }
@@ -824,6 +830,10 @@ impl<F: FnMut(u32, u32, u64, &[u64])> super::TraceSink for WsOverflows<'_, F> {
         if self.cuts && code == @PRUNED_TRUNCATED@ {
             (self.f)(slot, @FAULT_OVERFLOW@, @TRUNCATED_SITE@, ws_named(cursor));
         }
+        false
+    }
+
+    fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
         false
     }
 }

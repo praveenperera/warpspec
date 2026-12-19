@@ -95,7 +95,7 @@ fn runnable_artifact_requires_cuda_dialect_and_compiles_directly() {
     .into_runnable();
     let model = Model::from_runnable(&cuda_runnable).expect("CUDA runnable artifact");
     assert_eq!(model.meta().name, "width1");
-    assert_eq!(model.cu(), cuda_runnable.code());
+    assert_eq!(model.try_cu().unwrap(), cuda_runnable.code());
     assert!(compile_direct(&model, "sm_89", None).is_ok());
     assert!(compile_direct_program(&model, Program::Simulate, "sm_89", None).is_ok());
 

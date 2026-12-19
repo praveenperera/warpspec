@@ -1,6 +1,8 @@
 //! Cranelift's `traced_successors` and `first_failure` against the generated Rust model's
 //! `trace::successors` and `trace::overflows` on every reachable state: the same slots and
-//! successors, in the same order, and the same first failing build, its fault and its site
+//! successors, in the same order, and the same first failing build, its fault and its site.
+//! Cranelift's ordered walk against the LIR interpreter's: the same builds, outcomes,
+//! cursors and successors, in the same order
 
 #[path = "support/ir.rs"]
 pub mod ir;
@@ -9,8 +11,13 @@ pub mod ir;
 pub mod source;
 
 use std::collections::{HashSet, VecDeque};
+use std::ops::ControlFlow;
 
 use warpspec_cranelift::{FirstFailure, TracedModel};
+use warpspec_lir::interp::{Error as InterpError, Interp, Sink, Value};
+use warpspec_lir::ir::Int;
+use warpspec_lir::traced::{Event, Outcome, TraceWalk};
+use warpspec_lir::verify::VerifiedModule;
 
 #[rustfmt::skip]
 #[path = "../../../model/gen/ewd998_n3.rs"]
@@ -159,6 +166,12 @@ enum SlotResult {
 }
 
 fn trace_slot(result: SlotResult) -> TracedModel {
+    TracedModel::compile(&slot_module(result)).unwrap()
+}
+
+/// One slot over a one-word state whose build fails with an unknown error, or succeeds with
+/// a count past `MULT_MAX`
+fn slot_module(result: SlotResult) -> VerifiedModule {
     use warpspec_lir::{
         build::StagedVal as V,
         ir::{Int, Pass, Ty},
@@ -184,7 +197,7 @@ fn trace_slot(result: SlotResult) -> TracedModel {
         })
         .unwrap();
     }
-    TracedModel::compile(&warpspec_lir::verify(b.finish().unwrap()).unwrap()).unwrap()
+    warpspec_lir::verify(b.finish().unwrap()).unwrap()
 }
 
 #[test]
@@ -315,5 +328,140 @@ fn saturated_slot_has_a_nonzero_next_fault() {
             site: warpspec_abi::FORK_SITE,
             it: Vec::new(),
         })
+    );
+}
+
+/// One build the ordered walk reports: slot, copies, outcome, cursor and successor
+type Built = (u32, u32, Outcome, Vec<u64>, Vec<u64>);
+
+/// The builds the ordered walk hands the interpreter's sink, in order
+#[derive(Default)]
+struct Builds(Vec<Built>);
+
+impl Sink for Builds {
+    fn generated(&mut self) {}
+    fn overflow(&mut self) {}
+    fn emit(&mut self, _: Value) {}
+    fn pruned(&mut self, _: u32) {}
+
+    fn trace(&mut self, ev: Event<'_>) -> Result<bool, InterpError> {
+        let Event::Build {
+            slot,
+            copies,
+            outcome,
+            cursor,
+            state,
+        } = ev
+        else {
+            panic!("{ev:?}: an event the ordered walk does not report");
+        };
+        self.0
+            .push((slot, copies, outcome, cursor.to_vec(), state.to_vec()));
+        Ok(false)
+    }
+}
+
+/// How many builds of each outcome a comparison met
+#[derive(Debug, Default)]
+struct Outcomes {
+    kept: usize,
+    passing_pruned: usize,
+    failing_pruned: usize,
+    failed: usize,
+    fork: usize,
+    cursors: usize,
+}
+
+/// Walks the states `m` reaches from `init` (up to `limit`), comparing the ordered walk's
+/// every build, and what it returns, under Cranelift and the LIR interpreter
+fn compare_ordered(
+    name: &str,
+    m: &VerifiedModule,
+    init: Vec<Vec<u64>>,
+    limit: usize,
+    seen: &mut Outcomes,
+) -> usize {
+    let traced = TracedModel::compile(m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let it = Interp::new(m).expect("the module's constants evaluate");
+    let mut visited: HashSet<Vec<u64>> = init.iter().cloned().collect();
+    let mut queue: VecDeque<Vec<u64>> = init.into_iter().collect();
+    let mut compared = 0;
+    while let Some(s) = queue.pop_front() {
+        let mut want = Builds::default();
+        let arg = Value::Array(
+            s.iter()
+                .map(|&w| Value::Int(Int::U64, i128::from(w)))
+                .collect(),
+        );
+        let n = it
+            .call(TraceWalk::Ordered.name(), &mut [arg], Some(&mut want))
+            .unwrap_or_else(|e| panic!("{name}: state {s:x?}: {e}"))
+            .bits()
+            .expect("a count") as u32;
+        let mut got = Vec::<Built>::new();
+        let m = traced.walk(TraceWalk::Ordered, &s, &mut |ev| {
+            let Event::Build {
+                slot,
+                copies,
+                outcome,
+                cursor,
+                state,
+            } = ev
+            else {
+                panic!("{name}: {ev:?}: an event the ordered walk does not report");
+            };
+            got.push((slot, copies, outcome, cursor.to_vec(), state.to_vec()));
+            ControlFlow::Continue(())
+        });
+        assert_eq!(got, want.0, "{name}: state {s:x?}");
+        assert_eq!(m, n, "{name}: state {s:x?}");
+        compared += 1;
+        for (_, _, outcome, cursor, t) in want.0 {
+            seen.cursors += usize::from(cursor.iter().any(|&w| w != 0));
+            match outcome {
+                Outcome::Kept => {
+                    seen.kept += 1;
+                    if visited.len() < limit && visited.insert(t.clone()) {
+                        queue.push_back(t);
+                    }
+                }
+                Outcome::Pruned { code: 0 } => seen.passing_pruned += 1,
+                Outcome::Pruned { .. } => seen.failing_pruned += 1,
+                Outcome::Failed { .. } => seen.failed += 1,
+                Outcome::Fork => seen.fork += 1,
+            }
+        }
+    }
+    compared
+}
+
+/// The ordered walk Cranelift compiles reports the interpreter's builds, in its order, on
+/// every reachable state: kept successors and their copies, pruned ones passing and failing
+/// their checks, a raising build, a fork past `MULT_MAX`, and family cursors
+#[test]
+fn ordered_walk_matches_the_interpreter() {
+    let mut seen = Outcomes::default();
+    let mut states = 0;
+    for name in ["ordered_trace", "trace_constraint_fault"] {
+        let m = source::module(name);
+        let words = m.meta.words as usize;
+        let init = m.meta.init.chunks(words).map(<[u64]>::to_vec).collect();
+        states += compare_ordered(name, &m, init, 1000, &mut seen);
+    }
+    for (name, result) in [
+        ("unknown", SlotResult::Unknown),
+        ("saturated", SlotResult::Saturated),
+    ] {
+        states += compare_ordered(name, &slot_module(result), vec![vec![0]], 1, &mut seen);
+    }
+    assert!(states >= 10, "{states} states, {seen:?}");
+    assert!(
+        seen.kept > 0
+            && seen.passing_pruned > 0
+            && seen.failing_pruned > 0
+            && seen.failed > 0
+            && seen.fork > 0
+            && seen.cursors > 0,
+        "{seen:?}"
     );
 }

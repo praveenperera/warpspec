@@ -106,6 +106,10 @@ impl TraceDevice for Device {
         msg
     }
 
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
     fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
         Ok(self.stream.clone())
     }
@@ -162,6 +166,8 @@ impl TraceDevice for Device {
         &mut self,
         states: &Vec<u64>,
         o: &OrderedOffsets,
+        _: usize,
+        _: usize,
     ) -> Result<Vec<Build>, String> {
         Ok(states
             .iter()
@@ -219,6 +225,7 @@ fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
         pruned: Pruned::None,
         init_at: Vec::new(),
         tlc_action_ids: vec![0, 1, 2],
+        cursor_words: 1,
         symmetry: false,
         view: false,
         view_init_error: false,
@@ -238,7 +245,6 @@ fn with_pruned_init(
         init: codes,
         property: warpspec_abi::PRUNED_PROPERTY,
         truncated: warpspec_abi::PRUNED_TRUNCATED,
-        cursor_words: 1,
     });
     m.init_at = init_at;
     m.init_generated = generated;
@@ -385,12 +391,14 @@ fn new(s: u64) -> Checked {
     }
 }
 
-fn at(slot: u32, copy: u32, s: u64, admission: Admission) -> Emission {
+/// The `n`th emission of TLC action `action` from its parent, in the coordinates the
+/// interpreter replays a claim by, whatever slot, cursor or copy built it
+fn at(action: u32, n: u64, s: u64, admission: Admission) -> Emission {
     Emission {
         occurrence: Occurrence {
-            slot,
-            cursor: Vec::new(),
-            copy,
+            slot: action,
+            cursor: if n == 0 { Vec::new() } else { vec![n] },
+            copy: 0,
         },
         candidate: Checked {
             state: vec![s],
@@ -971,6 +979,66 @@ fn incomplete_or_corrupted_metadata_is_refused() {
             ..
         })
     ));
+}
+
+/// A model of another name, one with a liveness pass the request did not ask about, and one
+/// mapping no slot to a TLC action are refused at admission, on every backend alike, so no
+/// runner reaches a kernel with them
+#[test]
+fn every_backend_refuses_another_model_a_liveness_pass_and_no_slots() {
+    use warpspec_lir::meta::{LiveMeta, Liveness};
+    let backends = [
+        Backend::Metal,
+        Backend::Cuda(CudaCompiler::Nvrtc),
+        Backend::Cuda(CudaCompiler::DirectPtx),
+    ];
+    let admit_on = |backend, m: &ModelMeta| {
+        DeviceRequest::new(
+            backend,
+            claim_request(m.check_deadlock),
+            m,
+            ConstraintNames::default(),
+            NonZeroU64::new(10).unwrap(),
+        )
+        .map(|_| ())
+    };
+    let mut other = meta(vec![0], true);
+    other.name = "other".into();
+    let mut live = meta(vec![0], true);
+    live.liveness = Some(Liveness::Lowered(LiveMeta {
+        state_atoms: 0,
+        step_atoms: 0,
+        atom_names: Vec::new(),
+        fair: Vec::new(),
+        init: Vec::new(),
+        action: Vec::new(),
+        checks: Vec::new(),
+        solutions: Vec::new(),
+        tableau_atoms: Vec::new(),
+        safety_sinks: Vec::new(),
+    }));
+    let mut unmapped = meta(vec![0], true);
+    unmapped.tlc_action_ids.clear();
+    for backend in backends {
+        assert!(admit_on(backend, &meta(vec![0], true)).is_ok());
+        let refused = |m| match admit_on(backend, m) {
+            Err(stop) => stop,
+            Ok(()) => panic!("{backend:?} admitted {}", m.name),
+        };
+        assert!(
+            matches!(refused(&other), DeviceStop::Request(Mismatch::Model)),
+            "{backend:?}"
+        );
+        // the request asks for no temporal verdict, but the model checks one
+        assert!(
+            matches!(refused(&live), DeviceStop::Request(Mismatch::Liveness)),
+            "{backend:?}"
+        );
+        assert!(
+            matches!(refused(&unmapped), DeviceStop::Metadata(Metadata::NoSlots)),
+            "{backend:?}"
+        );
+    }
 }
 
 /// A tracer that can only show a path settles neither a failure nor a pass

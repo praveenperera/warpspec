@@ -100,7 +100,7 @@ fn nvrtc_compiles_the_simulation_program() {
     let arch = target(&nvrtc).replace("sm_", "compute_");
     let out = nvrtc
         .compile(
-            &model.program_source(Program::Simulate),
+            &model.program_source(Program::Simulate).unwrap(),
             "diehard.cu",
             &options(&arch),
         )

@@ -18,6 +18,7 @@ use crate::stop::{
     CapacityKind, CheckerCauseKind, GenHintKind, RaisedOn, StopKind, StopReason,
     TemporalFailureKind,
 };
+use crate::trace_recovery::TracedBuild;
 use crate::{ABI_VERSION, ENTRY_SYMBOL, MAX_WORDS, MIN_ABI_VERSION, WIDTHS};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -99,6 +100,16 @@ const fn hash_violations(mut h: ConstHasher) -> ConstHasher {
     h
 }
 
+// every outcome the ordered trace walk writes, so a new or renumbered one moves the hash
+const fn hash_traced_builds(mut h: ConstHasher) -> ConstHasher {
+    let mut i = 0;
+    while i < TracedBuild::ALL.len() {
+        h = h.write_u32(TracedBuild::ALL[i].as_wire());
+        i += 1;
+    }
+    h.write_u64(TracedBuild::ALL.len() as u64)
+}
+
 const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
     let mut i = 0;
     while i < widths.len() {
@@ -112,7 +123,7 @@ const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
 /// version in `warpspec-abi`. Any change to any wire constant or tag automatically moves this
 /// hash.
 pub const ABI_SCHEMA_HASH: u64 = hash_widths(
-    hash_violations(ConstHasher::new())
+    hash_traced_builds(hash_violations(ConstHasher::new()))
         .write_bytes(b"warpspec-abi")
         .write_bytes(b"runner-wire-2")
         .write_u32(ABI_VERSION)

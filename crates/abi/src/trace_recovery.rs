@@ -106,6 +106,44 @@ impl TraceSlots {
     pub const PACKING: (u32, u32) = (crate::OUTCOME_MASK, crate::COUNT_SHIFT);
 }
 
+/// What the ordered trace walk reports one enabled build as, the `outcome` operand of its
+/// `trace_build` event and of every device record made from it. The walk decides it from the
+/// packed `build` result once, so no device decodes that result itself
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TracedBuild {
+    /// A successor the CONSTRAINT and ACTION_CONSTRAINT keep
+    Kept = 0,
+    /// A successor they prune, with the code of the check TLC still makes on it, 0 when it
+    /// passes
+    Pruned = 1,
+    /// A failed check, with its `FAULT_*` code and the overflow site it left
+    Failed = 2,
+    /// A count past `MULT_MAX`, one copy at [`TraceSlots::FORK_SITE`]
+    Fork = 3,
+}
+
+impl TracedBuild {
+    /// Every outcome, by wire value
+    pub const ALL: [Self; 4] = [Self::Kept, Self::Pruned, Self::Failed, Self::Fork];
+
+    /// The value the walk passes and devices store
+    pub const fn as_wire(self) -> u32 {
+        self as u32
+    }
+
+    /// The outcome a stored value names, None for a value no walk writes
+    pub const fn from_wire(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Kept),
+            1 => Some(Self::Pruned),
+            2 => Some(Self::Failed),
+            3 => Some(Self::Fork),
+            _ => None,
+        }
+    }
+}
+
 /// How the fingerprint set of a warpspec search stores the states it has seen. It is part of
 /// the context so every storage meets the same plan: nothing TLC's recovery takes depends on
 /// it, and how the engine comes by the trace's states is [`StateSource`]

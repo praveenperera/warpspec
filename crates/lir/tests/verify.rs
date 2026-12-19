@@ -22,13 +22,14 @@ fn verification_writes_the_trace_walks_and_takes_them_out_again() {
     let m = module("pruned_family");
     let shape = m.shape().expect("a model with slot functions");
     assert!(shape.family && shape.pruned, "{shape:?}");
-    // the metadata's pruned cursor is the verified shape's, as the walks report it
-    match ModelMeta::new("pruned_family", &m, None).pruned {
-        Pruned::Checked(codes) => {
-            assert_eq!(codes.cursor_words as u64, shape.famw);
-        }
-        other => panic!("{other:?}"),
-    }
+    // the metadata's cursor is the verified shape's, as the walks report it
+    let meta = ModelMeta::new("pruned_family", &m, None);
+    assert!(
+        matches!(meta.pruned, Pruned::Checked(_)),
+        "{:?}",
+        meta.pruned
+    );
+    assert_eq!(meta.cursor_words as u64, shape.famw);
     for walk in TraceWalk::ALL {
         let f = m.func(walk.name()).expect("the walk");
         assert!(f.sink);

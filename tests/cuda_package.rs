@@ -1,22 +1,37 @@
 //! A compiled CUDA verdict is bound to the startup that requested it
+//!
+//! Direct PTX binds the verified module and the host tables sealed from it, NVRTC the CUDA C++
+//! artifact lowered from it, and the runner refuses any other model, compiler or options before
+//! a kernel compiles; those refusals run on every host. The searches run on an NVIDIA GPU
+//! only, so they are ignored by default and run through the GPU queue with `--ignored`: each
+//! compiler settles TLC's verdict, counts and counterexample, which the reference machine
+//! verifies
 
 #[path = "../src/device.rs"]
 pub mod device;
 #[path = "support/pipeline.rs"]
 mod pipeline;
 
-use device::{Backend, CudaCompiler, DeviceRequest, DeviceStop, Evidence, cuda};
+use device::{
+    Backend, ConstraintNames, CudaCompiler, DeviceRequest, DeviceStop, Mismatch, Runner, cuda,
+};
 use std::{fs, num::NonZeroU64};
-use warpspec_abi::wire::claim::{Request, Search};
+use warpspec_abi::wire::NonEmpty;
+use warpspec_abi::wire::claim::{BfsExit, Request, Search, SearchExit};
 use warpspec_cuda::{CacheDir, Model, compile_direct, search::Options};
 use warpspec_gen::pipeline::{
-    self as compiler, CompileRequest, CompileTarget, EffectGrant, ProbePlatform,
+    self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
 };
 use warpspec_interp::{
-    CompiledRegisters, CompiledSeenStates, Limits, RunConfig, StartupOutcome, Verdict, startup,
+    CompiledRegisters, CompiledSeenStates, FinalReport, Limits, RunConfig, StartupOutcome, Verdict,
+    startup,
 };
+use warpspec_lir::{Dialect, RunnableGpu};
 
 const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
+
+/// A three-state ring: TLC passes it with 4 generated, 3 distinct states, depth 3, and fails
+/// `Safe` at `x = 2`, kept or pruned by `Keep` or `Step`
 const RING: &str = "---- MODULE Ring ----
 EXTENDS Naturals
 VARIABLE x
@@ -48,15 +63,71 @@ fn options(model: &Model) -> Options {
     }
 }
 
-fn request(model: &Model, compiler: CudaCompiler, claim: Request) -> DeviceRequest<'_> {
-    DeviceRequest::new(
-        Backend::Cuda(compiler),
-        claim,
-        model.meta(),
-        Default::default(),
-        NonZeroU64::new(100).unwrap(),
-    )
-    .unwrap()
+fn names(names: &[&str]) -> Vec<NonEmpty> {
+    names
+        .iter()
+        .map(|n| NonEmpty::try_from((*n).to_owned()).unwrap())
+        .collect()
+}
+
+fn trace_limit() -> NonZeroU64 {
+    NonZeroU64::new(100).unwrap()
+}
+
+/// The artifact one compiler runs, sealed from a package compiled for a GPU verdict
+struct Sealed {
+    model: Model,
+    /// The lowered CUDA C++ NVRTC compiles, None for direct PTX
+    runnable: Option<RunnableGpu>,
+}
+
+impl Sealed {
+    fn new(package: &CompiledPackage, name: &str, compiler: CudaCompiler) -> Self {
+        match compiler {
+            CudaCompiler::DirectPtx => Self {
+                model: cuda::model(package, name).unwrap(),
+                runnable: None,
+            },
+            CudaCompiler::Nvrtc => {
+                let runnable = package.runnable_gpu(name, Dialect::Cuda).unwrap();
+                Self {
+                    model: Model::from_runnable(&runnable).unwrap(),
+                    runnable: Some(runnable),
+                }
+            }
+        }
+    }
+
+    /// `claim` admitted for this artifact, as startup would admit it
+    fn request(&self, claim: Request, constraints: ConstraintNames) -> DeviceRequest<'_> {
+        match &self.runnable {
+            None => DeviceRequest::for_module(
+                claim,
+                cuda::sealed(&self.model).unwrap(),
+                constraints,
+                trace_limit(),
+            ),
+            Some(gpu) => DeviceRequest::for_runnable(claim, gpu, constraints, trace_limit()),
+        }
+        .unwrap()
+    }
+}
+
+fn claim(model: &Model) -> Request {
+    Request {
+        model: model.meta().name.clone().try_into().unwrap(),
+        words: NonZeroU64::MIN,
+        deadlock: model.meta().check_deadlock,
+        liveness: false,
+        search: Search::Bfs,
+    }
+}
+
+fn refused(exit: Result<device::DeviceExit, DeviceStop>) -> Mismatch {
+    match exit {
+        Err(DeviceStop::Request(m)) => m,
+        other => panic!("expected a refused request, got {other:?}"),
+    }
 }
 
 #[test]
@@ -69,7 +140,7 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         let package = fixture.compile(target, Default::default()).unwrap();
         assert!(matches!(
             cuda::model(&package, "Ring"),
-            Err(DeviceStop::Evidence(Evidence::Ordered(_)))
+            Err(DeviceStop::Request(Mismatch::Package))
         ));
     }
     let package = fixture.compile(GPU, Default::default()).unwrap();
@@ -98,48 +169,119 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         compile_direct(&other, "sm_89", Some(&cache)).unwrap().key()
     );
     for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let claim = Request {
-            model: "Ring".to_string().try_into().unwrap(),
-            words: NonZeroU64::MIN,
-            deadlock: model.meta().check_deadlock,
-            liveness: false,
-            search: Search::Bfs,
-        };
-        let admitted = request(&model, compiler, claim);
-
-        assert!(matches!(
-            cuda::run(&admitted, &mixed, &options(&model), Some(&cache)),
-            Err(DeviceStop::Evidence(Evidence::Ordered(_)))
-        ));
+        let sealed = Sealed::new(&package, "Ring", compiler);
+        let admitted = sealed.request(claim(&model), Default::default());
+        assert_eq!(admitted.backend(), Backend::Cuda(compiler));
+        // other kernels, and the same module under another name, are another model
+        for handed in [&mixed, &other] {
+            assert_eq!(
+                refused(cuda::run(&admitted, handed, &options(handed), Some(&cache))),
+                Mismatch::Model,
+                "{compiler:?}"
+            );
+        }
         let mut opts = options(&model);
         opts.deadlock = !opts.deadlock;
-        assert!(matches!(
-            cuda::run(&admitted, &model, &opts, Some(&cache)),
-            Err(DeviceStop::Request(device::Mismatch::Deadlock { .. }))
-        ));
+        assert_eq!(
+            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
+            Mismatch::Deadlock {
+                request: model.meta().check_deadlock,
+                model: !model.meta().check_deadlock,
+            }
+        );
+        let mut opts = options(&model);
+        opts.compact = Some(1024);
+        assert_eq!(
+            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
+            Mismatch::Storage
+        );
     }
+    // an MSL artifact admits a Metal request, which the CUDA runner refuses
+    let msl = package.runnable_gpu("Ring", Dialect::Msl).unwrap();
+    let metal = DeviceRequest::for_runnable(claim(&model), &msl, Default::default(), trace_limit())
+        .unwrap();
+    assert_eq!(metal.backend(), Backend::Metal);
+    assert_eq!(
+        refused(cuda::run(&metal, &model, &options(&model), Some(&cache))),
+        Mismatch::Backend {
+            request: Backend::Metal,
+            runner: Runner::Cuda,
+        }
+    );
+}
+
+/// What TLC gives for the ring under `extra`: its verdict, its counts and the `x` values of
+/// its counterexample
+struct Tlc {
+    extra: &'static str,
+    state: &'static [&'static str],
+    action: &'static [&'static str],
+    verdict: Verdict,
+    counts: (u64, u64, u64),
+    trace: &'static [&'static str],
+}
+
+/// Confirmed with TLC: a pass, and `Safe` failing at the kept `x = 2` and at `x = 2` pruned by
+/// a `CONSTRAINT` or an `ACTION_CONSTRAINT`, each exit 12 with the trace `x = 0, 1, 2`
+fn tlc() -> [Tlc; 4] {
+    let safe = || Verdict::Violated {
+        invariant: "Safe".into(),
+    };
+    let trace: &[&str] = &["x = 0", "x = 1", "x = 2"];
+    [
+        Tlc {
+            extra: "",
+            state: &[],
+            action: &[],
+            verdict: Verdict::Passed,
+            counts: (4, 3, 3),
+            trace: &[],
+        },
+        Tlc {
+            extra: "INVARIANT Safe",
+            state: &[],
+            action: &[],
+            verdict: safe(),
+            counts: (3, 3, 3),
+            trace,
+        },
+        Tlc {
+            extra: "INVARIANT Safe\nCONSTRAINT Keep",
+            state: &["Keep"],
+            action: &[],
+            verdict: safe(),
+            counts: (3, 2, 2),
+            trace,
+        },
+        Tlc {
+            extra: "INVARIANT Safe\nACTION_CONSTRAINT Step",
+            state: &[],
+            action: &["Step"],
+            verdict: safe(),
+            counts: (3, 2, 2),
+            trace,
+        },
+    ]
+}
+
+fn trace_states(report: &FinalReport) -> Vec<&str> {
+    report.report.trace.as_ref().map_or_else(Vec::new, |t| {
+        t.text.lines().filter(|l| l.starts_with("x = ")).collect()
+    })
 }
 
 #[test]
-fn both_cuda_compilers_settle_only_complete_evidence() {
-    if std::env::var_os("HOMEBASED_JOB_DIR").is_none() {
-        eprintln!("CUDA requires a GPU queue job");
-        return;
-    }
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+fn both_cuda_compilers_settle_tlc_verdicts_and_traces() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Ring.tla");
     let cfg = spec.with_extension("cfg");
     fs::write(&spec, RING).unwrap();
     let cache = CacheDir::root(dir.path());
     for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        for extra in [
-            "",
-            "INVARIANT Safe",
-            "INVARIANT Safe\nCONSTRAINT Keep",
-            "INVARIANT Safe\nACTION_CONSTRAINT Step",
-        ] {
-            fs::write(&cfg, format!("{CFG}{extra}\n")).unwrap();
-            startup(
+        for case in tlc() {
+            fs::write(&cfg, format!("{CFG}{}\n", case.extra)).unwrap();
+            let report = startup(
                 &spec,
                 &cfg,
                 RunConfig::recorded(Default::default(), Limits::default()),
@@ -152,17 +294,29 @@ fn both_cuda_compilers_settle_only_complete_evidence() {
                     let package = compiler::compile(&input, Default::default()).unwrap();
                     let bound = ready.bind_input(&input).unwrap();
                     let claim = ready.claim_request(&bound)?;
-                    let model = cuda::model(&package, claim.model.as_str()).unwrap();
-                    let admitted = request(&model, compiler, claim);
-                    let result = cuda::run(&admitted, &model, &options(&model), Some(&cache));
-                    if !extra.is_empty() {
-                        assert!(
-                            matches!(result, Err(DeviceStop::Evidence(Evidence::Trace(_)))),
-                            "{compiler:?} {extra}: {result:?}"
-                        );
-                        return Ok(());
-                    }
-                    let exit = result.unwrap_or_else(|e| panic!("{compiler:?}: {e}"));
+                    let sealed = Sealed::new(&package, claim.model.as_str(), compiler);
+                    let constraints = ConstraintNames {
+                        state: names(case.state),
+                        action: names(case.action),
+                    };
+                    let admitted = sealed.request(claim, constraints);
+                    let exit = cuda::run(
+                        &admitted,
+                        &sealed.model,
+                        &options(&sealed.model),
+                        Some(&cache),
+                    )
+                    .unwrap_or_else(|e| panic!("{compiler:?} {}: {e}", case.extra));
+                    let failed = matches!(
+                        exit.claim().outcome(),
+                        SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+                    );
+                    assert_eq!(
+                        failed,
+                        !case.trace.is_empty(),
+                        "{compiler:?} {}",
+                        case.extra
+                    );
                     let bound_exit = ready.bind_claim(
                         &bound,
                         exit.into_claim(),
@@ -170,20 +324,15 @@ fn both_cuda_compilers_settle_only_complete_evidence() {
                         CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
                     )?;
                     let (searched, verified) = ready.accept_claim(bound_exit)?;
-                    let report = searched.finish(verified)?.report;
-                    assert_eq!(report.verdict, Verdict::Passed);
-                    assert_eq!(
-                        (
-                            report.stats.generated,
-                            report.stats.distinct,
-                            report.stats.depth
-                        ),
-                        (4, 3, 3)
-                    );
-                    Ok(())
+                    searched.finish(verified)
                 },
             )
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{compiler:?} {}: {e:?}", case.extra));
+            let label = format!("{compiler:?} {}", case.extra);
+            assert_eq!(report.report.verdict, case.verdict, "{label}");
+            let s = &report.report.stats;
+            assert_eq!((s.generated, s.distinct, s.depth), case.counts, "{label}");
+            assert_eq!(trace_states(&report), case.trace, "{label}");
         }
     }
 }

@@ -18,8 +18,16 @@
 //! - [`TraceEvent::Pruned`] for a successor the CONSTRAINT or ACTION_CONSTRAINT pruned that
 //!   fails a check TLC still makes on it, in a model lowered with those checks
 //!
+//! The ordered walk ([`TraceWalk::Ordered`]) instead reports every enabled build once, as a
+//! [`TraceEvent::Build`] carrying the cursor before the build, the successor's words and the
+//! [`TracedBuild`] outcome the walk decides from the packed result: a pruned successor with
+//! the code of its checks (0 when they pass, and always 0 in a model without them), a failed
+//! check with its `fault` code and site, or a count past `MULT_MAX`. It is the one source of
+//! the ordered build records every GPU trace device writes
+//!
 //! A sink event is a bool: true stops the walk, which returns at once
 
+use warpspec_abi::TracedBuild;
 use warpspec_abi::trace_recovery::TraceSlots;
 
 use crate::ir::{
@@ -47,17 +55,21 @@ pub enum TraceWalk {
     /// Kept successors and overflows only: `pruned` never runs, so a walk that needs no
     /// pruned successor evaluates nothing `successors`' slots would not
     Builds,
+    /// Every enabled build in order, one [`TraceEvent::Build`] each, for the ordered trace:
+    /// `pruned` runs on each pruned successor and `fault` on each failed check
+    Ordered,
 }
 
 impl TraceWalk {
     /// Every walk, in the order [`walks`] gives them
-    pub const ALL: [TraceWalk; 2] = [TraceWalk::Full, TraceWalk::Builds];
+    pub const ALL: [TraceWalk; 3] = [TraceWalk::Full, TraceWalk::Builds, TraceWalk::Ordered];
 
     /// The walk's function name, which no model function may take
     pub const fn name(self) -> &'static str {
         match self {
             TraceWalk::Full => "traced_successors",
             TraceWalk::Builds => "traced_builds",
+            TraceWalk::Ordered => "traced_ordered",
         }
     }
 
@@ -91,6 +103,54 @@ pub enum Event<'a> {
         code: u32,
         cursor: &'a [u64],
     },
+    /// An enabled build of slot `slot` from the cursor `cursor`, as the ordered walk reports
+    /// it: `copies` copies TLC counts of what `outcome` says it is
+    Build {
+        slot: u32,
+        copies: u32,
+        outcome: Outcome,
+        cursor: &'a [u64],
+        state: &'a [u64],
+    },
+}
+
+/// What the ordered walk found one build to be, with the operands its outcome reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Kept by the CONSTRAINT and ACTION_CONSTRAINT
+    Kept,
+    /// Pruned, its checks failing with `code`, 0 when they pass
+    Pruned { code: u32 },
+    /// A failed check with its `FAULT_*` code, at the overflow site it left
+    Failed { fault: u32, site: u64 },
+    /// A count past `MULT_MAX`, at `FORK_SITE`
+    Fork,
+}
+
+impl Outcome {
+    /// The outcome of a `trace_build` event's `outcome`, `code` and `site` operands, None for
+    /// an outcome no walk writes or operands its outcome contradicts
+    pub fn of_event(outcome: u32, code: u32, site: u64) -> Option<Self> {
+        Some(match TracedBuild::from_wire(outcome)? {
+            TracedBuild::Kept if code == 0 && site == warpspec_abi::NO_SITE => Self::Kept,
+            TracedBuild::Pruned if site == warpspec_abi::NO_SITE => Self::Pruned { code },
+            TracedBuild::Failed => Self::Failed { fault: code, site },
+            TracedBuild::Fork if code == 0 && site == TraceSlots::FORK_SITE => Self::Fork,
+            TracedBuild::Kept | TracedBuild::Pruned | TracedBuild::Fork => return None,
+        })
+    }
+
+    /// The `outcome`, `code` and `site` operands of the event this outcome reads from, the
+    /// inverse of [`Self::of_event`]
+    pub fn operands(self) -> (u32, u32, u64) {
+        let none = warpspec_abi::NO_SITE;
+        match self {
+            Self::Kept => (TracedBuild::Kept.as_wire(), 0, none),
+            Self::Pruned { code } => (TracedBuild::Pruned.as_wire(), code, none),
+            Self::Failed { fault, site } => (TracedBuild::Failed.as_wire(), fault, site),
+            Self::Fork => (TracedBuild::Fork.as_wire(), 0, TraceSlots::FORK_SITE),
+        }
+    }
 }
 
 impl Event<'_> {
@@ -99,7 +159,8 @@ impl Event<'_> {
         match *self {
             Event::Kept { slot, .. }
             | Event::Overflow { slot, .. }
-            | Event::Pruned { slot, .. } => slot,
+            | Event::Pruned { slot, .. }
+            | Event::Build { slot, .. } => slot,
         }
     }
 }
@@ -362,6 +423,8 @@ struct L {
     j: Local,
     wide: Local,
     code: Local,
+    o: Local,
+    site: Local,
     m: Local,
     w: Local,
     b: Local,
@@ -498,6 +561,16 @@ impl W<'_> {
                 els: None,
             },
         ];
+        if walk == TraceWalk::Ordered {
+            out.push(Stmt::If {
+                cond: bin(BinOp::Ne, self.get(l.c), u32_(warpspec_abi::DISABLED)),
+                then: Block {
+                    stmts: self.ordered(l),
+                },
+                els: None,
+            });
+            return out;
+        }
         // a kept successor with the copies TLC counts, in one event, so a sink that only
         // counts them never loops over up to MULT_MAX copies
         let kept = TraceEvent::Kept {
@@ -578,6 +651,95 @@ impl W<'_> {
         out
     }
 
+    /// What the ordered walk reports of one enabled build: its outcome, decided here once
+    /// from the packed result, with the code and site that outcome reads, in one event
+    fn ordered(&mut self, l: &L) -> Vec<Stmt> {
+        let (u32t, u64t) = (Ty::Int(Int::U32), Ty::Int(Int::U64));
+        let is = |w: &Self, v: u32| bin(BinOp::Eq, w.get(l.c), u32_(v));
+        let outcome = |b: TracedBuild| u32_(b.as_wire());
+        let fault = self.call(
+            TRACE_FAULT_FN,
+            vec![
+                Arg::Place(place(l.s)),
+                Arg::Value(self.get(l.k)),
+                Arg::Place(place(l.from)),
+            ],
+            u32t.clone(),
+        );
+        let first = e(
+            ExprKind::Index(Box::new(self.get(l.t)), Box::new(u64_(0))),
+            u64t,
+        );
+        // a failed check names its fault and the site it left in the successor's first word
+        let failed = vec![
+            self.assign(l.o, outcome(TracedBuild::Failed)),
+            self.assign(l.code, fault),
+            self.assign(l.site, first),
+        ];
+        // a count past MULT_MAX on a build no check of which failed is one copy at FORK_SITE
+        let fork = vec![
+            self.assign(l.o, outcome(TracedBuild::Fork)),
+            self.assign(l.site, u64_(TraceSlots::FORK_SITE)),
+        ];
+        // a pruned successor's checks run where the model makes them; else it passes them
+        let mut pruned = vec![self.assign(l.o, outcome(TracedBuild::Pruned))];
+        if self.shape.pruned {
+            pruned.push(self.assign(
+                l.code,
+                self.call(
+                    "pruned",
+                    vec![
+                        Arg::Place(place(l.s)),
+                        Arg::Value(self.get(l.k)),
+                        Arg::Place(place(l.from)),
+                    ],
+                    u32t,
+                ),
+            ));
+        }
+        let build = TraceEvent::Build {
+            slot: Box::new(self.get(l.k)),
+            copies: Box::new(self.get(l.j)),
+            outcome: Box::new(self.get(l.o)),
+            code: Box::new(self.get(l.code)),
+            site: Box::new(self.get(l.site)),
+            cursor: Box::new(self.get(l.from)),
+            state: Box::new(self.get(l.t)),
+        };
+        vec![
+            Stmt::Let {
+                local: l.o,
+                init: outcome(TracedBuild::Kept),
+            },
+            Stmt::Let {
+                local: l.code,
+                init: u32_(0),
+            },
+            Stmt::Let {
+                local: l.site,
+                init: u64_(warpspec_abi::NO_SITE),
+            },
+            Stmt::If {
+                cond: is(self, warpspec_abi::OVERFLOW),
+                then: Block { stmts: failed },
+                els: Some(Block {
+                    stmts: vec![Stmt::If {
+                        cond: self.get(l.wide),
+                        then: Block { stmts: fork },
+                        els: Some(Block {
+                            stmts: vec![Stmt::If {
+                                cond: is(self, warpspec_abi::CONSTRAINED),
+                                then: Block { stmts: pruned },
+                                els: None,
+                            }],
+                        }),
+                    }],
+                }),
+            },
+            self.report(l, build),
+        ]
+    }
+
     /// Every build of slot `k`: one, or one per value a family's cursor walks
     fn slot(&mut self, l: &L, walk: TraceWalk) -> Vec<Stmt> {
         let shape = *self.shape;
@@ -655,6 +817,8 @@ fn walk(shape: &SlotShape, walk: TraceWalk) -> Func {
         j: w.local("j", u32t.clone()),
         wide: w.local("wide", Ty::Bool),
         code: w.local("code", u32t.clone()),
+        o: w.local("o", u32t.clone()),
+        site: w.local("site", u64t.clone()),
         m: w.local("m", u64_array(shape.mask_words)),
         w: w.local("w", u64t.clone()),
         b: w.local("b", u64t.clone()),

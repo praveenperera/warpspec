@@ -34,7 +34,7 @@ fn ptxas() -> Option<PathBuf> {
 const ARCHS: [&str; 4] = ["sm_75", "sm_80", "sm_89", "sm_120"];
 
 /// The kernels each module must hold
-const SEARCH: [&str; 3] = ["ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+const SEARCH: [&str; 4] = ["ws_tr_eval", "ws_tr_count", "ws_tr_emit", "ws_tr_ordered"];
 const SIMULATION: [&str; 4] = [
     "ws_sim_start",
     "ws_sim_walk",

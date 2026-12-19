@@ -765,11 +765,14 @@ impl<T> Failure<T> {
     }
 }
 
+/// An emission in the coordinates the interpreter replays a claim by: its TLC action and its
+/// position among that action's emissions from the parent, each copy one emission, never the
+/// physical slot, family cursor or copy a backend's layout gives
 fn occurrence(e: &Edge) -> Occurrence {
     Occurrence {
-        slot: e.slot,
-        cursor: e.cursor.clone(),
-        copy: e.copy,
+        slot: e.action,
+        cursor: e.replay_cursor().to_vec(),
+        copy: 0,
     }
 }
 

@@ -114,7 +114,7 @@ impl fmt::Display for Target {
 
 /// The PTX module of the model `m` for `target`: the search's kernels `ws_seed`,
 /// `ws_expand`, `ws_step`, `ws_rehash`, `ws_fingerprints`, `ws_filter` and `ws_vinsert`, and
-/// the counterexample kernels `ws_tr_eval`, `ws_tr_count` and `ws_tr_emit`, or the blocker that
+/// the counterexample kernels `ws_tr_eval`, `ws_tr_count`, `ws_tr_emit` and `ws_tr_ordered`, or the blocker that
 /// keeps the model off this backend. The module goes through [`warpspec_lir::opt::optimize`]
 /// first, as for Cranelift, since the driver's JIT does less of that folding than NVVM.
 /// Liveness is not checked here, so `m.live` is ignored. A verified model that checks the
