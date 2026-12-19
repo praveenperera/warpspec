@@ -146,12 +146,145 @@ fn runnable_artifact_requires_cuda_dialect() {
     )
     .expect("Metal lower")
     .into_runnable();
-    let blocker = Model::from_runnable(&metal_runnable).expect_err("Metal artifact rejected");
-    assert_eq!(blocker.kind, Kind::UnsupportedConstruct);
-    assert!(
-        blocker.reason.contains("expected CUDA runnable artifact"),
-        "{}",
-        blocker.reason
+    let err = Model::from_runnable(&metal_runnable).expect_err("Metal artifact rejected");
+    assert_eq!(
+        err,
+        warpspec_lir::DialectMismatch {
+            expected: warpspec_lir::Dialect::Cuda,
+            actual: warpspec_lir::Dialect::Msl,
+        }
+    );
+}
+
+fn minimal_lowered_liveness() -> warpspec_lir::ir::Liveness {
+    use warpspec_lir::ir::{Live, Liveness as IrLiveness, Table};
+    let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    let mut atoms = ModuleBuilder::new();
+    for name in ["live_state", "live_step"] {
+        atoms
+            .func(name, Ty::Int(Int::U32), false, |f| {
+                let s = f
+                    .param("s", st.clone(), Pass::Ref)?
+                    .get()
+                    .index(StagedVal::u64(0))?;
+                let holds = if name == "live_state" {
+                    s.eq(StagedVal::u64(0))?
+                } else {
+                    let t = f
+                        .param("t", st.clone(), Pass::Ref)?
+                        .get()
+                        .index(StagedVal::u64(0))?;
+                    t.gt(s)?
+                };
+                let active = f.param("active", Ty::Bool, Pass::Value)?;
+                let out = f.param("out", st.clone(), Pass::RefMut)?;
+                let mut b = f.body();
+                let bit = active.get().and(holds)?.cast(Int::U64)?;
+                b.assign(
+                    out.place().index(StagedVal::u64(0))?,
+                    out.get().index(StagedVal::u64(0))?.bit_or(bit)?,
+                )?;
+                b.ret(StagedVal::u32(0))
+            })
+            .unwrap();
+    }
+    let mut tables = std::collections::BTreeMap::from([(
+        "atom_names".into(),
+        Table::List(vec![
+            Table::Str("initial zero".into()),
+            Table::Str("increase".into()),
+        ]),
+    )]);
+    for name in ["fair", "init", "action", "checks", "solutions"] {
+        tables.insert(name.into(), Table::List(vec![]));
+    }
+    IrLiveness::Lowered(Live {
+        state_atoms: 1,
+        step_atoms: 1,
+        funcs: atoms.finish().unwrap().funcs,
+        tables,
+    })
+}
+
+fn minimal_gpu_module_with(
+    liveness: warpspec_lir::ir::Liveness,
+    pruned_checks: bool,
+    symmetry: bool,
+) -> GpuModule<VerdictReady> {
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0], 1);
+    mb.add_u64_const("W", 1).expect("W");
+    let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        fb.param("s", st.clone(), Pass::Ref)?;
+        fb.body().ret(StagedVal::u32(0))
+    })
+    .expect("successors");
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        fb.param("s", st.clone(), Pass::Ref)?;
+        fb.body().ret(StagedVal::u32(0))
+    })
+    .expect("invariants_hold");
+    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", st.clone(), Pass::Ref)?;
+        fb.body().ret(s.get().index(StagedVal::u64(0))?)
+    })
+    .expect("fingerprint");
+    if pruned_checks {
+        let cursor = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+        mb.func("pruned", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", st.clone(), Pass::Ref)?;
+            let _k = fb.param("k", Ty::Int(Int::U32), Pass::Value)?;
+            let _it = fb.param("it", cursor, Pass::Ref)?;
+            fb.body().ret(StagedVal::u32(0))
+        })
+        .expect("pruned");
+    }
+    mb.set_liveness(liveness);
+    mb.meta_mut().pruned_checks = pruned_checks;
+    mb.meta_mut().pruned_lowered = pruned_checks;
+    mb.meta_mut().symmetry = symmetry;
+    let module = mb.finish().expect("module");
+    let verified = warpspec_lir::verify::verify(module).expect("verified");
+    GpuModule::try_from(verified).expect("gpu module")
+}
+
+#[test]
+fn ptx_emit_live_uses_single_checks_refusal_owner() {
+    let target = warpspec_ptx::Target::parse("sm_89").expect("sm_89");
+
+    let off = minimal_gpu_module_with(warpspec_lir::ir::Liveness::Off, false, false);
+    let err = warpspec_ptx::emit_live(&off, target).expect_err("liveness off refused");
+    assert_eq!(
+        err,
+        ChecksRefusal::MissingLiveness("the model has no lowered liveness pass".into())
+            .into_blocker(warpspec_ptx::BACKEND)
+    );
+
+    let unsupported = minimal_gpu_module_with(
+        warpspec_lir::ir::Liveness::Unsupported("missing atoms".into()),
+        false,
+        false,
+    );
+    let err =
+        warpspec_ptx::emit_live(&unsupported, target).expect_err("unsupported liveness refused");
+    assert_eq!(
+        err,
+        ChecksRefusal::MissingLiveness("missing atoms".into()).into_blocker(warpspec_ptx::BACKEND)
+    );
+
+    let sym = minimal_gpu_module_with(minimal_lowered_liveness(), false, true);
+    let err = warpspec_ptx::emit_live(&sym, target).expect_err("SYMMETRY liveness refused");
+    assert_eq!(
+        err,
+        ChecksRefusal::SymmetryLiveness.into_blocker(warpspec_ptx::BACKEND)
+    );
+
+    let pruned = minimal_gpu_module_with(minimal_lowered_liveness(), true, false);
+    let err = warpspec_ptx::emit_live(&pruned, target).expect_err("pruned liveness refused");
+    assert_eq!(
+        err,
+        ChecksRefusal::PrunedLiveness.into_blocker(warpspec_ptx::BACKEND)
     );
 }
 

@@ -29,9 +29,11 @@ pub use verify::{
     verify, verify_probe,
 };
 
-pub use gpu::{Lowered, RunnableGpu};
+pub use gpu::{DialectMismatch, Lowered, RunnableGpu};
 
-/// Emit a model with all required checks and trace entry points for a verdict
+/// Emit a model with all required checks and trace entry points for a verdict; models whose
+/// required liveness pass is unsupported or incompatible with GPU liveness (under `SYMMETRY`
+/// or with checked pruned states) are refused outright
 pub fn lower_module(
     module: VerifiedModule,
     name: &str,
@@ -40,7 +42,8 @@ pub fn lower_module(
     gpu::lower(GpuModule::try_from(module)?, name, dialect)
 }
 
-/// Emit a non-verdict probe, which may omit checks on pruned states
+/// Emit a non-verdict probe, which may omit checks on pruned states; models whose required
+/// liveness pass is unsupported or paired with `SYMMETRY` are still refused outright
 pub fn lower_module_skipping_pruned_checks(
     module: ProbeModule,
     name: &str,

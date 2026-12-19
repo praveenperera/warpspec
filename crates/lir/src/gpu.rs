@@ -225,6 +225,26 @@ impl<P: Purpose> Lowered<P> {
     }
 }
 
+/// A sealed [`RunnableGpu`] artifact was passed to a backend for a different [`Dialect`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialectMismatch {
+    pub expected: Dialect,
+    pub actual: Dialect,
+}
+
+impl fmt::Display for DialectMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "expected {} runnable artifact, got {}",
+            self.expected.backend(),
+            self.actual.backend()
+        )
+    }
+}
+
+impl std::error::Error for DialectMismatch {}
+
 /// A verdict kernel and its matching host tables, immutable after admission
 #[derive(Debug)]
 pub struct RunnableGpu(Lowered<VerdictReady>);
@@ -236,7 +256,9 @@ impl RunnableGpu {
     }
 
     /// Host tables bound to the kernel: `dropped_checks` is false, `pruned` is never
-    /// `Pruned::Skipped`, and `liveness` is never `Some(Liveness::Unsupported(_))`
+    /// `Pruned::Skipped`, `liveness` is never `Some(Liveness::Unsupported(_))`, a lowered
+    /// liveness pass never accompanies `symmetry`, and a lowered liveness pass never accompanies
+    /// checked pruned states
     pub fn meta(&self) -> &ModelMeta {
         &self.0.meta
     }
@@ -249,6 +271,17 @@ impl RunnableGpu {
     /// The target of the kernel
     pub fn dialect(&self) -> Dialect {
         self.0.dialect
+    }
+
+    /// Ensure this artifact was lowered for `expected`, returning [`DialectMismatch`] otherwise
+    pub fn require_dialect(&self, expected: Dialect) -> Result<(), DialectMismatch> {
+        if self.0.dialect != expected {
+            return Err(DialectMismatch {
+                expected,
+                actual: self.0.dialect,
+            });
+        }
+        Ok(())
     }
 }
 

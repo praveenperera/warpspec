@@ -26,58 +26,71 @@ pub enum ChecksRefusal {
 }
 
 impl ChecksRefusal {
+    /// Human-readable reason for this refusal on `backend`
+    fn reason(&self, backend: &str) -> String {
+        match self {
+            Self::Init(error) => error.to_string(),
+            Self::SkippedPruned => {
+                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec".to_owned()
+            }
+            Self::DroppedChecks => {
+                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it".to_owned()
+            }
+            Self::MissingLiveness(why) if !why.is_empty() => why.clone(),
+            Self::MissingLiveness(_) => {
+                "the model requires a liveness pass that the GPU cannot run".to_owned()
+            }
+            Self::PrunedLiveness => {
+                "the GPU liveness pass does not check the states a CONSTRAINT or ACTION_CONSTRAINT prunes".to_owned()
+            }
+            Self::SymmetryLiveness => format!(
+                "the {backend} liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state"
+            ),
+        }
+    }
+
     /// Convert this refusal into its typed GPU blocker with no wildcard fallback
     pub fn into_blocker(self, backend: &str) -> crate::gpu::Blocker {
+        let reason = self.reason(backend);
         match self {
-            Self::Init(error) => crate::gpu::Blocker::construct(backend, error.to_string()),
+            Self::Init(_) | Self::DroppedChecks => crate::gpu::Blocker::construct(backend, reason),
             Self::SkippedPruned => crate::gpu::Blocker::pruned_checks(backend),
-            Self::DroppedChecks => crate::gpu::Blocker::construct(backend, self.to_string()),
-            Self::MissingLiveness(why) => crate::gpu::Blocker::new(
+            Self::MissingLiveness(_) | Self::SymmetryLiveness => crate::gpu::Blocker::new(
                 crate::gpu::Kind::Liveness,
-                if why.is_empty() {
-                    "the model requires a liveness pass that the GPU cannot run".to_owned()
-                } else {
-                    why
-                },
+                reason,
                 "check liveness on the CPU",
             ),
             Self::PrunedLiveness => crate::gpu::Blocker::pruned_checks_in_liveness(backend),
-            Self::SymmetryLiveness => crate::gpu::Blocker::new(
-                crate::gpu::Kind::Liveness,
-                format!(
-                    "the {backend} liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state"
-                ),
-                "check liveness on the CPU",
-            ),
         }
     }
 }
 
 impl fmt::Display for ChecksRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Init(error) => write!(f, "{error}"),
-            Self::SkippedPruned => f.write_str(
-                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
-            ),
-            Self::MissingLiveness(why) if !why.is_empty() => f.write_str(why),
-            Self::MissingLiveness(_) => {
-                f.write_str("the model requires a liveness pass that the GPU cannot run")
-            }
-            Self::PrunedLiveness => f.write_str(
-                "the GPU liveness pass does not check the states a CONSTRAINT or ACTION_CONSTRAINT prunes",
-            ),
-            Self::SymmetryLiveness => f.write_str(
-                "the GPU liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state",
-            ),
-            Self::DroppedChecks => f.write_str(
-                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
-            ),
-        }
+        f.write_str(&self.reason("GPU"))
     }
 }
 
 impl std::error::Error for ChecksRefusal {}
+
+/// Validates that a verdict-ready GPU module has a lowered liveness pass that can run on GPU
+pub fn check_liveness_module(
+    module: &crate::GpuModule<crate::VerdictReady>,
+) -> Result<(), ChecksRefusal> {
+    match &module.live {
+        crate::ir::Liveness::Off => Err(ChecksRefusal::MissingLiveness(
+            "the model has no lowered liveness pass".into(),
+        )),
+        crate::ir::Liveness::Unsupported(why) => Err(ChecksRefusal::MissingLiveness(why.clone())),
+        crate::ir::Liveness::Lowered(_) if module.meta.symmetry => {
+            Err(ChecksRefusal::SymmetryLiveness)
+        }
+        crate::ir::Liveness::Lowered(_) if module.meta.pruned_checks => {
+            Err(ChecksRefusal::PrunedLiveness)
+        }
+        crate::ir::Liveness::Lowered(_) => Ok(()),
+    }
+}
 
 /// Validates that `meta` kept every check TLC makes and returns any pruned-state check codes.
 /// Every GPU search, compiler agreement check, simulation, tracer, and liveness pass calls

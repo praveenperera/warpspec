@@ -9,3 +9,28 @@ error[E0616]: field `meta` of struct `warpspec_lir::Lowered` is private
   |
 8 |     low.meta = meta;
   |         ^^^^ private field
+
+error[E0616]: field `module` of struct `warpspec_lir::Lowered` is private
+  --> tests/compile_fail/gpu_sealed_fields.rs:12:9
+   |
+12 |     low.module = module;
+   |         ^^^^^^ private field
+
+error[E0616]: field `dialect` of struct `warpspec_lir::Lowered` is private
+  --> tests/compile_fail/gpu_sealed_fields.rs:16:9
+   |
+16 |     low.dialect = dialect;
+   |         ^^^^^^^ private field
+
+error[E0423]: cannot initialize a tuple struct which contains private fields
+  --> tests/compile_fail/gpu_sealed_fields.rs:20:5
+   |
+20 |     RunnableGpu(low)
+   |     ^^^^^^^^^^^
+   |
+   = note: a struct named `RunnableGpu` exists in another namespace
+note: constructor is not visible here due to private fields
+  --> $WORKSPACE/crates/lir/src/gpu.rs
+   |
+   | pub struct RunnableGpu(Lowered<VerdictReady>);
+   |                        ^^^^^^^^^^^^^^^^^^^^^ private field

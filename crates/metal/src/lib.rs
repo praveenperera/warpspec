@@ -67,16 +67,10 @@ pub struct Model {
 
 impl Model {
     /// Build a Metal model from a sealed verdict-ready GPU artifact, refusing any other dialect
-    pub fn from_runnable(gpu: &warpspec_lir::RunnableGpu) -> Result<Self, warpspec_lir::Blocker> {
-        if gpu.dialect() != warpspec_lir::Dialect::Msl {
-            return Err(warpspec_lir::Blocker::construct(
-                "Metal",
-                format!(
-                    "expected Metal runnable artifact, got {}",
-                    gpu.dialect().backend()
-                ),
-            ));
-        }
+    pub fn from_runnable(
+        gpu: &warpspec_lir::RunnableGpu,
+    ) -> Result<Self, warpspec_lir::DialectMismatch> {
+        gpu.require_dialect(warpspec_lir::Dialect::Msl)?;
         Ok(Self {
             meta: gpu.meta().clone(),
             msl: gpu.code().to_owned(),
@@ -206,12 +200,13 @@ mod tests {
         )
         .expect("CUDA lower")
         .into_runnable();
-        let blocker = Model::from_runnable(&cuda_runnable).expect_err("CUDA artifact rejected");
-        assert_eq!(blocker.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
-        assert!(
-            blocker.reason.contains("expected Metal runnable artifact"),
-            "{}",
-            blocker.reason
+        let err = Model::from_runnable(&cuda_runnable).expect_err("CUDA artifact rejected");
+        assert_eq!(
+            err,
+            warpspec_lir::DialectMismatch {
+                expected: warpspec_lir::Dialect::Msl,
+                actual: warpspec_lir::Dialect::Cuda,
+            }
         );
     }
 

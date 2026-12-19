@@ -145,16 +145,8 @@ pub fn compile_direct_live(
             lir.meta.words, model.meta.words
         )));
     }
-    if lir.meta.pruned_checks {
-        return Err(CompileError::Direct(
-            ChecksRefusal::PrunedLiveness.into_blocker(warpspec_ptx::BACKEND),
-        ));
-    }
-    if lir.meta.symmetry {
-        return Err(CompileError::Direct(
-            ChecksRefusal::SymmetryLiveness.into_blocker(warpspec_ptx::BACKEND),
-        ));
-    }
+    warpspec_lir::meta::check_liveness_module(lir)
+        .map_err(|e| CompileError::Direct(e.into_blocker(warpspec_ptx::BACKEND)))?;
     match &lir.live {
         warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
         _ => {

@@ -155,15 +155,7 @@ pub fn emit_simulation(m: &GpuModule<VerdictReady>, target: Target) -> Result<St
 /// liveness pass does. A model whose liveness atoms did not lower, that has a SYMMETRY, or
 /// that checks pruned states is refused, as is a tableau too large to unroll
 pub fn emit_live(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
-    if m.meta.pruned_checks {
-        return Err(Blocker::pruned_checks_in_liveness(BACKEND));
-    }
-    if m.meta.symmetry {
-        return Err(Blocker::construct(
-            BACKEND,
-            "the liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state",
-        ));
-    }
+    warpspec_lir::meta::check_liveness_module(m).map_err(|e| e.into_blocker(BACKEND))?;
     let ptx = live::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
 }

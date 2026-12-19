@@ -58,16 +58,10 @@ pub struct Model {
 
 impl Model {
     /// Build a CUDA model from a sealed verdict-ready GPU artifact, refusing any other dialect
-    pub fn from_runnable(gpu: &warpspec_lir::RunnableGpu) -> Result<Self, warpspec_lir::Blocker> {
-        if gpu.dialect() != warpspec_lir::Dialect::Cuda {
-            return Err(warpspec_lir::Blocker::construct(
-                warpspec_ptx::BACKEND,
-                format!(
-                    "expected CUDA runnable artifact, got {}",
-                    gpu.dialect().backend()
-                ),
-            ));
-        }
+    pub fn from_runnable(
+        gpu: &warpspec_lir::RunnableGpu,
+    ) -> Result<Self, warpspec_lir::DialectMismatch> {
+        gpu.require_dialect(warpspec_lir::Dialect::Cuda)?;
         Ok(Self {
             meta: gpu.meta().clone(),
             cu: gpu.code().to_owned(),
