@@ -1024,7 +1024,7 @@ impl<'a> Spec<'a> {
             return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
-        if !is_function(&fs) {
+        if !fs.is_function() {
             return unsupported("an application of a value whose sort is no function");
         }
         let dom = self.domain(f.clone(), id)?;
@@ -1059,7 +1059,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let fv = self.value(f, env, st)?;
-        if !is_function(&sorts::of(&fv)) {
+        if !sorts::of(&fv).is_function() {
             return unsupported("a function target without a proven function sort");
         }
         let k = self.key(args, env, st, id)?;
@@ -1760,14 +1760,6 @@ fn except_sort(f: &Sort, k: &CoreVal, v: &Sort) -> Option<Sort> {
         | Sort::Set(_)
         | Sort::Dynamic => None,
     }
-}
-
-/// Whether a value of sort `s` is a function
-fn is_function(s: &Sort) -> bool {
-    matches!(
-        s,
-        Sort::Seq(_) | Sort::Tuple(_) | Sort::Record(_) | Sort::Function { .. }
-    )
 }
 
 /// Whether TLC compares values of sorts `a` and `b` by value alone, with no error a receiver

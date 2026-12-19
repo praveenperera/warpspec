@@ -2,10 +2,14 @@
 
 use std::fs;
 use warpspec_interp::{
-    AfterAssigned, InitStep, Limits, NextCause, Options, Report, Verdict, check,
+    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, Report, Verdict, check,
 };
 
 fn run(body: &str, after_assigned: AfterAssigned) -> Report {
+    run_configured(body, after_assigned, "")
+}
+
+fn run_configured(body: &str, after_assigned: AfterAssigned, config: &str) -> Report {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_order_{}_{}",
         std::process::id(),
@@ -21,7 +25,7 @@ fn run(body: &str, after_assigned: AfterAssigned) -> Report {
         ),
     )
     .unwrap();
-    fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    fs::write(&cfg, format!("INIT Init\nNEXT Next\n{config}")).unwrap();
     let opts = Options {
         after_assigned,
         ..Options::default()
@@ -222,4 +226,75 @@ Next == x' = F[x]"#,
     );
     assert_eq!(r.prints, [vec![r#""domain""#, "{0, 1, 2}"]]);
     assert_eq!(r.trace.unwrap().json["trace"][0]["vars"]["x"], 1);
+}
+
+#[test]
+fn repeated_init_applications_share_register_writes() {
+    let r = run_configured(
+        r"Op(f) == f[0] /\ f[0]
+Init == TLCSet(0, 0) /\ Op([i \in {0, 1} |-> TLCSet(0, TLCGet(0) + 1)]) /\ x = TLCGet(0)
+Next == UNCHANGED x
+Inv == x = 2",
+        AfterAssigned::Test,
+        "INVARIANT Inv\n",
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+}
+
+#[test]
+fn init_builds_an_argument_once_before_both_keys() {
+    let r = passed(
+        r#"Op(f) == f[Print("k1", 0)] /\ f[Print("k2", 0)]
+Init == Op([i \in {0, 1} |-> Print(i, TRUE)]) /\ x = 0
+Next == UNCHANGED x"#,
+    );
+    assert_eq!(
+        r.prints,
+        [
+            vec!["0", "TRUE"],
+            vec!["1", "TRUE"],
+            vec![r#""k1""#, "0"],
+            vec![r#""k2""#, "0"],
+        ]
+    );
+}
+
+#[test]
+fn init_keeps_recursive_and_unreduced_entries_until_after_the_key() {
+    let r = passed(
+        r#"F[n \in 0..1] == IF n = 0 THEN Print(n, TRUE) ELSE F[n-1]
+Init == F[Print("key",0)] /\ [i \in Nat |-> Print(i, TRUE)][Print("nat",1)] /\ x = 0
+Next == UNCHANGED x"#,
+    );
+    assert_eq!(
+        r.prints,
+        [
+            vec![r#""key""#, "0"],
+            vec!["0", "TRUE"],
+            vec![r#""nat""#, "1"],
+            vec!["1", "TRUE"],
+        ]
+    );
+}
+
+#[test]
+fn non_boolean_init_application_reports_the_predicate() {
+    let r = run(
+        r"Init == <<1>>[1] /\ x = 0
+Next == UNCHANGED x",
+        AfterAssigned::Test,
+    );
+    assert!(matches!(
+        r.verdict,
+        Verdict::InitError {
+            at: InitStep::Predicate,
+            ..
+        }
+    ));
+    assert_eq!((r.stats.generated, r.stats.distinct), (0, 0));
+    assert!(matches!(
+        r.init_diagnostic,
+        Some(InitDiagnostic::Predicate { nested: true, .. })
+    ));
 }

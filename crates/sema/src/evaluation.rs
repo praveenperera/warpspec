@@ -93,6 +93,24 @@ pub enum Constructor {
     Unreduced,
 }
 
+impl Constructor {
+    /// Classify the evaluated bounds before deciding whether to build any entries
+    pub fn of(recursive: bool, reducible: impl IntoIterator<Item = bool>) -> Self {
+        if recursive {
+            Self::Recursive
+        } else if reducible.into_iter().all(|bound| bound) {
+            Self::Reducible
+        } else {
+            Self::Unreduced
+        }
+    }
+
+    /// Only a reducible constructor outside KeepLazy builds before the key
+    pub fn builds(self, target: FunctionTarget) -> bool {
+        self == Self::Reducible && target == FunctionTarget::Reduce
+    }
+}
+
 /// A resolved operator actual, retaining the lexical scope needed for capture
 #[derive(Clone, Copy, Debug)]
 pub enum OperatorSource<'p> {
@@ -122,22 +140,13 @@ impl<'p> OperatorSource<'p> {
 pub enum Defer {
     /// Substitute on each use in the changing action state
     EachUse,
-    /// Evaluate on first demand and keep the result in this frame
+    /// Evaluate on first demand and reuse while the state and control permit
     FirstUse,
     /// Substitute a value read at most once
     Once,
 }
 
 impl Defer {
-    /// Action arguments keep only values independent of the partial state
-    pub fn action(constant: bool) -> Self {
-        if constant {
-            Self::FirstUse
-        } else {
-            Self::EachUse
-        }
-    }
-
     /// Value evaluation can omit storage for an argument read at most once
     pub fn value(read_once: bool) -> Self {
         if read_once {

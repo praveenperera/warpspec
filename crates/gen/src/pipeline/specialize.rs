@@ -115,7 +115,12 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
         });
     }
     let search = &layout.solved().search;
-    let mut s = Spec::new(input, analysis, &layout.solved().applications, plan);
+    let applications = &layout.solved().applications;
+    #[cfg(feature = "fixtures")]
+    let fixture = layout.solved().fixture_applications(&plan.schema);
+    #[cfg(feature = "fixtures")]
+    let applications = fixture.as_ref().unwrap_or(applications);
+    let mut s = Spec::new(input, analysis, applications, plan);
     let init = s.init(search.init)?;
     let next = s.next(search)?;
     let invariants = s.invariants(search)?;

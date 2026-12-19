@@ -24,7 +24,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use warpspec_sema::evaluation::{AfterAssigned, Entry, JavaOperator, Walk};
+use warpspec_sema::evaluation::{
+    AfterAssigned, Constructor, Entry, FunctionTarget, JavaOperator, Walk,
+};
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{CanonValue, CheckError, Decline, Name, Node, OpError, Tree, ops};
@@ -132,7 +134,7 @@ pub(crate) enum Closure<'p> {
 /// the one value TLC computes
 #[derive(Clone)]
 pub(crate) enum Memo {
-    Ret(Val, EffectSummary),
+    Ret(Val, EffectSummary, SetForm),
     Fault(ExprId, EffectSummary),
 }
 
@@ -368,10 +370,17 @@ impl<'p> Cx<'p> {
 
 // ---- flows ----
 
+/// Canonicalization alone cannot distinguish an enumeration from a lazy set such as SUBSET
+#[derive(Clone, Copy)]
+pub(crate) enum SetForm {
+    Unknown,
+    Reducible,
+}
+
 /// One way an evaluation step may end
-pub(crate) enum Outcome<'p, T> {
+enum Outcome<'p, T> {
     /// It succeeds with this value, on this path
-    Return(T, Cx<'p>),
+    Return(T, Cx<'p>, SetForm),
     /// TLC stops with an error at this expression, after these effects
     Fault(ExprId, EffectSummary),
     /// An action's guard is false on this path, after these effects
@@ -384,7 +393,7 @@ pub(crate) struct Flow<'p, T>(Vec<Outcome<'p, T>>);
 
 impl<'p, T> Flow<'p, T> {
     fn ret(v: T, cx: Cx<'p>) -> Self {
-        Flow(vec![Outcome::Return(v, cx)])
+        Flow(vec![Outcome::Return(v, cx, SetForm::Unknown)])
     }
 
     fn fault(at: &Expr, cx: &Cx<'p>) -> Self {
@@ -415,7 +424,7 @@ impl<'p, T> Flow<'p, T> {
         let mut out = Flow::empty();
         for o in self.0 {
             match o {
-                Outcome::Return(v, cx) => out.0.extend(f(v, cx)?.0),
+                Outcome::Return(v, cx, _) => out.0.extend(f(v, cx)?.0),
                 Outcome::Fault(e, fx) => out.push(Outcome::Fault(e, fx)),
                 Outcome::Prune(fx) => out.push(Outcome::Prune(fx)),
             }
@@ -428,7 +437,7 @@ impl<'p, T> Flow<'p, T> {
         let mut s = Summary::default();
         for o in &self.0 {
             match o {
-                Outcome::Return(_, cx) => s.effects = s.effects.join(cx.effects),
+                Outcome::Return(_, cx, _) => s.effects = s.effects.join(cx.effects),
                 Outcome::Fault(_, fx) => {
                     s.may_fault = true;
                     s.effects = s.effects.join(*fx);
@@ -445,7 +454,7 @@ impl<'p, T> Flow<'p, T> {
             self.0
                 .into_iter()
                 .map(|o| match o {
-                    Outcome::Return(v, cx) => Outcome::Return(v, cx.effect(base)),
+                    Outcome::Return(v, cx, form) => Outcome::Return(v, cx.effect(base), form),
                     Outcome::Fault(e, fx) => Outcome::Fault(e, fx.join(base)),
                     Outcome::Prune(fx) => Outcome::Prune(fx.join(base)),
                 })
@@ -459,7 +468,7 @@ impl<'p, T> Flow<'p, T> {
             self.0
                 .into_iter()
                 .map(|o| match o {
-                    Outcome::Return(v, cx) => Outcome::Return(f(v), cx),
+                    Outcome::Return(v, cx, _) => Outcome::Return(f(v), cx, SetForm::Unknown),
                     Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
                     Outcome::Prune(fx) => Outcome::Prune(fx),
                 })
@@ -474,7 +483,9 @@ impl<'p, T> Flow<'p, T> {
             self.0
                 .into_iter()
                 .map(|o| match o {
-                    Outcome::Return(v, cx) => Outcome::Return(v, cx.with_env(env.clone())),
+                    Outcome::Return(v, cx, form) => {
+                        Outcome::Return(v, cx.with_env(env.clone()), form)
+                    }
                     Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
                     Outcome::Prune(fx) => Outcome::Prune(fx),
                 })
@@ -489,7 +500,7 @@ impl<'p, T> Flow<'p, T> {
             self.0
                 .into_iter()
                 .map(|o| match o {
-                    Outcome::Return(v, cx) => Outcome::Return(v, outer.after(&cx)),
+                    Outcome::Return(v, cx, form) => Outcome::Return(v, outer.after(&cx), form),
                     Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
                     Outcome::Prune(fx) => Outcome::Prune(fx),
                 })
@@ -500,19 +511,65 @@ impl<'p, T> Flow<'p, T> {
     /// The successful paths, for a caller that has taken the step's summary
     pub fn returns(self) -> impl Iterator<Item = (T, Cx<'p>)> {
         self.0.into_iter().filter_map(|o| match o {
-            Outcome::Return(v, cx) => Some((v, cx)),
+            Outcome::Return(v, cx, _) => Some((v, cx)),
             Outcome::Fault(..) | Outcome::Prune(_) => None,
         })
     }
 }
 
 impl<'p> Flow<'p, Val> {
+    /// Only producers of TLC enumerations and intervals can supply this evidence
+    fn reducible(mut self) -> Self {
+        for outcome in &mut self.0 {
+            if let Outcome::Return(_, _, form) = outcome {
+                *form = SetForm::Reducible;
+            }
+        }
+        self
+    }
+
+    /// A target can be built only if every returning path proves the same reduction
+    pub fn constructor_domain(self, at: &Expr, target: FunctionTarget) -> R<Self> {
+        for outcome in &self.0 {
+            if let Outcome::Return(v, _, form) = outcome {
+                let reducible = match form {
+                    SetForm::Reducible => true,
+                    SetForm::Unknown if matches!(v, Val::Lazy(_)) => false,
+                    SetForm::Unknown => return gap(at, "an unknown constructor domain form"),
+                };
+                if !Constructor::of(false, [reducible]).builds(target) {
+                    return gap(at, "a target with an unbuilt or unproven constructor");
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Tool checks the target before evaluating any key
+    pub fn built_function(self, at: &Expr) -> R<Self> {
+        let mut proven = false;
+        for outcome in &self.0 {
+            if let Outcome::Return(f, ..) = outcome {
+                if !matches!(f, Val::Seq { .. })
+                    && !matches!(f, Val::Canon(v) if matches!(v.node(), Node::Seq(_) | Node::Fun(_) | Node::Rec(_)))
+                {
+                    return gap(at, "an application without a proven function value");
+                }
+                proven = true;
+            }
+        }
+        if !proven {
+            return gap(at, "a target with no proven value");
+        }
+        Ok(self)
+    }
+
     /// The step's outcomes as they would replay from a kept LET value
     pub fn memo(&self) -> Vec<Memo> {
         self.0
             .iter()
             .filter_map(|o| match o {
-                Outcome::Return(v, cx) => Some(Memo::Ret(v.clone(), cx.effects)),
+                Outcome::Return(v, cx, form) => Some(Memo::Ret(v.clone(), cx.effects, *form)),
                 Outcome::Fault(e, fx) => Some(Memo::Fault(*e, *fx)),
                 Outcome::Prune(_) => None,
             })
@@ -524,7 +581,9 @@ impl<'p> Flow<'p, Val> {
         Flow(
             memo.iter()
                 .map(|m| match m {
-                    Memo::Ret(v, fx) => Outcome::Return(v.clone(), cx.clone().effect(*fx)),
+                    Memo::Ret(v, fx, form) => {
+                        Outcome::Return(v.clone(), cx.clone().effect(*fx), *form)
+                    }
                     Memo::Fault(e, fx) => Outcome::Fault(*e, fx.join(cx.effects)),
                 })
                 .collect(),
@@ -539,8 +598,8 @@ impl<'p> Flow<'p, ()> {
         let mut out = Flow::empty();
         for o in self.0 {
             match o {
-                Outcome::Return((), cx) => match cx.assigned() {
-                    Some(st) => out.push(Outcome::Return(st, cx)),
+                Outcome::Return((), cx, _) => match cx.assigned() {
+                    Some(st) => out.push(Outcome::Return(st, cx, SetForm::Unknown)),
                     None => out.push(Outcome::Fault(at.id(), cx.effects)),
                 },
                 Outcome::Fault(e, fx) => out.push(Outcome::Fault(e, fx)),
@@ -821,7 +880,12 @@ impl<'a> Kit<'a> {
 
     /// A canonical value startup computed and admitted
     pub fn startup<'p>(&self, v: &CanonValue, cx: Cx<'p>) -> Flow<'p, Val> {
-        Flow::ret(Val::Canon(v.clone()), cx)
+        let flow = Flow::ret(Val::Canon(v.clone()), cx);
+        if matches!(v.node(), Node::Set(_)) {
+            flow.reducible()
+        } else {
+            flow
+        }
     }
 
     /// One of the infinite sets TLC holds unconverted
@@ -832,7 +896,7 @@ impl<'a> Kit<'a> {
     /// `BOOLEAN`
     pub fn booleans<'p>(&self, at: &Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         let s = ops::set(self.tree, vec![self.tree.bool(false), self.tree.bool(true)]);
-        self.canon(at, s, cx)
+        self.canon(at, s, cx).map(Flow::reducible)
     }
 
     /// The `EvalError` TLC raises wherever it evaluates the construct
@@ -1229,7 +1293,9 @@ impl<'a> Kit<'a> {
             let n = (i128::from(hi) - i128::from(lo) + 1).max(0);
             if n <= MEMBER_LIMIT as i128 {
                 let members = (lo..=hi).filter_map(i32_of).map(|i| self.tree.int(i));
-                return self.canon(at, ops::set(self.tree, members.collect()), cx);
+                return self
+                    .canon(at, ops::set(self.tree, members.collect()), cx)
+                    .map(Flow::reducible);
             }
             let card = i64::try_from(n).unwrap_or(i64::MAX);
             return Ok(Flow::ret(
@@ -1535,6 +1601,7 @@ impl<'a> Kit<'a> {
             }
         }
         self.canon(at, ops::set(self.tree, canon), cx)
+            .map(Flow::reducible)
     }
 
     /// A set of some abstract members, known by its size
@@ -2079,17 +2146,6 @@ impl<'a> Kit<'a> {
     }
 
     // ---- functions and records ----
-
-    /// Tool checks that a built target is applicable before evaluating the key
-    pub fn built_function(&self, at: &Expr, f: &Val) -> R<()> {
-        if matches!(f, Val::Seq { .. })
-            || matches!(f, Val::Canon(v) if matches!(v.node(), Node::Seq(_) | Node::Fun(_) | Node::Rec(_)))
-        {
-            Ok(())
-        } else {
-            gap(at, "an application without a proven function value")
-        }
-    }
 
     /// `f[x]`
     pub fn apply<'p>(&self, at: &Expr, f: &Val, x: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {

@@ -38,7 +38,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 use crate::bundled;
 use crate::check::Stop;
 use crate::error::{Fault, R};
-use crate::eval::{CachePlan, Env, MemoShape, OpCache};
+use crate::eval::{CachePlan, MemoShape, OpCache};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
@@ -5657,13 +5657,6 @@ impl Program {
             ExprKind::Const(c) => Some(self.constant(*c).clone()),
             _ => None,
         }
-    }
-
-    /// Whether TLC bounds the level of `e` in the frames `env` at constant
-    /// (`getLevelBound`): TLC splits an action over a domain it can evaluate before any state,
-    /// and names an operator call's action by the call only when the arguments are such
-    pub(crate) fn is_constant<'p>(&'p self, e: &'p Expr, env: &Env<'p>) -> bool {
-        crate::level::bound(self.hir.ops.defs(), e, env) == Level::Constant
     }
 }
 

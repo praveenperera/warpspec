@@ -149,15 +149,6 @@ impl<'p> Cached<'p> {
     }
 }
 
-/// Whether lazy evaluation keeps all function constructors lazy (`KeepAll`, TLC's
-/// `EvalControl.KeepLazy` for `f[args]`) or only recursive function definitions (`OnlyRecFn`,
-/// the default for `DOMAIN` outside an application target)
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LazyMode {
-    KeepAll,
-    OnlyRecFn,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FunctionBuild {
     Construct(Effects),
@@ -1769,7 +1760,7 @@ impl<'p> Machine<'p> {
                 let sets = self.bind_sets(binds, env, cx)?;
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
-                // eval_lazy_mode handles KeepAll before it reaches this strict path.
+                // eval_lazy_mode handles KeepLazy before it reaches this strict path
                 // lazy_depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
@@ -2782,7 +2773,7 @@ impl<'p> Machine<'p> {
 
     fn eval_target(&self, f: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
         let prev = self.keep_lazy.replace(true);
-        let target = self.eval_lazy_mode(f, env, cx, LazyMode::KeepAll);
+        let target = self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy);
         self.keep_lazy.set(prev);
         target
     }
@@ -2791,9 +2782,9 @@ impl<'p> Machine<'p> {
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
         let mode = if self.keep_lazy.get() {
-            LazyMode::KeepAll
+            FunctionTarget::KeepLazy
         } else {
-            LazyMode::OnlyRecFn
+            FunctionTarget::Reduce
         };
         match self.eval_lazy_mode(e, env, cx, mode)? {
             Callable::Lambda { sets, .. } => {
@@ -2807,24 +2798,37 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Evaluates `e` in lazy mode: under [`LazyMode::KeepAll`] (TLC's `EvalControl.KeepLazy` for
-    /// `f[args]`), every function constructor returns [`Callable::Lambda`] without building all
-    /// entries; under [`LazyMode::OnlyRecFn`], only recursive function definitions
-    /// (`OPCODE_rfs`) stay lazy while non-recursive constructors build eagerly
+    /// Reduce before returning to an argument or LET memo so later reads share the entries
     fn eval_lazy_mode(
         &self,
         e: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
-        mode: LazyMode,
+        mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let _g = self.enter()?;
         if let Some((result, inner)) = self.recursive_entry(e, env, cx)? {
             return self.eval_lazy_mode(result, &inner, cx, mode);
         }
         match &e.kind {
-            ExprKind::FuncCons(binds, body) if mode == LazyMode::KeepAll => {
+            ExprKind::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
+                let recursive = matches!(
+                    self.function_helper(body, env, binds.len()),
+                    Some((_, _, true))
+                );
+                if Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(mode) {
+                    return self
+                        .build_func_cons_eager(
+                            binds,
+                            &sets,
+                            body,
+                            env,
+                            cx,
+                            FunctionBuild::Construct(self.effects.get()),
+                        )
+                        .map(Callable::Val);
+                }
                 Ok(Callable::Lambda {
                     binds,
                     sets,
@@ -3108,7 +3112,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        mode: LazyMode,
+        mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
@@ -3118,7 +3122,7 @@ impl<'p> Machine<'p> {
                 // SpecProcessor leaves the definition to the caller's EvalControl
                 match self.call_global(id, args, env, cx) {
                     Err(f)
-                        if mode == LazyMode::KeepAll
+                        if mode == FunctionTarget::KeepLazy
                             && f.is_tlc_error()
                             && !self.prog.plan.startup.eager[id.index()] => {}
                     result => return result.map(Callable::Val),
@@ -3135,9 +3139,13 @@ impl<'p> Machine<'p> {
                     env: None,
                 });
             }
-            let body_mode = if op.rec_fn { LazyMode::KeepAll } else { mode };
+            let body_mode = if op.rec_fn {
+                FunctionTarget::KeepLazy
+            } else {
+                mode
+            };
             // use `subst` / `state_memo` only when already cached; never force an uncached
-            // function constructor eagerly under KeepAll, as TLC evaluates only the applied entry
+            // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
                     return Ok(Callable::Val(v));
@@ -3182,7 +3190,11 @@ impl<'p> Machine<'p> {
             })
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
-        let mode = if op.rec_fn { LazyMode::KeepAll } else { mode };
+        let mode = if op.rec_fn {
+            FunctionTarget::KeepLazy
+        } else {
+            mode
+        };
         self.eval_lazy_mode(&op.body, &fenv, cx, mode)
     }
 
@@ -3192,7 +3204,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        mode: LazyMode,
+        mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         match c {
             Closure::Global(id) => self.call_global_lazy(*id, args, env, cx, mode),
@@ -3230,7 +3242,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        result_mode: Option<LazyMode>,
+        result_mode: Option<FunctionTarget>,
     ) -> R<Callable<'p>> {
         let (binds, sets, body, fenv) = match target {
             Callable::Val(fv) => {
@@ -3834,7 +3846,7 @@ impl<'p> Machine<'p> {
 
     /// A nested operand needs a value slot even for an unapplied lambda
     fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match self.eval_lazy_mode(x, env, cx, LazyMode::KeepAll)? {
+        match self.eval_lazy_mode(x, env, cx, FunctionTarget::KeepLazy)? {
             Callable::Val(v) => Ok(v),
             Callable::Lambda {
                 binds,
@@ -4540,7 +4552,7 @@ fn function_entry<'p>(
 
 /// An action application either tests a built entry or walks a lambda's body
 pub(crate) enum ActionApplication<'p> {
-    Guard(bool),
+    Value(Value),
     Walk(&'p Expr, Env<'p>),
 }
 
@@ -4570,7 +4582,7 @@ impl<'p> Machine<'p> {
     ) -> R<ActionApplication<'p>> {
         let _lazy = self.enter_lazy();
         let target = match control {
-            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, LazyMode::KeepAll)?,
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
             FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
         };
         let Callable::Lambda {
@@ -4588,32 +4600,8 @@ impl<'p> Machine<'p> {
             let Callable::Val(v) = self.apply_callable(target, args, env, cx, None)? else {
                 unreachable!("a built function returns a value")
             };
-            return Ok(ActionApplication::Guard(v.as_bool()?));
+            return Ok(ActionApplication::Value(v));
         };
-        let kind = if matches!(
-            self.function_helper(body, &fenv, binds.len()),
-            Some((_, _, true))
-        ) {
-            Constructor::Recursive
-        } else if sets.iter().all(value::is_reducible) {
-            Constructor::Reducible
-        } else {
-            Constructor::Unreduced
-        };
-        if control == FunctionTarget::Reduce && kind == Constructor::Reducible {
-            let f = self.build_func_cons_eager(
-                binds,
-                &sets,
-                body,
-                &fenv,
-                cx,
-                FunctionBuild::Construct(self.effects.get()),
-            )?;
-            let arg = self.function_key(args, env, cx)?;
-            return Ok(ActionApplication::Guard(
-                apply(&f, &arg, self.budget())?.as_bool()?,
-            ));
-        }
         let arg = self.function_key(args, env, cx)?;
         let arg = self.argument_tuple(&arg, binds.len() > 1)?;
         let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {

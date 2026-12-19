@@ -812,39 +812,49 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let b = {
-            let cx = self.cx();
-            let value = self.m.eval(e, env, &cx)?;
-            if self.walk == Walk::Init
-                && !matches!(value, Value::Bool(_))
-                && let Some(source) = self.init_source(e)
-            {
-                let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
-                let nested = assigned || !source.literal;
-                let message = if nested {
-                    format!(
-                        "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
-                        source.text
-                    )
-                } else {
-                    format!(
-                        "The init state relation is not a boolean expression.\n{}",
-                        source.text
-                    )
-                };
-                self.m
-                    .init_diagnostic
-                    .replace(Some(crate::check::InitDiagnostic::Predicate {
-                        message: message.clone(),
-                        stack: Vec::new(),
-                        nested,
-                        prints: Vec::new(),
-                    }));
-                return Err(Fault::eval(message));
-            }
-            value.as_bool()?
-        };
-        if b { self.proceed(k, act) } else { Ok(true) }
+        let value = self.m.eval(e, env, &self.cx())?;
+        self.guard_value(e, value, k, act)
+    }
+
+    fn guard_value(
+        &mut self,
+        e: &'p Expr,
+        value: Value,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        if self.walk == Walk::Init
+            && !matches!(value, Value::Bool(_))
+            && let Some(source) = self.init_source(e)
+        {
+            let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
+            let nested = assigned || !source.literal;
+            let message = if nested {
+                format!(
+                    "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
+                    source.text
+                )
+            } else {
+                format!(
+                    "The init state relation is not a boolean expression.\n{}",
+                    source.text
+                )
+            };
+            self.m
+                .init_diagnostic
+                .replace(Some(crate::check::InitDiagnostic::Predicate {
+                    message: message.clone(),
+                    stack: Vec::new(),
+                    nested,
+                    prints: Vec::new(),
+                }));
+            return Err(Fault::eval(message));
+        }
+        if value.as_bool()? {
+            self.proceed(k, act)
+        } else {
+            Ok(true)
+        }
     }
 
     fn proceed(&mut self, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
@@ -1276,8 +1286,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     env,
                     &self.cx(),
                 )? {
-                    ActionApplication::Guard(true) => self.proceed(k, act),
-                    ActionApplication::Guard(false) => Ok(true),
+                    ActionApplication::Value(v) => self.guard_value(e, v, k, act),
                     ActionApplication::Walk(body, inner) => self.go(body, &inner, k, act),
                 }
             }
@@ -1308,9 +1317,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .enumerate()
             .map(|(i, a)| {
                 let k = arities.and_then(|ar| ar.get(i).copied()).unwrap_or(0);
-                // a constant argument is evaluated once rather than at each use
-                let defer = Defer::action(self.m.prog.is_constant(a, env));
-                self.m.arg_binding(a, k, env, &cx, defer)
+                // getOpContext enables caching even for state-level arguments
+                // the memo checks the partial state at each use
+                self.m.arg_binding(a, k, env, &cx, Defer::FirstUse)
             })
             .collect()
     }

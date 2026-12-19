@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use warpspec_sema::evaluation::{Entry, JavaOperator};
+use warpspec_sema::evaluation::{Entry, FunctionTarget, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
@@ -38,7 +38,9 @@ use super::transfer::{
     MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, gap, identity,
     too_large,
 };
-use super::{Application, Applications, OperatorCall, OperatorSource, Selection, application};
+use super::{
+    Application, Applications, OperatorCall, OperatorSource, Selection, application, saved,
+};
 
 /// Calls nested in one another before the analysis stops following a recursion
 const CALL_DEPTH: usize = 200;
@@ -89,6 +91,12 @@ enum Demand {
     Lazy,
 }
 
+/// Resolving a built target already evaluated it, so do not enter it a second time
+enum Step<'p> {
+    Enter(Application<'p>),
+    Applied(Flow<'p, Val>),
+}
+
 /// The evaluator, and the proof of every expression it has evaluated
 pub(crate) struct Rules<'p> {
     pub kit: Kit<'p>,
@@ -96,6 +104,7 @@ pub(crate) struct Rules<'p> {
     program: &'p ResolvedProgram,
     proofs: HashMap<ExprId, Summary>,
     applications: Applications<'p>,
+    target: Option<FunctionTarget>,
     depth: usize,
     steps: u64,
 }
@@ -111,6 +120,7 @@ impl<'p> Rules<'p> {
             program: input.program,
             proofs: HashMap::new(),
             applications: Applications::default(),
+            target: None,
             depth: 0,
             steps: 0,
         }
@@ -126,9 +136,14 @@ impl<'p> Rules<'p> {
         (self.proofs, self.applications)
     }
 
-    fn plan(&mut self, e: &'p Expr, entry: Entry) -> R<Application<'p>> {
+    fn plan(&mut self, e: &'p Expr, entry: Entry, cx: &Cx<'p>) -> R<Step<'p>> {
+        if let ExprKind::App(f, args) = &e.kind
+            && !matches!(entry, Entry::BoundInit | Entry::BoundNext)
+        {
+            return self.function(e, entry, f, args, cx);
+        }
         let slot = self.applications.sites.entry((e.id(), entry));
-        Ok(match slot {
+        Ok(Step::Enter(match slot {
             std::collections::hash_map::Entry::Occupied(p) => p.get().clone(),
             std::collections::hash_map::Entry::Vacant(p) => p
                 .insert(application(
@@ -138,7 +153,131 @@ impl<'p> Rules<'p> {
                     entry,
                 )?)
                 .clone(),
-        })
+        }))
+    }
+
+    #[cfg(feature = "fixtures")]
+    pub(super) fn stored_target(
+        at: &'p Expr,
+        layout: &super::super::types::StateSchema,
+    ) -> Option<Application<'p>> {
+        let ExprKind::App(f, args) = &at.kind else {
+            return None;
+        };
+        let ExprKind::Var(id) = f.kind else {
+            return None;
+        };
+        let slot = layout.vars.get(id.index())?;
+        (slot.var == id && slot.sort.is_function()).then_some(Application::EagerFunction(f, args))
+    }
+
+    /// Resolve each call in its own frames, never from a previous caller's proof
+    fn function(
+        &mut self,
+        at: &'p Expr,
+        entry: Entry,
+        f: &'p Expr,
+        args: &'p [Expr],
+        cx: &Cx<'p>,
+    ) -> R<Step<'p>> {
+        let control = entry.function_target();
+        let ops = &self.program.ops;
+        let plan = if let ExprKind::Call(id, xs) = &f.kind
+            && xs.is_empty()
+            && ops[*id].rec_fn
+        {
+            let op = &ops[*id];
+            if op.startup.keeps_domain()
+                && let ExprKind::FuncCons(binds, body) = &op.body.kind
+                && matches!(binds.as_slice(), [b] if b.n == 1 && !b.tuple)
+            {
+                saved(
+                    self.input,
+                    &mut self.applications.domains,
+                    at,
+                    args,
+                    *id,
+                    &op.body,
+                    body,
+                )?
+            } else {
+                return gap(at, "a recursive function without one saved bound");
+            }
+        } else if let ExprKind::FuncCons(binds, body) = &f.kind
+            && control == FunctionTarget::KeepLazy
+        {
+            let ([bind], [key]) = (binds.as_slice(), args) else {
+                return gap(at, "a constructor without one key");
+            };
+            if bind.tuple || bind.n != 1 {
+                return gap(at, "a constructor without one scalar bound");
+            }
+            Application::Selected(Selection::Constructor {
+                target: f,
+                key,
+                bind,
+                body,
+            })
+        } else {
+            let values = self
+                .target_value(f, cx.clone(), control)?
+                .built_function(at)?;
+            self.prove_application(at, entry, Application::EagerFunction(f, args))?;
+            return values
+                .bind(|fv, c| {
+                    let ks = self.each(args, c)?;
+                    ks.bind(|ks, c| match <[Val; 1]>::try_from(ks) {
+                        Ok([k]) => self.kit.apply(at, &fv, &k, c),
+                        Err(ks) => {
+                            let key = self.kit.tuple(at, ks, c)?;
+                            key.bind(|k, c| self.kit.apply(at, &fv, &k, c))
+                        }
+                    })
+                })
+                .map(Step::Applied);
+        };
+        self.prove_application(at, entry, plan.clone())?;
+        Ok(Step::Enter(plan))
+    }
+
+    /// Propagate the control through calls and composite operands, but not to the key
+    fn target_value(
+        &mut self,
+        e: &'p Expr,
+        cx: Cx<'p>,
+        control: FunctionTarget,
+    ) -> R<Flow<'p, Val>> {
+        let outer = self.target.replace(control);
+        let values = self.eval(e, cx);
+        self.target = outer;
+        values
+    }
+
+    fn prove_application(&mut self, at: &Expr, entry: Entry, plan: Application<'p>) -> R<()> {
+        let prior = self
+            .applications
+            .sites
+            .entry((at.id(), entry))
+            .or_insert_with(|| plan.clone());
+        let same = match (&*prior, &plan) {
+            (Application::SelectSeq(_, a, _), Application::SelectSeq(_, b, _)) => a == b,
+            (Application::EagerFunction(a, _), Application::EagerFunction(b, _)) => {
+                a.id() == b.id()
+            }
+            (
+                Application::Selected(Selection::Constructor { target: a, .. }),
+                Application::Selected(Selection::Constructor { target: b, .. }),
+            ) => a.id() == b.id(),
+            (
+                Application::Selected(Selection::SavedDomain { owner: a, .. }),
+                Application::Selected(Selection::SavedDomain { owner: b, .. }),
+            ) => a == b,
+            _ => false,
+        };
+        if !same {
+            return gap(at, "conflicting application contexts at one site");
+        }
+        Ok(())
     }
 
     fn record(&mut self, e: &Expr, s: Summary) {
@@ -183,8 +322,10 @@ impl<'p> Rules<'p> {
         let f = if let ExprKind::Builtin(BuiltinId::SelectSeq, args) = &e.kind {
             self.select_seq(e, args, cx)?
         } else {
-            let plan = self.plan(e, Entry::Value)?;
-            self.value(e, cx, plan)?
+            match self.plan(e, Entry::Value, &cx)? {
+                Step::Enter(plan) => self.value(e, cx, plan)?,
+                Step::Applied(f) => f,
+            }
         };
         Self::bounded(e, &f)?;
         self.record(e, f.summary());
@@ -196,26 +337,28 @@ impl<'p> Rules<'p> {
         self.tick(e)?;
         let (cx, before) = cx.split();
         let entry = cx.entry(self.input.config.after_assigned);
-        let plan = self.plan(e, entry)?;
-        let f = match plan {
-            Application::Predicate | Application::Kept(_) => self.test(e, cx)?,
-            Application::Selected(selection) => self.selected(e, selection, cx, Self::act)?,
-            Application::EagerFunction(..) => {
-                let f = self.value(e, cx, plan)?;
-                f.bind(|v, c| Ok(self.kit.as_bool(e, &v, c)))?
-                    .bind(|t, c| Ok(self.kit.guard(t, c)))?
-            }
-            Application::Walk => self.action(e, cx)?,
-            Application::LazyOperator(OperatorCall::Global(id, args)) => {
-                let binds = self.bind_args(e, &self.program.ops[id].params, args, &cx)?;
-                self.apply_action(e, Closure::Global(id), binds, cx)?
-            }
-            Application::LazyOperator(OperatorCall::Local(slot, args)) => {
-                self.call_local_action(e, slot, args, cx)?
-            }
-            Application::Value | Application::EagerOperands(..) | Application::SelectSeq(..) => {
-                return gap(e, "value in an action walk");
-            }
+        let f = match self.plan(e, entry, &cx)? {
+            Step::Applied(f) => f
+                .bind(|v, c| Ok(self.kit.as_bool(e, &v, c)))?
+                .bind(|t, c| Ok(self.kit.guard(t, c)))?,
+            Step::Enter(plan) => match plan {
+                Application::Predicate | Application::Kept(_) => self.test(e, cx)?,
+                Application::Selected(selection) => self.selected(e, selection, cx, Self::act)?,
+                Application::Walk => self.action(e, cx)?,
+                Application::LazyOperator(OperatorCall::Global(id, args)) => {
+                    let binds = self.bind_args(e, &self.program.ops[id].params, args, &cx)?;
+                    self.apply_action(e, Closure::Global(id), binds, cx)?
+                }
+                Application::LazyOperator(OperatorCall::Local(slot, args)) => {
+                    self.call_local_action(e, slot, args, cx)?
+                }
+                Application::Value
+                | Application::EagerFunction(..)
+                | Application::EagerOperands(..)
+                | Application::SelectSeq(..) => {
+                    return gap(e, "value in an action walk");
+                }
+            },
         };
         Self::bounded(e, &f)?;
         self.record(e, f.summary());
@@ -278,35 +421,10 @@ impl<'p> Rules<'p> {
             }
             Application::EagerOperands(b, args) => return self.builtin(e, b, args, cx),
             Application::Value => {}
-            Application::EagerFunction(f, args) => {
-                if let ExprKind::Local(_) = &f.kind {
-                    let (target, _) = self.alias(e, f, cx.env.clone())?;
-                    if !matches!(
-                        target.kind,
-                        ExprKind::Tuple(_)
-                            | ExprKind::Record(_)
-                            | ExprKind::Local(_)
-                            | ExprKind::Var(_)
-                            | ExprKind::Primed(_)
-                            | ExprKind::Const(_)
-                    ) {
-                        return gap(e, "a local function whose construction is not proven eager");
-                    }
-                }
-                let ff = self.eval(f, cx)?;
-                return ff.bind(|fv, c| {
-                    self.kit.built_function(e, &fv)?;
-                    let ks = self.each(args, c)?;
-                    ks.bind(|ks, c| match <[Val; 1]>::try_from(ks) {
-                        Ok([k]) => self.kit.apply(e, &fv, &k, c),
-                        Err(ks) => {
-                            let key = self.kit.tuple(e, ks, c)?;
-                            key.bind(|k, c| self.kit.apply(e, &fv, &k, c))
-                        }
-                    })
-                });
-            }
-            Application::Walk | Application::Predicate | Application::SelectSeq(..) => {
+            Application::EagerFunction(..)
+            | Application::Walk
+            | Application::Predicate
+            | Application::SelectSeq(..) => {
                 return gap(e, "invalid value entry");
             }
         }
@@ -583,7 +701,7 @@ impl<'p> Rules<'p> {
                 body,
             } => {
                 let base = cx.env.clone();
-                let domains = self.eval(&bind.set, cx)?;
+                let domains = self.target_value(&bind.set, cx, FunctionTarget::KeepLazy)?;
                 self.record(target, domains.summary());
                 (domains, key, body, base, None)
             }
@@ -973,7 +1091,16 @@ impl<'p> Rules<'p> {
                 tuple_proven(b)?;
             }
         }
-        let sets = self.bind_sets(binds, cx)?;
+        let sets = if let Some(control) = self.target {
+            let [bind] = binds else {
+                return gap(at, "a target constructor with multiple bounds");
+            };
+            self.eval(&bind.set, cx)?
+                .constructor_domain(at, control)?
+                .map(|set| vec![set])
+        } else {
+            self.bind_sets(binds, cx)?
+        };
         sets.bind(|sets, c| {
             if sets.iter().any(matches_lazy) {
                 return identity(
@@ -1314,15 +1441,7 @@ impl<'p> Rules<'p> {
             Operand::Applicable(_) => JavaOperator::Callable,
             Operand::Literal => JavaOperator::Literal,
         };
-        let key = (at.id(), Entry::Value);
-        if let Some(Application::SelectSeq(_, previous, _)) = self
-            .applications
-            .sites
-            .insert(key, Application::SelectSeq(s, kind, source))
-            && previous != kind
-        {
-            return gap(at, "a Java operand with conflicting call contexts");
-        }
+        self.prove_application(at, Entry::Value, Application::SelectSeq(s, kind, source))?;
         let fs = self.eval(s, cx)?;
         fs.bind(|sv, c| {
             let seq = self.kit.as_seq(at, &sv, c)?;
