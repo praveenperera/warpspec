@@ -566,15 +566,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         }
     }
 
-    /// The variable an assignment's left side names, when it is one this mode assigns and
-    /// it is not yet assigned
     /// Assigns variable `i` each member of `set` in turn, in TLC's `elements()` order, until
     /// the rest of the action asks to stop
-    fn assign_each(&mut self, i: u32, set: &Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+    fn assign_each(&mut self, i: u32, ms: Members, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         // each member is made as it is assigned, so a limit stops the walk
-        self.m.walk_shared(set)?;
         let budget = self.m.budget();
-        let ms = Members::of(set, budget)?;
         // only Init's first choice is split, which every thread reaches the same way
         match self.fork.take() {
             None => {}
@@ -1223,7 +1219,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
                     };
-                    return self.assign_each(i, &s, k, act);
+                    return self.assign_each(i, self.m.assignment_members(set, &s)?, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1240,7 +1236,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         self.m.eval(set, env, &cx)?
                     };
                     let subsets = crate::builtins::subset_of(s)?;
-                    return self.assign_each(i, &subsets, k, act);
+                    return self.assign_each(i, self.m.assignment_members(e, &subsets)?, k, act);
                 }
                 self.guard(e, env, k, act)
             }

@@ -3,8 +3,8 @@
 //! [`infer_schema`] encodes the covers [`crate::pipeline::analysis::analyze`] solved: each
 //! variable's cover of every value a generated state gives it, and the VIEW's of every value
 //! a kept state gives it, mapped once to `Sort -> Bounds -> VarRepr` with a checked
-//! [`Width`] ([`repr`]). It evaluates nothing and solves nothing again: no generated code, no
-//! retry, no feedback from a later pass. [`repr::place`] then places every packed leaf in the
+//! [`Width`] (`repr`). It evaluates nothing and solves nothing again: no generated code, no
+//! retry, no feedback from a later pass. `repr::place` then places every packed leaf in the
 //! order the lowering reads it, starting a leaf on the next 64-bit word where it would span
 //! two, so the offsets and widths in the plan are where the lowering finds each leaf, and a
 //! state has at least one word. A layout past a checked width, or one the target cannot

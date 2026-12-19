@@ -1496,6 +1496,45 @@ fn hostile_spec(rng: &mut Rng) -> TextSpec {
 
 fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["multiplicity"]);
+    if rng.chance(1, 5) {
+        let (feature, init, set) = rng.pick(&[
+            ("bare_union", "0", "UNION {0..1, 1..2}"),
+            ("mixed_union", "0", "UNION {{0,1}, 1..2}"),
+            ("named_union", "0", "UNION {A,B}"),
+            ("compound_union", "0", r"(UNION {{0,1},{1,2}}) \cup {1}"),
+            ("compound_named_union", "0", r"(UNION {A,B}) \cup {1}"),
+            (
+                "compound_mixed_union",
+                "0",
+                r"(UNION {{0,1},1..2}) \cup {1}",
+            ),
+            ("operator_union", "0", "U(1)"),
+            (
+                "conditional_union",
+                "0",
+                "(IF x = 0 THEN UNION {0..1,1..2} ELSE {0})",
+            ),
+            ("operator_cup", "<<1,1>>", "S(1)"),
+        ]);
+        features.insert(feature);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLE x
+A == {{0,1}}
+B == {{1,2}}
+U(k) == UNION {{0..k,k..2}}
+S(k) == {{<<k,k>>}} \cup ((k..k) \X (k..k))
+Init == x = {init}
+Next == x' \in {set}
+"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", true),
+            features,
+        };
+    }
     let n = rng.range(2, 3);
     let k = rng.range(3, 4);
     // a fork's copies, often past 16, kept small enough that TLC lists them quickly
@@ -2695,6 +2734,21 @@ ASSUME Stop"#,
 /// instead tests a filter whose predicate can only read a field after a tag guard
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
+    if rng.chance(1, 20) {
+        features.insert("empty_interval_record");
+        return TextSpec {
+            module: wrap(
+                "",
+                r"VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == [i \in 2..1 |-> x] \notin [a: {0}]
+",
+            ),
+            cfg: cfg(&[], &["Inv".into()], "", true),
+            features,
+        };
+    }
     if rng.chance(1, 10) {
         features.insert("function_membership");
         // a set of functions asks its domain about the function's keys, which a record
@@ -3595,8 +3649,18 @@ mod tests {
         for f in ["non_ascii", "escapes"] {
             assert!(h.contains(f), "hostile-text never reaches {f}");
         }
+        assert!(features(Template::RuntimeClassSet).contains("empty_interval_record"));
         let m = features(Template::Multiplicity);
         for f in [
+            "bare_union",
+            "mixed_union",
+            "named_union",
+            "compound_union",
+            "compound_named_union",
+            "compound_mixed_union",
+            "operator_union",
+            "conditional_union",
+            "operator_cup",
             "exists_fork",
             "or_fork",
             "forall_fork",

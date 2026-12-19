@@ -1949,6 +1949,39 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Whether every UNION reached through binary unions is built for this walk
+    fn fresh_unions(&self, expr: &Expr, depth: usize) -> bool {
+        let Some(next) = depth.checked_sub(1) else {
+            return false;
+        };
+        match &expr.kind {
+            ExprKind::Builtin(BuiltinId::BigUnion | BuiltinId::Range, _) | ExprKind::SetEnum(_) => {
+                true
+            }
+            ExprKind::Builtin(BuiltinId::Union, args) => {
+                args.iter().all(|arg| self.fresh_unions(arg, next))
+            }
+            ExprKind::Call(id, _) if !self.kept(*id) => {
+                self.fresh_unions(&self.prog.hir.ops[*id].body, next)
+            }
+            ExprKind::If(_, yes, no) => self.fresh_unions(yes, next) && self.fresh_unions(no, next),
+            ExprKind::Case(arms, other) => {
+                arms.iter().all(|(_, value)| self.fresh_unions(value, next))
+                    && other
+                        .as_ref()
+                        .is_none_or(|value| self.fresh_unions(value, next))
+            }
+            ExprKind::Label(inner) => self.fresh_unions(inner, next),
+            _ => false,
+        }
+    }
+
+    /// Assignment walks a fresh UNION before TLC can convert it to a set enumeration
+    pub(crate) fn assignment_members(&self, expr: &Expr, set: &Value) -> R<Members> {
+        self.walk_shared(set)?;
+        Members::walk(set, self.budget(), self.fresh_unions(expr, 32))
+    }
+
     /// `{x \in S : P}` over the set `set` that `S` evaluated to
     fn filter(
         &self,
@@ -1987,14 +2020,7 @@ impl<'p> Machine<'p> {
         // tests a member against the base and P alone, a rule the interpreter lacks.
         // A fresh `UNION` (built right here or by a non-memoized operator) has never been
         // converted in place in TLC, so TLC's `UnionValue.elements()` always walks `xs` as built.
-        let fresh_union = match &b.set.kind {
-            ExprKind::Builtin(BuiltinId::BigUnion, _) => true,
-            ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.prog.hir.ops[*id];
-                !self.kept(*id) && matches!(op.body.kind, ExprKind::Builtin(BuiltinId::BigUnion, _))
-            }
-            _ => false,
-        };
+        let fresh_union = self.fresh_unions(&b.set, 32);
         let members = match (&set, fresh_union) {
             (Value::Lazy(l), true) if let Lazy::Union(s) = &**l => {
                 match Members::of_union(&set, s, budget, true) {
@@ -4732,6 +4758,10 @@ impl Members {
     /// a member of both met twice, and huge `SUBSET` / `[D -> R]` / `[f : S]` / `S \X T`
     /// walked lazily without materializing all members
     pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+        Self::walk(set, budget, false)
+    }
+
+    fn walk(set: &Value, budget: value::Budget<'_>, fresh_unions: bool) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
                 Lazy::Interval(a, z) => {
@@ -4819,8 +4849,8 @@ impl Members {
                     if listed.known() {
                         return Ok(Self::Listed(set.members(budget)?));
                     }
-                    let ma = Self::of(a, budget)?;
-                    let mb = Self::of(b, budget)?;
+                    let ma = Self::walk(a, budget, fresh_unions)?;
+                    let mb = Self::walk(b, budget, fresh_unions)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
                 Lazy::Product(ss) => {
@@ -4835,7 +4865,7 @@ impl Members {
                     return Ok(product);
                 }
                 Lazy::Union(s) => {
-                    return Self::of_union(set, s, budget, false);
+                    return Self::of_union(set, s, budget, fresh_unions);
                 }
                 // TLC sorts an unsorted set enumeration to walk it
                 Lazy::Unreduced(_, _, value::Origin::Enum) => {}

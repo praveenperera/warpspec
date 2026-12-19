@@ -1305,3 +1305,34 @@ fn a_set_as_built_is_searched_member_by_member() {
         ],
     );
 }
+
+#[test]
+fn assignment_enumeration_empty_interval_function_is_not_a_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = r"---- MODULE EmptyDomain ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == [i \in 2..1 |-> x] \notin [a: {0}]
+====";
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "EmptyDomain",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    // TLC exits 75 at x = 0 (one generated and one distinct). No backend can
+    // report that error yet, so it must refuse without a verdict or partial trace
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null(),
+            "{backend}: {v}"
+        );
+    }
+}

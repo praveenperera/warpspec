@@ -16,7 +16,9 @@
 use crate::pipeline::analysis::{Application, OperatorCall, Selection};
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId};
+use warpspec_sema::hir::{
+    Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
+};
 use warpspec_value::canon::{CanonValue, CheckError, OpError, ops};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
@@ -35,6 +37,8 @@ use crate::pipeline::types::DeclineReason;
 pub(super) enum Demand {
     /// The value as it is
     Value,
+    /// A set whose canonical members must preserve the assignment stream
+    Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
 }
@@ -85,8 +89,25 @@ impl<'a> Spec<'a> {
         self.value_by(e, env, st, Demand::Truth(what))
     }
 
-    fn value_by(&mut self, e: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<CoreVal> {
+    pub(super) fn value_by(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<CoreVal> {
         let id = Some(e.id());
+        // a conditional or local call can hide a lazy union until after the stream
+        // has requested a single value, where its repeats can no longer be represented
+        if matches!(d, Demand::Assignment)
+            && matches!(
+                e.kind,
+                ExprKind::Builtin(BuiltinId::Union | BuiltinId::BigUnion, _)
+            )
+            && !self.reduces(e, env)
+        {
+            return unsupported("a lazy union inside an assignment value");
+        }
         let v = match &e.kind {
             // forms whose arms or body take the demand
             ExprKind::Label(x) => return self.value_by(x, env, st, d),
@@ -253,7 +274,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value => Ok(v),
+            Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
         }
     }

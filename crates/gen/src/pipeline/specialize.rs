@@ -19,7 +19,7 @@
 //! known statically and a path ends exactly where its region says. Value expressions (`value`)
 //! never branch actions: a condition known only at run time evaluates each arm as a block of
 //! its own, joined by the one temporary its [`Stmt::If`] defines, and a walk that certainly
-//! fails hands back the regions that raise ([`Fails`]) instead of a value.
+//! fails hands back the regions that raise (`Fails`) instead of a value.
 //!
 //! Whatever the walk cannot compile exactly is a [`DeclineReason`] for the whole check, which
 //! `warpspec-interp` then runs: a value whose TLC behavior depends on its Java form, an

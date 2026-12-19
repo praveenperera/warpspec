@@ -24,6 +24,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
+use super::value::Demand;
 use super::{
     Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, too_large,
     unsupported,
@@ -234,6 +235,10 @@ impl<'a> Spec<'a> {
 
     /// The members `x' \in e` assigns, in TLC's order
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+        let Some((e, source)) = self.set_source(e, env, 32) else {
+            return unsupported("an assignment through deeply nested set definitions");
+        };
+        let env = &source;
         let id = Some(e.id());
         // evaluating the call as a canonical set would discard repeated assignments
         if let ExprKind::Call(_, args) = &e.kind
@@ -244,16 +249,43 @@ impl<'a> Spec<'a> {
             let (body, inner) = self.call_frame(&Callable::Global(*op), args, env)?;
             return self.unfold(|s| s.stream(body, &inner, st));
         }
-        if let Some((a, b, aenv)) = self.union_of(e, env) {
+        if let ExprKind::Builtin(BuiltinId::BigUnion, args) = &e.kind
+            && let [arg] = args.as_slice()
+        {
+            match self.big_union_class(arg, env) {
+                Class::Reducible => return self.whole_stream(e, env, st),
+                Class::Unknown => return unsupported("UNION with unknown enumeration order"),
+                Class::Lazy => {
+                    // normalize the outer set once, but keep overlaps between its members
+                    let Stream::Static(sets) = self.whole_stream(arg, env, st)? else {
+                        return unsupported("UNION known only at run time");
+                    };
+                    let mut out = Vec::new();
+                    for set in sets {
+                        let Some(xs) = members(&set) else {
+                            return unsupported("a non-set member of UNION");
+                        };
+                        out.extend(xs);
+                        if out.len() > MAX_UNROLL {
+                            return too_large("UNION", Some(out.len()), id);
+                        }
+                    }
+                    return Ok(Stream::Static(out));
+                }
+            }
+        }
+        if let ExprKind::Builtin(BuiltinId::Union, args) = &e.kind
+            && let [a, b] = args.as_slice()
+        {
             // TLC evaluates `\cup`'s left operand before its right, then asks the first side
             // that reduces to take the other: two that reduce make one normalized set; one
             // that reduces goes first in a lazy union (duplicates included); neither keeps
             // written order
-            let swapped = match (self.class(a, &aenv), self.class(b, &aenv)) {
+            let swapped = match (self.class(a, env), self.class(b, env)) {
                 (Class::Reducible, Class::Reducible) => return self.whole_stream(e, env, st),
                 (Class::Reducible | Class::Lazy, Class::Lazy) => false,
                 (Class::Lazy, Class::Reducible) => {
-                    if self.has_effects(a, &aenv) {
+                    if self.has_effects(a, env) {
                         return Err(Halt::Decline(DeclineReason::IdentitySensitive {
                             op: None,
                             expr: id,
@@ -275,8 +307,8 @@ impl<'a> Spec<'a> {
                     }));
                 }
             };
-            let x = self.stream(a, &aenv, st)?;
-            let y = self.stream(b, &aenv, st)?;
+            let x = self.stream(a, env, st)?;
+            let y = self.stream(b, env, st)?;
             return match (x, y) {
                 (Stream::Static(mut p), Stream::Static(mut q)) => {
                     let out = if swapped {
@@ -303,7 +335,7 @@ impl<'a> Spec<'a> {
     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
     fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         let id = Some(e.id());
-        let v = self.value(e, env, st)?;
+        let v = self.value_by(e, env, st, Demand::Assignment)?;
         match self.enumerable(v, id)? {
             CoreVal::Static(c) => {
                 let ms = members(&c).unwrap_or_default();
@@ -316,39 +348,29 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The operands of a union `e` stands for, through labels, LETs and definitions of no
-    /// parameters, with the environment they are written in
-    fn union_of(&self, e: &'a Expr, env: &Env<'a>) -> Option<(&'a Expr, &'a Expr, Env<'a>)> {
-        self.union_of_at(e, env, 32)
-    }
-
-    fn union_of_at(
-        &self,
-        e: &'a Expr,
-        env: &Env<'a>,
-        depth: usize,
-    ) -> Option<(&'a Expr, &'a Expr, Env<'a>)> {
+    /// Follow transparent wrappers before deciding how TLC enumerates a set
+    fn set_source(&self, e: &'a Expr, env: &Env<'a>, depth: usize) -> Option<(&'a Expr, Env<'a>)> {
         let next = depth.checked_sub(1)?;
         match &e.kind {
-            ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
-                Some((&args[0], &args[1], env.clone()))
-            }
-            ExprKind::Label(x) => self.union_of_at(x, env, next),
-            ExprKind::Let(g, body) => self.union_of_at(body, &let_frame(g, env), next),
+            ExprKind::Label(x) => self.set_source(x, env, next),
+            ExprKind::Let(g, body) => self.set_source(body, &let_frame(g, env), next),
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.union_of_at(x, &xenv, next),
-                Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.union_of_at(&def.body, &at, next)
+                Some((Bound::Lazy(x, xenv), _)) => self.set_source(x, &xenv, next),
+                Some((Bound::Let(def), at))
+                    if def.params.is_empty() && !self.has_effects(&def.body, &at) =>
+                {
+                    self.set_source(&def.body, &at, next)
                 }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => None,
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
+                    Some((e, env.clone()))
+                }
             },
             ExprKind::Call(op, args) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
-                // a definition with effects did them once at startup, where its value is kept
                 if def.params.is_empty() && !def.rec_fn && !self.has_effects(&def.body, &None) {
-                    self.union_of_at(&def.body, &None, next)
+                    self.set_source(&def.body, &None, next)
                 } else {
-                    None
+                    Some((e, env.clone()))
                 }
             }
             ExprKind::Lit(_)
@@ -394,8 +416,30 @@ impl<'a> Spec<'a> {
             | ExprKind::AngleAct(..)
             | ExprKind::Compose(..)
             | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => None,
+            | ExprKind::Temporal(..) => Some((e, env.clone())),
         }
+    }
+
+    /// Only an enumeration of enumerations is flattened eagerly by UnionValue.union
+    fn big_union_class(&self, arg: &'a Expr, env: &Env<'a>) -> Class {
+        let Some((outer, at)) = self.set_source(arg, env, 32) else {
+            return Class::Unknown;
+        };
+        let ExprKind::SetEnum(sets) = &outer.kind else {
+            return Class::Unknown;
+        };
+        let mut class = Class::Reducible;
+        for set in sets {
+            let Some((member, _)) = self.set_source(set, &at, 32) else {
+                return Class::Unknown;
+            };
+            if matches!(member.kind, ExprKind::Builtin(BuiltinId::Range, _)) {
+                class = Class::Lazy;
+            } else if !matches!(member.kind, ExprKind::SetEnum(_)) {
+                return Class::Unknown;
+            }
+        }
+        class
     }
 
     /// The members `x' \subseteq S` assigns: each subset of S
@@ -568,17 +612,9 @@ impl<'a> Spec<'a> {
         match &e.kind {
             ExprKind::SetEnum(_) | ExprKind::SetMap(..) => Class::Reducible,
             ExprKind::Builtin(BuiltinId::Range, _) => Class::Reducible,
-            // UnionValue.union flattens an enumeration of enumerations immediately
-            // an interval is reducible but is not itself a SetEnumValue
-            ExprKind::Builtin(BuiltinId::BigUnion, args) => match args.as_slice() {
-                [arg]
-                    if matches!(&arg.kind, ExprKind::SetEnum(xs)
-                    if xs.iter().all(|x| matches!(x.kind, ExprKind::SetEnum(_)))) =>
-                {
-                    Class::Reducible
-                }
-                _ => Class::Unknown,
-            },
+            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
+                self.big_union_class(&args[0], env)
+            }
             ExprKind::SetFilter(b, _) => self.class_at(&b.set, env, next),
             // TLC asks the side that reduces to compute these: `\cup` reduces only when both
             // sides do, `\cap` when either does, and `\` when its left side does

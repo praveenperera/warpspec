@@ -354,3 +354,51 @@ fn a_conditional_under_cap_is_refused() {
         Verdict::ErrorTrace(76, "x", &["0", "1"]),
     );
 }
+
+#[test]
+fn assignment_enumeration_flattens_only_enumerated_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    for (set, generated) in [
+        ("UNION {0..1, 1..2}", 13),
+        ("UNION {{0,1}, 1..2}", 13),
+        ("UNION {A, B}", 10),
+        (r"(UNION {{0,1},{1,2}}) \cup {1}", 10),
+        (r"(UNION {A, B}) \cup {1}", 10),
+        (r"(UNION {{0,1}, 1..2}) \cup {1}", 16),
+        ("U(1)", 13),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nA == {{0,1}}\nB == {{1,2}}\nU(k) == UNION {{0..k,k..2}}\nInit == x = 0\nNext == x' \\in {set}\n====\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(0), "{set} {backend}: {v}");
+            assert_eq!(v["result"], "ok", "{set} {backend}: {v}");
+            assert_eq!(counts(&v), (3, generated, 2), "{set} {backend}: {v}");
+            assert!(v["trace"].is_null(), "{set} {backend}: {v}");
+        }
+    }
+}
+
+#[test]
+fn assignment_enumeration_conditional_keeps_the_selected_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = spec(r"x' \in (IF x = 0 THEN UNION {0..1, 1..2} ELSE {0})", "");
+    let (tla, cfg) = write_spec(dir.path(), "M", &tla, NO_INV_CFG);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+            assert!(v["stats"].is_null(), "{backend}: {v}");
+        } else {
+            assert_eq!(code, Some(0), "{backend}: {v}");
+            assert_eq!(v["result"], "ok", "{backend}: {v}");
+            assert_eq!(counts(&v), (3, 7, 2), "{backend}: {v}");
+        }
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+    }
+}
