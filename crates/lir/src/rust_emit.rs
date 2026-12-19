@@ -159,6 +159,9 @@ fn live_fn_name(name: &str) -> &str {
 }
 
 fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
+    if m.meta.dropped_checks {
+        return Err(crate::VerifyError::DroppedChecks.to_string());
+    }
     if !is_valid_module_path(&opts.host_module) {
         return Err(format!("invalid host_module path `{}`", opts.host_module));
     }
@@ -1354,15 +1357,12 @@ fn pruned_decoders(
     trace_reserved.insert("Visit".to_string());
     trace_reserved.insert("init_pruned_var".to_string());
     for f in &pt.funcs {
-        let valid_decoder = f.name == "pruned_var"
+        let valid_decoder = matches!(f.name.as_str(), "pruned_var" | "pruned_build")
             || f.name
                 .strip_prefix('u')
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
         if !valid_decoder {
-            return Err(format!(
-                "trace decoder `{}` must be named `pruned_var` or `u<digits>` to round-trip",
-                f.name
-            ));
+            return Err(format!("unknown pruned trace helper `{}`", f.name));
         }
         if !trace_names.insert(f.name.as_str()) || base_fn_passes.contains_key(f.name.as_str()) {
             return Err(format!(
@@ -2527,6 +2527,12 @@ impl<'a> FnEmitter<'a> {
         match (f, args) {
             (HostFn::VisitInt, [x]) => Ok(format!("{vp}.int({})", self.expr(x)?)),
             (HostFn::VisitBool, [x]) => Ok(format!("{vp}.boolean({})", self.expr(x)?)),
+            // the decoder reserves this index for a slot that did not rebuild a pruned state
+            (HostFn::VisitString, [x])
+                if x.kind == ExprKind::Int(crate::build::INVALID_VISIT.into()) =>
+            {
+                Ok("panic!(\"invalid pruned state reconstruction\")".into())
+            }
             (HostFn::VisitString, [x]) => Ok(format!("{vp}.string({})", str_arg(Some(x))?)),
             (HostFn::VisitModelValue, [x]) => {
                 Ok(format!("{vp}.model_value({})", str_arg(Some(x))?))

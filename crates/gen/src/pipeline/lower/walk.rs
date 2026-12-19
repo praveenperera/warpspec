@@ -622,12 +622,18 @@ impl<'m> Ctx<'m> {
     }
 
     /// Fails invariant `code`'s walk where the Boolean the block yields is false
-    pub fn invariant(&mut self, b: &mut BlockBuilder<'_, '_>, body: &Block, code: u32) -> LR<()> {
+    pub fn invariant(
+        l: &'m Lowering<'m>,
+        s: StagedLocal,
+        b: &mut BlockBuilder<'_, '_>,
+        body: &Block,
+        code: u32,
+    ) -> LR<()> {
         let holds = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = cx.boolean(v)?;
             Ok(b.guard(x, |b| b.ret(StagedVal::u32(code)))?)
         };
-        self.block_then(b, body, &holds)
+        Self::new(l, Role::Invariant(code), s, None, None).block_then(b, body, &holds)
     }
 
     /// Fails the walk at `site` where `ok` does not hold

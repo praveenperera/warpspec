@@ -125,8 +125,27 @@ impl Purpose for VerdictReady {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verified<P: Purpose> {
     module: Module,
-    shape: Option<SlotShape>,
+    entries: Entries,
     purpose: PhantomData<P>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Entries {
+    Library,
+    Slots(SlotShape),
+    Runner(SlotShape),
+}
+
+impl Verified<VerdictReady> {
+    /// The slot shape only when the complete runner ABI was verified
+    pub fn runner_shape(&self) -> Result<&SlotShape, VerifyError> {
+        match &self.entries {
+            Entries::Runner(shape) => Ok(shape),
+            Entries::Library | Entries::Slots(_) => {
+                Err(malformed(MODULE)("missing runner metadata".into()))
+            }
+        }
+    }
 }
 
 /// A module a verdict may come from
@@ -152,7 +171,10 @@ impl<P: Purpose> Verified<P> {
     /// The shape of its slot functions, for a model that has them; its trace walks are over
     /// these
     pub fn shape(&self) -> Option<&SlotShape> {
-        self.shape.as_ref()
+        match &self.entries {
+            Entries::Library => None,
+            Entries::Slots(shape) | Entries::Runner(shape) => Some(shape),
+        }
     }
 
     /// The module as it was before verification, its trace walks taken out, for a caller that
@@ -180,7 +202,7 @@ impl From<VerifiedModule> for ProbeModule {
     fn from(m: VerifiedModule) -> Self {
         Verified {
             module: m.module,
-            shape: m.shape,
+            entries: m.entries,
             purpose: PhantomData,
         }
     }
@@ -236,18 +258,157 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     let shape = if m.func("enabled").is_some() || m.func("build").is_some() {
         Some(SlotShape::of(&m)?)
     } else {
-        m.check_action_slots().map_err(err)?;
+        m.check_action_slots().map_err(&err)?;
         None
     };
     if let Some(shape) = &shape {
         m.funcs.extend(traced::walks(shape));
     }
     check_module(&m, shape.as_ref())?;
+    let entries = if P::VERDICT && crate::build::declares_runner(&m.consts) {
+        let shape = shape.ok_or_else(|| err("missing slot functions".into()))?;
+        check_runner(&m, &shape)?;
+        Entries::Runner(shape)
+    } else {
+        shape.map_or(Entries::Library, Entries::Slots)
+    };
     Ok(Verified {
         module: m,
-        shape,
+        entries,
         purpose: PhantomData,
     })
+}
+
+// libraries need no search entries, but a lowered model must supply the whole host ABI
+fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
+    let err = malformed(MODULE);
+    if m.meta.layout.is_none()
+        || !shape.family
+        || !shape.has_fault
+        || m.meta.tlc_action_ids.is_empty()
+    {
+        return Err(err(
+            "missing layout, cursor, fault entry or action map".into()
+        ));
+    }
+    crate::build::validate_meta_consts(&m.consts, &m.meta)
+        .map_err(|(name, _)| malformed(&name)("constant disagrees with model metadata".into()))?;
+    for c in crate::build::runner_metadata(&m.meta) {
+        if !m.consts.contains(&c) {
+            return Err(malformed(&c.name)(
+                "missing or inconsistent runner table".into(),
+            ));
+        }
+    }
+    for (name, n) in [
+        ("W", shape.words),
+        ("FAM", shape.famw),
+        ("MASK_WORDS", shape.mask_words),
+    ] {
+        if !m.consts.iter().any(|c| {
+            c.name == name && c.ty == Ty::Int(Int::U64) && c.value == ConstVal::Int(n.into())
+        }) {
+            return Err(malformed(name)(
+                "missing or inconsistent runner width".into(),
+            ));
+        }
+    }
+    if shape.mask_words != (m.meta.tlc_action_ids.len() as u64).div_ceil(64) {
+        return Err(err("slot mask does not cover the action map".into()));
+    }
+    if m.meta.inv_eval_error != warpspec_abi::INV_EVAL_ERROR
+        || m.meta.inv_overflow != warpspec_abi::INV_OVERFLOW
+    {
+        return Err(err("invariant flags disagree with the runner ABI".into()));
+    }
+    let kept = m.meta.init.len() as u64 / shape.words;
+    let initial = kept
+        .checked_add(m.meta.init_pruned.len() as u64)
+        .ok_or_else(|| err("initial state count overflow".into()))?;
+    if initial > m.meta.init_generated
+        || ((!m.meta.init_at.is_empty() || !m.meta.init_pruned.is_empty())
+            && m.meta.init_at.len() as u64 != initial)
+        || m.meta
+            .init_at
+            .iter()
+            .any(|&at| u64::from(at) >= m.meta.init_generated)
+    {
+        return Err(err(
+            "initial state counts disagree with their positions".into()
+        ));
+    }
+    let word = Ty::Int(Int::U64);
+    let code = Ty::Int(Int::U32);
+    let state = (Pass::Ref, Ty::Array(Box::new(word.clone()), shape.words));
+    let index = (Pass::Value, code.clone());
+    let entry = |name: &str, funcs: &[Func], params: &[(Pass, Ty)], sink: bool, ret: &Ty| {
+        let valid = funcs.iter().find(|f| f.name == name).is_some_and(|f| {
+            f.sink == sink
+                && &f.ret == ret
+                && f.params.len() == params.len()
+                && f.params.iter().zip(params).all(|(p, (pass, ty))| {
+                    p.pass == *pass
+                        && f.locals
+                            .get(p.local.0 as usize)
+                            .is_some_and(|d| d.ty == *ty)
+                })
+        });
+        valid
+            .then_some(())
+            .ok_or_else(|| malformed(name)("missing or invalid runner signature".into()))
+    };
+    for (name, sink, ret) in [
+        ("successors", true, &code),
+        ("invariants_hold", false, &code),
+        ("fingerprint", false, &word),
+        ("fingerprint_hi", false, &word),
+    ] {
+        entry(name, &m.funcs, std::slice::from_ref(&state), sink, ret)?;
+    }
+    entry(
+        "invariant_failed",
+        &m.funcs,
+        &[state.clone(), index.clone()],
+        false,
+        &code,
+    )?;
+    // both dispatchers must call the same checks, once each, in configuration order
+    for name in ["invariants_hold", "invariant_failed"] {
+        let f = m
+            .func(name)
+            .ok_or_else(|| malformed(name)("missing dispatcher".into()))?;
+        let mut calls = Vec::new();
+        visit_block(&f.body, &mut |expr| {
+            if let ExprKind::Call { func, .. } = &expr.kind {
+                calls.push(func.as_str());
+            }
+        });
+        let expected = (1..=m.meta.invariant_names.len()).map(crate::build::invariant_entry);
+        if !calls.into_iter().eq(expected) {
+            return Err(malformed(name)(
+                "invariant calls disagree with the check order".into(),
+            ));
+        }
+    }
+    if m.meta.runtime {
+        entry("rt_start", &m.funcs, &[], false, &word)?;
+    }
+    if m.meta.pruned_lowered {
+        let Some(Ok(trace)) = &m.pruned_trace else {
+            return Err(err("missing pruned decoder".into()));
+        };
+        let cursor = (Pass::Ref, Ty::Array(Box::new(word.clone()), shape.famw));
+        entry(
+            "pruned_var",
+            &trace.funcs,
+            &[state, index, cursor, (Pass::Value, word)],
+            false,
+            &Ty::Unit,
+        )?;
+    } else if m.pruned_trace.is_some() || !m.meta.init_pruned.is_empty() {
+        return Err(err("pruned decoding metadata without pruned checks".into()));
+    }
+    Ok(())
 }
 
 /// The model's functions only the CPU calls: for its traces, its replay of Init, its liveness
