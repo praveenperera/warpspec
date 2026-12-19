@@ -29,6 +29,7 @@ to SHARDED, RELEASE_ONLY_SHARDED, or SEPARATE_CLI.
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
   ci_tests.py fast-audit                    runs fixed soundness regressions
+  ci_tests.py audit-matrix FILE             plans workers for the selected audit modules
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
   ci_tests.py plan SUITE                    lists SUITE's shards and checks that they cover it
 """
@@ -433,21 +434,34 @@ def run_fixed(suite, selected, extra):
     run_exact(suite, sorted(selected), len(names), extra)
 
 
+def audit_test_count(module):
+    # estimate capacity only. libtest remains the authority for test selection
+    path = ROOT / "tests" / "soundness_audit" / f"{module}.rs"
+    if not path.is_file():
+        return 1
+    return max(1, sum(line.strip() == "#[test]" for line in path.read_text().splitlines()))
+
+
 def audit_matrix(modules):
-    """Use one known test per selected module as a lower bound on the test count."""
+    """Size the affected matrix without compiling the audit binary."""
     requested = sorted(set(Path(modules).read_text().splitlines()))
     timings = load_timings("soundness_audit")
-    costs = dict.fromkeys(requested, 0)
+    costs = {module: [] for module in requested}
     for name, seconds in timings.items():
         module = name.partition("::")[0]
         if module in costs:
-            costs[module] += seconds
-    # target the mean full shard cost without building the test binary in the planner
+            costs[module].append(seconds)
+    # without measurements, budget two batches of two tests per worker
     limit = RELEASE_ONLY_SHARDED["soundness_audit"]
-    target = sum(timings.values()) / limit if timings else 1
+    target = sum(timings.values()) / limit if timings else 2 * SHARD_THREADS["soundness_audit"]
     fallback = statistics.median(timings.values()) if timings else 1
-    count = math.ceil(sum(cost or fallback for cost in costs.values()) / target)
-    n = max(1, min(limit, len(requested), count))
+    tests = 0
+    duration = 0
+    for module, recorded in costs.items():
+        size = audit_test_count(module)
+        tests += size
+        duration += sum(recorded) + max(0, size - len(recorded)) * fallback
+    n = max(1, min(limit, tests, math.ceil(duration / target)))
     print("audit_shards=" + json.dumps([f"{k}/{n}" for k in range(1, n + 1)]))
     print("audit_modules=" + json.dumps(requested))
 

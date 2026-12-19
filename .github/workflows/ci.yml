@@ -273,6 +273,8 @@ jobs:
           python3 scripts/ci_tests.py run "$PART" $SHARD
 
   audit-plan:
+    env:
+      AFFECTED: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -283,15 +285,24 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: env.AFFECTED == 'true'
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: env.AFFECTED == 'true'
+        with:
+          workspaces: xtask -> target
+          shared-key: test-xtask
+          save-if: false
       - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          AFFECTED: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')) }}
         run: |
           : > "$RUNNER_TEMP/modules"
           if [ "$AFFECTED" = true ]; then
             test -n "$BASE"
-            cargo xtask select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
+            cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
           fi
           python3 scripts/ci_tests.py audit-matrix "$RUNNER_TEMP/modules" >> "$GITHUB_OUTPUT"
 
@@ -441,6 +452,11 @@ jobs:
             echo "::notice::this runner's GPU is not one the Metal backend accepts; skipping the Metal tests"
             echo "supported=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        if: startsWith(matrix.part, 'tlc')
+        with:
+          python-version: "3.13"
 
       - name: Hosted tests (${{ matrix.part }})
         if: matrix.part != 'metal'
