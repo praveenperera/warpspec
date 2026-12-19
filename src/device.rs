@@ -240,10 +240,12 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        Self::standalone(
+        let live = gpu.meta().live();
+        Self::admit(
             Backend::of_dialect(gpu.dialect()),
             claim,
             Admitted::Runnable(gpu),
+            live,
             constraints,
             trace_limit,
         )
@@ -258,10 +260,12 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        Self::standalone(
+        let live = module.meta.live();
+        Self::admit(
             Backend::Cuda(CudaCompiler::DirectPtx),
             claim,
             Admitted::Module(module),
+            live,
             constraints,
             trace_limit,
         )
@@ -280,33 +284,23 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        Self::standalone(
+        Self::admit(
             backend,
             claim,
             Admitted::Meta(meta),
+            meta.live(),
             constraints,
             trace_limit,
         )
     }
 
-    // callers with a bare artifact have no package to certify its obligations
-    fn standalone(
-        backend: Backend,
-        claim: Request,
-        admitted: Admitted<'m>,
-        constraints: ConstraintNames,
-        trace_limit: NonZeroU64,
-    ) -> Result<Self, DeviceStop> {
-        if admitted.meta().live() {
-            return Err(DeviceStop::Request(Mismatch::Liveness));
-        }
-        Self::admit(backend, claim, admitted, constraints, trace_limit)
-    }
-
+    // single owner of device request admission; `checks_liveness` comes from the package when
+    // one certified the artifact, or from the bare artifact's metadata otherwise
     fn admit(
         backend: Backend,
         claim: Request,
         admitted: Admitted<'m>,
+        checks_liveness: bool,
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
@@ -345,7 +339,7 @@ impl<'m> DeviceRequest<'m> {
                 model: meta.check_deadlock,
             })
         })
-        .or_else(|| claim.liveness.then_some(Mismatch::Liveness));
+        .or_else(|| (claim.liveness || checks_liveness).then_some(Mismatch::Liveness));
         if let Some(m) = mismatch {
             return Err(DeviceStop::Request(m));
         }
@@ -449,10 +443,9 @@ pub fn run_package(
     target: Backend,
     package: &CompiledPackage,
     claim: Request,
+    constraints: ConstraintNames,
 ) -> Result<DeviceExit, DeviceStop> {
-    if package.checks_liveness() {
-        return Err(DeviceStop::Request(Mismatch::Liveness));
-    }
+    let checks_liveness = package.checks_liveness();
     let limit = NonZeroU64::MAX;
     let name = claim.model.as_str();
     match target {
@@ -464,7 +457,8 @@ pub fn run_package(
                 target,
                 claim,
                 Admitted::Runnable(&gpu),
-                Default::default(),
+                checks_liveness,
+                constraints,
                 limit,
             )?;
             #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -505,7 +499,8 @@ pub fn run_package(
                         target,
                         claim,
                         Admitted::Module(cuda::sealed(&model)?),
-                        Default::default(),
+                        checks_liveness,
+                        constraints,
                         limit,
                     )
                 }
@@ -519,7 +514,8 @@ pub fn run_package(
                         target,
                         claim,
                         Admitted::Runnable(&gpu),
-                        Default::default(),
+                        checks_liveness,
+                        constraints,
                         limit,
                     )
                 }

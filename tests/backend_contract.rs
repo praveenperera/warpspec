@@ -7,7 +7,9 @@ use warpspec_abi::wire::claim::{
     BfsExit, ClaimError, ExitClaim, ExpansionFault, SearchExit, SuccessorCheck,
 };
 use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
-use warpspec_interp::{CompiledRegisters, CompiledSeenStates, RunConfig, StartupOutcome, startup};
+use warpspec_interp::{
+    CompiledRegisters, CompiledSeenStates, RunConfig, StartupOutcome, Stop, startup,
+};
 
 const CUT: &str = r#"
 ---- MODULE Cut ----
@@ -19,6 +21,7 @@ P == [](x < 2)
 Keep == x < 2
 Step == x' < 2
 Inv == x < 2
+Bad == 1 \div (2 - x) >= 0
 Live == <> (x = 2)
 Show == [count |-> x]
 Post == PrintT(TLCGet("distinct"))
@@ -49,7 +52,8 @@ fn check(cfg: &str, args: &[&str], cuda: Option<&str>, exit: i32) -> Value {
         .args(["check", "Cut.tla", "--json"])
         .args(args)
         .env_remove("WARPSPEC_CPU_BACKEND")
-        .env_remove("WARPSPEC_CUDA_BACKEND");
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU");
     if let Some(compiler) = cuda {
         cmd.env("WARPSPEC_CUDA_BACKEND", compiler);
     }
@@ -106,14 +110,34 @@ fn forced_cpu_runners() {
     for cpu in ["jit", "rustc"] {
         cut(&["--cpu", "--cpu-backend", cpu], None, "cpu", Some(cpu));
     }
+    let interp = check(
+        "CONSTRAINT Bad",
+        &["--cpu", "--cpu-backend", "interp"],
+        None,
+        255,
+    );
+    assert_eq!(interp["backend"], "cpu", "{interp}");
+    assert_eq!(interp["cpu_backend"], "interp", "{interp}");
+    assert_eq!(interp["result"], "error", "{interp}");
+    assert!(interp["gpu_ineligible"].is_null(), "{interp}");
+    assert_eq!(interp["stats"]["generated"], 3, "{interp}");
+    assert_eq!(interp["stats"]["distinct"], 2, "{interp}");
+    let rows = interp["trace"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["vars"]["x"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
 }
 
 #[test]
 fn cpu_selection_bypasses_device_admission() {
     for (args, cpu) in [
         (&["--cpu"][..], "jit"),
-        (&["--cpu-backend", "jit"], "jit"),
-        (&["--cpu-backend", "rustc"], "rustc"),
+        (&["--cpu", "--cpu-backend", "jit"], "jit"),
+        (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
+        (&["--cpu", "--cpu-backend", "interp"], "interp"),
         (&["--cpu-backend", "interp"], "interp"),
     ] {
         let r = check("", args, Some("oxide"), 0);
@@ -122,6 +146,40 @@ fn cpu_selection_bypasses_device_admission() {
         assert!(r["gpu_ineligible"].is_null());
         assert_eq!(r["stats"]["generated"], 4);
     }
+    // --cpu-backend without --cpu still selects the CPU engine on GPU fallback
+    let fallback = check("", &["--cpu-backend", "rustc"], Some("oxide"), 0);
+    assert_eq!(fallback["backend"], "cpu");
+    assert_eq!(fallback["cpu_backend"], "rustc");
+    assert_eq!(fallback["gpu_ineligible"]["outcome"], "cpu_fallback");
+    assert_eq!(fallback["gpu_ineligible"]["blockers"][0]["kind"], "mode");
+}
+
+// GPU ordered records cannot yet name a raising CONSTRAINT, so the device returns
+// DeviceStop::Evidence; both forced --gpu and automatic mode must stop rather than
+// quietly retrying on the CPU
+fn check_constraint_div_zero_stops_without_cpu_fallback(args: &[&str], cuda: Option<&str>) {
+    let r = check("CONSTRAINT Bad", args, cuda, 1);
+    assert_eq!(r["result"], "stopped", "{r}");
+    assert_eq!(r["error"]["kind"], "runner", "{r}");
+    assert_eq!(r["error"]["reason"], "unsupported", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("constraint the device does not name")),
+        "{r}"
+    );
+    for key in [
+        "backend",
+        "cpu_backend",
+        "device",
+        "threads",
+        "stats",
+        "trace",
+        "violation",
+        "gpu_ineligible",
+    ] {
+        assert!(r[key].is_null(), "{key} must be null: {r}");
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -129,6 +187,8 @@ fn cpu_selection_bypasses_device_admission() {
 fn metal_and_automatic_selection() {
     cut(&["--gpu"], None, "metal", None);
     cut(&[], None, "metal", None);
+    check_constraint_div_zero_stops_without_cpu_fallback(&["--gpu"], None);
+    check_constraint_div_zero_stops_without_cpu_fallback(&[], None);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -139,12 +199,114 @@ fn cuda_compilers() {
         .is_err()
     {
         let r = check("", &["--gpu"], None, 1);
+        assert_eq!(r["error"]["kind"], "gpu_unavailable");
         assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
         assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
         return;
     }
     for compiler in ["ptx", "nvrtc"] {
         cut(&["--gpu"], Some(compiler), "gpu", None);
+        check_constraint_div_zero_stops_without_cpu_fallback(&["--gpu"], Some(compiler));
+        check_constraint_div_zero_stops_without_cpu_fallback(&[], Some(compiler));
+    }
+}
+
+#[test]
+fn text_output_reports_decline_note_and_forced_refusal_hint() {
+    let dir = fixture("");
+    let run_text = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "Cut.tla"])
+            .args(args)
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_NO_GPU")
+            .env("WARPSPEC_CUDA_BACKEND", "oxide")
+            .output()
+            .unwrap()
+    };
+    let fallback = run_text(&[]);
+    assert_eq!(fallback.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&fallback.stderr);
+    assert!(
+        stderr.contains("GPU ineligible") && stderr.contains("oxide"),
+        "expected GPU fallback note on stderr: {stderr:?}"
+    );
+    // fallback note also appears on stderr when the CPU fallback itself stops
+    let fallback_stop = run_text(&["--cpu-backend", "jit", "--threads", "2"]);
+    assert_eq!(fallback_stop.status.code(), Some(1));
+    let stop_stderr = String::from_utf8_lossy(&fallback_stop.stderr);
+    assert!(
+        stop_stderr.contains("GPU ineligible") && stop_stderr.contains("oxide"),
+        "expected GPU fallback note on stopped CPU fallback stderr: {stop_stderr:?}"
+    );
+    let quiet = run_text(&["--quiet"]);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(
+        quiet.stderr.is_empty(),
+        "expected --quiet to suppress stderr note: {:?}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    let refused = run_text(&["--gpu"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("hint: run with --cpu"),
+        "expected forced refusal hint on stderr: {refused_err:?}"
+    );
+    let refused_json = check("", &["--gpu"], Some("oxide"), 1);
+    assert_eq!(refused_json["error"]["hint"], "run with --cpu");
+    // preflight refusals that CPU also refuses carry no misleading "run with --cpu" hint
+    let no_cpu_hint = check("", &["--gpu", "--continue"], None, 1);
+    assert_eq!(no_cpu_hint["result"], "stopped", "{no_cpu_hint}");
+    assert!(no_cpu_hint["error"]["hint"].is_null(), "{no_cpu_hint}");
+    // WARPSPEC_NO_GPU keeps checks off the GPU in both forced and automatic modes
+    let no_gpu_forced = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "Cut.tla", "--json", "--gpu"])
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env("WARPSPEC_NO_GPU", "1")
+        .output()
+        .unwrap();
+    assert_eq!(no_gpu_forced.status.code(), Some(1));
+    let no_gpu_forced_json: Value = serde_json::from_slice(&no_gpu_forced.stdout).unwrap();
+    assert_eq!(
+        no_gpu_forced_json["error"]["kind"], "gpu_unavailable",
+        "{no_gpu_forced_json}"
+    );
+    assert_eq!(
+        no_gpu_forced_json["gpu_ineligible"]["blockers"][0]["subject"]["name"], "WARPSPEC_NO_GPU",
+        "{no_gpu_forced_json}"
+    );
+    let no_gpu_auto = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "Cut.tla", "--json"])
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env("WARPSPEC_NO_GPU", "1")
+        .output()
+        .unwrap();
+    assert_eq!(no_gpu_auto.status.code(), Some(0));
+    let no_gpu_auto_json: Value = serde_json::from_slice(&no_gpu_auto.stdout).unwrap();
+    assert_eq!(no_gpu_auto_json["backend"], "cpu", "{no_gpu_auto_json}");
+    assert_eq!(
+        no_gpu_auto_json["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{no_gpu_auto_json}"
+    );
+    assert!(
+        no_gpu_auto_json["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().is_some_and(|s| s.contains("WARPSPEC_NO_GPU"))),
+        "expected fallback note in JSON notes: {no_gpu_auto_json}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let no_cuda = check("", &["--gpu"], Some("ptx"), 1);
+        assert_eq!(no_cuda["error"]["kind"], "gpu_unavailable", "{no_cuda}");
+        assert_eq!(no_cuda["gpu_ineligible"]["blockers"][0]["kind"], "device");
     }
 }
 
@@ -247,8 +409,15 @@ fn damaged_evidence_never_settles() {
                 )
             };
             bind(claim)?;
-            let rejected = bind(swapped).and_then(|bound| ready.accept_claim(bound));
-            assert!(rejected.is_err());
+            let Err(Stop::Unsupported(msg)) =
+                bind(swapped).and_then(|bound| ready.accept_claim(bound))
+            else {
+                panic!("expected swapped check claim to stop with Stop::Unsupported");
+            };
+            assert_eq!(
+                msg, "compiled evidence differs from the started interpreter",
+                "unexpected rejection stop message: {msg:?}"
+            );
             Ok(())
         },
     )

@@ -134,9 +134,14 @@ pub fn warpspec(args: &[&str]) -> Command {
     let cold = args
         .windows(2)
         .any(|w| w[0] == "--cpu-backend" && w[1] == AUTO_COLD);
+    let has_cpu_backend = args.windows(2).any(|w| w[0] == "--cpu-backend");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-    cmd.args(args.iter().map(|a| cpu_backend(a)))
-        .env_remove("WARPSPEC_CACHE_MAX")
+    cmd.args(args.iter().map(|a| cpu_backend(a)));
+    // pin --cpu whenever a test names --cpu-backend so GPU hosts still exercise CPU backends
+    if has_cpu_backend && !args.contains(&"--cpu") && !args.contains(&"--gpu") {
+        cmd.arg("--cpu");
+    }
+    cmd.env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .env_remove("WARPSPEC_TIER0_RACE")

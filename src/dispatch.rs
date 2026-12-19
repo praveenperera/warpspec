@@ -153,19 +153,17 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
     Ok(Plan { slots })
 }
 
+pub(super) const BOUNDED_REASON: &str = "fixed table capacity or parallel search";
+
 pub(crate) fn check(mut r: Request) -> ExitCode {
-    let json = match r.effects.output {
-        Output::Json => true,
-        Output::Text { quiet: _ } => false,
-    };
-    let mut output = report::Output::new(&r, json);
+    let mut output = report::Output::new(&r);
     let mut startup_prints = vec![];
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
             let mut stop = reason.stop();
             if let Backend::Gpu { cuda } = r.backend {
-                stop = eligibility::mode(cuda, stop.message(), &mut output);
+                stop = eligibility::mode_without_cpu(cuda, stop.message(), &mut output);
             }
             return output.show(Err(stop), startup_prints);
         }
@@ -273,11 +271,7 @@ fn execute(
     };
     let fallback = |ready, why, output| policy.decline(ready, Stop::Unsupported(why), output);
     if bounded {
-        return fallback(
-            ready,
-            "fixed table capacity or parallel search".into(),
-            output,
-        );
+        return fallback(ready, BOUNDED_REASON.into(), output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),

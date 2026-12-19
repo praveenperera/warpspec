@@ -14,6 +14,7 @@ pub(crate) fn usage(message: &str) {
         StopKind::Usage,
         None,
         message,
+        None,
         &[],
         Evidence::None,
     );
@@ -26,7 +27,7 @@ pub(super) fn show(
     post: Option<Value>,
 ) -> ExitCode {
     let message = stop.message().to_owned();
-    let (kind, reason, prints) = match stop {
+    let (mut kind, mut reason, prints) = match stop {
         Stop::UnsupportedAfterStartup { startup, .. } => {
             (StopKind::Runner, Some("unsupported"), startup)
         }
@@ -37,11 +38,22 @@ pub(super) fn show(
         Stop::TableFull(p) => (StopKind::Capacity, None, p.prints),
         Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, None, startup),
     };
+    let mut hint = None;
+    if kind == StopKind::Runner
+        && let Some(decline) = output.decline.as_ref().filter(|d| d.is_refused())
+    {
+        kind = decline.stop_kind();
+        if kind != StopKind::Runner {
+            reason = None;
+        }
+        hint = decline.hint();
+    }
     publish(
         output,
         kind,
         reason,
         &message,
+        hint,
         &prints,
         post.map_or(Evidence::None, Evidence::Post),
     )
@@ -52,12 +64,13 @@ fn publish(
     kind: StopKind,
     reason: Option<&str>,
     message: &str,
+    hint: Option<&str>,
     prints: &[Vec<String>],
     evidence: Evidence,
 ) -> ExitCode {
     if output.json {
         let mut out = output.envelope("stopped", kind.exit_code(), prints);
-        out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":null});
+        out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
         if let Some(reason) = reason {
             out["error"]["reason"] = json!(reason);
         }
@@ -68,10 +81,14 @@ fn publish(
         }
         println!("{out}");
     } else {
+        output.emit_fallback_note();
         for p in prints {
             println!("{}", warpspec_interp::print_text(p));
         }
         eprintln!("{}: {message}", reason.unwrap_or(kind.as_wire()));
+        if let Some(hint) = hint {
+            eprintln!("hint: {hint}");
+        }
     }
     ExitCode::from(kind.exit_code())
 }
@@ -156,6 +173,7 @@ impl Overflow {
             StopKind::Runner,
             None,
             &message,
+            None,
             &startup,
             Evidence::Overflow(self),
         )

@@ -30,6 +30,7 @@ pub(crate) struct Output {
     path: Option<(Path, Instant)>,
     request: Option<Invocation>,
     json: bool,
+    quiet: bool,
     no_trace: bool,
 }
 
@@ -40,7 +41,11 @@ impl Output {
     pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
         self.path = Some((path, started));
     }
-    pub(crate) fn new(r: &Request, json: bool) -> Self {
+    pub(crate) fn new(r: &Request) -> Self {
+        let (json, quiet) = match r.effects.output {
+            crate::request::Output::Json => (true, false),
+            crate::request::Output::Text { quiet } => (false, quiet),
+        };
         let mode = match r.mode {
             Mode::Bfs | Mode::Continue => "exhaustive",
             Mode::Dfid(_) => "dfid",
@@ -69,6 +74,7 @@ impl Output {
                 started: Instant::now(),
             }),
             json,
+            quiet,
             no_trace: r.effects.no_trace,
         }
     }
@@ -78,6 +84,14 @@ impl Output {
             Ok(Completion::Answer(answer)) => answer.publish(&self, startup),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
             Err(stop) => stop::show(&self, stop, startup, None),
+        }
+    }
+
+    pub(super) fn emit_fallback_note(&self) {
+        if !self.quiet
+            && let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback())
+        {
+            eprintln!("{}", decline.note());
         }
     }
 
@@ -97,6 +111,12 @@ impl Output {
             out["cfg"] = json!(r.cfg);
             out["mode"] = json!(r.mode);
             out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
+            if let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback()) {
+                out["notes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(decline.note()));
+            }
             if let Some((path, started)) = &self.path {
                 out["timings"]["run_s"] = json!(started.elapsed().as_secs_f64());
                 let cpu = match path {

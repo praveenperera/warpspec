@@ -222,7 +222,9 @@ fn backend_environment_and_precedence() {
         assert_eq!(r["stats"]["distinct"], 3);
     }
     let r = run(
-        check(&dir).env(key, "bogus").args(["--cpu-backend", "jit"]),
+        check(&dir)
+            .env(key, "bogus")
+            .args(["--cpu", "--cpu-backend", "jit"]),
         0,
     );
     assert_eq!(r["cpu_backend"], "jit");
@@ -341,6 +343,7 @@ fn check_options_reach_the_search_and_report() {
     // compile options (--tlc-ints, --int-bits, --seq-words, --set-cap) reach compilation cleanly
     let r = run(
         check(&dir).args([
+            "--cpu",
             "--cpu-backend",
             "jit",
             "--tlc-ints",
@@ -353,7 +356,7 @@ fn check_options_reach_the_search_and_report() {
     );
     assert_eq!(r["cpu_backend"], "jit");
     let r = run(
-        check(&dir).args(["--cpu-backend", "jit", "--int-bits", "8"]),
+        check(&dir).args(["--cpu", "--cpu-backend", "jit", "--int-bits", "8"]),
         0,
     );
     assert_eq!(r["cpu_backend"], "jit");
@@ -435,7 +438,9 @@ fn environment_policies_cannot_be_silently_ignored() {
         "WARPSPEC_CUDA_BACKEND",
     ] {
         let r = run(
-            check(&dir).arg("--cpu-backend").arg("jit").env(key, "   "),
+            check(&dir)
+                .args(["--cpu", "--cpu-backend", "jit"])
+                .env(key, "   "),
             0,
         );
         assert_eq!(r["result"], "ok", "{key}: {r}");

@@ -125,6 +125,40 @@ impl DeviceStop {
         )
     }
 
+    /// Separates pre-execution or capacity declines (which automatic mode may retry on the
+    /// CPU) from mid-run driver failures, metadata corruption, request mismatches, or broken
+    /// evidence (which must stop in both forced and automatic modes)
+    pub fn into_decline_blocker(self) -> Result<warpspec_lir::Blocker, Self> {
+        let blocker = |kind, why: String| warpspec_lir::Blocker::new(kind, why, "run with --cpu");
+        match self {
+            Self::Lowering(b) => Ok(*b),
+            Self::Device(m) => Ok(blocker(warpspec_lir::gpu::Kind::Device, m)),
+            Self::Load(m) => Ok(blocker(warpspec_lir::gpu::Kind::KernelCompile, m)),
+            Self::Memory(m) => Ok(blocker(warpspec_lir::gpu::Kind::Capacity, m)),
+            Self::Request(Mismatch::Liveness) => Ok(blocker(
+                warpspec_lir::gpu::Kind::Liveness,
+                Mismatch::Liveness.to_string(),
+            )),
+            Self::Metadata(Metadata::Checks(checks)) => Ok(checks.into_blocker("GPU")),
+            other @ (Self::Driver(_)
+            | Self::Evidence(_)
+            | Self::Claim(_)
+            | Self::Metadata(
+                Metadata::Init(_) | Metadata::UnnamedInvariant(_) | Metadata::NoSlots,
+            )
+            | Self::Request(
+                Mismatch::Search(_)
+                | Mismatch::Words { .. }
+                | Mismatch::Deadlock { .. }
+                | Mismatch::Storage
+                | Mismatch::Backend { .. }
+                | Mismatch::Package
+                | Mismatch::Model
+                | Mismatch::Unbound,
+            )) => Err(other),
+        }
+    }
+
     fn of_search(error: SearchError) -> Self {
         match error {
             SearchError::Device(m) => Self::Device(m),
