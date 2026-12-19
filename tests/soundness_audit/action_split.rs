@@ -465,3 +465,49 @@ Inv == x = 0
         }
     }
 }
+
+#[test]
+fn recursive_disjunction_walks_until_the_last_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    for (init, n, first) in [("b = TRUE", 1, true), (r"b \in BOOLEAN", 2, false)] {
+        for (next, exit) in [
+            (r"Test /\ x' = x + 1 /\ b' = b", 75),
+            (r"x' = x + 1 /\ Test /\ b' = b", 75),
+            (r"x' = x + 1 /\ b' = b /\ Test", 0),
+        ] {
+            let source = format!(
+                r"---- MODULE M ----
+EXTENDS Integers
+VARIABLES b, x
+RECURSIVE AllPos(_)
+AllPos(S) == S = {{}} \/ (LET e == CHOOSE y \in S : TRUE IN e > 0 /\ AllPos(S \ {{e}}))
+Init == {init} /\ x = 0
+Next == x < 2 /\ {next}
+===="
+            )
+            .replace("Test", "AllPos(IF b THEN {1} ELSE {2})");
+            let (spec, cfg) = write_spec(
+                dir.path(),
+                "M",
+                &source,
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            );
+            for backend in ENGINES {
+                let (code, v) = check(&spec, &cfg, backend, &[]);
+                assert_eq!(code, Some(exit), "{backend} {next}: {v}");
+                assert_eq!(v["stats"]["init"], n);
+                assert_eq!(v["stats"]["init_generated"], n);
+                if exit == 75 {
+                    assert_eq!(counts(&v), (n + 1, n + 1, 2));
+                    assert_eq!(v["error"]["kind"], "next_evaluation");
+                    assert_eq!(v["error"]["action"], "Next");
+                    assert_eq!(v["trace"].as_array().unwrap().len(), 1);
+                    assert_eq!(v["trace"][0]["vars"], serde_json::json!({"x":0, "b":first}));
+                } else {
+                    assert_eq!(counts(&v), (3 * n, 3 * n, 3));
+                    assert!(v["trace"].is_null() && v["error"].is_null());
+                }
+            }
+        }
+    }
+}

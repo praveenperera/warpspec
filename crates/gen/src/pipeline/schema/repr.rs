@@ -16,7 +16,7 @@ use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
 
 use crate::pipeline::analysis::{Cover, Iv};
 use crate::pipeline::types::{
-    Bounds, CompileOptions, CompileTarget, DeclineReason, Sort, VarRepr, Width,
+    Bounds, CompileOptions, CompileTarget, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
 };
 
 /// A sequence length or set cardinality no fact bounds
@@ -183,8 +183,10 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
                 | Node::Rec(_)
                 | Node::Fun(_) => None,
             });
-            let (lo, hi) = ints.fold((i64::MAX, i64::MIN), |(l, h), i| (l.min(i), h.max(i)));
-            (Sort::Int, int_bounds(Iv::closed(lo, hi)))
+            (
+                Sort::Int,
+                int_bounds(Iv::enclosing(ints).expect("nonempty integer cover")),
+            )
         }
         Kind::Set => {
             let ps = parts(vs);
@@ -388,6 +390,10 @@ pub(crate) fn repr_of(
             let (er, ew) = repr_of(s, elem, opts, target, tree, var)?;
             let max_len = match *max_len {
                 OPEN_LEN => open_seq_len(ew, opts),
+                n if opts.seq_cap_room => n
+                    .checked_add(1)
+                    .filter(|&v| v != OPEN_LEN)
+                    .ok_or_else(|| limit(var))?,
                 n => n,
             };
             let len = Width::try_bits_for_count(u64::from(max_len) + 1, var)?;
@@ -455,6 +461,53 @@ fn open_seq_len(elem: Width, opts: &CompileOptions) -> u32 {
     };
     let words = opts.seq_words.unwrap_or(if per_word < 8 { 2 } else { 1 });
     per_word.saturating_mul(words).max(1)
+}
+
+/// Exact bounds determine the layout once. Only an explicitly fixed budget
+/// can refuse that layout, before any state is packed
+pub(super) fn admit(
+    name: &str,
+    bounds: &Bounds,
+    repr: &VarRepr,
+    opts: &CompileOptions,
+) -> Result<(), DeclineReason> {
+    if !opts.no_auto_widen {
+        return Ok(());
+    }
+    let limit = match (bounds, repr) {
+        (
+            Bounds::IntRange {
+                open_low: false,
+                open_high: false,
+                ..
+            },
+            VarRepr::Int { bits, .. },
+        ) if !opts.tlc_ints => {
+            let available = opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS);
+            (bits.bits() > available).then_some(EncodingLimit::Integer {
+                bits: bits.bits(),
+                available,
+            })
+        }
+        (Bounds::SeqLen { max_len, .. }, VarRepr::Seq { word_bits, .. })
+            if *max_len != OPEN_LEN =>
+        {
+            let available =
+                open_seq_len(*word_bits, opts).saturating_add(u32::from(opts.seq_cap_room));
+            (*max_len > available).then_some(EncodingLimit::Sequence {
+                len: *max_len,
+                available,
+            })
+        }
+        _ => None,
+    };
+    match limit {
+        Some(limit) => Err(DeclineReason::Encoding {
+            name: name.to_owned(),
+            limit,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// An integer's storage: its proven range, with room past an open side

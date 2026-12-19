@@ -39,11 +39,13 @@ mod rules;
 mod solve;
 mod transfer;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
+use warpspec_sema::hir::{
+    Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId, VarId,
+};
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
 };
@@ -95,6 +97,8 @@ pub enum Application<'p> {
     Selected(Selection<'p>),
     /// A built-in with eager value operands only
     EagerOperands(BuiltinId, &'p [Expr]),
+    /// Read an unbuilt constructor's domain without materializing its entries
+    LazyDomain(&'p Expr),
     /// SelectSeq takes an eager sequence and a separately resolved operator
     SelectSeq(&'p Expr, JavaOperator, &'p Expr),
 }
@@ -104,6 +108,8 @@ pub enum Application<'p> {
 pub enum Selection<'p> {
     /// Evaluate the domain, then the key, then only the selected entry
     Constructor {
+        /// The LET frame that owns this constructor, or the caller for a literal
+        scope: Option<LocalSlot>,
         /// Function target whose domain evaluation is recorded
         target: &'p Expr,
         /// Eager key evaluated in the caller
@@ -131,6 +137,12 @@ pub enum Selection<'p> {
 /// Entry and application facts are separate from the joined effect summary
 #[derive(Default)]
 pub(super) struct Applications<'p> {
+    /// Longest intermediate sequence reached by an append or concatenation
+    pub(super) sequence_room: u32,
+    /// Sequence lengths read by a constraint, resolved through deferred calls
+    pub(super) constrained_sequences: BTreeSet<VarId>,
+    /// Current-state reads needed to enumerate a domain, by action root
+    pub(super) domain_reads: HashMap<ExprId, BTreeSet<VarId>>,
     sites: HashMap<(ExprId, Entry), Application<'p>>,
     domains: HashMap<OpId, CanonValue>,
     pub(super) operators: HashMap<ExprId, OperatorSource<'p>>,

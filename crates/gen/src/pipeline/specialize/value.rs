@@ -30,11 +30,13 @@ use super::{
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, Sort, Stmt, each_stmt,
 };
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, ExprClass};
 
 /// What a walk wants of the value it computes
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Demand {
+    /// Only a lazy constructor's domain, in its lexical frame
+    Domain,
     /// The value as it is
     Value,
     /// A set whose canonical members must preserve the assignment stream
@@ -147,6 +149,9 @@ impl<'a> Spec<'a> {
                     return self.call_local(*slot, args, env, st, d);
                 }
                 Application::EagerOperands(b, args) => self.builtin(*b, args, env, st, e)?,
+                Application::LazyDomain(operand) => {
+                    self.value_by(operand, env, st, Demand::Domain)?
+                }
                 Application::Walk | Application::Predicate | Application::Value => {
                     return unsupported("call without a value application proof");
                 }
@@ -232,6 +237,12 @@ impl<'a> Spec<'a> {
             }
             ExprKind::SetFilter(b, p) => self.filter_value(b, p, env, st, e)?,
             ExprKind::SetMap(body, binds) => self.map(body, binds, env, st, e)?,
+            ExprKind::FuncCons(binds, _) if matches!(d, Demand::Domain) => {
+                let [bind] = binds.as_slice() else {
+                    return unsupported("a lazy domain of several bounds");
+                };
+                return self.value(&bind.set, env, st);
+            }
             ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e)?,
             ExprKind::Tuple(xs) => {
                 let mut vs = Vec::with_capacity(xs.len());
@@ -274,6 +285,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
+            Demand::Domain => unsupported("a lazy domain without its constructor"),
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
         }
@@ -355,6 +367,9 @@ impl<'a> Spec<'a> {
     fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
+            Mode::Next if self.current.contains_key(&v) => {
+                Ok(CoreVal::Static(self.current[&v].clone()))
+            }
             Mode::Next | Mode::State | Mode::Step => {
                 let sort = self.var_sort(v);
                 Ok(self.b.bind(CoreExpr::ReadVar(v), sort))
@@ -490,6 +505,10 @@ impl<'a> Spec<'a> {
 
     /// Whether specializing `e` in `env` may perform an effect
     pub(super) fn has_effects(&self, e: &Expr, env: &Env<'a>) -> bool {
+        // the solve sees through nested binder frames, unlike a structural scan
+        if let Some(class) = self.analysis.expr_classes.get(&e.id()) {
+            return !matches!(class, ExprClass::ValuePure | ExprClass::ValueFault);
+        }
         let mut hit = false;
         self.scan_effects(e, env, Frames::Known, &mut hit, 0);
         hit
@@ -1098,11 +1117,24 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         match plan {
             Selection::Constructor {
-                bind, key, body, ..
+                scope,
+                bind,
+                key,
+                body,
+                ..
             } => {
+                let base = match scope {
+                    Some(slot) => {
+                        let Some((_, frame)) = lookup(env, *slot) else {
+                            return unsupported("a constructor outside its LET frame");
+                        };
+                        frame
+                    }
+                    None => env.clone(),
+                };
                 let inner = self.lambda_frames(
                     std::slice::from_ref(*bind),
-                    env,
+                    &base,
                     std::slice::from_ref(*key),
                     env,
                     st,

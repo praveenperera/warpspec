@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Literal, LocalSlot, OpId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetGroup, Literal, LocalSlot, OpId};
 use warpspec_sema::startup::CompilerInput;
 
 use super::callgraph::{CallGraph, refs};
@@ -171,7 +171,7 @@ fn loop_foldable(input: &CompilerInput<'_>, id: OpId) -> bool {
         ..Tail::default()
     };
     let mut facts = Vec::new();
-    tail(id, &op.body, 0, &mut facts, &mut t);
+    tail(id, &op.body, &mut Vec::new(), &mut facts, &mut t);
     t.ok && t.calls > 0 && t.exits && t.measures.is_some_and(|m| !m.is_empty())
 }
 
@@ -181,9 +181,38 @@ fn calls_self(id: OpId, e: &Expr) -> bool {
     out.contains(&id)
 }
 
-fn tail<'p>(id: OpId, e: &'p Expr, depth: u32, facts: &mut Vec<Fact<'p>>, t: &mut Tail) {
+fn tail<'p>(
+    id: OpId,
+    e: &'p Expr,
+    frames: &mut Vec<&'p LetGroup>,
+    facts: &mut Vec<Fact<'p>>,
+    t: &mut Tail,
+) {
+    let depth = frames.len() as u32;
     match &e.kind {
-        ExprKind::Label(x) => tail(id, x, depth, facts, t),
+        ExprKind::Label(x) => tail(id, x, frames, facts, t),
+        ExprKind::And(xs) | ExprKind::Or(xs) => {
+            let Some((last, prefix)) = xs.split_last() else {
+                t.exits = true;
+                return;
+            };
+            if prefix.iter().any(|x| calls_self(id, x)) {
+                t.ok = false;
+                return;
+            }
+            t.exits |= !prefix.is_empty();
+            let before = facts.len();
+            // an action visits later disjuncts even when an earlier one held
+            if matches!(e.kind, ExprKind::And(_)) {
+                facts.extend(prefix.iter().map(|cond| Fact {
+                    cond,
+                    held: true,
+                    depth,
+                }));
+            }
+            tail(id, last, frames, facts, t);
+            facts.truncate(before);
+        }
         ExprKind::If(c, a, b) => {
             if calls_self(id, c) {
                 t.ok = false;
@@ -195,7 +224,7 @@ fn tail<'p>(id: OpId, e: &'p Expr, depth: u32, facts: &mut Vec<Fact<'p>>, t: &mu
                     held,
                     depth,
                 });
-                tail(id, branch, depth, facts, t);
+                tail(id, branch, frames, facts, t);
                 facts.pop();
             }
         }
@@ -210,11 +239,11 @@ fn tail<'p>(id: OpId, e: &'p Expr, depth: u32, facts: &mut Vec<Fact<'p>>, t: &mu
                     held: true,
                     depth,
                 });
-                tail(id, x, depth, facts, t);
+                tail(id, x, frames, facts, t);
                 facts.pop();
             }
             match other {
-                Some(o) => tail(id, o, depth, facts, t),
+                Some(o) => tail(id, o, frames, facts, t),
                 // no arm matching is TLC's error, a path that ends
                 None => t.exits = true,
             }
@@ -224,12 +253,21 @@ fn tail<'p>(id: OpId, e: &'p Expr, depth: u32, facts: &mut Vec<Fact<'p>>, t: &mu
                 t.ok = false;
                 return;
             }
-            tail(id, body, depth + 1, facts, t);
+            frames.push(g);
+            tail(id, body, frames, facts, t);
+            frames.pop();
         }
         ExprKind::Call(callee, args) if *callee == id => {
             t.calls += 1;
             let shrinks: BTreeSet<u32> = (0..args.len() as u32)
-                .filter(|&i| shrinking(&args[i as usize], LocalSlot { depth, idx: i }, facts))
+                .filter(|&i| {
+                    shrinking(
+                        &args[i as usize],
+                        LocalSlot { depth, idx: i },
+                        facts,
+                        frames,
+                    )
+                })
                 .collect();
             // one parameter must shrink on every call, or calls could trade off forever
             t.measures = Some(match t.measures.take() {
@@ -260,14 +298,14 @@ fn lit_int(e: &Expr) -> Option<i64> {
 
 /// Whether `a`, passed for parameter `p`, is strictly smaller than `p` on a well-founded
 /// measure under `facts`
-fn shrinking(a: &Expr, p: LocalSlot, facts: &[Fact<'_>]) -> bool {
+fn shrinking(a: &Expr, p: LocalSlot, facts: &[Fact<'_>], frames: &[&LetGroup]) -> bool {
     match &a.kind {
         ExprKind::Builtin(BuiltinId::Tail, xs) => matches!(xs.as_slice(), [s] if is_local(s, p)),
         ExprKind::Builtin(BuiltinId::SetMinus, xs) => match xs.as_slice() {
             [s, one] if is_local(s, p) => match &one.kind {
                 ExprKind::SetEnum(ys) => matches!(
                     ys.as_slice(),
-                    [y] if matches!(&y.kind, ExprKind::Choose(b, _) if !b.tuple && is_local(&b.set, p))
+                    [y] if chosen_from(y, p, frames)
                 ),
                 _ => false,
             },
@@ -281,6 +319,27 @@ fn shrinking(a: &Expr, p: LocalSlot, facts: &[Fact<'_>]) -> bool {
         },
         _ => false,
     }
+}
+
+/// A successful CHOOSE removes a member of the very set being reduced, including
+/// when a LET names it in an enclosing frame
+fn chosen_from(y: &Expr, mut p: LocalSlot, frames: &[&LetGroup]) -> bool {
+    let choice = if let ExprKind::Local(slot) = y.kind {
+        let Some(frame) = frames.iter().rev().nth(slot.depth as usize) else {
+            return false;
+        };
+        let Some(def) = frame.defs.get(slot.idx as usize) else {
+            return false;
+        };
+        if !def.params.is_empty() {
+            return false;
+        }
+        p.depth -= slot.depth;
+        &def.body
+    } else {
+        y
+    };
+    matches!(&choice.kind, ExprKind::Choose(b, _) if !b.tuple && is_local(&b.set, p))
 }
 
 /// Whether a fact bounds the parameter `idx` below by a constant

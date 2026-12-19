@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 
 use warpspec_abi::FaultKind;
 use warpspec_lir::ir::LayoutId;
@@ -33,14 +34,63 @@ pub struct CompileOptions {
     pub seq_words: Option<u32>,
     /// Override sparse-set element capacity (`--set-cap`)
     pub set_cap: Option<u32>,
+    /// Reserve an extra entry for a constrained sequence
+    pub seq_cap_room: bool,
+    /// Refuse a proven width beyond the requested room rather than enlarge it
+    pub no_auto_widen: bool,
+    /// Largest allowed generated model, in bytes
+    pub max_code_bytes: Option<NonZeroU64>,
+    /// Largest allowed number of core temporaries
+    pub max_temps: Option<NonZeroU64>,
 }
 
-/// Why the compiler declines to compile a specification and hands it to `warpspec-interp`
+/// A proved storage need beyond the room the caller permitted
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodingLimit {
+    /// Bits needed for a state integer
+    Integer { bits: u32, available: u32 },
+    /// Entries needed for a state sequence
+    Sequence { len: u32, available: u32 },
+}
+
+impl fmt::Display for EncodingLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Integer { bits, available } => {
+                write!(f, "needs {bits} integer bits, has {available}")
+            }
+            Self::Sequence { len, available } => {
+                write!(f, "needs {len} sequence entries, has {available}")
+            }
+        }
+    }
+}
+
+/// The resource measured against a generation limit
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Budget {
+    /// Size of the generated Rust model
+    CodeBytes,
+    /// Number of temporaries in the core program
+    Temporaries,
+}
+
+/// Why the compiler did not produce a runnable model
 ///
 /// Strictly distinct from `warpspec_value::TlcError`: a decline is never catchable as a TLA+
 /// runtime error and never changes an answer
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclineReason {
+    /// The generated artifact exceeds a ceiling the caller selected
+    Budget {
+        what: Budget,
+        size: u64,
+        limit: NonZeroU64,
+    },
+    /// Init faults before producing any state for a compiled search
+    InitialEvaluation,
+    /// A named slot exceeds its fixed width before the search starts
+    Encoding { name: String, limit: EncodingLimit },
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
     /// caching (Class C)
     IdentitySensitive {
@@ -74,6 +124,15 @@ pub enum DeclineReason {
 impl fmt::Display for DeclineReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Budget { what, size, limit } => {
+                let what = match what {
+                    Budget::CodeBytes => "generated Rust bytes (--max-code-mb)",
+                    Budget::Temporaries => "temporary count (--max-temps)",
+                };
+                write!(f, "{what}: {size} exceeds the limit of {limit}")
+            }
+            Self::InitialEvaluation => f.write_str("Init fails before the first state"),
+            Self::Encoding { name, limit } => write!(f, "encoding overflow: {name} {limit}"),
             Self::IdentitySensitive { why, .. } => write!(f, "identity-sensitive: {why}"),
             Self::StartupAdmission { slot, err } => {
                 write!(f, "startup {slot} is not canonical: {err}")

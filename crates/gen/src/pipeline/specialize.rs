@@ -43,7 +43,7 @@ use warpspec_value::canon::{
     AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
 };
 
-use super::analysis::{Applications, Capture, SearchPlan};
+use super::analysis::{Applications, Capture, Cover, SearchPlan};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
     Stmt, needs_runtime,
@@ -120,7 +120,13 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     let fixture = layout.solved().fixture_applications(&plan.schema);
     #[cfg(feature = "fixtures")]
     let applications = fixture.as_ref().unwrap_or(applications);
-    let mut s = Spec::new(input, analysis, applications, plan);
+    let mut s = Spec::new(
+        input,
+        analysis,
+        applications,
+        plan,
+        layout.solved().generated(),
+    );
     let init = s.init(search.init)?;
     let next = s.next(search)?;
     let invariants = s.invariants(search)?;
@@ -284,6 +290,8 @@ pub(crate) struct Spec<'a> {
     input: &'a CompilerInput<'a>,
     analysis: &'a Analysis,
     applications: &'a Applications<'a>,
+    generated: &'a [Option<Cover>],
+    current: BTreeMap<VarId, CanonValue>,
     tree: &'a Tree,
     layout: &'a LayoutPlan,
     /// The effects the target grants, from the input's request
@@ -318,11 +326,14 @@ impl<'a> Spec<'a> {
         analysis: &'a Analysis,
         applications: &'a Applications<'a>,
         layout: &'a LayoutPlan,
+        generated: &'a [Option<Cover>],
     ) -> Self {
         Spec {
             input,
             analysis,
             applications,
+            generated,
+            current: BTreeMap::new(),
             tree: &input.startup.tree,
             layout,
             effects: input.request.target().effects(),

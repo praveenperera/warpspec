@@ -1,4 +1,5 @@
 //! Resolve CLI and environment choices before loading a specification
+mod limits;
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
@@ -172,18 +173,8 @@ struct GeneratorFlags {
     /// Extra directory to search for EXTENDS and INSTANCE modules; repeatable
     #[arg(long = "lib", value_name = "DIR")]
     libs: Vec<PathBuf>,
-    /// Bit width for unbounded integers, 1 to 32
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
-    int_bits: Option<u32>,
-    /// Use TLC's 32-bit integer semantics and overflow exit codes
-    #[arg(long, conflicts_with = "int_bits")]
-    tlc_ints: bool,
-    /// 64-bit words reserved per unbounded sequence, 1 to 16
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
-    seq_words: Option<u32>,
-    /// Member capacity for unbounded sparse sets, 1 to 64 (default 16)
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
-    set_cap: Option<u32>,
+    #[command(flatten)]
+    limits: limits::Limits,
     /// Skip liveness, action, and initial-state PROPERTY checks
     #[arg(long)]
     skip_liveness: bool,
@@ -622,12 +613,7 @@ impl Check {
                 workers: self.threads.get(),
                 ..Options::default()
             },
-            compile: CompileOptions {
-                tlc_ints: g.tlc_ints,
-                int_bits: g.int_bits,
-                seq_words: g.seq_words,
-                set_cap: g.set_cap,
-            },
+            compile: g.limits.into(),
             features: self.features,
         })
     }
@@ -635,15 +621,6 @@ impl Check {
 
 #[derive(Args, Default)]
 pub(crate) struct Features {
-    /// Reserve one extra element in sequences capped by a CONSTRAINT
-    #[arg(long)]
-    pub seq_cap_room: bool,
-    /// Maximum generated Rust size in MB
-    #[arg(long, value_name = "MB")]
-    pub max_code_mb: Option<u64>,
-    /// Maximum generated temporaries
-    #[arg(long, value_name = "N")]
-    pub max_temps: Option<u64>,
     /// Download NVIDIA NVRTC into the cache without prompting if needed
     #[arg(long, conflicts_with = "cpu")]
     pub install_nvrtc: bool,
@@ -680,9 +657,6 @@ pub(crate) struct Features {
     /// Check temporal PROPERTIES on the symmetry-reduced graph like TLC
     #[arg(long, conflicts_with = "skip_liveness")]
     pub unsafe_symmetry_liveness: bool,
-    /// Stop on encoding overflow instead of widening --int-bits or --seq-words
-    #[arg(long)]
-    pub no_auto_widen: bool,
     /// Maximum states kept during trace reconstruction, e.g. 2^20
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub trace_limit: Option<u64>,

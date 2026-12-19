@@ -97,6 +97,22 @@ enum Step<'p> {
     Applied(Flow<'p, Val>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Value,
+    Target(FunctionTarget),
+    Domain,
+}
+
+#[derive(Clone, Copy)]
+enum Reads {
+    Value,
+    Successor(ExprId),
+    Domain(ExprId),
+    Constraint,
+    Length,
+}
+
 /// The evaluator, and the proof of every expression it has evaluated
 pub(crate) struct Rules<'p> {
     pub kit: Kit<'p>,
@@ -104,7 +120,8 @@ pub(crate) struct Rules<'p> {
     program: &'p ResolvedProgram,
     proofs: HashMap<ExprId, Summary>,
     applications: Applications<'p>,
-    target: Option<FunctionTarget>,
+    control: Control,
+    reads: Reads,
     depth: usize,
     steps: u64,
 }
@@ -120,7 +137,8 @@ impl<'p> Rules<'p> {
             program: input.program,
             proofs: HashMap::new(),
             applications: Applications::default(),
-            target: None,
+            control: Control::Value,
+            reads: Reads::Value,
             depth: 0,
             steps: 0,
         }
@@ -137,6 +155,18 @@ impl<'p> Rules<'p> {
     }
 
     fn plan(&mut self, e: &'p Expr, entry: Entry, cx: &Cx<'p>) -> R<Step<'p>> {
+        if entry == Entry::Value
+            && let ExprKind::Builtin(BuiltinId::Domain, args) = &e.kind
+            && let [operand] = args.as_slice()
+        {
+            let plan = if self.control == Control::Target(FunctionTarget::KeepLazy) {
+                Application::LazyDomain(operand)
+            } else {
+                Application::EagerOperands(BuiltinId::Domain, args)
+            };
+            self.prove_application(e, entry, plan.clone())?;
+            return Ok(Step::Enter(plan));
+        }
         if let ExprKind::App(f, args) = &e.kind
             && !matches!(entry, Entry::BoundInit | Entry::BoundNext)
         {
@@ -203,17 +233,23 @@ impl<'p> Rules<'p> {
             } else {
                 return gap(at, "a recursive function without one saved bound");
             }
-        } else if let ExprKind::FuncCons(binds, body) = &f.kind
-            && control == FunctionTarget::KeepLazy
+        } else if control == FunctionTarget::KeepLazy
+            && let Some(ResolvedConstructor {
+                scope,
+                target,
+                binds,
+                body,
+            }) = constructor(f, &cx.env)
         {
-            let ([bind], [key]) = (binds.as_slice(), args) else {
+            let ([bind], [key]) = (binds, args) else {
                 return gap(at, "a constructor without one key");
             };
             if bind.tuple || bind.n != 1 {
                 return gap(at, "a constructor without one scalar bound");
             }
             Application::Selected(Selection::Constructor {
-                target: f,
+                scope,
+                target,
                 key,
                 bind,
                 body,
@@ -247,17 +283,18 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
         control: FunctionTarget,
     ) -> R<Flow<'p, Val>> {
-        let outer = self.target.replace(control);
-        let values = self.eval(e, cx);
-        self.target = outer;
-        values
+        self.controlled(Control::Target(control), |this| this.eval(e, cx))
     }
 
     /// Evaluate a subexpression outside any enclosing function-target control
     fn without_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        let outer = self.target.take();
+        self.controlled(Control::Value, f)
+    }
+
+    fn controlled<T>(&mut self, control: Control, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = std::mem::replace(&mut self.control, control);
         let result = f(self);
-        self.target = outer;
+        self.control = outer;
         result
     }
 
@@ -281,6 +318,7 @@ impl<'p> Rules<'p> {
                 Application::LazyOperator(OperatorCall::Local(b, _)),
             ) => a == b,
             (Application::EagerOperands(a, _), Application::EagerOperands(b, _)) => a == b,
+            (Application::LazyDomain(a), Application::LazyDomain(b)) => a.id() == b.id(),
             (Application::SelectSeq(_, a, _), Application::SelectSeq(_, b, _)) => a == b,
             (Application::EagerFunction(a, _), Application::EagerFunction(b, _)) => {
                 a.id() == b.id()
@@ -300,6 +338,7 @@ impl<'p> Rules<'p> {
                 | Application::Kept(_)
                 | Application::LazyOperator(_)
                 | Application::EagerOperands(..)
+                | Application::LazyDomain(_)
                 | Application::SelectSeq(..)
                 | Application::EagerFunction(..)
                 | Application::Selected(_),
@@ -350,6 +389,19 @@ impl<'p> Rules<'p> {
     /// Every value `e` may take on the path `cx`, recorded as `e`'s proof
     pub fn eval(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         self.tick(e)?;
+        if self.control == Control::Domain
+            && !matches!(
+                e.kind,
+                ExprKind::Local(_)
+                    | ExprKind::Call(..)
+                    | ExprKind::CallLocal(..)
+                    | ExprKind::Let(..)
+                    | ExprKind::Label(_)
+                    | ExprKind::FuncCons(..)
+            )
+        {
+            return gap(e, "a lazy domain without a resolved function constructor");
+        }
         let (cx, before) = cx.split();
         let f = if let ExprKind::Builtin(BuiltinId::SelectSeq, args) = &e.kind {
             self.select_seq(e, args, cx)?
@@ -360,8 +412,43 @@ impl<'p> Rules<'p> {
             }
         };
         Self::bounded(e, &f)?;
+        if matches!(
+            e.kind,
+            ExprKind::Builtin(BuiltinId::Append | BuiltinId::Concat, _)
+        ) {
+            let n = f.sequence_room();
+            if n as usize > MEMBER_LIMIT {
+                return too_large(e, "a sequence temporary", n as usize);
+            }
+            self.applications.sequence_room = self.applications.sequence_room.max(n);
+        }
         self.record(e, f.summary());
         Ok(f.after(before))
+    }
+
+    /// Remember which current-state variables an action needs for static enumeration,
+    /// following deferred arguments in their original frames
+    pub fn successor(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, ()>> {
+        self.reading(Reads::Successor(e.id()), |this| this.act(e, cx))
+    }
+
+    /// Run a constraint with the caller's frame, including indirect length tests
+    pub fn constraint(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
+        self.reading(Reads::Constraint, |this| this.predicate(e, cx))
+    }
+
+    fn enumerating<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        match self.reads {
+            Reads::Successor(root) => self.reading(Reads::Domain(root), f),
+            Reads::Domain(_) | Reads::Value | Reads::Constraint | Reads::Length => f(self),
+        }
+    }
+
+    fn reading<T>(&mut self, reads: Reads, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = std::mem::replace(&mut self.reads, reads);
+        let result = f(self);
+        self.reads = outer;
+        result
     }
 
     /// Every path the action `e` may take from `cx`, recorded as `e`'s proof
@@ -387,6 +474,7 @@ impl<'p> Rules<'p> {
                 Application::Value
                 | Application::EagerFunction(..)
                 | Application::EagerOperands(..)
+                | Application::LazyDomain(_)
                 | Application::SelectSeq(..) => {
                     return gap(e, "value in an action walk");
                 }
@@ -407,7 +495,7 @@ impl<'p> Rules<'p> {
     }
 
     fn truth(&mut self, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
-        let f = self.without_target(|this| this.eval(x, cx))?;
+        let f = self.eval(x, cx)?;
         f.bind(|v, c| Ok(self.kit.as_bool(x, &v, c)))
     }
 
@@ -427,10 +515,8 @@ impl<'p> Rules<'p> {
     }
 
     fn pair(&mut self, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, (Val, Val)>> {
-        self.without_target(|this| {
-            let fa = this.eval(a, cx)?;
-            fa.bind(|x, c| Ok(this.eval(b, c)?.map(|y| (x.clone(), y))))
-        })
+        let fa = self.eval(a, cx)?;
+        fa.bind(|x, c| Ok(self.eval(b, c)?.map(|y| (x.clone(), y))))
     }
 
     fn negate(&self, f: Flow<'p, Val>, at: &'p Expr) -> R<Flow<'p, Val>> {
@@ -444,7 +530,15 @@ impl<'p> Rules<'p> {
     // ---- value mode ----
 
     fn value(&mut self, e: &'p Expr, cx: Cx<'p>, plan: Application<'p>) -> R<Flow<'p, Val>> {
+        if self.control == Control::Domain
+            && !matches!(plan, Application::Value | Application::LazyOperator(_))
+        {
+            return gap(e, "a lazy domain through a stored value");
+        }
         match plan {
+            Application::LazyDomain(operand) => {
+                return self.controlled(Control::Domain, |this| this.eval(operand, cx));
+            }
             Application::Kept(v) => return Ok(self.kit.startup(v, cx)),
             Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
@@ -475,7 +569,22 @@ impl<'p> Rules<'p> {
             ExprKind::Unsupported(why) => gap(e, why.to_string()),
             ExprKind::Local(s) => self.local(e, *s, cx),
             ExprKind::Label(x) => self.eval(x, cx),
-            ExprKind::Var(v) => self.kit.read_var(e, *v, cx),
+            ExprKind::Var(v) => {
+                match self.reads {
+                    Reads::Domain(root) if cx.target() == Target::Next => {
+                        self.applications
+                            .domain_reads
+                            .entry(root)
+                            .or_default()
+                            .insert(*v);
+                    }
+                    Reads::Length => {
+                        self.applications.constrained_sequences.insert(*v);
+                    }
+                    Reads::Domain(_) | Reads::Value | Reads::Constraint | Reads::Successor(_) => {}
+                }
+                self.kit.read_var(e, *v, cx)
+            }
             ExprKind::Primed(v) => self.kit.read_primed(e, *v, cx),
             ExprKind::Prime(x) => {
                 let next = cx.primed(e)?;
@@ -547,16 +656,22 @@ impl<'p> Rules<'p> {
             }
             ExprKind::Choose(b, body) => self.without_target(|this| this.choose(e, b, body, cx)),
             ExprKind::SetEnum(xs) => {
-                let f = self.without_target(|this| this.each(xs, cx))?;
+                let f = self.each(xs, cx)?;
                 f.bind(|vs, c| self.kit.set_enum(e, vs, c))
             }
             ExprKind::SetFilter(b, body) => self.without_target(|this| this.filter(e, b, body, cx)),
             ExprKind::SetMap(body, binds) => {
                 self.without_target(|this| this.set_map(e, body, binds, cx))
             }
+            ExprKind::FuncCons(binds, _) if self.control == Control::Domain => {
+                let [b] = binds.as_slice() else {
+                    return gap(e, "a lazy domain of several bounds");
+                };
+                self.target_value(&b.set, cx, FunctionTarget::KeepLazy)
+            }
             ExprKind::FuncCons(binds, body) => self.func_cons(e, binds, body, cx),
             ExprKind::FuncSet(a, b) => {
-                let f = self.pair(a, b, cx)?;
+                let f = self.enumerating(|this| this.pair(a, b, cx))?;
                 f.bind(|(s, t), c| self.kit.func_set(e, &s, &t, c))
             }
             ExprKind::Record(fields) => {
@@ -673,6 +788,9 @@ impl<'p> Rules<'p> {
             return gap(at, "a local outside its frame");
         };
         match b {
+            Binding::Val(_) if self.control == Control::Domain => {
+                gap(at, "a lazy domain through a bound value")
+            }
             Binding::Val(v) => Ok(self.kit.bound(&v, cx)),
             Binding::Deferred { e, env } => {
                 let caller = cx.env.clone();
@@ -700,7 +818,7 @@ impl<'p> Rules<'p> {
             return gap(at, "a LET operator used as a value");
         }
         let caller = cx.env.clone();
-        if d.memo && cx.fixed() && self.target.is_none() {
+        if d.memo && cx.fixed() && self.control == Control::Value {
             if let Some(m) = frame.memo(idx) {
                 return Ok(Flow::replay(&m, &cx));
             }
@@ -735,13 +853,28 @@ impl<'p> Rules<'p> {
     ) -> R<Flow<'p, T>> {
         let (domains, arg, body, base, root) = match plan {
             Selection::Constructor {
+                scope,
                 target,
                 key,
                 bind,
                 body,
             } => {
-                let base = cx.env.clone();
-                let domains = self.without_target(|this| this.eval(&bind.set, cx))?;
+                let base = match scope {
+                    Some(slot) => {
+                        let Some((_, frame)) = cx.env.lookup(slot) else {
+                            return gap(at, "a constructor outside its LET frame");
+                        };
+                        frame
+                    }
+                    None => cx.env.clone(),
+                };
+                let domains = self
+                    .target_value(
+                        &bind.set,
+                        cx.with_env(base.clone()),
+                        FunctionTarget::KeepLazy,
+                    )?
+                    .rescope(&cx.env);
                 self.record(target, domains.summary());
                 (domains, key, body, base, None)
             }
@@ -1055,7 +1188,7 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let binds = std::slice::from_ref(b);
-        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
+        let doms = self.enumerating(|this| this.bind_members(at, binds, Demand::Eager, cx))?;
         doms.bind(|ms, c| {
             let mut bodies = Vec::new();
             for combo in combos(at, &ms)? {
@@ -1133,15 +1266,19 @@ impl<'p> Rules<'p> {
                 tuple_proven(b)?;
             }
         }
-        let sets = if let Some(control) = self.target {
-            let [bind] = binds else {
-                return gap(at, "a target constructor with multiple bounds");
+        let (sets, lazy) = if let [bind] = binds {
+            let domain = self.eval(&bind.set, cx)?;
+            let domain = match self.control {
+                Control::Target(control) => domain.constructor_domain(at, control)?,
+                Control::Value => domain,
+                Control::Domain => return gap(at, "a domain used as a function"),
             };
-            self.without_target(|this| this.eval(&bind.set, cx))?
-                .constructor_domain(at, control)?
-                .map(|set| vec![set])
+            let lazy = !domain.builds_entries();
+            (domain.map(|set| vec![set]), lazy)
+        } else if self.control != Control::Value {
+            return gap(at, "a target constructor with multiple bounds");
         } else {
-            self.bind_sets(binds, cx)?
+            (self.bind_sets(binds, cx)?, true)
         };
         sets.bind(|sets, c| {
             if sets.iter().any(matches_lazy) {
@@ -1176,7 +1313,7 @@ impl<'p> Rules<'p> {
                         self.without_target(|this| this.eval(body, c.with_env(env)))
                     })?);
                 }
-                self.kit.each_member(at, true, parts, c, |vals, c| {
+                self.kit.each_member(at, lazy, parts, c, |vals, c| {
                     let graph = keys
                         .iter()
                         .cloned()
@@ -1343,7 +1480,11 @@ impl<'p> Rules<'p> {
             }
             BuiltinId::Java(_) => return gap(at, "an operator TLC computes in Java"),
         };
-        let vals = self.each(args, cx)?;
+        let vals = if matches!((&prim, self.reads), (Prim::Len, Reads::Constraint)) {
+            self.reading(Reads::Length, |this| this.each(args, cx))?
+        } else {
+            self.each(args, cx)?
+        };
         vals.bind(|vs, c| self.prim(at, &prim, &vs, c))
     }
 
@@ -2295,4 +2436,51 @@ fn combos(at: &Expr, lists: &[Rc<NormalizedMembers>]) -> R<Vec<Vec<CanonValue>>>
             .collect();
     }
     Ok(out)
+}
+
+struct ResolvedConstructor<'p> {
+    scope: Option<LocalSlot>,
+    target: &'p Expr,
+    binds: &'p [Bind],
+    body: &'p Expr,
+}
+
+/// Resolve a constructor in its defining frame. The private application helper
+/// already had its domain checked at selection, so only its result remains
+fn constructor<'p>(f: &'p Expr, env: &Env<'p>) -> Option<ResolvedConstructor<'p>> {
+    if let ExprKind::FuncCons(binds, body) = &f.kind {
+        return Some(ResolvedConstructor {
+            scope: None,
+            target: f,
+            binds,
+            body,
+        });
+    }
+    let ExprKind::Local(slot) = f.kind else {
+        return None;
+    };
+    let (Binding::Def { group, idx }, _) = env.lookup(slot)? else {
+        return None;
+    };
+    let def = &group.defs[idx];
+    if !def.params.is_empty() {
+        return None;
+    }
+    let ExprKind::FuncCons(binds, body) = &def.body.kind else {
+        return None;
+    };
+    let mut result = body.as_ref();
+    if let ExprKind::CallLocal(helper, _) = &body.kind
+        && helper.depth == 1
+        && let Some(app) = group.defs.get(helper.idx as usize)
+        && app.name.strip_suffix("!app") == Some(&def.name)
+    {
+        result = app.body.function_result()?;
+    }
+    Some(ResolvedConstructor {
+        scope: Some(slot),
+        target: &def.body,
+        binds,
+        body: result,
+    })
 }

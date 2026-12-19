@@ -165,15 +165,10 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
                 why: format!("no state the search generates gives variable {name} a value"),
             });
         };
-        vars.push(layout(
-            VarId::from_index(i),
-            name,
-            c,
-            tree,
-            opts,
-            target,
-            &mut end,
-        )?);
+        let var = VarId::from_index(i);
+        let mut options = *opts;
+        options.seq_cap_room &= solved.applications.constrained_sequences.contains(&var);
+        vars.push(layout(var, name, c, tree, &options, target, &mut end)?);
     }
     let schema = pack(vars, end);
     let view = match solved.view() {
@@ -218,6 +213,7 @@ fn layout(
 ) -> Result<VarLayout, DeclineReason> {
     let (sort, bounds) = repr::project(c, tree);
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, target, tree, Some(var))?;
+    repr::admit(name, &bounds, &repr, opts)?;
     let bit_offset = *end;
     let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
     *end = width_of(placement.end(), Some(var))?;
