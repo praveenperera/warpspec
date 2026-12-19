@@ -26,21 +26,28 @@ impl Drop for Dir {
 impl Dir {
     /// The module `M` with `body` after its one variable `x`, under `cfg`
     fn spec(test: &str, body: &str, cfg: &str) -> Self {
+        let dir = Self::new(test, cfg);
+        dir.module("TLC, TLCExt, Naturals", body);
+        dir
+    }
+
+    fn new(test: &str, cfg: &str) -> Self {
         let dir = Dir(std::env::temp_dir().join(format!(
             "warpspec_interp_grants_{}_{test}",
             std::process::id()
         )));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(&dir.0).expect("a spec directory");
-        std::fs::write(
-            dir.0.join("M.tla"),
-            format!(
-                "---- MODULE M ----\nEXTENDS TLC, TLCExt, Naturals\nVARIABLE x\n{body}\n====\n"
-            ),
-        )
-        .expect("write the spec");
         std::fs::write(dir.0.join("M.cfg"), cfg).expect("write the cfg");
         dir
+    }
+
+    fn module(&self, extends: &str, body: &str) {
+        std::fs::write(
+            self.tla(),
+            format!("---- MODULE M ----\nEXTENDS {extends}\nVARIABLE x\n{body}\n====\n"),
+        )
+        .unwrap();
     }
 
     fn tla(&self) -> PathBuf {
@@ -281,4 +288,163 @@ fn a_register_read_anywhere_the_finalizers_reach_blocks_the_unused_proof() {
         assert_eq!(registers, unused, "{test}");
         assert_eq!(handed.is_none(), unused, "{test}");
     }
+}
+
+fn config<C: RunGrant>(grant: C) -> RunConfig<C> {
+    RunConfig {
+        grant,
+        limits: Limits::default(),
+        options: Options::default(),
+    }
+}
+
+#[test]
+fn a_private_record_never_reaches_the_live_file() {
+    let dir = Dir::new("write", "INIT Init NEXT Next");
+    let path = dir.0.join("grant.json");
+    dir.module(
+        "Json",
+        &format!(
+            r#"ASSUME JsonSerialize("{}", <<7>>)
+Init == x = 0
+Next == x' = x"#,
+            path.display()
+        ),
+    );
+    std::fs::write(&path, "[]").unwrap();
+    for refused in [
+        check_with(&dir.tla(), &dir.cfg(), config(NoEffects)),
+        check_with(&dir.tla(), &dir.cfg(), config(Recorded::default())),
+    ] {
+        assert!(matches!(refused, Err(Stop::Unsupported(_))), "{refused:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+    }
+    let report = check_with(&dir.tla(), &dir.cfg(), config(effects::startup())).unwrap();
+    assert_eq!(report.verdict, Verdict::Passed);
+    assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
+    assert_eq!(std::fs::read(&path).unwrap(), b"[7]");
+}
+
+#[test]
+fn captured_environment_replaces_the_host_and_a_probe_cannot_skip_it() {
+    use warpspec_abi::effect_gate::Observation;
+    use warpspec_abi::{AfterSearch, DeniedEffect, EffectGate, ReuseBlockedReason};
+    use warpspec_interp::{CapturedInputs, ProbeFailure, probe};
+
+    let dir = Dir::new("environment", "INIT Init NEXT Next");
+    dir.module(
+        "TLC, IOUtils",
+        r#"ASSUME PrintT(IOEnv.WS_TEST)
+Init == x = IOEnv.WS_TEST
+Next == x' = x"#,
+    );
+    let gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+    assert_eq!(
+        probe(&gate, &dir.tla(), &dir.cfg(), config(NoEffects)).unwrap_err(),
+        ProbeFailure::Reuse(ReuseBlockedReason::Denied(DeniedEffect::Observation(
+            Observation::World
+        )))
+    );
+    let inputs = CapturedInputs::with_environment(vec![("WS_TEST".into(), "captured".into())]);
+    let grant = Recorded::with_inputs(inputs.clone());
+    let report = startup(&dir.tla(), &dir.cfg(), config(grant), |run| {
+        let StartupOutcome::Ready(ready) = run else {
+            panic!("expected search")
+        };
+        assert_eq!(ready.snapshot().unwrap().inputs(), &inputs);
+        let (run, exit) = ready.search()?;
+        Ok(run.finish(exit)?.report)
+    })
+    .unwrap();
+    assert_eq!(report.verdict, Verdict::Passed);
+    assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
+    assert_eq!(report.prints, [vec![r#""captured""#]]);
+    assert!(!report.changed_world);
+}
+
+#[test]
+fn startup_draws_replay_by_position_and_input_without_repeating_effects() {
+    use warpspec_interp::{DrawCall, DrawInput, ReplayError};
+    use warpspec_tlc_value::{Budget, Lazy, Value};
+
+    let dir = Dir::spec(
+        "draws",
+        r#"ASSUME PrintT(RandomElement(1..3)) /\ PrintT(RandomElement(1..3)) /\ TLCSet(1, 7)
+Init == x = TLCGet(1)
+Next == x' = x /\ PrintT(x)"#,
+        "INIT Init NEXT Next",
+    );
+    fn run<C: RunGrant + Send>(dir: &Dir, grant: C) -> warpspec_interp::Report {
+        let mut config = config(grant);
+        config.options.seed = Some(1234);
+        startup(&dir.tla(), &dir.cfg(), config, |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected search")
+            };
+            let snapshot = ready.snapshot().unwrap().clone();
+            assert_eq!(snapshot.draw_position().get(), 2);
+            let (run, exit) = ready.search()?;
+            let report = run.finish(exit)?.report;
+            assert_eq!(snapshot.draw_position().get(), 2);
+            assert_eq!(snapshot.output().prints, report.prints[..2]);
+            Ok(report)
+        })
+        .unwrap()
+    }
+    let recorded = run(&dir, Recorded::default());
+    let live = run(&dir, effects::startup());
+    assert_eq!(live.prints, recorded.prints);
+    assert_eq!(recorded.verdict, Verdict::Passed);
+    assert_eq!((recorded.stats.generated, recorded.stats.distinct), (2, 1));
+    assert_eq!(recorded.startup_prints, 2);
+    assert_eq!(recorded.prints[2..], [vec!["7"]]);
+    let call = |n| {
+        let value = Value::Lazy(Lazy::Interval(1, n).into());
+        DrawCall::RandomElement(DrawInput::new(&value, Budget::OUTSIDE_EVAL).unwrap())
+    };
+    let inputs = recorded.replay_inputs.unwrap();
+    assert_eq!(
+        inputs.clone().replay_draws([call(3), call(3)]).unwrap(),
+        [recorded.prints[0][0].clone(), recorded.prints[1][0].clone()]
+    );
+    assert_eq!(
+        inputs.clone().replay_draws([call(3), call(4)]),
+        Err(ReplayError::Mismatch(1))
+    );
+    assert_eq!(
+        inputs.clone().replay_draws([call(3)]),
+        Err(ReplayError::Mismatch(1))
+    );
+    assert_eq!(
+        inputs.replay_draws([call(3), call(3), call(3)]),
+        Err(ReplayError::Mismatch(2))
+    );
+}
+
+#[test]
+fn a_snapshot_cannot_upgrade_an_effect_free_machine() {
+    use warpspec_interp::{
+        CompileDecline, CompileRequest, CompileTarget, EffectGrant, ProbePlatform,
+    };
+
+    let dir = Dir::spec(
+        "no_upgrade",
+        "Init == x = 0\nNext == x' = x",
+        "INIT Init NEXT Next",
+    );
+    startup(&dir.tla(), &dir.cfg(), config(NoEffects), |outcome| {
+        let StartupOutcome::Ready(ready) = outcome else {
+            panic!("expected search")
+        };
+        let snapshot = ready.snapshot().unwrap();
+        let runtime = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
+        assert_eq!(
+            snapshot.compiler_input(runtime).err(),
+            Some(CompileDecline::RuntimeEffectsDenied)
+        );
+        let probe = CompileRequest::probe(ProbePlatform::Cpu);
+        assert_eq!(snapshot.compiler_input(probe).unwrap().request, probe);
+        Ok(())
+    })
+    .unwrap();
 }

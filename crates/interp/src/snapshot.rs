@@ -54,6 +54,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use warpspec_abi::effect_gate::EffectCount;
 use warpspec_sema::jvm::EnumerableRandom;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
@@ -63,6 +64,7 @@ use warpspec_sema::startup::{CompilerView, Permutation, StartupSource, UnderSymm
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
 
+use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Machine, Queue, Register};
 use crate::load::FrozenProgram;
@@ -87,6 +89,8 @@ pub enum CompileDecline {
     CacheFilled,
     /// An ASSUME stopped the queue before the first dequeue
     QueueStopped,
+    /// A compiled continuation requested effects the original machine cannot perform
+    RuntimeEffectsDenied,
     /// Startup drew random values, which a fresh evaluator cannot draw again
     StartupDraws,
     /// Startup could not split Next into its actions
@@ -115,6 +119,7 @@ impl std::fmt::Display for CompileDecline {
                 "startup filled TLCExt!TLCCache, whose entries live in one machine"
             }
             Self::QueueStopped => "startup stopped the search queue before the first dequeue",
+            Self::RuntimeEffectsDenied => "an effect-free startup cannot grant runtime effects",
             Self::StartupDraws => "startup drew random values a fresh evaluator cannot repeat",
             Self::ActionSplit => "startup could not split Next into its actions",
             Self::UnresolvedCheck => {
@@ -261,6 +266,9 @@ impl FrozenSemanticStore {
         let had_effects = !m.prints.borrow().is_empty()
             || !m.pending_writes.borrow().is_empty()
             || !regs.is_empty()
+            || m.changed_world.get()
+            || m.io_utils_initialized()
+            || !m.authority.draw_position().is_zero()
             || !matches!(m.draws.get(), Draws::None);
         Ok(FrozenSemanticStore {
             names,
@@ -430,6 +438,9 @@ pub struct StartupSnapshot {
     checks: FrozenChecks,
     config: CheckerOptions,
     output: Arc<StartupOutput>,
+    inputs: CapturedInputs,
+    draw_position: EffectCount,
+    runtime_grant: EffectGrant,
     permutations: Vec<FrozenPermutation>,
     under_symmetry: Option<UnderSymmetry>,
 }
@@ -511,6 +522,9 @@ impl StartupSnapshot {
                 max_set_size: prog.max_set_size,
             },
             output,
+            inputs: m.authority.captured_inputs(),
+            draw_position: m.authority.draw_position(),
+            runtime_grant: m.authority.runtime_grant(),
             permutations,
             under_symmetry: started.under_symmetry.clone(),
         })
@@ -524,6 +538,17 @@ impl StartupSnapshot {
     /// What startup printed and noted
     pub fn output(&self) -> &StartupOutput {
         &self.output
+    }
+
+    /// Inputs available at the end of startup, without permission to read the host again
+    pub fn inputs(&self) -> &CapturedInputs {
+        &self.inputs
+    }
+
+    /// Number of recorded startup calls, not the number of raw random words they needed.
+    /// The machine retains their arguments and results until it hands them to the report
+    pub fn draw_position(&self) -> EffectCount {
+        self.draw_position
     }
 
     /// The run's checker options
@@ -547,6 +572,11 @@ unsafe impl StartupSource for StartupSnapshot {
     type Decline = CompileDecline;
 
     fn project(&self, request: CompileRequest) -> Result<CompilerView<'_>, CompileDecline> {
+        if self.runtime_grant == EffectGrant::Denied
+            && request.target().effects() == EffectGrant::Runtime
+        {
+            return Err(CompileDecline::RuntimeEffectsDenied);
+        }
         match self.store.draws {
             Draws::Startup => return Err(CompileDecline::StartupDraws),
             Draws::None | Draws::Other => {}

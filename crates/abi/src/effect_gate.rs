@@ -22,9 +22,9 @@
 //! - [`LiveExecutionPhase`] holds which engine owns the check. Its [`LiveAuthority`] names
 //!   the gate that issued it, is neither `Clone` nor `Copy`, and is consumed by every handoff
 //!   and by the run's end, so two owners never coexist
-//! - A [`SpeculativeLedger`] is all a speculative or cancellable run gets: it writes registers
-//!   privately, keeps prints in its own output, skips every world effect, and has no way to
-//!   cause one. Completing it consumes it, and only [`can_reuse_speculative`] turns the
+//! - A [`ProbeLedger`] can only record refusals. A [`SpeculativeLedger`] can also record
+//!   private register writes, buffered prints and successful observations. Neither can
+//!   cause world effects. Completion consumes either ledger, and only [`can_reuse_speculative`] turns the
 //!   completed ledger into a [`SpeculativeReuseProof`], and only when nothing was skipped, so
 //!   the check never adopts a run that left out an effect
 //! - Every re-evaluation of startup (a handoff's new owner, an adopted recheck, the trace
@@ -59,6 +59,8 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::effect::DeniedEffect;
 
 impl PrintPermit<'_> {
     /// Transfer one line to the running evaluator's private output
@@ -1772,13 +1774,56 @@ pub struct LiveGrant {
 /// How a run may treat external effects, chosen when it starts
 #[derive(Debug, PartialEq, Eq)]
 pub enum EffectPermission {
-    /// A cancellable probe, a background compilation, a speculative generation or a fallback
+    /// An effect-free probe, which may not even keep private prints or write registers
+    NoEffects(ProbeLedger),
+    /// A private recording by a background compilation, a speculative generation or a fallback
     /// recheck whose verdict may be set aside: it writes registers privately, keeps prints in
     /// its own output, causes no world effect, and accounts for what it skipped in its ledger
     SpeculativePrivate(SpeculativeLedger),
     /// The check's unique owner, which causes its world effects and may reach the verdict
     /// that the finalizers follow
     LiveAuthoritative(LiveGrant),
+}
+
+/// A probe can only report denials, not record successful reads or buffer prints. The first
+/// denial consumes the candidate ledger even if the evaluator catches the error and continues
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::ProbeLedger;
+/// fn print(probe: &mut ProbeLedger) { probe.buffer_print(&mut Vec::new(), "x"); }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProbeLedger(Result<SpeculativeLedger, DeniedEffect>);
+
+impl ProbeLedger {
+    /// Mark a skipped operation before returning control to the evaluator
+    pub fn deny(&mut self, effect: DeniedEffect) {
+        if self.0.is_ok() {
+            self.0 = Err(effect);
+        }
+    }
+
+    /// The reason a stopped probe lost its candidate, if the evaluator denied an operation
+    pub fn refusal(&self) -> Option<ReuseBlockedReason> {
+        self.0
+            .as_ref()
+            .err()
+            .copied()
+            .map(ReuseBlockedReason::Denied)
+    }
+
+    /// Submit the candidate to the same reuse check as a private recording
+    pub fn complete(self, outcome: StartupOutcome) -> Result<CompletedLedger, ReuseBlockedReason> {
+        self.0
+            .map_err(ReuseBlockedReason::Denied)?
+            .complete(outcome)
+    }
+}
+
+impl From<ProbeLedger> for EffectPermission {
+    fn from(ledger: ProbeLedger) -> Self {
+        Self::NoEffects(ledger)
+    }
 }
 
 impl From<SpeculativeLedger> for EffectPermission {
@@ -2062,6 +2107,8 @@ impl CompletedLedger {
 /// Why a speculative run's outcome cannot stand for the authoritative run's
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReuseBlockedReason {
+    /// A probe refused this operation, even if evaluation went on to return a value
+    Denied(DeniedEffect),
     /// A run that entered search cannot report that startup failed
     FailedAfterSearch,
     /// The run skipped effects the authoritative run must make
@@ -2081,6 +2128,7 @@ pub enum ReuseBlockedReason {
 impl fmt::Display for ReuseBlockedReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Denied(effect) => write!(f, "the probe denied {effect:?}"),
             Self::FailedAfterSearch => f.write_str("startup cannot fail after search began"),
             Self::SkippedExternalEffect { skipped } => {
                 write!(f, "the speculative run skipped {skipped} external effects")
@@ -2779,6 +2827,11 @@ impl EffectGate {
                 process_runs: EffectCount::ZERO,
             },
         }
+    }
+
+    /// The denial-only event stream for an effect-free run of this check
+    pub const fn probe_ledger(&self, run: SpeculativeRun) -> ProbeLedger {
+        ProbeLedger(Ok(self.speculative_ledger(run)))
     }
 
     /// Refuses startup as committed when a re-evaluation of it could read differently
@@ -4273,6 +4326,40 @@ mod tests {
         // the gate saw none of it
         assert_eq!(gate.live(), LiveExecutionPhase::Unowned);
         assert_eq!(gate.startup(), StartupPhase::Pending);
+    }
+
+    #[test]
+    fn a_probe_cannot_recover_from_denial_by_finishing_or_failing() {
+        let gate = gate(AfterSearch::Nothing);
+        for run in [
+            SpeculativeRun::Generation,
+            SpeculativeRun::Tier0,
+            SpeculativeRun::Recheck,
+        ] {
+            for outcome in [StartupOutcome::Evaluated, StartupOutcome::Failed] {
+                let proof =
+                    can_reuse_speculative(gate.probe_ledger(run).complete(outcome)).unwrap();
+                assert_eq!(proof.run(), run);
+                for event in [
+                    PRINT,
+                    WRITE,
+                    RUN,
+                    EffectEvent::RegisterWrite,
+                    EffectEvent::Observe(Observation::Recorded),
+                    EffectEvent::Observe(Observation::RecordedDraw),
+                    EffectEvent::Observe(Observation::World),
+                    EffectEvent::Observe(Observation::Nondeterministic),
+                ] {
+                    let mut probe = gate.probe_ledger(run);
+                    probe.deny(event.into());
+                    probe.deny(DeniedEffect::Print);
+                    assert_eq!(
+                        can_reuse_speculative(probe.complete(outcome)),
+                        Err(ReuseBlockedReason::Denied(event.into()))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

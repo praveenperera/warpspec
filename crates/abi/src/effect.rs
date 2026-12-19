@@ -1,4 +1,4 @@
-//! How the checker's runtime numbers the effects Init's evaluation records, the one owner of
+//! Events denied by a probe and how the runtime numbers effects Init records, the one owner of
 //! the bit that sets a CONSTRAINT's effect on an initial state apart from Init's own
 //!
 //! TLC's breadth-first search does Init's own effects and those the CONSTRAINT makes on each
@@ -6,6 +6,33 @@
 //! before it checks any state. A recorded effect's number is its place in Init's order (how
 //! many initial states Init generated before it), with [`CHECK_EFFECT`] set for a
 //! CONSTRAINT's: the generator writes it, the runtime reads it, and neither restates the bit
+
+use crate::effect_gate::{EffectEvent, ExternalEffect, Observation};
+
+/// What a probe could not do. A request for host access can be denied before the evaluator
+/// knows the destination of a write or the arguments to a process
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeniedEffect {
+    /// A line that would have been printed
+    Print,
+    /// A file write or process launch
+    HostChange,
+    /// A register or queue mutation
+    RegisterWrite,
+    /// A read or draw whose value cannot be used by the probe
+    Observation(Observation),
+}
+
+impl From<EffectEvent> for DeniedEffect {
+    fn from(event: EffectEvent) -> Self {
+        match event {
+            EffectEvent::External(ExternalEffect::Print) => Self::Print,
+            EffectEvent::External(ExternalEffect::World(_)) => Self::HostChange,
+            EffectEvent::RegisterWrite => Self::RegisterWrite,
+            EffectEvent::Observe(read) => Self::Observation(read),
+        }
+    }
+}
 
 /// Set in the number of an effect the CONSTRAINT made on an initial state, beside the state's
 /// place in Init's order; every other effect number stays below it

@@ -27,11 +27,11 @@ pub mod trace_recovery;
 pub mod wire;
 
 pub use check_order::{InitPropCheck, check_init_props};
-pub use effect::{CHECK_EFFECT, InitEffect};
+pub use effect::{CHECK_EFFECT, DeniedEffect, InitEffect};
 pub use effect_gate::{
     AfterSearch, EffectGate, EffectGateError, EffectPermission, FirstOwner, LiveExecutionPhase,
-    ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupPhase,
-    can_reuse_speculative,
+    ProbeLedger, ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun,
+    StartupPhase, can_reuse_speculative,
 };
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
