@@ -1,10 +1,10 @@
 //! The emitted PTX, run on the host simulator, against `warpspec_lir::interp`: the
-//! differential fuzz cases of warpspec-lir (lir/tests/diff_fuzz), and over packed models from recorded startup
-//! and verified LIR. Check each entry point on reachable states and on those states with random bits flipped, then
-//! whole searches through the real kernels, with the exact visited table and with the compact
-//! set; [`trace_sim`] runs the pruned checks, the counterexample kernels and the
-//! simulation's. `WARPSPEC_PTX_MODELS`, directories of generated models separated as PATH is,
-//! adds models too large to check in, such as WideSeq's
+//! differential fuzz cases of warpspec-lir (`lir/tests/diff_fuzz`), and packed models
+//! compiled through recorded startup and verified LIR. Check each entry point on reachable
+//! states and on those states with random bits flipped, then whole searches through the real
+//! kernels, with the exact visited table and with the compact set; [`trace_sim`] runs the
+//! pruned checks, the counterexample kernels and simulation. `WARPSPEC_PTX_MODELS` adds
+//! external verified GPU wire modules separated as PATH is
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -880,8 +880,11 @@ fn deadlock_is_a_runtime_flag_and_levels_loop_grid_stride() {
 /// CHECK_DEADLOCK, which the kernels take at run time
 #[test]
 fn level_kernels_take_their_size_and_deadlock_at_run_time() {
-    let m = model("trace_diehard");
-    let text = crate::emit(&gpu(&m), Target::parse("sm_80").expect("sm_80")).expect("PTX");
+    let (_, m) = models()
+        .into_iter()
+        .find(|(n, _)| n == "kvs_small")
+        .expect("kvs_small");
+    let text = crate::emit(&verdict(&m), Target::parse("sm_80").expect("sm_80")).expect("PTX");
     for k in ["ws_seed", "ws_expand", "ws_step", "ws_rehash"] {
         assert!(text.contains(&format!(".entry {k}(")), "{k}");
     }
@@ -895,7 +898,10 @@ fn level_kernels_take_their_size_and_deadlock_at_run_time() {
 /// stands for a warp whose first index is t
 #[test]
 fn idle_warps_skip_the_stats_atomics() {
-    let m = model("trace_diehard");
+    let (_, m) = models()
+        .into_iter()
+        .find(|(n, _)| n == "kvs_small")
+        .expect("kvs_small");
     let p = ptx(&m);
     let w = m.meta.words;
     let frontier = 64u64;
@@ -946,8 +952,10 @@ fn idle_warps_skip_the_stats_atomics() {
 
 #[test]
 fn fingerprints_kernel_matches_the_model() {
-    let name = "trace_diehard";
-    let m = model(name);
+    let (name, m) = models()
+        .into_iter()
+        .find(|(n, _)| n == "kvs_small")
+        .expect("kvs_small");
     let it = Interp::new(&m).expect("an interpreter");
     let states = sample(&m, &it, 50);
     let w = m.meta.words;
@@ -1443,8 +1451,11 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     let (name, m, p) = models()
         .into_iter()
         .find_map(|(name, m)| {
-            let p = ptx(&m);
             let w = m.meta.words;
+            if m.meta.init.len() < w as usize {
+                return None;
+            }
+            let p = ptx(&m);
             let mut mc = Machine::new(&p);
             let cur = mc.mem.buffer(w);
             mc.mem.write_words(cur, &m.meta.init[..w as usize]);

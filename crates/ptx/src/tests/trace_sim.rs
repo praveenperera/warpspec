@@ -445,14 +445,15 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
 fn failing_cursor(m: &Module, it: &Interp, s: &[u64], slot: u32) -> Vec<u64> {
     let famw = match it.constant("FAM") {
         Some(Value::Int(_, v)) => (*v as usize).max(1),
-        _ => 1,
+        _ => panic!("missing FAM constant for trace fault cursor"),
     };
-    if m.func("cursor_done").is_none() {
-        return vec![0; famw];
-    }
+    assert!(
+        m.func("cursor_done").is_some(),
+        "missing cursor_done for trace fault cursor"
+    );
     let kv = Value::Int(Int::U32, i128::from(slot));
     let mut cursor = vec![0u64; famw];
-    loop {
+    for _ in 0..100_000 {
         let mut args = [state(s), state(s), kv.clone(), state(&cursor)];
         let r = scalar(&it.call("build", &mut args, None).expect("build runs")) as u32;
         if warpspec_abi::decode_build(r).stops_search() {
@@ -466,9 +467,10 @@ fn failing_cursor(m: &Module, it: &Interp, s: &[u64], slot: u32) -> Vec<u64> {
             .expect("bool")
             != 0
         {
-            return vec![0; famw];
+            panic!("slot {slot} finished without stopping the search");
         }
     }
+    panic!("slot {slot} did not terminate within cursor bound");
 }
 
 /// Use the verifier's uniform fault ABI for scalar and cursor slots

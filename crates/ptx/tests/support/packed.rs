@@ -150,17 +150,18 @@ fn source(name: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-/// Only a capability refusal can exclude a model from the differential sweep
+/// Only a compiler capability decline (or the one fixture whose startup intentionally asserts
+/// FALSE during liveness tableau construction) can exclude a model from the differential sweep
 #[derive(Debug)]
 pub enum Refusal {
-    Startup(String),
+    ExpectedStartupStop(String),
     Compiler(DeclineReason),
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Startup(why) => write!(f, "startup: {why}"),
+            Self::ExpectedStartupStop(why) => write!(f, "expected startup stop: {why}"),
             Self::Compiler(why) => write!(f, "compiler: {why}"),
         }
     }
@@ -192,22 +193,21 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
         ),
         ..Options::default()
     };
-    startup(
+    let out = startup(
         &spec,
         &cfg,
         RunConfig::recorded(interp_opts, Limits::default()),
         |outcome| {
             let StartupOutcome::Ready(ready) = outcome else {
-                return Ok(Err(Refusal::Startup("startup settled".into())));
+                panic!("{name}: startup settled before search");
             };
-            let snapshot = match ready.snapshot() {
-                Ok(snapshot) => snapshot,
-                Err(err) => return Ok(Err(Refusal::Startup(format!("{err:?}")))),
-            };
+            let snapshot = ready
+                .snapshot()
+                .unwrap_or_else(|err| panic!("{name}: snapshot failed: {err:?}"));
             let build = |request| {
                 let input = snapshot
                     .compiler_input(request)
-                    .map_err(|err| Refusal::Startup(format!("{err:?}")))?;
+                    .unwrap_or_else(|err| panic!("{name}: compiler_input failed: {err:?}"));
                 compile(&input, options).map_err(|e| match e {
                     LowerError::Declined(why) => Refusal::Compiler(why),
                     LowerError::Internal(why) => panic!("{name}: {why}"),
@@ -226,11 +226,15 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
             };
             Ok(Ok((v.lir().unwrap().clone(), m.clone())))
         },
-    )
-    .map_err(|e| match e {
-        Stop::Unsupported(why) => Refusal::Startup(why),
-        other => Refusal::Startup(format!("{other:?}")),
-    })?
+    );
+    match out {
+        Ok(res) => res,
+        // LiveReviewMixed intentionally asserts FALSE in its constant liveness property at startup
+        Err(Stop::Unsupported(why)) if name == "live_review_mixed" => {
+            Err(Refusal::ExpectedStartupStop(why))
+        }
+        Err(err) => panic!("{name}: unexpected startup error: {err:?}"),
+    }
 }
 
 /// Both policies of each packed input, including external verified models
