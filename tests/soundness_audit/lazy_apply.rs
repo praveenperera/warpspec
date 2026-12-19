@@ -2352,7 +2352,12 @@ Next == (\E <<a,b>> \in {{{member}}} : TRUE) /\ x' = (x+1)%3
                 assert_eq!(code, Some(0), "{case}");
                 assert_eq!(counts(&v), (3, 4, 3), "{case}");
                 assert!(v["trace"].is_null(), "{case}");
-            } else if compiled_refusal(!matches!(backend, "jit" | "rustc"), code, &v, &case) {
+            } else if matches!(backend, "jit" | "rustc") {
+                assert!(compiled_refusal(false, code, &v, &case), "{case}");
+                assert!(
+                    v["stopped_bfs"].is_null() && v["violation"].is_null(),
+                    "{case}"
+                );
                 assert_eq!(v["error"]["reason"], "unsupported", "{case}");
                 assert!(v["cpu_backend"].is_null(), "{case}");
                 assert_eq!(v["prints"], json!([]), "{case}");

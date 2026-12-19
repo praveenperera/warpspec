@@ -14,6 +14,7 @@ enum Outcome {
 #[derive(Clone, Copy)]
 enum Compilation {
     Required,
+    Refused,
     MayDecline,
 }
 
@@ -40,10 +41,13 @@ fn check(source: &str, outcome: Outcome, prints: &[&str], compilation: Compilati
         );
         assert!(v["trace"].is_null() && v["violation"].is_null(), "{case}");
         let forced = matches!(backend, "jit" | "rustc");
-        if forced
-            && matches!(compilation, Compilation::MayDecline)
-            && output.status.code() == Some(1)
-        {
+        let decline = match compilation {
+            Compilation::Required => false,
+            Compilation::Refused => true,
+            Compilation::MayDecline => output.status.code() == Some(1),
+        };
+        if forced && decline {
+            assert_eq!(output.status.code(), Some(1), "{case}");
             assert_eq!(v["result"], "stopped", "{case}");
             assert_eq!(v["error"]["reason"], "unsupported", "{case}");
             assert!(
@@ -97,11 +101,11 @@ fn selected_domains_retain_the_callers_values() {
             "",
             Compilation::Required,
         ),
-        (r"LenOf(V)", "", Compilation::MayDecline),
+        ("LenOf(V)", "", Compilation::Refused),
         (
             "GlobalLen[<<1,2,3>>]",
             r"GlobalLen[t \in {V}] == Len(t)",
-            Compilation::MayDecline,
+            Compilation::Refused,
         ),
     ] {
         let source = format!("{DOMAIN}\n{global}\nInit == x = {expr}\nNext == UNCHANGED x\n====");
@@ -156,7 +160,7 @@ Next == [i \in {1} |-> y' = i][1] /\ UNCHANGED x
         (
             "CASE FALSE -> TRUE",
             Outcome::InitError,
-            Compilation::MayDecline,
+            Compilation::Refused,
         ),
         ("TRUE", Outcome::Pass(2, 1), Compilation::Required),
     ] {
