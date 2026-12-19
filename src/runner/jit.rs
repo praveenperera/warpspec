@@ -14,7 +14,7 @@
 //! installs it for and is freed after it, so no run sees another's code, names or initial states
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -37,7 +37,7 @@ use warpspec_host::model_abi::{
     StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
 };
 use warpspec_host::rt::{HOOKS, Hooks};
-use warpspec_intern::{ArenaVal, InternArena, gm};
+use warpspec_intern::{ArenaVal, InternArena, Rt, gm};
 use warpspec_lir::cpu::{CpuLowered, lower_cpu_module};
 use warpspec_lir::interp;
 use warpspec_lir::ir::{ArenaFn, HostFn, InitStop, VisitOp};
@@ -641,36 +641,38 @@ unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usi
 }
 
 /// The value handle `x` names in arena `a`, as the generated model's `dyn_visit` decodes it
-fn arena_val(a: &InternArena, x: u32) -> Val {
-    let each = |xs: &[warpspec_intern::Handle]| xs.iter().map(|x| arena_val(a, x.raw())).collect();
-    match gm::get(a, x) {
+fn arena_val(a: &InternArena, x: u32) -> Rt<Val> {
+    let each = |xs: &[warpspec_intern::Handle]| {
+        xs.iter().map(|x| arena_val(a, x.raw())).collect::<Rt<_>>()
+    };
+    Ok(match gm::get(a, x)? {
         ArenaVal::Bool(b) => Val::Bool(*b),
         ArenaVal::Int(i) => Val::Int(i64::from(*i)),
         ArenaVal::Str(s) => Val::Str(gm::str_of(a, *s).to_string()),
         ArenaVal::Model(m) => Val::Model(gm::model_name(a, *m).to_string()),
-        ArenaVal::Set(xs) => Val::Set(each(xs)),
-        ArenaVal::Seq(xs) => Val::Seq(each(xs)),
+        ArenaVal::Set(xs) => Val::Set(each(xs)?),
+        ArenaVal::Seq(xs) => Val::Seq(each(xs)?),
         ArenaVal::Record(fs) if !a.prints_as_record(fs) => Val::Fun(
             fs.iter()
                 .map(|(n, x)| {
-                    (
+                    Ok((
                         Val::Str(gm::str_of(a, *n).to_string()),
-                        arena_val(a, x.raw()),
-                    )
+                        arena_val(a, x.raw())?,
+                    ))
                 })
-                .collect(),
+                .collect::<Rt<_>>()?,
         ),
         ArenaVal::Record(fs) => Val::Rec(
             fs.iter()
-                .map(|(n, x)| (gm::str_of(a, *n).to_string(), arena_val(a, x.raw())))
-                .collect(),
+                .map(|(n, x)| Ok((gm::str_of(a, *n).to_string(), arena_val(a, x.raw())?)))
+                .collect::<Rt<_>>()?,
         ),
         ArenaVal::Func(kv) => Val::Fun(
             kv.iter()
-                .map(|(k, x)| (arena_val(a, k.raw()), arena_val(a, x.raw())))
-                .collect(),
+                .map(|(k, x)| Ok((arena_val(a, k.raw())?, arena_val(a, x.raw())?)))
+                .collect::<Rt<_>>()?,
         ),
-    }
+    })
 }
 
 /// The search's arena, as a pruned state's decoders reach it
@@ -682,7 +684,7 @@ impl ArenaHost for JitArena<'_> {
     }
 
     fn visit(&self, h: u32, out: &mut Vec<VisitOp>) -> Result<(), String> {
-        val_ops(&arena_val(self.0.get(), h), out);
+        val_ops(&arena_val(self.0.get(), h).map_err(|e| e.to_string())?, out);
         Ok(())
     }
 }
@@ -1165,9 +1167,18 @@ unsafe extern "C" fn decode_var(
     // SAFETY: the ABI passes one state and a valid visitor
     let (st, v) = unsafe { (state(m, s), &*v) };
     let decoded = match m.arena() {
-        Some(a) => m
-            .layout
-            .decode_var_with(st, var, &|x| arena_val(a.get(), x)),
+        Some(a) => {
+            // the layout callback cannot return an error, so discard the entire decode
+            // before the first visitor call if any handle failed
+            let failed = Cell::new(false);
+            let decoded = m.layout.decode_var_with(st, var, &|x| {
+                arena_val(a.get(), x).unwrap_or_else(|_| {
+                    failed.set(true);
+                    Val::Seq(Vec::new())
+                })
+            });
+            decoded.filter(|_| !failed.get())
+        }
         None => m.layout.decode_var(st, var),
     };
     match decoded {

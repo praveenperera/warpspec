@@ -12,15 +12,16 @@
 //! Handles cross this boundary as raw `u32` ids, the form a state word holds them in
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use crate::arena::{InternArena, NameOrder};
+use crate::arena::InternArena;
 use warpspec_value::canon::{OpFault, ResourceStop};
 
 use crate::error::{Rt, RtError, Unanswered};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{RestoreError, SeedIdentity, Snapshot};
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle, ModelId, StrId};
+use crate::{ArenaConfig, Decline};
 
 /// One step of a model's seed, which the generator runs on its own arena to learn the id
 /// it writes into the model. A compound value names its parts by the ids earlier steps
@@ -72,7 +73,7 @@ pub fn encode_seed(ops: &[(SeedOp, u32)]) -> (Vec<u32>, Vec<String>) {
     let mut str_ix = |s: &str| -> u32 {
         *ix.entry(s.to_string()).or_insert_with(|| {
             strs.push(s.to_string());
-            strs.len() as u32 - 1
+            u32::try_from(strs.len() - 1).expect("seed string index fits a word")
         })
     };
     for (op, raw) in ops {
@@ -84,14 +85,14 @@ pub fn encode_seed(ops: &[(SeedOp, u32)]) -> (Vec<u32>, Vec<String>) {
             SeedOp::Field(s) => (4, vec![str_ix(s)]),
             SeedOp::Set(xs) => (
                 5,
-                [xs.len() as u32]
+                [u32::try_from(xs.len()).expect("seed length fits a word")]
                     .into_iter()
                     .chain(xs.iter().copied())
                     .collect(),
             ),
             SeedOp::Seq(xs) => (
                 6,
-                [xs.len() as u32]
+                [u32::try_from(xs.len()).expect("seed length fits a word")]
                     .into_iter()
                     .chain(xs.iter().copied())
                     .collect(),
@@ -107,7 +108,7 @@ pub fn encode_seed(ops: &[(SeedOp, u32)]) -> (Vec<u32>, Vec<String>) {
 }
 
 fn flat_pairs(kv: &[(u32, u32)]) -> Vec<u32> {
-    let mut v = vec![kv.len() as u32];
+    let mut v = vec![u32::try_from(kv.len()).expect("seed length fits a word")];
     for &(k, x) in kv {
         v.extend([k, x]);
     }
@@ -115,139 +116,127 @@ fn flat_pairs(kv: &[(u32, u32)]) -> Vec<u32> {
 }
 
 /// Replays a seed `encode_seed` wrote, checking each step returns the id the generator saw
-pub fn seed_stream(a: &InternArena, stream: &[u32], strs: &[&str]) {
-    let mut i = 0;
-    while i < stream.len() {
-        let (tag, want) = (stream[i], stream[i + 1]);
-        i += 2;
-        let mut take = |n: usize| {
-            let xs = &stream[i..i + n];
-            i += n;
-            xs
+pub fn seed_stream(a: &InternArena, mut stream: &[u32], strs: &[&str]) -> Rt<()> {
+    fn malformed() -> RtError {
+        Decline::Layout("invalid arena seed".into()).into()
+    }
+    while !stream.is_empty() {
+        let ([tag, want, arg], rest) = stream.split_first_chunk::<3>().ok_or_else(malformed)?;
+        stream = rest;
+        let text = || {
+            strs.get(*arg as usize)
+                .map(|s| s.to_string())
+                .ok_or_else(malformed)
         };
-        let op = match tag {
-            0 => SeedOp::Bool(take(1)[0] != 0),
-            1 => SeedOp::Int(take(1)[0] as i32),
-            2 => SeedOp::Str(strs[take(1)[0] as usize].into()),
-            3 => SeedOp::Model(strs[take(1)[0] as usize].into()),
-            4 => SeedOp::Field(strs[take(1)[0] as usize].into()),
+        let op = match *tag {
+            0 if *arg <= 1 => SeedOp::Bool(*arg == 1),
+            1 => SeedOp::Int(*arg as i32),
+            2 => SeedOp::Str(text()?),
+            3 => SeedOp::Model(text()?),
+            4 => SeedOp::Field(text()?),
             5 | 6 => {
-                let n = take(1)[0] as usize;
-                let xs = take(n).to_vec();
-                if tag == 5 {
-                    SeedOp::Set(xs)
+                let (xs, rest) = stream
+                    .split_at_checked(*arg as usize)
+                    .ok_or_else(malformed)?;
+                stream = rest;
+                if *tag == 5 {
+                    SeedOp::Set(xs.to_vec())
                 } else {
-                    SeedOp::Seq(xs)
+                    SeedOp::Seq(xs.to_vec())
                 }
             }
             7 | 8 => {
-                let n = take(1)[0] as usize;
-                let kv = take(2 * n)
+                let n = (*arg as usize).checked_mul(2).ok_or_else(malformed)?;
+                let (pairs, rest) = stream.split_at_checked(n).ok_or_else(malformed)?;
+                stream = rest;
+                let kv = pairs
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .map(|&[k, v]| (k, v))
                     .collect();
-                if tag == 7 {
+                if *tag == 7 {
                     SeedOp::Rec(kv)
                 } else {
                     SeedOp::Func(kv)
                 }
             }
-            t => panic!("a model's seed has an unknown step {t}"),
+            _ => return Err(malformed()),
         };
-        expect(seed_op(a, &op), want);
+        if *want == FAILED || seed_op(a, &op)? != *want {
+            return Err(Decline::Layout(format!("arena seed does not produce id {want}")).into());
+        }
     }
+    Ok(())
 }
 
-/// A generated model's arena, created and seeded on first use or installed from a
-/// checkpoint before it
+/// A compiled model owns one seed, whether it starts fresh or restores a checkpoint
 pub struct Model {
     cell: OnceLock<InternArena>,
-    /// The names TLC interns, in its order (`NameOrder`)
-    order: Order,
-}
-
-/// The names a model's arena orders strings and model values by: a generated model's are
-/// compiled in, a JIT-compiled model's read with its code
-enum Order {
-    Static(&'static [&'static str]),
-    Owned(Vec<String>),
+    seed: Arc<SeedIdentity>,
+    config: ArenaConfig,
 }
 
 impl Model {
-    /// A model's arena, ordering strings and model values as `order` lists them
-    pub const fn new(order: &'static [&'static str]) -> Model {
-        Model {
+    /// The seed and layout that give meaning to every constant id in the compiled code
+    pub fn new(
+        order: Vec<String>,
+        steps: Vec<u32>,
+        strs: Vec<String>,
+        config: ArenaConfig,
+    ) -> Self {
+        Self {
             cell: OnceLock::new(),
-            order: Order::Static(order),
+            seed: Arc::new(SeedIdentity { order, steps, strs }),
+            config,
         }
     }
 
-    /// [`Model::new`] for names known only at run time, such as a model compiled in-process
-    pub fn with_order(order: Vec<String>) -> Model {
-        Model {
-            cell: OnceLock::new(),
-            order: Order::Owned(order),
-        }
+    fn fresh(&self) -> Rt<InternArena> {
+        let mut a = InternArena::try_with_config(self.config)?.with_order(self.seed.order());
+        let strs: Vec<_> = self.seed.strs.iter().map(String::as_str).collect();
+        seed_stream(&a, &self.seed.steps, &strs)?;
+        a.seed = Some(Arc::clone(&self.seed));
+        Ok(a)
     }
 
-    fn order(&self) -> NameOrder {
-        match &self.order {
-            Order::Static(xs) => NameOrder::new(xs.iter().copied()),
-            Order::Owned(xs) => NameOrder::new(xs.iter().map(String::as_str)),
-        }
-    }
-
-    /// The arena, seeded by `seed` the first time it is reached
+    /// Seed once, never publishing a partially replayed arena
     #[inline]
-    pub fn get(&self, seed: impl FnOnce(&InternArena)) -> &InternArena {
+    pub fn get(&self) -> &InternArena {
         self.cell.get_or_init(|| {
-            let a = InternArena::new().with_order(self.order());
-            seed(&a);
-            a
+            self.fresh().unwrap_or_else(|e| {
+                // the compiled ABI requires an arena reference even on failure. With no
+                // slots and no built-ins this arena can neither resolve nor produce an id
+                let a = InternArena::empty(ArenaConfig {
+                    shard_bits: 0,
+                    shard_capacity: 0,
+                });
+                a.note(&match e {
+                    RtError::Stop(_) | RtError::Decline(_) | RtError::InvalidHandle(_) => e,
+                    RtError::Tlc(_) | RtError::Callback(_) => Decline::Layout(e.to_string()).into(),
+                });
+                a
+            })
         })
     }
 
-    /// Installs the arena a checkpoint saved, then reseeds it, which finds every seed value
-    /// in place under its old id. Fails once the arena is in use
-    pub fn install(&self, bytes: &[u8], seed: impl FnOnce(&InternArena)) -> Result<(), String> {
-        let snap = Snapshot::from_bytes(bytes).map_err(|e| e.0)?;
-        let a = InternArena::import_arena(&snap, self.order()).map_err(|e| e.0)?;
-        seed(&a);
-        self.cell.set(a).map_err(|_| {
-            "the model's interned values were in use before the checkpoint was restored".to_string()
-        })
+    /// Restore only an extension of the freshly seeded tables, before the first use
+    pub fn install(&self, bytes: &[u8]) -> Result<(), RestoreError> {
+        let snap = Snapshot::from_bytes(bytes).map_err(RestoreError::Invalid)?;
+        let fresh = self.fresh().map_err(RestoreError::Seed)?;
+        snap.check_seed(&fresh.export_arena())?;
+        let a = InternArena::import_arena(&snap, fresh.order).map_err(RestoreError::Invalid)?;
+        self.cell.set(a).map_err(|_| RestoreError::InUse)
     }
 
-    /// The first operation the model asked of its arena that got neither a value nor TLC's
-    /// error ([`InternArena::unanswered`]); none when the arena was never reached
+    /// The first operation the arena could not answer, if any
     pub fn unanswered(&self) -> Option<&Unanswered> {
         self.cell.get()?.unanswered()
     }
 
     /// The arena's contents, for a checkpoint
-    pub fn export(&self, seed: impl FnOnce(&InternArena)) -> Vec<u8> {
-        self.get(seed).export_arena().to_bytes()
-    }
-}
-
-impl Default for Model {
-    fn default() -> Self {
-        Model::new(&[])
-    }
-}
-
-/// Checks that seeding gave the id the generator computed; a mismatch means the model and
-/// this runtime disagree on the arena's layout, which no run could recover from
-#[track_caller]
-pub fn expect(got: Rt<u32>, want: u32) {
-    match got {
-        Ok(g) if g == want => {}
-        Ok(g) => panic!(
-            "interned constant seeded as #{g}, but the model was generated with #{want}: rebuild the model with this warpspec-intern"
-        ),
-        Err(e) => panic!("seeding the model's interned constants failed: {e}"),
+    pub fn export(&self) -> Vec<u8> {
+        self.get().export_arena().to_bytes()
     }
 }
 
@@ -293,7 +282,13 @@ fn hon<const N: usize>(
     xs: [u32; N],
     f: impl FnOnce([Handle; N]) -> Rt<Handle>,
 ) -> (u32, bool) {
-    on(a, xs, FAILED, |xs| f(xs).map(Handle::raw))
+    on(a, xs, FAILED, |xs| {
+        let value = f(xs)?;
+        if value.is_failed() {
+            return Err(RtError::InvalidHandle(value));
+        }
+        Ok(value.raw())
+    })
 }
 
 #[inline]
@@ -368,9 +363,7 @@ pub fn get_bool(a: &InternArena, x: u32) -> (bool, bool) {
 /// values: the comparison fails with them
 #[inline]
 pub fn eq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    on(a, [x, y], false, |[x, y]| {
-        if x == y { Ok(true) } else { a.rt_eq(x, y) }
-    })
+    on(a, [x, y], false, |[x, y]| a.rt_eq(x, y))
 }
 
 /// A literal built of `parts`, failing without noting when one of them is [`FAILED`]
@@ -500,14 +493,7 @@ pub fn subseq(a: &InternArena, s: u32, m: i64, n: i64) -> (u32, bool) {
 /// each member of `S`; a failed result is none
 #[inline]
 pub fn is_tuple(a: &InternArena, x: u32, n: usize) -> bool {
-    if x == FAILED {
-        return false;
-    }
-    match a.get(h(x)) {
-        ArenaVal::Seq(xs) => xs.len() == n,
-        // `<<>>` is the empty sequence, and a function on `1..n` is stored as a sequence
-        _ => false,
-    }
+    matches!(lookup(a, x), Some(ArenaVal::Seq(xs)) if xs.len() == n)
 }
 
 /// `f[x]`, a sequence index included
@@ -572,7 +558,8 @@ impl Lazy {
     /// Whether `x` is a member, failing where TLC fails to decide it: a value of a kind the
     /// set cannot hold is an error, except an untyped model value, which is in no such set
     pub fn holds(&self, a: &InternArena, x: Handle) -> Rt<bool> {
-        let other_kind = |what: &'static str| match a.get(x) {
+        let value = a.resolve(x)?;
+        let other_kind = |what: &'static str| match value {
             ArenaVal::Model(m) if a.model_type(*m).is_none() => Ok(false),
             _ => Err(OpFault::TypeMismatch {
                 op: "\\in",
@@ -592,20 +579,20 @@ impl Lazy {
         match self {
             Lazy::Fin(s) => a.rt_mem(x, h(*s)),
             Lazy::Any => Ok(true),
-            Lazy::Int => match a.get(x) {
+            Lazy::Int => match value {
                 ArenaVal::Int(_) => Ok(true),
                 _ => other_kind("an integer"),
             },
-            Lazy::Nat => match a.get(x) {
+            Lazy::Nat => match value {
                 ArenaVal::Int(i) => Ok(*i >= 0),
                 _ => other_kind("an integer"),
             },
-            Lazy::Str => match a.get(x) {
+            Lazy::Str => match value {
                 ArenaVal::Str(_) => Ok(true),
                 _ => other_kind("a string"),
             },
             // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
-            Lazy::Subset(s) => match a.get(x) {
+            Lazy::Subset(s) => match value {
                 ArenaVal::Set(xs) => all(s, xs),
                 _ => Err(OpFault::TypeMismatch {
                     op: "\\in",
@@ -615,19 +602,19 @@ impl Lazy {
                 .into()),
             },
             // a function over `1..n` is held as a sequence, so any other function is no tuple
-            Lazy::Seq(s) => match a.get(x) {
+            Lazy::Seq(s) => match value {
                 ArenaVal::Seq(xs) => all(s, xs),
                 _ => other_kind("a sequence"),
             },
             Lazy::FuncSet(d, r) => {
                 if !matches!(
-                    a.get(x),
+                    value,
                     ArenaVal::Seq(_) | ArenaVal::Record(_) | ArenaVal::Func(_)
                 ) {
                     return other_kind("a function");
                 }
                 let dom = a.rt_domain(x)?;
-                if !d.same_as(a, dom, matches!(a.get(x), ArenaVal::Seq(_)))? {
+                if !d.same_as(a, dom, matches!(value, ArenaVal::Seq(_)))? {
                     return Ok(false);
                 }
                 for &k in a.set_members(dom, "\\in")? {
@@ -637,7 +624,7 @@ impl Lazy {
                 }
                 Ok(true)
             }
-            Lazy::RecSet(fs) => match a.get(x) {
+            Lazy::RecSet(fs) => match value {
                 ArenaVal::Record(have) => {
                     if have.len() != fs.len() {
                         return Ok(false);
@@ -646,6 +633,9 @@ impl Lazy {
                     // name that differs or value outside its set, so that order decides
                     // which field's error it meets
                     let mut want: Vec<&(u32, Lazy)> = fs.iter().collect();
+                    if want.iter().any(|(n, _)| a.strs.try_get(*n).is_none()) {
+                        return Err(Decline::Layout("unknown record field".into()).into());
+                    }
                     want.sort_by_key(|(n, _)| a.str_rank(StrId::from_raw(*n)));
                     for (&(m, v), (n, s)) in have.iter().zip(want) {
                         if m.raw() != *n || !s.holds(a, v)? {
@@ -658,7 +648,7 @@ impl Lazy {
                 ArenaVal::Seq(xs) if xs.is_empty() => Ok(fs.is_empty()),
                 _ => other_kind("a record"),
             },
-            Lazy::Product(ss) => match a.get(x) {
+            Lazy::Product(ss) => match value {
                 ArenaVal::Seq(xs) => {
                     if xs.len() != ss.len() {
                         return Ok(false);
@@ -869,24 +859,17 @@ pub fn subseteq_lazy(a: &InternArena, s: u32, l: &Lazy) -> (bool, bool) {
     })
 }
 
-/// The interned value a handle a state holds names, for a counterexample trace
-///
-/// # Panics
-///
-/// On [`FAILED`], which no state holds: the code that got it raised its failure instead of
-/// building the state
-pub fn get(a: &InternArena, x: u32) -> &ArenaVal {
-    a.get(state_handle(x))
+/// Resolve a handle read from a state without treating a failed result as a value
+pub fn get(a: &InternArena, x: u32) -> Rt<&ArenaVal> {
+    a.resolve(h(x))
 }
 
-/// A handle read back from a state, which is never [`FAILED`]
-#[track_caller]
-fn state_handle(x: u32) -> Handle {
-    assert_ne!(
-        x, FAILED,
-        "a state holds a failed arena result, which its action should have raised"
-    );
-    h(x)
+/// A speculative operation propagates a failed operand without replacing its error
+pub(crate) fn lookup(a: &InternArena, x: u32) -> Option<&ArenaVal> {
+    if x == FAILED {
+        return None;
+    }
+    get(a, x).inspect_err(|e| a.note(e)).ok()
 }
 
 /// The text of a string id or a string value
@@ -901,13 +884,12 @@ pub fn model_name(a: &InternArena, m: ModelId) -> &str {
 
 /// A SYMMETRY group element given as pairs of model value names, which the arena numbers
 /// when it has not met them yet. A pair list that is no bijection is a generator bug
-pub fn perm_named(a: &InternArena, pairs: &[(&str, &str)]) -> Perm {
+pub fn perm_named(a: &InternArena, pairs: &[(&str, &str)]) -> Rt<Perm> {
     let ids: Vec<(ModelId, ModelId)> = pairs
         .iter()
         .map(|(x, y)| Ok((a.model_id(x)?, a.model_id(y)?)))
-        .collect::<Rt<_>>()
-        .unwrap_or_else(|e| panic!("numbering the SYMMETRY's model values: {e}"));
-    Perm::new(&ids).unwrap_or_else(|e| panic!("a SYMMETRY permutation: {e}"))
+        .collect::<Rt<_>>()?;
+    Perm::new(&ids).map_err(|e| Decline::Layout(e.to_string()).into())
 }
 
 /// A sufficient proof that comparison always pairs like positions. A set or a
@@ -938,7 +920,10 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
 /// value core declines, or two images it does not prove comparable, give neither: TLC may
 /// reject or accept them by which pairs it happens to compare, so the search must settle it
 pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
-    let x = state_handle(x);
+    if lookup(a, x).is_none() {
+        return (false, false);
+    }
+    let x = h(x);
     if !a.node(x).has_model {
         return (true, true);
     }
@@ -947,7 +932,7 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     for p in perms {
         let img = match a.rt_permute_handle(x, p) {
             Ok(img) => img,
-            Err(e @ RtError::Decline(_)) => {
+            Err(e @ (RtError::Decline(_) | RtError::InvalidHandle(_))) => {
                 a.note(&e);
                 return (false, false);
             }
@@ -980,16 +965,13 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
 
 /// Structural order within an orbit already admitted by [`orbit_ok`]
 pub fn sym_less(a: &InternArena, x: u32, y: u32) -> bool {
-    a.rt_cmp(state_handle(x), state_handle(y))
-        .expect("checked SYMMETRY orbit")
-        .is_lt()
+    // this state-only comparison has no success bit to propagate a failed operand
+    ok(a, a.rt_cmp(h(x), h(y)).map(|order| order.is_lt()), false).0
 }
 
 /// The image of handle `x` under `p` in an orbit admitted by [`orbit_ok`]
 pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
-    a.rt_permute_handle(state_handle(x), p)
-        .unwrap_or_else(|e| panic!("permuting a state for SYMMETRY: {e}"))
-        .raw()
+    hon(a, [x], |[x]| a.rt_permute_handle(x, p)).0
 }
 
 #[cfg(test)]
@@ -997,29 +979,21 @@ mod tests {
     use super::*;
     use crate::value::DynVal;
 
-    fn seed(a: &InternArena) {
-        expect(seed_op(a, &SeedOp::Int(7)), SEVEN.get().copied().unwrap());
-    }
-
-    static SEVEN: OnceLock<u32> = OnceLock::new();
-
     #[test]
     fn seeded_ids_survive_a_checkpoint() {
-        let gen_arena = InternArena::new();
-        let seven = seed_op(&gen_arena, &SeedOp::Int(7)).unwrap();
-        SEVEN.set(seven).unwrap();
-        let m = Model::new(&[]);
-        let a = m.get(seed);
+        let seven = seed_op(&InternArena::new(), &SeedOp::Int(7)).unwrap();
+        let model = || Model::new(vec![], vec![1, seven, 7], vec![], ArenaConfig::default());
+        let m = model();
+        let a = m.get();
         let (s, okay) = set_of(a, &[seven, int(a, 3).0, seven]);
         assert!(okay);
         assert_eq!(card(a, s), (2, true));
         assert_eq!(mem(a, seven, s), (true, true));
-        let bytes = m.export(seed);
-        let restored = Model::new(&[]);
-        restored.install(&bytes, seed).unwrap();
-        let b = restored.get(seed);
-        assert_eq!(b.rt_fmt_tlc(h(s)), "{3, 7}");
-        assert!(restored.install(&bytes, seed).is_err());
+        let bytes = m.export();
+        let restored = model();
+        restored.install(&bytes).unwrap();
+        assert_eq!(restored.get().rt_fmt_tlc(h(s)), "{3, 7}");
+        assert_eq!(restored.install(&bytes), Err(RestoreError::InUse));
     }
 
     #[test]
@@ -1046,7 +1020,7 @@ mod tests {
         // a fresh arena replaying the stream returns the same ids and the same values
         let a = InternArena::new();
         let strs: Vec<&str> = strs.iter().map(String::as_str).collect();
-        seed_stream(&a, &stream, &strs);
+        seed_stream(&a, &stream, &strs).unwrap();
         assert_eq!(
             a.rt_fmt_tlc(h(fun)),
             gen_arena.rt_fmt_tlc(h(fun)),
@@ -1145,9 +1119,61 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a state holds a failed arena result")]
     fn a_state_never_holds_the_failed_handle() {
         let a = InternArena::new();
-        get(&a, FAILED);
+        assert_eq!(get(&a, FAILED), Err(RtError::InvalidHandle(Handle::FAILED)));
+    }
+
+    #[test]
+    fn malformed_seed_steps_are_declined_without_indexing_untrusted_ids() {
+        for stream in [
+            &[0, 0][..],
+            &[0, 1, 2],
+            &[2, 0, 7],
+            &[5, 0, u32::MAX],
+            &[7, 0, 1, 3],
+            &[9, 0, 0],
+            &[1, FAILED, 42],
+            &[1, 123456, 42],
+        ] {
+            assert!(matches!(
+                seed_stream(&InternArena::new(), stream, &[]),
+                Err(RtError::Decline(Decline::Layout(_)))
+            ));
+        }
+        assert_eq!(
+            seed_stream(&InternArena::new(), &[6, 4, 1, FAILED], &[]),
+            Err(RtError::InvalidHandle(Handle::FAILED))
+        );
+    }
+
+    #[test]
+    fn c_helpers_leave_outputs_untouched_for_invalid_ids() {
+        use crate::RtStatus;
+        use crate::ffi::{
+            warpspec_rt_cmp, warpspec_rt_eq, warpspec_rt_fmt_tlc, warpspec_rt_len,
+            warpspec_rt_permute_handle,
+        };
+        use std::ptr::{null, null_mut};
+        let a = InternArena::new();
+        for id in [FAILED, FAILED - 1] {
+            let (mut cmp, mut eq, mut len, mut bytes, mut image) = (22, true, 23, 24, 25);
+            let invalid = RtStatus::InvalidArgument as i32;
+            // SAFETY: live arena and out pointers; null buffers have length zero
+            unsafe {
+                assert_eq!(warpspec_rt_cmp(&a, id, id, &mut cmp), invalid);
+                assert_eq!(warpspec_rt_eq(&a, id, id, &mut eq), invalid);
+                assert_eq!(warpspec_rt_len(&a, id, &mut len), invalid);
+                assert_eq!(
+                    warpspec_rt_fmt_tlc(&a, id, null_mut(), 0, &mut bytes),
+                    invalid
+                );
+                assert_eq!(
+                    warpspec_rt_permute_handle(&a, id, null(), null(), 0, &mut image),
+                    invalid
+                );
+            }
+            assert_eq!((cmp, eq, len, bytes, image), (22, true, 23, 24, 25));
+        }
     }
 }

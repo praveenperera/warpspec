@@ -53,12 +53,12 @@ impl Read for InternArena {
     }
 
     fn same(&self, a: Handle, b: Handle) -> bool {
-        a == b
+        a == b && self.owns(a)
     }
 
     // hash-consing gives each value one handle
     fn identical(&self, a: Handle, b: Handle) -> bool {
-        a == b
+        self.same(a, b)
     }
 
     fn str_text<'s>(&'s self, s: &'s StrId) -> &'s str {
@@ -115,6 +115,9 @@ impl Build for InternArena {
     }
 
     fn make_field(&self, s: &StrId) -> Result<Handle, ResourceStop> {
+        if !self.owns_str(s) {
+            return Err(ResourceStop::Encoding("unknown arena field".into()));
+        }
         self.store_atom(Scalar::Str(*s))
     }
 
@@ -155,19 +158,24 @@ impl InternArena {
     /// TLC's order on two values (`compareTo`), which sorts sets and decides `CHOOSE`: TLC's
     /// error for values of kinds TLC never compares, declined where not otherwise proven
     pub fn rt_cmp(&self, a: Handle, b: Handle) -> Rt<Ordering> {
-        Ok(canon::cmp(self, a, b)?)
+        Ok(canon::cmp(self, self.checked(a)?, self.checked(b)?)?)
     }
 
     /// TLC's equality (`=`): TRUE or FALSE for comparable values, TLC's error for values of
     /// kinds TLC never compares, such as `1 = "a"`, and declined for others not proven
     /// comparable, such as a record and a tuple
     pub fn rt_eq(&self, a: Handle, b: Handle) -> Rt<bool> {
-        Ok(canon::eq(self, a, b)?)
+        Ok(canon::eq(self, self.checked(a)?, self.checked(b)?)?)
     }
 
     /// Whether the canonical graph on these strings prints with record fields
     pub fn prints_as_record(&self, fields: &[(StrId, Handle)]) -> bool {
         canon::prints_as_record(self, fields)
+    }
+
+    /// Format an external handle only after resolving it in this arena
+    pub fn try_fmt_tlc(&self, h: Handle) -> Rt<String> {
+        Ok(self.rt_fmt_tlc(self.checked(h)?))
     }
 
     /// The value as TLC prints it in a trace
@@ -177,181 +185,182 @@ impl InternArena {
 
     /// Writes the value as TLC prints it in a trace
     pub fn fmt_tlc(&self, h: Handle, out: &mut impl Write) -> fmt::Result {
+        self.resolve(h).map_err(|_| fmt::Error)?;
         canon::write_tlc(self, h, out)
     }
 
     /// The members of a set
     pub fn set_members(&self, h: Handle, op: &'static str) -> Rt<&[Handle]> {
-        Ok(ops::set_members(self, h, op)?)
+        Ok(ops::set_members(self, self.checked(h)?, op)?)
     }
 
     /// The elements of a sequence
     pub fn seq_elems(&self, h: Handle, op: &'static str) -> Rt<&[Handle]> {
-        Ok(ops::seq_elems(self, h, op)?)
+        Ok(ops::seq_elems(self, self.checked(h)?, op)?)
     }
 
     /// The integer a handle holds
     pub fn rt_int(&self, h: Handle) -> Rt<i32> {
-        Ok(ops::as_int(self, h)?)
+        Ok(ops::as_int(self, self.checked(h)?)?)
     }
 
     /// The Boolean a handle holds
     pub fn rt_bool(&self, h: Handle) -> Rt<bool> {
-        Ok(ops::as_bool(self, h)?)
+        Ok(ops::as_bool(self, self.checked(h)?)?)
     }
 
     /// `a + b`, failing on 32-bit overflow as TLC does
     pub fn rt_add(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::add(self, a, b)
+        ops::add(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `a - b`, failing on 32-bit overflow as TLC does
     pub fn rt_sub(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::sub(self, a, b)
+        ops::sub(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `a * b`, failing on 32-bit overflow as TLC does
     pub fn rt_mul(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::mul(self, a, b)
+        ops::mul(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `Len(s)`, of a sequence or a string
     pub fn rt_len(&self, s: Handle) -> Rt<usize> {
-        Ok(ops::len(self, s)?)
+        Ok(ops::len(self, self.checked(s)?)?)
     }
 
     /// `Head(s)`, an error on `<<>>`
     pub fn rt_head(&self, s: Handle) -> Rt<Handle> {
-        ops::head(self, s)
+        ops::head(self, self.checked(s)?)
     }
 
     /// `Tail(s)`, of a sequence or a string, an error on `<<>>` or `""`
     pub fn rt_tail(&self, s: Handle) -> Rt<Handle> {
-        ops::tail(self, s)
+        ops::tail(self, self.checked(s)?)
     }
 
     /// `Append(s, x)`
     pub fn rt_append(&self, s: Handle, x: Handle) -> Rt<Handle> {
-        ops::append(self, s, x)
+        ops::append(self, self.checked(s)?, self.checked(x)?)
     }
 
     /// `s \o t`, of two sequences or two strings
     pub fn rt_concat(&self, s: Handle, t: Handle) -> Rt<Handle> {
-        ops::concat(self, s, t)
+        ops::concat(self, self.checked(s)?, self.checked(t)?)
     }
 
     /// `SubSeq(s, m, n)`, of a sequence or a string: `<<>>` (or `""`) when `m > n`, otherwise
     /// both bounds must lie in `1..Len(s)`
     pub fn rt_subseq(&self, s: Handle, m: i64, n: i64) -> Rt<Handle> {
-        ops::subseq(self, s, m, n)
+        ops::subseq(self, self.checked(s)?, m, n)
     }
 
     /// `s[i]`, 1-based, an error outside `1..Len(s)`
     pub fn rt_index(&self, s: Handle, i: i64) -> Rt<Handle> {
-        ops::index(self, s, i)
+        ops::index(self, self.checked(s)?, i)
     }
 
     /// `SelectSeq(s, Test)`: the elements for which `test` holds, in order
     pub fn rt_select_seq(&self, s: Handle, test: impl FnMut(Handle) -> Rt<bool>) -> Rt<Handle> {
-        ops::select_seq(self, s, test)
+        ops::select_seq(self, self.checked(s)?, test)
     }
 
     /// `x \in s`
     pub fn rt_mem(&self, x: Handle, s: Handle) -> Rt<bool> {
-        ops::mem(self, x, s)
+        ops::mem(self, self.checked(x)?, self.checked(s)?)
     }
 
     /// `a \cup b`
     pub fn rt_union(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::union(self, a, b)
+        ops::union(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `a \cap b`
     pub fn rt_intersect(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::intersect(self, a, b)
+        ops::intersect(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `a \ b`
     pub fn rt_diff(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::diff(self, a, b)
+        ops::diff(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `a \subseteq b`
     pub fn rt_is_subseteq(&self, a: Handle, b: Handle) -> Rt<bool> {
-        ops::is_subseteq(self, a, b)
+        ops::is_subseteq(self, self.checked(a)?, self.checked(b)?)
     }
 
     /// `Cardinality(s)`
     pub fn rt_cardinality(&self, s: Handle) -> Rt<usize> {
-        Ok(ops::cardinality(self, s)?)
+        Ok(ops::cardinality(self, self.checked(s)?)?)
     }
 
     /// `SUBSET s`, listed, for a set of at most [`crate::MAX_SUBSET_BASE`] members
     pub fn rt_subset(&self, s: Handle) -> Rt<Handle> {
-        ops::subset(self, s)
+        ops::subset(self, self.checked(s)?)
     }
 
     /// `UNION s`, for a set of sets
     pub fn rt_big_union(&self, s: Handle) -> Rt<Handle> {
-        ops::big_union(self, s)
+        ops::big_union(self, self.checked(s)?)
     }
 
     /// `{x \in s : p(x)}`
     pub fn rt_filter(&self, s: Handle, p: impl FnMut(Handle) -> Rt<bool>) -> Rt<Handle> {
-        ops::filter(self, s, p)
+        ops::filter(self, self.checked(s)?, p)
     }
 
     /// `{f(x) : x \in s}`
-    pub fn rt_map(&self, s: Handle, f: impl FnMut(Handle) -> Rt<Handle>) -> Rt<Handle> {
-        ops::map(self, s, f)
+    pub fn rt_map(&self, s: Handle, mut f: impl FnMut(Handle) -> Rt<Handle>) -> Rt<Handle> {
+        ops::map(self, self.checked(s)?, |x| self.checked(f(x)?))
     }
 
     /// `CHOOSE x \in s : TRUE`, the least member in TLC's order; an error on `{}`
     pub fn rt_choose_min(&self, s: Handle) -> Rt<Handle> {
-        ops::choose_min(self, s)
+        ops::choose_min(self, self.checked(s)?)
     }
 
     /// `CHOOSE x \in s : p(x)`, the least member in TLC's order that satisfies `p`; an error
     /// when none does
     pub fn rt_choose(&self, s: Handle, p: impl FnMut(Handle) -> Rt<bool>) -> Rt<Handle> {
-        ops::choose(self, s, p)
+        ops::choose(self, self.checked(s)?, p)
     }
 
     /// `DOMAIN f`
     pub fn rt_domain(&self, f: Handle) -> Rt<Handle> {
-        ops::domain(self, f)
+        ops::domain(self, self.checked(f)?)
     }
 
     /// `f[x]`, an error outside `DOMAIN f`
     pub fn rt_apply(&self, f: Handle, x: Handle) -> Rt<Handle> {
-        ops::apply(self, f, x)
+        ops::apply(self, self.checked(f)?, self.checked(x)?)
     }
 
     /// `r.name`, which TLC evaluates as `r["name"]`, so it also applies a function whose
     /// domain holds the string among other values; an error outside the domain
     pub fn rt_field(&self, r: Handle, name: StrId) -> Rt<Handle> {
-        ops::field(self, r, &name)
+        ops::field(self, self.checked(r)?, &name)
     }
 
     /// `Range(f)` of the CommunityModules: `{f[x] : x \in DOMAIN f}`
     pub fn rt_range(&self, f: Handle) -> Rt<Handle> {
-        ops::range(self, f)
+        ops::range(self, self.checked(f)?)
     }
 
     /// `[f EXCEPT ![x] = v]`; with `x` outside `DOMAIN f` the result is `f`, as TLA+ defines
     /// it
     pub fn rt_except(&self, f: Handle, x: Handle, v: Handle) -> Rt<Handle> {
-        ops::except(self, f, x, v)
+        ops::except(self, self.checked(f)?, self.checked(x)?, self.checked(v)?)
     }
 
     /// `f @@ g`: on `DOMAIN f \cup DOMAIN g`, `f`'s value where `f` is defined and `g`'s
     /// elsewhere
     pub fn rt_func_merge(&self, f: Handle, g: Handle) -> Rt<Handle> {
-        ops::merge_fcn(self, f, g)
+        ops::merge_fcn(self, self.checked(f)?, self.checked(g)?)
     }
 
     /// `x :> v`, the function on `{x}`
     pub fn rt_override(&self, x: Handle, v: Handle) -> Rt<Handle> {
-        ops::single(self, x, v)
+        ops::single(self, self.checked(x)?, self.checked(v)?)
     }
 }

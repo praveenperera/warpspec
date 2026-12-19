@@ -92,7 +92,7 @@ impl<'a> Permuter<'a> {
     /// The image of `h`
     pub fn permute(&mut self, h: Handle) -> Rt<Handle> {
         let a = self.arena;
-        let node = a.node(h);
+        let node = a.node(a.checked(h)?);
         if !node.has_model {
             return Ok(h);
         }

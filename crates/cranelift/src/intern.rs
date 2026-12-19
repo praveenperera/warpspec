@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use warpspec_intern::compiled::{CompiledArena, Seed};
-use warpspec_intern::{InternArena, Unanswered, gm};
+use warpspec_intern::{ArenaConfig, InternArena, RestoreError, Unanswered, gm};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet, Ty};
 
@@ -25,14 +25,22 @@ pub struct Arena {
 impl Arena {
     /// The arena a module's [`Intern`] describes, seeded on first use
     pub fn new(i: &Intern) -> Arc<Arena> {
+        Self::with_config(i, ArenaConfig::default())
+    }
+
+    /// Use the same bounded layout as the generator that assigned the seed ids
+    pub fn with_config(i: &Intern, config: ArenaConfig) -> Arc<Arena> {
         Arc::new(Arena {
-            inner: CompiledArena::new(Seed {
-                order: i.order.clone(),
-                steps: i.seed.clone(),
-                strs: i.seed_strs.clone(),
-                lazies: i.lazies.iter().map(lazy).collect(),
-                perms: i.perms.clone(),
-            }),
+            inner: CompiledArena::with_config(
+                Seed {
+                    order: i.order.clone(),
+                    steps: i.seed.clone(),
+                    strs: i.seed_strs.clone(),
+                    lazies: i.lazies.iter().map(lazy).collect(),
+                    perms: i.perms.clone(),
+                },
+                config,
+            ),
         })
     }
 
@@ -48,8 +56,8 @@ impl Arena {
     }
 
     /// Restores a checkpoint's arena; fails once the model has used its own
-    pub fn install(&self, bytes: &[u8]) -> Result<(), String> {
-        self.inner.install(bytes)
+    pub fn install(&self, bytes: &[u8]) -> Result<(), RestoreError> {
+        self.inner.try_install(bytes)
     }
 
     /// The first operation compiled code asked of the arena that got neither a value nor
@@ -77,6 +85,9 @@ impl Arena {
             // code does from the argument's own width
             *w = match (a, t) {
                 (Value::Bool(b), Ty::Bool) => u64::from(*b),
+                (Value::Int(Int::U32, v), Ty::Int(Int::U32)) => u64::from(
+                    u32::try_from(*v).map_err(|_| format!("gm::{}: id out of range", f.name()))?,
+                ),
                 (Value::Int(i, v), Ty::Int(want)) if i == want => *v as u64,
                 _ => return Err(format!("gm::{}: an argument of the wrong kind", f.name())),
             };

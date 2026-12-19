@@ -14,11 +14,12 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use crate::arena::InternArena;
+use crate::arena::{ArenaConfig, InternArena};
 use crate::error::Unanswered;
 use crate::gm::{self, FAILED, Lazy};
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle};
+use crate::{RestoreError, Rt};
 
 /// What a compiled model's arena starts from, as the generator seeded its own: every handle
 /// the code names as a constant is one this seed gives
@@ -40,8 +41,9 @@ pub struct Seed {
 /// A compiled model's interned-value arena, seeded on first use
 pub struct CompiledArena {
     model: gm::Model,
-    seed: Seed,
-    perms: OnceLock<Vec<Perm>>,
+    lazies: Vec<Lazy>,
+    permutations: Vec<Vec<(String, String)>>,
+    perms: OnceLock<Rt<Vec<Perm>>>,
 }
 
 /// Receives an interned value a handle names, depth first, as a counterexample trace decodes
@@ -71,32 +73,38 @@ pub enum Kind {
 impl CompiledArena {
     /// The arena `seed` describes, seeded the first time it is reached
     pub fn new(seed: Seed) -> CompiledArena {
-        CompiledArena {
-            model: gm::Model::with_order(seed.order.clone()),
-            seed,
-            perms: OnceLock::new(),
-        }
+        Self::with_config(seed, ArenaConfig::default())
     }
 
-    fn replay(&self, a: &InternArena) {
-        let strs: Vec<&str> = self.seed.strs.iter().map(String::as_str).collect();
-        gm::seed_stream(a, &self.seed.steps, &strs);
+    /// Build with an explicit table layout, including a smaller capacity for bounded runs
+    pub fn with_config(seed: Seed, config: ArenaConfig) -> Self {
+        Self {
+            model: gm::Model::new(seed.order, seed.steps, seed.strs, config),
+            lazies: seed.lazies,
+            permutations: seed.perms,
+            perms: OnceLock::new(),
+        }
     }
 
     /// The arena, seeded the first time it is reached
     #[inline]
     pub fn get(&self) -> &InternArena {
-        self.model.get(|a| self.replay(a))
+        self.model.get()
     }
 
     /// The arena's contents, for a checkpoint
     pub fn export(&self) -> Vec<u8> {
-        self.model.export(|a| self.replay(a))
+        self.model.export()
     }
 
-    /// Restores a checkpoint's arena; fails once the model has used its own
+    /// Restore a checkpoint only if it extends this model's seed and layout
+    pub fn try_install(&self, bytes: &[u8]) -> Result<(), RestoreError> {
+        self.model.install(bytes)
+    }
+
+    /// The generated Rust runner's string error boundary
     pub fn install(&self, bytes: &[u8]) -> Result<(), String> {
-        self.model.install(bytes, |a| self.replay(a))
+        self.try_install(bytes).map_err(|e| e.to_string())
     }
 
     /// The first operation the model asked of the arena that got neither a value nor TLC's
@@ -105,28 +113,22 @@ impl CompiledArena {
         self.model.unanswered()
     }
 
-    fn perms(&self) -> &[Perm] {
-        self.perms.get_or_init(|| {
-            let a = self.get();
-            self.seed
-                .perms
-                .iter()
-                .map(|p| {
-                    let pairs: Vec<(&str, &str)> =
-                        p.iter().map(|(x, y)| (x.as_str(), y.as_str())).collect();
-                    gm::perm_named(a, &pairs)
-                })
-                .collect()
-        })
-    }
-
-    /// The lazily tested set `k`
-    ///
-    /// # Panics
-    ///
-    /// When the seed has no set `k`, which the code the generator wrote never names
-    fn lazy(&self, k: u32) -> &Lazy {
-        &self.seed.lazies[k as usize]
+    fn perms(&self) -> Option<&[Perm]> {
+        self.perms
+            .get_or_init(|| {
+                let a = self.get();
+                self.permutations
+                    .iter()
+                    .map(|p| {
+                        let pairs: Vec<(&str, &str)> =
+                            p.iter().map(|(x, y)| (x.as_str(), y.as_str())).collect();
+                        gm::perm_named(a, &pairs)
+                    })
+                    .collect()
+            })
+            .as_deref()
+            .inspect_err(|e| self.get().note(e))
+            .ok()
     }
 
     pub fn boolean(&self, b: bool) -> u32 {
@@ -244,22 +246,29 @@ impl CompiledArena {
 
     /// `x \in L` for the lazily tested set `k`
     pub fn mem_lazy(&self, x: u32, k: u32) -> (bool, bool) {
-        gm::mem_lazy(self.get(), x, self.lazy(k))
+        self.lazies
+            .get(k as usize)
+            .map_or((false, false), |l| gm::mem_lazy(self.get(), x, l))
     }
 
     /// `s \subseteq L` for the lazily tested set `k`
     pub fn subseteq_lazy(&self, s: u32, k: u32) -> (bool, bool) {
-        gm::subseteq_lazy(self.get(), s, self.lazy(k))
+        self.lazies
+            .get(k as usize)
+            .map_or((false, false), |l| gm::subseteq_lazy(self.get(), s, l))
     }
 
     /// `x` under permutation `k` of the SYMMETRY group
     pub fn permute(&self, x: u32, k: u32) -> u32 {
-        gm::permute(self.get(), x, &self.perms()[k as usize])
+        self.perms()
+            .and_then(|ps| ps.get(k as usize))
+            .map_or(FAILED, |p| gm::permute(self.get(), x, p))
     }
 
     /// Whether every image of `x` under the SYMMETRY group compares ([`gm::orbit_ok`])
     pub fn orbit_ok(&self, x: u32) -> (bool, bool) {
-        gm::orbit_ok(self.get(), x, self.perms())
+        self.perms()
+            .map_or((false, false), |ps| gm::orbit_ok(self.get(), x, ps))
     }
 
     pub fn sym_less(&self, x: u32, y: u32) -> bool {
@@ -279,11 +288,8 @@ impl CompiledArena {
     /// Member or element `i` of the set or sequence `s` a slice names, [`FAILED`] past its
     /// end or for a value of another kind, neither of which a loop over the slice reaches
     pub fn at(&self, s: u32, i: u64) -> u32 {
-        if s == FAILED {
-            return FAILED;
-        }
-        let xs = match gm::get(self.get(), s) {
-            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => xs,
+        let xs = match gm::lookup(self.get(), s) {
+            Some(ArenaVal::Set(xs) | ArenaVal::Seq(xs)) => xs,
             _ => return FAILED,
         };
         usize::try_from(i)
@@ -329,19 +335,20 @@ impl CompiledArena {
     }
 
     /// Visits the value a handle a state holds names, as a counterexample prints it
-    ///
-    /// # Panics
-    ///
-    /// On [`FAILED`], which no state holds
     pub fn visit<'a>(&'a self, x: u32, v: &mut impl Visit<'a>) {
+        let _ = self.try_visit(x, v).inspect_err(|e| self.get().note(e));
+    }
+
+    /// Reject an invalid state handle before sending any part of it to the visitor
+    pub fn try_visit<'a>(&'a self, x: u32, v: &mut impl Visit<'a>) -> Rt<()> {
         let a = self.get();
-        match gm::get(a, x) {
+        match gm::get(a, x)? {
             ArenaVal::Bool(b) => v.boolean(*b),
             ArenaVal::Int(i) => v.int(i64::from(*i)),
             ArenaVal::Str(s) => v.string(gm::str_of(a, *s)),
             ArenaVal::Model(m) => v.model_value(gm::model_name(a, *m)),
-            ArenaVal::Set(xs) => self.visit_all(Kind::Set, xs, v),
-            ArenaVal::Seq(xs) => self.visit_all(Kind::Seq, xs, v),
+            ArenaVal::Set(xs) => self.visit_all(Kind::Set, xs, v)?,
+            ArenaVal::Seq(xs) => self.visit_all(Kind::Seq, xs, v)?,
             ArenaVal::Record(fs) => {
                 let record = a.prints_as_record(fs);
                 v.open(if record { Kind::Rec } else { Kind::Fun });
@@ -352,27 +359,29 @@ impl CompiledArena {
                     } else {
                         v.string(key);
                     }
-                    self.visit(x.raw(), v);
+                    self.try_visit(x.raw(), v)?;
                 }
                 v.close();
             }
             ArenaVal::Func(kv) => {
                 v.open(Kind::Fun);
                 for (k, x) in kv.iter() {
-                    self.visit(k.raw(), v);
-                    self.visit(x.raw(), v);
+                    self.try_visit(k.raw(), v)?;
+                    self.try_visit(x.raw(), v)?;
                 }
                 v.close();
             }
         }
+        Ok(())
     }
 
-    fn visit_all<'a>(&'a self, k: Kind, xs: &[Handle], v: &mut impl Visit<'a>) {
+    fn visit_all<'a>(&'a self, k: Kind, xs: &[Handle], v: &mut impl Visit<'a>) -> Rt<()> {
         v.open(k);
         for x in xs {
-            self.visit(x.raw(), v);
+            self.try_visit(x.raw(), v)?;
         }
         v.close();
+        Ok(())
     }
 }
 
@@ -524,5 +533,185 @@ mod tests {
     fn a_count_past_tlcs_integers_fails() {
         assert_eq!(tlc_int((i64::from(i32::MAX) + 1, true)), (0, false));
         assert_eq!(tlc_int((-5, true)), (-5, true));
+    }
+
+    #[test]
+    fn seeded_names_and_functions_keep_their_canonical_order() {
+        use crate::NameOrder;
+        use gm::SeedOp;
+
+        let source = InternArena::new().with_order(NameOrder::new(["z", "a"]));
+        let mut ops = vec![];
+        let mut step = |op| {
+            let id = gm::seed_op(&source, &op).unwrap();
+            ops.push((op, id));
+            id
+        };
+        let a = step(SeedOp::Str("a".into()));
+        let z = step(SeedOp::Str("z".into()));
+        let names = step(SeedOp::Set(vec![a, z, a]));
+        let field = step(SeedOp::Field("z".into()));
+        let record = step(SeedOp::Rec(vec![(field, names)]));
+        let (steps, strs) = gm::encode_seed(&ops);
+        let arena = CompiledArena::new(Seed {
+            order: vec!["z".into(), "a".into()],
+            steps,
+            strs,
+            ..Seed::default()
+        });
+        let v = arena.vec_new();
+        arena.vec_push(v, z);
+        arena.vec_push(v, a);
+        assert_eq!(arena.set_of_vec(v), (names, true));
+        assert_eq!([arena.at(names, 0), arena.at(names, 1)], [z, a]);
+        assert_eq!(arena.single(z, names), (record, true));
+        assert_eq!(arena.field(record, field), (names, true));
+        assert_eq!(arena.get().len(), source.len());
+    }
+
+    #[test]
+    fn exhaustion_never_aliases_a_value_or_loses_the_first_stop() {
+        use crate::{ResourceStop, RtError};
+        let layout = ArenaConfig {
+            shard_bits: 0,
+            shard_capacity: 5,
+        };
+        let a = CompiledArena::with_config(Seed::default(), layout);
+        let (one, ok) = a.int(1);
+        assert!(ok);
+        assert_eq!(one, 4);
+        let full = ResourceStop::Capacity {
+            table: "intern arena's value",
+        };
+        assert_eq!(a.get().intern_int(2), Err(RtError::Stop(full.clone())));
+        assert_eq!(a.int(2), (FAILED, false));
+        assert_eq!(a.eq(FAILED, FAILED), (false, false));
+        assert_eq!(a.append(a.get().empty_seq().raw(), FAILED), (FAILED, false));
+        assert_eq!(a.int(1), (one, true));
+        assert_eq!(a.get().len(), 5);
+        assert_eq!(a.unanswered(), Some(&Unanswered::Stopped(full.clone())));
+
+        let seed = Seed {
+            steps: vec![1, 4, 1, 1, 5, 2],
+            ..Seed::default()
+        };
+        let stopped = CompiledArena::with_config(seed, layout);
+        assert_eq!(stopped.int(1), (FAILED, false));
+        assert_eq!(stopped.boolean(false), FAILED);
+        assert_eq!(stopped.interval(1, 0), (FAILED, false));
+        assert_eq!(stopped.unanswered(), Some(&Unanswered::Stopped(full)));
+    }
+
+    #[test]
+    fn bad_operands_never_reach_a_visitor_or_an_operator_shortcut() {
+        use crate::{Perm, RtError};
+        for raw in [FAILED, FAILED - 1, 0xbad0_0000] {
+            let a = CompiledArena::new(Seed {
+                lazies: vec![Lazy::Any],
+                perms: vec![vec![]],
+                ..Seed::default()
+            });
+            let h = Handle::from_raw(raw);
+            let bad = RtError::InvalidHandle(h);
+            let mut t = Text::default();
+            assert_eq!(a.try_visit(raw, &mut t), Err(bad.clone()));
+            assert_eq!(t.0, "");
+            assert_eq!(a.eq(raw, raw), (false, false));
+            assert_eq!(a.mem_lazy(raw, 0), (false, false));
+            assert_eq!(a.orbit_ok(raw), (false, false));
+            assert_eq!(a.permute(raw, 0), FAILED);
+            assert_eq!(a.at(raw, 0), FAILED);
+            let arena = a.get();
+            let empty = arena.empty_set();
+            assert_eq!(arena.rt_eq(h, h), Err(bad.clone()));
+            assert_eq!(arena.rt_cmp(h, h), Err(bad.clone()));
+            assert_eq!(arena.rt_mem(h, empty), Err(bad.clone()));
+            assert_eq!(
+                arena.rt_except(arena.empty_seq(), empty, h),
+                Err(bad.clone())
+            );
+            assert_eq!(
+                arena.rt_permute_handle(h, &Perm::identity()),
+                Err(bad.clone())
+            );
+            assert_eq!(
+                arena.intern_set(vec![empty, arena.intern_bool(true), h]),
+                Err(bad)
+            );
+            assert!(!a.sym_less(raw, raw));
+            assert_eq!(a.unanswered(), Some(&Unanswered::InvalidHandle(h)));
+        }
+    }
+
+    #[test]
+    fn compiled_restore_requires_the_exact_seed_and_shard_layout() {
+        use crate::Snapshot;
+        let config = ArenaConfig {
+            shard_bits: 0,
+            shard_capacity: 16,
+        };
+        let seed = Seed {
+            order: vec!["unused".into()],
+            steps: vec![1, 4, 7],
+            ..Seed::default()
+        };
+        let source = CompiledArena::with_config(seed.clone(), config);
+        assert_eq!(source.int(8), (5, true));
+        let bytes = source.export();
+        for wrong in [
+            Seed {
+                steps: vec![1, 4, 8],
+                ..seed.clone()
+            },
+            Seed {
+                steps: vec![1, 4, 7, 1, 5, 8],
+                ..seed.clone()
+            },
+            Seed {
+                order: vec!["other".into()],
+                ..seed.clone()
+            },
+            Seed::default(),
+        ] {
+            let other = CompiledArena::with_config(wrong, config);
+            assert_eq!(
+                other.try_install(&bytes),
+                Err(RestoreError::IdentityMismatch)
+            );
+        }
+        let target = CompiledArena::with_config(seed, config);
+        let (raw, name) = (
+            crate::InternArena::with_config(config),
+            crate::NameOrder::default(),
+        );
+        assert_eq!(
+            target.try_install(&raw.export_arena().to_bytes()),
+            Err(RestoreError::IdentityMismatch)
+        );
+        assert!(InternArena::import_arena(&Snapshot::from_bytes(&bytes).unwrap(), name).is_err());
+        let mut altered = Snapshot::from_bytes(&bytes).unwrap();
+        altered.config.shard_capacity += 1;
+        assert_eq!(
+            target.try_install(&altered.to_bytes()),
+            Err(RestoreError::IdentityMismatch)
+        );
+        altered.config = config;
+        altered.vals[0].swap(4, 5);
+        assert_eq!(
+            target.try_install(&altered.to_bytes()),
+            Err(RestoreError::IdentityMismatch)
+        );
+        altered.vals[0].swap(4, 5);
+        for h in [Handle::FAILED, Handle::from_raw(99)] {
+            altered.vals[0][5] = ArenaVal::Seq(vec![h].into());
+            assert!(matches!(
+                target.try_install(&altered.to_bytes()),
+                Err(RestoreError::Invalid(_))
+            ));
+        }
+        target.try_install(&bytes).unwrap();
+        assert_eq!(target.export(), bytes);
+        assert_eq!(target.get_int(5), (8, true));
+        assert_eq!(target.try_install(&bytes), Err(RestoreError::InUse));
     }
 }

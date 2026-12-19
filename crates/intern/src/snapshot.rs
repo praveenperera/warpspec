@@ -13,10 +13,13 @@
 //! [`InternArena::export_arena`]
 //!
 //! Each string and model value keeps its rank in TLC's order, so names first interned
-//! while checking keep the order they were interned in after a restore
+//! while checking keep the order they were interned in after a restore. A compiled snapshot
+//! also carries the complete seed. Its shard prefixes must equal a fresh replay; runtime
+//! insertions can never supply a missing constant or disguise a different seed
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use warpspec_value::canon::{
@@ -28,11 +31,55 @@ use crate::arena::{
     ArenaConfig, InternArena, NameOrder, Named, STR_SHARD_BITS, hash_bytes, hash_str,
 };
 use crate::canon::node_of;
+use crate::error::RtError;
 use crate::value::{ArenaVal, Handle, ModelId, StrId};
+
+/// The exact inputs to seed replay, including names that no constant uses yet
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SeedIdentity {
+    pub order: Vec<String>,
+    pub steps: Vec<u32>,
+    pub strs: Vec<String>,
+}
+
+impl SeedIdentity {
+    pub(crate) fn order(&self) -> NameOrder {
+        NameOrder::new(self.order.iter().map(String::as_str))
+    }
+}
+
+/// Why a compiled model cannot install a checkpoint
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The seed, table layout or seeded entries differ from the model
+    IdentityMismatch,
+    /// The checkpoint is malformed
+    Invalid(SnapshotError),
+    /// The model cannot replay its own constants
+    Seed(RtError),
+    /// The model has already published an arena
+    InUse,
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::IdentityMismatch => {
+                f.write_str("checkpoint has a different arena seed or layout")
+            }
+            Self::Invalid(e) => e.fmt(f),
+            Self::Seed(e) => write!(f, "cannot seed the model's arena: {e}"),
+            Self::InUse => f.write_str("the model's arena is already in use"),
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
 
 /// A consistent copy of an arena's contents
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    seed: Option<Arc<SeedIdentity>>,
     pub config: ArenaConfig,
     /// Model value names in id order
     pub models: Vec<Name>,
@@ -103,7 +150,7 @@ enum Visit {
 type Visits = Vec<Vec<Visit>>;
 
 const MAGIC: &[u8; 8] = b"WSARENA\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Keeps the checksum's hash apart from content hashes
 const CHECKSUM_TAG: u64 = 0x534e_4150;
@@ -120,6 +167,7 @@ impl InternArena {
             (m.lens(), s.lens(), v.lens())
         };
         Snapshot {
+            seed: self.seed.clone(),
             config: self.config(),
             models: self
                 .models
@@ -157,6 +205,15 @@ impl InternArena {
             return Err(bad("more than 2^16 shards"));
         }
         let mut a = InternArena::empty(snap.config);
+        if a.config() != snap.config || snap.vals.iter().any(|v| v.len() > a.vals.cap() as usize) {
+            return Err(bad("invalid shard capacity"));
+        }
+        if let Some(seed) = &snap.seed
+            && seed.order() != order
+        {
+            return Err(bad("name order differs from the compiled seed"));
+        }
+        a.seed = snap.seed.clone();
         a.order = order;
         if snap.vals.len() != a.vals.shard_count() || snap.strs.len() != a.strs.shard_count() {
             return Err(bad("shard counts differ from the configuration"));
@@ -235,7 +292,11 @@ impl InternArena {
                 }
             }
         }
+        let len = a.len();
         a.consts = a.store_consts().map_err(|e| bad(e.to_string()))?;
+        if a.len() != len {
+            return Err(bad("missing built-in value"));
+        }
         Ok(a)
     }
 }
@@ -288,6 +349,9 @@ impl Walk<'_> {
 
     /// The shard and index of `h` in the snapshot, if it lists one there
     fn at(&self, h: Handle) -> Option<(usize, usize)> {
+        if h.is_failed() {
+            return None;
+        }
         let (s, i) = self.arena.vals.split(h.0);
         self.snap.vals.get(s)?.get(i as usize)?;
         Some((s, i as usize))
@@ -469,6 +533,13 @@ impl Out {
         self.0.extend_from_slice(s.as_bytes());
     }
 
+    fn strings(&mut self, strings: &[String]) {
+        self.len(strings.len());
+        for s in strings {
+            self.str(s);
+        }
+    }
+
     fn name(&mut self, n: &Name) {
         self.str(&n.text);
         self.u32(n.rank);
@@ -519,6 +590,18 @@ impl<'a> In<'a> {
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| bad("a string is not UTF-8"))
     }
 
+    fn strings(&mut self) -> Result<Vec<String>, SnapshotError> {
+        (0..self.len(4)?).map(|_| self.str()).collect()
+    }
+
+    fn boolean(&mut self) -> Result<bool, SnapshotError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad("invalid Boolean")),
+        }
+    }
+
     fn name(&mut self) -> Result<Name, SnapshotError> {
         Ok(Name {
             text: self.str()?,
@@ -533,6 +616,22 @@ impl<'a> In<'a> {
 }
 
 impl Snapshot {
+    /// A checkpoint can extend each seeded shard but cannot renumber any entry
+    pub(crate) fn check_seed(&self, fresh: &Snapshot) -> Result<(), RestoreError> {
+        fn extends<T: PartialEq>(actual: &[Vec<T>], seed: &[Vec<T>]) -> bool {
+            actual.len() == seed.len() && actual.iter().zip(seed).all(|(a, b)| a.starts_with(b))
+        }
+        if self.config != fresh.config
+            || self.seed != fresh.seed
+            || !self.models.starts_with(&fresh.models)
+            || !extends(&self.strs, &fresh.strs)
+            || !extends(&self.vals, &fresh.vals)
+        {
+            return Err(RestoreError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
     /// The snapshot as bytes: a magic number and version, the tables, little-endian, and a
     /// 64-bit checksum of everything before it
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -541,6 +640,15 @@ impl Snapshot {
         o.u32(VERSION);
         o.u32(self.config.shard_bits);
         o.u32(self.config.shard_capacity);
+        o.u8(u8::from(self.seed.is_some()));
+        if let Some(seed) = &self.seed {
+            o.strings(&seed.order);
+            o.len(seed.steps.len());
+            for &word in &seed.steps {
+                o.u32(word);
+            }
+            o.strings(&seed.strs);
+        }
         o.len(self.models.len());
         for m in &self.models {
             o.name(m);
@@ -626,6 +734,15 @@ impl Snapshot {
             shard_bits: r.u32()?,
             shard_capacity: r.u32()?,
         };
+        let seed = if r.boolean()? {
+            Some(Arc::new(SeedIdentity {
+                order: r.strings()?,
+                steps: (0..r.len(4)?).map(|_| r.u32()).collect::<Result<_, _>>()?,
+                strs: r.strings()?,
+            }))
+        } else {
+            None
+        };
         let models = (0..r.len(8)?).map(|_| r.name()).collect::<Result<_, _>>()?;
         let mut strs = Vec::new();
         for _ in 0..r.len(4)? {
@@ -637,7 +754,7 @@ impl Snapshot {
             let mut shard = Vec::with_capacity(n);
             for _ in 0..n {
                 shard.push(match r.u8()? {
-                    0 => ArenaVal::Bool(r.u8()? != 0),
+                    0 => ArenaVal::Bool(r.boolean()?),
                     1 => ArenaVal::Int(r.u32()? as i32),
                     2 => ArenaVal::Str(StrId(r.u32()?)),
                     3 => ArenaVal::Model(ModelId(r.u32()?)),
@@ -668,6 +785,7 @@ impl Snapshot {
             return Err(bad("trailing bytes"));
         }
         Ok(Snapshot {
+            seed,
             config,
             models,
             strs,

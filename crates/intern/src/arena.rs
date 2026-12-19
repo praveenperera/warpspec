@@ -1,12 +1,13 @@
 //! The intern arena: canonical construction, resolution and content hashes
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use warpspec_value::canon::{Build, ResourceStop, SortId, Sorts, model_type, ops};
 
 use crate::error::{Rt, RtError, Unanswered};
+use crate::snapshot::SeedIdentity;
 use crate::table::{Full, Table};
 use crate::value::{ArenaVal, DynVal, Handle, Key, ModelId, StrId};
 
@@ -38,7 +39,7 @@ pub(crate) const STR_SHARD_BITS: u32 = 4;
 /// first interned each name (`UniqueString`). A generated model knows the names its spec
 /// and cfg intern before checking starts; any other name is ranked after all of them, by
 /// when the arena first interns it, as TLC ranks a string it builds while checking
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameOrder(HashMap<Box<str>, u32>);
 
 impl NameOrder {
@@ -108,6 +109,7 @@ pub struct InternArena {
     pub(crate) models: Table<Named>,
     pub(crate) consts: Consts,
     pub(crate) order: NameOrder,
+    pub(crate) seed: Option<Arc<SeedIdentity>>,
     /// The rank the next name the order does not know gets; strings and model values share
     /// it, as they share TLC's table of names
     pub(crate) next_rank: AtomicU32,
@@ -212,11 +214,17 @@ impl InternArena {
     /// When `config.shard_bits` is over 16, or the capacity leaves no room for the four
     /// values every arena holds
     pub fn with_config(config: ArenaConfig) -> Self {
-        let mut a = InternArena::empty(config);
-        a.consts = a
-            .store_consts()
-            .expect("room for the four values every arena holds");
-        a
+        Self::try_with_config(config).expect("valid arena configuration with room for built-ins")
+    }
+
+    /// Build the value table or report why its layout cannot hold the built-ins
+    pub fn try_with_config(config: ArenaConfig) -> Rt<Self> {
+        if config.shard_bits > 16 {
+            return Err(crate::Decline::Layout("more than 2^16 shards".into()).into());
+        }
+        let mut a = Self::empty(config);
+        a.consts = a.store_consts()?;
+        Ok(a)
     }
 
     /// Stores the four values every arena holds
@@ -237,14 +245,15 @@ impl InternArena {
             strs: Table::new(STR_SHARD_BITS, u32::MAX),
             models: Table::new(0, u32::MAX),
             order: NameOrder::default(),
+            seed: None,
             next_rank: AtomicU32::new(0),
             sorts: Sorts::new(),
             unanswered: OnceLock::new(),
             consts: Consts {
-                fls: Handle(0),
-                tru: Handle(0),
-                empty_seq: Handle(0),
-                empty_set: Handle(0),
+                fls: Handle::FAILED,
+                tru: Handle::FAILED,
+                empty_seq: Handle::FAILED,
+                empty_set: Handle::FAILED,
             },
         }
     }
@@ -285,8 +294,7 @@ impl InternArena {
         self.vals.len()
     }
 
-    /// Whether the arena holds no values; never, as every arena holds `FALSE`, `TRUE`,
-    /// `<<>>` and `{}`
+    /// Whether the arena holds no values, as when seeding a compiled model failed
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -301,7 +309,7 @@ impl InternArena {
         self.models.len()
     }
 
-    /// The value a handle names
+    /// The value a validated handle names. Use [`Self::resolve`] for external ids
     ///
     /// # Panics
     ///
@@ -313,6 +321,17 @@ impl InternArena {
     /// The value a handle names, or none when the arena never handed it out
     pub fn try_get(&self, h: Handle) -> Option<&ArenaVal> {
         self.vals.try_get(h.0).map(|e| &e.value.val)
+    }
+
+    /// Resolve an id from a state, a callback or a compiled operation
+    #[inline]
+    pub fn resolve(&self, h: Handle) -> Rt<&ArenaVal> {
+        self.try_get(h).ok_or(RtError::InvalidHandle(h))
+    }
+
+    #[inline]
+    pub(crate) fn checked(&self, h: Handle) -> Rt<Handle> {
+        self.resolve(h).map(|_| h)
     }
 
     pub(crate) fn node(&self, h: Handle) -> &Node {
@@ -526,11 +545,17 @@ impl InternArena {
 
     /// The string value of an interned string
     pub fn intern_str_id(&self, s: StrId) -> Rt<Handle> {
+        if self.strs.try_get(s.raw()).is_none() {
+            return Err(crate::Decline::Layout(format!("unknown string id {}", s.raw())).into());
+        }
         Ok(self.store_atom(Scalar::Str(s))?)
     }
 
     /// A model value
     pub fn intern_model(&self, m: ModelId) -> Rt<Handle> {
+        if self.try_model(m).is_none() {
+            return Err(crate::Decline::Layout(format!("unknown model id {}", m.raw())).into());
+        }
         Ok(self.store_atom(Scalar::Model(m))?)
     }
 
@@ -553,17 +578,27 @@ impl InternArena {
     /// The set of `xs`, sorted in TLC's order and deduplicated; declined when two members are
     /// not proven comparable
     pub fn intern_set(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        // a mixed-sort diagnostic can print the entire set, including later operands
+        for &x in &xs {
+            self.checked(x)?;
+        }
         ops::set(self, xs)
     }
 
     /// The sequence (or tuple) `<<xs[0], xs[1], ...>>`
     pub fn intern_seq(&self, xs: &[Handle]) -> Rt<Handle> {
+        for &x in xs {
+            self.checked(x)?;
+        }
         ops::seq(self, xs.to_vec())
     }
 
     /// The record with these fields, sorted by name; `[]` with no fields is the function on
     /// the empty set, `<<>>`
     pub fn intern_record(&self, fs: Vec<(StrId, Handle)>) -> Rt<Handle> {
+        for &(_, v) in &fs {
+            self.checked(v)?;
+        }
         ops::record(self, fs)
     }
 
@@ -581,6 +616,10 @@ impl InternArena {
     /// order. A key given twice with one value counts once; with two it is TLC's error.
     /// Declined when two keys are not proven comparable
     pub fn intern_func(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
+        for &(k, v) in &kv {
+            self.checked(k)?;
+            self.checked(v)?;
+        }
         ops::function(self, kv)
     }
 

@@ -8,8 +8,8 @@
 //!
 //! Every helper requires that the arena pointer come from [`warpspec_arena_new`] and not be
 //! freed, that out pointers be valid for writes, that array pointers be valid for their
-//! lengths (or null with length 0), and that every handle be one of the arena's; an
-//! unknown handle aborts the process
+//! lengths (or null with length 0), and that callback pointers be valid. An
+//! unknown handle returns an error without writing a result
 
 use std::ffi::c_void;
 
@@ -650,7 +650,9 @@ pub unsafe extern "C" fn warpspec_rt_fmt_tlc(
     if len.is_null() {
         return INVALID;
     }
-    let s = a.rt_fmt_tlc(Handle(h));
+    let Ok(s) = a.try_fmt_tlc(Handle(h)) else {
+        return INVALID;
+    };
     // SAFETY: as the caller promises
     unsafe { len.write(s.len()) };
     if s.len() > cap {
@@ -685,6 +687,12 @@ pub unsafe extern "C" fn warpspec_rt_permute_handle(
     let (Some(f), Some(t)) = (unsafe { slice(from, n) }, unsafe { slice(to, n) }) else {
         return INVALID;
     };
+    if f.iter()
+        .chain(t)
+        .any(|&m| a.try_model(ModelId(m)).is_none())
+    {
+        return INVALID;
+    }
     let pairs: Vec<(ModelId, ModelId)> = f
         .iter()
         .zip(t)
